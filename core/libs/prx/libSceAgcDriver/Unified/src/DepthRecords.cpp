@@ -112,13 +112,44 @@ VkImageView DepthRecord::SampledView(bool stencil) {
     return made;
 }
 
+void DepthRecords::indexExtents() const {
+    if (extentsCurrent) return;
+    extents.clear();
+    ordered.clear();
+    for (const auto& [key, record] : records) {
+        const auto order = ordered.size();
+        ordered.push_back(record);
+        if (planeBytes(key) != 0u) extents.push_back({key.address, key.address + planeBytes(key), 0u, order, record});
+        if (key.stencilAddress != 0u && stencilBytes(key) != 0u) extents.push_back({key.stencilAddress, key.stencilAddress + stencilBytes(key), 0u, order, record});
+    }
+    std::sort(extents.begin(), extents.end(), [](const Extent& left, const Extent& right) { return left.begin < right.begin; });
+    std::uint64_t reach = 0;
+    for (auto& extent : extents) {
+        reach = std::max(reach, extent.end);
+        extent.reach = reach;
+    }
+    extentsCurrent = true;
+}
+
+void DepthRecords::overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const {
+    indexExtents();
+    orders.clear();
+    const auto end = address + bytes;
+    auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
+    while (at != extents.begin()) {
+        --at;
+        if (at->reach <= address) break;
+        if (at->end > address) orders.push_back(at->order);
+    }
+    std::sort(orders.begin(), orders.end());
+    orders.erase(std::unique(orders.begin(), orders.end()), orders.end());
+}
+
 bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
     std::lock_guard lock(mutex);
-    for (const auto& [key, record] : records) {
-        if (address < key.address + planeBytes(key) && key.address < address + bytes) return true;
-        if (key.stencilAddress != 0u && address < key.stencilAddress + stencilBytes(key) && key.stencilAddress < address + bytes) return true;
-    }
-    return false;
+    std::vector<std::size_t> orders;
+    overlapping(address, bytes, orders);
+    return !orders.empty();
 }
 
 HtileState ReadHtile(std::uint64_t address, std::uint64_t bytes, bool depthOnly, bool stencil, float clearDepth) {
@@ -169,14 +200,10 @@ std::size_t DepthRecords::NoteGpuHtileWrites(std::uint64_t address, std::uint64_
 
 std::size_t DepthRecords::NoteCpuWrites(std::uint64_t address, std::uint64_t bytes) {
     std::lock_guard lock(mutex);
-    std::size_t noted = 0;
-    for (const auto& [key, record] : records) {
-        const bool depth = address < key.address + planeBytes(key) && key.address < address + bytes;
-        const bool stencil = key.stencilAddress != 0u && address < key.stencilAddress + stencilBytes(key) && key.stencilAddress < address + bytes;
-        if (!depth && !stencil) continue;
-        record->NotePlaneWrite();
-        ++noted;
-    }
+    std::vector<std::size_t> orders;
+    overlapping(address, bytes, orders);
+    for (const auto order : orders) ordered[order]->NotePlaneWrite();
+    const auto noted = orders.size();
     if (noted != 0u) counts.cpuPlaneWrites++;
     return noted;
 }
@@ -184,11 +211,9 @@ std::size_t DepthRecords::NoteCpuWrites(std::uint64_t address, std::uint64_t byt
 std::vector<std::shared_ptr<DepthRecord>> DepthRecords::Overlapping(std::uint64_t address, std::uint64_t bytes) const {
     std::lock_guard lock(mutex);
     std::vector<std::shared_ptr<DepthRecord>> found;
-    for (const auto& [key, record] : records) {
-        const bool depth = address < key.address + planeBytes(key) && key.address < address + bytes;
-        const bool stencil = key.stencilAddress != 0u && address < key.stencilAddress + stencilBytes(key) && key.stencilAddress < address + bytes;
-        if (depth || stencil) found.push_back(record);
-    }
+    thread_local std::vector<std::size_t> orders;
+    overlapping(address, bytes, orders);
+    for (const auto order : orders) found.push_back(ordered[order]);
     return found;
 }
 
@@ -229,6 +254,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
             counts.superseded++;
             if (at->second->Initialized()) superseded.push_back(at->second);
             at = records.erase(at);
+            extentsCurrent = false;
             continue;
         }
         ++at;
@@ -237,6 +263,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     created->SetPredecessors(std::move(superseded));
     created->SetTiling(target.depthSwizzle, target.pipeBankXor);
     records.emplace(key, created);
+    extentsCurrent = false;
     generation.fetch_add(1, std::memory_order_release);
     counts.created++;
     if (counts.created <= 16u) std::fprintf(stderr, "[recode-depth] record 0x%llx stencil 0x%llx htile 0x%llx %ux%u format %d clear %g/%u\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.stencilAddress), static_cast<unsigned long long>(key.htileAddress), key.width, key.height, static_cast<int>(key.format), static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil));

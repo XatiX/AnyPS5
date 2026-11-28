@@ -133,6 +133,7 @@ public:
     void Clear() {
         std::lock_guard lock(mutex);
         records.clear();
+        extentsCurrent = false;
         generation.fetch_add(1, std::memory_order_release);
     }
     [[nodiscard]] std::uint64_t Generation() const { return generation.load(std::memory_order_acquire); }
@@ -142,8 +143,22 @@ public:
     }
 
 private:
+    struct Extent {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t reach = 0;
+        std::size_t order = 0;
+        std::shared_ptr<DepthRecord> record;
+    };
+
+    void indexExtents() const;
+    void overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const;
+
     mutable std::mutex mutex;
     std::map<DepthKey, std::shared_ptr<DepthRecord>> records;
+    mutable std::vector<Extent> extents;
+    mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
+    mutable bool extentsCurrent = false;
     DepthCounts counts;
     std::atomic<std::uint64_t> generation{0};
 };
