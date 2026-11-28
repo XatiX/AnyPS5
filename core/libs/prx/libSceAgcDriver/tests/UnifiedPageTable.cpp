@@ -109,6 +109,11 @@ void testCleanInNeedsEveryPageArmed() {
     table.NoteGpuWritten(Base + PageBytes + 0x20, 0x10);
     Expect(table.GpuWrittenIn(Base, 3 * PageBytes) && !table.CleanIn(Base + PageBytes, PageBytes), "a GPU write makes its page unclean");
     Expect(!table.GpuWrittenIn(Base + 2 * PageBytes, PageBytes) && table.Counts().gpuWrittenPages == 1, "only the written page is marked");
+    table.NoteGpuWritten(Base + 3 * RegionBytes + 200 * PageBytes, PageBytes);
+    Expect(table.GpuWrittenIn(Base + 2 * PageBytes, 3 * RegionBytes + 199 * PageBytes), "a range over untracked regions finds a written page in its last word");
+    Expect(!table.GpuWrittenIn(Base + 2 * PageBytes, 3 * RegionBytes + 198 * PageBytes), "a range ending before the written page does not find it");
+    Expect(!table.GpuWrittenIn(Base + 3 * RegionBytes + 201 * PageBytes, 5 * RegionBytes), "a range starting after the written page does not find it");
+    Expect(table.GpuWrittenIn(Base + 3 * RegionBytes + 200 * PageBytes + 0x800, 0x10), "a range inside the written page finds it");
 }
 
 void testGpuOwnedPagesReclaim() {

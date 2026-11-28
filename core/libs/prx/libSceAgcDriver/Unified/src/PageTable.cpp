@@ -643,10 +643,17 @@ void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
 bool PageTable::GpuWrittenIn(std::uint64_t address, std::uint64_t size) const {
     std::lock_guard lock(mutex);
     const auto end = endPage(address, size);
-    for (auto page = firstPage(address); page < end; ++page) {
-        const auto* region = regionOf(page);
+    for (auto page = firstPage(address); page < end;) {
         const auto slot = slotOf(page);
-        if (region != nullptr && (region->gpuWritten[slot / 64] & (std::uint64_t{1} << (slot % 64))) != 0) return true;
+        const auto* region = regionOf(page);
+        if (region == nullptr) {
+            page += std::min<std::uint64_t>(end - page, RegionPages - slot);
+            continue;
+        }
+        const auto span = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
+        const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (slot % 64u);
+        if ((region->gpuWritten[slot / 64] & mask) != 0) return true;
+        page += span;
     }
     return false;
 }
