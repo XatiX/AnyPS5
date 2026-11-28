@@ -36,6 +36,10 @@ struct SlotStatistics {
     std::uint64_t inactiveImages = 0;
 };
 
+[[nodiscard]] inline bool NullImageWords(const std::array<std::uint32_t, 8>& words) {
+    return (words[0] == 0u && (words[1] & 0xffu) == 0u) || ((words[3] >> 28u) & 0xfu) <= 1u;
+}
+
 [[nodiscard]] std::uint32_t PointFilterWord(std::uint32_t filter);
 
 [[nodiscard]] bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<SlotRequest>& requests, SlotStatistics& statistics, std::string& reason, bool allowStorage);

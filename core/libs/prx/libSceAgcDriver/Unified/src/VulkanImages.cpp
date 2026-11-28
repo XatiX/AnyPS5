@@ -4,6 +4,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RuntimeAbi.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <limits>
@@ -139,6 +141,15 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
         const auto counts = pool != nullptr ? pool->Counts() : PoolCounts{};
         pool.reset();
         const auto what = "vkAllocateMemory recode surface (" + std::to_string(requirements.size >> 20u) + " MiB, " + std::to_string(info.extent.width) + "x" + std::to_string(info.extent.height) + "x" + std::to_string(info.extent.depth) + " layers " + std::to_string(info.arrayLayers) + " mips " + std::to_string(info.mipLevels) + " format " + std::to_string(static_cast<int>(info.format)) + "; pool " + std::to_string(counts.blocks) + " blocks " + std::to_string(counts.blockBytes >> 20u) + " MiB, " + std::to_string(counts.dedicated) + " dedicated " + std::to_string(counts.dedicatedBytes >> 20u) + " MiB)";
+        static std::atomic<std::uint32_t> reports{0};
+        if (reports.fetch_add(1) < 4u) {
+            std::string heaps;
+            for (std::uint32_t heap = 0; heap < context.memory.memoryHeapCount; ++heap) {
+                const auto report = context.ReportedHeap(heap);
+                heaps += "; heap " + std::to_string(heap) + " uses " + std::to_string(report.usage >> 20u) + " of its " + std::to_string(report.budget >> 20u) + " MiB budget, size " + std::to_string(context.memory.memoryHeaps[heap].size >> 20u) + " MiB";
+            }
+            std::fprintf(stderr, "[recode-images] surface memory refused with result %d, memory type %u%s\n", static_cast<int>(allocated), memoryType, heaps.c_str());
+        }
         Graphics::Check(allocated, what.c_str());
     }
     const auto bound = pool != nullptr ? context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, pooled.memory, pooled.offset) : context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0);

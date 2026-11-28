@@ -31,7 +31,7 @@ bool ElementRequests(const ShaderRecompiler::ResolvedImageTables& tables, std::v
             else if (element.atomic) request.flags |= Heap::RequestFlag::Atomic;
             if (ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(kind)) request.flags |= Heap::RequestFlag::UintView;
         }
-        if (element.words[0] == 0u && (element.words[1] & 0xffu) == 0u) request.flags = Heap::RequestFlag::Inactive;
+        if (Heap::NullImageWords(element.words)) request.flags = Heap::RequestFlag::Inactive;
         requests.push_back(request);
     }
     for (const auto& sampler : tables.samplers) {

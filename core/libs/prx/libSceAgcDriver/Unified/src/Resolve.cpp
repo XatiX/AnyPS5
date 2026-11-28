@@ -996,6 +996,10 @@ private:
             }
             return deferred;
         } catch (const std::exception& error) {
+            if (seenSurfaceReasons.insert(std::string("words of storage: ") + error.what()).second) {
+                const auto& words = request.words;
+                std::fprintf(stderr, "[recode-resolve] storage descriptor refused (%s): %08x %08x %08x %08x %08x %08x %08x %08x, kind %u, flags 0x%x\n", error.what(), words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], request.kind, request.flags);
+            }
             noteSurfaceReason(std::string("storage: ") + error.what());
             return std::nullopt;
         }
