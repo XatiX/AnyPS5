@@ -2733,6 +2733,7 @@ private:
             const auto zero = ringAddress != 0u ? ringAddress + RingBytes : 0u;
             if (address == 0u || bytes == 0u) {
                 totals.knownSkipped++;
+                tallyKnownPath(stage, "zero-block");
                 if (Downgrades::Active()) {
                     char detail[160] = "not captured";
                     if (index < known.size()) {
@@ -2788,6 +2789,7 @@ private:
                 if (copied == 0u) return false;
                 totals.knownCopied++;
                 noteKnownPath("copied", address, bytes);
+                tallyKnownPath(stage, "copied");
                 write(copied, bytes);
                 return true;
             };
@@ -2798,6 +2800,7 @@ private:
                 if (const auto found = largeKnown.find(address); found != largeKnown.end() && found->second.bytes == bytes && found->second.removals == removals) {
                     totals.knownMapped++;
                     noteKnownPath("mapped", address, bytes);
+                    tallyKnownPath(stage, "mapped");
                     write(found->second.mapped, bytes);
                     continue;
                 }
@@ -2807,6 +2810,7 @@ private:
             if (bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach) && ((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
                 totals.knownServed++;
                 noteKnownPath("owned", address, bytes);
+                tallyKnownPath(stage, "owned");
                 if (context.recorder != nullptr && span.handle != 0u) compareInput(context, *context.recorder, address, bytes, DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), static_cast<VkDeviceSize>(address - span.origin)}, 2, stage.program.codeAddress);
                 write(span.address, bytes);
                 continue;
@@ -2824,6 +2828,7 @@ private:
             if (mapped != 0u) {
                 totals.knownMapped++;
                 noteKnownPath("mapped", address, bytes);
+                tallyKnownPath(stage, "mapped");
                 if (const auto located = ResidencyService::Get().Translate(address, bytes); context.recorder != nullptr && located && located->handle != 0u) compareInput(context, *context.recorder, address, bytes, DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(located->handle)), static_cast<VkDeviceSize>(located->offset)}, 2, stage.program.codeAddress);
                 if (large) largeKnown[address] = {bytes, mapped, removals};
                 write(mapped, bytes);
@@ -2838,6 +2843,7 @@ private:
                 }
             }
             totals.knownRefused++;
+            tallyKnownPath(stage, "refused");
             noteKnown(stage, Downgrades::Kind::KnownRefused, index, address, bytes, 0u);
             write(zero, 0u);
         }
@@ -2847,6 +2853,7 @@ private:
         std::mutex mutex;
         std::vector<std::byte> last;
         std::uint32_t lines = 0;
+        bool readSinceChange = false;
     };
 
     static GpuWatch& gpuWatch() {
@@ -2854,15 +2861,37 @@ private:
         return watch;
     }
 
-    void watchOnGpu(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t program, std::uint32_t queue, std::uint64_t submission) {
-        static const std::pair<std::uint64_t, std::uint64_t> range = [] {
+    static std::pair<std::uint64_t, std::uint64_t>& gpuWatchRange() {
+        static std::pair<std::uint64_t, std::uint64_t> range = [] {
             const char* value = std::getenv("APS5_RECODE_GPU_WATCH");
             if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
             const char* plus = std::strchr(value, '+');
             return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(value, nullptr, 16), plus != nullptr ? std::min<std::uint64_t>(std::strtoull(plus + 1, nullptr, 16), 65536u) : 0u};
         }();
-        constexpr std::uint32_t Slots = 256;
-        if (range.second == 0u) return;
+        return range;
+    }
+
+    static void watchWrittenBy(std::uint64_t codeAddress, std::uint64_t address, std::uint64_t bytes) {
+        static const char* const listed = std::getenv("APS5_RECODE_GPU_WATCH_WRITTEN_BY");
+        auto& range = gpuWatchRange();
+        if (listed == nullptr || range.second != 0u || bytes == 0u || !Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress))) return;
+        range = {address, std::min<std::uint64_t>(bytes, 256u)};
+        std::fprintf(stderr, "[recode-gpu-watch] watching 0x%llx+0x%llx, the start of what %016llx writes\n", static_cast<unsigned long long>(range.first), static_cast<unsigned long long>(range.second), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)));
+    }
+
+    static bool watchesReadsOf(std::uint64_t codeAddress) {
+        static const char* const listed = std::getenv("APS5_RECODE_GPU_WATCH_READ_BY");
+        return listed != nullptr && gpuWatchRange().second != 0u && Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress));
+    }
+
+    void watchOnGpu(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t program, std::uint32_t queue, std::uint64_t submission, bool reader = false) {
+        const auto range = gpuWatchRange();
+        constexpr std::uint32_t Slots = 4096;
+        static const std::uint64_t startsAfter = [] {
+            const char* value = std::getenv("APS5_RECODE_GPU_WATCH_AFTER");
+            return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
+        }();
+        if (range.second == 0u || elapsed(processStart()) < startsAfter) return;
         const auto span = ResidencyService::Get().Translate(range.first, range.second);
         if (!span || span->handle == 0u) return;
         if (gpuWatchBuffer == nullptr) gpuWatchBuffer = std::make_shared<Graphics::Buffer>(context, Slots * range.second, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -2872,12 +2901,25 @@ private:
         context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), gpuWatchBuffer->Handle(), 1, &region);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         recorder.Keep(gpuWatchBuffer);
-        recorder.OnComplete([buffer = gpuWatchBuffer, slot, bytes = range.second, base = range.first, program, queue, submission] {
+        recorder.OnComplete([buffer = gpuWatchBuffer, slot, bytes = range.second, base = range.first, program, queue, submission, reader] {
             const auto* now = buffer->Bytes().data() + slot * bytes;
             auto& watch = gpuWatch();
             std::lock_guard lock(watch.mutex);
-            if (watch.last.size() != bytes) {
+            static const std::uint64_t after = [] {
+                const char* value = std::getenv("APS5_RECODE_GPU_WATCH_AFTER");
+                return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
+            }();
+            if (watch.last.size() != bytes || elapsed(processStart()) < after) {
                 watch.last.assign(now, now + bytes);
+                return;
+            }
+            if (reader) {
+                if (watch.readSinceChange || watch.lines >= 400u) return;
+                watch.readSinceChange = true;
+                ++watch.lines;
+                std::array<std::uint32_t, 4> words{};
+                std::memcpy(words.data(), now, std::min<std::size_t>(sizeof(words), static_cast<std::size_t>(bytes)));
+                std::fprintf(stderr, "[recode-gpu-watch] queue 0x%x submission %llu draw of %016llx reads %08x %08x %08x %08x (first read since the last change)\n", queue, static_cast<unsigned long long>(submission), static_cast<unsigned long long>(program), words[0], words[1], words[2], words[3]);
                 return;
             }
             std::uint64_t first = bytes;
@@ -2889,6 +2931,7 @@ private:
                 lastChanged = index;
                 ++changed;
             }
+            if (changed != 0u) watch.readSinceChange = false;
             if (changed != 0u && watch.lines < 400u) {
                 ++watch.lines;
                 const auto at = first & ~std::uint64_t{3};
@@ -2907,6 +2950,8 @@ private:
         std::map<std::pair<std::uint64_t, int>, std::pair<std::uint64_t, std::uint64_t>> counts;
         std::uint64_t compared = 0;
         std::uint32_t lines = 0;
+        std::map<std::string, std::uint64_t> paths;
+        std::uint64_t pathNotes = 0;
     };
 
     static InputCompareTotals& inputCompareTotals() {
@@ -2919,32 +2964,75 @@ private:
             const char* value = std::getenv("APS5_RECODE_INPUT_COMPARE");
             return value != nullptr ? std::max<std::uint64_t>(1u, std::strtoull(value, nullptr, 10)) : 0u;
         }();
-        constexpr std::uint32_t Slots = 512;
         constexpr VkDeviceSize SlotBytes = 65536;
         static const std::uint64_t after = [] {
             const char* value = std::getenv("APS5_RECODE_INPUT_COMPARE_AFTER");
             return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
         }();
-        if (every == 0u || bytes == 0u || elapsed(processStart()) < after || ++inputCompareTick % every != 0u) return;
+        static const char* const listed = std::getenv("APS5_RECODE_INPUT_COMPARE_PROGRAMS");
+        static_cast<void>(context);
+        static_cast<void>(recorder);
+        if (every == 0u || bytes == 0u || elapsed(processStart()) < after) return;
+        if (listed != nullptr && !Downgrades::ListedHash(listed, Downgrades::ProgramHash(codeAddress))) return;
+        if (++inputCompareTick % every != 0u) return;
         bytes = std::min<std::uint64_t>(bytes, SlotBytes);
         const auto* guest = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address));
         if (!GuestMemory::Accessible(guest, static_cast<std::size_t>(bytes), false)) return;
         auto& pages = MemoryCore::Get().Pages();
         const int state = gpuPending(address, bytes) ? 3 : !pages.GpuOwnedIn(address, bytes).empty() ? 2 : pages.GpuWrittenIn(address, bytes) ? 1 : pages.CleanIn(address, bytes) ? 0 : 4;
-        std::vector<std::byte> before(guest, guest + bytes);
+        pendingCompares.push_back({address, bytes, input, kind, codeAddress, state, std::vector<std::byte>(guest, guest + bytes)});
+    }
+
+    static void tallyKnownPath(const Resolve::ResolvedStage& stage, const char* path) {
+        static const char* const listed = std::getenv("APS5_RECODE_INPUT_COMPARE_PROGRAMS");
+        if (listed == nullptr || !Downgrades::ListedHash(listed, Downgrades::ProgramHash(stage.program.codeAddress))) return;
+        auto& totals = inputCompareTotals();
+        std::lock_guard lock(totals.mutex);
+        ++totals.paths[path];
+        if (++totals.pathNotes % 2000u != 0u) return;
+        std::string line;
+        for (const auto& [name, count] : totals.paths) line += " " + name + " " + std::to_string(count);
+        std::fprintf(stderr, "[recode-input-compare] known buffers of the listed programs by how they were served:%s\n", line.c_str());
+    }
+
+    void flushCompares(const Context& context, Graphics::Recorder& recorder) {
+        constexpr std::uint32_t Slots = 512;
+        constexpr VkDeviceSize SlotBytes = 65536;
+        if (pendingCompares.empty()) return;
         if (inputCompares == nullptr) inputCompares = std::make_shared<Graphics::Buffer>(context, Slots * SlotBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        const auto slot = nextInputCompare++ % Slots;
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        const VkBufferCopy region{input.offset, slot * SlotBytes, bytes};
-        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, input.buffer, inputCompares->Handle(), 1, &region);
+        for (auto& pending : pendingCompares) {
+            const auto slot = nextInputCompare++ % Slots;
+            const VkBufferCopy region{pending.input.offset, slot * SlotBytes, pending.bytes};
+            context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, pending.input.buffer, inputCompares->Handle(), 1, &region);
+            recordCompare(recorder, slot, std::move(pending));
+        }
+        pendingCompares.clear();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         recorder.Keep(inputCompares);
-        recorder.OnComplete([buffer = inputCompares, slot, address, bytes, state, kind, codeAddress, before = std::move(before)] {
+    }
+
+    struct PendingCompare {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        DrawInput input;
+        int kind = 0;
+        std::uint64_t codeAddress = 0;
+        int state = 0;
+        std::vector<std::byte> before;
+    };
+
+    void recordCompare(Graphics::Recorder& recorder, std::uint32_t slot, PendingCompare&& pending) {
+        constexpr VkDeviceSize SlotBytes = 65536;
+        static const bool listed = std::getenv("APS5_RECODE_INPUT_COMPARE_PROGRAMS") != nullptr;
+        recorder.OnComplete([buffer = inputCompares, slot, address = pending.address, bytes = pending.bytes, state = pending.state, kind = pending.kind, codeAddress = pending.codeAddress, before = std::move(pending.before)] {
             const auto* mirrored = buffer->Bytes().data() + slot * SlotBytes;
             std::uint64_t differing = 0;
+            std::uint64_t first = 0;
             for (std::uint64_t index = 0; index < bytes; ++index) {
-                if (mirrored[index] != before[index]) ++differing;
+                if (mirrored[index] == before[index]) continue;
+                if (differing++ == 0u) first = index & ~std::uint64_t{3};
             }
             auto& totals = inputCompareTotals();
             std::lock_guard lock(totals.mutex);
@@ -2953,15 +3041,16 @@ private:
             if (differing != 0u) ++entry.second;
             static const char* const states[] = {"clean", "gpu-written", "gpu-owned", "gpu-pending", "cpu-dirty"};
             static const char* const kinds[] = {"vertex", "index", "known"};
-            if (differing != 0u && state == 0 && totals.lines < 60u) {
+            if (differing != 0u && (state == 0 || listed) && totals.lines < (listed ? 300u : 60u)) {
                 ++totals.lines;
                 std::uint32_t mirrorWord = 0;
                 std::uint32_t guestWord = 0;
-                std::memcpy(&mirrorWord, mirrored, std::min<std::size_t>(4u, static_cast<std::size_t>(bytes)));
-                std::memcpy(&guestWord, before.data(), std::min<std::size_t>(4u, static_cast<std::size_t>(bytes)));
-                std::fprintf(stderr, "[recode-input-compare] %s 0x%llx+0x%llx %s of %016llx: %llu bytes differ (mirror %08x, guest at record %08x)\n", kinds[kind], static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), states[state], static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), static_cast<unsigned long long>(differing), mirrorWord, guestWord);
+                const auto wordBytes = std::min<std::size_t>(4u, static_cast<std::size_t>(bytes - first));
+                std::memcpy(&mirrorWord, mirrored + first, wordBytes);
+                std::memcpy(&guestWord, before.data() + first, wordBytes);
+                std::fprintf(stderr, "[recode-input-compare] %s 0x%llx+0x%llx %s of %016llx: %llu bytes differ, first at +0x%llx (mirror %08x, guest at record %08x)\n", kinds[kind], static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), states[state], static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), static_cast<unsigned long long>(differing), static_cast<unsigned long long>(first), mirrorWord, guestWord);
             }
-            if (++totals.compared % 5000u == 0u) {
+            if (++totals.compared % (listed ? 500u : 5000u) == 0u) {
                 std::string line;
                 for (const auto& [key, value] : totals.counts) {
                     char region[32];
@@ -4234,6 +4323,7 @@ private:
         if (setWritten) {
             if (!push.empty()) std::memcpy(block.data(), push.data(), push.size());
             servePushKnownBuffers(context, stage, block, serial, completed);
+            if (context.recorder != nullptr) flushCompares(context, *context.recorder);
         }
         copyingBack = false;
         if (!setWritten) {
@@ -4328,6 +4418,7 @@ private:
             const auto& use = dispatch.uses[index];
             if (!use.write) continue;
             if (Downgrades::Watching()) Downgrades::WatchProgramWrite(stage.program.codeAddress, use.address, use.size);
+            watchWrittenBy(stage.program.codeAddress, use.address, use.size);
             if (std::ranges::any_of(writtenRecords, [&](const std::shared_ptr<Images::Surface>& record) { return record->key.address <= use.address && use.address + use.size <= record->key.address + record->key.bytes; })) continue;
             writtenRanges.emplace_back(use.address, use.address + use.size);
         }
@@ -5061,6 +5152,8 @@ private:
             totals.uploadNanoseconds += uploadSpent;
             StageCosts::Note(StageCosts::Stage::HostCopy, uploadSpent);
         }
+        flushCompares(context, *recorder);
+        if (!draw.stages.empty() && watchesReadsOf(draw.stages.front().program.codeAddress)) watchOnGpu(context, *recorder, recorder->Commands(), Downgrades::ProgramHash(draw.stages.front().program.codeAddress), draw.operation.queue, draw.operation.submission, true);
         split(5);
         const auto key = Graphics::DrawRenderPassKey(context, state, views);
         std::vector<std::pair<std::uint64_t, std::uint64_t>> passReads;
@@ -5667,6 +5760,7 @@ private:
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;
     std::shared_ptr<Graphics::Buffer> inputCompares;
+    std::vector<PendingCompare> pendingCompares;
     std::uint32_t nextInputCompare = 0;
     std::uint64_t inputCompareTick = 0;
     std::shared_ptr<Graphics::Buffer> hangArguments;
