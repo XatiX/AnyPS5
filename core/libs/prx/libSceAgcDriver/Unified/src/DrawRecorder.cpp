@@ -1780,6 +1780,7 @@ public:
             totals.recorded++;
             noteExtent(draw);
             noteStagesWork(draw, Downgrades::Work::Draw, 0);
+            if (!draw.stages.empty()) Downgrades::NoteDrawWork(draw.stages.front().program.codeAddress, draw.stages.back().program.codeAddress, static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u), static_cast<bool>(parameters.indirect));
             noteUses(draw, "draw");
             return true;
         }
@@ -2806,6 +2807,7 @@ private:
             if (bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach) && ((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
                 totals.knownServed++;
                 noteKnownPath("owned", address, bytes);
+                if (context.recorder != nullptr && span.handle != 0u) compareInput(context, *context.recorder, address, bytes, DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), static_cast<VkDeviceSize>(address - span.origin)}, 2, stage.program.codeAddress);
                 write(span.address, bytes);
                 continue;
             }
@@ -2822,6 +2824,7 @@ private:
             if (mapped != 0u) {
                 totals.knownMapped++;
                 noteKnownPath("mapped", address, bytes);
+                if (const auto located = ResidencyService::Get().Translate(address, bytes); context.recorder != nullptr && located && located->handle != 0u) compareInput(context, *context.recorder, address, bytes, DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(located->handle)), static_cast<VkDeviceSize>(located->offset)}, 2, stage.program.codeAddress);
                 if (large) largeKnown[address] = {bytes, mapped, removals};
                 write(mapped, bytes);
                 continue;
@@ -2911,14 +2914,18 @@ private:
         return totals;
     }
 
-    void compareInput(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, const DrawInput& input) {
+    void compareInput(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, const DrawInput& input, int kind, std::uint64_t codeAddress) {
         static const std::uint64_t every = [] {
             const char* value = std::getenv("APS5_RECODE_INPUT_COMPARE");
             return value != nullptr ? std::max<std::uint64_t>(1u, std::strtoull(value, nullptr, 10)) : 0u;
         }();
         constexpr std::uint32_t Slots = 512;
         constexpr VkDeviceSize SlotBytes = 65536;
-        if (every == 0u || bytes == 0u || ++inputCompareTick % every != 0u) return;
+        static const std::uint64_t after = [] {
+            const char* value = std::getenv("APS5_RECODE_INPUT_COMPARE_AFTER");
+            return value != nullptr ? std::strtoull(value, nullptr, 10) * 1'000'000'000ull : 0ull;
+        }();
+        if (every == 0u || bytes == 0u || elapsed(processStart()) < after || ++inputCompareTick % every != 0u) return;
         bytes = std::min<std::uint64_t>(bytes, SlotBytes);
         const auto* guest = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address));
         if (!GuestMemory::Accessible(guest, static_cast<std::size_t>(bytes), false)) return;
@@ -2933,7 +2940,7 @@ private:
         context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, input.buffer, inputCompares->Handle(), 1, &region);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         recorder.Keep(inputCompares);
-        recorder.OnComplete([buffer = inputCompares, slot, address, bytes, state, before = std::move(before)] {
+        recorder.OnComplete([buffer = inputCompares, slot, address, bytes, state, kind, codeAddress, before = std::move(before)] {
             const auto* mirrored = buffer->Bytes().data() + slot * SlotBytes;
             std::uint64_t differing = 0;
             for (std::uint64_t index = 0; index < bytes; ++index) {
@@ -2941,24 +2948,25 @@ private:
             }
             auto& totals = inputCompareTotals();
             std::lock_guard lock(totals.mutex);
-            auto& entry = totals.counts[{address >> 28u, state}];
+            auto& entry = totals.counts[{address >> 28u, kind * 8 + state}];
             ++entry.first;
             if (differing != 0u) ++entry.second;
             static const char* const states[] = {"clean", "gpu-written", "gpu-owned", "gpu-pending", "cpu-dirty"};
-            if (differing != 0u && totals.lines < 60u) {
+            static const char* const kinds[] = {"vertex", "index", "known"};
+            if (differing != 0u && state == 0 && totals.lines < 60u) {
                 ++totals.lines;
                 std::uint32_t mirrorWord = 0;
                 std::uint32_t guestWord = 0;
                 std::memcpy(&mirrorWord, mirrored, std::min<std::size_t>(4u, static_cast<std::size_t>(bytes)));
                 std::memcpy(&guestWord, before.data(), std::min<std::size_t>(4u, static_cast<std::size_t>(bytes)));
-                std::fprintf(stderr, "[recode-input-compare] 0x%llx+0x%llx %s: %llu bytes differ (mirror %08x, guest at record %08x)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), states[state], static_cast<unsigned long long>(differing), mirrorWord, guestWord);
+                std::fprintf(stderr, "[recode-input-compare] %s 0x%llx+0x%llx %s of %016llx: %llu bytes differ (mirror %08x, guest at record %08x)\n", kinds[kind], static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), states[state], static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), static_cast<unsigned long long>(differing), mirrorWord, guestWord);
             }
             if (++totals.compared % 5000u == 0u) {
                 std::string line;
                 for (const auto& [key, value] : totals.counts) {
                     char region[32];
                     std::snprintf(region, sizeof(region), " 0x%llx", static_cast<unsigned long long>(key.first << 28u));
-                    line += region + std::string("/") + states[key.second] + " " + std::to_string(value.second) + "/" + std::to_string(value.first);
+                    line += region + std::string("/") + kinds[key.second / 8] + "/" + states[key.second % 8] + " " + std::to_string(value.second) + "/" + std::to_string(value.first);
                 }
                 std::fprintf(stderr, "[recode-input-compare] %llu compared; differing/compared by 256 MiB region and page state:%s\n", static_cast<unsigned long long>(totals.compared), line.c_str());
             }
@@ -4759,7 +4767,7 @@ private:
                     return false;
                 }
                 if (source == InputSource::Written && copiesInputs() && end - begin <= InputCopyLimitBytes) inputCopies.push_back({begin, end - begin, index});
-                if (source == InputSource::Mirrored) compareInput(context, *recorder, begin, end - begin, *input);
+                if (source != InputSource::Written) compareInput(context, *recorder, begin, end - begin, *input, 0, draw.stages.front().program.codeAddress);
                 recorder->NotePendingRead(begin, end - begin, Graphics::Recorder::ReadKind::DrawInput);
                 unionInputs.push_back(*input);
                 unionSources.push_back(source);
@@ -5014,6 +5022,7 @@ private:
                 return false;
             }
             countInput(totals, source);
+            if (source != InputSource::Written) compareInput(context, *recorder, parameters.indexAddress, bytes, *indexInput, 1, draw.stages.front().program.codeAddress);
             if (source == InputSource::Written && copiesInputs() && bytes <= InputCopyLimitBytes) {
                 if (const auto copied = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed)) {
                     indexInput = copied;
@@ -6429,6 +6438,7 @@ bool PresentsExistingResidents() {
 }
 
 void FlipSource(const Graphics::Context& context, std::uint64_t address, std::uint64_t bytes) {
+    Downgrades::NoteFrame();
     auto* table = Resolve::Surfaces();
     if (table != nullptr && RecordActive()) {
         const auto overlapping = table->Overlapping(address, bytes);
@@ -6515,6 +6525,10 @@ void ProbeExistingWrites(Graphics::Recorder& recorder, std::uint64_t codeAddress
             printOutput(codeAddress, "old-path", address, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size)));
         });
     }
+}
+
+void NoteExistingDraw(std::uint64_t firstCode, std::uint64_t lastCode, const Pm4::DrawParameters& parameters) {
+    Downgrades::NoteDrawWork(firstCode, lastCode, static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u), static_cast<bool>(parameters.indirect));
 }
 
 void NoteExistingDispatch(std::uint64_t codeAddress, std::uint64_t arguments, std::uint64_t groups) {

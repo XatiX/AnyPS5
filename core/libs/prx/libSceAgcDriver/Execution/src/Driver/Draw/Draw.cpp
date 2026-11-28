@@ -608,6 +608,9 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     for (const auto& patch : userPatches) writablePrograms[patch.program].userData[patch.index] = patch.value;
     tail.programs = writesPrograms ? &writablePrograms : &decode->programs;
     const auto& programs = *tail.programs;
+#if ANYPS5_UNIFIED
+    if (!programs.empty() && programs.front().snapshot != nullptr && programs.back().snapshot != nullptr) Unified::Record::NoteExistingDraw(programs.front().snapshot->codeAddress, programs.back().snapshot->codeAddress, drawParameters);
+#endif
     if (std::any_of(programs.begin(), programs.end(), [](const DrawProgram& program) { return SkippedShader(program.binary.codeAddress); })) return drawn();
     const bool emptyIndirectSkip = EmptyIndirectSkip();
     auto& cpuIndirectPrograms = CpuIndirectPrograms();

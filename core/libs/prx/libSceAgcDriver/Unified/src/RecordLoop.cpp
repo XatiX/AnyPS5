@@ -662,6 +662,7 @@ private:
             shared.handed.erase(found);
         }
         totals().flipsReleased.fetch_add(1, std::memory_order_relaxed);
+        Downgrades::NoteFrame();
         runFlipRelease(release);
     }
 
