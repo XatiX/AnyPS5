@@ -49,6 +49,7 @@ struct PageTableCounts {
     std::uint64_t rangedBusy = 0;
     std::uint64_t rearmed = 0;
     std::uint64_t unchangedBusy = 0;
+    std::uint64_t busyLeftForFrame = 0;
     std::uint64_t gpuOwnedPages = 0;
     std::uint64_t gpuWrittenPages = 0;
     std::uint64_t adjacentFaults = 0;
@@ -85,6 +86,7 @@ public:
     std::vector<ProtectionChange> Unregister(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<std::uint64_t> BusyPages() const;
+    [[nodiscard]] bool BusyHashDue() const;
     bool HandleWrite(std::uint64_t address, std::vector<ProtectionChange>& changes);
     using WriteCheck = std::function<bool(std::uint64_t page, bool proven)>;
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
@@ -175,6 +177,8 @@ private:
     std::vector<std::uint64_t> dirty;
     std::uint32_t consumeEpoch = 0;
     std::uint32_t frameEpoch = 0;
+    std::uint32_t busyHashedEpoch = 0;
+    bool busyHashedOnce = false;
     bool framePaced = false;
     PageTableCounts counts;
 };

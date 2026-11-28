@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <thread>
 #include <utility>
 
@@ -18,6 +19,11 @@ std::uint64_t endPage(std::uint64_t address, std::uint64_t size) {
 
 std::size_t slotOf(std::uint64_t page) {
     return static_cast<std::size_t>(page % RegionPages);
+}
+
+bool hashesBusyOncePerFrame() {
+    static const bool once = std::getenv("APS5_RECODE_BUSY_HASH_EVERY_CONSUME") == nullptr;
+    return once;
 }
 
 }
@@ -317,6 +323,11 @@ std::vector<std::uint64_t> PageTable::BusyPages() const {
     return busy;
 }
 
+bool PageTable::BusyHashDue() const {
+    std::lock_guard lock(mutex);
+    return !hashesBusyOncePerFrame() || !framePaced || !busyHashedOnce || busyHashedEpoch != frameEpoch;
+}
+
 std::vector<ProtectionChange> PageTable::Unregister(std::uint64_t address, std::uint64_t size) {
     std::lock_guard lock(mutex);
     std::vector<ProtectionChange> changes;
@@ -365,6 +376,11 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     std::vector<DirtyRange> ranges;
     std::vector<std::uint64_t> keep;
+    const bool leavesBusy = written && hashesBusyOncePerFrame() && framePaced && busyHashedOnce && busyHashedEpoch == frameEpoch;
+    if (written) {
+        busyHashedOnce = true;
+        busyHashedEpoch = frameEpoch;
+    }
     for (const auto page : pages) {
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
@@ -372,6 +388,11 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         if ((region->listed[slot / 64] & (std::uint64_t{1} << (slot % 64))) == 0) continue;
         unlist(page);
         if (region->states[slot] != PageState::CpuDirty) continue;
+        if (leavesBusy && region->busyUntil[slot] > frameEpoch && (region->unproven[slot / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (slot % 64))) == 0) {
+            ++counts.busyLeftForFrame;
+            keep.push_back(page);
+            continue;
+        }
         if (const auto bit = std::uint64_t{1} << (slot % 64); (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0) {
             region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
             std::uint64_t now = 0;

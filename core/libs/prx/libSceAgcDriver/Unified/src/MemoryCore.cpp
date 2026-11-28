@@ -141,7 +141,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     static const bool unlockedHash = std::getenv("APS5_RECODE_NO_UNLOCKED_HASH") == nullptr;
     std::lock_guard hashLock(hashMutex);
     std::unordered_map<std::uint64_t, bool> hashed;
-    if (hashBusy && unlockedHash) {
+    if (hashBusy && unlockedHash && pages.BusyHashDue()) {
         for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false));
     }
     std::lock_guard lock(mutex);

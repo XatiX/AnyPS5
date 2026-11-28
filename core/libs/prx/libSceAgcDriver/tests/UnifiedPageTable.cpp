@@ -541,7 +541,43 @@ void testUnreadablePagesDoNotGrow() {
     unreadablePage() = 0;
 }
 
+void testBusyPagesAreHashedOncePerFrame() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    table.Register(Base, PageBytes);
+    table.AdvanceFrame();
+    table.ConsumeDirty(changes);
+    int checks = 0;
+    bool changed = true;
+    const PageTable::WriteCheck written = [&](std::uint64_t, bool isProven) {
+        if (!isProven) ++checks;
+        return isProven || changed;
+    };
+    for (int frame = 0; frame < 3; ++frame) {
+        table.AdvanceFrame();
+        changes.clear();
+        if (table.StateOf(Base) == PageState::CpuClean) table.HandleWrite(Base, changes);
+        changes.clear();
+        table.ConsumeDirty(changes, written);
+    }
+    Expect(table.Counts().keptBusy == 1 && table.StateOf(Base) == PageState::CpuDirty, "a page written in three frames is busy");
+    table.AdvanceFrame();
+    checks = 0;
+    changed = false;
+    Expect(table.BusyHashDue(), "the first consume of a frame is due to hash the busy pages");
+    Expect(table.ConsumeDirty(changes, written).empty() && checks == 1, "the first consume of a frame hashes the busy page");
+    Expect(!table.BusyHashDue(), "the later consumes of that frame are not due");
+    changed = true;
+    Expect(table.ConsumeDirty(changes, written).empty() && checks == 1 && table.Counts().busyLeftForFrame == 1, "a later consume of the frame leaves the busy page unhashed and open");
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base, PageBytes}};
+    Expect(table.ConsumeDirtyIn(span, changes, written).size() == 1 && checks == 2, "an operation's consume still hashes the busy page it reads");
+    table.AdvanceFrame();
+    Expect(table.ConsumeDirty(changes, written).size() == 1 && checks == 3, "the next frame's first consume reports the change");
+    Expect(table.StateOf(Base) == PageState::CpuDirty, "the busy page stays open");
+}
+
 int main() {
+    testBusyPagesAreHashedOncePerFrame();
     testAdjacentFaultOpensItsChunk();
     testImageSourceOpensWhole();
     testUnreadablePagesDoNotGrow();
