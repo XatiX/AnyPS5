@@ -508,6 +508,7 @@ struct Totals {
     std::uint64_t linearStores = 0;
     std::uint64_t indirect = 0;
     std::uint64_t snapshotArguments = 0;
+    std::uint64_t checkedArguments = 0;
     std::uint64_t pools = 0;
     std::uint64_t mapHits = 0;
     std::uint64_t mapUploads = 0;
@@ -1937,7 +1938,7 @@ public:
             std::snprintf(text, sizeof(text), "; mirror writes %.1f MiB, pages left GPU-owned %.1f MiB, edges landed whole %.1f MiB, edges snapshot %.1f MiB and landed by diff %.1f MiB, indirect arguments from the mirror %llu", static_cast<double>(totals.mirrorWriteBytes) / 1048576.0, static_cast<double>(totals.ownedBytes) / 1048576.0, static_cast<double>(totals.openLandedBytes) / 1048576.0, static_cast<double>(totals.edgeSnapshotBytes) / 1048576.0, static_cast<double>(totals.edgeDiffBytes) / 1048576.0, static_cast<unsigned long long>(totals.mirrorArguments));
             line += text;
         }
-        std::snprintf(text, sizeof(text), "; indirect draw arguments patched on the GPU for a constant rule %llu; mesh draws %llu (%llu empty); depth records written back before a buffer writer %llu; draw record split: lock wait %.1f ms, body %.1f ms, landings %.1f ms", static_cast<unsigned long long>(totals.patchedArguments), static_cast<unsigned long long>(totals.meshDraws), static_cast<unsigned long long>(totals.meshEmpty), static_cast<unsigned long long>(totals.depthWriterHandOvers), static_cast<double>(totals.drawLockNanoseconds) / 1e6, static_cast<double>(totals.drawBodyNanoseconds) / 1e6, static_cast<double>(totals.drawLandingNanoseconds) / 1e6);
+        std::snprintf(text, sizeof(text), "; indirect draw arguments copied on the GPU for a constant rule or a count check %llu (%llu with the check); mesh draws %llu (%llu empty); depth records written back before a buffer writer %llu; draw record split: lock wait %.1f ms, body %.1f ms, landings %.1f ms", static_cast<unsigned long long>(totals.patchedArguments), static_cast<unsigned long long>(totals.checkedArguments), static_cast<unsigned long long>(totals.meshDraws), static_cast<unsigned long long>(totals.meshEmpty), static_cast<unsigned long long>(totals.depthWriterHandOvers), static_cast<double>(totals.drawLockNanoseconds) / 1e6, static_cast<double>(totals.drawBodyNanoseconds) / 1e6, static_cast<double>(totals.drawLandingNanoseconds) / 1e6);
         line += text;
         std::snprintf(text, sizeof(text), "; GPU-written chunks %llu switched to their import from the written bitmap (%.1f MiB copied over), %llu from other GPU writes, %llu refused, %llu written pieces already on an import", static_cast<unsigned long long>(totals.importSwitches), static_cast<double>(totals.switchBytes) / 1048576.0, static_cast<unsigned long long>(totals.writtenSwitches), static_cast<unsigned long long>(totals.switchRefused), static_cast<unsigned long long>(totals.writtenOnImports));
         line += text;
@@ -2873,6 +2874,7 @@ private:
         VkBuffer source = VK_NULL_HANDLE;
         VkDeviceSize sourceOffset = 0;
         VkDeviceSize ringOffset = 0;
+        VkDeviceAddress sourceDevice = 0;
     };
 
     std::optional<DrawInput> copiedInput(std::vector<CopiedSpan>& done, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
@@ -4801,13 +4803,15 @@ private:
                 else recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
                 argumentBuffer = argumentInput->buffer;
                 argumentOffset = argumentInput->offset;
-                if (rewritten && bytes != 0u) {
+                const auto mirrored = !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args) ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
+                const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentBuffer) && mirrored->offset == argumentOffset ? mirrored->address : 0u;
+                if ((rewritten || sourceDevice != 0u) && bytes != 0u) {
                     const auto placed = space->Allocate(bytes, serial, completed);
                     if (!placed.has_value()) {
                         reason = "ring full";
                         return false;
                     }
-                    argumentPatch = ArgumentPatch{argumentBuffer, argumentOffset, *placed};
+                    argumentPatch = ArgumentPatch{argumentBuffer, argumentOffset, *placed, sourceDevice};
                     argumentBuffer = ring->Handle();
                     argumentOffset = *placed;
                 }
@@ -4921,7 +4925,11 @@ private:
             pipeline->Continue(recording, state, maskedState);
         } else {
             if (argumentPatch) {
-                PatchIndirectArguments(context, commands, *parameters.indirect, argumentPatch->source, argumentPatch->sourceOffset, ring->Handle(), argumentPatch->ringOffset);
+                using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+                const auto& args = *parameters.indirect;
+                const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, args.instanceRule == Rule::Constant ? 1u : 0u, args.InstanceDwordOffset() / 4u, args.instanceConstant};
+                if (argumentPatch->sourceDevice != 0u && recorder->RecordDrawArguments(commands, argumentPatch->sourceDevice, ringAddress + argumentPatch->ringOffset, rules)) totals.checkedArguments++;
+                else PatchIndirectArguments(context, commands, args, argumentPatch->source, argumentPatch->sourceOffset, ring->Handle(), argumentPatch->ringOffset);
                 totals.patchedArguments++;
             }
             if (parameters.indirect && !snapshotArguments) probeDrawArguments(context, *recorder, commands, *parameters.indirect, parameters.indexed, argumentPatch ? "patched copy" : "read in place", argumentBuffer, argumentOffset, indirectCount, draw.stages.empty() ? 0u : draw.stages.back().program.codeAddress);

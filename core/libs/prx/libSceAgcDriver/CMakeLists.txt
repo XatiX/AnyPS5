@@ -252,6 +252,19 @@ add_custom_command(
         VERBATIM
 )
 
+set(agcDrawArgumentsShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/DrawArguments.comp)
+set(agcDrawArgumentsShaderSpv ${agcTextureDetileGeneratedDir}/DrawArguments.spv)
+set(agcDrawArgumentsShaderHeader ${agcTextureDetileGeneratedDir}/DrawArguments_spv.h)
+add_custom_command(
+        OUTPUT "${agcDrawArgumentsShaderHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcDrawArgumentsShaderSpv}" "${agcDrawArgumentsShaderSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcDrawArgumentsShaderSpv} -DOUTPUT=${agcDrawArgumentsShaderHeader}
+        -DSYMBOL=DRAW_ARGUMENTS_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcDrawArgumentsShaderSource}" glslang-standalone
+        VERBATIM
+)
+
 set(agcSplitSelectShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/SplitSelect.comp)
 set(agcSplitSelectShaderSpv ${agcTextureDetileGeneratedDir}/SplitSelect.spv)
 set(agcSplitSelectShaderHeader ${agcTextureDetileGeneratedDir}/SplitSelect_spv.h)
@@ -559,6 +572,7 @@ set(agcDriverSources
         ${agcTextureDetileImageShaderHeader}
         ${agcTextureRepackShaderHeader}
         ${agcDispatchArgumentsShaderHeader}
+        ${agcDrawArgumentsShaderHeader}
         ${agcSplitSelectShaderHeader}
         ${agcStorePageGatherShaderHeader}
         ${agcTextureDetileWordsShaderHeader}
