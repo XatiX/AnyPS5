@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -437,6 +438,12 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
     if (taken.empty()) return 0;
     std::size_t uploadBytes = 0;
     for (const auto& upload : taken) uploadBytes += upload.bytes.size();
+    if (Downgrades::Watching()) {
+        for (const auto& upload : taken) {
+            Downgrades::WatchTouch("an upload recorded into the mirror", upload.guest, upload.bytes.size());
+            Downgrades::WatchWords("that upload", upload.guest, upload.bytes);
+        }
+    }
     auto staging = this->staging(uploadBytes);
     auto bytes = staging->Bytes();
     std::size_t at = 0;

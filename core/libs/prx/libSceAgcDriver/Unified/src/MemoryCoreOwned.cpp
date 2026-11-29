@@ -173,6 +173,8 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
     const auto bytes = before.size();
     std::unique_lock lock(mutex);
     Downgrades::WatchTouch("a diff landing", address, bytes);
+    Downgrades::WatchWords("a diff landing, before", address, before);
+    Downgrades::WatchWords("a diff landing, after", address, after);
     std::uint64_t changed = 0;
     for (std::size_t at = 0; at < bytes;) {
         if (before[at] == after[at]) {

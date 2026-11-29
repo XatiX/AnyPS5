@@ -459,6 +459,9 @@ GuestWriteJournal& journal() {
 namespace {
 
 constexpr std::size_t WatchedRanges = 8;
+constexpr std::size_t WatchWordsOffset = 0x50;
+constexpr std::size_t WatchWordsBytes = 0x50;
+constexpr std::size_t WatchWordsLimit = 0x4000;
 constexpr std::uint64_t WatchLines = 400;
 constexpr std::size_t WatchSampleBytes = 16;
 
@@ -571,6 +574,27 @@ void WatchTouch(const char* what, std::uint64_t address, std::uint64_t bytes) {
         const auto sampled = range.begin + state.offset;
         const bool covers = address <= sampled && sampled < address + bytes;
         std::fprintf(stderr, "[recode-watch] %lld ms: %s 0x%llx+0x%llx inside 0x%llx+0x%llx%s\n", watchMs(state), what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(range.begin), static_cast<unsigned long long>(range.end - range.begin), covers ? " (covers the sampled bytes)" : "");
+        return;
+    }
+}
+
+void WatchWords(const char* what, std::uint64_t address, std::span<const std::byte> bytes) {
+    if (!Watching() || bytes.size() < WatchWordsOffset + WatchWordsBytes || bytes.size() > WatchWordsLimit) return;
+    auto& state = watchState();
+    if (watchMs(state) < state.afterMs) return;
+    std::lock_guard lock(state.mutex);
+    for (const auto& range : state.ranges) {
+        if (address >= range.end || range.begin >= address + bytes.size()) continue;
+        if (state.lines++ >= WatchLines) return;
+        std::string words;
+        char text[16];
+        for (std::size_t at = WatchWordsOffset; at < WatchWordsOffset + WatchWordsBytes; at += 4u) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, bytes.data() + at, sizeof(word));
+            std::snprintf(text, sizeof(text), " %08x", word);
+            words += text;
+        }
+        std::fprintf(stderr, "[recode-watch] %lld ms: %s 0x%llx+0x%zx, words at +0x%zx:%s\n", watchMs(state), what, static_cast<unsigned long long>(address), bytes.size(), WatchWordsOffset, words.c_str());
         return;
     }
 }

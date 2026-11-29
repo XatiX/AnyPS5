@@ -4141,7 +4141,12 @@ private:
         }
         writtenRecords.clear();
         if (Downgrades::Watching()) {
-            for (const auto& [begin, end] : writtenRanges) Downgrades::WatchTouch("a dispatch write outside its records", begin, end - begin);
+            char what[80];
+            std::snprintf(what, sizeof(what), "a write of dispatch %016llx outside its records", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)));
+            for (const auto& [begin, end] : writtenRanges) {
+                Downgrades::WatchTouch(what, begin, end - begin);
+                if (end - begin <= 0x4000u && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin), false)) Downgrades::WatchWords("guest memory when that dispatch is recorded", begin, std::span<const std::byte>(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin)));
+            }
         }
         if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges);
         if (marksDispatchWrites()) {
