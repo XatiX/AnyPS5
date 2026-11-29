@@ -200,7 +200,7 @@ bool Replay(const char* path) {
     if (g_assembly) {
         const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(request.request.shader.code);
         // Raw first words carry what the text omits (branch offsets, waitcnt fields).
-        for (const auto& instruction : program.instructions) std::printf("raw=%08x %s\n", instruction.rawWords[0], ShaderRecompiler::RdnaInstructionToString(instruction).c_str());
+        for (const auto& instruction : program.instructions) std::printf("raw=%08x %08x %s\n", instruction.rawWords[0], instruction.rawWords[1], ShaderRecompiler::RdnaInstructionToString(instruction).c_str());
     }
     if (g_graph) {
         const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(request.request.shader.code);
@@ -237,6 +237,31 @@ bool Replay(const char* path) {
                 const auto runtime = memory.MakeRuntime(request.request.context.userData, request.request.shader.codeAddress);
                 phase = "capture";
                 const auto capture = invocation->Capture(runtime);
+                if (capture->plan != nullptr) {
+                    const auto& plan = *capture->plan;
+                    for (std::size_t index = 0; index < plan.info.knownBuffers.size(); ++index) {
+                        const auto& known = plan.info.knownBuffers[index];
+                        std::printf("  known[%zu]: source %u%s%s", index, known.source, known.Pointer() ? " pointer" : "", known.written ? " written" : "");
+                        if (known.source < plan.descriptorSources.size()) {
+                            const auto& source = plan.descriptorSources[known.source];
+                            std::printf(", %u words, blocks", source.dwordCount);
+                            for (const auto block : source.requiredBlocks) std::printf(" %u", block);
+                        }
+                        if (index < capture->snapshot.knownBuffers.size()) {
+                            const auto& value = capture->snapshot.knownBuffers[index];
+                            std::printf(", captured %u words mask %02x: %08x %08x %08x %08x", value.dwordCount, static_cast<unsigned>(value.availableDwordMask), value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3]);
+                        }
+                        std::printf("\n");
+                    }
+                    for (std::size_t index = 0; index < plan.controlFlow.size(); ++index) {
+                        const auto& block = plan.controlFlow[index];
+                        std::printf("  block %zu: condition %s, successors", index, block.condition != nullptr ? "yes" : "no");
+                        for (const auto next : block.successors) std::printf(" %u", next);
+                        std::printf(", sources");
+                        for (const auto source : block.sources) std::printf(" %u", source);
+                        std::printf("\n");
+                    }
+                }
                 phase = "materialize";
                 const auto result = invocation->Materialize(*capture);
                 std::printf("  materialized: %zu SPIR-V words\n", result->spirv.size());

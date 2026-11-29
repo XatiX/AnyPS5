@@ -37,6 +37,8 @@ public:
     explicit ResidentUploads(Residency& residency, Committed committed = nullptr);
 
     void SetView(View next);
+    using Reader = void (*)(std::uint64_t address, std::span<std::byte> destination);
+    void SetReader(Reader next);
     void NoteDirty(std::span<const DirtyRange> ranges);
     bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
@@ -47,11 +49,12 @@ public:
 
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full);
-    const std::byte* source(std::uint64_t address, std::size_t bytes) const;
 
     Residency& residency;
     Committed committed;
     View view = nullptr;
+    Reader reader = nullptr;
+    void copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const;
     mutable std::mutex mutex;
     std::vector<PendingUpload> pending;
     UploadCounts counts;

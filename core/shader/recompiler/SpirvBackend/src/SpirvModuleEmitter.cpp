@@ -9,15 +9,52 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include "PipelineSpecialization.hpp"
+#include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
 
 namespace {
+
+bool ProbesPositions() {
+    static const bool positions = [] {
+        const char* value = std::getenv("APS5_PROBE_POSITIONS");
+        return value != nullptr && *value != '\0' && *value != '0';
+    }();
+    return positions && DebugProbeActive();
+}
+
+void StoreProbedPosition(SpirvEmitterState& state, std::uint32_t position) {
+    const auto u32 = TypeU32(state);
+    const auto slot = state.module.AllocateId();
+    state.module.AddFunction(spv::OpAtomicIAdd, u32, slot, BdaWord(state, state.faultBufferVariable, ConstantU32(state, BdaAbi::ProbeCountWord)), ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, 1u));
+    const auto free = Binary(state, spv::OpULessThan, TypeBool(state), slot, ConstantU32(state, BdaAbi::ProbeSlots));
+    EmitIfCondition(state, free, [&] {
+        const auto base = Binary(state, spv::OpIAdd, u32, ConstantU32(state, BdaAbi::ProbeListWord), Binary(state, spv::OpIMul, u32, slot, ConstantU32(state, BdaAbi::ProbeSlotWords)));
+        const auto store = [&](std::uint32_t offset, std::uint32_t word) { state.module.AddFunction(spv::OpStore, BdaWord(state, state.faultBufferVariable, Binary(state, spv::OpIAdd, u32, base, ConstantU32(state, offset))), word); };
+        const auto index = [&](StageInputKind kind) {
+            const auto variable = InputVariableForKind(state, kind);
+            if (variable == 0u) return ConstantU32(state, 0xffffffffu);
+            const auto loaded = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeI32(state), loaded, variable);
+            return Unary(state, spv::OpBitcast, u32, loaded);
+        };
+        store(0u, ConstantU32(state, static_cast<std::uint32_t>(state.program.Resources().shaderHash)));
+        store(1u, index(StageInputKind::VertexIndex));
+        store(2u, index(StageInputKind::InstanceIndex));
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            const auto element = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), element, position, component);
+            store(3u + component, Unary(state, spv::OpBitcast, u32, element));
+        }
+        store(7u, ConstantU32(state, 1u));
+    });
+}
 
 bool UserDataDwordIndex(const SpirvEmitterState& state, ScalarReg reg, std::uint32_t& dwordIndex) {
     const auto registerIndex = RegIndex(reg);
@@ -2497,6 +2534,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeF32Vector(state, 4u)), pointer, variable, ConstantU32(state, 0u));
             state.module.AddFunction(spv::OpStore, pointer, value);
+            if (exp.index == 0u && state.faultBufferVariable != 0u && state.program.Resources().stage == IrShaderStage::Vertex && ProbesPositions()) StoreProbedPosition(state, value);
         } else if (preserveInactive) {
             auto& shadow = state.exportShadowVariables[variable];
             if (shadow == 0u) {

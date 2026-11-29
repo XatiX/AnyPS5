@@ -383,6 +383,19 @@ public:
     std::uint64_t SubmitAndEpoch();
     std::uint64_t OpenBatchSerial();
     bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
+    struct DrawArgumentRules {
+        std::uint32_t count = 0;
+        std::uint32_t strideWords = 0;
+        std::uint32_t recordWords = 0;
+        std::uint32_t limit = 0;
+        std::uint32_t vertexConstantSet = 0;
+        std::uint32_t vertexWord = 0;
+        std::uint32_t vertexConstant = 0;
+        std::uint32_t instanceConstantSet = 0;
+        std::uint32_t instanceWord = 0;
+        std::uint32_t instanceConstant = 0;
+    };
+    bool RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const DrawArgumentRules& rules);
     bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr);
     struct StorePageGather {
         VkDeviceAddress fault = 0;
@@ -1003,6 +1016,9 @@ private:
     VkPipelineLayout dumpLayout = VK_NULL_HANDLE;
     VkPipeline dumpPipeline = VK_NULL_HANDLE;
     std::shared_ptr<void> segmentPools;
+    int drawArgumentState = 0;
+    VkPipelineLayout drawArgumentLayout = VK_NULL_HANDLE;
+    VkPipeline drawArgumentPipeline = VK_NULL_HANDLE;
     int dispatchArgumentState = 0;
     VkPipelineLayout dispatchArgumentLayout = VK_NULL_HANDLE;
     VkPipeline dispatchArgumentPipeline = VK_NULL_HANDLE;

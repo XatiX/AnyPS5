@@ -139,6 +139,12 @@ void TranslationContext::eXP(const RdnaInstruction& inst) {
     for (std::uint32_t source = 0u; source < sourceCount; ++source) {
         components[source] = &readRawU32(plainOperand(sourceAt(inst, source))).Value();
     }
+    if (const DebugProbe probe = DebugProbeConfig(); probe.enabled && exportTargetKindFromTarget(inst.exportTarget, index) == ExportTargetKind::Position && index == 0u) {
+        RdnaOperand probed{};
+        probed.kind = RdnaOperandKind::VectorRegister;
+        probed.reg = 255u;
+        components[2] = &readRawU32(probed).Value();
+    }
     IrValue& data = ir.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {components[0], components[1], components[2], components[3]});
     IrValue& exec = ir.GetExec();
     (void)ir.Emit(IrOpcode::SetAttribute, IrType::Void, {&data, &exec}, addExportInfo(inst));

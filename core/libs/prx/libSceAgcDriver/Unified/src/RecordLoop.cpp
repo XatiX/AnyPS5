@@ -1183,6 +1183,44 @@ bool Passed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetO
     return reached(progress, submission, packetOffset);
 }
 
+bool WaitCaughtUp(std::chrono::milliseconds limit) {
+    const auto until = std::chrono::steady_clock::now() + limit;
+    struct Snapshot {
+        std::uint32_t queue = 0;
+        Progress* progress = nullptr;
+        std::uint64_t pushed = 0;
+    };
+    std::vector<Snapshot> all;
+    {
+        std::lock_guard lock(progressMutex);
+        for (const auto& [queue, progress] : progresses) all.push_back({queue, progress.get(), 0});
+    }
+    for (auto& entry : all) entry.pushed = QueueFor(entry.queue).Counts().pushed;
+    for (;;) {
+        bool pending = false;
+        for (const auto& entry : all) {
+            const std::string_view stage = entry.progress->stage.load(std::memory_order_relaxed);
+            if (stage == "waiting on memory") continue;
+            const auto popped = QueueFor(entry.queue).Popped();
+            if (popped < entry.pushed || (popped == entry.pushed && entry.progress->busySince.load(std::memory_order_acquire) != 0)) {
+                pending = true;
+                break;
+            }
+        }
+        if (!pending) return true;
+        if (std::chrono::steady_clock::now() >= until) {
+            static std::atomic<std::uint32_t> reports{0};
+            if (reports.fetch_add(1, std::memory_order_relaxed) < 20u) {
+                for (const auto& entry : all) {
+                    std::fprintf(stderr, "[recode-catch-up] queue 0x%x stage %s popped %llu of %llu pushed at entry, busy %d\n", entry.queue, std::string(entry.progress->stage.load(std::memory_order_relaxed)).c_str(), static_cast<unsigned long long>(QueueFor(entry.queue).Popped()), static_cast<unsigned long long>(entry.pushed), entry.progress->busySince.load(std::memory_order_acquire) != 0 ? 1 : 0);
+                }
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+}
+
 bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::chrono::milliseconds limit) {
     auto& progress = progressFor(queue);
     std::unique_lock lock(progress.mutex);

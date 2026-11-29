@@ -120,6 +120,9 @@ void consumeMemory() {
         if (Images::DepthRecordsOn()) {
             for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
         }
+        if (Downgrades::Watching()) {
+            for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
+        }
         ResidencyService::Get().NoteDirty(upload);
         MemoryCore::Get().LandAhead();
         MemoryCore::Get().LandOpened();
@@ -437,6 +440,9 @@ void NoteDriverStore(std::uint64_t address, std::uint64_t bytes) {
     static const bool uploads = std::getenv("APS5_RECODE_DRIVER_STORE_UPLOADS") == nullptr || std::string_view(std::getenv("APS5_RECODE_DRIVER_STORE_UPLOADS")) != "0";
     if (uploads && Mirror::WritesEnabled()) {
         const std::array stored{DirtyRange{address, bytes}};
+        if (Downgrades::Watching()) {
+            for (const auto& range : stored) Downgrades::WatchTouch("a driver store queued for upload", range.address, range.size);
+        }
         ResidencyService::Get().NoteDirty(stored);
     }
 }
@@ -499,6 +505,9 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
     UploadClash::CheckUploads(upload);
     if (Images::DepthRecordsOn()) {
         for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+    }
+    if (Downgrades::Watching()) {
+        for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by a consume of a draw's reads", range.address, range.size);
     }
     ResidencyService::Get().NoteDirty(upload);
     return ranges.size();

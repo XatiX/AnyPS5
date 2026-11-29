@@ -400,6 +400,28 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
     Graphics::ApplyDepthRemap(inputs.context, state);
     Graphics::ApplyDepthBoundsEmulation(inputs.context, state, pixel);
     Graphics::ApplyReadOnlyDepthBoundsComparison(state, pixel, readOnlyDepthBoundsCompare());
+    if (static const char* listed = std::getenv("APS5_RECODE_TRACE_DRAW_STATE"); listed != nullptr && *listed != '\0') {
+        for (const auto& program : decode.programs) {
+            if (program.snapshot == nullptr) continue;
+            const auto hash = Downgrades::ProgramHash(program.snapshot->codeAddress + program.codeOffset * sizeof(std::uint32_t));
+            if (!Downgrades::ListedHash(listed, hash)) continue;
+            char text[640];
+            std::snprintf(text, sizeof(text), "[recode-draw-state] program %016llx viewport %.1f %.1f %.1f %.1f depth %.4f %.4f (+%zu) scissor %d %d %u %u extent %ux%u cull %u front %d topology %d discard %d depth test %d write %d compare %d clamp %d [%.3f %.3f] remap %u %.3f %.3f negative-one %d clip %08x vte %08x depth 0x%llx colours %zu", static_cast<unsigned long long>(hash), state.viewport.x, state.viewport.y, state.viewport.width, state.viewport.height, state.viewport.minDepth, state.viewport.maxDepth, state.extraViewports.size(), state.scissor.offset.x, state.scissor.offset.y, state.scissor.extent.width, state.scissor.extent.height, state.renderExtent.width, state.renderExtent.height, static_cast<unsigned>(state.cullMode), static_cast<int>(state.frontFace), static_cast<int>(state.topology), state.rasterizerDiscard ? 1 : 0, state.depthTest ? 1 : 0, state.depthWrite ? 1 : 0, static_cast<int>(state.depthCompare), state.depthClamp ? 1 : 0, state.depthClampMin, state.depthClampMax, state.depthRemap.mode, state.depthRemap.scale, state.depthRemap.offset, state.negativeOneToOne ? 1 : 0, DriverDetail::readRegister(queue.context, 0x204), DriverDetail::readRegister(queue.context, 0x206), static_cast<unsigned long long>(state.depth ? state.depth->address : 0u), state.colors.size());
+            static std::mutex mutex;
+            static std::vector<std::string> seen;
+            std::string line(text);
+            for (const auto& blend : state.blends) {
+                char part[96];
+                std::snprintf(part, sizeof(part), "; blend %u colour %d %d op %d alpha %d %d op %d mask %x", blend.blendEnable, static_cast<int>(blend.srcColorBlendFactor), static_cast<int>(blend.dstColorBlendFactor), static_cast<int>(blend.colorBlendOp), static_cast<int>(blend.srcAlphaBlendFactor), static_cast<int>(blend.dstAlphaBlendFactor), static_cast<int>(blend.alphaBlendOp), static_cast<unsigned>(blend.colorWriteMask));
+                line += part;
+            }
+            std::lock_guard lock(mutex);
+            if (seen.size() < 120u && std::ranges::find(seen, line) == seen.end()) {
+                seen.push_back(line);
+                std::fprintf(stderr, "%s\n", line.c_str());
+            }
+        }
+    }
     pixel.targetExportPacking = Graphics::ExportPackings(state);
     pixel.dualSourceBlend = state.dualSourceBlend;
     pixel.reversedBlend = state.reversedBlend;

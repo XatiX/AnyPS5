@@ -12,11 +12,20 @@ void ResidentUploads::SetView(View next) {
     view = next;
 }
 
-const std::byte* ResidentUploads::source(std::uint64_t address, std::size_t bytes) const {
+void ResidentUploads::SetReader(Reader next) {
+    std::lock_guard lock(mutex);
+    reader = next;
+}
+
+void ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const {
     if (view != nullptr) {
-        if (const auto* alias = view(address, bytes); alias != nullptr) return alias;
+        if (const auto* alias = view(address, bytes); alias != nullptr && (reader == nullptr || alias != reinterpret_cast<const std::byte*>(address))) {
+            std::memcpy(destination, alias, bytes);
+            return;
+        }
     }
-    return reinterpret_cast<const std::byte*>(address);
+    if (reader != nullptr) reader(address, std::span<std::byte>(destination, bytes));
+    else std::memcpy(destination, reinterpret_cast<const std::byte*>(address), bytes);
 }
 
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full) {
@@ -29,10 +38,10 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
             PendingUpload upload{piece.device.handle, piece.device.offset, cursor, std::vector<std::byte>(static_cast<std::size_t>(stop - cursor))};
             if (committed != nullptr) {
                 for (const auto& [from, to] : committed(cursor, upload.bytes.size(), false)) {
-                    std::memcpy(upload.bytes.data() + (from - cursor), source(from, static_cast<std::size_t>(to - from)), static_cast<std::size_t>(to - from));
+                    copy(upload.bytes.data() + (from - cursor), from, static_cast<std::size_t>(to - from));
                 }
             } else {
-                std::memcpy(upload.bytes.data(), source(cursor, upload.bytes.size()), upload.bytes.size());
+                copy(upload.bytes.data(), cursor, upload.bytes.size());
             }
             ++counts.fullUploads;
             counts.fullBytes += stop - cursor;
@@ -43,7 +52,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         for (const auto& [from, to] : readable) {
             covered += to - from;
             PendingUpload upload{piece.device.handle, piece.device.offset + (from - cursor), from, std::vector<std::byte>(static_cast<std::size_t>(to - from))};
-            std::memcpy(upload.bytes.data(), source(from, upload.bytes.size()), upload.bytes.size());
+            copy(upload.bytes.data(), from, upload.bytes.size());
             ++counts.dirtyUploads;
             counts.dirtyBytes += to - from;
             pending.push_back(std::move(upload));

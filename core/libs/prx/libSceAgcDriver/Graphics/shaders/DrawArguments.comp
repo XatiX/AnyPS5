@@ -1,0 +1,35 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
+layout(push_constant) uniform Parameters {
+    Words source;
+    Words arguments;
+    uint count;
+    uint strideWords;
+    uint recordWords;
+    uint limit;
+    uint vertexConstantSet;
+    uint vertexWord;
+    uint vertexConstant;
+    uint instanceConstantSet;
+    uint instanceWord;
+    uint instanceConstant;
+} parameters;
+
+void main() {
+    for (uint record = 0u; record < parameters.count; ++record) {
+        uint base = record * parameters.strideWords;
+        uint elements = parameters.source.words[base];
+        uint instances = parameters.source.words[base + 1u];
+        bool valid = instances == 0u || elements <= parameters.limit / instances;
+        for (uint word = 0u; word < parameters.recordWords; ++word) {
+            uint value = parameters.source.words[base + word];
+            if (parameters.vertexConstantSet != 0u && word == parameters.vertexWord) value = parameters.vertexConstant;
+            if (parameters.instanceConstantSet != 0u && word == parameters.instanceWord) value = parameters.instanceConstant;
+            if (word == 1u && !valid) value = 0u;
+            parameters.arguments.words[base + word] = value;
+        }
+    }
+}

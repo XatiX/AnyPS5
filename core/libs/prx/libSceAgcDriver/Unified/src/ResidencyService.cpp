@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -77,6 +78,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     ledger->SetKeep(keep);
     uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges);
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
+    uploads->SetReader([](std::uint64_t address, std::span<std::byte> destination) { GuestMemory::ReadCommittedUnsynced(address, destination); });
     if (MirrorAddressing()) {
         constexpr auto tableBytes = Abi::MirrorTableWords * sizeof(std::uint32_t);
         mirrorTable = std::make_shared<Graphics::Buffer>(*context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ShaderReadMemory(*context, tableBytes));
@@ -129,6 +131,9 @@ void ResidencyService::Add(std::uint64_t address, std::uint64_t size) {
 
 void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached() || ranges.empty()) return;
+    if (Downgrades::Watching()) {
+        for (const auto& range : ranges) Downgrades::WatchTouch("any range queued for upload", range.address, range.size);
+    }
     if (!GuestMemory::GpuMutex().HeldByThisThread()) {
         for (const auto& range : ranges) {
             for (const auto& owned : MemoryCore::Get().Pages().GpuOwnedIn(range.address, range.size)) {
@@ -436,6 +441,12 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
     if (taken.empty()) return 0;
     std::size_t uploadBytes = 0;
     for (const auto& upload : taken) uploadBytes += upload.bytes.size();
+    if (Downgrades::Watching()) {
+        for (const auto& upload : taken) {
+            Downgrades::WatchTouch("an upload recorded into the mirror", upload.guest, upload.bytes.size());
+            Downgrades::WatchWords("that upload", upload.guest, upload.bytes);
+        }
+    }
     auto staging = this->staging(uploadBytes);
     auto bytes = staging->Bytes();
     std::size_t at = 0;

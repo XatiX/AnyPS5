@@ -459,6 +459,9 @@ GuestWriteJournal& journal() {
 namespace {
 
 constexpr std::size_t WatchedRanges = 8;
+constexpr std::size_t WatchWordsOffset = 0x50;
+constexpr std::size_t WatchWordsBytes = 0x50;
+constexpr std::size_t WatchWordsLimit = 0x4000;
 constexpr std::uint64_t WatchLines = 400;
 constexpr std::size_t WatchSampleBytes = 16;
 
@@ -534,6 +537,11 @@ void WatchProgramWrite(std::uint64_t codeAddress, std::uint64_t address, std::ui
     if (!Watching() || bytes == 0u) return;
     const auto hash = ProgramHash(codeAddress);
     if (!ListedHash(watchList(), hash)) return;
+    static const std::uint64_t only = [] {
+        const char* value = std::getenv("APS5_RECODE_WATCH_BYTES");
+        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+    }();
+    if (only != 0u && bytes != only) return;
     auto& state = watchState();
     std::lock_guard lock(state.mutex);
     for (const auto& range : state.ranges) {
@@ -542,6 +550,18 @@ void WatchProgramWrite(std::uint64_t codeAddress, std::uint64_t address, std::ui
     if (state.ranges.size() >= WatchedRanges) state.ranges.erase(state.ranges.begin());
     state.ranges.push_back({address, address + bytes, hash});
     std::fprintf(stderr, "[recode-watch] %lld ms: %016llx writes 0x%llx+0x%llx (sampling +0x%llx)\n", watchMs(state), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(state.offset));
+}
+
+void WatchSampled(std::uint64_t hash, std::uint64_t address, std::uint64_t bytes) {
+    if (!Watching() || bytes == 0u || !ListedHash(watchList(), hash)) return;
+    auto& state = watchState();
+    std::lock_guard lock(state.mutex);
+    for (const auto& range : state.ranges) {
+        if (range.begin == address && range.end == address + bytes) return;
+    }
+    if (state.ranges.size() >= WatchedRanges) state.ranges.erase(state.ranges.begin());
+    state.ranges.push_back({address, address + bytes, hash});
+    std::fprintf(stderr, "[recode-watch] %lld ms: %016llx samples 0x%llx+0x%llx (sampling +0x%llx)\n", watchMs(state), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(state.offset));
 }
 
 void WatchProgramRead(std::uint64_t codeAddress, std::uint64_t address, std::uint64_t bytes) {
@@ -571,6 +591,27 @@ void WatchTouch(const char* what, std::uint64_t address, std::uint64_t bytes) {
         const auto sampled = range.begin + state.offset;
         const bool covers = address <= sampled && sampled < address + bytes;
         std::fprintf(stderr, "[recode-watch] %lld ms: %s 0x%llx+0x%llx inside 0x%llx+0x%llx%s\n", watchMs(state), what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(range.begin), static_cast<unsigned long long>(range.end - range.begin), covers ? " (covers the sampled bytes)" : "");
+        return;
+    }
+}
+
+void WatchWords(const char* what, std::uint64_t address, std::span<const std::byte> bytes) {
+    if (!Watching() || bytes.size() < WatchWordsOffset + WatchWordsBytes || bytes.size() > WatchWordsLimit) return;
+    auto& state = watchState();
+    if (watchMs(state) < state.afterMs) return;
+    std::lock_guard lock(state.mutex);
+    for (const auto& range : state.ranges) {
+        if (address >= range.end || range.begin >= address + bytes.size()) continue;
+        if (state.lines++ >= WatchLines) return;
+        std::string words;
+        char text[16];
+        for (std::size_t at = WatchWordsOffset; at < WatchWordsOffset + WatchWordsBytes; at += 4u) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, bytes.data() + at, sizeof(word));
+            std::snprintf(text, sizeof(text), " %08x", word);
+            words += text;
+        }
+        std::fprintf(stderr, "[recode-watch] %lld ms: %s 0x%llx+0x%zx, words at +0x%zx:%s\n", watchMs(state), what, static_cast<unsigned long long>(address), bytes.size(), WatchWordsOffset, words.c_str());
         return;
     }
 }

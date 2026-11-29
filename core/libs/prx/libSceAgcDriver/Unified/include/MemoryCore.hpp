@@ -174,6 +174,7 @@ private:
     bool resolveOwnedFault(std::uint64_t address, bool write);
     bool resolvePage(std::uint64_t page, bool write);
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
+    void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
     void landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
     void openWithPreImage(std::uint64_t page);
@@ -217,6 +218,7 @@ private:
     std::atomic<std::uint64_t> foreignFaults{0};
     std::atomic<std::uint64_t> staleFaults{0};
     std::atomic<std::uint64_t> landedBytes{0};
+    std::atomic<std::uint64_t> keptGpuPages{0};
     std::atomic<std::uint64_t> driverPagesSettled{0};
     std::atomic<std::uint64_t> rearmedChanged{0};
     std::atomic<std::uint64_t> ownedPages{0};

@@ -6720,7 +6720,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         if (resources.HasCopiedWrites()) writers->push_back(kept);
     }
 #if ANYPS5_UNIFIED
-    Unified::Record::ProbeExistingWrites(recorder, record.programAddress, resources.GpuWrites());
+    Unified::Record::ProbeExistingWrites(recorder, record.programAddress, resources.GpuWrites(), resources.DeviceReads());
 #endif
     recordStep(PhaseRecordCompletion);
 }
