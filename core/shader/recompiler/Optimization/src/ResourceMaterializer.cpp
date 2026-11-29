@@ -92,6 +92,25 @@ bool rawSintFormat(IrBufferFormat format) {
     }
 }
 
+bool rawBlockStores() {
+    static const bool enabled = std::getenv("APS5_RECODE_BLOCK_STORES") != nullptr;
+    return enabled;
+}
+
+std::uint32_t rawBlockStorageWords(IrBufferFormat format) {
+    if (!rawBlockStores()) return 0u;
+    switch (format) {
+        case IrBufferFormat::Bc1UNorm: case IrBufferFormat::Bc1Srgb: case IrBufferFormat::Bc4UNorm: case IrBufferFormat::Bc4SNorm:
+            return 2u;
+        case IrBufferFormat::Bc2UNorm: case IrBufferFormat::Bc2Srgb: case IrBufferFormat::Bc3UNorm: case IrBufferFormat::Bc3Srgb:
+        case IrBufferFormat::Bc5UNorm: case IrBufferFormat::Bc5SNorm: case IrBufferFormat::Bc6UFloat: case IrBufferFormat::Bc6SFloat:
+        case IrBufferFormat::Bc7UNorm: case IrBufferFormat::Bc7Srgb:
+            return 4u;
+        default:
+            return 0u;
+    }
+}
+
 bool rawFloat16Format(IrBufferFormat format) {
     return format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format16_16_16_16Float;
 }
@@ -423,6 +442,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         }
         if (rawFloat16Storage) {
             decoded.numericClass = IrTextureNumericClass::Uint;
+        }
+        if (const auto blockWords = rawBlockStorageWords(format); blockWords != 0u && base.written && !base.read && !base.atomic && !base.packed) {
+            decoded.numericClass = IrTextureNumericClass::Uint;
+            decoded.conversionFormat = blockWords == 4u ? IrBufferFormat::Format32_32_32_32SInt : IrBufferFormat::Format32_32SInt;
         }
         if ((rawSintStorage || rawFloat16Storage || (base.atomic && format == IrBufferFormat::Format32SInt)) && !base.packed) {
             decoded.conversionFormat = format;

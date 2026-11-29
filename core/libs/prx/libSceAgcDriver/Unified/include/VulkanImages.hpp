@@ -52,6 +52,7 @@ private:
     PooledMemory pooled;
     bool initialized = false;
     bool compressed = false;
+    bool blockStorage = false;
     bool identity = false;
     std::mutex mutex;
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> views;
