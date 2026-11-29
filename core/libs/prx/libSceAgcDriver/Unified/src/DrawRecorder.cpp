@@ -4070,7 +4070,8 @@ private:
         noteFaultToken(context, *recorder, commands, dispatch.stages, FaultStage::compute, indirect ? "dispatch indirect" : "dispatch", groups[0], groups[1] * groups[2]);
         const bool probed = probesOutput(stage.program.codeAddress) && outputProbeDue(stage.program.codeAddress);
         if (probed && indirect) probeArguments(context, *recorder, commands, dispatch.operation.dispatch.indirectAddress, argumentBuffer, argumentOffset, stage.program.codeAddress);
-        const auto dispatchTiming = recorder->BeginGpuTiming(DispatchTimingKey);
+        static const bool timesPrograms = std::getenv("APS5_PROFILE_GPU_DISPATCHES") != nullptr;
+        const auto dispatchTiming = recorder->BeginGpuTiming(timesPrograms ? (std::uint64_t{0x7ed} << 48u) | (Downgrades::ProgramHash(stage.program.codeAddress) >> 16u) : DispatchTimingKey);
         if (indirect) {
             if (watchesBatchPrograms()) {
                 constexpr std::uint32_t Slots = 4096;

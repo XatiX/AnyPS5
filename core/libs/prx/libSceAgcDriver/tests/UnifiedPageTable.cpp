@@ -92,6 +92,37 @@ void testBusyPagesStayOpen() {
     Expect(changes.size() == 1 && changes[0].protection == Protection::ReadOnly && table.StateOf(Base) == PageState::CpuClean, "a busy page is armed again after its consumes run out");
 }
 
+void testPagesWrittenInThreeOfEightFramesStayOpen() {
+    PageTable table;
+    table.SetWindowed(true);
+    static_cast<void>(table.Register(Base, PageBytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    table.AdvanceFrame();
+    table.AdvanceFrame();
+    for (int write = 0; write < 2; ++write) {
+        changes.clear();
+        Expect(table.HandleWrite(Base, changes), "a clean page takes a write");
+        changes.clear();
+        static_cast<void>(table.ConsumeDirty(changes));
+        Expect(table.StateOf(Base) == PageState::CpuClean, "a page written in fewer than three of the last eight frames is armed again");
+        table.AdvanceFrame();
+        table.AdvanceFrame();
+    }
+    changes.clear();
+    Expect(table.HandleWrite(Base, changes), "the page takes its third write, every third frame");
+    changes.clear();
+    static_cast<void>(table.ConsumeDirty(changes));
+    Expect(changes.empty() && table.StateOf(Base) == PageState::CpuDirty && table.Counts().keptBusy == 1, "a page written in three of the last eight frames stays open");
+    Expect(table.Counts().writesByHistory[0] == 1 && table.Counts().writesByHistory[1] == 1 && table.Counts().writesByHistory[2] == 1, "each write is counted by the frames written before it");
+    for (int frame = 0; frame < 9; ++frame) table.AdvanceFrame();
+    changes.clear();
+    static_cast<void>(table.ConsumeDirty(changes, [](std::uint64_t, bool proven) { return proven; }));
+    changes.clear();
+    static_cast<void>(table.ConsumeDirty(changes, [](std::uint64_t, bool proven) { return proven; }));
+    Expect(table.StateOf(Base) == PageState::CpuClean, "an open page left unchanged for eight frames is armed again");
+}
+
 void testCleanInNeedsEveryPageArmed() {
     PageTable table;
     static_cast<void>(table.Register(Base, 4 * PageBytes));
@@ -514,32 +545,41 @@ std::uint64_t pageOf(std::uint64_t index) {
     return Base / PageBytes + index;
 }
 
-void testAdjacentFaultOpensItsChunk() {
+void hashedAndArmed(PageTable& table, std::uint64_t pages) {
+    armed(table, pages);
+    for (std::uint64_t index = 0; index < pages; ++index) table.StoreHash(pageOf(index), 0);
+}
+
+void testFaultOpensItsChunk() {
     PageTable table;
     table.SetHasher(fakeHash);
-    armed(table, 32);
+    hashedAndArmed(table, 32);
     Expect(table.BeginWriteFault(Base + 3 * PageBytes) && table.GrowWriteFault(Base + 3 * PageBytes).empty(), "a lone fault opens only its page");
     table.EndWriteFault(Base + 3 * PageBytes);
     Expect(table.BeginWriteFault(Base + 4 * PageBytes), "the neighbouring page opens");
     const auto runs = table.GrowWriteFault(Base + 4 * PageBytes);
     table.EndWriteFault(Base + 4 * PageBytes);
     table.EndGrow(runs);
-    Expect(runs.size() == 2 && runs[0] == DirtyRange{Base, 3 * PageBytes} && runs[1] == DirtyRange{Base + 5 * PageBytes, 11 * PageBytes}, "a fault next to an open page opens the rest of its 64 KiB chunk");
+    Expect(runs.size() == 2 && runs[0] == DirtyRange{Base, 3 * PageBytes} && runs[1] == DirtyRange{Base + 5 * PageBytes, 11 * PageBytes}, "a fault next to an open page opens the rest of its 64 KiB chunk without hashing it");
     Expect(table.StateOf(Base + 15 * PageBytes) == PageState::CpuDirty && table.StateOf(Base + 16 * PageBytes) == PageState::CpuClean, "the next chunk stays armed");
     fakeHashes()[pageOf(7)] = 0x77;
     std::vector<ProtectionChange> changes;
     const auto ranges = table.ConsumeDirty(changes);
     const auto rearmed = table.TakeRearmedUnproven();
-    Expect(ranges.size() == 1 && ranges[0] == DirtyRange{Base + 3 * PageBytes, 5 * PageBytes}, "the faulted pages and the changed unproven page are reported (merged across the short gap), the unchanged ones are not");
+    Expect(ranges.size() == 1 && ranges[0] == DirtyRange{Base + 3 * PageBytes, 5 * PageBytes}, "the faulted page and the changed unproven page are reported (merged across the short gap), the unchanged ones are not");
     Expect(rearmed.size() == 13 && table.Counts().unprovenUnchanged == 13 && table.Counts().unprovenChanged == 1, "thirteen unproven pages were unchanged and are armed again");
     Expect(table.StateOf(Base) == PageState::CpuClean && table.DirtyPages() == 0, "every page is clean again");
+    Expect(table.BeginWriteFault(Base + 3 * PageBytes), "a page opens again");
+    table.EndWriteFault(Base + 3 * PageBytes);
+    Expect(table.BeginWriteFault(Base + 4 * PageBytes) && table.GrowWriteFault(Base + 4 * PageBytes).empty(), "pages armed again have no stored hash until one is stored, so they do not open with a neighbour");
+    table.EndWriteFault(Base + 4 * PageBytes);
     fakeHashes().clear();
 }
 
 void testImageSourceOpensWhole() {
     PageTable table;
     table.SetHasher(fakeHash);
-    armed(table, 64);
+    hashedAndArmed(table, 64);
     table.OpenWhole(Base + 8 * PageBytes, 40 * PageBytes);
     Expect(table.BeginWriteFault(Base + 20 * PageBytes), "a page of the source opens");
     const auto runs = table.GrowWriteFault(Base + 20 * PageBytes);
@@ -550,19 +590,22 @@ void testImageSourceOpensWhole() {
     Expect(table.Counts().wholeFaults == 1, "the fault is counted as a whole opening");
 }
 
-void testUnreadablePagesDoNotGrow() {
+void testPagesWithoutAStoredHashDoNotGrow() {
     PageTable table;
     table.SetHasher(fakeHash);
     armed(table, 16);
-    unreadablePage() = pageOf(9);
+    for (std::uint64_t index = 0; index < 16; ++index) {
+        if (index != 9) table.StoreHash(pageOf(index), 0);
+    }
     Expect(table.BeginWriteFault(Base + 2 * PageBytes), "a page opens");
     table.EndWriteFault(Base + 2 * PageBytes);
     Expect(table.BeginWriteFault(Base + 3 * PageBytes), "its neighbour opens");
     const auto runs = table.GrowWriteFault(Base + 3 * PageBytes);
     table.EndWriteFault(Base + 3 * PageBytes);
     table.EndGrow(runs);
-    Expect(table.StateOf(Base + 9 * PageBytes) == PageState::CpuClean && table.StateOf(Base + 8 * PageBytes) == PageState::CpuDirty, "a page that cannot be read is not opened without its own fault");
-    unreadablePage() = 0;
+    Expect(table.StateOf(Base + 9 * PageBytes) == PageState::CpuClean && table.StateOf(Base + 8 * PageBytes) == PageState::CpuDirty && table.StateOf(Base + 10 * PageBytes) == PageState::CpuDirty, "a page with no stored hash is not opened without its own fault");
+    table.StoreHash(pageOf(8), 5);
+    Expect(table.StateOf(Base + 8 * PageBytes) == PageState::CpuDirty, "a hash stored for an open page is ignored");
 }
 
 void testBusyPagesAreHashedOncePerFrame() {
@@ -602,9 +645,9 @@ void testBusyPagesAreHashedOncePerFrame() {
 
 int main() {
     testBusyPagesAreHashedOncePerFrame();
-    testAdjacentFaultOpensItsChunk();
+    testFaultOpensItsChunk();
     testImageSourceOpensWhole();
-    testUnreadablePagesDoNotGrow();
+    testPagesWithoutAStoredHashDoNotGrow();
     testLockFreeWriteFaultIsReportedAtTheNextConsume();
     testGpuTakeSeesAnUndrainedFaultAsDirty();
     testLockHolderWaitsForAnOpeningPage();
@@ -622,6 +665,7 @@ int main() {
     testWriteFaultOpensOnePage();
     testGapsMergeOnlyOverCpuPages();
     testBusyPagesStayOpen();
+    testPagesWrittenInThreeOfEightFramesStayOpen();
     testGpuOwnedPagesReclaim();
     testCleanInNeedsEveryPageArmed();
     testCleanInOverLongRanges();

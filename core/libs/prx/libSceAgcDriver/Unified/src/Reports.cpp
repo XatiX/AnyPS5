@@ -140,6 +140,9 @@ std::string memoryLine() {
         owned = ownedLine;
     }
     owned += RouteMemory::WriteAuditLine();
+    owned += "[recode-writes] pages consumed again in a frame they were already consumed in: " + std::to_string(table.sameFrameWrites) + "; first consumes in a frame by how many of the 8 frames before it the page was written in:";
+    for (const auto writes : table.writesByHistory) owned += " " + std::to_string(writes);
+    owned += "\n";
     if (Mirror::WritesEnabled()) {
         const auto written = MemoryCore::Get().Written().Counts();
         char gpuOwnedLine[768];

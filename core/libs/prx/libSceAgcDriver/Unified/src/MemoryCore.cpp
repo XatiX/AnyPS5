@@ -67,6 +67,7 @@ MemoryCore& MemoryCore::Get() {
 
 bool MemoryCore::Install() {
     pages.SetHasher(&MemoryCore::readableHash);
+    pages.SetWindowed(std::getenv("APS5_RECODE_BUSY_WINDOW") != nullptr);
     FaultSites::Install();
 #ifdef _WIN32
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
@@ -144,7 +145,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     if (hashBusy && unlockedHash && pages.BusyHashDue()) {
         for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false));
     }
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
     const PageTable::WriteCheck written = [this, &hashed, &unchanged](std::uint64_t page, bool proven) {
@@ -170,7 +171,21 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
         Events::Shared().Note(range.address, range.size);
     }
-    return narrowShared(std::move(ranges));
+    auto narrowed = narrowShared(std::move(ranges));
+    lock.unlock();
+    storeHashes(changes);
+    return narrowed;
+}
+
+void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
+    if (!growsFaults()) return;
+    for (const auto& change : changes) {
+        if (change.protection != Protection::ReadOnly) continue;
+        for (auto page = change.address / PageBytes; page < (change.address + change.size) / PageBytes; ++page) {
+            std::uint64_t hash = 0;
+            if (readableHash(page, hash)) pages.StoreHash(page, hash);
+        }
+    }
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
@@ -184,7 +199,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
     std::lock_guard hashLock(hashMutex);
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     std::vector<ProtectionChange> changes;
     const PageTable::WriteCheck written = [this](std::uint64_t page, bool proven) { return rehash(page, proven); };
     auto ranges = pages.ConsumeDirtyIn(spans, changes, written);
@@ -193,7 +208,10 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
         Events::Shared().Note(range.address, range.size);
     }
-    return narrowShared(std::move(ranges));
+    auto narrowed = narrowShared(std::move(ranges));
+    lock.unlock();
+    storeHashes(changes);
+    return narrowed;
 }
 
 std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges) {
@@ -258,9 +276,17 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
         const auto grown = growsFaults() ? pages.GrowWriteFault(address) : std::vector<DirtyRange>{};
         bool held = false;
         const auto protectStart = std::chrono::steady_clock::now();
-        protector.Open(page, PageBytes, &held);
+        auto first = page;
+        auto last = page + PageBytes;
+        for (const auto& run : grown) {
+            if (run.address + run.size == first) first = run.address;
+            else if (run.address == last) last = run.address + run.size;
+        }
+        protector.Open(first, last - first, &held);
         pages.EndWriteFault(address);
-        for (const auto& run : grown) protector.Open(run.address, run.size);
+        for (const auto& run : grown) {
+            if (run.address < first || run.address >= last) protector.Open(run.address, run.size);
+        }
         pages.EndGrow(grown);
         faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);
         writesOpened.fetch_add(1, std::memory_order_relaxed);

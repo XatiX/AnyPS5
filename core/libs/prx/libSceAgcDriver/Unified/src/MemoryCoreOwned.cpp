@@ -28,6 +28,16 @@ bool chainsLandings() {
     return chains;
 }
 
+thread_local volatile bool opensOwnedReads = false;
+
+}
+
+MemoryCore::OpensOwnedReads::OpensOwnedReads() : previous(opensOwnedReads) {
+    opensOwnedReads = true;
+}
+
+MemoryCore::OpensOwnedReads::~OpensOwnedReads() {
+    opensOwnedReads = previous;
 }
 
 MemoryCore::~MemoryCore() {
@@ -345,8 +355,9 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         if (seenSites.size() < 400u && seenSites.emplace(site, page).second) std::fprintf(stderr, "[recode-owned-fault] %s at 0x%llx from %s\n", write ? "write" : "read", static_cast<unsigned long long>(address), FaultSites::Describe(site).c_str());
     }
     if (current->ImagePage(page)) (write ? imageWriteFaults : imageFaults).fetch_add(1, std::memory_order_relaxed);
-    if (current->Bypass() || std::this_thread::get_id() == resolverThread) {
-        if (std::this_thread::get_id() != resolverThread && written.Pending(page, PageBytes) <= current->Completed()) {
+    const bool opens = opensOwnedReads;
+    if (opens || current->Bypass() || std::this_thread::get_id() == resolverThread) {
+        if (!opens && std::this_thread::get_id() != resolverThread && written.Pending(page, PageBytes) <= current->Completed()) {
             bypassLanded.fetch_add(1, std::memory_order_relaxed);
             return resolvePage(page, write);
         }
