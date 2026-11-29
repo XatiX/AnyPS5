@@ -62,10 +62,13 @@ void MemoryCore::SetHost(MemoryHost* next) {
 GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty) {
     GpuWriteMark mark;
     if (size == 0) return mark;
+    static const bool keepsEarlierWrites = std::getenv("APS5_RECODE_UPLOAD_OVER_GPU_WRITES") == nullptr;
+    const auto earlier = keepsEarlierWrites ? written.In(address, size) : std::vector<WrittenRange>{};
     mark.sequence = written.Note(address, size, serial);
     auto* current = host.load(std::memory_order_acquire);
     if (current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr) {
         takeViewed(mark, address, size, takeDirty);
+        dropEarlierWrites(mark, earlier);
         return mark;
     }
     const auto viewed = current != nullptr ? current->ViewedPieces(address, size) : std::vector<DirtyRange>{};
@@ -77,7 +80,30 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
     }
     if (cursor < address + size) leaveUnviewed(mark, cursor, address + size - cursor, current);
     if (!viewed.empty()) pieceWrites.fetch_add(1, std::memory_order_relaxed);
+    dropEarlierWrites(mark, earlier);
     return mark;
+}
+
+void MemoryCore::dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier) {
+    if (earlier.empty() || mark.upload.empty()) return;
+    std::vector<DirtyRange> kept;
+    for (const auto& range : mark.upload) {
+        auto cursor = range.address;
+        const auto end = range.address + range.size;
+        while (cursor < end) {
+            const auto next = std::min(end, pageOf(cursor) + PageBytes);
+            const bool gpuNewer = std::any_of(earlier.begin(), earlier.end(), [&](const WrittenRange& write) { return write.begin < next && cursor < write.end; });
+            if (gpuNewer) {
+                keptGpuPages.fetch_add(1, std::memory_order_relaxed);
+            } else if (!kept.empty() && kept.back().address + kept.back().size == cursor) {
+                kept.back().size += next - cursor;
+            } else {
+                kept.push_back({cursor, next - cursor});
+            }
+            cursor = next;
+        }
+    }
+    mark.upload = std::move(kept);
 }
 
 void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty) {
