@@ -1232,12 +1232,6 @@ struct DrawInput {
 
 enum class InputSource : std::uint8_t { Imported, Resident, Written, GpuWritten, Pending, Mirrored, Aliased };
 
-std::optional<DrawInput> importedInput(const Context& context, std::uint64_t address, std::uint64_t bytes) {
-    const auto* import = Graphics::HostImportFor(context, address, static_cast<std::size_t>(bytes));
-    if (import == nullptr) return std::nullopt;
-    return DrawInput{import->buffer, Graphics::HostImportOffset(*import, address)};
-}
-
 bool mirrorMode() {
     return Mirror::WritesEnabled();
 }
@@ -1282,7 +1276,7 @@ std::atomic<std::uint64_t>& inputConsumes() {
 
 std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source) {
     source = InputSource::Imported;
-    if (!mirrorMode()) return importedInput(context, address, bytes);
+    if (!mirrorMode()) return std::nullopt;
     if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes))) {
         source = InputSource::Aliased;
         return std::nullopt;
@@ -1768,10 +1762,6 @@ public:
             if (const auto span = residency.Translate(use.address, use.size)) {
                 source = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle));
                 offset = span->offset;
-            } else if (const auto* import = Graphics::HostImportFor(context, use.address, static_cast<std::size_t>(use.size)); import != nullptr) {
-                source = import->buffer;
-                offset = Graphics::HostImportOffset(*import, use.address);
-                where = "import";
             }
             if (source == VK_NULL_HANDLE) continue;
             auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(use.size), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -1797,10 +1787,8 @@ public:
             recorder.Keep(buffer);
             recorder.OnComplete([buffer, codeAddress, address, where] { printOutput(codeAddress, where, address, buffer->Bytes()); });
         };
-        const auto* import = Graphics::HostImportFor(context, address, static_cast<std::size_t>(bytes));
-        read(used, usedOffset, ring != nullptr && used == ring->Handle() ? "arguments-used-snapshot" : import != nullptr && used == import->buffer ? "arguments-used-import" : "arguments-used-residency");
+        read(used, usedOffset, ring != nullptr && used == ring->Handle() ? "arguments-used-snapshot" : "arguments-used-residency");
         if (const auto span = residency.Translate(address, bytes)) read(reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), span->offset, "arguments-in-residency");
-        if (import != nullptr) read(import->buffer, Graphics::HostImportOffset(*import, address), "arguments-in-import");
     }
 
     void traceSmallReads(const Resolve::ResolvedDraw& work) {
@@ -3985,16 +3973,8 @@ private:
                 return false;
             }
         }
-        const auto* import = Graphics::HostImportFor(context, address, bytes);
-        if (import == nullptr) {
-            reason = "indirect arguments not imported";
-            return false;
-        }
-        recorder.NotePendingRead(address, bytes, Graphics::Recorder::ReadKind::Indirect);
-        buffer = import->buffer;
-        offset = Graphics::HostImportOffset(*import, address);
-        device = import->address != 0u ? import->address + (address - import->base) : 0u;
-        return true;
+        reason = "indirect arguments not in the mirror";
+        return false;
     }
 
     bool recordBound(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::span<const std::shared_ptr<Graphics::StorageTexture>> written, std::string& reason) {
@@ -4753,12 +4733,12 @@ private:
                         }
                         if (gpuPending(address, size)) return std::nullopt;
                     }
-                    return importedInput(context, address, size);
+                    return std::nullopt;
                 };
                 bool argumentsMirrored = false;
                 const auto argumentInput = readInput(args.arguments, bytes, argumentsMirrored);
                 if (!argumentInput) {
-                    reason = "indirect arguments neither in the mirror nor imported";
+                    reason = "indirect arguments not in the mirror";
                     return false;
                 }
                 if (args.countIndirect) {
