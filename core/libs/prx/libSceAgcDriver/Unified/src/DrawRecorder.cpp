@@ -250,8 +250,13 @@ void watchOpenBatches() {
         const char* value = std::getenv("APS5_RECODE_HANG_EXIT");
         return value != nullptr ? std::strtoll(value, nullptr, 10) : 0ll;
     }();
+    static const long long showAfter = [] {
+        const char* value = std::getenv("APS5_RECODE_HANG_PROGRAMS");
+        const auto seconds = value != nullptr ? std::strtoll(value, nullptr, 10) : 0ll;
+        return seconds > 0 ? seconds : 5ll;
+    }();
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         auto& programs = batchPrograms();
         std::lock_guard lock(programs.mutex);
         const auto now = std::chrono::steady_clock::now();
@@ -261,7 +266,7 @@ void watchOpenBatches() {
             std::_Exit(3);
         }
         for (auto& [serial, batch] : programs.open) {
-            if (batch.shown || now - batch.opened < std::chrono::seconds(5)) continue;
+            if (batch.shown || now - batch.opened < std::chrono::seconds(showAfter)) continue;
             batch.shown = true;
             std::string list;
             for (const auto& work : batch.work) {
