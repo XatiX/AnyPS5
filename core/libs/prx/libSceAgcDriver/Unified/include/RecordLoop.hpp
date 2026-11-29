@@ -38,6 +38,7 @@ void NoteRefreshedSegment(std::uint32_t queue, std::uint64_t submission, std::si
 void Ensure(std::uint32_t queue);
 [[nodiscard]] bool Passed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset);
 bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::chrono::milliseconds limit);
+bool WaitCaughtUp(std::chrono::milliseconds limit);
 [[nodiscard]] LoopCounts Counts();
 [[nodiscard]] std::string Line();
 void PrintRecentWaits();

@@ -410,10 +410,15 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
             static std::mutex mutex;
             static std::vector<std::string> seen;
             std::string line(text);
+            for (const auto& blend : state.blends) {
+                char part[96];
+                std::snprintf(part, sizeof(part), "; blend %u colour %d %d op %d alpha %d %d op %d mask %x", blend.blendEnable, static_cast<int>(blend.srcColorBlendFactor), static_cast<int>(blend.dstColorBlendFactor), static_cast<int>(blend.colorBlendOp), static_cast<int>(blend.srcAlphaBlendFactor), static_cast<int>(blend.dstAlphaBlendFactor), static_cast<int>(blend.alphaBlendOp), static_cast<unsigned>(blend.colorWriteMask));
+                line += part;
+            }
             std::lock_guard lock(mutex);
             if (seen.size() < 120u && std::ranges::find(seen, line) == seen.end()) {
                 seen.push_back(line);
-                std::fprintf(stderr, "%s\n", text);
+                std::fprintf(stderr, "%s\n", line.c_str());
             }
         }
     }
