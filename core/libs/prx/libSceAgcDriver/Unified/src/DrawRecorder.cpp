@@ -919,6 +919,52 @@ void printArgumentCensus() {
 }
 std::atomic<std::uint64_t> flipsPresentedFromRecords{0};
 
+bool tracesFlips() {
+    static const bool traces = std::getenv("APS5_RECODE_TRACE_FLIPS") != nullptr;
+    return traces;
+}
+
+struct FlipTrace {
+    std::mutex mutex;
+    std::set<std::uint64_t> displays;
+    std::map<std::uint64_t, std::pair<const void*, std::string>> drawn;
+    std::uint32_t lines = 0;
+};
+
+FlipTrace& flipTrace() {
+    static FlipTrace trace;
+    return trace;
+}
+
+void noteFlipTraceDraw(const void* record, std::uint64_t address, std::uint64_t program, std::uint32_t queue, std::uint64_t submission) {
+    if (!tracesFlips()) return;
+    auto& trace = flipTrace();
+    std::lock_guard lock(trace.mutex);
+    if (!trace.displays.contains(address)) return;
+    auto& [last, programs] = trace.drawn[address];
+    if (last != record) {
+        char text[48];
+        std::snprintf(text, sizeof(text), " [record %p]", record);
+        programs += text;
+        last = record;
+    }
+    char text[48];
+    std::snprintf(text, sizeof(text), " %08llx@%x/%llu", static_cast<unsigned long long>(program >> 32u), queue, static_cast<unsigned long long>(submission));
+    if (programs.size() < 600u) programs += text;
+}
+
+void noteFlipTracePresent(const void* record, std::uint64_t address) {
+    if (!tracesFlips()) return;
+    auto& trace = flipTrace();
+    std::lock_guard lock(trace.mutex);
+    trace.displays.insert(address);
+    auto& [last, programs] = trace.drawn[address];
+    static const auto started = std::chrono::steady_clock::now();
+    if (trace.lines++ < 3000u) std::fprintf(stderr, "[recode-flip-trace] %.3f s 0x%llx record %p%s drew:%s\n", static_cast<double>(elapsed(started)) / 1e9, static_cast<unsigned long long>(address), record, last != nullptr && last != record ? " (other record than the draws)" : "", programs.empty() ? " nothing" : programs.c_str());
+    programs.clear();
+    last = record;
+}
+
 struct BatchLandings {
     std::atomic<std::uint64_t> pending{0};
     std::atomic<std::uint64_t> scheduled{0};
@@ -4727,6 +4773,7 @@ private:
                         const auto resource = Graphics::SurfaceForTarget(color);
                         std::fprintf(stderr, "[recode-target] program %016llx color 0x%llx %ux%u mip %u tail %u slice %u extent %ux%u -> record 0x%llx+0x%llx %ux%u mips %u dimension %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(draw.stages.back().program.codeAddress)), static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, color.mip, color.mipTail ? 1u : 0u, color.arraySlice, color.extent.width, color.extent.height, static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.dimension);
                     }
+                    if (record != nullptr && !draw.stages.empty()) noteFlipTraceDraw(record.get(), record->key.address, Downgrades::ProgramHash(draw.stages.back().program.codeAddress), draw.operation.queue, draw.operation.submission);
                     if (record == nullptr) break;
                     recordViews.push_back(view);
                     targetRecords.push_back(std::move(record));
@@ -5846,8 +5893,10 @@ std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t 
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan == nullptr || vulkan->Compressed() || vulkan->Geometry().mips.size() > 1u || vulkan->Geometry().imageLayers > 1u) continue;
         if (flipsPresentedFromRecords.fetch_add(1, std::memory_order_relaxed) < 6u && Downgrades::Active()) std::fprintf(stderr, "[recode-flip] presented from record 0x%llx+0x%llx %ux%u format %u at %.2f s\n", static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.format, static_cast<double>(elapsed(processStart())) / 1e9);
+        noteFlipTracePresent(record.get(), address);
         return DisplaySource{vulkan->Image(), vulkan->Format(), vulkan->Resource(), record};
     }
+    if (tracesFlips()) noteFlipTracePresent(nullptr, address);
     return std::nullopt;
 }
 

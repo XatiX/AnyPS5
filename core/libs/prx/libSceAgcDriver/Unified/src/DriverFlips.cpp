@@ -5,6 +5,8 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 
@@ -41,6 +43,8 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
                 });
             }, false);
         }
+        static const bool traces = std::getenv("APS5_RECODE_TRACE_FLIPS") != nullptr;
+        if (traces) std::fprintf(stderr, "[recode-flip-hand] queue 0x%x submission %llu flip %zu %s\n", queueId, static_cast<unsigned long long>(serial), cursor, queued ? "queued behind recorded work" : "released at once");
         if (queued) return;
         Unified::Releases::NoteDirect();
         flip->GpuReady(frame);
