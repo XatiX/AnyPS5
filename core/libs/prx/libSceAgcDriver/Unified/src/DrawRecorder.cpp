@@ -593,6 +593,12 @@ struct Totals {
     std::uint64_t writeBackBytes = 0;
     std::uint64_t writeBackRefusals = 0;
     std::uint64_t shapesHandedOver = 0;
+    std::uint64_t shapesReplaced = 0;
+    std::uint64_t shapesKeptForLayers = 0;
+    std::uint64_t shapesKeptCpuContent = 0;
+    std::uint64_t shapesKeptChanged = 0;
+    std::uint64_t shapesReadFirst = 0;
+    std::uint64_t recordsStartedCleared = 0;
     std::uint64_t layerTargets = 0;
     std::uint64_t depthRecordDraws = 0;
     std::uint64_t writeBacksUnserved = 0;
@@ -1117,6 +1123,11 @@ bool seedsStorageRecords() {
         return value == nullptr || std::string_view(value) != "0";
     }();
     return seeds;
+}
+
+bool handsOverThroughMemory() {
+    static const bool through = std::getenv("APS5_RECODE_HANDOVERS_THROUGH_MEMORY") != nullptr;
+    return through;
 }
 
 bool zeroesNewChains() {
@@ -1898,6 +1909,7 @@ public:
             line += "; HTILE checks finished: every tile cleared " + std::to_string(outcomes.cleared) + ", no tile cleared " + std::to_string(outcomes.untouched) + ", tiles disagree (not applied) " + std::to_string(outcomes.mixed);
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
+        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed since the GPU write, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
         line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them, " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed));
         {
@@ -3692,6 +3704,14 @@ private:
         totals.zeroedChains++;
     }
 
+    void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
+        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
+        if (vulkan == nullptr || vulkan->Initialized() || vulkan->Compressed() || record.state == Images::State::Ready) return;
+        clearRecord(context, recorder, *vulkan, VkClearColorValue{});
+        table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
+        totals.recordsStartedCleared++;
+    }
+
     void poisonRecord(const Context& context, Images::Surface* record) {
         const auto value = poisonValue();
         if (!value.has_value() || record == nullptr || context.recorder == nullptr) return;
@@ -4999,10 +5019,12 @@ private:
             if ((ownedKey->surface.mips > 1u || color.mipTail) && (!recordsMipChains() || ownedKey->surface.width < mipChainMinWidth())) return refuse("target with a mip chain");
             std::uint32_t containingLayer = 0;
             Absorbed absorbed;
-            auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed);
+            bool replaced = false;
+            auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed, &replaced);
             if (owned == nullptr && ownedWhy.empty()) {
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy);
                 poisonRecord(context, adopted.get());
+                if (replaced && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted);
                 if (adopted != nullptr && (ownedKey->surface.mips > 1u || zeroesAllNewTargets()) && zeroesNewChains() && context.recorder != nullptr) zeroRecord(context, *context.recorder, *table, *adopted);
                 owned = table->Seed(adopted);
                 absorbLayers(context, *table, owned, absorbed);
@@ -5098,7 +5120,29 @@ private:
         if (copied) markRecordWritten(*context.recorder, table, *record);
     }
 
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr) {
+    bool replacesWrittenShapes(Images::SurfaceTable& table, const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
+        bool any = false;
+        for (const auto& record : overlapping) {
+            if (!record->seeded || record->retired) continue;
+            std::uint32_t first = 0;
+            if (layerRunIn(*record, key, first)) {
+                totals.shapesKeptForLayers++;
+                return false;
+            }
+            if (!record->gpuNewer) {
+                totals.shapesKeptCpuContent++;
+                return false;
+            }
+            if (table.ChangedSinceWrite(*record)) {
+                totals.shapesKeptChanged++;
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr) {
         const auto overlapping = table.Overlapping(key.address, key.bytes);
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
@@ -5115,6 +5159,16 @@ private:
                 totals.layerTargets++;
                 return containing;
             }
+        }
+        if (replaced == nullptr) totals.shapesReadFirst++;
+        if (replaced != nullptr && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
+            for (const auto& record : overlapping) {
+                if (!record->seeded || record->retired) continue;
+                table.Retire(record);
+                totals.shapesReplaced++;
+            }
+            *replaced = true;
+            return nullptr;
         }
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired) continue;
@@ -5213,11 +5267,13 @@ private:
         }
         std::uint32_t layer = 0;
         Absorbed absorbed;
-        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed);
+        bool replaced = false;
+        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
         if (record == nullptr && why.empty()) {
             layer = 0;
             record = table->Create(surface, request.words, why);
             poisonRecord(context, record.get());
+            if (replaced && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
             record = table->Seed(record);
             if (record != nullptr) {
                 if (seedsStorageRecords() && context.recorder != nullptr) {
