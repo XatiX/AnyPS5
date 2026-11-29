@@ -33,7 +33,10 @@ public:
     Front(const Front&) = delete;
     Front& operator=(const Front&) = delete;
 
-    void Push(std::shared_ptr<const DriverDetail::Submission> submission);
+    using Prepare = std::function<void(bool frameEnd)>;
+
+    void Push(std::shared_ptr<const DriverDetail::Submission> submission, bool prepared = false, bool frameEnd = false);
+    void SetPrepare(Prepare next) { prepare = std::move(next); }
     void NoteSuspend() { graphicsReset.store(true, std::memory_order_relaxed); }
     void Flush();
     [[nodiscard]] std::vector<LaneTotals> Totals(bool flush = true);
@@ -49,9 +52,12 @@ private:
     struct Input {
         std::shared_ptr<const DriverDetail::Submission> submission;
         bool reset = false;
+        bool prepared = false;
+        bool frameEnd = false;
     };
 
     Consumer consumer;
+    Prepare prepare;
     std::atomic<bool> graphicsReset{false};
     bool resolve;
     UseSink uses;

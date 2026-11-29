@@ -52,6 +52,7 @@ ShaderRecompiler::ImageTableElement Element(std::uint32_t word, ShaderRecompiler
     ShaderRecompiler::ImageTableElement element;
     element.words[0] = word;
     element.words[1] = 1u;
+    element.words[3] = 0xa0000000u;
     element.kind = kind;
     return element;
 }

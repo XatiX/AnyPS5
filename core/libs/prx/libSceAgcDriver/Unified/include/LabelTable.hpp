@@ -6,10 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 namespace AgcDriver::Unified::Labels {
 
@@ -35,9 +37,22 @@ public:
     [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }
     void Clear();
 
+    static constexpr std::size_t BlockFromBytes = 64;
+
 private:
+    struct Block {
+        std::uint64_t stamp = 0;
+        std::uint32_t queue = ~0u;
+        std::vector<std::byte> bytes;
+    };
+
+    std::vector<Entry> storesOf(std::uint64_t address) const;
+    Entry latestOf(std::uint64_t address) const;
+
     mutable std::mutex mutex;
     std::unordered_map<std::uint64_t, std::array<Entry, History>> words;
+    std::map<std::uint64_t, Block> blocks;
+    std::uint64_t widest = 0;
     std::atomic<std::uint64_t> serial{0};
 };
 

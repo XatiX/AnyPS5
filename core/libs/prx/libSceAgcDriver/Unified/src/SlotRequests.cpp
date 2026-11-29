@@ -94,7 +94,7 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
                 return false;
             }
             const auto& descriptor = snapshot.images[resource].dwords;
-            if (descriptor[0] == 0u && (descriptor[1] & 0xffu) == 0u) {
+            if (NullImageWords(descriptor)) {
                 ++statistics.inactiveImages;
                 request.flags = RequestFlag::Inactive;
                 requests.push_back(request);

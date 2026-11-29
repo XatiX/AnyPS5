@@ -40,6 +40,7 @@ void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t o
         bucket.owner.store(owner, std::memory_order_relaxed);
     }
     bucket.epoch.store(epoch, std::memory_order_relaxed);
+    if (owner == 0) bucket.epochWithoutOwner.store(epoch, std::memory_order_relaxed);
     bucket.version.fetch_add(1, std::memory_order_release);
 }
 
@@ -142,6 +143,18 @@ std::uintptr_t ChangeLog::ChangedOwner(std::uint64_t address, std::uint64_t byte
         if (latest.epoch > stamp) return latest.owner;
     }
     return 0;
+}
+
+bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
+    if (bytes == 0) return false;
+    const auto first = address / BucketBytes;
+    const auto last = (address + bytes - 1) / BucketBytes;
+    if (last - first + 1 >= BucketCount) return true;
+    for (auto index = first; index <= last; ++index) {
+        if (blocks[blockOf(index)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) return true;
+        if (buckets[bucketOf(index * BucketBytes)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) return true;
+    }
+    return false;
 }
 
 bool ChangeLog::RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const {

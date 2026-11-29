@@ -49,6 +49,7 @@ struct PageTableCounts {
     std::uint64_t rangedBusy = 0;
     std::uint64_t rearmed = 0;
     std::uint64_t unchangedBusy = 0;
+    std::uint64_t busyLeftForFrame = 0;
     std::uint64_t gpuOwnedPages = 0;
     std::uint64_t gpuWrittenPages = 0;
     std::uint64_t adjacentFaults = 0;
@@ -58,6 +59,8 @@ struct PageTableCounts {
     std::uint64_t wholeFaults = 0;
     std::uint64_t unprovenUnchanged = 0;
     std::uint64_t unprovenChanged = 0;
+    std::uint64_t sameFrameWrites = 0;
+    std::array<std::uint64_t, 9> writesByHistory{};
 };
 
 struct UnprovenPage {
@@ -78,6 +81,7 @@ public:
     static constexpr std::uint8_t BusyAfterWrites = 3;
     static constexpr std::uint8_t BusyConsumes = 64;
     static constexpr std::uint32_t QuietEpochs = 2;
+    static constexpr std::uint32_t HistoryFrames = 8;
 
     std::vector<ProtectionChange> Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);
@@ -85,6 +89,7 @@ public:
     std::vector<ProtectionChange> Unregister(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<std::uint64_t> BusyPages() const;
+    [[nodiscard]] bool BusyHashDue() const;
     bool HandleWrite(std::uint64_t address, std::vector<ProtectionChange>& changes);
     using WriteCheck = std::function<bool(std::uint64_t page, bool proven)>;
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
@@ -109,7 +114,9 @@ public:
     void EndWriteFault(std::uint64_t address);
     using Hasher = bool (*)(std::uint64_t page, std::uint64_t& hash);
     void SetHasher(Hasher next) { hasher = next; }
+    void SetWindowed(bool next) { windowed = next; }
     [[nodiscard]] std::vector<DirtyRange> GrowWriteFault(std::uint64_t address);
+    void StoreHash(std::uint64_t page, std::uint64_t hash);
     void EndGrow(std::span<const DirtyRange> runs);
     void OpenWhole(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::vector<UnprovenPage> TakeRearmedUnproven();
@@ -128,8 +135,10 @@ private:
         std::atomic<bool> hasFaults{false};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unproven{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> whole{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> hashed{};
         std::array<std::uint64_t, RegionPages> openHash{};
         std::array<std::uint8_t, RegionPages> streak{};
+        std::array<std::uint8_t, RegionPages> history{};
         std::array<std::uint32_t, RegionPages> busyUntil{};
         std::array<std::uint32_t, RegionPages> lastConsume{};
         std::array<std::uint64_t, RegionPages / 64> listed{};
@@ -141,6 +150,7 @@ private:
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::uint32_t unreportedPages = 0;
+        std::uint32_t gpuWrittenPages = 0;
     };
 
     struct Leaf {
@@ -153,6 +163,8 @@ private:
     PageState setState(std::uint64_t page, PageState next);
     void account(Region& region, std::size_t slot, PageState state, PageState next);
     void settle(Region& region, std::uint64_t page, bool listed);
+    std::uint8_t noteWritten(Region& region, std::size_t slot, std::uint32_t epoch);
+    static void forget(Region& region, std::size_t slot);
     void drainFaults();
     void list(std::uint64_t page);
     void unlist(std::uint64_t page);
@@ -175,7 +187,10 @@ private:
     std::vector<std::uint64_t> dirty;
     std::uint32_t consumeEpoch = 0;
     std::uint32_t frameEpoch = 0;
+    std::uint32_t busyHashedEpoch = 0;
+    bool busyHashedOnce = false;
     bool framePaced = false;
+    bool windowed = false;
     PageTableCounts counts;
 };
 

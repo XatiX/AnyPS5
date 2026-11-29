@@ -2,6 +2,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/DriverMemory.hpp"
@@ -3275,6 +3276,7 @@ std::shared_ptr<const ShaderRegistry> Driver::RegisteredShaders() {
 
 void Driver::RegisterShader(const Shader* shader) {
     BindTitleThread();
+    StartThreadsSampler();
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.Register");
     ShaderPreparationTransaction transaction;

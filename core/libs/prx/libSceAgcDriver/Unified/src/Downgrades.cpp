@@ -81,6 +81,37 @@ void reportWhenDue() {
     Report();
 }
 
+struct WorkTally {
+    std::uint64_t draws = 0;
+    std::uint64_t indirect = 0;
+    std::uint64_t empty = 0;
+    std::uint64_t elements = 0;
+};
+
+struct WorkCensus {
+    std::mutex mutex;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, WorkTally> pairs;
+    std::atomic<std::uint64_t> frames{0};
+};
+
+WorkCensus& workCensus() {
+    static auto* value = new WorkCensus;
+    return *value;
+}
+
+bool workCensusOn() {
+    static const bool on = settings().active && std::getenv("APS5_RECODE_WORK_CENSUS") != nullptr;
+    return on;
+}
+
+void printWorkCensus(long long seconds) {
+    if (!workCensusOn()) return;
+    auto& census = workCensus();
+    std::lock_guard lock(census.mutex);
+    std::fprintf(stderr, "[recode-work] census at %lld s: %zu program pairs, %llu frames\n", seconds, census.pairs.size(), static_cast<unsigned long long>(census.frames.load(std::memory_order_relaxed)));
+    for (const auto& [pair, tally] : census.pairs) std::fprintf(stderr, "[recode-work] %016llx/%016llx draws %llu indirect %llu empty %llu elements %llu\n", static_cast<unsigned long long>(pair.first), static_cast<unsigned long long>(pair.second), static_cast<unsigned long long>(tally.draws), static_cast<unsigned long long>(tally.indirect), static_cast<unsigned long long>(tally.empty), static_cast<unsigned long long>(tally.elements));
+}
+
 }
 
 std::string_view KindName(Kind kind) {
@@ -105,6 +136,7 @@ std::string_view KindName(Kind kind) {
         case Kind::UpstreamDepth: return "upstream-depth";
         case Kind::SampledStaleRecord: return "sampled-stale-record";
         case Kind::DepthSeedRefused: return "depth-seed-refused";
+        case Kind::IndirectCountRefused: return "indirect-count-refused";
         case Kind::MetadataClearRefused: return "metadata-clear-refused";
         case Kind::HtileClearRefused: return "htile-clear-refused";
         case Kind::ExistingPacket: return "existing-packet";
@@ -126,6 +158,7 @@ Severity SeverityOf(Kind kind) {
         case Kind::SamplerMode:
         case Kind::SampledStaleRecord:
         case Kind::DepthSeedRefused:
+        case Kind::IndirectCountRefused:
         case Kind::MetadataClearRefused:
         case Kind::HtileClearRefused: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;
@@ -356,6 +389,26 @@ void NoteBuild(std::uint64_t codeAddress, std::uint64_t nanoseconds, std::uint64
 void NoteGroups(std::uint64_t codeAddress, std::uint64_t groups) {
     if (!Active()) return;
     ledger().NoteGroups(ProgramHash(codeAddress), groups);
+}
+
+void NoteDrawWork(std::uint64_t firstCode, std::uint64_t lastCode, std::uint64_t elements, bool indirect) {
+    if (!workCensusOn()) return;
+    const auto key = std::make_pair(ProgramHash(firstCode), ProgramHash(lastCode));
+    {
+        auto& census = workCensus();
+        std::lock_guard lock(census.mutex);
+        auto& tally = census.pairs[key];
+        tally.draws++;
+        if (indirect) tally.indirect++;
+        else if (elements == 0u) tally.empty++;
+        else tally.elements += elements;
+    }
+    reportWhenDue();
+}
+
+void NoteFrame() {
+    if (!workCensusOn()) return;
+    workCensus().frames.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteHashed(std::uint64_t hash, Kind kind, std::uint32_t binding, std::string_view detail) {
@@ -651,6 +704,7 @@ void Report() {
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started()).count();
     std::fprintf(stderr, "[recode-downgrades] table at %lld s: %zu programs with downgrades\n", static_cast<long long>(seconds), lines.size());
     for (const auto& line : lines) std::fprintf(stderr, "[recode-downgrades] %s\n", line.c_str());
+    printWorkCensus(static_cast<long long>(seconds));
     const auto compiled = ledger().CompileRows(SIZE_MAX);
     std::uint64_t compileTotal = 0;
     std::uint64_t compileCount = 0;

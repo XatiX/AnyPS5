@@ -80,9 +80,38 @@ void testLatestReturnsOnlyTheNewestStore() {
     Expect(latestWide.has_value() && latestWide->stamp == wideStamp && latestWide->queue == 1u && latestWide->value == 0x0000001200000034ull, "latest combines both words of the newest 8-byte store");
 }
 
+void testLargeStoresAreFoundByWord() {
+    LabelTable table;
+    std::array<std::uint32_t, 64> dump{};
+    for (std::size_t index = 0; index < dump.size(); ++index) dump[index] = 0x100u + static_cast<std::uint32_t>(index);
+    const auto dumpStamp = table.Note(0x7000, std::as_bytes(std::span(dump)), 2);
+    const auto inside = table.Latest(0x7000 + 40 * 4, 4);
+    Expect(inside.has_value() && inside->stamp == dumpStamp && inside->queue == 2u && inside->value == 0x128u, "a word inside a large store is its latest store");
+    const auto pair = table.Latest(0x7000 + 62 * 4, 8);
+    Expect(pair.has_value() && pair->value == 0x0000013f0000013eull, "the last two words of a large store join");
+    Expect(!table.Latest(0x7000 + 64 * 4, 4).has_value() && !table.Latest(0x7000 + 63 * 4, 8).has_value() && !table.Latest(0x7000 + 2, 4).has_value(), "words past the store or off its grid are not found");
+    const auto one = bytesOf(1u);
+    const auto labelStamp = table.Note(0x7000 + 40 * 4, std::span(one).first(4), 0);
+    const auto newer = table.Latest(0x7000 + 40 * 4, 4);
+    Expect(newer.has_value() && newer->stamp == labelStamp && newer->value == 1u, "a later label over a large store's word wins");
+    const auto older = table.IssuedAfter(0x7000 + 40 * 4, 4, 0, [](std::uint64_t seen) { return seen == 0x128u; });
+    Expect(older.has_value() && older->stamp == dumpStamp, "the large store stays in the word's history");
+    Expect(!table.Latest(0x7000 + 40 * 4, 8).has_value(), "a label and a large store do not join into one 8-byte value");
+    std::array<std::uint32_t, 32> second{};
+    second.fill(0x777u);
+    const auto secondStamp = table.Note(0x7000 + 32 * 4, std::as_bytes(std::span(second)), 1);
+    const auto overlapped = table.Latest(0x7000 + 40 * 4, 4);
+    Expect(overlapped.has_value() && overlapped->stamp == secondStamp && overlapped->value == 0x777u, "a later large store over the word wins");
+    const auto before = table.Latest(0x7000 + 8 * 4, 4);
+    Expect(before.has_value() && before->stamp == dumpStamp && before->value == 0x108u, "words outside the later store keep the earlier one");
+    table.Clear();
+    Expect(!table.Latest(0x7000, 4).has_value(), "a cleared table has no stores");
+}
+
 }
 
 int main() {
+    testLargeStoresAreFoundByWord();
     testIssuedAfterFindsALaterStore();
     testCompareSelectsTheMatchingStore();
     testEightByteLabelsJoinBothWords();

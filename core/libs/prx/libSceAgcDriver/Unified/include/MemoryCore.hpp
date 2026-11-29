@@ -96,6 +96,17 @@ public:
 
     static MemoryCore& Get();
 
+    class OpensOwnedReads {
+    public:
+        OpensOwnedReads();
+        ~OpensOwnedReads();
+        OpensOwnedReads(const OpensOwnedReads&) = delete;
+        OpensOwnedReads& operator=(const OpensOwnedReads&) = delete;
+
+    private:
+        bool previous;
+    };
+
     MemoryCore() = default;
     ~MemoryCore();
     MemoryCore(const MemoryCore&) = delete;
@@ -157,6 +168,7 @@ private:
 
     static std::uint64_t PageHash(std::uint64_t page);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
+    void storeHashes(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     bool resolveOwnedFault(std::uint64_t address, bool write);

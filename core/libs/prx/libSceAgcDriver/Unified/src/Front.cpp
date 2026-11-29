@@ -73,10 +73,10 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
     return *lane;
 }
 
-void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission) {
+void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, bool prepared, bool frameEnd) {
     Lane& lane = laneFor(submission->queue);
     const bool reset = submission->queue == 0 && graphicsReset.exchange(false, std::memory_order_relaxed);
-    Input item{std::move(submission), reset};
+    Input item{std::move(submission), reset, prepared, frameEnd};
     while (!lane.input.TryPush(item)) std::this_thread::yield();
     lane.pushed.fetch_add(1, std::memory_order_release);
     lane.wake.fetch_add(1, std::memory_order_release);
@@ -95,6 +95,7 @@ void Front::run(Lane& lane) {
         }
         const auto start = std::chrono::steady_clock::now();
         if (next->reset) lane.state.ResetQueueState();
+        if (next->prepared && prepare) prepare(next->frameEnd);
         lane.state.Hold(next->submission);
         DecodeSubmission(*next->submission, lane.state, sink);
         Operation end{};

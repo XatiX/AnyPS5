@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <sys/mman.h>
 #endif
@@ -70,6 +71,13 @@ bool Protector::NeverArmed(std::uint64_t address) const {
 
 bool Protector::Readable(std::uint64_t address) {
 #ifdef _WIN32
+    PSAPI_WORKING_SET_EX_INFORMATION resident{};
+    resident.VirtualAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(pageDown(address)));
+    if (K32QueryWorkingSetEx(GetCurrentProcess(), &resident, sizeof(resident)) != 0 && resident.VirtualAttributes.Valid != 0) {
+        const auto protection = static_cast<DWORD>(resident.VirtualAttributes.Win32Protection);
+        const auto held = protection & 0xffu;
+        return (protection & PAGE_GUARD) == 0 && held != PAGE_NOACCESS && held != 0;
+    }
     MEMORY_BASIC_INFORMATION memory{};
     if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
     const auto access = memory.Protect & 0xffu;

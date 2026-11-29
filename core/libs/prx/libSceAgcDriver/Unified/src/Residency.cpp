@@ -15,6 +15,8 @@ std::uint64_t segmentBase(std::uint64_t address) {
     return MirrorSegmentBase(address);
 }
 
+std::atomic<std::uint64_t> unbinds{0};
+
 constexpr std::uint64_t chunkBase(std::uint64_t address) {
     return address & ~(ChunkBytes - 1);
 }
@@ -146,12 +148,17 @@ void Residency::Remove(std::uint64_t address) {
     if (it == ranges.end()) return;
     release(it->second);
     ++removals;
+    unbinds.fetch_add(1, std::memory_order_acq_rel);
     ranges.erase(it);
 }
 
 std::uint64_t Residency::Removals() const {
     std::lock_guard lock(mutex);
     return removals;
+}
+
+std::uint64_t Residency::Unbinds() {
+    return unbinds.load(std::memory_order_acquire);
 }
 
 bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
@@ -290,6 +297,29 @@ std::optional<DeviceSpan> Residency::Translate(std::uint64_t address, std::uint6
     return DeviceSpan{segment->handle, offset, segment->address + offset, size};
 }
 
+std::uint64_t Residency::HeldPrefix(std::uint64_t address, std::uint64_t size) const {
+    if (size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return 0;
+    const auto end = address + size;
+    std::lock_guard lock(mutex);
+    auto it = rangeOf(address);
+    auto cursor = address;
+    std::uint64_t segment = ~std::uint64_t{0};
+    while (cursor < end && it != ranges.end()) {
+        const auto& range = it->second;
+        if (segmentBase(cursor) != segment) {
+            if (segmentOf(cursor) == nullptr) break;
+            segment = segmentBase(cursor);
+        }
+        const auto index = static_cast<std::size_t>((cursor - range.origin) / ChunkBytes);
+        if (!range.held[index]) break;
+        cursor = std::min({end, range.end, range.origin + (index + 1) * ChunkBytes});
+        if (cursor < range.end) continue;
+        const auto next = std::next(it);
+        it = next != ranges.end() && next->first == range.end ? next : ranges.end();
+    }
+    return cursor - address;
+}
+
 std::vector<ResidentPiece> Residency::ResidentPieces(std::uint64_t address, std::uint64_t size) const {
     std::vector<ResidentPiece> pieces;
     if (size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return pieces;
@@ -352,6 +382,7 @@ std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t 
             continue;
         }
         ++removals;
+        unbinds.fetch_add(1, std::memory_order_acq_rel);
         it = ranges.erase(it);
         ++removed;
     }
@@ -371,6 +402,7 @@ std::vector<GuestSpan> Residency::Evict(std::uint64_t frame) {
         if (oldest == ranges.end()) break;
         release(oldest->second);
         ++evictedCount;
+        unbinds.fetch_add(1, std::memory_order_acq_rel);
         evicted.push_back({oldest->first, oldest->second.end - oldest->first});
     }
     return evicted;

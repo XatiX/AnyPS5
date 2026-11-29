@@ -127,6 +127,20 @@ void Submit(const DriverDetail::Submission& submission) {
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
     } else if (RouteMemory::Active()) {
+        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
+        if (decoding && onLane) {
+            static const bool hooked = [] {
+                Lanes().SetPrepare([](bool frameEnd) {
+                    RouteMemory::ConsumeNow();
+                    if (frameEnd) RouteMemory::AdvanceFrame();
+                });
+                return true;
+            }();
+            static_cast<void>(hooked);
+            Lanes().Push(Copy(submission), true, !submission.flips.empty());
+            Reports::Report();
+            return;
+        }
         RouteMemory::ConsumeNow();
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
     }

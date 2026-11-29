@@ -344,7 +344,23 @@ void testDirtyUploadsSkipUnreadablePages() {
 
 }
 
+void testHeldPrefixStopsAtTheFirstUnboundChunk() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    const std::uint64_t base = 0x40000000ull;
+    Expect(residency.Add(base, 8 * ChunkBytes) && residency.Add(base + 8 * ChunkBytes, 4 * ChunkBytes), "two adjacent ranges are added");
+    Expect(residency.HeldPrefix(base, ChunkBytes) == 0u, "nothing is held before a range is made resident");
+    static_cast<void>(residency.MakeResident(base, 3 * ChunkBytes, 1));
+    Expect(residency.HeldPrefix(base + 0x100, 8 * ChunkBytes) == 3 * ChunkBytes - 0x100, "the prefix ends at the first chunk that is not held");
+    Expect(residency.HeldPrefix(base + 0x100, 0x800) == 0x800 && residency.HeldPrefix(base + 3 * ChunkBytes, 0x10) == 0u, "a span inside held chunks is whole and one outside is empty");
+    static_cast<void>(residency.MakeResident(base + 3 * ChunkBytes, 5 * ChunkBytes, 1));
+    static_cast<void>(residency.MakeResident(base + 8 * ChunkBytes, 2 * ChunkBytes, 1));
+    Expect(residency.HeldPrefix(base, 12 * ChunkBytes) == 10 * ChunkBytes, "the prefix runs on into the adjacent range");
+    Expect(residency.HeldPrefix(base + 9 * ChunkBytes, 4 * ChunkBytes) == ChunkBytes && residency.HeldPrefix(base + 12 * ChunkBytes, ChunkBytes) == 0u && residency.HeldPrefix(base, 0) == 0u, "the prefix stops at an unbound chunk, past the ranges and for an empty span");
+}
+
 int main() {
+    testHeldPrefixStopsAtTheFirstUnboundChunk();
     testServedRangeReplacesUnboundRanges();
     testFullUploadsReadCommittedPagesOnly();
     testDirtyUploadsSkipUnreadablePages();

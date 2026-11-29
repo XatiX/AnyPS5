@@ -35,6 +35,7 @@ enum class Kind : std::uint32_t {
     UpstreamDepth,
     SampledStaleRecord,
     DepthSeedRefused,
+    IndirectCountRefused,
     MetadataClearRefused,
     HtileClearRefused,
     ExistingPacket,
@@ -92,6 +93,8 @@ private:
 [[nodiscard]] bool Excluded(std::uint64_t codeAddress);
 void NoteWork(std::uint64_t codeAddress, Work work, std::uint64_t groups = 0);
 void NoteGroups(std::uint64_t codeAddress, std::uint64_t groups);
+void NoteDrawWork(std::uint64_t firstCode, std::uint64_t lastCode, std::uint64_t elements, bool indirect);
+void NoteFrame();
 void NoteCompile(std::uint64_t codeAddress, std::uint64_t nanoseconds);
 void NoteBuild(std::uint64_t codeAddress, std::uint64_t nanoseconds, std::uint64_t spirvBytes, std::uint64_t module, std::uint64_t layout);
 void Note(std::uint64_t codeAddress, Kind kind, std::uint32_t binding = 0, std::string_view detail = {});

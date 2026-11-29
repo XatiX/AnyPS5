@@ -121,7 +121,24 @@ void testConcurrentWritersAndReaders() {
 
 }
 
+void testChangesWithoutAnOwnerAreToldApart() {
+    ChangeLog log;
+    const std::uintptr_t record = 0x1001;
+    const auto start = log.Serial();
+    static_cast<void>(log.Note(0x70000000, 0x2000, record));
+    Expect(log.ChangedSince(0x70000000, 0x1000, start) && !log.ChangedWithoutOwnerSince(0x70000000, 0x2000, start), "a note with an owner is not a change without one");
+    const auto owned = log.Serial();
+    static_cast<void>(log.Note(0x70001000, 0x10));
+    Expect(log.ChangedWithoutOwnerSince(0x70000000, 0x2000, owned) && !log.ChangedWithoutOwnerSince(0x70100000, 0x1000, start), "a note without an owner is found in its bucket only");
+    const auto plain = log.Serial();
+    static_cast<void>(log.Note(0x70000000, 0x2000, record));
+    Expect(!log.ChangedWithoutOwnerSince(0x70000000, 0x2000, plain) && log.ChangedWithoutOwnerSince(0x70000000, 0x2000, owned), "a later owned note does not hide or renew the change without an owner");
+    static_cast<void>(log.Note(0x71000000, 32 * BucketBytes));
+    Expect(log.ChangedWithoutOwnerSince(0x71000000 + 20 * BucketBytes, 0x100, plain), "a wide note without an owner is found through its block");
+}
+
 int main() {
+    testChangesWithoutAnOwnerAreToldApart();
     testWriteMovesItsBucketOnly();
     testWriteSpanningBuckets();
     testOwnerRule();

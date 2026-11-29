@@ -28,6 +28,16 @@ bool chainsLandings() {
     return chains;
 }
 
+thread_local volatile bool opensOwnedReads = false;
+
+}
+
+MemoryCore::OpensOwnedReads::OpensOwnedReads() : previous(opensOwnedReads) {
+    opensOwnedReads = true;
+}
+
+MemoryCore::OpensOwnedReads::~OpensOwnedReads() {
+    opensOwnedReads = previous;
 }
 
 MemoryCore::~MemoryCore() {
@@ -345,8 +355,9 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         if (seenSites.size() < 400u && seenSites.emplace(site, page).second) std::fprintf(stderr, "[recode-owned-fault] %s at 0x%llx from %s\n", write ? "write" : "read", static_cast<unsigned long long>(address), FaultSites::Describe(site).c_str());
     }
     if (current->ImagePage(page)) (write ? imageWriteFaults : imageFaults).fetch_add(1, std::memory_order_relaxed);
-    if (current->Bypass() || std::this_thread::get_id() == resolverThread) {
-        if (std::this_thread::get_id() != resolverThread && written.Pending(page, PageBytes) <= current->Completed()) {
+    const bool opens = opensOwnedReads;
+    if (opens || current->Bypass() || std::this_thread::get_id() == resolverThread) {
+        if (!opens && std::this_thread::get_id() != resolverThread && written.Pending(page, PageBytes) <= current->Completed()) {
             bypassLanded.fetch_add(1, std::memory_order_relaxed);
             return resolvePage(page, write);
         }
@@ -404,6 +415,8 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
     flushes.fetch_add(1, std::memory_order_relaxed);
+    constexpr std::size_t FlushRunPages = 256;
+    std::vector<std::uint64_t> landable;
     const auto end = address + size;
     for (auto page = pageOf(address); page < end; page += PageBytes) {
         if (!written.Any(page, PageBytes)) continue;
@@ -424,17 +437,29 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
             if (landOpenPieces(page, completed, begin, stop) == 0 && written.Pending(begin, stop - begin) > completed) flushPendingBytes.fetch_add(stop - begin, std::memory_order_relaxed);
             continue;
         }
-        std::vector<std::byte> mirror(PageBytes);
-        if (!current->ReadMirror(page, mirror)) continue;
+        landable.push_back(page);
+    }
+    std::vector<std::byte> mirror;
+    for (std::size_t first = 0; first < landable.size();) {
+        auto last = first + 1;
+        while (last < landable.size() && last - first < FlushRunPages && landable[last] == landable[last - 1] + PageBytes) ++last;
+        const auto run = landable[first];
+        const auto count = last - first;
+        first = last;
+        mirror.resize(count * PageBytes);
+        if (!current->ReadMirror(run, mirror)) continue;
         std::lock_guard lock(mutex);
-        if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > current->Completed()) continue;
-        auto* view = current->View(page, PageBytes);
-        if (view == nullptr) continue;
-        Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
-        std::memcpy(view, mirror.data(), PageBytes);
-        written.Take(page, PageBytes, current->Completed());
-        protector.Apply(pages.Reclaim(page, PageBytes, false));
-        ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto page = run + index * PageBytes;
+            if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > current->Completed()) continue;
+            auto* view = current->View(page, PageBytes);
+            if (view == nullptr) continue;
+            Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
+            std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
+            written.Take(page, PageBytes, current->Completed());
+            protector.Apply(pages.Reclaim(page, PageBytes, false));
+            ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+        }
     }
 }
 

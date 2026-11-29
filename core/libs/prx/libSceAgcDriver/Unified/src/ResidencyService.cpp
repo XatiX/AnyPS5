@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -128,7 +129,17 @@ void ResidencyService::Add(std::uint64_t address, std::uint64_t size) {
 
 void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached() || ranges.empty()) return;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) {
+        for (const auto& range : ranges) {
+            for (const auto& owned : MemoryCore::Get().Pages().GpuOwnedIn(range.address, range.size)) {
+                for (auto page = owned.address; page < owned.address + owned.size; page += PageBytes) {
+                    if (GuestMemory::OwnStoreTarget(page, PageBytes) == nullptr) static_cast<void>(*reinterpret_cast<const volatile std::uint8_t*>(static_cast<std::uintptr_t>(page)));
+                }
+            }
+        }
+    }
     std::lock_guard lock(mutex);
+    const MemoryCore::OpensOwnedReads opens;
     uploads->NoteDirty(ranges);
     if (served.empty()) return;
     const auto now = frame.load(std::memory_order_relaxed);
@@ -143,6 +154,7 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
 std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::uint64_t size, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed, std::uint64_t owner, std::uint64_t ownerSize) {
     if (!Attached() || size == 0) return std::nullopt;
     std::lock_guard lock(mutex);
+    const MemoryCore::OpensOwnedReads opens;
     const auto end = address + size;
     if (!ledger->Owns(address, size)) {
         if (ownerSize != 0 && owner <= address && end - owner <= ownerSize) {
@@ -176,6 +188,7 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
 bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocation, std::uint64_t allocationBytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed) {
     if (!Attached()) return false;
     std::lock_guard lock(mutex);
+    const MemoryCore::OpensOwnedReads opens;
     const auto end = page + ChunkBytes;
     if (ledger->Translate(page, ChunkBytes)) {
         ++faultPagesMapped;
@@ -343,6 +356,7 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
 bool ResidencyService::Prepare(std::uint64_t address, std::uint64_t size) {
     if (!Attached()) return false;
     std::lock_guard lock(mutex);
+    const MemoryCore::OpensOwnedReads opens;
     return uploads->Prepare(address, size, frame.load(std::memory_order_relaxed));
 }
 
@@ -360,11 +374,10 @@ std::uint64_t ResidencyService::TranslateMapped(std::uint64_t address, std::uint
 std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint64_t address, std::uint64_t size) const {
     if (!Attached() || size == 0) return {0u, 0u};
     std::lock_guard lock(mutex);
-    const auto end = address + size;
-    if (end > MirrorWindow() || !ledger->Translate(address, std::min(end, (address & ~(ChunkBytes - 1)) + ChunkBytes) - address)) return {0u, 0u};
-    auto at = (address & ~(ChunkBytes - 1)) + ChunkBytes;
-    while (at < end && ledger->Translate(at, std::min(end, at + ChunkBytes) - at)) at += ChunkBytes;
-    return {ledger->MirrorAddress(address), std::min(end, at) - address};
+    if (address + size > MirrorWindow()) return {0u, 0u};
+    const auto held = ledger->HeldPrefix(address, size);
+    if (held == 0u) return {0u, 0u};
+    return {ledger->MirrorAddress(address), held};
 }
 
 std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
@@ -521,10 +534,7 @@ void ResidencyService::SetKeep(Residency::Keep next) {
 }
 
 std::uint64_t ResidencyService::Removals() const {
-    const auto offset = detaches.load(std::memory_order_relaxed) << 40u;
-    if (!Attached()) return offset;
-    std::lock_guard lock(mutex);
-    return offset + ledger->Removals();
+    return (detaches.load(std::memory_order_relaxed) << 40u) + Residency::Unbinds();
 }
 
 std::uint64_t ResidencyService::ReadBackBytes() const {

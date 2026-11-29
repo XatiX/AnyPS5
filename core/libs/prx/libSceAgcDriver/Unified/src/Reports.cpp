@@ -122,13 +122,13 @@ std::string memoryLine() {
     const auto consumes = totals.consumes.load(std::memory_order_relaxed);
     const auto nanoseconds = totals.consumeNanoseconds.load(std::memory_order_relaxed);
     char line[1024];
-    std::snprintf(line, sizeof(line), "[recode-memory] registered %llu ranges %llu MiB, %llu outside the arena; backend accesses %llu, unknown memory %llu; consumes %llu (%llu submissions without device work not consumed), dirty ranges %llu, dirty %llu MiB, consume %.1f us avg %.1f us max; write faults opened %llu, host writes opened %llu, driver pages settled %llu, stale %llu, gpu-owned %llu, foreign %llu; kept busy %llu (%llu by an operation's consume), rearmed %llu, busy unchanged %llu, changed while rearming %llu; protect calls %llu (%llu MiB), split %llu, skipped %llu MiB, failures %llu\n",
+    std::snprintf(line, sizeof(line), "[recode-memory] registered %llu ranges %llu MiB, %llu outside the arena; backend accesses %llu, unknown memory %llu; consumes %llu (%llu submissions without device work not consumed), dirty ranges %llu, dirty %llu MiB, consume %.1f us avg %.1f us max; write faults opened %llu, host writes opened %llu, driver pages settled %llu, stale %llu, gpu-owned %llu, foreign %llu; kept busy %llu (%llu by an operation's consume), rearmed %llu, busy unchanged %llu, busy left for their frame's first consume %llu, changed while rearming %llu; protect calls %llu (%llu MiB), split %llu, skipped %llu MiB, failures %llu\n",
         static_cast<unsigned long long>(totals.registrations.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.registeredBytes.load(std::memory_order_relaxed) >> 20), static_cast<unsigned long long>(totals.outsideArena.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(totals.accesses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.unknownAccesses.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(consumes), static_cast<unsigned long long>(totals.consumesSkipped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.ranges.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.dirtyBytes.load(std::memory_order_relaxed) >> 20),
         consumes == 0 ? 0.0 : static_cast<double>(nanoseconds) / static_cast<double>(consumes) / 1000.0, static_cast<double>(totals.maxConsumeNanoseconds.exchange(0, std::memory_order_relaxed)) / 1000.0,
         static_cast<unsigned long long>(core.writesOpened), static_cast<unsigned long long>(core.hostWritesOpened), static_cast<unsigned long long>(core.driverPagesSettled), static_cast<unsigned long long>(core.staleFaults), static_cast<unsigned long long>(core.gpuOwnedFaults), static_cast<unsigned long long>(core.foreignFaults),
-        static_cast<unsigned long long>(table.keptBusy), static_cast<unsigned long long>(table.rangedBusy), static_cast<unsigned long long>(table.rearmed), static_cast<unsigned long long>(table.unchangedBusy), static_cast<unsigned long long>(core.rearmedChanged),
+        static_cast<unsigned long long>(table.keptBusy), static_cast<unsigned long long>(table.rangedBusy), static_cast<unsigned long long>(table.rearmed), static_cast<unsigned long long>(table.unchangedBusy), static_cast<unsigned long long>(table.busyLeftForFrame), static_cast<unsigned long long>(core.rearmedChanged),
         static_cast<unsigned long long>(protect.calls), static_cast<unsigned long long>(protect.bytes >> 20), static_cast<unsigned long long>(protect.splitCalls), static_cast<unsigned long long>(protect.skippedBytes >> 20), static_cast<unsigned long long>(protect.failures));
     const auto events = Events::Shared().Counts();
     char eventLine[384];
@@ -136,10 +136,13 @@ std::string memoryLine() {
     std::string owned;
     if (const auto serves = totals.ownedServes.load(std::memory_order_relaxed); serves != 0) {
         char ownedLine[256];
-        std::snprintf(ownedLine, sizeof(ownedLine), "[recode-owned] serves %llu, walks %llu (%.1f ms), upload records %llu (%.1f ms)\n", static_cast<unsigned long long>(serves), static_cast<unsigned long long>(totals.ownedWalks.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedWalkNanoseconds.load(std::memory_order_relaxed)) / 1e6, static_cast<unsigned long long>(totals.ownedRecords.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedRecordNanoseconds.load(std::memory_order_relaxed)) / 1e6);
+        std::snprintf(ownedLine, sizeof(ownedLine), "[recode-owned] serves %llu, walks %llu (%.1f ms), kept from an earlier frame %llu, upload records %llu (%.1f ms)\n", static_cast<unsigned long long>(serves), static_cast<unsigned long long>(totals.ownedWalks.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedWalkNanoseconds.load(std::memory_order_relaxed)) / 1e6, static_cast<unsigned long long>(totals.ownedKept.load(std::memory_order_relaxed)), static_cast<unsigned long long>(totals.ownedRecords.load(std::memory_order_relaxed)), static_cast<double>(totals.ownedRecordNanoseconds.load(std::memory_order_relaxed)) / 1e6);
         owned = ownedLine;
     }
     owned += RouteMemory::WriteAuditLine();
+    owned += "[recode-writes] pages consumed again in a frame they were already consumed in: " + std::to_string(table.sameFrameWrites) + "; first consumes in a frame by how many of the 8 frames before it the page was written in:";
+    for (const auto writes : table.writesByHistory) owned += " " + std::to_string(writes);
+    owned += "\n";
     if (Mirror::WritesEnabled()) {
         const auto written = MemoryCore::Get().Written().Counts();
         char gpuOwnedLine[768];
