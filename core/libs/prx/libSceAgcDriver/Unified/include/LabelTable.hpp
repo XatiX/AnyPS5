@@ -47,6 +47,7 @@ private:
     };
 
     std::vector<Entry> storesOf(std::uint64_t address) const;
+    Entry latestOf(std::uint64_t address) const;
 
     mutable std::mutex mutex;
     std::unordered_map<std::uint64_t, std::array<Entry, History>> words;

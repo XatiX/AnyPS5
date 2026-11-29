@@ -64,17 +64,31 @@ std::optional<Issued> LabelTable::IssuedAfter(std::uint64_t address, std::size_t
     return std::nullopt;
 }
 
+Entry LabelTable::latestOf(std::uint64_t address) const {
+    Entry latest;
+    if (const auto found = words.find(address); found != words.end()) latest = found->second[0];
+    for (auto block = blocks.upper_bound(address); block != blocks.begin();) {
+        --block;
+        const auto offset = address - block->first;
+        if (offset >= widest) break;
+        if (block->second.stamp <= latest.stamp || offset + sizeof(std::uint32_t) > block->second.bytes.size() || offset % sizeof(std::uint32_t) != 0u) continue;
+        latest.stamp = block->second.stamp;
+        latest.queue = block->second.queue;
+        std::memcpy(&latest.value, block->second.bytes.data() + offset, sizeof(std::uint32_t));
+    }
+    return latest;
+}
+
 std::optional<Issued> LabelTable::Latest(std::uint64_t address, std::size_t bytes) const {
     if (bytes != sizeof(std::uint32_t) && bytes != sizeof(std::uint64_t)) return std::nullopt;
     std::lock_guard lock(mutex);
-    const auto low = storesOf(address);
-    if (low.empty()) return std::nullopt;
-    const auto& entry = low.front();
+    const auto entry = latestOf(address);
+    if (entry.stamp == 0u) return std::nullopt;
     std::uint64_t value = entry.value;
     if (bytes == sizeof(std::uint64_t)) {
-        const auto high = storesOf(address + sizeof(std::uint32_t));
-        if (high.empty() || high.front().stamp != entry.stamp) return std::nullopt;
-        value |= static_cast<std::uint64_t>(high.front().value) << 32u;
+        const auto high = latestOf(address + sizeof(std::uint32_t));
+        if (high.stamp != entry.stamp) return std::nullopt;
+        value |= static_cast<std::uint64_t>(high.value) << 32u;
     }
     return Issued{entry.stamp, entry.queue, value};
 }

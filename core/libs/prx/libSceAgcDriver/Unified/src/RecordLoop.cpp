@@ -39,6 +39,7 @@ namespace {
 constexpr std::size_t GpuStoreLimit = 65536;
 constexpr auto WaitReport = std::chrono::seconds(5);
 constexpr auto WaitSubmitInterval = std::chrono::microseconds(500);
+constexpr auto WaitLongest = std::chrono::microseconds(1000);
 constexpr auto RecorderLabelDeadline = std::chrono::microseconds(250);
 constexpr auto RecorderReapInterval = std::chrono::microseconds(250);
 constexpr std::uint64_t RecorderBatchCap = 512;
@@ -151,6 +152,38 @@ PendingLabels& pendingLabels() {
     return held;
 }
 
+struct LabelChanges {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<std::uint64_t> serial{0};
+    std::atomic<std::uint32_t> waiters{0};
+};
+
+LabelChanges& labelChanges() {
+    static LabelChanges held;
+    return held;
+}
+
+void noteLabelChange() {
+    auto& changes = labelChanges();
+    changes.serial.fetch_add(1);
+    if (changes.waiters.load() == 0u) return;
+    {
+        std::lock_guard lock(changes.mutex);
+    }
+    changes.changed.notify_all();
+}
+
+void awaitLabelChange(std::uint64_t seen, std::chrono::microseconds longest) {
+    auto& changes = labelChanges();
+    changes.waiters.fetch_add(1);
+    {
+        std::unique_lock lock(changes.mutex);
+        changes.changed.wait_for(lock, longest, [&] { return changes.serial.load() != seen; });
+    }
+    changes.waiters.fetch_sub(1);
+}
+
 void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
     auto& shared = pendingLabels();
     std::lock_guard lock(shared.mutex);
@@ -158,14 +191,17 @@ void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
 }
 
 void dropPendingLabel(std::uint64_t address, std::uint64_t bytes) {
-    auto& shared = pendingLabels();
-    std::lock_guard lock(shared.mutex);
-    const auto [first, last] = shared.ranges.equal_range(address);
-    for (auto it = first; it != last; ++it) {
-        if (it->second != address + bytes) continue;
-        shared.ranges.erase(it);
-        return;
+    {
+        auto& shared = pendingLabels();
+        std::lock_guard lock(shared.mutex);
+        const auto [first, last] = shared.ranges.equal_range(address);
+        for (auto it = first; it != last; ++it) {
+            if (it->second != address + bytes) continue;
+            shared.ranges.erase(it);
+            break;
+        }
     }
+    noteLabelChange();
 }
 
 bool LabelsPending(std::uint64_t address, std::uint64_t bytes) {
@@ -737,6 +773,7 @@ private:
     void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false) {
         notePendingLabel(address, bytes.size());
         const auto stamp = Labels::Table().Note(address, bytes, queue);
+        noteLabelChange();
         if (bytes.size() >= 4u) {
             std::uint64_t value = 0;
             std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
@@ -951,7 +988,9 @@ private:
         const auto started = std::chrono::steady_clock::now();
         auto warned = started;
         const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
+        static const bool polls = std::getenv("APS5_RECODE_WAITS_POLL") != nullptr;
         for (;;) {
+            const auto seen = labelChanges().serial.load();
             const bool pending = LabelsPending(operation.address, static_cast<std::size_t>(operation.size));
             if (!pending) {
                 if (readable() && compares(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)))) {
@@ -984,7 +1023,8 @@ private:
                 warned = now;
                 std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx)\n", queue, std::chrono::duration<double>(now - started).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask));
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            if (polls) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            else awaitLabelChange(seen, WaitLongest);
         }
     }
 
