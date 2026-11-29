@@ -370,6 +370,10 @@ void StartWorkerSampler(std::uint32_t queue) {
     if (queue == sampledQueue) StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_WORKER")), workerSamplerThread);
 }
 
+void StartThreadsSampler() {
+    StartProcessSampler();
+}
+
 void StartCommitterSampler() {
     StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_COMMITTER")), committerSamplerThread);
 }
@@ -409,6 +413,7 @@ void StartWorkerSampler(std::uint32_t) {}
 void StartCommitterSampler() {}
 void StartLaneSampler(std::uint32_t) {}
 void StartLoopSampler(std::uint32_t) {}
+void StartThreadsSampler() {}
 void StopWorkerSampler() {}
 #endif
 
