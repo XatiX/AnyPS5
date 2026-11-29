@@ -469,6 +469,7 @@ constexpr std::uint32_t PoolSets = 512;
 constexpr std::uint32_t PoolBuffers = 4096;
 constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
 constexpr std::size_t TableImagesBound = 4096;
+constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 struct MapBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
@@ -481,6 +482,7 @@ struct TableImages {
     std::uint64_t depths = 0;
     std::uint64_t sharedStamp = 0;
     std::uint64_t imagesStamp = 0;
+    std::uint64_t retirements = 0;
     Tables::ElementIndex index;
     std::vector<Heap::DeferredImage> elements;
     std::vector<std::uint32_t> slots;
@@ -3413,22 +3415,31 @@ private:
         const auto imagesStamp = Events::Images().Serial();
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         if (tableImages.size() >= TableImagesBound) std::erase_if(tableImages, [](const auto& held) { return held.second.base.expired(); });
-        if (const auto* surfaces = Resolve::Surfaces(); surfaces != nullptr && surfaces->Retirements() != tableRetirements) {
-            tableRetirements = surfaces->Retirements();
+        const auto* surfaces = Resolve::Surfaces();
+        const auto retirements = surfaces != nullptr ? surfaces->Retirements() : std::uint64_t{0};
+        const auto releaseRetired = [&](TableImages& held) {
+            held.retirements = retirements;
+            bool released = false;
+            for (std::size_t position = 0; position < held.records.size(); ++position) {
+                if (held.records[position] == nullptr || !held.records[position]->retired) continue;
+                held.records[position].reset();
+                if (position < held.owners.size()) held.owners[position].reset();
+                released = true;
+            }
+            if (!released) return;
+            held.bound.reset();
+            totals.tableImageEntriesDropped++;
+        };
+        static const bool sweepsEveryChange = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr;
+        if (const auto now = std::chrono::steady_clock::now(); retirements != tableRetirements && (sweepsEveryChange || now - tableRetirementSweep >= TableRetirementSweepInterval)) {
+            tableRetirements = retirements;
+            tableRetirementSweep = now;
             for (auto& [lineage, held] : tableImages) {
-                bool released = false;
-                for (std::size_t position = 0; position < held.records.size(); ++position) {
-                    if (held.records[position] == nullptr || !held.records[position]->retired) continue;
-                    held.records[position].reset();
-                    if (position < held.owners.size()) held.owners[position].reset();
-                    released = true;
-                }
-                if (!released) continue;
-                held.bound.reset();
-                totals.tableImageEntriesDropped++;
+                if (held.retirements != retirements) releaseRetired(held);
             }
         }
         auto& entry = tableImages[base->lineage];
+        if (entry.retirements != retirements) releaseRetired(entry);
         const bool fresh = (entry.bound == nullptr && entry.elements.empty()) || entry.depths != depthGeneration;
         const bool rebased = !fresh && entry.base.lock() != base;
         std::vector<bool> stale(fresh ? 0u : entry.elements.size(), false);
@@ -5509,6 +5520,7 @@ private:
     std::uint64_t mapBytes = 0;
     std::unordered_map<std::uint64_t, TableImages> tableImages;
     std::uint64_t tableRetirements = 0;
+    std::chrono::steady_clock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;
     std::shared_ptr<Graphics::Buffer> inputCompares;
