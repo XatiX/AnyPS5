@@ -320,27 +320,43 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     auto& totals = Counts();
     totals.ownedServes.fetch_add(1, std::memory_order_relaxed);
     struct Served {
-        std::uint64_t last = 0;
+        std::uint64_t to = 0;
         std::uint64_t frame = 0;
         std::uint64_t removals = 0;
+        std::uint64_t generation = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
         OwnedSpan span;
     };
+    static const bool keepsAcrossFrames = std::getenv("APS5_RECODE_OWNED_SERVE_EVERY_FRAME") == nullptr;
     static std::mutex servedMutex;
     static auto& served = *new std::map<std::uint64_t, Served>();
     const auto frame = service.Frame();
     const auto removals = service.Removals();
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::lock_guard lock(servedMutex);
-    if (const auto found = served.find(first); found != served.end() && found->second.last == last && found->second.frame == frame && found->second.removals == removals) {
-        *span = found->second.span;
-        span->address += address - first;
-        return true;
+    if (auto found = served.upper_bound(first); found != served.begin()) {
+        --found;
+        auto& kept = found->second;
+        if (last <= kept.to && kept.removals == removals) {
+            bool current = kept.frame == frame;
+            if (!current && keepsAcrossFrames && kept.generation == generation && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed) {
+                kept.frame = frame;
+                totals.ownedKept.fetch_add(1, std::memory_order_relaxed);
+                current = true;
+            }
+            if (current) {
+                *span = kept.span;
+                span->address += address - found->first;
+                return true;
+            }
+        }
     }
     if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), static_cast<std::size_t>(last - first))) return false;
     const auto start = std::chrono::steady_clock::now();
     const auto [owner, ownerEnd] = allocationAround(first, last);
     const auto from = std::max(owner, first & ~(ChunkBytes - 1));
     const auto to = std::min(ownerEnd, (last + ChunkBytes - 1) & ~(ChunkBytes - 1));
-    const auto committed = GuestMemory::CommittedRanges(from, static_cast<std::size_t>(to - from));
+    auto committed = GuestMemory::CommittedRanges(from, static_cast<std::size_t>(to - from));
     auto& core = MemoryCore::Get();
     core.Reserve(from, to - from);
     for (const auto& [begin, end] : committed) core.MakeResident(begin, end - begin);
@@ -348,13 +364,13 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     totals.ownedWalks.fetch_add(1, std::memory_order_relaxed);
     totals.ownedWalkNanoseconds.fetch_add(nanosecondsSince(start), std::memory_order_relaxed);
     if (!base) {
-        served.erase(first);
+        served.erase(from);
         return false;
     }
-    const OwnedSpan whole{base->handle, base->address + (first - from), from - base->offset};
-    served[first] = {last, frame, service.Removals(), whole};
+    const OwnedSpan whole{base->handle, base->address, from - base->offset};
+    served[from] = {to, frame, service.Removals(), generation, std::move(committed), whole};
     *span = whole;
-    span->address += address - first;
+    span->address += address - from;
     return true;
 }
 
