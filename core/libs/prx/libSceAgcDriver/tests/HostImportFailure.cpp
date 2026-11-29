@@ -1,7 +1,9 @@
 #include "HostImportFailure.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#endif
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #ifdef _WIN32
@@ -181,6 +183,7 @@ void PartialResidentAliasRefused(const Context& context, bool left) {
     std::printf("partial resident alias %s: refused without a live import, complete run imported, guest bytes preserved\n", left ? "left" : "right");
 }
 
+#if ANYPS5_UNIFIED
 void TrackedPrivateImportReopensCleanPages(const Context& context) {
     Heap heap;
     auto& core = AgcDriver::Unified::MemoryCore::Get();
@@ -206,6 +209,7 @@ void TrackedPrivateImportReopensCleanPages(const Context& context) {
     std::printf("tracked private import: partial and full MemoryCore-armed pages reopened and imported\n");
 }
 #endif
+#endif
 
 }
 
@@ -215,7 +219,9 @@ void AgcDriver::Tests::RunHostImportFailureTests(const Graphics::Context& origin
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         ClearHostImports(original.device);
         for (const bool left : {false, true}) PartialResidentAliasRefused(original, left);
+#if ANYPS5_UNIFIED
         TrackedPrivateImportReopensCleanPages(original);
+#endif
     }
 #endif
     unsigned failures = 0;
