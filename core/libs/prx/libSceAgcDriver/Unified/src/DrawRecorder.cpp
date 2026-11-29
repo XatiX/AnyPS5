@@ -4406,6 +4406,11 @@ private:
             }
             for (const auto& record : table->Overlapping(use.address, use.size)) {
                 if (!record->seeded || record->retired || !record->gpuNewer) continue;
+                if (Downgrades::Active() && !work.stages.empty()) {
+                    char pair[256];
+                    std::snprintf(pair, sizeof(pair), "buffer write 0x%llx+0x%llx by %016llx retired %ux%ux%u mips %u format %u at +0x%llx", static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size), static_cast<unsigned long long>(Downgrades::ProgramHash(work.stages.back().program.codeAddress)), record->key.width, record->key.height, record->key.depth, record->key.mips, record->key.format, static_cast<unsigned long long>(record->key.address - std::min(record->key.address, use.address)));
+                    totals.shapeHandOvers[pair]++;
+                }
                 std::string why;
                 if (record->mirrorStale) static_cast<void>(handOverShape(context, *table, record, why));
                 else table->Retire(record);
