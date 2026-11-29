@@ -3616,9 +3616,12 @@ std::string Recorder::StampProgress(std::uint64_t serial) {
     std::string line;
     char text[48];
     for (std::size_t index = 0; index < found->second.keys.size(); ++index) {
-        std::array<std::uint64_t, 2> result{};
-        const auto status = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, found->second.pool, static_cast<std::uint32_t>(index * 2 + 1), 1, sizeof(result), result.data(), sizeof(result), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        std::snprintf(text, sizeof(text), " %s:%s", TimingKeyLabel(found->second.keys[index]).c_str(), status == VK_SUCCESS && result[1] != 0u ? "done" : "open");
+        const auto stamped = [&](std::size_t query) {
+            std::array<std::uint64_t, 2> result{};
+            const auto status = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, found->second.pool, static_cast<std::uint32_t>(query), 1, sizeof(result), result.data(), sizeof(result), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            return status == VK_SUCCESS && result[1] != 0u;
+        };
+        std::snprintf(text, sizeof(text), " %s:%s", TimingKeyLabel(found->second.keys[index]).c_str(), stamped(index * 2 + 1) ? "done" : stamped(index * 2) ? "running" : "waiting");
         line += text;
     }
     return line;

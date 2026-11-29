@@ -136,6 +136,7 @@ std::string_view KindName(Kind kind) {
         case Kind::UpstreamDepth: return "upstream-depth";
         case Kind::SampledStaleRecord: return "sampled-stale-record";
         case Kind::DepthSeedRefused: return "depth-seed-refused";
+        case Kind::IndirectCountRefused: return "indirect-count-refused";
         case Kind::MetadataClearRefused: return "metadata-clear-refused";
         case Kind::HtileClearRefused: return "htile-clear-refused";
         case Kind::ExistingPacket: return "existing-packet";
@@ -157,6 +158,7 @@ Severity SeverityOf(Kind kind) {
         case Kind::SamplerMode:
         case Kind::SampledStaleRecord:
         case Kind::DepthSeedRefused:
+        case Kind::IndirectCountRefused:
         case Kind::MetadataClearRefused:
         case Kind::HtileClearRefused: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;

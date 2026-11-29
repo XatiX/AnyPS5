@@ -81,6 +81,7 @@ using Graphics::Context;
 constexpr std::uint64_t UploadTimingKey = 0x7ec0de02;
 constexpr std::uint64_t DrawTimingKey = Graphics::Recorder::DrawTimingFlag;
 constexpr std::uint64_t DispatchTimingKey = 0x7ec0de04;
+constexpr std::uint64_t RefusedIndirectDrawWork = 1ull << 24u;
 
 bool writesFaultTokens() {
     static const bool writes = std::getenv("APS5_GPU_CHECKPOINTS") != nullptr;
@@ -248,7 +249,7 @@ bool watchesBatchPrograms() {
 void watchOpenBatches() {
     static const long long exitAfter = [] {
         const char* value = std::getenv("APS5_RECODE_HANG_EXIT");
-        return value != nullptr ? std::strtoll(value, nullptr, 10) : 0ll;
+        return value != nullptr ? static_cast<long long>(std::strtod(value, nullptr) * 1000.0) : 0ll;
     }();
     static const long long showAfter = [] {
         const char* value = std::getenv("APS5_RECODE_HANG_PROGRAMS");
@@ -260,11 +261,6 @@ void watchOpenBatches() {
         auto& programs = batchPrograms();
         std::lock_guard lock(programs.mutex);
         const auto now = std::chrono::steady_clock::now();
-        if (exitAfter > 0 && !programs.open.empty() && now - programs.open.begin()->second.opened > std::chrono::seconds(exitAfter)) {
-            std::fprintf(stderr, "[recode-hang-batch] batch %llu still not finished after %lld s: ending the process (APS5_RECODE_HANG_EXIT)\n", static_cast<unsigned long long>(programs.open.begin()->first), exitAfter);
-            std::fflush(stderr);
-            std::_Exit(3);
-        }
         for (auto& [serial, batch] : programs.open) {
             if (batch.shown || now - batch.opened < std::chrono::seconds(showAfter)) continue;
             batch.shown = true;
@@ -290,6 +286,11 @@ void watchOpenBatches() {
                 }
                 Loop::PrintRecentWaits();
             }
+        }
+        if (exitAfter > 0 && !programs.open.empty() && now - programs.open.begin()->second.opened > std::chrono::milliseconds(exitAfter)) {
+            std::fprintf(stderr, "[recode-hang-batch] batch %llu still not finished after %lld ms: ending the process (APS5_RECODE_HANG_EXIT)\n", static_cast<unsigned long long>(programs.open.begin()->first), exitAfter);
+            std::fflush(stderr);
+            std::_Exit(3);
         }
     }
 }
@@ -1675,8 +1676,9 @@ public:
         bool recorded = false;
         const auto openSerial = context.recorder != nullptr ? context.recorder->OpenSerial() : 0u;
         try {
+            lastHangDrawWork = parameters.indirect ? 0u : static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u);
             recorded = record(context, draw, parameters, reason);
-            if (recorded && context.recorder != nullptr && !draw.stages.empty()) noteBatchWork(*context.recorder, openSerial, "draw", Downgrades::ProgramHash(draw.stages.back().program.codeAddress), 0u, nullptr, nullptr, draw.operation.queue, draw.operation.submission);
+            if (recorded && context.recorder != nullptr && !draw.stages.empty()) noteBatchWork(*context.recorder, openSerial, "draw", Downgrades::ProgramHash(draw.stages.back().program.codeAddress), lastHangDrawWork, nullptr, nullptr, draw.operation.queue, draw.operation.submission);
             const auto landStarted = std::chrono::steady_clock::now();
             totals.drawBodyNanoseconds += elapsed(started) - elapsed(landStarted);
             landWrites();
@@ -4721,12 +4723,29 @@ private:
             const auto bytes = static_cast<std::size_t>(args.RangeBytes());
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
             const auto* source = reinterpret_cast<const std::byte*>(args.arguments);
+            static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
             if (!args.countIndirect && !Graphics::Recorder::SnapshotWriteOverlaps(args.arguments, bytes) && recorder->PendingLeaseSerial(args.arguments, bytes) == 0u && !gpuPending(args.arguments, bytes) && MemoryCore::Get().Pages().GpuOwnedIn(args.arguments, bytes).empty() && GuestMemory::Accessible(source, bytes, false)) {
                 std::vector<std::byte> copy(source, source + bytes);
                 for (std::uint32_t record = 0; record < args.count; ++record) {
                     const auto base = static_cast<std::size_t>(record) * args.stride;
                     if (args.vertexRule == Rule::Constant) std::memcpy(copy.data() + base + args.VertexDwordOffset(), &args.vertexConstant, 4);
                     if (args.instanceRule == Rule::Constant) std::memcpy(copy.data() + base + args.InstanceDwordOffset(), &args.instanceConstant, 4);
+                    if (base + 8u <= copy.size()) {
+                        std::uint32_t words[2] = {};
+                        std::memcpy(words, copy.data() + base, sizeof(words));
+                        const auto work = static_cast<std::uint64_t>(words[0]) * words[1];
+                        lastHangDrawWork += work;
+                        if (work > RefusedIndirectDrawWork && !drawsAnyCount) {
+                            const std::uint32_t none = 0;
+                            std::memcpy(copy.data() + base + 4u, &none, sizeof(none));
+                            const auto program = draw.stages.empty() ? 0u : draw.stages.back().program.codeAddress;
+                            char detail[160];
+                            std::snprintf(detail, sizeof(detail), "record %u of %u at 0x%llx holds elements %u instances %u; drawn with no instances", record, args.count, static_cast<unsigned long long>(args.arguments), words[0], words[1]);
+                            Downgrades::Note(program, Downgrades::Kind::IndirectCountRefused, 0u, detail);
+                            static std::atomic<std::uint32_t> refusedShown{0};
+                            if (refusedShown.fetch_add(1, std::memory_order_relaxed) < 32u) std::fprintf(stderr, "[recode-arguments] %016llx indirect draw refused: %s (queue 0x%x submission %llu, GPU-written page %d)\n", static_cast<unsigned long long>(Downgrades::ProgramHash(program)), detail, draw.operation.queue, static_cast<unsigned long long>(draw.operation.submission), MemoryCore::Get().Pages().GpuWrittenIn(args.arguments, bytes) ? 1 : 0);
+                        }
+                    }
                     if (argumentCensusOn() && Downgrades::Active() && base + 8u <= copy.size()) {
                         std::uint32_t elements = 0;
                         std::uint32_t instances = 0;
@@ -5491,6 +5510,7 @@ private:
     std::shared_ptr<Graphics::Buffer> hangArguments;
     std::uint32_t nextHangArgument = 0;
     const std::byte* lastHangArguments = nullptr;
+    std::uint64_t lastHangDrawWork = 0;
     std::uint64_t lastArgumentsAddress = 0;
     std::array<std::uint32_t, 8> lastArgumentsCpu{};
     bool lastArgumentsGpu = false;

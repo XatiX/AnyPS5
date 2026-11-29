@@ -35,6 +35,7 @@ enum class Kind : std::uint32_t {
     UpstreamDepth,
     SampledStaleRecord,
     DepthSeedRefused,
+    IndirectCountRefused,
     MetadataClearRefused,
     HtileClearRefused,
     ExistingPacket,
