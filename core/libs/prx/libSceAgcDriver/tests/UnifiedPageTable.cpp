@@ -116,6 +116,30 @@ void testCleanInNeedsEveryPageArmed() {
     Expect(table.GpuWrittenIn(Base + 3 * RegionBytes + 200 * PageBytes + 0x800, 0x10), "a range inside the written page finds it");
 }
 
+void testCleanInOverLongRanges() {
+    PageTable table;
+    const std::uint64_t first = Base + RegionBytes - 21 * PageBytes;
+    const std::uint64_t pages = 150;
+    static_cast<void>(table.Register(first, pages * PageBytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    Expect(table.CleanIn(first, pages * PageBytes) && table.GpuOwnedIn(first, pages * PageBytes).empty(), "a consumed range over two regions is clean");
+    Expect(table.CleanIn(first + 3 * PageBytes + 1, 41 * PageBytes) && !table.CleanIn(first - PageBytes, 2 * PageBytes) && !table.CleanIn(first, (pages + 1) * PageBytes), "only the registered pages are clean");
+    for (const std::uint64_t written : {std::uint64_t{0}, std::uint64_t{7}, std::uint64_t{20}, std::uint64_t{21}, std::uint64_t{64}, pages - 1}) {
+        Expect(table.HandleWrite(first + written * PageBytes, changes), "a write to a clean page of the long range is handled");
+        Expect(!table.CleanIn(first, pages * PageBytes), "one written page makes the long range unclean");
+        Expect(written == 0 || table.CleanIn(first, written * PageBytes), "the pages before the written one stay clean");
+        Expect(written + 1 == pages || table.CleanIn(first + (written + 1) * PageBytes, (pages - written - 1) * PageBytes), "the pages after the written one stay clean");
+        static_cast<void>(table.ConsumeDirty(changes));
+    }
+    Expect(table.CleanIn(first, pages * PageBytes), "the long range is clean again after its consumes");
+    static_cast<void>(table.MarkGpuOwned(first + 30 * PageBytes, 2 * PageBytes));
+    const auto owned = table.GpuOwnedIn(first, pages * PageBytes);
+    Expect(owned.size() == 1 && owned[0] == DirtyRange{first + 30 * PageBytes, 2 * PageBytes} && !table.CleanIn(first, pages * PageBytes), "GPU-owned pages in the second region are found");
+    table.NoteGpuWritten(first + 100 * PageBytes, PageBytes);
+    Expect(!table.CleanIn(first + 90 * PageBytes, 20 * PageBytes) && table.CleanIn(first + 101 * PageBytes, 40 * PageBytes) && table.CleanIn(first + 40 * PageBytes, 60 * PageBytes), "a GPU-written page makes only the ranges over it unclean");
+}
+
 void testGpuOwnedPagesReclaim() {
     PageTable table;
     static_cast<void>(table.Register(Base, 4 * PageBytes));
@@ -600,6 +624,7 @@ int main() {
     testBusyPagesStayOpen();
     testGpuOwnedPagesReclaim();
     testCleanInNeedsEveryPageArmed();
+    testCleanInOverLongRanges();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

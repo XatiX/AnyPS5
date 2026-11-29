@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <utility>
 
@@ -625,24 +626,57 @@ std::vector<ProtectionChange> PageTable::MarkDeviceWritten(std::uint64_t address
 std::vector<DirtyRange> PageTable::GpuOwnedIn(std::uint64_t address, std::uint64_t size) const {
     std::lock_guard lock(mutex);
     std::vector<DirtyRange> ranges;
-    for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+    if (counts.gpuOwnedPages == 0) return ranges;
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
         const auto* region = regionOf(page);
-        if (region == nullptr || region->states[slotOf(page)] != PageState::GpuOwned) continue;
-        const auto at = page * PageBytes;
-        if (!ranges.empty() && ranges.back().address + ranges.back().size == at) ranges.back().size += PageBytes;
-        else ranges.push_back({at, PageBytes});
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        const auto base = page - slot;
+        page = base + stop;
+        if (region == nullptr) continue;
+        for (auto at = slot; at < stop; ++at) {
+            if (region->states[at] != PageState::GpuOwned) continue;
+            const auto found = (base + at) * PageBytes;
+            if (!ranges.empty() && ranges.back().address + ranges.back().size == found) ranges.back().size += PageBytes;
+            else ranges.push_back({found, PageBytes});
+        }
     }
     return ranges;
 }
 
 bool PageTable::CleanIn(std::uint64_t address, std::uint64_t size) const {
     if (size == 0) return false;
+    static_assert(sizeof(std::atomic<PageState>) == 1);
+    constexpr std::uint64_t allClean = 0x0101010101010101ull * static_cast<std::uint8_t>(PageState::CpuClean);
     std::lock_guard lock(mutex);
     const auto end = endPage(address, size);
-    for (auto page = firstPage(address); page < end; ++page) {
+    for (auto page = firstPage(address); page < end;) {
         const auto* region = regionOf(page);
+        if (region == nullptr) return false;
         const auto slot = slotOf(page);
-        if (region == nullptr || region->states[slot] != PageState::CpuClean || (region->gpuWritten[slot / 64] & (std::uint64_t{1} << (slot % 64))) != 0) return false;
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        if (region->gpuWrittenPages != 0) {
+            for (auto at = slot; at < stop;) {
+                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+                if ((region->gpuWritten[at / 64] & mask) != 0) return false;
+                at += span;
+            }
+        }
+        auto at = slot;
+        for (; at < stop && at % 8u != 0; ++at) {
+            if (region->states[at] != PageState::CpuClean) return false;
+        }
+        for (; at + 8u <= stop; at += 8u) {
+            std::uint64_t wide = 0;
+            std::memcpy(&wide, &region->states[at], sizeof(wide));
+            if (wide != allClean) return false;
+        }
+        for (; at < stop; ++at) {
+            if (region->states[at] != PageState::CpuClean) return false;
+        }
+        page += stop - slot;
     }
     return true;
 }
@@ -657,17 +691,19 @@ void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
         const auto bit = std::uint64_t{1} << (slot % 64);
         if ((word & bit) != 0) continue;
         word |= bit;
+        ++region->gpuWrittenPages;
         ++counts.gpuWrittenPages;
     }
 }
 
 bool PageTable::GpuWrittenIn(std::uint64_t address, std::uint64_t size) const {
     std::lock_guard lock(mutex);
+    if (counts.gpuWrittenPages == 0) return false;
     const auto end = endPage(address, size);
     for (auto page = firstPage(address); page < end;) {
         const auto slot = slotOf(page);
         const auto* region = regionOf(page);
-        if (region == nullptr) {
+        if (region == nullptr || region->gpuWrittenPages == 0) {
             page += std::min<std::uint64_t>(end - page, RegionPages - slot);
             continue;
         }

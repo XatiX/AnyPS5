@@ -143,6 +143,7 @@ private:
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::uint32_t unreportedPages = 0;
+        std::uint32_t gpuWrittenPages = 0;
     };
 
     struct Leaf {
