@@ -360,11 +360,10 @@ std::uint64_t ResidencyService::TranslateMapped(std::uint64_t address, std::uint
 std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint64_t address, std::uint64_t size) const {
     if (!Attached() || size == 0) return {0u, 0u};
     std::lock_guard lock(mutex);
-    const auto end = address + size;
-    if (end > MirrorWindow() || !ledger->Translate(address, std::min(end, (address & ~(ChunkBytes - 1)) + ChunkBytes) - address)) return {0u, 0u};
-    auto at = (address & ~(ChunkBytes - 1)) + ChunkBytes;
-    while (at < end && ledger->Translate(at, std::min(end, at + ChunkBytes) - at)) at += ChunkBytes;
-    return {ledger->MirrorAddress(address), std::min(end, at) - address};
+    if (address + size > MirrorWindow()) return {0u, 0u};
+    const auto held = ledger->HeldPrefix(address, size);
+    if (held == 0u) return {0u, 0u};
+    return {ledger->MirrorAddress(address), held};
 }
 
 std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {

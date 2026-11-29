@@ -119,6 +119,7 @@ public:
     std::size_t RemoveUnboundInside(std::uint64_t address, std::uint64_t size);
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     [[nodiscard]] std::uint64_t Removals() const;
+    [[nodiscard]] std::uint64_t HeldPrefix(std::uint64_t address, std::uint64_t size) const;
     void SetBudget(std::uint64_t bytes);
     void SetKeep(Keep next);
     std::uint64_t OpenWindow();
