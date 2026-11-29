@@ -109,6 +109,10 @@ public:
     DepthArray& operator=(const DepthArray&) = delete;
 
     [[nodiscard]] VkImageView View() const { return view; }
+    [[nodiscard]] VkImage Image() const { return image; }
+    [[nodiscard]] VkFormat Format() const { return format; }
+    [[nodiscard]] std::uint32_t Width() const { return width; }
+    [[nodiscard]] std::uint32_t Height() const { return height; }
     [[nodiscard]] std::uint32_t Layers() const { return layers; }
     bool Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources);
 
@@ -122,6 +126,7 @@ private:
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t layers = 0;

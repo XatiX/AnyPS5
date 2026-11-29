@@ -2295,6 +2295,40 @@ private:
         if (totals.reasons.size() < 24u || totals.reasons.contains(key)) totals.reasons[key]++;
     }
 
+    void maybeDumpDepthArray(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthArray>& array) {
+        static const long long seconds = [] {
+            const char* value = std::getenv("APS5_RECODE_DUMP_DEPTH_ARRAY");
+            return value == nullptr ? -1ll : std::strtoll(value, nullptr, 10);
+        }();
+        static const char* const directory = std::getenv("APS5_RECODE_DUMP_DIR");
+        if (seconds < 0 || directory == nullptr || depthArrayDumps >= 3u) return;
+        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(seconds)) return;
+        if (array->Format() != VK_FORMAT_D16_UNORM && array->Format() != VK_FORMAT_D32_SFLOAT) return;
+        const auto texel = array->Format() == VK_FORMAT_D16_UNORM ? 2u : 4u;
+        const auto commands = recorder.Commands();
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(array->Width()) * array->Height() * texel * array->Layers(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, array->Layers()};
+        region.imageExtent = {array->Width(), array->Height(), 1u};
+        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, array->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+        recorder.Keep(buffer);
+        recorder.Keep(array);
+        char name[160];
+        std::snprintf(name, sizeof(name), "/depth-array%u-%ux%ux%u-d%u.raw", depthArrayDumps, array->Width(), array->Height(), array->Layers(), texel * 8u);
+        recorder.OnComplete([buffer, file = std::string(directory) + name] {
+            auto* out = std::fopen(file.c_str(), "wb");
+            if (out == nullptr) return;
+            buffer->Invalidate();
+            const auto bytes = buffer->Bytes();
+            std::fwrite(bytes.data(), 1, bytes.size(), out);
+            std::fclose(out);
+        });
+        std::fprintf(stderr, "[recode-dump] depth array %u (%ux%u, %u layers) copied for dumping\n", depthArrayDumps, array->Width(), array->Height(), array->Layers());
+        ++depthArrayDumps;
+    }
+
     void drainSurfaces(const Context& context, Graphics::Recorder& recorder) {
         if (!pendingSampledDumps.empty()) {
             for (const auto& [record, program] : std::exchange(pendingSampledDumps, {})) maybeDumpSampled(context, recorder, record, program);
@@ -2302,6 +2336,7 @@ private:
         for (auto& pending : Images::Depths().Gathers(drawingDepth)) {
             if (!pending.array->Gather(recorder.Commands(), pending.sources)) continue;
             totals.depthArrayGathers++;
+            maybeDumpDepthArray(context, recorder, pending.array);
             recorder.Keep(pending.array);
             for (auto& source : pending.sources) {
                 if (source != nullptr) recorder.Keep(std::move(source));
@@ -5842,6 +5877,7 @@ private:
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
     std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;
+    std::uint32_t depthArrayDumps = 0;
     std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint64_t>> pendingSampledDumps;
     std::unique_ptr<Images::MetadataClears> metadataClears;
     std::unique_ptr<Images::HtileClears> htileClears;

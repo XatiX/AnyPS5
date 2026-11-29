@@ -125,7 +125,7 @@ VkImageView DepthRecord::SampledView(bool stencil) {
     return made;
 }
 
-DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers) : device(context.device), width(width), height(height), layers(layers) {
+DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers) : device(context.device), format(format), width(width), height(height), layers(layers) {
     destroyView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
     destroyImage = context.Function<PFN_vkDestroyImage>("vkDestroyImage");
     freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
