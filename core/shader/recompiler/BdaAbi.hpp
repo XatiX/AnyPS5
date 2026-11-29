@@ -98,7 +98,11 @@ inline constexpr std::uint32_t StorePagesWord = FaultPageListWord + FaultPageSlo
 inline constexpr std::uint32_t StorePageBaseWord = StorePagesWord + 2;
 inline constexpr std::uint32_t StorePageSlotsWord = StorePageBaseWord + 2;
 inline constexpr std::uint32_t StorePageOverflowWord = StorePageSlotsWord + 1;
-inline constexpr std::size_t FaultBufferBytes = (StorePageOverflowWord + 1) * sizeof(std::uint32_t);
+inline constexpr std::uint32_t ProbeCountWord = StorePageOverflowWord + 1;
+inline constexpr std::uint32_t ProbeSlots = 32;
+inline constexpr std::uint32_t ProbeSlotWords = 8;
+inline constexpr std::uint32_t ProbeListWord = ProbeCountWord + 1;
+inline constexpr std::size_t FaultBufferBytes = (ProbeListWord + ProbeSlots * ProbeSlotWords) * sizeof(std::uint32_t);
 static_assert((WrittenPageSlots & (WrittenPageSlots - 1)) == 0);
 static_assert(WrittenChunkPages == 32);
 

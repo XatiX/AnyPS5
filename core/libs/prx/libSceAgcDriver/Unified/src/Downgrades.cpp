@@ -537,6 +537,11 @@ void WatchProgramWrite(std::uint64_t codeAddress, std::uint64_t address, std::ui
     if (!Watching() || bytes == 0u) return;
     const auto hash = ProgramHash(codeAddress);
     if (!ListedHash(watchList(), hash)) return;
+    static const std::uint64_t only = [] {
+        const char* value = std::getenv("APS5_RECODE_WATCH_BYTES");
+        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+    }();
+    if (only != 0u && bytes != only) return;
     auto& state = watchState();
     std::lock_guard lock(state.mutex);
     for (const auto& range : state.ranges) {

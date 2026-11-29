@@ -131,6 +131,9 @@ void ResidencyService::Add(std::uint64_t address, std::uint64_t size) {
 
 void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached() || ranges.empty()) return;
+    if (Downgrades::Watching()) {
+        for (const auto& range : ranges) Downgrades::WatchTouch("any range queued for upload", range.address, range.size);
+    }
     if (!GuestMemory::GpuMutex().HeldByThisThread()) {
         for (const auto& range : ranges) {
             for (const auto& owned : MemoryCore::Get().Pages().GpuOwnedIn(range.address, range.size)) {

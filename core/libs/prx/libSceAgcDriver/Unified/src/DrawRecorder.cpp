@@ -89,8 +89,22 @@ bool writesFaultTokens() {
 }
 
 thread_local std::string knownPaths;
+thread_local std::uint64_t tracedKnownProgram = 0;
+thread_local std::uint64_t tracedKnownSerial = 0;
 
 void noteKnownPath(const char* path, std::uint64_t address, std::uint64_t bytes) {
+    if (tracedKnownProgram != 0u) {
+        static std::atomic<std::uint32_t> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 1500u) {
+            char words[96] = "";
+            if (bytes != 0u && bytes <= 16u && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(address), 16u, false)) {
+                std::uint32_t value[4]{};
+                std::memcpy(value, reinterpret_cast<const void*>(address), 16u);
+                std::snprintf(words, sizeof(words), " words %08x %08x %08x %08x", value[0], value[1], value[2], value[3]);
+            }
+            std::fprintf(stderr, "[recode-draw-known] serial %llu program %016llx %s 0x%llx+0x%llx%s\n", static_cast<unsigned long long>(tracedKnownSerial), static_cast<unsigned long long>(tracedKnownProgram), path, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), words);
+        }
+    }
     static const bool marking = std::getenv("APS5_RECODE_HANG_MARKS") != nullptr;
     if (!marking || knownPaths.size() > 200u) return;
     char text[64];
@@ -579,6 +593,7 @@ struct Totals {
     std::uint64_t knownMapped = 0;
     std::uint64_t knownPaged = 0;
     std::uint64_t knownCopied = 0;
+    std::uint64_t knownDirtyCopies = 0;
     std::uint64_t knownPointers = 0;
     std::uint64_t knownRefused = 0;
     std::uint64_t knownPrefixes = 0;
@@ -742,9 +757,13 @@ bool outputProbeDue(std::uint64_t codeAddress) {
         return value != nullptr ? static_cast<std::uint64_t>(std::max(std::atoi(value), 0)) : std::uint64_t{80};
     }();
     if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count()) < after) return false;
+    static const std::uint32_t prints = [] {
+        const char* value = std::getenv("APS5_RECODE_PROBE_PRINTS");
+        return value != nullptr ? static_cast<std::uint32_t>(std::max(std::atoi(value), 1)) : OutputProbePrints;
+    }();
     std::lock_guard lock(mutex);
     auto& entry = seen[codeAddress];
-    if (entry.second >= OutputProbePrints) return false;
+    if (entry.second >= prints) return false;
     ++entry.second;
     return true;
 }
@@ -777,6 +796,20 @@ void printOutput(std::uint64_t codeAddress, const char* route, std::uint64_t add
             std::snprintf(text, sizeof(text), " %08x", word);
             line += text;
         }
+        static const std::uint64_t sampled = [] {
+            const char* value = std::getenv("APS5_RECODE_PROBE_OFFSET");
+            return value != nullptr ? std::strtoull(value, nullptr, 16) : ~0ull;
+        }();
+        if (sampled != ~0ull && sampled + 8u * sizeof(std::uint32_t) <= bytes.size()) {
+            std::snprintf(text, sizeof(text), ", at +%llx", static_cast<unsigned long long>(sampled));
+            line += text;
+            for (std::size_t index = 0; index < 8u; ++index) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, bytes.data() + sampled + index * sizeof(word), sizeof(word));
+                std::snprintf(text, sizeof(text), " %08x", word);
+                line += text;
+            }
+        }
         line += ", non-zero";
         std::uint32_t shown = 0;
         for (std::size_t index = 0; index < words && shown < 8u; ++index) {
@@ -789,6 +822,21 @@ void printOutput(std::uint64_t codeAddress, const char* route, std::uint64_t add
         }
     }
     std::fprintf(stderr, "%s\n", line.c_str());
+    static const std::uint64_t dumpBytes = [] {
+        const char* value = std::getenv("APS5_RECODE_PROBE_DUMP_BYTES");
+        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+    }();
+    if (static const char* folder = std::getenv("APS5_RECODE_PROBE_DUMP"); folder != nullptr && *folder != '\0' && (dumpBytes == 0u || bytes.size() == dumpBytes)) {
+        static std::atomic<std::uint32_t> dumps{0};
+        if (const auto number = dumps.fetch_add(1, std::memory_order_relaxed); number < 60u) {
+            char name[512];
+            std::snprintf(name, sizeof(name), "%s/%03u-%016llx-%s-%llx.bin", folder, number, static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), route, static_cast<unsigned long long>(address));
+            if (auto* file = std::fopen(name, "wb"); file != nullptr) {
+                std::fwrite(bytes.data(), 1, bytes.size(), file);
+                std::fclose(file);
+            }
+        }
+    }
 }
 std::atomic<std::uint64_t> recordedFills{0};
 std::atomic<std::uint64_t> recordedCopies{0};
@@ -1935,7 +1983,7 @@ public:
         line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
         line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses; " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
         line += "; residency updates landed " + std::to_string(totals.residencyLands);
-        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
+        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms, pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
         line += text;
@@ -2305,6 +2353,9 @@ private:
         if (!span) return 0u;
         UploadClash::NoteTracked(address, bytes);
         const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, serial);
+        if (Downgrades::Watching()) {
+            for (const auto& range : mark.upload) Downgrades::WatchTouch("a range queued for upload before a known-buffer write", range.address, range.size);
+        }
         if (!mark.upload.empty()) residency.NoteDirty(mark.upload);
         for (const auto& range : mark.owned) totals.ownedBytes += range.size;
         for (const auto& range : mark.open) {
@@ -2349,6 +2400,15 @@ private:
             if (Abi::ForEachFaultPage(words, [&](std::uint64_t page) { pages.push_back(page); }) && !pages.empty()) {
                 totals.faultPages += pages.size();
                 if (servesFaultPages()) RouteMemory::ServeFaultPages(pages);
+            }
+        }
+        if (const auto probed = words[Abi::ProbeCountWord]; probed != 0u) {
+            static std::atomic<std::uint32_t> lines{0};
+            for (std::uint32_t slot = 0; slot < std::min(probed, Abi::ProbeSlots) && lines.fetch_add(1, std::memory_order_relaxed) < 600u; ++slot) {
+                const auto* entry = words + Abi::ProbeListWord + slot * Abi::ProbeSlotWords;
+                float position[4];
+                std::memcpy(position, entry + 3, sizeof(position));
+                std::fprintf(stderr, "[recode-probe-position] batch %llu program %08x vertex %u instance %u position %g %g %g %g z bits %08x (%u probed)\n", static_cast<unsigned long long>(serial), entry[0], entry[1], entry[2], position[0], position[1], position[2], position[3], entry[5], probed);
             }
         }
         std::memset(bytes.data(), 0, bytes.size());
@@ -2482,6 +2542,12 @@ private:
             RouteMemory::ServesOwned() && stage.program.result != nullptr &&
             std::ranges::any_of(stage.program.result->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
         landKnownWrites(completed);
+        static const char* const traced = std::getenv("APS5_RECODE_TRACE_DRAW_STATE");
+        tracedKnownProgram = traced != nullptr && *traced != '\0' && Downgrades::ListedHash(traced, Downgrades::ProgramHash(stage.program.codeAddress)) ? Downgrades::ProgramHash(stage.program.codeAddress) : 0u;
+        tracedKnownSerial = serial;
+        struct TraceEnd {
+            ~TraceEnd() { tracedKnownProgram = 0u; }
+        } traceEnd;
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             const auto write = [&](std::uint64_t device, std::uint64_t bytes) {
@@ -2544,7 +2610,10 @@ private:
                 write(copied, bytes);
                 return true;
             };
-            if (!preferOwned && copyReadOnly()) continue;
+            static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
+            const bool cpuDirty = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes && !MemoryCore::Get().Pages().CleanIn(address, bytes);
+            if (cpuDirty) totals.knownDirtyCopies++;
+            if ((!preferOwned || cpuDirty) && copyReadOnly()) continue;
             const bool large = bytes >= LargeKnownBytes;
             const auto removals = large ? ResidencyService::Get().Removals() : 0u;
             if (large) {
