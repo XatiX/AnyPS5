@@ -520,10 +520,7 @@ void ResidencyService::SetKeep(Residency::Keep next) {
 }
 
 std::uint64_t ResidencyService::Removals() const {
-    const auto offset = detaches.load(std::memory_order_relaxed) << 40u;
-    if (!Attached()) return offset;
-    std::lock_guard lock(mutex);
-    return offset + ledger->Removals() + ledger->Counts().evicted;
+    return (detaches.load(std::memory_order_relaxed) << 40u) + Residency::Unbinds();
 }
 
 std::uint64_t ResidencyService::ReadBackBytes() const {

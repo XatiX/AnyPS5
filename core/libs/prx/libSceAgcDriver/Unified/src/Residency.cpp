@@ -15,6 +15,8 @@ std::uint64_t segmentBase(std::uint64_t address) {
     return MirrorSegmentBase(address);
 }
 
+std::atomic<std::uint64_t> unbinds{0};
+
 constexpr std::uint64_t chunkBase(std::uint64_t address) {
     return address & ~(ChunkBytes - 1);
 }
@@ -146,12 +148,17 @@ void Residency::Remove(std::uint64_t address) {
     if (it == ranges.end()) return;
     release(it->second);
     ++removals;
+    unbinds.fetch_add(1, std::memory_order_acq_rel);
     ranges.erase(it);
 }
 
 std::uint64_t Residency::Removals() const {
     std::lock_guard lock(mutex);
     return removals;
+}
+
+std::uint64_t Residency::Unbinds() {
+    return unbinds.load(std::memory_order_acquire);
 }
 
 bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
@@ -375,6 +382,7 @@ std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t 
             continue;
         }
         ++removals;
+        unbinds.fetch_add(1, std::memory_order_acq_rel);
         it = ranges.erase(it);
         ++removed;
     }
@@ -394,6 +402,7 @@ std::vector<GuestSpan> Residency::Evict(std::uint64_t frame) {
         if (oldest == ranges.end()) break;
         release(oldest->second);
         ++evictedCount;
+        unbinds.fetch_add(1, std::memory_order_acq_rel);
         evicted.push_back({oldest->first, oldest->second.end - oldest->first});
     }
     return evicted;
