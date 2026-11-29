@@ -769,6 +769,25 @@ void printOutput(std::uint64_t codeAddress, const char* route, std::uint64_t add
     std::snprintf(text, sizeof(text), "[recode-output] %016llx %s 0x%llx+0x%llx: %llu of %llu words non-zero, sum 0x%llx, or 0x%08x, bits", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), route, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes.size()), static_cast<unsigned long long>(nonZero), static_cast<unsigned long long>(words), static_cast<unsigned long long>(sum), orAll);
     line = text;
     for (const auto count : bits) line += " " + std::to_string(count);
+    if (probesInputs()) {
+        line += ", first";
+        for (std::size_t index = 0; index < std::min<std::size_t>(words, 8u); ++index) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
+            std::snprintf(text, sizeof(text), " %08x", word);
+            line += text;
+        }
+        line += ", non-zero";
+        std::uint32_t shown = 0;
+        for (std::size_t index = 0; index < words && shown < 8u; ++index) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
+            if (word == 0u) continue;
+            std::snprintf(text, sizeof(text), " +%zx:%08x", index * sizeof(word), word);
+            line += text;
+            ++shown;
+        }
+    }
     std::fprintf(stderr, "%s\n", line.c_str());
 }
 std::atomic<std::uint64_t> recordedFills{0};
