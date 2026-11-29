@@ -317,6 +317,11 @@ bool SurfaceTable::ChangedSinceWrite(const Surface& surface) const {
     return gpuWrites.ChangedOwner(surface.key.address, surface.key.bytes, surface.imageStamp) != Events::TargetOwner;
 }
 
+bool SurfaceTable::ChangedWithoutOwnerSinceWrite(const Surface& surface) const {
+    std::lock_guard lock(mutex);
+    return shared.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.stamp) || gpuWrites.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.imageStamp);
+}
+
 void SurfaceTable::Touch(Surface& surface) {
     std::lock_guard lock(mutex);
     surface.used = ++clock;

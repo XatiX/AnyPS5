@@ -53,6 +53,7 @@ public:
     [[nodiscard]] bool ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner = 0, bool* exempted = nullptr) const;
     [[nodiscard]] ChangeLogCounts Counts() const;
     [[nodiscard]] std::uintptr_t ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
+    [[nodiscard]] bool ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const;
     [[nodiscard]] bool RegionChangedSince(std::uint32_t regionIndex, std::uint64_t stamp) const;
     static void AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices);
@@ -63,6 +64,7 @@ private:
         std::atomic<std::uint64_t> epoch{0};
         std::atomic<std::uintptr_t> owner{0};
         std::atomic<std::uint64_t> epochByOthers{0};
+        std::atomic<std::uint64_t> epochWithoutOwner{0};
     };
     struct Seen {
         std::uint64_t epoch = 0;
