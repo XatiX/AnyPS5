@@ -46,6 +46,8 @@ public:
     [[nodiscard]] bool Initialized() const { return initialized; }
     void Initialize(VkCommandBuffer commands, float clearDepth, std::uint8_t clearStencil);
     [[nodiscard]] VkImageView SampledView(bool stencil);
+    [[nodiscard]] VkImageView SampledArrayView();
+    [[nodiscard]] std::uint64_t DrawSerial() const { return drawSerial.load(std::memory_order_acquire); }
     [[nodiscard]] VkImageAspectFlags Aspects() const { return aspects; }
     void SetTiling(std::uint32_t swizzleMode, std::uint32_t xorBits) {
         swizzle = swizzleMode;
@@ -53,7 +55,10 @@ public:
     }
     [[nodiscard]] std::uint32_t Swizzle() const { return swizzle; }
     [[nodiscard]] std::uint32_t PipeBankXor() const { return pipeBankXor; }
-    void MarkDrawn() { drawn.store(true, std::memory_order_relaxed); }
+    void MarkDrawn() {
+        drawn.store(true, std::memory_order_relaxed);
+        drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+    }
     [[nodiscard]] bool TakeDrawn() { return drawn.exchange(false, std::memory_order_relaxed); }
     void SetInitialized() { initialized = true; }
     void NoteHtileWrite() { htileWritten.store(true, std::memory_order_release); }
@@ -83,8 +88,10 @@ private:
     VkImageView view = VK_NULL_HANDLE;
     VkImageView depthView = VK_NULL_HANDLE;
     VkImageView stencilView = VK_NULL_HANDLE;
+    VkImageView arrayView = VK_NULL_HANDLE;
     VkImageAspectFlags aspects = 0;
     bool initialized = false;
+    std::atomic<std::uint64_t> drawSerial{0};
     std::uint32_t swizzle = 0;
     std::uint32_t pipeBankXor = 0;
     std::atomic<bool> drawn{false};
@@ -92,6 +99,40 @@ private:
     std::atomic<bool> htileGpuWritten{false};
     std::atomic<bool> planeWritten{false};
     bool htileSaysCleared = false;
+};
+
+class DepthArray {
+public:
+    DepthArray(const Graphics::Context& context, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers);
+    ~DepthArray();
+    DepthArray(const DepthArray&) = delete;
+    DepthArray& operator=(const DepthArray&) = delete;
+
+    [[nodiscard]] VkImageView View() const { return view; }
+    [[nodiscard]] std::uint32_t Layers() const { return layers; }
+    bool Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources);
+
+private:
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkDestroyImageView destroyView = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    PFN_vkCmdPipelineBarrier pipelineBarrier = nullptr;
+    PFN_vkCmdCopyImage copyImage = nullptr;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t layers = 0;
+    bool initialized = false;
+    std::vector<const DepthRecord*> gatheredFrom;
+    std::vector<std::uint64_t> gatheredSerials;
+};
+
+struct PendingGather {
+    std::shared_ptr<DepthArray> array;
+    std::vector<std::shared_ptr<DepthRecord>> sources;
 };
 
 enum class HtileState {
@@ -117,6 +158,9 @@ class DepthRecords {
 public:
     [[nodiscard]] std::shared_ptr<DepthRecord> Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason);
     [[nodiscard]] std::shared_ptr<DepthRecord> At(std::uint64_t address, bool& stencil);
+    [[nodiscard]] std::shared_ptr<DepthArray> ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources);
+    [[nodiscard]] std::shared_ptr<DepthRecord> LayerAt(std::uint64_t address, std::uint32_t layer);
+    [[nodiscard]] std::vector<PendingGather> Gathers(std::uint64_t drawingDepth);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     std::size_t NoteHtileWrites(std::uint64_t address, std::uint64_t bytes);
@@ -133,6 +177,7 @@ public:
     void Clear() {
         std::lock_guard lock(mutex);
         records.clear();
+        arrays.clear();
         extentsCurrent = false;
         generation.fetch_add(1, std::memory_order_release);
     }
@@ -156,6 +201,7 @@ private:
 
     mutable std::mutex mutex;
     std::map<DepthKey, std::shared_ptr<DepthRecord>> records;
+    std::map<std::tuple<std::uint64_t, std::uint32_t, VkFormat, std::uint32_t, std::uint32_t>, std::shared_ptr<DepthArray>> arrays;
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
     mutable bool extentsCurrent = false;

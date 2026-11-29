@@ -72,6 +72,7 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
 
 DepthRecord::~DepthRecord() {
     if (depthView != VK_NULL_HANDLE) destroyView(device, depthView, nullptr);
+    if (arrayView != VK_NULL_HANDLE) destroyView(device, arrayView, nullptr);
     if (stencilView != VK_NULL_HANDLE) destroyView(device, stencilView, nullptr);
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
@@ -97,6 +98,18 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
     barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     initialized = true;
+    drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+VkImageView DepthRecord::SampledArrayView() {
+    if (arrayView != VK_NULL_HANDLE || (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) return arrayView;
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    viewInfo.format = key.format;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u};
+    Graphics::Check(createView(device, &viewInfo, nullptr, &arrayView), "vkCreateImageView recode depth record array view");
+    return arrayView;
 }
 
 VkImageView DepthRecord::SampledView(bool stencil) {
@@ -110,6 +123,114 @@ VkImageView DepthRecord::SampledView(bool stencil) {
     viewInfo.subresourceRange = {aspect, 0u, 1u, 0u, 1u};
     Graphics::Check(createView(device, &viewInfo, nullptr, &made), "vkCreateImageView recode depth record sampled view");
     return made;
+}
+
+DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t layers) : device(context.device), width(width), height(height), layers(layers) {
+    destroyView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
+    destroyImage = context.Function<PFN_vkDestroyImage>("vkDestroyImage");
+    freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
+    pipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    copyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {std::max(width, 1u), std::max(height, 1u), 1u};
+    info.mipLevels = 1;
+    info.arrayLayers = layers;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    Graphics::Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage recode depth array");
+    VkMemoryRequirements requirements{};
+    context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const auto allocated = context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &memory);
+    if (allocated != VK_SUCCESS) {
+        destroyImage(context.device, image, nullptr);
+        image = VK_NULL_HANDLE;
+        Graphics::Check(allocated, "vkAllocateMemory recode depth array");
+    }
+    Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory recode depth array");
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    viewInfo.format = format;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, layers};
+    Graphics::Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView recode depth array");
+}
+
+DepthArray::~DepthArray() {
+    if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
+    if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
+    if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
+}
+
+bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources) {
+    bool current = initialized && gatheredFrom.size() == sources.size();
+    for (std::size_t index = 0; current && index < sources.size(); ++index) {
+        current = gatheredFrom[index] == sources[index].get() && (sources[index] == nullptr || gatheredSerials[index] == sources[index]->DrawSerial());
+    }
+    if (current) return false;
+    gatheredFrom.clear();
+    gatheredSerials.clear();
+    for (const auto& source : sources) {
+        gatheredFrom.push_back(source.get());
+        gatheredSerials.push_back(source != nullptr ? source->DrawSerial() : 0u);
+    }
+    constexpr VkPipelineStageFlags shaderStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr VkPipelineStageFlags depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    std::vector<VkImageMemoryBarrier> barriers;
+    barriers.reserve(sources.size() + 1u);
+    for (const auto& source : sources) {
+        if (source == nullptr) continue;
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = source->Image();
+        barrier.subresourceRange = {source->Aspects(), 0u, 1u, 0u, 1u};
+        barriers.push_back(barrier);
+    }
+    VkImageMemoryBarrier target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    target.srcAccessMask = initialized ? VK_ACCESS_SHADER_READ_BIT : 0u;
+    target.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    target.oldLayout = initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    target.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    target.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    target.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    target.image = image;
+    target.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, layers};
+    barriers.push_back(target);
+    pipelineBarrier(commands, depthStages | shaderStages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
+    std::vector<VkImageCopy> copies;
+    for (std::uint32_t layer = 0; layer < sources.size() && layer < layers; ++layer) {
+        if (sources[layer] == nullptr) continue;
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+        copy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, layer, 1u};
+        copy.extent = {std::max(width, 1u), std::max(height, 1u), 1u};
+        copyImage(commands, sources[layer]->Image(), VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    }
+    for (auto& barrier : barriers) {
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        if (barrier.image == image) {
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        } else {
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+    }
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, depthStages | shaderStages, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
+    initialized = true;
+    return true;
 }
 
 void DepthRecords::indexExtents() const {
@@ -228,6 +349,76 @@ std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stenc
     return nullptr;
 }
 
+std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources) {
+    sources.clear();
+    if (layers < 2u) return nullptr;
+    std::lock_guard lock(mutex);
+    const DepthRecord* first = nullptr;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        std::shared_ptr<DepthRecord> match;
+        for (const auto& [key, record] : records) {
+            if (first == nullptr) {
+                if (key.slice != 0u) continue;
+                if (key.address != address) continue;
+            } else {
+                const auto& head = first->Key();
+                if (key.format != head.format || key.width != head.width || key.height != head.height || key.address != head.address + planeBytes(head) * layer) continue;
+            }
+            match = record;
+            break;
+        }
+        if (match == nullptr || match->Aspects() != VK_IMAGE_ASPECT_DEPTH_BIT) {
+            sources.clear();
+            return nullptr;
+        }
+        if (first == nullptr) first = match.get();
+        sources.push_back(std::move(match));
+    }
+    const auto& head = first->Key();
+    auto& made = arrays[{address, layers, head.format, head.width, head.height}];
+    if (made == nullptr) {
+        made = std::make_shared<DepthArray>(context, head.format, head.width, head.height, layers);
+        std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, head.width, head.height, static_cast<int>(head.format));
+    }
+    return made;
+}
+
+std::shared_ptr<DepthRecord> DepthRecords::LayerAt(std::uint64_t address, std::uint32_t layer) {
+    std::lock_guard lock(mutex);
+    const DepthKey* head = nullptr;
+    for (const auto& [key, record] : records) {
+        if (key.slice == 0u && key.address == address) {
+            head = &key;
+            break;
+        }
+    }
+    if (head == nullptr) return nullptr;
+    const auto wanted = head->address + planeBytes(*head) * layer;
+    for (const auto& [key, record] : records) {
+        if (key.address == wanted && key.format == head->format && key.width == head->width && key.height == head->height) return record;
+    }
+    return nullptr;
+}
+
+std::vector<PendingGather> DepthRecords::Gathers(std::uint64_t drawingDepth) {
+    std::lock_guard lock(mutex);
+    std::vector<PendingGather> found;
+    for (const auto& [shape, array] : arrays) {
+        const auto& [address, layers, format, width, height] = shape;
+        const DepthKey head{address, 0u, 0u, width, height, format, 0u};
+        if (drawingDepth >= address && drawingDepth < address + planeBytes(head) * layers) continue;
+        PendingGather pending{array, std::vector<std::shared_ptr<DepthRecord>>(layers)};
+        for (const auto& [key, record] : records) {
+            if (key.format != format || key.width != width || key.height != height || key.address < address) continue;
+            const auto offset = key.address - address;
+            if (offset % planeBytes(head) != 0u || offset / planeBytes(head) >= layers) continue;
+            if (record->Initialized()) pending.sources[offset / planeBytes(head)] = record;
+        }
+        found.push_back(std::move(pending));
+    }
+    return found;
+}
+
 std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason) {
     if (target.samples != 1u) {
         reason = "multisampled depth target";
@@ -266,7 +457,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     extentsCurrent = false;
     generation.fetch_add(1, std::memory_order_release);
     counts.created++;
-    if (counts.created <= 16u) std::fprintf(stderr, "[recode-depth] record 0x%llx stencil 0x%llx htile 0x%llx %ux%u format %d clear %g/%u\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.stencilAddress), static_cast<unsigned long long>(key.htileAddress), key.width, key.height, static_cast<int>(key.format), static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil));
+    if (counts.created <= 16u) std::fprintf(stderr, "[recode-depth] record 0x%llx stencil 0x%llx htile 0x%llx %ux%u format %d slice %u clear %g/%u\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.stencilAddress), static_cast<unsigned long long>(key.htileAddress), key.width, key.height, static_cast<int>(key.format), key.slice, static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil));
     return created;
 }
 
