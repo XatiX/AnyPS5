@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
+#include <cstdlib>
 #include <algorithm>
 #include <exception>
 #include <stdexcept>
@@ -289,15 +290,19 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
 
 bool SurfaceDetiler::depthPlanes(const DepthRecord& record, std::vector<DepthPlane>& planes, std::uint64_t& stagingBytes, std::string& reason) {
     const auto& key = record.Key();
-    if (key.format != VK_FORMAT_D32_SFLOAT && key.format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
-        reason = "depth format other than D32";
+    const bool d32 = key.format == VK_FORMAT_D32_SFLOAT || key.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const bool d16 = key.format == VK_FORMAT_D16_UNORM || key.format == VK_FORMAT_D16_UNORM_S8_UINT;
+    const bool d24 = key.format == VK_FORMAT_D24_UNORM_S8_UINT || key.format == VK_FORMAT_X8_D24_UNORM_PACK32;
+    static const bool otherFormats = std::getenv("APS5_RECODE_DEPTH_SEED_D32_ONLY") == nullptr;
+    if (!d32 && !(otherFormats && (d16 || d24))) {
+        reason = "depth format other than D32, D24 or D16";
         return false;
     }
     if (record.Swizzle() != Graphics::XorSwizzleMode(Graphics::TextureTileMode::kZ64KBX)) {
         reason = "depth plane outside the Z 64 KiB swizzle";
         return false;
     }
-    planes.push_back({key.address, 22u, 4u, VK_IMAGE_ASPECT_DEPTH_BIT});
+    planes.push_back({key.address, d16 ? 7u : d24 ? 20u : 22u, d16 ? 2u : 4u, VK_IMAGE_ASPECT_DEPTH_BIT});
     if (key.stencilAddress != 0u && (record.Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) planes.push_back({key.stencilAddress, 5u, 1u, VK_IMAGE_ASPECT_STENCIL_BIT});
     stagingBytes = 0;
     for (auto& plane : planes) {
