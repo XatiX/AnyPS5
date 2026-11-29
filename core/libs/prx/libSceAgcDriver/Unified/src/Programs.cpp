@@ -12,11 +12,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <set>
 #include <spirv/unified1/spirv.hpp>
 #include <cstdlib>
 #include <exception>
@@ -243,6 +245,24 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     request.context.memory = out.memory;
     static const bool dumpsRequests = std::getenv("APS5_DUMP_SHADERS") != nullptr;
     if (dumpsRequests) static_cast<void>(DriverDetail::Driver::dumpRequest(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), request));
+    if (static const char* folder = std::getenv("APS5_RECODE_DUMP_REQUESTS"); folder != nullptr && *folder != '\0') {
+        static const char* const listed = std::getenv("APS5_RECODE_DUMP_REQUEST_PROGRAMS");
+        const auto hash = Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
+        if (listed != nullptr && Downgrades::ListedHash(listed, hash)) {
+            static std::mutex mutex;
+            static std::set<std::uint64_t> written;
+            std::lock_guard lock(mutex);
+            if (written.insert(hash).second) {
+                char name[512];
+                std::snprintf(name, sizeof(name), "%s/request-%016llx.req", folder, static_cast<unsigned long long>(hash));
+                if (auto* file = std::fopen(name, "wb"); file != nullptr) {
+                    const auto text = ShaderRecompiler::RequestSerializer{}.Serialize(request);
+                    std::fwrite(text.data(), 1, text.size(), file);
+                    std::fclose(file);
+                }
+            }
+        }
+    }
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
     ShaderRecompiler::TemplateWords words;
