@@ -725,6 +725,14 @@ bool probesOutput(std::uint64_t codeAddress) {
     return list != nullptr && *list != '\0' && Downgrades::Active() && Downgrades::ListedHash(list, Downgrades::ProgramHash(codeAddress));
 }
 
+bool probesInputs() {
+    static const bool inputs = [] {
+        const char* value = std::getenv("APS5_RECODE_PROBE_INPUTS");
+        return value != nullptr && *value != '\0' && *value != '0';
+    }();
+    return inputs;
+}
+
 bool outputProbeDue(std::uint64_t codeAddress) {
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint32_t>> seen;
@@ -1764,15 +1772,23 @@ public:
         return false;
     }
 
-    void probeOutputs(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Resolve::ResolvedDraw& dispatch, std::uint64_t codeAddress) {
+    void probeOutputs(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Resolve::ResolvedDraw& dispatch, std::uint64_t codeAddress, bool inputs = false) {
         auto& residency = ResidencyService::Get();
         const auto copy = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+        const auto written = [&](const auto& read) {
+            for (std::size_t index = 0; index < dispatch.uses.size() && index < dispatch.imageBegin; ++index) {
+                const auto& use = dispatch.uses[index];
+                if (use.write && use.address < read.address + read.size && read.address < use.address + use.size) return true;
+            }
+            return false;
+        };
         for (std::size_t index = 0; index < dispatch.uses.size() && index < dispatch.imageBegin; ++index) {
             const auto& use = dispatch.uses[index];
-            if (!use.write || use.size == 0u || use.size > OutputProbeLimitBytes) continue;
+            if (use.write == inputs || use.size == 0u || use.size > OutputProbeLimitBytes) continue;
+            if (inputs && written(use)) continue;
             VkBuffer source = VK_NULL_HANDLE;
             VkDeviceSize offset = 0;
-            const char* where = "residency";
+            const char* where = inputs ? "residency-input" : "residency";
             if (const auto span = residency.Translate(use.address, use.size)) {
                 source = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle));
                 offset = span->offset;
@@ -4090,6 +4106,7 @@ private:
         noteFaultToken(context, *recorder, commands, dispatch.stages, FaultStage::compute, indirect ? "dispatch indirect" : "dispatch", groups[0], groups[1] * groups[2]);
         const bool probed = probesOutput(stage.program.codeAddress) && outputProbeDue(stage.program.codeAddress);
         if (probed && indirect) probeArguments(context, *recorder, commands, dispatch.operation.dispatch.indirectAddress, argumentBuffer, argumentOffset, stage.program.codeAddress);
+        if (probed && probesInputs()) probeOutputs(context, *recorder, commands, dispatch, stage.program.codeAddress, true);
         static const bool timesPrograms = std::getenv("APS5_PROFILE_GPU_DISPATCHES") != nullptr;
         const auto dispatchTiming = recorder->BeginGpuTiming(timesPrograms ? (std::uint64_t{0x7ed} << 48u) | (Downgrades::ProgramHash(stage.program.codeAddress) >> 16u) : DispatchTimingKey);
         if (indirect) {
@@ -6380,14 +6397,20 @@ void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::str
     Downgrades::RefuseExistingPath(codeAddress, work, refusal.empty() ? std::string("not resolved in time") : "resolve refused it: " + refusal);
 }
 
-void ProbeExistingWrites(Graphics::Recorder& recorder, std::uint64_t codeAddress, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
+void ProbeExistingWrites(Graphics::Recorder& recorder, std::uint64_t codeAddress, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads) {
     if (RecordActive() || writes.empty() || !probesOutput(codeAddress) || !outputProbeDue(codeAddress)) return;
-    for (const auto& [begin, end] : writes) {
-        if (end <= begin || end - begin > OutputProbeLimitBytes) continue;
-        recorder.OnComplete([codeAddress, address = begin, size = end - begin] {
+    const auto print = [&](std::uint64_t begin, std::uint64_t end, const char* where) {
+        if (end <= begin || end - begin > OutputProbeLimitBytes) return;
+        recorder.OnComplete([codeAddress, address = begin, size = end - begin, where] {
             if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size), false)) return;
-            printOutput(codeAddress, "old-path", address, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size)));
+            printOutput(codeAddress, where, address, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(size)));
         });
+    };
+    for (const auto& [begin, end] : writes) print(begin, end, "old-path");
+    if (!probesInputs()) return;
+    for (const auto& [begin, end] : reads) {
+        if (std::ranges::any_of(writes, [&](const auto& write) { return write.first < end && begin < write.second; })) continue;
+        print(begin, end, "old-path-input");
     }
 }
 
