@@ -1122,6 +1122,7 @@ void noteSampledSource(std::uint64_t program, std::uint64_t record, std::uint64_
     if (std::ranges::find(sourceRecords, std::pair{record, bytes}) == sourceRecords.end() && sourceRecords.size() < 64u) {
         sourceRecords.emplace_back(record, bytes);
         std::fprintf(stderr, "[recode-source] program %016llx samples record 0x%llx+0x%llx\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record), static_cast<unsigned long long>(bytes));
+        if (bytes >= 0x100000u) Downgrades::WatchSampled(program, record, bytes);
     }
 }
 
