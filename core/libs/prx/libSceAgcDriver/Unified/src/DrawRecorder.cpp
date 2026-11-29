@@ -1975,9 +1975,42 @@ public:
         std::fprintf(stderr, "%s\n", line.c_str());
     }
 
+    void traceWriters(const Resolve::ResolvedDraw& work, const char* what) {
+        static const std::vector<std::pair<std::uint64_t, std::uint64_t>> watched = [] {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> parsed;
+            const char* value = std::getenv("APS5_RECODE_TRACE_WRITERS");
+            for (const char* at = value; at != nullptr && *at != '\0';) {
+                char* end = nullptr;
+                const auto address = std::strtoull(at, &end, 16);
+                if (end == at) break;
+                std::uint64_t bytes = 1;
+                if (*end == ':') {
+                    const char* size = end + 1;
+                    bytes = std::max<std::uint64_t>(std::strtoull(size, &end, 16), 1u);
+                }
+                parsed.emplace_back(address, bytes);
+                at = *end == ',' ? end + 1 : end;
+            }
+            return parsed;
+        }();
+        if (watched.empty() || work.stages.empty()) return;
+        const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
+        for (std::size_t index = 0; index < work.uses.size(); ++index) {
+            const auto& use = work.uses[index];
+            if (!use.write) continue;
+            for (const auto& [address, bytes] : watched) {
+                if (use.address >= address + bytes || address >= use.address + use.size) continue;
+                if (!writersSeen.insert({program, use.address}).second) continue;
+                const char* kind = index >= work.imageBegin ? "image" : index >= work.targetBegin && index < work.targetEnd ? "target" : "memory";
+                std::fprintf(stderr, "[recode-writer] %016llx %s writes %s 0x%llx+0x%llx over 0x%llx\n", static_cast<unsigned long long>(program), what, kind, static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size), static_cast<unsigned long long>(address));
+            }
+        }
+    }
+
     void noteUses(const Resolve::ResolvedDraw& work, const char* what) {
         traceSmallReads(work);
         traceSourceWrites(work);
+        traceWriters(work, what);
         if (!Downgrades::Active() || work.stages.empty()) return;
         const auto code = work.stages.back().program.codeAddress;
         if (!usesNoted.insert(code).second) return;
@@ -4062,18 +4095,29 @@ private:
         const auto block = std::max(Graphics::BlockWidth(vulkan->Resource().format), 1u);
         const auto width = record->key.width;
         const auto height = record->key.height;
-        if (Downgrades::Active()) std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u guest format %u vk %u, %u bytes per element, block %u, by %016llx\n", static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Resource().format), static_cast<unsigned>(vulkan->Format()), elementBytes, block, static_cast<unsigned long long>(program));
+        if (Downgrades::Active()) {
+            std::uint64_t nonZero = 0;
+            std::uint64_t checked = 0;
+            for (std::uint64_t page = record->key.address & ~(PageBytes - 1u); page < record->key.address + record->key.bytes; page += PageBytes) {
+                if (!Protector::Readable(page)) continue;
+                const auto* words = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(page));
+                for (std::uint64_t at = 0; at < PageBytes / 8u; ++at) nonZero += words[at] != 0u ? 1u : 0u;
+                checked += PageBytes / 8u;
+            }
+            std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u guest format %u vk %u, %u bytes per element, block %u, by %016llx; guest memory %.2f %% non-zero (%llu words checked)\n", static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Resource().format), static_cast<unsigned>(vulkan->Format()), elementBytes, block, static_cast<unsigned long long>(program), checked != 0u ? 100.0 * static_cast<double>(nonZero) / static_cast<double>(checked) : 0.0, static_cast<unsigned long long>(checked));
+        }
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((width + block - 1u) / block) * ((height + block - 1u) / block) * elementBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto layers = vulkan->Volume() ? 1u : std::clamp(vulkan->Geometry().imageLayers, 1u, 12u);
+        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((width + block - 1u) / block) * ((height + block - 1u) / block) * elementBytes * layers, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, layers};
         region.imageExtent = {width, height, 1u};
         context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         char name[192];
-        std::snprintf(name, sizeof(name), "sampled-p%016llx-record-%llx-L0-%ux%u-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Format()));
+        std::snprintf(name, sizeof(name), "sampled-p%016llx-record-%llx-L0-%ux%u%s-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), width, height, layers > 1u ? ("x" + std::to_string(layers)).c_str() : "", static_cast<unsigned>(vulkan->Format()));
         recorder.OnComplete([buffer, file = request.directory + "/" + name] {
             auto* out = std::fopen(file.c_str(), "wb");
             if (out == nullptr) return;
@@ -5780,6 +5824,7 @@ private:
     std::set<std::uint32_t> seenFaults;
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;
     std::unique_ptr<Images::MetadataClears> metadataClears;
     std::unique_ptr<Images::HtileClears> htileClears;
     std::uint64_t recordingProgram = 0;
