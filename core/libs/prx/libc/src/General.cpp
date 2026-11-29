@@ -28,6 +28,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <io.h>
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
@@ -923,11 +924,38 @@ extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* pa
     return ResolveLocked(path, module, true);
 }
 
+#ifdef _WIN32
+namespace {
+
+std::optional<bool> ResidentPagesAllow(std::uintptr_t start, std::size_t bytes, DWORD allowed) {
+    constexpr std::uintptr_t PageBytes = 0x1000;
+    constexpr std::size_t MostPages = 8;
+    const auto first = start & ~(PageBytes - 1u);
+    const auto pages = static_cast<std::size_t>((start + bytes - 1u - first) / PageBytes + 1u);
+    if (pages > MostPages) return std::nullopt;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, MostPages> queried{};
+    for (std::size_t page = 0; page < pages; ++page) queried[page].VirtualAddress = reinterpret_cast<PVOID>(first + page * PageBytes);
+    if (K32QueryWorkingSetEx(GetCurrentProcess(), queried.data(), static_cast<DWORD>(pages * sizeof(queried[0]))) == 0) return std::nullopt;
+    for (std::size_t page = 0; page < pages; ++page) {
+        const auto& attributes = queried[page].VirtualAttributes;
+        if (attributes.Valid == 0) return std::nullopt;
+        const DWORD protection = static_cast<DWORD>(attributes.Win32Protection);
+        if ((protection & PAGE_GUARD) != 0 || (protection & allowed) == 0) return false;
+    }
+    return true;
+}
+
+}
+#endif
+
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes) {
     const RestoreErrno restore;
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(source);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef _WIN32
+    if (const auto resident = ResidentPagesAllow(start, bytes, PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) return *resident;
+#endif
     for (auto address = start; address < start + bytes;) {
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
@@ -962,6 +990,9 @@ extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes)
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef _WIN32
+    if (const auto resident = ResidentPagesAllow(start, bytes, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) return *resident;
+#endif
     for (auto address = start; address < start + bytes;) {
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
