@@ -1794,6 +1794,7 @@ public:
     void probeOutputs(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Resolve::ResolvedDraw& dispatch, std::uint64_t codeAddress, bool inputs = false) {
         auto& residency = ResidencyService::Get();
         const auto copy = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+        if (!inputs) std::fprintf(stderr, "[recode-output-at] %016llx submission %llu\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), static_cast<unsigned long long>(dispatch.operation.submission));
         const auto written = [&](const auto& read) {
             for (std::size_t index = 0; index < dispatch.uses.size() && index < dispatch.imageBegin; ++index) {
                 const auto& use = dispatch.uses[index];
@@ -4588,6 +4589,10 @@ private:
                 }
                 const auto address = vertexAddress(attribute);
                 inputRanges.push_back({address, unclampedInputEnd(attribute, address, address + Graphics::VertexBufferExtent(attribute)), 0});
+                if (static const char* listed = std::getenv("APS5_RECODE_TRACE_DRAW_STATE"); listed != nullptr && *listed != '\0' && Downgrades::ListedHash(listed, Downgrades::ProgramHash(draw.stages.front().program.codeAddress))) {
+                    static std::atomic<std::uint32_t> lines{0};
+                    if (lines.fetch_add(1, std::memory_order_relaxed) < 400u) std::fprintf(stderr, "[recode-draw-input] program %016llx submission %llu attribute %zu address 0x%llx extent 0x%llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(draw.stages.front().program.codeAddress)), static_cast<unsigned long long>(draw.operation.submission), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(Graphics::VertexBufferExtent(attribute)));
+                }
             }
             const auto unions = mergeInputs(inputRanges);
             std::vector<DrawInput> unionInputs;
