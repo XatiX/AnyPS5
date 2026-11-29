@@ -77,6 +77,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     ledger->SetKeep(keep);
     uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges);
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
+    uploads->SetReader([](std::uint64_t address, std::span<std::byte> destination) { GuestMemory::ReadCommittedUnsynced(address, destination); });
     if (MirrorAddressing()) {
         constexpr auto tableBytes = Abi::MirrorTableWords * sizeof(std::uint32_t);
         mirrorTable = std::make_shared<Graphics::Buffer>(*context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ShaderReadMemory(*context, tableBytes));

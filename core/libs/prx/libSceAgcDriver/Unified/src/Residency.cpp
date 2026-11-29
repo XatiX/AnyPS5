@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 
@@ -9,7 +10,14 @@ namespace AgcDriver::Unified {
 
 namespace {
 
-std::atomic<std::uint64_t> mirrorWindow{MirrorWindowBytes};
+std::uint64_t firstMirrorWindow() {
+    const char* value = std::getenv("APS5_RECODE_MIRROR_WINDOW_GIB");
+    const auto asked = value != nullptr ? std::strtoull(value, nullptr, 0) : 0ull;
+    const auto steps = (asked << 30u) / MirrorWindowStep;
+    return steps != 0u && steps * MirrorWindowStep < MirrorWindowBytes ? steps * MirrorWindowStep : MirrorWindowBytes;
+}
+
+std::atomic<std::uint64_t> mirrorWindow{firstMirrorWindow()};
 
 std::uint64_t segmentBase(std::uint64_t address) {
     return MirrorSegmentBase(address);
