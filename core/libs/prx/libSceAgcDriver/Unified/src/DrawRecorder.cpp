@@ -1986,13 +1986,23 @@ public:
         std::snprintf(text, sizeof(text), "%016llx %s:", static_cast<unsigned long long>(Downgrades::ProgramHash(code)), what);
         line += text;
         constexpr std::size_t Shown = 28;
-        for (std::size_t index = 0; index < work.uses.size() && index < Shown; ++index) {
-            const auto& use = work.uses[index];
-            const char* kind = index >= work.imageBegin ? "image" : index >= work.targetBegin && index < work.targetEnd ? "target" : "memory";
-            std::snprintf(text, sizeof(text), " %s %s 0x%llx+0x%llx", use.write ? "WRITE" : "read", kind, static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size));
-            line += text;
+        std::size_t memoryShown = 0;
+        std::size_t memoryHidden = 0;
+        for (const bool memoryPass : {false, true}) {
+            for (std::size_t index = 0; index < work.uses.size(); ++index) {
+                const auto& use = work.uses[index];
+                const bool memory = index < work.imageBegin && !(index >= work.targetBegin && index < work.targetEnd);
+                if (memory != memoryPass) continue;
+                if (memory && memoryShown++ >= Shown) {
+                    ++memoryHidden;
+                    continue;
+                }
+                const char* kind = !memory && index >= work.imageBegin ? "image" : memory ? "memory" : "target";
+                std::snprintf(text, sizeof(text), " %s %s 0x%llx+0x%llx", use.write ? "WRITE" : "read", kind, static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size));
+                line += text;
+            }
         }
-        if (work.uses.size() > Shown) line += " ... " + std::to_string(work.uses.size() - Shown) + " more";
+        if (memoryHidden != 0u) line += " ... " + std::to_string(memoryHidden) + " more memory ranges";
         for (const auto& stage : work.stages) {
             if (stage.program.variant == nullptr) continue;
             const auto& infos = stage.program.variant->info.info.knownBuffers;
@@ -3649,6 +3659,11 @@ private:
         entry.imagesStamp = imagesStamp;
         if (!fresh && !rebased && !anyStale) {
             totals.tableImageHits++;
+            if (context.recorder != nullptr && !recordDumpRequest().directory.empty()) {
+                for (const auto& record : entry.records) {
+                    if (record != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
+                }
+            }
             stage.tableMap = entry.bound;
             noteTableStorage(context, entry);
             return true;
@@ -4030,7 +4045,11 @@ private:
             return value == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
         }();
         const auto& request = recordDumpRequest();
-        if (wanted == 0 || program != wanted || request.directory.empty()) return;
+        static const std::uint32_t minimumWidth = [] {
+            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_MIN_WIDTH");
+            return value == nullptr ? 0u : static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+        }();
+        if (wanted == 0 || program != wanted || request.directory.empty() || record->key.width < minimumWidth) return;
         if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
         if (sampledDumps.contains(record->key.address) || sampledDumps.size() >= 16u) return;
         sampledDumps.insert(record->key.address);
@@ -5567,7 +5586,7 @@ private:
             bool stencilPlane = false;
             if (auto depth = Images::Depths().At(surface.address, stencilPlane)) {
                 const auto layers = key->view.lastArray + 1u;
-                if (seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(layers)).second) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
+                if (seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray) + "-" + std::to_string(layers) + " by " + std::to_string(Downgrades::ProgramHash(codeAddress))).second) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
                 const bool arrayKind = deferred.request.kind >= ShaderRecompiler::RuntimeAbi::FirstImageBinding && (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u == 3u;
                 if (!stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
                     std::vector<std::shared_ptr<Images::DepthRecord>> sources;
