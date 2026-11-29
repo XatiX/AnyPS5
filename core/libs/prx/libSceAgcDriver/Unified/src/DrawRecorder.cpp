@@ -1303,6 +1303,14 @@ bool seedsDepth() {
     return seeds;
 }
 
+bool dumpsSampled(std::uint64_t program) {
+    static const std::uint64_t wanted = [] {
+        const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_BY");
+        return value == nullptr || std::getenv("APS5_RECODE_DUMP_DIR") == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
+    }();
+    return wanted != 0u && program == wanted;
+}
+
 bool gathersDepthArrays() {
     static const bool gathers = std::getenv("APS5_RECODE_DEPTH_ARRAY_LAYER0") == nullptr;
     return gathers;
@@ -2288,6 +2296,9 @@ private:
     }
 
     void drainSurfaces(const Context& context, Graphics::Recorder& recorder) {
+        if (!pendingSampledDumps.empty()) {
+            for (const auto& [record, program] : std::exchange(pendingSampledDumps, {})) maybeDumpSampled(context, recorder, record, program);
+        }
         for (auto& pending : Images::Depths().Gathers(drawingDepth)) {
             if (!pending.array->Gather(recorder.Commands(), pending.sources)) continue;
             totals.depthArrayGathers++;
@@ -3692,9 +3703,11 @@ private:
         entry.imagesStamp = imagesStamp;
         if (!fresh && !rebased && !anyStale) {
             totals.tableImageHits++;
-            if (context.recorder != nullptr && !recordDumpRequest().directory.empty()) {
+            if (dumpsSampled(Downgrades::ProgramHash(stage.program.codeAddress))) {
                 for (const auto& record : entry.records) {
-                    if (record != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
+                    if (record == nullptr) continue;
+                    if (context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
+                    else if (pendingSampledDumps.size() < 64u) pendingSampledDumps.emplace_back(record, Downgrades::ProgramHash(stage.program.codeAddress));
                 }
             }
             stage.tableMap = entry.bound;
@@ -3804,7 +3817,7 @@ private:
         return left.kind == right.kind && left.flags == right.flags && left.words == right.words;
     }
 
-    void noteStorageWrites(const Context& context, Graphics::Recorder& recorder, std::span<const std::shared_ptr<Graphics::StorageTexture>> written) {
+    void noteStorageWrites(const Context& context, Graphics::Recorder& recorder, std::span<const std::shared_ptr<Graphics::StorageTexture>> written, std::uint64_t program = 0) {
         for (const auto& texture : written) {
             recorder.Keep(texture);
             texture->MarkDirty();
@@ -3818,6 +3831,7 @@ private:
             static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
             static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
             if (surfaceTable != nullptr) markRecordWritten(recorder, *surfaceTable, *record);
+            if (program != 0u && dumpsRecords()) maybeDumpRecord(context, recorder, record, program);
             totals.recordWrites++;
         }
     }
@@ -4015,14 +4029,15 @@ private:
             if (request.trace && level != writtenLevel) continue;
             const auto width = std::max(record->key.width >> level, 1u);
             const auto height = std::max(record->key.height >> level, 1u);
-            auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(width) * height * elementBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            const auto slices = vulkan->Volume() ? std::max(vulkan->Geometry().imageDepth >> level, 1u) : 1u;
+            auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(width) * height * slices * elementBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, 1u};
-            region.imageExtent = {width, height, 1u};
+            region.imageExtent = {width, height, slices};
             context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
             recorder.Keep(buffer);
             char name[192];
-            std::snprintf(name, sizeof(name), "%srecord-%llx-L%u-%ux%u-vk%u.raw", prefix.c_str(), static_cast<unsigned long long>(record->key.address), level, width, height, static_cast<unsigned>(vulkan->Format()));
+            std::snprintf(name, sizeof(name), "%srecord-%llx-L%u-%ux%u%s-vk%u.raw", prefix.c_str(), static_cast<unsigned long long>(record->key.address), level, width, height, slices > 1u ? ("x" + std::to_string(slices)).c_str() : "", static_cast<unsigned>(vulkan->Format()));
             recorder.OnComplete([buffer, file = request.directory + "\\" + name] {
                 auto* out = std::fopen(file.c_str(), "wb");
                 if (out == nullptr) {
@@ -4108,16 +4123,17 @@ private:
         }
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const auto slices = vulkan->Volume() ? std::clamp(vulkan->Geometry().imageDepth, 1u, 64u) : 1u;
         const auto layers = vulkan->Volume() ? 1u : std::clamp(vulkan->Geometry().imageLayers, 1u, 12u);
-        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((width + block - 1u) / block) * ((height + block - 1u) / block) * elementBytes * layers, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((width + block - 1u) / block) * ((height + block - 1u) / block) * elementBytes * layers * slices, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, layers};
-        region.imageExtent = {width, height, 1u};
+        region.imageExtent = {width, height, slices};
         context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         char name[192];
-        std::snprintf(name, sizeof(name), "sampled-p%016llx-record-%llx-L0-%ux%u%s-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), width, height, layers > 1u ? ("x" + std::to_string(layers)).c_str() : "", static_cast<unsigned>(vulkan->Format()));
+        std::snprintf(name, sizeof(name), "sampled-p%016llx-record-%llx-L0-%ux%u%s-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), width, height, layers * slices > 1u ? ("x" + std::to_string(layers * slices)).c_str() : "", static_cast<unsigned>(vulkan->Format()));
         recorder.OnComplete([buffer, file = request.directory + "/" + name] {
             auto* out = std::fopen(file.c_str(), "wb");
             if (out == nullptr) return;
@@ -4359,7 +4375,7 @@ private:
         for (const auto& owned : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owned));
         if (stage.tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(stage.tableMap));
         if (pageTable != nullptr) recorder->Keep(pageTable);
-        noteStorageWrites(context, *recorder, written);
+        noteStorageWrites(context, *recorder, written, Downgrades::ProgramHash(stage.program.codeAddress));
         if (nanCensus().draws != 0u && censusReads().empty()) {
             for (const auto& record : writtenRecords) censusRecord(context, *recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
         }
@@ -5695,6 +5711,7 @@ private:
         viewKey.lastArray += layer;
         if (record != nullptr) noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
         if (record != nullptr && context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress));
+        if (record != nullptr && context.recorder == nullptr && dumpsSampled(Downgrades::ProgramHash(codeAddress)) && pendingSampledDumps.size() < 64u) pendingSampledDumps.emplace_back(record, Downgrades::ProgramHash(codeAddress));
         if (record != nullptr && sourcesOfProgram() == 0 && !targetTraceList().empty() && tracedProgram(Downgrades::ProgramHash(codeAddress)) && targetTraceLines.fetch_add(1, std::memory_order_relaxed) < (targetTraceList() == "all" ? 20000u : 400u)) {
             std::fprintf(stderr, "[recode-sampled] program %016llx slot %u kind %u 0x%llx %ux%u mips %u view levels %u-%u layers %u-%u format %u -> record 0x%llx mips %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), deferred.index, deferred.request.kind, static_cast<unsigned long long>(surface.address), surface.width, surface.height, surface.mips, viewKey.baseLevel, viewKey.lastLevel, viewKey.baseArray, viewKey.lastArray, viewKey.format, static_cast<unsigned long long>(record->key.address), record->key.mips);
         }
@@ -5825,6 +5842,7 @@ private:
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
     std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;
+    std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint64_t>> pendingSampledDumps;
     std::unique_ptr<Images::MetadataClears> metadataClears;
     std::unique_ptr<Images::HtileClears> htileClears;
     std::uint64_t recordingProgram = 0;
