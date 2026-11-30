@@ -9116,8 +9116,9 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
     countStorageWriteBack(drawn.rect ? storedBytes : guestBytes, false, drawn.drawn);
     if (profile) Profile().storageGpu += timer.lap();
     if (dump) {
-        char name[64];
-        std::snprintf(name, sizeof(name), "storage_%llx_%d.raw", static_cast<unsigned long long>(descriptor.baseAddress), dumps++);
+        char name[512];
+        const char* directory = std::getenv("APS5_DUMP_STORAGE_DIR");
+        std::snprintf(name, sizeof(name), "%s%sstorage_%llx_%d.raw", directory != nullptr ? directory : "", directory != nullptr ? "/" : "", static_cast<unsigned long long>(descriptor.baseAddress), dumps++);
         if (std::FILE* file = std::fopen(name, "wb")) {
             const std::uint32_t header[3] = {mips[0].pitchBytes / static_cast<std::uint32_t>(elementBytes), mips[0].height, static_cast<std::uint32_t>(storageFormat)};
             std::fwrite(header, sizeof(header), 1, file);
