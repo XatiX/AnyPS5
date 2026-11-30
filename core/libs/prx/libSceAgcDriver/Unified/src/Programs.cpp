@@ -435,6 +435,15 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
                 std::snprintf(part, sizeof(part), "; depth bias constant %g slope %g clamp %g%s", static_cast<double>(state.depthBiasConstant), static_cast<double>(state.depthBiasSlope), static_cast<double>(state.depthBiasClamp), state.depthBiasPerFace ? " per face" : "");
                 line += part;
             }
+            {
+                const auto reg = [&](std::uint32_t offset) {
+                    const auto it = queue.context.find(offset);
+                    return it == queue.context.end() ? 0xeeeeeeeeu : static_cast<unsigned>(it->second);
+                };
+                char part[160];
+                std::snprintf(part, sizeof(part), "; raster %08x offset format %08x clamp %08x front %08x %08x back %08x %08x", reg(0x205), reg(0x2de), reg(0x2df), reg(0x2e0), reg(0x2e1), reg(0x2e2), reg(0x2e3));
+                line += part;
+            }
             for (const auto& blend : state.blends) {
                 char part[96];
                 std::snprintf(part, sizeof(part), "; blend %u colour %d %d op %d alpha %d %d op %d mask %x", blend.blendEnable, static_cast<int>(blend.srcColorBlendFactor), static_cast<int>(blend.dstColorBlendFactor), static_cast<int>(blend.colorBlendOp), static_cast<int>(blend.srcAlphaBlendFactor), static_cast<int>(blend.dstAlphaBlendFactor), static_cast<int>(blend.alphaBlendOp), static_cast<unsigned>(blend.colorWriteMask));
