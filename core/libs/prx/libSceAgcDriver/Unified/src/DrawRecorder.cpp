@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -517,6 +518,11 @@ struct KnownWrite {
     std::shared_ptr<const std::vector<std::byte>> before;
 };
 
+struct BatchedWrites {
+    std::mutex mutex;
+    std::vector<KnownWrite> writes;
+};
+
 struct Totals {
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
@@ -554,6 +560,7 @@ struct Totals {
     std::uint64_t targetMemoHits = 0;
     std::uint64_t targetMemoMisses = 0;
     std::uint64_t residencyLands = 0;
+    std::uint64_t landingsJoined = 0;
     std::uint64_t faults = 0;
     std::uint64_t unmappedFaults = 0;
     std::uint64_t faultPages = 0;
@@ -2102,7 +2109,7 @@ public:
         line += "; storage images written by draws " + std::to_string(totals.drawStorageWrites);
         line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
         line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses; " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
-        line += "; residency updates landed " + std::to_string(totals.residencyLands);
+        line += "; residency updates landed " + std::to_string(totals.residencyLands) + "; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
         line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
@@ -2405,8 +2412,27 @@ private:
             it = knownWrites.erase(it);
         }
         if (due.empty()) return;
-        auto held = std::make_shared<std::vector<KnownWrite>>(std::move(due));
-        LandAfterBatch(*context.recorder, [held] { landInCompletion(*held); });
+        static const bool perOperation = std::getenv("APS5_RECODE_LANDINGS_PER_OPERATION") != nullptr;
+        auto& recorder = *context.recorder;
+        if (!perOperation && openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) {
+            std::lock_guard lock(openLanding->mutex);
+            for (auto& written : due) openLanding->writes.push_back(std::move(written));
+            totals.landingsJoined++;
+            return;
+        }
+        auto held = std::make_shared<BatchedWrites>();
+        held->writes = std::move(due);
+        LandAfterBatch(recorder, [held] {
+            std::vector<KnownWrite> writes;
+            {
+                std::lock_guard lock(held->mutex);
+                writes = std::move(held->writes);
+            }
+            landInCompletion(writes);
+        });
+        openLanding = std::move(held);
+        openLandingRecorder = recorder.Id();
+        openLandingSerial = recorder.OpenBatchSerial();
     }
 
     void landWrites() {
@@ -5897,6 +5923,9 @@ private:
     std::uint64_t ringAddress = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
     TargetMemo targetMemo;
+    std::shared_ptr<BatchedWrites> openLanding;
+    std::uint64_t openLandingRecorder = 0;
+    std::uint64_t openLandingSerial = 0;
     std::deque<FaultBuffer> faults;
     std::deque<KnownWrite> knownWrites;
     std::vector<std::shared_ptr<Images::Surface>> writtenRecords;
@@ -6062,6 +6091,7 @@ bool usesHostCopyThread() {
 }
 
 void hostCopyLoop() {
+    StartHostCopySampler();
     auto& copies = hostCopies();
     std::unique_lock lock(copies.mutex);
     for (;;) {

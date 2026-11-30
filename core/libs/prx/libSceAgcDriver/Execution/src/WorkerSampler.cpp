@@ -44,6 +44,7 @@ std::jthread workerSamplerThread;
 std::jthread committerSamplerThread;
 std::jthread laneSamplerThread;
 std::jthread loopSamplerThread;
+std::jthread hostCopySamplerThread;
 
 std::optional<std::string> ConfiguredPath(const wchar_t* value) {
     if (value == nullptr) return std::nullopt;
@@ -395,9 +396,15 @@ void StartLoopSampler(std::uint32_t queue) {
     if (queue == sampledQueue) StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_LOOP")), loopSamplerThread);
 }
 
+void StartHostCopySampler() {
+    StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_HOST_COPY")), hostCopySamplerThread);
+}
+
 void StopWorkerSampler() {
     loopSamplerThread.request_stop();
     if (loopSamplerThread.joinable()) loopSamplerThread.join();
+    hostCopySamplerThread.request_stop();
+    if (hostCopySamplerThread.joinable()) hostCopySamplerThread.join();
     processSamplerThread.request_stop();
     workerSamplerThread.request_stop();
     committerSamplerThread.request_stop();
@@ -413,6 +420,7 @@ void StartWorkerSampler(std::uint32_t) {}
 void StartCommitterSampler() {}
 void StartLaneSampler(std::uint32_t) {}
 void StartLoopSampler(std::uint32_t) {}
+void StartHostCopySampler() {}
 void StartThreadsSampler() {}
 void StopWorkerSampler() {}
 #endif
