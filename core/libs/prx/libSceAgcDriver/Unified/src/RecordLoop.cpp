@@ -51,6 +51,9 @@ struct Totals {
     std::atomic<std::uint64_t> labels{0};
     std::atomic<std::uint64_t> labelsAtOnce{0};
     std::atomic<std::uint64_t> interrupts{0};
+    std::atomic<std::uint64_t> interruptsTimed{0};
+    std::atomic<std::uint64_t> interruptToDoneNanoseconds{0};
+    std::atomic<std::uint64_t> interruptDoneToDeliveredNanoseconds{0};
     std::atomic<std::uint64_t> waits{0};
     std::atomic<std::uint64_t> waitsFromTable{0};
     std::atomic<std::uint64_t> waitsFromGuest{0};
@@ -916,7 +919,17 @@ private:
                 if (select != 0u && select != 3u) {
                     const auto interrupt = item.words[7] & 0x0fffffffu;
                     const auto target = queue;
-                    if (!context.recorder->AfterRecordedWork([target, interrupt] { Record::AfterLandings([target, interrupt] { deliverInterrupt(target, interrupt); }); })) deliverInterrupt(target, interrupt);
+                    const auto reached = std::chrono::steady_clock::now();
+                    if (!context.recorder->AfterRecordedWork([target, interrupt, reached] {
+                            const auto done = std::chrono::steady_clock::now();
+                            Record::AfterLandings([target, interrupt, reached, done] {
+                                const auto delivered = std::chrono::steady_clock::now();
+                                totals().interruptToDoneNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(done - reached).count()), std::memory_order_relaxed);
+                                totals().interruptDoneToDeliveredNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delivered - done).count()), std::memory_order_relaxed);
+                                totals().interruptsTimed.fetch_add(1, std::memory_order_relaxed);
+                                deliverInterrupt(target, interrupt);
+                            });
+                        })) deliverInterrupt(target, interrupt);
                     submitSoon(*context.recorder);
                 }
             }
@@ -1290,7 +1303,10 @@ std::string Line() {
         handed = shared.handed.size();
         reached = shared.reached.size();
     }
-    return std::string(text) + "; label submits deferred " + std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
+    const auto timed = totals().interruptsTimed.load();
+    char interruptText[200];
+    std::snprintf(interruptText, sizeof(interruptText), "; interrupts timed %llu, packet to batch done %.2f ms, batch done to delivered %.2f ms on average", static_cast<unsigned long long>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptToDoneNanoseconds.load()) / 1e6 / static_cast<double>(timed), timed == 0u ? 0.0 : static_cast<double>(totals().interruptDoneToDeliveredNanoseconds.load()) / 1e6 / static_cast<double>(timed));
+    return std::string(text) + interruptText + "; label submits deferred " +std::to_string(totals().submitsDeferred.load()) + "; recorder kept moving by the loop: " + std::to_string(totals().keptSubmits.load()) + " submits, " + std::to_string(totals().keptReaps.load()) + " reaps; " + Record::GdsTransferLine() + "; flips handed over but not reached " + std::to_string(handed) + ", reached but not handed over " + std::to_string(reached);
 }
 
 }
