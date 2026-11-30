@@ -585,6 +585,7 @@ struct Totals {
     std::map<std::string, std::uint64_t> sampledCreations;
     std::map<std::string, std::uint64_t> shapeHandOvers;
     std::uint64_t meshDraws = 0;
+    std::uint64_t tessellationDraws = 0;
     std::uint64_t meshEmpty = 0;
     std::uint64_t edgeSnapshotBytes = 0;
     std::uint64_t edgeDiffBytes = 0;
@@ -1629,8 +1630,9 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
         return false;
     }
     const auto& state = *draw.state;
-    if (state.stages.tessellation || state.tessellationCapture != nullptr) {
-        reason = "tessellation";
+    static const bool recordsTessellation = std::getenv("APS5_RECODE_TESSELLATION") != nullptr;
+    if ((state.stages.tessellation && (!recordsTessellation || state.stages.tessellationGeometry || state.stages.mesh)) || state.tessellationCapture != nullptr) {
+        reason = state.stages.tessellationGeometry || state.tessellationCapture != nullptr ? "tessellation with geometry" : "tessellation";
         return false;
     }
     if (state.stages.mesh) {
@@ -2183,7 +2185,7 @@ public:
         line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
-        line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
+        line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
         line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
@@ -5225,6 +5227,18 @@ private:
             servePushKnownBuffers(context, draw.stages[index], std::span(block).subspan(shaders[index].pushConstantOffset), serial, completed);
         }
         VkShaderStageFlags pushStages = Graphics::PushConstantStages(shaders);
+        if (draw.state->stages.tessellation) {
+            for (const auto& shader : shaders) {
+                const auto bytes = shader.program->pushConstants.size();
+                if (bytes != 0u && shader.pushConstantOffset < Graphics::PipelinePushSlotBytes && shader.pushConstantOffset + bytes > ShaderRecompiler::TessellationLevelPushOffsetBytes) {
+                    reason = "tessellation: stage push data overlaps the tessellation levels";
+                    return false;
+                }
+            }
+            const std::array<float, ShaderRecompiler::TessellationLevelPushBytes / 4> levels{draw.state->stages.minTessellationLevel, draw.state->stages.maxTessellationLevel};
+            std::memcpy(block.data() + ShaderRecompiler::TessellationLevelPushOffsetBytes, levels.data(), sizeof(levels));
+            totals.tessellationDraws++;
+        }
         if (meshGrid) {
             for (const auto& shader : shaders) {
                 const auto bytes = shader.program->pushConstants.size();

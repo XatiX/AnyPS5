@@ -35,6 +35,83 @@ namespace {
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
+constexpr std::array<const char*, 11> MissPartNames{"buffers", "images", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes"};
+
+std::array<std::uint64_t, 11> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    std::array<std::uint64_t, 11> parts{};
+    const auto mix = [](std::uint64_t& hash, std::uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    const auto descriptors = [&](std::uint64_t& hash, const std::vector<ShaderRecompiler::DescriptorValue>& values) {
+        mix(hash, values.size());
+        for (const auto& value : values) {
+            for (std::uint32_t index = 0; index < value.dwordCount && index < value.dwords.size(); ++index) mix(hash, value.dwords[index]);
+        }
+    };
+    descriptors(parts[0], snapshot.buffers);
+    descriptors(parts[1], snapshot.images);
+    descriptors(parts[2], snapshot.samplers);
+    for (const auto& view : snapshot.registeredImages) {
+        mix(parts[3], view.record);
+        mix(parts[3], view.backingSerial);
+        mix(parts[4], view.address);
+        mix(parts[4], view.rangeAddress);
+        mix(parts[4], view.allocationAddress);
+        for (const auto word : view.provenance.dwords) mix(parts[5], word);
+        for (const auto word : view.effective.dwords) mix(parts[5], word);
+    }
+    const auto table = [&](const ShaderRecompiler::ImageTableColumnSnapshot& column) {
+        mix(parts[6], column.base);
+        mix(parts[6], column.size);
+        mix(parts[7], column.words.Hash());
+        mix(parts[8], column.pointers.Hash());
+        mix(parts[8], column.codes.Hash());
+    };
+    for (const auto& column : snapshot.tables.tables) table(column);
+    for (const auto& column : snapshot.tables.nested) table(column);
+    mix(parts[9], static_cast<std::uint64_t>(snapshot.uniformFill.kind));
+    mix(parts[9], snapshot.uniformFill.value);
+    mix(parts[10], snapshot.flattenedSrt.size());
+    mix(parts[10], snapshot.userData.size());
+    return parts;
+}
+
+struct TemplateMisses {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::array<std::uint64_t, 11>> last;
+    std::array<std::uint64_t, 11> changed{};
+    std::uint64_t compared = 0;
+    std::uint64_t nothingChanged = 0;
+    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+};
+
+void noteTemplateMiss(std::uint64_t codeAddress, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    static const bool noted = std::getenv("APS5_RECODE_TEMPLATE_MISS_FIELDS") != nullptr;
+    if (!noted) return;
+    static auto& misses = *new TemplateMisses();
+    const auto parts = missParts(snapshot);
+    std::lock_guard lock(misses.mutex);
+    const auto [found, inserted] = misses.last.try_emplace(codeAddress, parts);
+    if (!inserted) {
+        misses.compared++;
+        bool any = false;
+        for (std::size_t index = 0; index < parts.size(); ++index) {
+            if (parts[index] == found->second[index]) continue;
+            misses.changed[index]++;
+            any = true;
+        }
+        if (!any) misses.nothingChanged++;
+        found->second = parts;
+    }
+    if (const auto now = std::chrono::steady_clock::now(); now - misses.reported >= std::chrono::seconds(10)) {
+        misses.reported = now;
+        std::string line = "[recode-template-misses] (cumulative) builds compared with the program's previous build " + std::to_string(misses.compared) + ", none of these parts changed " + std::to_string(misses.nothingChanged) + "; changed:";
+        for (std::size_t index = 0; index < parts.size(); ++index) line += std::string(" ") + MissPartNames[index] + " " + std::to_string(misses.changed[index]) + ";";
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+}
+
 constexpr std::size_t CaptureReadLimitBytes = 64u << 10u;
 
 void appendMaterializedReads(std::span<const ShaderRecompiler::MemoryRegion> memory, std::size_t from, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads) {
@@ -273,6 +350,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         shape = inputs.templates->Find(key);
         const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.SnapshotKey(*capture);
         if (shape == nullptr || stale) {
+            noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot);
             shape = invocation.BuildTemplate(*capture);
             inputs.templates->CountBuild(stale);
             inputs.templates->Store(key, shape);
@@ -380,8 +458,10 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
         }
     }
     const bool meshOnly = state.stages.mesh && !state.stages.tessellation && !state.stages.tessellationGeometry && inputs.context.meshShader;
+    static const bool recordsTessellation = std::getenv("APS5_RECODE_TESSELLATION") != nullptr;
+    const bool tessellationOnly = recordsTessellation && state.stages.tessellation && !state.stages.tessellationGeometry && !state.stages.mesh && inputs.context.tessellationShader;
     if (static std::atomic<std::uint32_t> lines{0}; (state.stages.mesh || state.stages.tessellation) && Downgrades::Active() && lines.fetch_add(1, std::memory_order_relaxed) < 4u) std::fprintf(stderr, "[recode-mesh] decoded: mesh %d tessellation %d with geometry %d, device mesh %d, path %d, roles %zu\n", state.stages.mesh ? 1 : 0, state.stages.tessellation ? 1 : 0, state.stages.tessellationGeometry ? 1 : 0, inputs.context.meshShader ? 1 : 0, static_cast<int>(state.stages.path), decode.roles.size());
-    if (!meshOnly && (state.stages.mesh || state.stages.tessellation || state.stages.tessellationGeometry)) {
+    if (!meshOnly && !tessellationOnly && (state.stages.mesh || state.stages.tessellation || state.stages.tessellationGeometry)) {
         reason = state.stages.tessellationGeometry ? "mesh or tessellation stages: tessellation with geometry" : state.stages.tessellation ? "mesh or tessellation stages: tessellation" : "mesh or tessellation stages: mesh without device support";
         if (Downgrades::Active()) {
             static std::mutex mutex;
