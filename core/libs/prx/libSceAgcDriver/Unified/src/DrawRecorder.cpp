@@ -602,6 +602,12 @@ struct Totals {
     std::uint64_t dispatchNanoseconds = 0;
     std::uint64_t pipelineWaits = 0;
     std::uint64_t pipelinesParked = 0;
+    std::uint64_t indexRangesClamped = 0;
+    std::uint64_t tableRetirementFullSweeps = 0;
+    std::uint64_t tableWholeNew = 0;
+    std::uint64_t tableWholeDepth = 0;
+    std::uint64_t tableDepthRefreshes = 0;
+    std::uint64_t tableDepthRebinds = 0;
     std::uint64_t pipelineWaitNanoseconds = 0;
     std::uint64_t surfaceNanoseconds = 0;
     std::uint64_t targetNanoseconds = 0;
@@ -2177,6 +2183,7 @@ public:
         line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
+        line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
         line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
@@ -2202,7 +2209,7 @@ public:
             if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits);
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
-        line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times";
+        line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times; indirect index ranges clamped to committed memory " + std::to_string(totals.indexRangesClamped);
         std::snprintf(text, sizeof(text), "; fault buffers %zu in flight, %llu read: %llu faults (%llu unmapped), %llu fault pages served, %llu written ranges (%llu pieces landed late), %llu written overflows", faults.size(), static_cast<unsigned long long>(totals.faultReads), static_cast<unsigned long long>(totals.faults), static_cast<unsigned long long>(totals.unmappedFaults), static_cast<unsigned long long>(totals.faultPages), static_cast<unsigned long long>(totals.writtenRanges), static_cast<unsigned long long>(totals.writtenLate), static_cast<unsigned long long>(totals.writtenOverflows));
         line += text;
         if (Mirror::WritesEnabled()) {
@@ -3807,7 +3814,25 @@ private:
             totals.tableImageEntriesDropped++;
         };
         static const bool sweepsEveryChange = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr;
-        if (const auto now = std::chrono::steady_clock::now(); retirements != tableRetirements && (sweepsEveryChange || now - tableRetirementSweep >= TableRetirementSweepInterval)) {
+        static const bool sweepsAll = sweepsEveryChange || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
+        if (!sweepsAll && surfaces != nullptr) {
+            if (retirements != retiredCursor) {
+                retiredScratch.clear();
+                if (!surfaces->RetiredSince(retiredCursor, retiredScratch)) {
+                    for (auto& [lineage, held] : tableImages) releaseRetired(held);
+                    totals.tableRetirementFullSweeps++;
+                } else {
+                    for (const auto* surface : retiredScratch) {
+                        const auto found = recordTables.find(surface);
+                        if (found == recordTables.end()) continue;
+                        for (const auto lineage : found->second) {
+                            if (const auto held = tableImages.find(lineage); held != tableImages.end()) releaseRetired(held->second);
+                        }
+                        recordTables.erase(found);
+                    }
+                }
+            }
+        } else if (const auto now = std::chrono::steady_clock::now(); retirements != tableRetirements && (sweepsEveryChange || now - tableRetirementSweep >= TableRetirementSweepInterval)) {
             tableRetirements = retirements;
             tableRetirementSweep = now;
             for (auto& [lineage, held] : tableImages) {
@@ -3815,11 +3840,32 @@ private:
             }
         }
         auto& entry = tableImages[base->lineage];
-        if (entry.retirements != retirements) releaseRetired(entry);
-        const bool fresh = (entry.bound == nullptr && entry.elements.empty()) || entry.depths != depthGeneration;
+        if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
+        else if (entry.retirements != retirements) releaseRetired(entry);
+        static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;
+        const bool emptyEntry = entry.bound == nullptr && entry.elements.empty();
+        const bool depthsMoved = entry.depths != depthGeneration;
+        const bool fresh = emptyEntry || (depthsMoved && !refinesDepth);
+        if (fresh && emptyEntry) totals.tableWholeNew++;
+        else if (fresh) totals.tableWholeDepth++;
         const bool rebased = !fresh && entry.base.lock() != base;
         std::vector<bool> stale(fresh ? 0u : entry.elements.size(), false);
         bool anyStale = false;
+        if (!fresh && depthsMoved) {
+            totals.tableDepthRefreshes++;
+            for (std::size_t position = 0; position < stale.size() && position < entry.memory.size() && position < entry.owners.size() && position < entry.records.size(); ++position) {
+                const auto& span = entry.memory[position];
+                if (span.bytes == 0u) continue;
+                bool stencilPlane = false;
+                const auto depth = Images::Depths().At(span.address, stencilPlane);
+                const bool wasDepth = entry.records[position] == nullptr && entry.owners[position] != nullptr;
+                if ((depth != nullptr) == wasDepth && (depth == nullptr || entry.owners[position].get() == depth.get())) continue;
+                stale[position] = true;
+                anyStale = true;
+                totals.tableDepthRebinds++;
+            }
+            if (!anyStale) entry.depths = depthGeneration;
+        }
         if (!fresh && entry.bound == nullptr) {
             for (std::size_t position = 0; position < stale.size() && position < entry.records.size() && position < entry.owners.size(); ++position) {
                 if (entry.records[position] != nullptr || entry.owners[position] != nullptr) continue;
@@ -3932,6 +3978,13 @@ private:
                 entry.memory[position] = {resource.baseAddress, Graphics::SurfaceGuestBytes(resource)};
             } catch (const std::exception&) {
                 entry.memory[position] = {};
+            }
+        }
+        if (!sweepsAll) {
+            for (const auto position : rebind) {
+                if (position >= entry.records.size() || entry.records[position] == nullptr) continue;
+                auto& lineages = recordTables[entry.records[position].get()];
+                if (std::ranges::find(lineages, base->lineage) == lineages.end()) lineages.push_back(base->lineage);
             }
         }
         auto bound = std::make_shared<Tables::Mirror>();
@@ -5291,9 +5344,21 @@ private:
         }
         std::optional<DrawInput> indexInput;
         if (parameters.indexed && !meshGrid) {
-            const auto bytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
+            auto bytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
             InputSource source = InputSource::Refused;
             if (bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source);
+            static const bool clampsIndirectIndices = std::getenv("APS5_RECODE_NO_INDIRECT_INDEX_CLAMP") == nullptr;
+            if (!indexInput && parameters.indirect && clampsIndirectIndices && bytes != 0u && parameters.indexSize != 0u) {
+                const auto committed = GuestMemory::CommittedRanges(parameters.indexAddress, bytes);
+                if (!committed.empty() && committed.front().first == parameters.indexAddress) {
+                    const auto held = static_cast<std::size_t>(committed.front().second - committed.front().first) / parameters.indexSize * parameters.indexSize;
+                    if (held != 0u && held < bytes) {
+                        bytes = held;
+                        indexInput = drawInput(context, parameters.indexAddress, bytes, source);
+                        if (indexInput) totals.indexRangesClamped++;
+                    }
+                }
+            }
             if (!indexInput) {
                 reason = bytes == 0u ? "indexed draw without indices" : "indices not imported";
                 if (Downgrades::Active() && inputRefusalLines.fetch_add(1, std::memory_order_relaxed) < 16u) std::fprintf(stderr, "[recode-input] indices 0x%llx+0x%zx (%u of %u bytes) not imported: source %d, gpu pending %d, GPU-owned pages %zu, aliased %d, program %016llx\n", static_cast<unsigned long long>(parameters.indexAddress), bytes, parameters.indexCount, parameters.indexSize, static_cast<int>(source), bytes != 0u && gpuPending(parameters.indexAddress, bytes) ? 1 : 0, bytes != 0u ? MemoryCore::Get().Pages().GpuOwnedIn(parameters.indexAddress, bytes).size() : 0u, bytes != 0u && DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(parameters.indexAddress), bytes) ? 1 : 0, static_cast<unsigned long long>(Downgrades::ProgramHash(draw.stages.back().program.codeAddress)));
@@ -6094,6 +6159,9 @@ private:
     std::uint64_t mapBytes = 0;
     std::unordered_map<std::uint64_t, TableImages> tableImages;
     std::uint64_t tableRetirements = 0;
+    std::uint64_t retiredCursor = 0;
+    std::vector<const Images::Surface*> retiredScratch;
+    std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
     std::chrono::steady_clock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;

@@ -48,6 +48,7 @@ private:
         std::uint32_t memoryType = 0;
         std::map<VkDeviceSize, VkDeviceSize> free;
         VkDeviceSize used = 0;
+        VkDeviceSize largestFree = PoolBlockBytes;
     };
 
     [[nodiscard]] bool take(Block& block, VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset);

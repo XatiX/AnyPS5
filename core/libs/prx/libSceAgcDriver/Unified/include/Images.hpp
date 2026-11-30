@@ -153,6 +153,7 @@ public:
     [[nodiscard]] std::uint64_t HeldBytes() const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> RetiredAlive() const;
     [[nodiscard]] std::uint64_t Retirements() const { return retirements.load(std::memory_order_acquire); }
+    bool RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const;
 
 private:
     struct KeyHash {
@@ -184,6 +185,7 @@ private:
     std::deque<std::pair<SurfaceKey, std::shared_ptr<DeviceSurface>>> parked;
     std::uint64_t parkedBytes = 0;
     std::atomic<std::uint64_t> retirements{0};
+    std::deque<std::pair<std::uint64_t, const Surface*>> retiredLog;
     std::vector<std::pair<std::string, std::uint64_t>> refusals;
     std::uint64_t refusedImages = 0;
     mutable std::mutex staleMutex;

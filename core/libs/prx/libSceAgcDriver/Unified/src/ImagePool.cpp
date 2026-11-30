@@ -20,10 +20,12 @@ ImagePool::~ImagePool() {
 }
 
 bool ImagePool::take(Block& block, VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset) {
+    VkDeviceSize largest = 0;
     for (auto at = block.free.begin(); at != block.free.end(); ++at) {
         const auto begin = at->first;
         const auto end = begin + at->second;
         const auto aligned = (begin + alignment - 1u) / alignment * alignment;
+        largest = std::max(largest, at->second);
         if (aligned + size > end) continue;
         block.free.erase(at);
         if (aligned > begin) block.free.emplace(begin, aligned - begin);
@@ -32,6 +34,7 @@ bool ImagePool::take(Block& block, VkDeviceSize size, VkDeviceSize alignment, Vk
         offset = aligned;
         return true;
     }
+    block.largestFree = largest;
     return false;
 }
 
@@ -48,8 +51,10 @@ void ImagePool::giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size) {
         if (previous->first + previous->second == at->first) {
             previous->second += at->second;
             block.free.erase(at);
+            at = previous;
         }
     }
+    block.largestFree = std::max(block.largestFree, at->second);
 }
 
 VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out) {
@@ -71,7 +76,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     std::lock_guard lock(mutex);
     for (std::size_t index = 0; index < blocks.size(); ++index) {
         auto& block = blocks[index];
-        if (block == nullptr || block->memoryType != memoryType) continue;
+        if (block == nullptr || block->memoryType != memoryType || block->largestFree < requirements.size) continue;
         VkDeviceSize offset = 0;
         if (!take(*block, requirements.size, alignment, offset)) continue;
         out = {block->memory, offset, requirements.size, static_cast<std::uint32_t>(index), false};

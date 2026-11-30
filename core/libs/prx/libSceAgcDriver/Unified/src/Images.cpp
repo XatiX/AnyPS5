@@ -12,6 +12,7 @@ namespace AgcDriver::Unified::Images {
 namespace {
 
 constexpr std::size_t ParkedRecords = 64;
+constexpr std::size_t RetiredLogEntries = 65536;
 constexpr std::uint64_t ParkedBytes = std::uint64_t{256} << 20u;
 
 bool parksShapes() {
@@ -209,7 +210,9 @@ void SurfaceTable::evict() {
         }
         found->second->retired = true;
         retiredSurfaces.push_back(found->second);
-        retirements.fetch_add(1, std::memory_order_release);
+        const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
+        retiredLog.emplace_back(serial, found->second.get());
+        if (retiredLog.size() > RetiredLogEntries) retiredLog.pop_front();
         dropStale(*found->second);
         unindexSurface(*found->second);
         heldBytes -= key.bytes;
@@ -437,13 +440,30 @@ void SurfaceTable::NoteRefused(std::string_view reason) {
     else if (refusals.size() < 16u) refusals.emplace_back(std::string(reason), 1u);
 }
 
+bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const {
+    std::lock_guard lock(mutex);
+    const auto latest = retirements.load(std::memory_order_acquire);
+    if (cursor >= latest) return true;
+    if (retiredLog.empty() || retiredLog.front().first > cursor + 1u) {
+        cursor = latest;
+        return false;
+    }
+    for (const auto& [serial, surface] : retiredLog) {
+        if (serial > cursor) out.push_back(surface);
+    }
+    cursor = latest;
+    return true;
+}
+
 void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface) {
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->retired) return;
     surface->retired = true;
     surface->gpuNewer = false;
     retiredSurfaces.push_back(surface);
-    retirements.fetch_add(1, std::memory_order_release);
+    const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
+    retiredLog.emplace_back(serial, surface.get());
+    if (retiredLog.size() > RetiredLogEntries) retiredLog.pop_front();
     if (parksShapes() && surface->device != nullptr) {
         parked.emplace_back(surface->key, surface->device);
         parkedBytes += surface->key.bytes;
