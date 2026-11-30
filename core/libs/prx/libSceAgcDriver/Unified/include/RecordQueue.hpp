@@ -47,6 +47,7 @@ class RecordQueue {
 public:
     void Push(Item item);
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
+    [[nodiscard]] std::optional<Item> TryPop();
     void Close();
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::optional<std::uint64_t> FrontSubmission() const;
@@ -63,6 +64,9 @@ private:
 
 [[nodiscard]] bool OwnsLoop();
 [[nodiscard]] RecordQueue& QueueFor(std::uint32_t queue);
+[[nodiscard]] std::uint64_t WakeSerial();
+void Wake();
+void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit);
 
 }
 

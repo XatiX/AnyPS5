@@ -1,6 +1,11 @@
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <thread>
+#include <tuple>
 #include <unordered_map>
 
 namespace AgcDriver::Unified::Images {
@@ -95,10 +100,65 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     return VK_SUCCESS;
 }
 
+namespace {
+
+struct DeferredFrees {
+    std::mutex mutex;
+    std::condition_variable queued;
+    std::deque<std::tuple<VkDevice, VkDeviceMemory, PFN_vkFreeMemory>> pending;
+    std::atomic<std::uint64_t> freed{0};
+    bool started = false;
+};
+
+DeferredFrees& deferredFrees() {
+    static auto& shared = *new DeferredFrees();
+    return shared;
+}
+
+bool freesInline() {
+    static const bool inlineFrees = std::getenv("APS5_RECODE_IMAGE_FREES_INLINE") != nullptr;
+    return inlineFrees;
+}
+
+void runDeferredFrees() {
+    auto& shared = deferredFrees();
+    for (;;) {
+        std::tuple<VkDevice, VkDeviceMemory, PFN_vkFreeMemory> next;
+        {
+            std::unique_lock lock(shared.mutex);
+            shared.queued.wait(lock, [&] { return !shared.pending.empty(); });
+            next = shared.pending.front();
+            shared.pending.pop_front();
+        }
+        const auto& [device, memory, free] = next;
+        free(device, memory, nullptr);
+        shared.freed.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free) {
+    if (freesInline()) {
+        free(device, memory, nullptr);
+        return;
+    }
+    auto& shared = deferredFrees();
+    {
+        std::lock_guard lock(shared.mutex);
+        shared.pending.emplace_back(device, memory, free);
+        if (!shared.started) {
+            shared.started = true;
+            std::thread(runDeferredFrees).detach();
+        }
+    }
+    shared.queued.notify_one();
+}
+
+}
+
 void ImagePool::Free(const PooledMemory& allocation) {
     if (allocation.memory == VK_NULL_HANDLE) return;
     if (allocation.dedicated) {
-        freeMemory(device, allocation.memory, nullptr);
+        releaseMemory(device, allocation.memory, freeMemory);
         std::lock_guard lock(mutex);
         counts.dedicated--;
         counts.dedicatedBytes -= allocation.size;
@@ -111,7 +171,7 @@ void ImagePool::Free(const PooledMemory& allocation) {
     counts.pooled--;
     counts.pooledBytes -= allocation.size;
     if (block->used != 0u) return;
-    freeMemory(device, block->memory, nullptr);
+    releaseMemory(device, block->memory, freeMemory);
     block.reset();
     counts.blocks--;
     counts.blockBytes -= PoolBlockBytes;

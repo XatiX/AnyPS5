@@ -1,11 +1,49 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <map>
 #include <string_view>
 
 namespace AgcDriver::Unified::Loop {
+
+namespace {
+
+struct WakeSignal {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<std::uint64_t> serial{0};
+    std::atomic<std::uint32_t> waiters{0};
+};
+
+WakeSignal& wakeSignal() {
+    static auto& signal = *new WakeSignal();
+    return signal;
+}
+
+}
+
+std::uint64_t WakeSerial() {
+    return wakeSignal().serial.load(std::memory_order_acquire);
+}
+
+void Wake() {
+    auto& signal = wakeSignal();
+    signal.serial.fetch_add(1, std::memory_order_seq_cst);
+    if (signal.waiters.load(std::memory_order_seq_cst) == 0u) return;
+    { std::lock_guard lock(signal.mutex); }
+    signal.changed.notify_all();
+}
+
+void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit) {
+    auto& signal = wakeSignal();
+    std::unique_lock lock(signal.mutex);
+    signal.waiters.fetch_add(1, std::memory_order_seq_cst);
+    signal.changed.wait_for(lock, limit, [&] { return signal.serial.load(std::memory_order_seq_cst) != seen; });
+    signal.waiters.fetch_sub(1, std::memory_order_seq_cst);
+}
 
 void RecordQueue::Push(Item item) {
     {
@@ -15,6 +53,16 @@ void RecordQueue::Push(Item item) {
         counts.deepest = std::max(counts.deepest, items.size());
     }
     ready.notify_one();
+    Wake();
+}
+
+std::optional<Item> RecordQueue::TryPop() {
+    std::lock_guard lock(mutex);
+    if (items.empty()) return std::nullopt;
+    auto item = std::move(items.front());
+    items.pop_front();
+    counts.popped++;
+    return item;
 }
 
 std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {

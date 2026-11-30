@@ -396,16 +396,11 @@ public:
     void Run() {
         StartLoopSampler(queue);
         auto& items = QueueFor(queue);
-        auto& progress = progressFor(queue);
-        busy = &progress;
-        auto reported = std::chrono::steady_clock::now();
+        Attach();
         for (;;) {
             stage("waiting for operations");
             auto item = items.Pop(std::chrono::milliseconds(1));
-            if (std::chrono::steady_clock::now() - reported > std::chrono::seconds(10)) {
-                reported = std::chrono::steady_clock::now();
-                std::fprintf(stderr, "[recode-loop] queue 0x%x: %s%s\n[recode-loop] queue 0x%x stages (10 s): %s\n", queue, Line().c_str(), stuckLine().c_str(), queue, stageLine().c_str());
-            }
+            Report();
             if (!item) {
                 stage("reaping while idle");
                 settleIdle();
@@ -417,37 +412,101 @@ public:
                 const auto yieldStarted = std::chrono::steady_clock::now();
                 while (earlierWorkElsewhere(queue, item->operation.submission) && std::chrono::steady_clock::now() - yieldStarted < std::chrono::milliseconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
-            stage("operation");
-            lastWork = std::chrono::steady_clock::now();
-            progress.busySubmission.store(item->operation.submission, std::memory_order_relaxed);
-            progress.busyOffset.store(item->operation.packetOffset, std::memory_order_relaxed);
-            progress.busyOpcode.store(item->operation.opcode, std::memory_order_relaxed);
-            progress.busySince.store(nowNanoseconds(), std::memory_order_release);
-            try {
-                if (!item->guards.empty()) stage("checking guards");
-                if (item->guards.empty() || guardsPass(*item)) handle(*item);
-                else if (item->operation.kind == OpKind::Flip) releaseFlip(*item);
-                else trace(*item, "skip");
-                stage("finishing an operation");
-            } catch (const std::exception& error) {
-                Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
-                totals().refused.fetch_add(1, std::memory_order_relaxed);
-            }
-            progress.busySince.store(0, std::memory_order_release);
-            {
-                std::lock_guard lock(progress.mutex);
-                progress.submission = item->operation.submission;
-                progress.offset = item->operation.packetOffset;
-                progress.any = true;
-            }
-            progress.advanced.notify_all();
-            if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
-            keepRecorderMoving();
-            if (gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
+            Step(std::move(*item));
         }
     }
 
+    void Attach(bool sharedThread = false) {
+        busy = &progressFor(queue);
+        parkable = sharedThread;
+    }
+
+    void Report() {
+        if (std::chrono::steady_clock::now() - reported <= std::chrono::seconds(10)) return;
+        reported = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[recode-loop] queue 0x%x: %s%s\n[recode-loop] queue 0x%x stages (10 s): %s\n", queue, Line().c_str(), stuckLine().c_str(), queue, stageLine().c_str());
+    }
+
+    void Step(Item item) {
+        auto& progress = *busy;
+        stage("operation");
+        lastWork = std::chrono::steady_clock::now();
+        progress.busySubmission.store(item.operation.submission, std::memory_order_relaxed);
+        progress.busyOffset.store(item.operation.packetOffset, std::memory_order_relaxed);
+        progress.busyOpcode.store(item.operation.opcode, std::memory_order_relaxed);
+        progress.busySince.store(nowNanoseconds(), std::memory_order_release);
+        try {
+            if (!item.guards.empty()) stage("checking guards");
+            if (item.guards.empty() || guardsPass(item)) handle(item);
+            else if (item.operation.kind == OpKind::Flip) releaseFlip(item);
+            else trace(item, "skip");
+            if (parkNext) {
+                parkNext = false;
+                parked = std::move(item);
+                parkedSince = lastWork;
+                parkedWarned = lastWork;
+                progress.busySince.store(0, std::memory_order_release);
+                stage("waiting on memory");
+                return;
+            }
+            stage("finishing an operation");
+        } catch (const std::exception& error) {
+            Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
+            totals().refused.fetch_add(1, std::memory_order_relaxed);
+        }
+        finish(item);
+    }
+
+    [[nodiscard]] bool Parked() const {
+        return parked.has_value();
+    }
+
+    [[nodiscard]] std::uint32_t Queue() const {
+        return queue;
+    }
+
+    bool Resume() {
+        if (!parked) return false;
+        const auto& operation = parked->operation;
+        if (operation.kind == OpKind::RenderingWait) {
+            if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) return false;
+            renderingDone.reset();
+        } else if (!probeWait(operation, parkedSince)) {
+            if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
+                parkedWarned = now;
+                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), static_cast<unsigned long long>(operation.submission));
+            }
+            return false;
+        }
+        auto item = std::move(*parked);
+        parked.reset();
+        stage("finishing an operation");
+        finish(item);
+        return true;
+    }
+
+    void Idle() {
+        stage("reaping while idle");
+        settleIdle();
+        stage("waiting for operations");
+    }
+
 private:
+    void finish(const Item& item) {
+        auto& progress = *busy;
+        progress.busySince.store(0, std::memory_order_release);
+        {
+            std::lock_guard lock(progress.mutex);
+            progress.submission = item.operation.submission;
+            progress.offset = item.operation.packetOffset;
+            progress.any = true;
+        }
+        progress.advanced.notify_all();
+        if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
+        keepRecorderMoving();
+        if (gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
+    }
+
     void reportIdle() {
         const auto now = std::chrono::steady_clock::now();
         if (lastWork.time_since_epoch().count() == 0 || now - lastWork < std::chrono::seconds(5) || now - lastIdleReport < std::chrono::seconds(5)) return;
@@ -547,7 +606,20 @@ private:
         if (item.operation.kind == OpKind::RenderingWait) {
             stage("waiting for rendering");
             if (item.submission != nullptr) {
-                if (const auto found = item.submission->renderingWaits.find(item.operation.packetOffset); found != item.submission->renderingWaits.end() && found->second != nullptr) found->second->Wait();
+                if (const auto found = item.submission->renderingWaits.find(item.operation.packetOffset); found != item.submission->renderingWaits.end() && found->second != nullptr) {
+                    if (!parkable) {
+                        found->second->Wait();
+                    } else {
+                        auto done = std::make_shared<std::atomic<bool>>(false);
+                        renderingDone = done;
+                        std::thread([wait = found->second, done] {
+                            wait->Wait();
+                            done->store(true, std::memory_order_release);
+                            Wake();
+                        }).detach();
+                        parkNext = true;
+                    }
+                }
             }
             return;
         }
@@ -1011,30 +1083,17 @@ private:
         if (operation.address == 0u || (operation.size != 4u && operation.size != 8u) || operation.function == 0u) return;
         totals().waits.fetch_add(1, std::memory_order_relaxed);
         stage("waiting on memory");
-        const auto compares = [&](std::uint64_t value) { return Pm4::WaitCompares(operation.function, operation.value, operation.mask, value); };
         const auto started = std::chrono::steady_clock::now();
+        if (parkable) {
+            if (!probeWait(operation, started)) parkNext = true;
+            return;
+        }
         auto warned = started;
         const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
         static const bool polls = std::getenv("APS5_RECODE_WAITS_POLL") != nullptr;
         for (;;) {
             const auto seen = labelChanges().serial.load();
-            const bool pending = LabelsPending(operation.address, static_cast<std::size_t>(operation.size));
-            if (!pending) {
-                if (readable() && compares(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)))) {
-                    totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
-                    noteWait(operation, 'g', Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)), started);
-                    return;
-                }
-            } else {
-                static const bool guestOnly = std::getenv("APS5_RECODE_WAITS_FROM_GUEST") != nullptr;
-                if (!guestOnly) {
-                    if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value)) {
-                        totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
-                        noteWait(operation, 't', readable() ? Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)) : 0u, started);
-                        return;
-                    }
-                }
-            }
+            if (probeWait(operation, started)) return;
             totals().waitPolls.fetch_add(1, std::memory_order_relaxed);
             if (const auto now = std::chrono::steady_clock::now(); now - lastWaitSubmit >= WaitSubmitInterval) {
                 lastWaitSubmit = now;
@@ -1048,11 +1107,34 @@ private:
             }
             if (const auto now = std::chrono::steady_clock::now(); now - warned > WaitReport) {
                 warned = now;
-                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx)\n", queue, std::chrono::duration<double>(now - started).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask));
+                const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
+                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d, submission %llu)\n", queue, std::chrono::duration<double>(now - started).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), readable() ? static_cast<unsigned long long>(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size))) : 0ull, latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
             }
             if (polls) std::this_thread::sleep_for(std::chrono::microseconds(100));
             else awaitLabelChange(seen, WaitLongest);
         }
+    }
+
+    bool probeWait(const Operation& operation, std::chrono::steady_clock::time_point started) {
+        const auto compares = [&](std::uint64_t value) { return Pm4::WaitCompares(operation.function, operation.value, operation.mask, value); };
+        const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
+        const bool pending = LabelsPending(operation.address, static_cast<std::size_t>(operation.size));
+        if (!pending) {
+            if (readable() && compares(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)))) {
+                totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
+                noteWait(operation, 'g', Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)), started);
+                return true;
+            }
+            return false;
+        }
+        static const bool guestOnly = std::getenv("APS5_RECODE_WAITS_FROM_GUEST") != nullptr;
+        if (guestOnly) return false;
+        if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value)) {
+            totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
+            noteWait(operation, 't', readable() ? Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)) : 0u, started);
+            return true;
+        }
+        return false;
     }
 
     void noteWait(const auto& operation, char source, std::uint64_t guest, std::chrono::steady_clock::time_point started) const {
@@ -1113,10 +1195,141 @@ private:
     std::chrono::steady_clock::time_point lastWork{};
     std::chrono::steady_clock::time_point lastWaitSubmit{};
     std::chrono::steady_clock::time_point lastIdleReport{};
+    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+    bool parkable = false;
+    bool parkNext = false;
+    std::optional<Item> parked;
+    std::shared_ptr<std::atomic<bool>> renderingDone;
+    std::chrono::steady_clock::time_point parkedSince{};
+    std::chrono::steady_clock::time_point parkedWarned{};
 };
 
 std::mutex runnersMutex;
 std::map<std::uint32_t, std::thread> runners;
+
+bool oneRecordThread() {
+    static const bool enabled = [] {
+        const char* value = RouteValue("APS5_RECODE_ONE_RECORD_THREAD");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+constexpr auto TokenHoldLimit = std::chrono::milliseconds(2);
+constexpr auto ParkedProbeInterval = std::chrono::microseconds(250);
+constexpr auto IdleSleep = std::chrono::microseconds(1000);
+
+struct SharedThread {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<Runner>> runners;
+    std::atomic<std::uint64_t> registered{0};
+    std::atomic<std::uint64_t> operations{0};
+    std::atomic<std::uint64_t> parks{0};
+    std::atomic<std::uint64_t> resumes{0};
+    std::atomic<std::uint64_t> yields{0};
+    std::atomic<std::uint64_t> idles{0};
+    bool started = false;
+};
+
+SharedThread& sharedThread() {
+    static auto& shared = *new SharedThread();
+    return shared;
+}
+
+void runSharedThread() {
+    auto& shared = sharedThread();
+    StartLoopSampler(0);
+    std::vector<Runner*> held;
+    std::uint64_t seenRegistered = ~std::uint64_t{0};
+    std::unique_lock<GuestMemory::GpuMutexType> token(GuestMemory::GpuMutex(), std::defer_lock);
+    auto tokenSince = std::chrono::steady_clock::now();
+    auto lastParkedSubmit = std::chrono::steady_clock::now();
+    auto reported = std::chrono::steady_clock::now();
+    const auto releaseToken = [&] {
+        if (!token.owns_lock()) return;
+        token.unlock();
+        shared.yields.fetch_add(1, std::memory_order_relaxed);
+    };
+    for (;;) {
+        if (const auto now = shared.registered.load(std::memory_order_acquire); now != seenRegistered) {
+            std::lock_guard lock(shared.mutex);
+            seenRegistered = now;
+            held.clear();
+            for (const auto& runner : shared.runners) held.push_back(runner.get());
+        }
+        const auto wakeSeen = WakeSerial();
+        bool ran = false;
+        bool anyParked = false;
+        for (auto* runner : held) {
+            if (!runner->Parked()) continue;
+            if (runner->Resume()) {
+                shared.resumes.fetch_add(1, std::memory_order_relaxed);
+                ran = true;
+            } else {
+                anyParked = true;
+            }
+        }
+        Runner* chosen = nullptr;
+        std::uint64_t lowest = ~std::uint64_t{0};
+        for (auto* runner : held) {
+            if (runner->Parked()) continue;
+            const auto front = QueueFor(runner->Queue()).FrontSubmission();
+            if (front && *front < lowest) {
+                lowest = *front;
+                chosen = runner;
+            }
+        }
+        if (chosen != nullptr) {
+            if (auto item = QueueFor(chosen->Queue()).TryPop()) {
+                if (!token.owns_lock()) {
+                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
+                    token.lock();
+                    tokenSince = std::chrono::steady_clock::now();
+                }
+                chosen->Step(std::move(*item));
+                shared.operations.fetch_add(1, std::memory_order_relaxed);
+                if (chosen->Parked()) shared.parks.fetch_add(1, std::memory_order_relaxed);
+                ran = true;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (anyParked && now - lastParkedSubmit >= WaitSubmitInterval) {
+            lastParkedSubmit = now;
+            if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
+                std::lock_guard lock(GuestMemory::GpuMutex());
+                if (auto* recorder = device->graphicsContext().recorder; recorder != nullptr && !recorder->Idle()) {
+                    recorder->Submit();
+                    static_cast<void>(recorder->Reap());
+                }
+            }
+        }
+        if (token.owns_lock() && (GuestMemory::GpuMutex().Waiters() != 0u || now - tokenSince >= TokenHoldLimit)) releaseToken();
+        if (now - reported > std::chrono::seconds(10)) {
+            reported = now;
+            for (auto* runner : held) runner->Report();
+            std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()));
+        }
+        if (ran) continue;
+        releaseToken();
+        for (auto* runner : held) {
+            if (!runner->Parked()) runner->Idle();
+        }
+        shared.idles.fetch_add(1, std::memory_order_relaxed);
+        WaitForWake(wakeSeen, anyParked ? std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval) : IdleSleep);
+    }
+}
+
+void ensureShared(std::uint32_t queue) {
+    auto& shared = sharedThread();
+    std::lock_guard lock(shared.mutex);
+    auto runner = std::make_unique<Runner>(queue);
+    runner->Attach(true);
+    shared.runners.push_back(std::move(runner));
+    shared.registered.fetch_add(1, std::memory_order_release);
+    if (shared.started) return;
+    shared.started = true;
+    std::thread(runSharedThread).detach();
+}
 
 }
 
@@ -1173,6 +1386,12 @@ void NoteRefreshedSegment(std::uint32_t queue, std::uint64_t submission, std::si
 void Ensure(std::uint32_t queue) {
     std::lock_guard lock(runnersMutex);
     if (runners.contains(queue)) return;
+    if (oneRecordThread()) {
+        runners.emplace(queue, std::thread());
+        ensureShared(queue);
+        if (presentsOnLoop()) GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
+        return;
+    }
     runners.emplace(queue, std::thread([queue] { Runner(queue).Run(); }));
     runners[queue].detach();
     if (presentsOnLoop()) GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);

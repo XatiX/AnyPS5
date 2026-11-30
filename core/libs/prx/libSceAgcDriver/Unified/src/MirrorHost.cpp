@@ -24,9 +24,23 @@ namespace AgcDriver::Unified::Mirror {
 
 namespace {
 
-constexpr std::uint64_t WaitNanoseconds = 2'000'000'000ull;
 constexpr int LockTries = 400;
-constexpr int SubmitTries = 4000;
+
+std::chrono::milliseconds ownedWaitLimit() {
+    static const auto limit = [] {
+        const char* value = std::getenv("APS5_RECODE_OWNED_WAIT_MS");
+        const auto parsed = value != nullptr ? std::strtoll(value, nullptr, 10) : 0ll;
+        return std::chrono::milliseconds(parsed > 0 ? parsed : 15000);
+    }();
+    return limit;
+}
+
+void noteLongWait(std::uint64_t serial, std::chrono::steady_clock::time_point started, bool reached) {
+    static std::atomic<std::uint32_t> lines{0};
+    const auto spent = std::chrono::steady_clock::now() - started;
+    if (spent < std::chrono::milliseconds(100) || lines.fetch_add(1, std::memory_order_relaxed) >= 64u) return;
+    std::fprintf(stderr, "[recode-owned-wait] a read fault waited %.0f ms for batch %llu (%s)\n", std::chrono::duration<double, std::milli>(spent).count(), static_cast<unsigned long long>(serial), reached ? "reached" : "gave up");
+}
 
 constexpr int ViewSpins = 64;
 constexpr auto ViewWaitLimit = std::chrono::milliseconds(10);
@@ -85,14 +99,21 @@ public:
         const auto held = Device();
         if (held == nullptr) return false;
         if (held->CompletedEpoch() >= serial) return true;
+        const auto started = std::chrono::steady_clock::now();
+        const auto deadline = started + ownedWaitLimit();
+        const auto waitNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ownedWaitLimit()).count());
+        const auto finish = [&](bool reached) {
+            noteLongWait(serial, started, reached);
+            return reached;
+        };
         auto& gpu = GuestMemory::GpuMutex();
         if (Loop::OwnsLoop() && !gpu.HeldByThisThread()) {
             Loop::RequestSubmit(serial);
-            for (int tries = 0; tries < SubmitTries && held->SubmittedEpoch() < serial; ++tries) std::this_thread::sleep_for(std::chrono::microseconds(500));
-            if (held->SubmittedEpoch() < serial) return false;
-            return held->WaitRecordedFor(serial, WaitNanoseconds);
+            while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(500));
+            if (held->SubmittedEpoch() < serial) return finish(false);
+            return finish(held->WaitRecordedFor(serial, waitNanoseconds));
         }
-        for (int tries = 0; tries < SubmitTries && held->SubmittedEpoch() < serial; ++tries) {
+        while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) {
             if (gpu.try_lock()) {
                 if (held->SubmittedEpoch() < serial) held->SubmitRecorded(false);
                 gpu.unlock();
@@ -100,8 +121,8 @@ public:
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
         }
-        if (held->SubmittedEpoch() < serial) return false;
-        return held->WaitRecordedFor(serial, WaitNanoseconds);
+        if (held->SubmittedEpoch() < serial) return finish(false);
+        return finish(held->WaitRecordedFor(serial, waitNanoseconds));
     }
 
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
