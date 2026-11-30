@@ -1,5 +1,8 @@
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -20,6 +23,36 @@ std::uint64_t pageDown(std::uint64_t address) {
 
 std::uint64_t pageUp(std::uint64_t address) {
     return (address + PageBytes - 1) & ~(PageBytes - 1);
+}
+
+struct ImageRange {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+};
+
+const ImageRange& gameImage() {
+    static const ImageRange range = [] {
+        ImageRange found;
+        if (std::getenv("APS5_RECODE_PROTECT_GAME_IMAGE") != nullptr) return found;
+#ifdef _WIN32
+        MODULEINFO info{};
+        if (GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(nullptr), &info, sizeof(info)) != 0) {
+            found.begin = reinterpret_cast<std::uint64_t>(info.lpBaseOfDll);
+            found.end = found.begin + info.SizeOfImage;
+        }
+#endif
+        return found;
+    }();
+    return range;
+}
+
+std::atomic<std::uint64_t> imageRefusals{0};
+
+bool clipsGameImage(std::uint64_t address, std::uint64_t size, std::uint32_t protection, const char* what) {
+    const auto& image = gameImage();
+    if (image.end == 0u || address >= image.end || address + size <= image.begin) return false;
+    if (imageRefusals.fetch_add(1, std::memory_order_relaxed) < 16u) std::fprintf(stderr, "[recode-protect] %s of 0x%llx+0x%llx (protection %u) overlaps the game image 0x%llx-0x%llx; that part is left alone\n", what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(size), protection, static_cast<unsigned long long>(image.begin), static_cast<unsigned long long>(image.end));
+    return true;
 }
 
 }
@@ -138,6 +171,13 @@ void Protector::Track(Tracker next) {
 }
 
 bool Protector::Open(std::uint64_t address, std::uint64_t size, bool* held) {
+    if (clipsGameImage(address, size, static_cast<std::uint32_t>(Protection::ReadWrite), "an open")) {
+        const auto& image = gameImage();
+        bool done = true;
+        if (address < image.begin) done = Open(address, image.begin - address, held) && done;
+        if (address + size > image.end) done = Open(image.end, address + size - image.end, held) && done;
+        return done;
+    }
     openCalls.fetch_add(1, std::memory_order_relaxed);
     openBytes.fetch_add(size, std::memory_order_relaxed);
     bool done = false;
@@ -161,6 +201,13 @@ bool Protector::Open(std::uint64_t address, std::uint64_t size, bool* held) {
 }
 
 bool Protector::protect(std::uint64_t address, std::uint64_t size, Protection protection, bool* held) {
+    if (clipsGameImage(address, size, static_cast<std::uint32_t>(protection), "a protection change")) {
+        const auto& image = gameImage();
+        bool done = true;
+        if (address < image.begin) done = protect(address, image.begin - address, protection, held) && done;
+        if (address + size > image.end) done = protect(image.end, address + size - image.end, protection, held) && done;
+        return done;
+    }
     ++counts.calls;
     counts.bytes += size;
     if (const auto track = tracker.load(std::memory_order_acquire); track != nullptr) {
