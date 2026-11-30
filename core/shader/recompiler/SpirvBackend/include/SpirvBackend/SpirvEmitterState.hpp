@@ -216,6 +216,8 @@ struct SpirvEmitterState {
         bool alwaysServed = false;
     };
     std::vector<BdaAnchor> bdaAnchors;
+    std::vector<BdaAnchor> knownAnchors;
+    std::vector<std::uint32_t> stableLoads;
     std::uint32_t bdaAnchorFunction = 0;
     std::uint32_t bdaStopValue = 0;
     std::uint32_t bdaPcOverride = 0;

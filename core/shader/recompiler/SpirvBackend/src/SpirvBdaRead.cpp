@@ -664,6 +664,7 @@ std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const
         state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, element);
         words[index] = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, u32, words[index], pointer, BdaAccessMask(false), 4u);
+        if (anchor.alwaysServed) state.stableLoads.push_back(words[index]);
         return words[index];
     };
     for (std::uint32_t dword = first; dword <= last; ++dword) {
@@ -686,11 +687,17 @@ bool StraightKnownBdaRead(const SpirvEmitterState& state, const IrValue& inst, c
     return bits == 32u && KnownBdaBuffer(state, memory) && !BdaCoherent(state, inst);
 }
 
-std::optional<SpirvEmitterState::BdaAnchor> KnownBdaAnchor(SpirvEmitterState& state, const MemoryInfo& memory) {
+namespace {
+
+bool knownAnchorsPerRead() {
+    static const bool perRead = std::getenv("APS5_RECODE_KNOWN_ANCHOR_PER_READ") != nullptr;
+    return perRead;
+}
+
+SpirvEmitterState::BdaAnchor emitKnownAnchor(SpirvEmitterState& state, std::uint32_t knownBuffer) {
     const auto& layout = state.program.Metadata().bindings;
-    if (memory.knownBuffer >= layout.knownBufferCount || BdaByteReadsForced()) return std::nullopt;
     const auto u64 = TypeScalarU64(state);
-    const auto first = layout.KnownBufferDword() + memory.knownBuffer * KnownBufferDwords;
+    const auto first = layout.KnownBufferDword() + knownBuffer * KnownBufferDwords;
     const auto low = Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, first));
     const auto high = Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, first + 1u));
     SpirvEmitterState::BdaAnchor anchor;
@@ -699,8 +706,24 @@ std::optional<SpirvEmitterState::BdaAnchor> KnownBdaAnchor(SpirvEmitterState& st
     anchor.size = Select(state, u64, Binary(state, spv::OpINotEqual, TypeBool(state), anchor.device, BdaConstant(state, 0u)), bound, BdaConstant(state, 0u));
     anchor.offset = BdaConstant(state, 0u);
     const auto& known = state.program.Info().knownBuffers;
-    anchor.alwaysServed = memory.knownBuffer < known.size() && !known[memory.knownBuffer].written;
+    anchor.alwaysServed = knownBuffer < known.size() && !known[knownBuffer].written;
     return anchor;
+}
+
+}
+
+void EmitKnownBdaAnchors(SpirvEmitterState& state) {
+    state.knownAnchors.clear();
+    if (knownAnchorsPerRead() || BdaByteReadsForced() || state.module.InHelperFunction()) return;
+    const auto count = state.program.Metadata().bindings.knownBufferCount;
+    for (std::uint32_t knownBuffer = 0; knownBuffer < count; ++knownBuffer) state.knownAnchors.push_back(emitKnownAnchor(state, knownBuffer));
+}
+
+std::optional<SpirvEmitterState::BdaAnchor> KnownBdaAnchor(SpirvEmitterState& state, const MemoryInfo& memory) {
+    const auto& layout = state.program.Metadata().bindings;
+    if (memory.knownBuffer >= layout.knownBufferCount || BdaByteReadsForced()) return std::nullopt;
+    if (memory.knownBuffer < state.knownAnchors.size() && !state.module.InHelperFunction()) return state.knownAnchors[memory.knownBuffer];
+    return emitKnownAnchor(state, memory.knownBuffer);
 }
 
 bool KnownLookupFallback(const SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor) {

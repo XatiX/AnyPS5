@@ -357,13 +357,16 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (info != nullptr) info->keptPastUnreachable.clear();
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
-        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
-        const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
+        static const bool stableKnown = std::getenv("APS5_NO_SPANNED_STABLE_KNOWN") == nullptr;
+        const bool direct = stableKnown && state.program.Metadata().directResources;
+        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable, direct ? state.shaderDataStorageVariable : 0u, direct ? state.bdaPagetableVariable : 0u};
+        const auto snapshots = snapshotLoads ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
         const std::uint32_t privateVariables[] = {state.faultBufferVariable};
         const auto privates = state.program.Metadata().directResources && state.faultBufferVariable != 0u ? std::span<const std::uint32_t>(privateVariables) : std::span<const std::uint32_t>();
-        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays, privates)) throw SpannedWaveUnsupported(*reason);
+        const auto stable =stableKnown ? std::span<const std::uint32_t>(state.stableLoads) : std::span<const std::uint32_t>();
+        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays, privates, stable)) throw SpannedWaveUnsupported(*reason);
         if (target.spannedUnreachableStays) {
-            if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots, true, privates)) {
+            if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots, true, privates, stable)) {
                 if (target.spannedUnreachableVerify) {
                     if (auto stray = SpannedUnreachableOutsideSpecializedSwitch(words)) throw std::runtime_error("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS: a spanned wave kept past an OpUnreachable, but " + *stray);
                 }

@@ -98,8 +98,8 @@ public:
 
 bool failed = false;
 
-void expect(const char* name, const Module& module, bool rejected, std::span<const std::uint32_t> snapshots = {}, bool unreachableExits = true, std::span<const std::uint32_t> privates = {}) {
-    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, unreachableExits, privates);
+void expect(const char* name, const Module& module, bool rejected, std::span<const std::uint32_t> snapshots = {}, bool unreachableExits = true, std::span<const std::uint32_t> privates = {}, std::span<const std::uint32_t> stable = {}) {
+    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, unreachableExits, privates, stable);
     if (reason.has_value() == rejected) return;
     std::fprintf(stderr, "%s: expected %s, got %s\n", name, rejected ? "a rejection" : "no rejection", reason ? reason->c_str() : "none");
     failed = true;
@@ -440,6 +440,19 @@ int main() {
     expect("a barrier under a buffer word read after an atomic on a listed private buffer", joined(privateWrite(Storage)), false, {}, true, listedPrivate);
     expect("a barrier under a buffer word read after an atomic on an unlisted buffer", joined(privateWrite(Storage)), true);
     expect("a barrier under a word of the listed private buffer it writes", joined(privateWrite(Writable)), true, {}, true, listedPrivate);
+    const std::uint32_t listedStable[] = {First + 6u};
+    const auto deviceRead = [](std::uint32_t address) {
+        return [address](Module& module) {
+            module.emit(spv::OpConvertUToPtr, {PhysicalPointer, First + 10u, Two});
+            module.emit(spv::OpStore, {First + 10u, Three});
+            module.emit(spv::OpConvertUToPtr, {PhysicalPointer, First + 12u, address});
+            module.emit(spv::OpLoad, {Uint, First + 6u, First + 12u});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        };
+    };
+    expect("a barrier under a listed stable device-address read at a uniform address after a device-address store", joined(deviceRead(Three)), false, {}, true, {}, listedStable);
+    expect("a barrier under an unlisted device-address read at a uniform address after a device-address store", joined(deviceRead(Three)), true);
+    expect("a barrier under a listed stable device-address read at a lane address", joined(deviceRead(First + 1u)), true, {}, true, {}, listedStable);
     const auto guarded = guardedUnreachable(spv::OpSpecConstant, false);
     expect("a barrier in a loop on a private word stored after a per-lane guard holding an OpUnreachable, counted as an exit", guarded, true);
     expect("a barrier in a loop on a private word stored after a per-lane guard holding an OpUnreachable, not counted as an exit", guarded, false, {}, false);

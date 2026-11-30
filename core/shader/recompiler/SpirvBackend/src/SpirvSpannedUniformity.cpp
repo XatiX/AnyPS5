@@ -171,7 +171,7 @@ bool ImageRead(spv::Op op) {
 
 class Analysis {
 public:
-    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> privateVariables) : module(module), unreachableExits(unreachableExits), privates(privateVariables.begin(), privateVariables.end()) {
+    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> privateVariables, std::span<const std::uint32_t> stableLoads) : module(module), unreachableExits(unreachableExits), privates(privateVariables.begin(), privateVariables.end()), stable(stableLoads.begin(), stableLoads.end()) {
         for (const auto variable : snapshotVariables) {
             if (module.nonWritable.contains(variable)) snapshots.insert(variable);
         }
@@ -514,6 +514,7 @@ private:
             }
             if (exits) {
                 const auto after = Reachable(flow, merge);
+                for (const auto node : after) decidedBy.try_emplace(node, std::pair<std::uint32_t, std::uint32_t>{decider.first, 0u});
                 divergent.insert(after.begin(), after.end());
             } else if (escapes) {
                 const auto after = Construct(flow, merge, 0u);
@@ -535,7 +536,15 @@ private:
                         storedNonUniform.insert(variable);
                         if (NonUniform(instruction[2])) storedWhy.try_emplace(variable, "is stored %" + std::to_string(instruction[2]) + ", which comes from " + RootOf(instruction[2]));
                         else if (NonUniform(instruction[1])) storedWhy.try_emplace(variable, "is stored through a per-invocation pointer");
-                        else storedWhy.try_emplace(variable, "is stored in divergent flow in block %" + std::to_string(label));
+                        else {
+                            std::string why = "is stored in divergent flow in block %" + std::to_string(label);
+                            if (const auto found = decidedBy.find(label); found != decidedBy.end()) {
+                                const auto [branch, condition] = found->second;
+                                why += condition != 0u ? " (decided by the branch at the end of block %" + std::to_string(branch) + " on %" + std::to_string(condition) + ", which comes from " + RootOf(condition) + ")"
+                                                       : " (after a construct that exits from divergent flow, decided at block %" + std::to_string(branch) + ")";
+                            }
+                            storedWhy.try_emplace(variable, why);
+                        }
                     }
                     continue;
                 }
@@ -569,7 +578,7 @@ private:
                         root = "a load of %" + std::to_string(variable) + ", which " + (why != storedWhy.end() ? why->second : std::string("is stored a per-invocation value or in divergent flow"));
                     }
                     else if (storage != module.storageClasses.end() && storage->second == spv::StorageClassInput && builtin == module.builtins.end()) root = "a load of the Input variable %" + std::to_string(variable);
-                    else if (!snapshots.contains(variable) && Racy(instruction[3], fencedBefore)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
+                    else if (!snapshots.contains(variable) && !stable.contains(instruction[2]) && Racy(instruction[3], fencedBefore)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
                     varying = !root.empty();
                     break;
                 }
@@ -625,6 +634,7 @@ private:
     std::unordered_set<std::uint32_t> snapshots;
     std::unordered_set<std::uint32_t> privates;
     std::unordered_set<std::uint32_t> privateWritten;
+    std::unordered_set<std::uint32_t> stable;
     std::unordered_map<std::uint32_t, std::uint32_t> accessBases;
     std::unordered_set<std::uint32_t> varyingFunctions;
     std::unordered_map<std::uint32_t, std::string> roots;
@@ -639,12 +649,12 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
     return optOut == nullptr;
 }
 
-std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> privateVariables) {
+std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> privateVariables, std::span<const std::uint32_t> stableLoads) {
     bool barrier = false;
     for (std::size_t cursor = 5u; !barrier && cursor < words.size(); cursor += std::max(words[cursor] >> 16u, 1u)) barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
     if (!barrier) return std::nullopt;
     const auto module = Parse(words);
-    return Analysis(module, snapshotVariables, unreachableExits, privateVariables).Run();
+    return Analysis(module, snapshotVariables, unreachableExits, privateVariables, stableLoads).Run();
 }
 
 std::optional<std::string> SpannedUnreachableOutsideSpecializedSwitch(std::span<const std::uint32_t> words) {

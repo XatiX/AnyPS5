@@ -94,6 +94,8 @@ public:
 private:
     static void appendInterface(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         if (NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
+        static const std::uint64_t knownForm = (std::getenv("APS5_NO_SPANNED_STABLE_KNOWN") != nullptr ? 1u : 0u) | (std::getenv("APS5_RECODE_KNOWN_ANCHOR_PER_READ") != nullptr ? 2u : 0u);
+        if (knownForm != 0u) append(key, 0x6b6e6f776e00ull | knownForm);
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
