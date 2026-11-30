@@ -633,6 +633,7 @@ struct Totals {
     std::uint64_t recordTargetDraws = 0;
     std::uint64_t recordSampled = 0;
     std::uint64_t sampledMemoHits = 0;
+    std::uint64_t storageMemoHits = 0;
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -1265,13 +1266,14 @@ bool memoizesSampled() {
 struct SampledMemoKey {
     std::uint32_t kind = 0;
     std::array<std::uint32_t, 8> words{};
+    std::uint32_t flags = 0;
 
     bool operator==(const SampledMemoKey&) const = default;
 };
 
 struct SampledMemoHash {
     std::size_t operator()(const SampledMemoKey& key) const noexcept {
-        std::uint64_t hash = 0xcbf29ce484222325ull ^ key.kind;
+        std::uint64_t hash = 0xcbf29ce484222325ull ^ key.kind ^ (static_cast<std::uint64_t>(key.flags) << 32u);
         for (const auto word : key.words) hash = (hash ^ word) * 0x100000001b3ull;
         return static_cast<std::size_t>(hash ^ (hash >> 29u));
     }
@@ -1281,6 +1283,7 @@ struct SampledMemo {
     std::weak_ptr<Images::Surface> record;
     std::uint64_t view = 0;
     std::uint64_t depths = 0;
+    std::uint32_t layer = 0;
 };
 
 constexpr std::size_t SampledMemosKept = 4096;
@@ -1478,18 +1481,6 @@ std::atomic<std::uint64_t>& inputConsumes() {
     return count;
 }
 
-struct InputCensus {
-    std::atomic<std::uint64_t> seen{0};
-    std::atomic<std::uint64_t> quiet{0};
-    std::mutex mutex;
-    std::set<std::pair<std::uint64_t, std::uint64_t>> distinct;
-};
-
-InputCensus& inputCensus() {
-    static auto& census = *new InputCensus();
-    return census;
-}
-
 std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source) {
     source = InputSource::Refused;
     if (!mirrorMode()) return std::nullopt;
@@ -1498,26 +1489,22 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         return std::nullopt;
     }
     auto& pages = MemoryCore::Get().Pages();
-    {
-        auto& census = inputCensus();
-        census.seen.fetch_add(1, std::memory_order_relaxed);
-        if (pages.QuietIn(address, bytes)) census.quiet.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard lock(census.mutex);
-        if (census.distinct.size() < 200000u) census.distinct.emplace(address, bytes);
-    }
     RouteMemory::OwnedSpan span;
     static_cast<void>(RouteMemory::ServeOwned(context, address, bytes, &span));
     const auto input = mirrorInput(address, bytes);
     if (!input) return std::nullopt;
-    const bool gpu = pages.GpuWrittenIn(address, bytes) || !pages.GpuOwnedIn(address, bytes).empty() || gpuPending(address, bytes);
+    static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
+    const bool quiet = quietFirst && pages.QuietIn(address, bytes);
+    const bool gpu = pages.GpuWrittenIn(address, bytes) || (!quiet && !pages.GpuOwnedIn(address, bytes).empty()) || gpuPending(address, bytes);
     static const bool consumes = std::getenv("APS5_RECODE_NO_INPUT_CONSUME") == nullptr;
     static const bool globalConsume = std::getenv("APS5_RECODE_INPUT_CONSUME") != nullptr && std::string_view(std::getenv("APS5_RECODE_INPUT_CONSUME")) == "global";
     static const bool copiesSmall = std::getenv("APS5_RECODE_MIRROR_INPUTS_COPY_SMALL") != nullptr;
-    if (consumes && !gpu && (copiesSmall || !pages.CleanIn(address, bytes)) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
+    const bool dirty = consumes && !gpu && !quiet && !pages.CleanIn(address, bytes);
+    if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
         source = InputSource::Written;
         return input;
     }
-    if (consumes && !gpu && !pages.CleanIn(address, bytes)) {
+    if (dirty) {
         if (globalConsume) {
             RouteMemory::ConsumeNow();
         } else {
@@ -2162,14 +2149,8 @@ public:
         line += "; storage images written by draws " + std::to_string(totals.drawStorageWrites);
         line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
         line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses; " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
-        {
-            auto& census = inputCensus();
-            std::lock_guard censusLock(census.mutex);
-            line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
-            line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
-            line += "; draw inputs " + std::to_string(census.seen.exchange(0)) + " (" + std::to_string(census.quiet.exchange(0)) + " on clean pages with no queued fault," + std::to_string(census.distinct.size()) + " distinct)";
-            census.distinct.clear();
-        }
+        line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
+        line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
         line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
         line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
@@ -2202,7 +2183,7 @@ public:
         for (const auto& [why, count] : recordTargetReasons) line += " [" + why + " " + std::to_string(count) + "]";
         line += ")";
         if (ownsImages()) {
-            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo)";
+            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits);
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
         line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms)";
@@ -5781,6 +5762,29 @@ private:
     std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program) {
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return nullptr;
+        const bool memoizes = memoizesSampled() && ownsStorage() && targetTraceList().empty() && !Downgrades::Watching();
+        const SampledMemoKey memoKey{request.kind, request.words, request.flags};
+        if (memoizes) {
+            if (const auto found = storageMemos.find(memoKey); found != storageMemos.end()) {
+                auto held = found->second.record.lock();
+                const auto heldLayer = found->second.layer;
+                if (held != nullptr && held->seeded && !held->retired && held->device != nullptr) {
+                    table->Touch(*held);
+                    if (refreshesRecords() && table->RefreshIfChanged(held)) {
+                        totals.recordsRefreshed++;
+                        if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
+                    }
+                    applyMetadataClear(context, held, program);
+                    if (!held->retired) {
+                        if (auto bound = Resolve::BindRecordSlot(request, std::move(held), slot, heldLayer)) {
+                            totals.storageMemoHits++;
+                            return bound;
+                        }
+                    }
+                }
+                storageMemos.erase(memoKey);
+            }
+        }
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
         if (!key.has_value()) {
@@ -5815,10 +5819,15 @@ private:
             }
         }
         applyMetadataClear(context, record, program);
+        const std::weak_ptr<Images::Surface> asked = record;
         if (record != nullptr) record = Resolve::BindRecordSlot(request, std::move(record), slot, layer);
         if (record == nullptr) {
             noteRefusedImage("storage: " + (why.empty() ? std::string("no view") : why));
             return nullptr;
+        }
+        if (memoizes && record == asked.lock() && record->seeded && !record->retired) {
+            if (storageMemos.size() >= SampledMemosKept) storageMemos.clear();
+            storageMemos[memoKey] = SampledMemo{record, 0, 0, layer};
         }
         return record;
     }
@@ -6040,6 +6049,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
     TargetMemo targetMemo;
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
+    std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> storageMemos;
     std::shared_ptr<BatchedWrites> openLanding;
     std::uint64_t openLandingRecorder = 0;
     std::uint64_t openLandingSerial = 0;
