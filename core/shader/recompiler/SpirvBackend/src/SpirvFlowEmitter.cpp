@@ -1248,11 +1248,136 @@ void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegi
     }
 }
 
+bool laneFoldEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SPANNED_LANE_FOLD") == nullptr;
+    return enabled;
+}
+
+bool foldImmediate(const IrValue* value, std::uint32_t immediate) {
+    return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == immediate;
+}
+
+const IrValue* foldOther(const IrValue* value, std::uint32_t immediate) {
+    if (value->ArgumentCount() != 2u) return nullptr;
+    const IrValue* left = value->Argument(0)->Resolve();
+    const IrValue* right = value->Argument(1)->Resolve();
+    if (foldImmediate(right, immediate)) return left;
+    if (foldImmediate(left, immediate)) return right;
+    return nullptr;
+}
+
+bool foldLane(const IrValue* value) {
+    return value->Resolve()->Opcode() == IrOpcode::LaneId;
+}
+
+struct LaneBitRoot {
+    const IrValue* low = nullptr;
+    const IrValue* high = nullptr;
+    std::vector<const IrValue*> chain;
+};
+
+std::optional<LaneBitRoot> laneBitRoot(const IrValue* value) {
+    if (value->Opcode() != IrOpcode::INotEqual32) return std::nullopt;
+    const IrValue* bit = foldOther(value, 0u);
+    if (bit == nullptr || bit->Opcode() != IrOpcode::BitwiseAnd32) return std::nullopt;
+    const IrValue* shifted = foldOther(bit, 1u);
+    if (shifted == nullptr || shifted->Opcode() != IrOpcode::ShiftRightLogical32) return std::nullopt;
+    const IrValue* amount = shifted->Argument(1)->Resolve();
+    if (amount->Opcode() != IrOpcode::BitwiseAnd32) return std::nullopt;
+    const IrValue* lane = foldOther(amount, 31u);
+    if (lane == nullptr || !foldLane(lane)) return std::nullopt;
+    const IrValue* word = shifted->Argument(0)->Resolve();
+    if (word->Opcode() != IrOpcode::SelectU32) return std::nullopt;
+    const IrValue* half = word->Argument(0)->Resolve();
+    if (half->Opcode() != IrOpcode::ULessThan32 || !foldLane(half->Argument(0)) || !foldImmediate(half->Argument(1)->Resolve(), 32u)) return std::nullopt;
+    return LaneBitRoot{word->Argument(1)->Resolve(), word->Argument(2)->Resolve(), {bit, shifted, amount, lane->Resolve(), word, half}};
+}
+
+const IrValue* ballotOfWords(const IrValue* low, const IrValue* high) {
+    if (low->Opcode() != IrOpcode::CompositeExtractU32x4 || high->Opcode() != IrOpcode::CompositeExtractU32x4) return nullptr;
+    const IrValue* ballot = low->Argument(0)->Resolve();
+    if (ballot != high->Argument(0)->Resolve() || ballot->Opcode() != IrOpcode::Ballot) return nullptr;
+    if (!foldImmediate(low->Argument(1)->Resolve(), 0u) || !foldImmediate(high->Argument(1)->Resolve(), 1u)) return nullptr;
+    return ballot;
+}
+
+bool laneWords(const IrValue* low, const IrValue* high, std::vector<const IrValue*>& chain, std::uint32_t depth = 0u) {
+    if (depth > 24u) return false;
+    if (low->HasImmediate() && high->HasImmediate()) {
+        const bool zero = foldImmediate(low, 0u) && foldImmediate(high, 0u);
+        const bool ones = foldImmediate(low, 0xffffffffu) && foldImmediate(high, 0xffffffffu);
+        return zero || ones;
+    }
+    if (const auto* ballot = ballotOfWords(low, high)) {
+        chain.insert(chain.end(), {low, high, ballot});
+        return true;
+    }
+    if (low->Opcode() != high->Opcode()) return false;
+    switch (low->Opcode()) {
+        case IrOpcode::BitwiseNot32:
+            chain.insert(chain.end(), {low, high});
+            return laneWords(low->Argument(0)->Resolve(), high->Argument(0)->Resolve(), chain, depth + 1u);
+        case IrOpcode::BitwiseAnd32:
+        case IrOpcode::BitwiseOr32:
+        case IrOpcode::BitwiseXor32:
+            chain.insert(chain.end(), {low, high});
+            return laneWords(low->Argument(0)->Resolve(), high->Argument(0)->Resolve(), chain, depth + 1u) && laneWords(low->Argument(1)->Resolve(), high->Argument(1)->Resolve(), chain, depth + 1u);
+        default: return false;
+    }
+}
+
+std::uint32_t emitLaneWords(SpirvValueEmitContext& ctx, const IrValue* low, const IrValue* high) {
+    auto& state = ctx.state;
+    const auto boolean = TypeBool(state);
+    if (low->HasImmediate()) return ConstantBool(state, foldImmediate(low, 0xffffffffu));
+    if (const auto* ballot = ballotOfWords(low, high)) return ctx.Def(ballot->Argument(0)->Resolve());
+    const auto left = emitLaneWords(ctx, low->Argument(0)->Resolve(), high->Argument(0)->Resolve());
+    if (low->Opcode() == IrOpcode::BitwiseNot32) return Unary(state, spv::OpLogicalNot, boolean, left);
+    const auto right = emitLaneWords(ctx, low->Argument(1)->Resolve(), high->Argument(1)->Resolve());
+    const auto op = low->Opcode() == IrOpcode::BitwiseAnd32 ? spv::OpLogicalAnd : low->Opcode() == IrOpcode::BitwiseOr32 ? spv::OpLogicalOr : spv::OpLogicalNotEqual;
+    return Binary(state, op, boolean, left, right);
+}
+
+void prepareLaneFold(SpirvEmitterState& state) {
+    if (state.laneFoldReady) return;
+    state.laneFoldReady = true;
+    if (!state.spannedWave || state.laneCount != 1u || state.program.WaveSize() != 64u || !laneFoldEnabled()) return;
+    std::unordered_set<const IrValue*> candidates;
+    for (const IrBlock* block : state.program.BlockOrder()) {
+        for (const IrValue* inst : block->Instructions()) {
+            auto root = laneBitRoot(inst);
+            if (!root) continue;
+            std::vector<const IrValue*> words;
+            if (!laneWords(root->low, root->high, words)) continue;
+            state.laneFoldRoots.emplace(inst, std::pair{root->low, root->high});
+            for (const auto* value : root->chain) candidates.insert(value);
+            for (const auto* value : words) candidates.insert(value);
+        }
+    }
+    std::erase_if(candidates, [](const IrValue* value) { return value->HasImmediate() || value->Opcode() == IrOpcode::Phi; });
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = candidates.begin(); it != candidates.end();) {
+            const bool kept = std::ranges::all_of((*it)->Uses(), [&](const IrValue* user) { return candidates.contains(user) || state.laneFoldRoots.contains(user); });
+            if (kept) {
+                ++it;
+                continue;
+            }
+            it = candidates.erase(it);
+            changed = true;
+        }
+    }
+    state.laneFoldSkip = std::move(candidates);
+}
+
 void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrBlock* block) {
     auto& state = ctx.state;
+    prepareLaneFold(state);
     state.currentBlock = block;
     EmitLabel(state, ctx.Label(block));
-    const auto selected = FindUniformSelectRegion(ctx, block);
+    auto selected = FindUniformSelectRegion(ctx, block);
+    const auto folds = [&](const IrValue* value) { return state.laneFoldSkip.contains(value) || state.laneFoldRoots.contains(value); };
+    if (std::ranges::any_of(selected.outputs, folds) || std::ranges::any_of(selected.body, folds) || std::ranges::any_of(selected.deferred, folds)) selected = UniformSelectRegion{};
     std::unordered_map<const IrValue*, std::vector<const IrValue*>> regions;
     std::unordered_set<const IrValue*> grouped;
     const auto* info = BlockInfoFor(state.program, block);
@@ -1271,7 +1396,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         };
         for (const auto* value : block->Instructions()) {
             if (selected.deferred.contains(value) || std::ranges::find(selected.outputs, value) != selected.outputs.end()) finish();
-            else if (RegionArithmetic(value)) region.push_back(value);
+            else if (RegionArithmetic(value) && !state.laneFoldSkip.contains(value) && !state.laneFoldRoots.contains(value)) region.push_back(value);
             else finish();
         }
         finish();
@@ -1283,6 +1408,12 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     bool ldsRead = false;
     for (const IrValue* inst : block->Instructions()) {
         if (selected.deferred.contains(inst)) continue;
+        if (state.laneFoldSkip.contains(inst)) continue;
+        if (const auto folded = state.laneFoldRoots.find(inst); folded != state.laneFoldRoots.end()) {
+            ctx.Define(*inst, emitLaneWords(ctx, folded->second.first, folded->second.second));
+            emittedNonPhi = true;
+            continue;
+        }
         if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
         if (const auto found = regions.find(inst); found != regions.end()) {

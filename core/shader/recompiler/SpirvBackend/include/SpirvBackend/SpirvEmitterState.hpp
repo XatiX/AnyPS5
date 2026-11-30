@@ -218,6 +218,9 @@ struct SpirvEmitterState {
     std::vector<BdaAnchor> bdaAnchors;
     std::vector<BdaAnchor> knownAnchors;
     std::vector<std::uint32_t> stableLoads;
+    bool laneFoldReady = false;
+    std::unordered_map<const IrValue*, std::pair<const IrValue*, const IrValue*>> laneFoldRoots;
+    std::unordered_set<const IrValue*> laneFoldSkip;
     std::uint32_t bdaAnchorFunction = 0;
     std::uint32_t bdaStopValue = 0;
     std::uint32_t bdaPcOverride = 0;
