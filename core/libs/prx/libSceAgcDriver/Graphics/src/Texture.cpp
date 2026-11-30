@@ -6309,8 +6309,9 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
                 const auto hostBarrier = WholeBufferBarrier(host.Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
                 context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hostBarrier, 1, &barrier);
                 batch.SubmitAndWait();
-                char name[80];
-                std::snprintf(name, sizeof(name), "storage_direct_%llx_%zu.raw", static_cast<unsigned long long>(texture->descriptor.baseAddress), captured.size());
+                char name[512];
+                const char* directory = std::getenv("APS5_DUMP_STORAGE_DIR");
+                std::snprintf(name, sizeof(name), "%s%sstorage_direct_%llx_%zu.raw", directory != nullptr ? directory : "", directory != nullptr ? "/" : "", static_cast<unsigned long long>(texture->descriptor.baseAddress), captured.size());
                 std::FILE* file = std::fopen(name, "wb");
                 Require(file != nullptr, "cannot open private image readback file");
                 const auto& mip = texture->mips[0];
