@@ -878,7 +878,8 @@ private:
             }
         }
         if (copy) {
-            if (MemoryCore::Get().GpuWritesPending(copy->source, copy->bytes) || LabelsPending(copy->source, copy->bytes)) settle(device, "settling for a copy source");
+            const bool sourceReadable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy->source)), static_cast<std::size_t>(copy->bytes));
+            if (MemoryCore::Get().GpuWritesPending(copy->source, copy->bytes) || LabelsPending(copy->source, copy->bytes) || !sourceReadable) settle(device, "settling for a copy source");
             stage("landing a copy source");
             MemoryCore::Get().FlushGpuWrites(copy->source, copy->bytes);
             stage("reading a copy source");
