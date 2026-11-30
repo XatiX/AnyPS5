@@ -632,6 +632,7 @@ struct Totals {
     std::uint64_t recordWrites = 0;
     std::uint64_t recordTargetDraws = 0;
     std::uint64_t recordSampled = 0;
+    std::uint64_t sampledMemoHits = 0;
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -1255,6 +1256,34 @@ const NanCensus& nanCensus() {
     }();
     return census;
 }
+
+bool memoizesSampled() {
+    static const bool memoizes = std::getenv("APS5_RECODE_NO_SAMPLED_MEMO") == nullptr;
+    return memoizes;
+}
+
+struct SampledMemoKey {
+    std::uint32_t kind = 0;
+    std::array<std::uint32_t, 8> words{};
+
+    bool operator==(const SampledMemoKey&) const = default;
+};
+
+struct SampledMemoHash {
+    std::size_t operator()(const SampledMemoKey& key) const noexcept {
+        std::uint64_t hash = 0xcbf29ce484222325ull ^ key.kind;
+        for (const auto word : key.words) hash = (hash ^ word) * 0x100000001b3ull;
+        return static_cast<std::size_t>(hash ^ (hash >> 29u));
+    }
+};
+
+struct SampledMemo {
+    std::weak_ptr<Images::Surface> record;
+    std::uint64_t view = 0;
+    std::uint64_t depths = 0;
+};
+
+constexpr std::size_t SampledMemosKept = 4096;
 
 bool refreshesRecords() {
     static const bool refreshes = [] {
@@ -2173,7 +2202,7 @@ public:
         for (const auto& [why, count] : recordTargetReasons) line += " [" + why + " " + std::to_string(count) + "]";
         line += ")";
         if (ownsImages()) {
-            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled);
+            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo)";
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
         line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms)";
@@ -5822,6 +5851,37 @@ private:
         const auto codeAddress = program.codeAddress;
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return false;
+        const bool memoizes = memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching();
+        const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
+        const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        if (memoizes) {
+            if (const auto found = sampledMemos.find(memoKey); found != sampledMemos.end()) {
+                const auto record = found->second.record.lock();
+                const auto memoView = found->second.view;
+                if (record != nullptr && record->seeded && !record->retired && record->device != nullptr && found->second.depths == depthGeneration) {
+                    table->Touch(*record);
+                    if (refreshesRecords() && table->RefreshIfChanged(record)) {
+                        totals.recordsRefreshed++;
+                        if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
+                    }
+                    applyMetadataClear(context, record, codeAddress);
+                    std::uint32_t slot = 0;
+                    if (!record->retired && Resolve::BindViewSlot(deferred.request, memoView, record->device->Layout(), record, slot)) {
+                        noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
+                        if (context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress));
+                        boundSlot = slot;
+                        if (bound != nullptr) *bound = record;
+                        if (boundRecord != nullptr) *boundRecord = record;
+                        if (context.recorder != nullptr) context.recorder->Keep(record);
+                        if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
+                        totals.recordSampled++;
+                        totals.sampledMemoHits++;
+                        return true;
+                    }
+                }
+                sampledMemos.erase(memoKey);
+            }
+        }
         std::string why;
         const auto key = Images::KeyOf(deferred.request.words, why);
         if (!key.has_value()) {
@@ -5910,6 +5970,10 @@ private:
             return false;
         }
         boundSlot = slot;
+        if (memoizes && record->seeded && !record->retired) {
+            if (sampledMemos.size() >= SampledMemosKept) sampledMemos.clear();
+            sampledMemos[memoKey] = SampledMemo{record, view, depthGeneration};
+        }
         if (bound != nullptr) *bound = record;
         if (boundRecord != nullptr) *boundRecord = record;
         if (context.recorder != nullptr) context.recorder->Keep(record);
@@ -5975,6 +6039,7 @@ private:
     std::uint64_t ringAddress = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
     TargetMemo targetMemo;
+    std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
     std::shared_ptr<BatchedWrites> openLanding;
     std::uint64_t openLandingRecorder = 0;
     std::uint64_t openLandingSerial = 0;
