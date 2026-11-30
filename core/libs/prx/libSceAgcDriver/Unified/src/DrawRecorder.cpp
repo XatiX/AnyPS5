@@ -545,6 +545,11 @@ struct Totals {
     std::uint64_t passesBegun = 0;
     std::uint64_t passesContinued = 0;
     std::uint64_t passFeedback = 0;
+    std::array<std::uint64_t, Graphics::PassBreakCount> passBreaks{};
+    std::uint64_t forcedIncomplete = 0;
+    std::uint64_t forcedStores = 0;
+    std::uint64_t forcedIndirect = 0;
+    std::uint64_t forcedCount = 0;
     std::uint64_t deferredReads = 0;
     std::uint64_t targetMemoHits = 0;
     std::uint64_t targetMemoMisses = 0;
@@ -587,6 +592,9 @@ struct Totals {
     std::uint64_t pipelineWaitNanoseconds = 0;
     std::uint64_t surfaceNanoseconds = 0;
     std::uint64_t targetNanoseconds = 0;
+    std::uint64_t targetColorNanoseconds = 0;
+    std::uint64_t targetDepthNanoseconds = 0;
+    std::uint64_t targetDrainNanoseconds = 0;
     std::uint64_t graphicsPipelineNanoseconds = 0;
     std::uint64_t uploadNanoseconds = 0;
     std::uint64_t knownServed = 0;
@@ -2086,13 +2094,18 @@ public:
         line += "; linear target stores " + std::to_string(totals.linearStores);
         line += "; batch moved before the pass " + std::to_string(totals.batchMoves);
         line += "; passes " + std::to_string(totals.passesBegun) + " begun, " + std::to_string(totals.passesContinued) + " draws continued, " + std::to_string(totals.passFeedback) + " broken by a target read";
+        line += " (begun after:";
+        for (std::size_t index = 1; index < Graphics::PassBreakCount; ++index) {
+            if (totals.passBreaks[index] != 0u) line += std::string(" ") + Graphics::PassBreakNames[index] + " " + std::to_string(totals.passBreaks[index]);
+        }
+        line += "; forced by incomplete " + std::to_string(totals.forcedIncomplete) + ", image stores " + std::to_string(totals.forcedStores) + ", indirect in place " + std::to_string(totals.forcedIndirect) + ", indirect count " + std::to_string(totals.forcedCount) + ")";
         line += "; storage images written by draws " + std::to_string(totals.drawStorageWrites);
         line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
         line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses; " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
         line += "; residency updates landed " + std::to_string(totals.residencyLands);
         line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
-        std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms, pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
+        std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
         line += text;
         std::snprintf(text, sizeof(text), "; dispatches %llu recorded (%llu indirect, %llu storage images written), %llu to the existing path, %.1f us per dispatch; compute pipelines %zu held, %llu queued (%llu ahead of recording), %llu built in %.1f ms, %zu building, %zu failed", static_cast<unsigned long long>(totals.dispatches), static_cast<unsigned long long>(totals.indirectDispatches), static_cast<unsigned long long>(totals.storageWrites), static_cast<unsigned long long>(totals.dispatchExisting), totals.dispatches == 0 ? 0.0 : static_cast<double>(totals.dispatchNanoseconds) / 1000.0 / static_cast<double>(totals.dispatches), pipelineCounts.held, static_cast<unsigned long long>(pipelinesQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelinesPrebuilt.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelineCounts.built), static_cast<double>(pipelineCounts.nanoseconds) / 1e6, pipelineCounts.building, pipelineCounts.failed);
         line += text;
@@ -4979,6 +4992,8 @@ private:
                 reason = "colour target without a record: " + (lastTargetRefusal.empty() ? std::string("not offered to records") : lastTargetRefusal);
                 return false;
             }
+            totals.targetColorNanoseconds += elapsed(phase);
+            const auto depthStarted = std::chrono::steady_clock::now();
             std::shared_ptr<Images::DepthRecord> depthRecord;
             if (state.depth && Images::DepthRecordsOn()) {
                 std::string why;
@@ -4996,11 +5011,14 @@ private:
                 reason = Images::DepthRecordsOn() ? "depth target without a record" : "depth records are off";
                 return false;
             }
+            totals.targetDepthNanoseconds += elapsed(depthStarted);
         }
         if (!targetRecords.empty()) {
+            const auto drainStarted = std::chrono::steady_clock::now();
             drawingDepth = state.depth ? state.depth->address : 0u;
             drainSurfaces(context, *recorder);
             drawingDepth = 0u;
+            totals.targetDrainNanoseconds += elapsed(drainStarted);
         }
         Graphics::PipelineSetLayouts sets;
         sets.main = setLayout(context, draw, 0);
@@ -5275,6 +5293,13 @@ private:
             }
         } else {
             totals.passesBegun++;
+            totals.passBreaks[static_cast<std::size_t>(start.reason)]++;
+            if (start.reason == Graphics::PassBreak::Forced) {
+                if (!draw.complete) totals.forcedIncomplete++;
+                if (storesImages) totals.forcedStores++;
+                if (parameters.indirect && !snapshotArguments) totals.forcedIndirect++;
+                if (indirectCount.has_value()) totals.forcedCount++;
+            }
             passTargets = std::move(drawTargets);
             recorder->PrepareSampleSlot();
         }
