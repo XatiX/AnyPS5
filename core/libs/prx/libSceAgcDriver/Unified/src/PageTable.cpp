@@ -687,11 +687,11 @@ bool PageTable::CleanIn(std::uint64_t address, std::uint64_t size) const {
         if (region == nullptr) return false;
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        if (region->gpuWrittenPages != 0) {
+        if (region->gpuWrittenPages.load(std::memory_order_relaxed) != 0) {
             for (auto at = slot; at < stop;) {
                 const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
                 const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                if ((region->gpuWritten[at / 64] & mask) != 0) return false;
+                if ((region->gpuWritten[at / 64].load(std::memory_order_relaxed) & mask) != 0) return false;
                 at += span;
             }
         }
@@ -720,27 +720,30 @@ void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
         const auto slot = slotOf(page);
         auto& word = region->gpuWritten[slot / 64];
         const auto bit = std::uint64_t{1} << (slot % 64);
-        if ((word & bit) != 0) continue;
-        word |= bit;
-        ++region->gpuWrittenPages;
+        if ((word.fetch_or(bit, std::memory_order_release) & bit) != 0) continue;
+        region->gpuWrittenPages.fetch_add(1, std::memory_order_release);
         ++counts.gpuWrittenPages;
+        anyGpuWritten.store(true, std::memory_order_release);
     }
 }
 
 bool PageTable::GpuWrittenIn(std::uint64_t address, std::uint64_t size) const {
-    std::lock_guard lock(mutex);
-    if (counts.gpuWrittenPages == 0) return false;
+    static const bool lockFree = std::getenv("APS5_RECODE_LOCKED_GPU_WRITTEN") == nullptr;
+    if (lockFree && !anyGpuWritten.load(std::memory_order_acquire)) return false;
     const auto end = endPage(address, size);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!lockFree || (end - 1u) / RegionPages >= LeafCount * LeafRegions) lock.lock();
+    if (counts.gpuWrittenPages == 0 && lock.owns_lock()) return false;
     for (auto page = firstPage(address); page < end;) {
         const auto slot = slotOf(page);
-        const auto* region = regionOf(page);
-        if (region == nullptr || region->gpuWrittenPages == 0) {
+        const auto* region = lock.owns_lock() ? regionOf(page) : tracked(page);
+        if (region == nullptr || region->gpuWrittenPages.load(std::memory_order_acquire) == 0) {
             page += std::min<std::uint64_t>(end - page, RegionPages - slot);
             continue;
         }
         const auto span = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
         const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (slot % 64u);
-        if ((region->gpuWritten[slot / 64] & mask) != 0) return true;
+        if ((region->gpuWritten[slot / 64].load(std::memory_order_acquire) & mask) != 0) return true;
         page += span;
     }
     return false;

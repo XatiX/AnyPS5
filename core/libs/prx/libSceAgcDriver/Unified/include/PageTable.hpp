@@ -146,12 +146,12 @@ private:
         std::array<std::uint64_t, RegionPages / 64> unreported{};
         std::array<std::uint64_t, RegionPages / 64> written{};
         std::array<std::uint64_t, RegionPages / 64> device{};
-        std::array<std::uint64_t, RegionPages / 64> gpuWritten{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
         std::uint32_t dirtyPages = 0;
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::uint32_t unreportedPages = 0;
-        std::uint32_t gpuWrittenPages = 0;
+        std::atomic<std::uint32_t> gpuWrittenPages{0};
     };
 
     struct Leaf {
@@ -178,6 +178,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::unique_ptr<Region>>> regions;
     std::unordered_map<std::uint64_t, Region*> farRegions;
     std::atomic<std::uint64_t> pendingFaults{0};
+    std::atomic<bool> anyGpuWritten{false};
     Hasher hasher = nullptr;
     std::atomic<std::uint64_t> grownFaults{0};
     std::atomic<std::uint64_t> grownPages{0};
