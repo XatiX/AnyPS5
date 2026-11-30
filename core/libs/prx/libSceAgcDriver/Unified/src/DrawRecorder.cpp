@@ -2963,11 +2963,12 @@ private:
         const auto wanted = Downgrades::ProgramHash(stage.program.codeAddress);
         if (listed == nullptr || directory == nullptr || !Downgrades::ListedHash(listed, wanted)) return;
         if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(recordDumpRequest().seconds)) return;
-        if (knownDumps.contains({wanted, index}) || bytes == 0u || bytes > (std::uint64_t{1} << 20u)) return;
+        static const std::uint32_t repeats = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") != nullptr ? std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") : "1", nullptr, 10)), 1u);
+        if (knownDumps[{wanted, index}] >= repeats || bytes == 0u || bytes > (std::uint64_t{1} << 20u)) return;
         if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes), false)) return;
-        knownDumps.insert({wanted, index});
+        const auto repeat = knownDumps[{wanted, index}]++;
         char name[200];
-        std::snprintf(name, sizeof(name), "%s/known-p%016llx-%u-%llx-%llx.bin", directory, static_cast<unsigned long long>(wanted), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+        std::snprintf(name, sizeof(name), "%s/known-p%016llx-%u-%llx-%llx%s%s.bin", directory, static_cast<unsigned long long>(wanted), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), repeat == 0u ? "" : "-r", repeat == 0u ? "" : std::to_string(repeat).c_str());
         if (auto* out = std::fopen(name, "wb")) {
             std::fwrite(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), 1, static_cast<std::size_t>(bytes), out);
             std::fclose(out);
@@ -5926,7 +5927,7 @@ private:
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
     std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;
-    std::set<std::pair<std::uint64_t, std::uint32_t>> knownDumps;
+    std::map<std::pair<std::uint64_t, std::uint32_t>, std::uint32_t> knownDumps;
     std::uint32_t depthArrayDumps = 0;
     std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint64_t>> pendingSampledDumps;
     std::unique_ptr<Images::MetadataClears> metadataClears;
