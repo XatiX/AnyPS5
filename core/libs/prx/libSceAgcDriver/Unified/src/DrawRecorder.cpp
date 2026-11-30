@@ -2725,6 +2725,7 @@ private:
                 write(zero, 0u);
                 continue;
             }
+            dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
             if (index < infos.size() && infos[index].written && mirrorPart("writes")) {
                 auto served = bytes;
                 auto mapped = mirrorKnownWrite(address, bytes, serial);
@@ -2954,6 +2955,24 @@ private:
         auto& pages = MemoryCore::Get().Pages();
         const int state = gpuPending(address, bytes) ? 3 : !pages.GpuOwnedIn(address, bytes).empty() ? 2 : pages.GpuWrittenIn(address, bytes) ? 1 : pages.CleanIn(address, bytes) ? 0 : 4;
         pendingCompares.push_back({address, bytes, input, kind, codeAddress, state, std::vector<std::byte>(guest, guest + bytes)});
+    }
+
+    void dumpKnownBuffer(const Resolve::ResolvedStage& stage, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::DescriptorValue* descriptor) {
+        static const char* const listed = std::getenv("APS5_RECODE_DUMP_KNOWN_BY");
+        static const char* const directory = std::getenv("APS5_RECODE_DUMP_DIR");
+        const auto wanted = Downgrades::ProgramHash(stage.program.codeAddress);
+        if (listed == nullptr || directory == nullptr || !Downgrades::ListedHash(listed, wanted)) return;
+        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(recordDumpRequest().seconds)) return;
+        if (knownDumps.contains({wanted, index}) || bytes == 0u || bytes > (std::uint64_t{1} << 20u)) return;
+        if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes), false)) return;
+        knownDumps.insert({wanted, index});
+        char name[200];
+        std::snprintf(name, sizeof(name), "%s/known-p%016llx-%u-%llx-%llx.bin", directory, static_cast<unsigned long long>(wanted), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+        if (auto* out = std::fopen(name, "wb")) {
+            std::fwrite(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), 1, static_cast<std::size_t>(bytes), out);
+            std::fclose(out);
+        }
+        std::fprintf(stderr, "[recode-dump] known buffer %u of %016llx: 0x%llx+0x%llx descriptor %08x %08x %08x %08x\n", index, static_cast<unsigned long long>(wanted), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), descriptor != nullptr ? descriptor->dwords[0] : 0u, descriptor != nullptr ? descriptor->dwords[1] : 0u, descriptor != nullptr ? descriptor->dwords[2] : 0u, descriptor != nullptr ? descriptor->dwords[3] : 0u);
     }
 
     static void tallyKnownPath(const Resolve::ResolvedStage& stage, const char* path) {
@@ -5877,6 +5896,7 @@ private:
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
     std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;
+    std::set<std::pair<std::uint64_t, std::uint32_t>> knownDumps;
     std::uint32_t depthArrayDumps = 0;
     std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint64_t>> pendingSampledDumps;
     std::unique_ptr<Images::MetadataClears> metadataClears;

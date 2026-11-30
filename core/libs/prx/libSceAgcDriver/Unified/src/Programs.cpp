@@ -430,6 +430,11 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
             static std::mutex mutex;
             static std::vector<std::string> seen;
             std::string line(text);
+            if (state.depthBias) {
+                char part[128];
+                std::snprintf(part, sizeof(part), "; depth bias constant %g slope %g clamp %g%s", static_cast<double>(state.depthBiasConstant), static_cast<double>(state.depthBiasSlope), static_cast<double>(state.depthBiasClamp), state.depthBiasPerFace ? " per face" : "");
+                line += part;
+            }
             for (const auto& blend : state.blends) {
                 char part[96];
                 std::snprintf(part, sizeof(part), "; blend %u colour %d %d op %d alpha %d %d op %d mask %x", blend.blendEnable, static_cast<int>(blend.srcColorBlendFactor), static_cast<int>(blend.dstColorBlendFactor), static_cast<int>(blend.colorBlendOp), static_cast<int>(blend.srcAlphaBlendFactor), static_cast<int>(blend.dstAlphaBlendFactor), static_cast<int>(blend.alphaBlendOp), static_cast<unsigned>(blend.colorWriteMask));
