@@ -843,6 +843,22 @@ void PageTable::Collect(std::uint64_t address, std::uint64_t size, WrittenRun wr
     flush();
 }
 
+bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0) return true;
+    const auto end = endPage(address, bytes);
+    for (auto page = firstPage(address); page < end; ++page) {
+        const auto* region = tracked(page);
+        if (region == nullptr) {
+            page = (page / RegionPages + 1u) * RegionPages - 1u;
+            continue;
+        }
+        const auto slot = slotOf(page);
+        if (region->states[slot].load(std::memory_order_acquire) != PageState::CpuClean) return false;
+        if ((region->faulted[slot / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (slot % 64))) != 0u) return false;
+    }
+    return true;
+}
+
 bool PageTable::RegionDirty(std::uint64_t address) const {
     std::lock_guard lock(mutex);
     const_cast<PageTable*>(this)->drainFaults();

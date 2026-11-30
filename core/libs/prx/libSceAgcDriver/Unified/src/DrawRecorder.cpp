@@ -561,6 +561,11 @@ struct Totals {
     std::uint64_t targetMemoMisses = 0;
     std::uint64_t residencyLands = 0;
     std::uint64_t landingsJoined = 0;
+    std::uint64_t quietDecodeReads = 0;
+    std::uint64_t storeFlushNanoseconds = 0;
+    std::uint64_t decodeReadNanoseconds = 0;
+    std::uint64_t compareFlushNanoseconds = 0;
+    std::uint64_t lockedDecodeReads = 0;
     std::uint64_t faults = 0;
     std::uint64_t unmappedFaults = 0;
     std::uint64_t faultPages = 0;
@@ -1444,6 +1449,18 @@ std::atomic<std::uint64_t>& inputConsumes() {
     return count;
 }
 
+struct InputCensus {
+    std::atomic<std::uint64_t> seen{0};
+    std::atomic<std::uint64_t> quiet{0};
+    std::mutex mutex;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> distinct;
+};
+
+InputCensus& inputCensus() {
+    static auto& census = *new InputCensus();
+    return census;
+}
+
 std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source) {
     source = InputSource::Refused;
     if (!mirrorMode()) return std::nullopt;
@@ -1452,6 +1469,13 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         return std::nullopt;
     }
     auto& pages = MemoryCore::Get().Pages();
+    {
+        auto& census = inputCensus();
+        census.seen.fetch_add(1, std::memory_order_relaxed);
+        if (pages.QuietIn(address, bytes)) census.quiet.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lock(census.mutex);
+        if (census.distinct.size() < 200000u) census.distinct.emplace(address, bytes);
+    }
     RouteMemory::OwnedSpan span;
     static_cast<void>(RouteMemory::ServeOwned(context, address, bytes, &span));
     const auto input = mirrorInput(address, bytes);
@@ -2109,7 +2133,15 @@ public:
         line += "; storage images written by draws " + std::to_string(totals.drawStorageWrites);
         line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
         line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses; " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
-        line += "; residency updates landed " + std::to_string(totals.residencyLands) + "; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
+        {
+            auto& census = inputCensus();
+            std::lock_guard censusLock(census.mutex);
+            line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
+            line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
+            line += "; draw inputs " + std::to_string(census.seen.exchange(0)) + " (" + std::to_string(census.quiet.exchange(0)) + " on clean pages with no queued fault," + std::to_string(census.distinct.size()) + " distinct)";
+            census.distinct.clear();
+        }
+        line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
         line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
@@ -4441,6 +4473,12 @@ private:
                 if (servesFaultPages()) {
                     if (const auto pages = ResidencyService::Get().UnmappedPages(address, size); !pages.empty()) RouteMemory::ServeFaultPages(pages);
                 }
+                static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
+                if (quietFirst && pageState.QuietIn(address, size)) {
+                    totals.quietDecodeReads++;
+                    continue;
+                }
+                totals.lockedDecodeReads++;
                 if (!pageState.CleanIn(address, size)) dirtyDecodeReads.emplace_back(address, size);
             }
             if (!dirtyDecodeReads.empty()) static_cast<void>(RouteMemory::ConsumeIn(dirtyDecodeReads));
@@ -5248,9 +5286,12 @@ private:
         split(4);
 
         markHangPhase(context, *recorder, 1u);
+        const auto storesStarted = std::chrono::steady_clock::now();
         if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
         if (recorder->HasQueuedStores()) recorder->FlushStores();
+        totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
+        const auto readsStarted = std::chrono::steady_clock::now();
         if (pageTable != nullptr && !draw.decodeReads.empty()) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyDecodeReads;
             auto& pageState = MemoryCore::Get().Pages();
@@ -5259,6 +5300,12 @@ private:
                 if (servesFaultPages()) {
                     if (const auto pages = ResidencyService::Get().UnmappedPages(address, size); !pages.empty()) RouteMemory::ServeFaultPages(pages);
                 }
+                static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
+                if (quietFirst && pageState.QuietIn(address, size)) {
+                    totals.quietDecodeReads++;
+                    continue;
+                }
+                totals.lockedDecodeReads++;
                 if (!pageState.CleanIn(address, size)) dirtyDecodeReads.emplace_back(address, size);
             }
             if (!dirtyDecodeReads.empty()) static_cast<void>(RouteMemory::ConsumeIn(dirtyDecodeReads));
@@ -5275,7 +5322,10 @@ private:
             totals.uploadNanoseconds += uploadSpent;
             StageCosts::Note(StageCosts::Stage::HostCopy, uploadSpent);
         }
+        totals.decodeReadNanoseconds += elapsed(readsStarted);
+        const auto comparesStarted = std::chrono::steady_clock::now();
         flushCompares(context, *recorder);
+        totals.compareFlushNanoseconds += elapsed(comparesStarted);
         if (!draw.stages.empty() && watchesReadsOf(draw.stages.front().program.codeAddress)) watchOnGpu(context, *recorder, recorder->Commands(), Downgrades::ProgramHash(draw.stages.front().program.codeAddress), draw.operation.queue, draw.operation.submission, true);
         split(5);
         const auto key = Graphics::DrawRenderPassKey(context, state, views);
