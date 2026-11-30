@@ -1210,7 +1210,7 @@ std::map<std::uint32_t, std::thread> runners;
 bool oneRecordThread() {
     static const bool enabled = [] {
         const char* value = RouteValue("APS5_RECODE_ONE_RECORD_THREAD");
-        return value != nullptr && std::string_view(value) == "1";
+        return value == nullptr || std::string_view(value) != "0";
     }();
     return enabled;
 }
