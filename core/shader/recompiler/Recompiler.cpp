@@ -2246,7 +2246,7 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, std::span<const BufferSubstitute> substitutes = {}) {
+std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, std::span<const BufferSubstitute> substitutes = {}, bool imageAddresses = true) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
@@ -2285,7 +2285,19 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
             mix(fields.known ? 4u | fields.misalignment | fields.tail << 3u : 0u);
         }
     }
-    mixDescriptors(snapshot.images);
+    if (imageAddresses) {
+        mixDescriptors(snapshot.images);
+    } else {
+        mix(snapshot.images.size());
+        for (const auto& value : snapshot.images) {
+            mix(value.dwordCount);
+            mix(value.availableDwordMask);
+            if (value.dwordCount == 0u) continue;
+            mix(value.dwords[0] != 0u || (value.dwords[1] & 0xffu) != 0u ? 1u : 0u);
+            if (value.dwordCount > 1u) mix(value.dwords[1] & ~0xffu);
+            for (std::uint32_t i = 2; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+        }
+    }
     mixDescriptors(snapshot.samplers);
     mix(snapshot.registeredImages.size());
     for (const auto& view : snapshot.registeredImages) {
@@ -2777,10 +2789,30 @@ std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& captu
     return key;
 }
 
+namespace {
+
+bool templatesKeepImageAddresses() {
+    static const bool keeps = std::getenv("APS5_RECODE_TEMPLATE_IMAGE_ADDRESSES") != nullptr;
+    return keeps;
+}
+
+}
+
+std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCapture& capture) const {
+    if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    const auto substitutes = bufferSubstitutesEnabled() && handle->artifact->substitutes != nullptr ? handle->artifact->substitutes->Slots() : std::vector<BufferSubstitute>{};
+    std::uint64_t key = snapshotHash(request, capture.snapshot, false, substitutes, templatesKeepImageAddresses());
+    for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
+        key ^= value;
+        key *= 0x100000001b3ull;
+    }
+    return key;
+}
+
 std::uint64_t PreparedShaderInvocation::TemplateKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     const auto substitutes = bufferSubstitutesEnabled() && handle->artifact->substitutes != nullptr ? handle->artifact->substitutes->Slots() : std::vector<BufferSubstitute>{};
-    std::uint64_t key = snapshotHash(request, capture.snapshot, true, substitutes);
+    std::uint64_t key = snapshotHash(request, capture.snapshot, true, substitutes, templatesKeepImageAddresses());
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -2802,7 +2834,7 @@ std::shared_ptr<const ResultTemplate> PreparedShaderInvocation::BuildTemplate(co
     entry->flattenedSrt = patch.flattenedSrt;
     entry->pushData = patch.pushData;
     entry->refillable = patch.valid;
-    entry->snapshotKey = SnapshotKey(capture);
+    entry->snapshotKey = TemplateSnapshotKey(capture);
     return entry;
 }
 
@@ -2853,6 +2885,7 @@ const char* TemplateWordsDifference(const ResultTemplate& entry, const TemplateW
         const auto& left = result.bindings[index];
         const auto& right = full.bindings[index];
         if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
+        if (left.role == DescriptorRole::GuestImages && !templatesKeepImageAddresses()) continue;
         const auto refilled = std::ranges::find_if(words.bindings, [&](const auto& pair) { return pair.first == index; });
         const auto& leftWords = refilled != words.bindings.end() ? refilled->second : left.guestDescriptor;
         if (leftWords != right.guestDescriptor) return "binding words";

@@ -35,10 +35,10 @@ namespace {
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
-constexpr std::array<const char*, 11> MissPartNames{"buffers", "images", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes"};
+constexpr std::array<const char*, 12> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words"};
 
-std::array<std::uint64_t, 11> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot) {
-    std::array<std::uint64_t, 11> parts{};
+std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    std::array<std::uint64_t, MissPartNames.size()> parts{};
     const auto mix = [](std::uint64_t& hash, std::uint64_t value) {
         hash ^= value;
         hash *= 0x100000001b3ull;
@@ -50,7 +50,14 @@ std::array<std::uint64_t, 11> missParts(const ShaderRecompiler::ResourceSnapshot
         }
     };
     descriptors(parts[0], snapshot.buffers);
-    descriptors(parts[1], snapshot.images);
+    mix(parts[11], snapshot.images.size());
+    for (const auto& value : snapshot.images) {
+        if (value.dwordCount == 0u) continue;
+        mix(parts[1], value.dwords[0]);
+        mix(parts[1], value.dwords[1] & 0xffu);
+        if (value.dwordCount > 1u) mix(parts[11], value.dwords[1] & ~0xffu);
+        for (std::uint32_t index = 2; index < value.dwordCount && index < value.dwords.size(); ++index) mix(parts[11], value.dwords[index]);
+    }
     descriptors(parts[2], snapshot.samplers);
     for (const auto& view : snapshot.registeredImages) {
         mix(parts[3], view.record);
@@ -79,8 +86,8 @@ std::array<std::uint64_t, 11> missParts(const ShaderRecompiler::ResourceSnapshot
 
 struct TemplateMisses {
     std::mutex mutex;
-    std::unordered_map<std::uint64_t, std::array<std::uint64_t, 11>> last;
-    std::array<std::uint64_t, 11> changed{};
+    std::unordered_map<std::uint64_t, std::array<std::uint64_t, MissPartNames.size()>> last;
+    std::array<std::uint64_t, MissPartNames.size()> changed{};
     std::uint64_t compared = 0;
     std::uint64_t nothingChanged = 0;
     std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
@@ -348,7 +355,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     if (inputs.templates != nullptr && !probe.Active() && !templateRefused) {
         const auto key = invocation.TemplateKey(*capture);
         shape = inputs.templates->Find(key);
-        const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.SnapshotKey(*capture);
+        const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture);
         if (shape == nullptr || stale) {
             noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot);
             shape = invocation.BuildTemplate(*capture);

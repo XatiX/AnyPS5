@@ -596,7 +596,7 @@ void verifyResultTemplates() {
     require(firstInvocation->SnapshotKey(*firstCapture) != secondInvocation->SnapshotKey(*secondCapture), "result templates: a user data word left the snapshot key unchanged");
     const auto shape = firstInvocation->BuildTemplate(*firstCapture);
     require(shape != nullptr && shape->result != nullptr && shape->refillable, "result templates: the template of a push data shader is not refillable");
-    require(shape->snapshotKey == firstInvocation->SnapshotKey(*firstCapture), "result templates: the template does not record its snapshot key");
+    require(shape->snapshotKey == firstInvocation->TemplateSnapshotKey(*firstCapture),"result templates: the template does not record its snapshot key");
     require(ResultTemplateBytes(*shape) > sizeof(ResultTemplate), "result templates: the template size leaves out its result");
     const auto full = secondInvocation->MaterializeUnshared(*secondCapture);
     TemplateWords stale;

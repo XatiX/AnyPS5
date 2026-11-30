@@ -88,6 +88,7 @@ public:
     [[nodiscard]] std::shared_ptr<const RecompileResult> MaterializeIfMemoized(const ResourceCapture& capture, bool* contended = nullptr) const;
     [[nodiscard]] PreparedShaderInvocation Rebound(const RecompileRequest& request) const;
     [[nodiscard]] std::uint64_t SnapshotKey(const ResourceCapture& capture) const;
+    [[nodiscard]] std::uint64_t TemplateSnapshotKey(const ResourceCapture& capture) const;
     [[nodiscard]] std::uint64_t TemplateKey(const ResourceCapture& capture) const;
     [[nodiscard]] std::shared_ptr<const ResultTemplate> BuildTemplate(const ResourceCapture& capture) const;
     [[nodiscard]] std::shared_ptr<const RecompileResult> MaterializeUnshared(const ResourceCapture& capture) const;
