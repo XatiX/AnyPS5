@@ -328,6 +328,7 @@ void MemoryCore::noteHot(std::uint64_t page) {
 
 bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
     auto* current = host.load(std::memory_order_acquire);
+    const char* why = current == nullptr ? "no mirror host" : "a newer write was pending after every attempt";
     for (int attempt = 0; current != nullptr && attempt < ResolveAttempts; ++attempt) {
         std::uint64_t count = 0;
         std::uint64_t serial = 0;
@@ -338,9 +339,15 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
             while (count < ReadAheadPages && pages.StateOf(page + count * PageBytes) == PageState::GpuOwned) ++count;
             serial = written.Pending(page, PageBytes);
         }
-        if (serial > current->Completed() && !current->WaitFor(serial)) break;
+        if (serial > current->Completed() && !current->WaitFor(serial)) {
+            why = "the wait for the write's batch failed";
+            break;
+        }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
-        if (!current->ReadMirror(page, mirror)) break;
+        if (!current->ReadMirror(page, mirror)) {
+            why = "the mirror read failed";
+            break;
+        }
         std::lock_guard lock(mutex);
         const auto completed = current->Completed();
         std::vector<ProtectionChange> changes;
@@ -366,7 +373,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
     std::lock_guard lock(mutex);
     if (pages.StateOf(page) == PageState::GpuOwned) {
         openWithPreImage(page);
-        faultsOpenedStale.fetch_add(1, std::memory_order_relaxed);
+        if (faultsOpenedStale.fetch_add(1, std::memory_order_relaxed) < 50u) std::fprintf(stderr, "[recode-owned-stale] %s fault on page 0x%llx opened with its old bytes: %s (pending serial %llu, completed %llu)\n", write ? "write" : "read", static_cast<unsigned long long>(page), why, static_cast<unsigned long long>(written.Pending(page, PageBytes)), static_cast<unsigned long long>(current != nullptr ? current->Completed() : 0u));
     }
     return true;
 }

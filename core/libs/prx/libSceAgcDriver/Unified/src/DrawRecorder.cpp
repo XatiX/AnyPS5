@@ -6363,6 +6363,14 @@ bool CopyInMirror(const Context& context, Graphics::Recorder& recorder, const Pm
     }
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores()) recorder.FlushStores();
+    static const bool marksFirst = std::getenv("APS5_RECODE_COPY_MARKS_AFTER") == nullptr;
+    const std::array written{std::pair{copy.destination, copy.destination + copy.bytes}};
+    GpuWriteMark mark;
+    if (marksFirst) {
+        RouteMemory::NoteGpuWrites(written);
+        mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
+        if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
+    }
     if (RouteMemory::UploadsPending()) {
         std::vector<std::shared_ptr<void>> kept;
         static_cast<void>(RouteMemory::RecordUploads(recorder.Commands(), kept));
@@ -6380,10 +6388,11 @@ bool CopyInMirror(const Context& context, Graphics::Recorder& recorder, const Pm
     record(commands, source, landing->Handle(), 1, &toLanding);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
     recorder.Keep(landing);
-    const std::array written{std::pair{copy.destination, copy.destination + copy.bytes}};
-    RouteMemory::NoteGpuWrites(written);
-    const auto mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
-    if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
+    if (!marksFirst) {
+        RouteMemory::NoteGpuWrites(written);
+        mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
+        if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
+    }
     Events::NoteRanges(written);
     LandAfterBatch(recorder, [landing, sequence = mark.sequence, address = copy.destination, bytes = copy.bytes] {
         landing->Invalidate();
