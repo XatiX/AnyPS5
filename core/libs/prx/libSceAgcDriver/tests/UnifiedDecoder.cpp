@@ -234,14 +234,14 @@ void testShadowCopyKeepsWhatTheDecoderReads() {
     stream.Draw(3);
     stream.submission.conditionalEnds[condition] = stream.End();
     const auto registers = stream.Add({type3(0x63, 5), 0x0, 0x0, 0x0, 1});
-    stream.submission.registerLists[registers] = {0x240, 0x1};
+    stream.submission.registerLists.append(registers, {0x240, 0x1});
     const auto flip = stream.Add({FlipPacketHeader, 0, 0, 0, 0, 0});
     stream.submission.flips[flip] = nullptr;
     stream.submission.flipHandles[flip] = 3;
     stream.submission.labelWrites = {1, 2};
     const auto copy = Intake::Copy(stream.submission);
     Expect(copy->serial == 9 && copy->queue == 0 && copy->commands == stream.submission.commands, "the copy keeps serial, queue and commands");
-    Expect(copy->conditionalEnds == stream.submission.conditionalEnds && copy->registerLists == stream.submission.registerLists && copy->flipHandles == stream.submission.flipHandles, "the copy keeps conditional ends, register lists and flip handles");
+    Expect(copy->conditionalEnds == stream.submission.conditionalEnds && copy->registerLists.size() == 1 && copy->registerLists.at(registers) == stream.submission.registerLists.at(registers) && copy->flipHandles == stream.submission.flipHandles, "the copy keeps conditional ends, register lists and flip handles");
     Expect(copy->flips.size() == 1 && copy->flips.begin()->first == flip && copy->flips.begin()->second == nullptr, "the copy marks flips without holding the flip request");
     Expect(copy->labelWrites.empty(), "the copy leaves out the worker's bookkeeping");
 }
@@ -480,7 +480,7 @@ void testConditionalRangesArePredicated() {
 void testFlipsAndIndirectRegisters() {
     Stream stream;
     const auto registers = stream.Add({type3(0x63, 5), 0x0, 0x0, 0x0, 2});
-    stream.submission.registerLists[registers] = {0x240, 0x77, 0x241, 0x88};
+    stream.submission.registerLists.append(registers, {0x240, 0x77, 0x241, 0x88});
     stream.Dispatch(1, 1, 1);
     const auto flip = stream.Add({FlipPacketHeader, 0, 0, 0, 0, 0});
     stream.submission.flips[flip] = nullptr;

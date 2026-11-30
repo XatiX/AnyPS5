@@ -416,12 +416,12 @@ private:
 
     void indirectRegisters(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
         const auto listed = submission.registerLists.find(current.cursor);
-        if (listed == submission.registerLists.end() || !Pm4::IndirectRegistersValid(listed->second)) {
+        if (listed == nullptr || !Pm4::IndirectRegistersValid(*listed)) {
             ++state.counts.stateFromMemory;
             return;
         }
         try {
-            Pm4::ExecuteIndirectRegisters(packet, listed->second, state.state);
+            Pm4::ExecuteIndirectRegisters(packet, *listed, state.state);
         } catch (const std::exception&) {
             ++state.counts.stateErrors;
         }
