@@ -4153,7 +4153,15 @@ private:
         }();
         if (wanted == 0 || program != wanted || request.directory.empty() || record->key.width < minimumWidth) return;
         if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
-        if (sampledDumps.contains(record->key.address) || sampledDumps.size() >= 16u) return;
+        static const std::size_t maximumDumps = [] {
+            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_MAX");
+            return value == nullptr ? std::size_t{16} : static_cast<std::size_t>(std::strtoul(value, nullptr, 10));
+        }();
+        static const bool allLevels = [] {
+            const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_LEVELS");
+            return value != nullptr && *value != '\0' && *value != '0';
+        }();
+        if (sampledDumps.contains(record->key.address) || sampledDumps.size() >= maximumDumps) return;
         sampledDumps.insert(record->key.address);
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan == nullptr) {
@@ -4177,6 +4185,28 @@ private:
         }
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const auto levels = allLevels ? static_cast<std::uint32_t>(std::max<std::size_t>(vulkan->Geometry().mips.size(), 1u)) : 1u;
+        for (std::uint32_t level = 1; level < levels; ++level) {
+            const auto levelWidth = std::max(width >> level, 1u);
+            const auto levelHeight = std::max(height >> level, 1u);
+            const auto layerCount = vulkan->Volume() ? 1u : std::clamp(vulkan->Geometry().imageLayers, 1u, 12u);
+            auto levelBuffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((levelWidth + block - 1u) / block) * ((levelHeight + block - 1u) / block) * elementBytes * layerCount, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            VkBufferImageCopy levelRegion{};
+            levelRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, layerCount};
+            levelRegion.imageExtent = {levelWidth, levelHeight, 1u};
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, levelBuffer->Handle(), 1, &levelRegion);
+            recorder.Keep(levelBuffer);
+            char levelName[192];
+            std::snprintf(levelName, sizeof(levelName), "sampled-p%016llx-record-%llx-L%u-%ux%u-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), level, levelWidth, levelHeight, static_cast<unsigned>(vulkan->Format()));
+            recorder.OnComplete([levelBuffer, file = request.directory + "/" + levelName] {
+                auto* out = std::fopen(file.c_str(), "wb");
+                if (out == nullptr) return;
+                levelBuffer->Invalidate();
+                const auto bytes = levelBuffer->Bytes();
+                std::fwrite(bytes.data(), 1, bytes.size(), out);
+                std::fclose(out);
+            });
+        }
         const auto slices = vulkan->Volume() ? std::clamp(vulkan->Geometry().imageDepth, 1u, 64u) : 1u;
         const auto layers = vulkan->Volume() ? 1u : std::clamp(vulkan->Geometry().imageLayers, 1u, 12u);
         auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>((width + block - 1u) / block) * ((height + block - 1u) / block) * elementBytes * layers * slices, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
