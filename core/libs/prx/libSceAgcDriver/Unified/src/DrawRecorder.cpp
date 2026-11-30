@@ -5998,7 +5998,7 @@ private:
             bool stencilPlane = false;
             if (auto depth = Images::Depths().At(surface.address, stencilPlane)) {
                 const auto layers = key->view.lastArray + 1u;
-                if (seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray) + "-" + std::to_string(layers) + " by " + std::to_string(Downgrades::ProgramHash(codeAddress))).second) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
+                if (depthSampledLines < 64u && seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray) + "-" + std::to_string(layers) + " by " + std::to_string(Downgrades::ProgramHash(codeAddress))).second && ++depthSampledLines != 0u) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
                 const bool arrayKind = deferred.request.kind >= ShaderRecompiler::RuntimeAbi::FirstImageBinding && (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u == 3u;
                 if (!stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
                     std::vector<std::shared_ptr<Images::DepthRecord>> sources;
@@ -6192,6 +6192,7 @@ private:
     bool lastArgumentsGpu = false;
     std::uint64_t nextTableImagesId = std::uint64_t{1} << 62u;
     std::set<std::string> seen;
+    std::uint32_t depthSampledLines = 0;
     std::chrono::steady_clock::time_point dumpClock = processStart();
     std::set<std::uint64_t> dumpedRecords;
     std::set<std::uint64_t> sampledDumps;

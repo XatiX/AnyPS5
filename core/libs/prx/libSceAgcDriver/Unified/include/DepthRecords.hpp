@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -182,6 +183,7 @@ public:
     void Clear() {
         std::lock_guard lock(mutex);
         records.clear();
+        byStencil.clear();
         arrays.clear();
         extentsCurrent = false;
         generation.fetch_add(1, std::memory_order_release);
@@ -206,6 +208,7 @@ private:
 
     mutable std::mutex mutex;
     std::map<DepthKey, std::shared_ptr<DepthRecord>> records;
+    std::map<std::uint64_t, std::set<DepthKey>> byStencil;
     std::map<std::tuple<std::uint64_t, std::uint32_t, VkFormat, std::uint32_t, std::uint32_t>, std::shared_ptr<DepthArray>> arrays;
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;

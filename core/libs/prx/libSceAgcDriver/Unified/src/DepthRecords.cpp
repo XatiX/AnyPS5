@@ -340,13 +340,35 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::Overlapping(std::uint64_
 
 std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stencil) {
     std::lock_guard lock(mutex);
-    for (const auto& [key, record] : records) {
-        if (key.slice == 0u && (key.address == address || (key.stencilAddress != 0u && key.stencilAddress == address))) {
-            stencil = key.address != address;
-            return record->Initialized() ? record : nullptr;
+    static const bool scans = std::getenv("APS5_RECODE_DEPTH_AT_SCAN") != nullptr;
+    if (scans) {
+        for (const auto& [key, record] : records) {
+            if (key.slice == 0u && (key.address == address || (key.stencilAddress != 0u && key.stencilAddress == address))) {
+                stencil = key.address != address;
+                return record->Initialized() ? record : nullptr;
+            }
+        }
+        return nullptr;
+    }
+    const DepthKey* first = nullptr;
+    for (auto at = records.lower_bound(DepthKey{address}); at != records.end() && at->first.address == address; ++at) {
+        if (at->first.slice != 0u) continue;
+        first = &at->first;
+        break;
+    }
+    if (address != 0u) {
+        if (const auto stencils = byStencil.find(address); stencils != byStencil.end()) {
+            for (const auto& key : stencils->second) {
+                if (key.slice != 0u) continue;
+                if (first == nullptr || key < *first) first = &key;
+                break;
+            }
         }
     }
-    return nullptr;
+    if (first == nullptr) return nullptr;
+    const auto& record = records.at(*first);
+    stencil = first->address != address;
+    return record->Initialized() ? record : nullptr;
 }
 
 std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources) {
@@ -444,6 +466,12 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         if (held.address != key.address && held.address < key.address + planeBytes(key) && key.address < held.address + planeBytes(held)) {
             counts.superseded++;
             if (at->second->Initialized()) superseded.push_back(at->second);
+            if (held.stencilAddress != 0u) {
+                if (const auto stencil = byStencil.find(held.stencilAddress); stencil != byStencil.end()) {
+                    stencil->second.erase(held);
+                    if (stencil->second.empty()) byStencil.erase(stencil);
+                }
+            }
             at = records.erase(at);
             extentsCurrent = false;
             continue;
@@ -454,6 +482,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     created->SetPredecessors(std::move(superseded));
     created->SetTiling(target.depthSwizzle, target.pipeBankXor);
     records.emplace(key, created);
+    if (key.stencilAddress != 0u) byStencil[key.stencilAddress].insert(key);
     extentsCurrent = false;
     generation.fetch_add(1, std::memory_order_release);
     counts.created++;
