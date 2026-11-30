@@ -4181,7 +4181,7 @@ private:
                 for (std::uint64_t at = 0; at < PageBytes / 8u; ++at) nonZero += words[at] != 0u ? 1u : 0u;
                 checked += PageBytes / 8u;
             }
-            std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u guest format %u vk %u, %u bytes per element, block %u, by %016llx; guest memory %.2f %% non-zero (%llu words checked)\n", static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Resource().format), static_cast<unsigned>(vulkan->Format()), elementBytes, block, static_cast<unsigned long long>(program), checked != 0u ? 100.0 * static_cast<double>(nonZero) / static_cast<double>(checked) : 0.0, static_cast<unsigned long long>(checked));
+            std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u guest format %u vk %u, %u bytes per element, block %u, by %016llx; guest memory %.2f %% non-zero (%llu words checked), aliased %d\n", static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Resource().format), static_cast<unsigned>(vulkan->Format()), elementBytes, block, static_cast<unsigned long long>(program), checked != 0u ? 100.0 * static_cast<double>(nonZero) / static_cast<double>(checked) : 0.0, static_cast<unsigned long long>(checked), DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(record->key.address), static_cast<std::size_t>(record->key.bytes)) ? 1 : 0);
         }
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
