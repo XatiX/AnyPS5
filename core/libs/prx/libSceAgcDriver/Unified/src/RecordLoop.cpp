@@ -468,6 +468,15 @@ public:
     bool Resume() {
         if (!parked) return false;
         const auto& operation = parked->operation;
+        if (parkedForPipeline) {
+            const auto device = Resolve::AttachedDevice();
+            if (device != nullptr && parked->resolved != nullptr && Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved)) return false;
+            parkedForPipeline = false;
+            auto item = std::move(*parked);
+            parked.reset();
+            Step(std::move(item));
+            return true;
+        }
         if (operation.kind == OpKind::RenderingWait) {
             if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) return false;
             renderingDone.reset();
@@ -832,6 +841,11 @@ private:
                 if (now == before || changedLines.fetch_add(1, std::memory_order_relaxed) >= 200u) continue;
                 std::fprintf(stderr, "[recode-read-check] queue 0x%x submission %llu program %016llx: read 0x%llx+0x%llx changed between resolve and record\n", queue, static_cast<unsigned long long>(item.operation.submission), static_cast<unsigned long long>(Downgrades::ProgramHash(item.resolved->stages.empty() ? 0u : item.resolved->stages.front().program.codeAddress)), static_cast<unsigned long long>(uses[index].address), static_cast<unsigned long long>(uses[index].size));
             }
+        }
+        if (parkable && Record::RecordDispatchPipelinePending(context, device, *item.resolved)) {
+            parkNext = true;
+            parkedForPipeline = true;
+            return;
         }
         stage("dispatch precheck");
         if (!Record::RecordDispatchPrecheck(context, device, *item.resolved, reason)) {
@@ -1200,6 +1214,7 @@ private:
     bool parkNext = false;
     std::optional<Item> parked;
     std::shared_ptr<std::atomic<bool>> renderingDone;
+    bool parkedForPipeline = false;
     std::chrono::steady_clock::time_point parkedSince{};
     std::chrono::steady_clock::time_point parkedWarned{};
 };
@@ -1210,9 +1225,14 @@ std::map<std::uint32_t, std::thread> runners;
 bool oneRecordThread() {
     static const bool enabled = [] {
         const char* value = RouteValue("APS5_RECODE_ONE_RECORD_THREAD");
-        return value == nullptr || std::string_view(value) != "0";
+        return value != nullptr && std::string_view(value) == "1";
     }();
     return enabled;
+}
+
+bool holdsToken() {
+    static const bool holds = std::getenv("APS5_RECODE_RECORD_THREAD_TOKEN") != nullptr;
+    return holds;
 }
 
 constexpr auto TokenHoldLimit = std::chrono::milliseconds(2);
@@ -1281,7 +1301,7 @@ void runSharedThread() {
         }
         if (chosen != nullptr) {
             if (auto item = QueueFor(chosen->Queue()).TryPop()) {
-                if (!token.owns_lock()) {
+                if (holdsToken() && !token.owns_lock()) {
                     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
                     token.lock();
                     tokenSince = std::chrono::steady_clock::now();

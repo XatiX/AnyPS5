@@ -601,6 +601,7 @@ struct Totals {
     std::uint64_t dispatchExisting = 0;
     std::uint64_t dispatchNanoseconds = 0;
     std::uint64_t pipelineWaits = 0;
+    std::uint64_t pipelinesParked = 0;
     std::uint64_t pipelineWaitNanoseconds = 0;
     std::uint64_t surfaceNanoseconds = 0;
     std::uint64_t targetNanoseconds = 0;
@@ -1901,6 +1902,21 @@ public:
         return false;
     }
 
+    bool DispatchPipelinePending(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
+        std::unique_lock lock(mutex);
+        std::string reason;
+        if (excludedStages(dispatch, reason) || !dispatchPrecheck(dispatch, reason)) return false;
+        const auto key = pipelineKey(dispatch);
+        startListReplay(context, owner);
+        std::lock_guard pipelineLock(pipelineMutex);
+        if (computePipelines.contains(key) || failedPipelines.contains(key)) return false;
+        if (!queuePipeline(context, owner, dispatch, key, reason)) return false;
+        const auto queued = std::ranges::find_if(pipelineJobs, [&](const PipelineJob& job) { return job.key == key; });
+        if (queued != pipelineJobs.end() && queued != pipelineJobs.begin()) std::rotate(pipelineJobs.begin(), queued, std::next(queued));
+        totals.pipelinesParked++;
+        return true;
+    }
+
     bool DispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {
         std::unique_lock lock(mutex);
         const bool excluded = excludedStages(dispatch, reason);
@@ -2186,7 +2202,7 @@ public:
             if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits);
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
-        line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms)";
+        line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times";
         std::snprintf(text, sizeof(text), "; fault buffers %zu in flight, %llu read: %llu faults (%llu unmapped), %llu fault pages served, %llu written ranges (%llu pieces landed late), %llu written overflows", faults.size(), static_cast<unsigned long long>(totals.faultReads), static_cast<unsigned long long>(totals.faults), static_cast<unsigned long long>(totals.unmappedFaults), static_cast<unsigned long long>(totals.faultPages), static_cast<unsigned long long>(totals.writtenRanges), static_cast<unsigned long long>(totals.writtenLate), static_cast<unsigned long long>(totals.writtenOverflows));
         line += text;
         if (Mirror::WritesEnabled()) {
@@ -6929,6 +6945,10 @@ void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
 
 bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {
     return shared().DispatchPrecheck(context, owner, dispatch, reason);
+}
+
+bool RecordDispatchPipelinePending(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
+    return shared().DispatchPipelinePending(context, owner, dispatch);
 }
 
 bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
