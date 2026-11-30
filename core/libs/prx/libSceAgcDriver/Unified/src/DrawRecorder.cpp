@@ -2999,8 +2999,9 @@ private:
     void dumpKnownBuffer(const Resolve::ResolvedStage& stage, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::DescriptorValue* descriptor) {
         static const char* const listed = std::getenv("APS5_RECODE_DUMP_KNOWN_BY");
         static const char* const directory = std::getenv("APS5_RECODE_DUMP_DIR");
+        if (listed == nullptr || directory == nullptr) return;
         const auto wanted = Downgrades::ProgramHash(stage.program.codeAddress);
-        if (listed == nullptr || directory == nullptr || !Downgrades::ListedHash(listed, wanted)) return;
+        if (!Downgrades::ListedHash(listed, wanted)) return;
         if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(recordDumpRequest().seconds)) return;
         static const std::uint32_t repeats = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") != nullptr ? std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") : "1", nullptr, 10)), 1u);
         if (knownDumps[{wanted, index}] >= repeats || bytes == 0u || bytes > (std::uint64_t{1} << 20u)) return;
@@ -4069,8 +4070,9 @@ private:
     static void clearRecord(const Context& context, Graphics::Recorder& recorder, Images::VulkanSurface& surface, const VkClearColorValue& value) {
         auto* vulkan = &surface;
         const auto commands = recorder.Commands();
+        const bool reused = vulkan->TakeRecycled();
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcAccessMask = 0u;
+        barrier.srcAccessMask = reused ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0u;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -4078,7 +4080,7 @@ private:
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = vulkan->Image();
         barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &barrier.subresourceRange);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;

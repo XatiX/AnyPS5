@@ -304,10 +304,16 @@ VkImageView VulkanSurface::SlicesStorageView(std::uint32_t level, std::uint32_t 
     return created;
 }
 
+bool VulkanSurface::Matches(const Graphics::GuestTextureResource& other) const {
+    const auto& own = resource;
+    return own.baseAddress == other.baseAddress && own.width == other.width && own.height == other.height && own.depthOrLastArray == other.depthOrLastArray && own.baseArray == other.baseArray && own.mipCount == other.mipCount && own.baseLevel == other.baseLevel && own.tileMode == other.tileMode && own.dimension == other.dimension && own.format == other.format && own.dstSelX == other.dstSelX && own.dstSelY == other.dstSelY && own.dstSelZ == other.dstSelZ && own.dstSelW == other.dstSelW && own.pipeBankXor == other.pipeBankXor && own.bcSwizzle == other.bcSwizzle && own.lastLevel == other.lastLevel && own.dccAddress == other.dccAddress && own.dccAlphaOnMsb == other.dccAlphaOnMsb && own.dccPipeAligned == other.dccPipeAligned && own.iterate256 == other.iterate256 && own.minLod == other.minLod && own.allocatedMipCount == other.allocatedMipCount && own.samples == other.samples && own.gcnPitch == other.gcnPitch && own.gcnPow2Pad == other.gcnPow2Pad && own.gcnLinearGeneral == other.gcnLinearGeneral && own.linearPitch == other.linearPitch && own.fmaskCmaskAddress == other.fmaskCmaskAddress;
+}
+
 void VulkanSurface::EnsureGeneral(VkCommandBuffer commands) {
     if (initialized) return;
+    const bool reused = TakeRecycled();
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = 0;
+    barrier.srcAccessMask = reused ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -315,7 +321,7 @@ void VulkanSurface::EnsureGeneral(VkCommandBuffer commands) {
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     initialized = true;
 }
 

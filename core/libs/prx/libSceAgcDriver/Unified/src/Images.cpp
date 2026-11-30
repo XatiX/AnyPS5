@@ -9,6 +9,18 @@
 
 namespace AgcDriver::Unified::Images {
 
+namespace {
+
+constexpr std::size_t ParkedRecords = 64;
+constexpr std::uint64_t ParkedBytes = std::uint64_t{256} << 20u;
+
+bool parksShapes() {
+    static const bool parks = std::getenv("APS5_RECODE_NO_SHAPE_PARKING") == nullptr;
+    return parks;
+}
+
+}
+
 std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::string& reason) {
     Graphics::GuestTextureResource resource{};
     try {
@@ -227,7 +239,21 @@ std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<c
 }
 
 std::shared_ptr<Surface> SurfaceTable::CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
-    return createWith(key, [&](std::string& why) { return device.CreateFromResource(key, resource, why); }, reason);
+    return createWith(key, [&](std::string& why) {
+        {
+            std::lock_guard lock(mutex);
+            for (auto it = parked.begin(); it != parked.end(); ++it) {
+                if (!(it->first == key) || !it->second->Matches(resource)) continue;
+                auto revived = std::move(it->second);
+                parkedBytes -= it->first.bytes;
+                parked.erase(it);
+                revived->Recycle();
+                counts.revived++;
+                return revived;
+            }
+        }
+        return device.CreateFromResource(key, resource, why);
+    }, reason);
 }
 
 template<typename TCreate>
@@ -418,6 +444,14 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface) {
     surface->gpuNewer = false;
     retiredSurfaces.push_back(surface);
     retirements.fetch_add(1, std::memory_order_release);
+    if (parksShapes() && surface->device != nullptr) {
+        parked.emplace_back(surface->key, surface->device);
+        parkedBytes += surface->key.bytes;
+        while (!parked.empty() && (parked.size() > ParkedRecords || parkedBytes > ParkedBytes)) {
+            parkedBytes -= parked.front().first.bytes;
+            parked.pop_front();
+        }
+    }
     dropStale(*surface);
     const auto found = surfaces.find(surface->key);
     if (found != surfaces.end() && found->second == surface) {

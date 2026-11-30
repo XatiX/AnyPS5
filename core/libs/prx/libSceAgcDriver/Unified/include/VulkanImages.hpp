@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <utility>
 
 namespace AgcDriver::Unified::Images {
 
@@ -37,6 +38,12 @@ public:
     [[nodiscard]] const Graphics::GuestTextureResource& Resource() const { return resource; }
     [[nodiscard]] const Graphics::SurfaceGeometry& Geometry() const { return geometry; }
     [[nodiscard]] bool Initialized() const { return initialized; }
+    [[nodiscard]] bool Matches(const Graphics::GuestTextureResource& other) const override;
+    void Recycle() override {
+        initialized = false;
+        recycled = true;
+    }
+    [[nodiscard]] bool TakeRecycled() { return std::exchange(recycled, false); }
     [[nodiscard]] bool Compressed() const { return compressed; }
     void SetInitialized() { initialized = true; }
     void EnsureGeneral(VkCommandBuffer commands);
@@ -51,6 +58,7 @@ private:
     std::shared_ptr<ImagePool> pool;
     PooledMemory pooled;
     bool initialized = false;
+    bool recycled = false;
     bool compressed = false;
     bool blockStorage = false;
     bool identity = false;

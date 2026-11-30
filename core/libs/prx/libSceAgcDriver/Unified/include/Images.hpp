@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,8 @@ public:
     virtual ~DeviceSurface() = default;
     [[nodiscard]] virtual std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string& reason) = 0;
     [[nodiscard]] virtual std::uint32_t Layout() const = 0;
+    [[nodiscard]] virtual bool Matches(const Graphics::GuestTextureResource&) const { return false; }
+    virtual void Recycle() {}
 };
 
 class SurfaceDevice {
@@ -116,6 +119,7 @@ struct TableCounts {
     std::uint64_t ownServed = 0;
     std::uint64_t aliasServed = 0;
     std::uint64_t retired = 0;
+    std::uint64_t revived = 0;
 };
 
 class SurfaceTable {
@@ -177,6 +181,8 @@ private:
     std::vector<std::shared_ptr<Surface>> work;
     std::vector<std::shared_ptr<Surface>> newer;
     mutable std::vector<std::weak_ptr<Surface>> retiredSurfaces;
+    std::deque<std::pair<SurfaceKey, std::shared_ptr<DeviceSurface>>> parked;
+    std::uint64_t parkedBytes = 0;
     std::atomic<std::uint64_t> retirements{0};
     std::vector<std::pair<std::string, std::uint64_t>> refusals;
     std::uint64_t refusedImages = 0;
