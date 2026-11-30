@@ -336,6 +336,7 @@ struct Context {
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;
     bool maintenance8 = false;
+    bool blockTexelViewMultipleLayers = false;
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool graphicsPipelineLibrary = false;

@@ -176,7 +176,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
                 const auto report = context.ReportedHeap(heap);
                 heaps += "; heap " + std::to_string(heap) + " uses " + std::to_string(report.usage >> 20u) + " of its " + std::to_string(report.budget >> 20u) + " MiB budget, size " + std::to_string(context.memory.memoryHeaps[heap].size >> 20u) + " MiB";
             }
-            std::fprintf(stderr, "[recode-images] surface memory refused with result %d, memory type %u%s\n", static_cast<int>(allocated), memoryType, heaps.c_str());
+            std::fprintf(stderr, "[recode-images] surface memory refused with result %d, memory type %u%s; %s, flags 0x%x usage 0x%x\n", static_cast<int>(allocated), memoryType, heaps.c_str(), what.c_str(), static_cast<unsigned>(info.flags), static_cast<unsigned>(info.usage));
         }
         Graphics::Check(allocated, what.c_str());
     }
@@ -370,7 +370,7 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
         reason = "storage view of a compressed surface";
         return VK_NULL_HANDLE;
     }
-    if (blockStorage && (atomic || shape != StorageShape::Flat)) {
+    if (blockStorage && (atomic || (shape != StorageShape::Flat && !(shape == StorageShape::Array && context.blockTexelViewMultipleLayers)))) {
         reason = atomic ? "atomic storage view of a compressed surface" : "array storage view of a compressed surface";
         return VK_NULL_HANDLE;
     }

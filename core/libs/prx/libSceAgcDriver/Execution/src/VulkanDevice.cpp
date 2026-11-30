@@ -665,6 +665,7 @@ struct VulkanDevice::State {
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;
     bool maintenance8 = false;
+    bool blockTexelViewMultipleLayers = false;
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool maintenance5 = false;
@@ -2100,6 +2101,19 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     maintenance8Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
     maintenance8Features.maintenance8 = VK_TRUE;
+    VkPhysicalDeviceMaintenance6FeaturesKHR maintenance6Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
+    if (const char* blockStores = std::getenv("APS5_RECODE_BLOCK_STORES"); blockStores != nullptr && *blockStores != '\0' && *blockStores != '0' && hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance6Features};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+        VkPhysicalDeviceMaintenance6PropertiesKHR maintenance6Properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &maintenance6Properties};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
+        state->blockTexelViewMultipleLayers = maintenance6Features.maintenance6 == VK_TRUE && maintenance6Properties.blockTexelViewCompatibleMultipleLayers == VK_TRUE;
+        if (state->blockTexelViewMultipleLayers) deviceExtensions.push_back(VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
+        std::fprintf(stderr, "[recode-block-stores] maintenance6 %u, block-texel views over several layers %u\n", static_cast<unsigned>(maintenance6Features.maintenance6), static_cast<unsigned>(maintenance6Properties.blockTexelViewCompatibleMultipleLayers));
+    }
+    maintenance6Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
+    maintenance6Features.maintenance6 = VK_TRUE;
     state->pushDescriptors = hasExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (state->pushDescriptors) deviceExtensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     VkPhysicalDeviceDepthClipControlFeaturesEXT depthClipFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
@@ -2462,6 +2476,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (state->maintenance8) {
         maintenance8Features.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &maintenance8Features;
+    }
+    if (state->blockTexelViewMultipleLayers) {
+        maintenance6Features.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &maintenance6Features;
     }
     if (state->nonSeamlessCubeMap) {
         nonSeamlessCubeFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -5333,6 +5351,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.shaderImageMinLod = state->shaderImageMinLod;
     context.pipelineExecutableInfo = state->pipelineExecutableInfo;
     context.maintenance8 = state->maintenance8;
+    context.blockTexelViewMultipleLayers = state->blockTexelViewMultipleLayers;
     context.pushDescriptors = state->pushDescriptors;
     context.depthUploadImage = state->depthUploadImage;
     context.srgbDecodeFormats = state->srgbDecodeFormats;
