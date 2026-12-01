@@ -117,6 +117,19 @@ GapStages& gapStages() {
     return held;
 }
 
+std::uint64_t tracedStoreAddress() {
+    static const std::uint64_t address = [] {
+        const char* text = std::getenv("APS5_RECODE_TRACE_STORE");
+        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 16)) : std::uint64_t{0};
+    }();
+    return address;
+}
+
+std::atomic<int>& stallsOpen() {
+    static std::atomic<int> open{0};
+    return open;
+}
+
 std::chrono::steady_clock::duration waitReport() {
     if (longFrameNanoseconds() != 0u) return std::chrono::milliseconds(1000);
     return WaitReport;
@@ -542,13 +555,15 @@ public:
     bool Resume() {
         if (!parked) return false;
         static const bool gatesThreads = std::getenv("APS5_SAMPLE_THREADS_GATED") != nullptr;
-        if (gatesThreads && !stallGateOpen && std::chrono::steady_clock::now() - parkedSince > std::chrono::milliseconds(300)) {
-            GateThreadsSampler(true);
+        if ((gatesThreads || tracedStoreAddress() != 0u) && !stallGateOpen && std::chrono::steady_clock::now() - parkedSince > std::chrono::milliseconds(300)) {
+            if (gatesThreads) GateThreadsSampler(true);
+            stallsOpen().fetch_add(1, std::memory_order_relaxed);
             stallGateOpen = true;
         }
         const bool resumed = resumeParked();
         if (resumed && stallGateOpen) {
-            GateThreadsSampler(false);
+            if (gatesThreads) GateThreadsSampler(false);
+            stallsOpen().fetch_sub(1, std::memory_order_relaxed);
             stallGateOpen = false;
         }
         return resumed;
@@ -989,6 +1004,7 @@ private:
     }
 
     void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false) {
+        if (const auto traced = tracedStoreAddress(); traced != 0u && traced >= address && traced < address + bytes.size() && stallsOpen().load(std::memory_order_relaxed) > 0) traceStore(address, bytes);
         notePendingLabel(address, bytes.size());
         const auto stamp = Labels::Table().Note(address, bytes, queue);
         noteLabelChange();
@@ -1017,6 +1033,14 @@ private:
         if (context.recorder->AfterRecordedWork([land] { Record::AfterLandings(land); })) return;
         Record::AfterLandings(std::move(land));
         totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void traceStore(std::uint64_t address, std::span<const std::byte> bytes) {
+        static const auto started = std::chrono::steady_clock::now();
+        std::uint64_t value = 0;
+        std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+        const auto submission = busy != nullptr ? busy->busySubmission.load(std::memory_order_relaxed) : 0u;
+        std::fprintf(stderr, "[recode-store-trace] queue 0x%x submission %llu stores 0x%llx at 0x%llx (%zu bytes) at %.3f s during a stall\n", queue, static_cast<unsigned long long>(submission), static_cast<unsigned long long>(value), static_cast<unsigned long long>(address), bytes.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
 
     static std::optional<Pm4::MemoryCopy> memoryCopyOf(std::span<const std::uint32_t> words) {
