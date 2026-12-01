@@ -102,6 +102,14 @@ struct GapStages {
     std::uint64_t draws = 0;
     std::uint64_t dispatches = 0;
     std::uint64_t waits = 0;
+    std::uint64_t parkedNanoseconds = 0;
+    std::uint64_t longWaits = 0;
+    std::uint64_t longestWait = 0;
+    std::uint32_t longestQueue = 0;
+    std::uint64_t longestAddress = 0;
+    std::uint64_t longestValue = 0;
+    bool longestFromTable = false;
+    std::uint64_t longestSubmission = 0;
 };
 
 GapStages& gapStages() {
@@ -135,8 +143,11 @@ void reportGap() {
             std::snprintf(text, sizeof(text), "%s%s %.0f ms", line.empty() ? "" : ", ", name, static_cast<double>(stageSpent) / 1e6);
             line += text;
         }
-        std::fprintf(stderr, "[recode-long-frame] %.0f ms between flips at %.1f s: %s; draws %llu, dispatches %llu, waits %llu\n", static_cast<double>(spent) / 1e6, std::chrono::duration<double>(now - started).count(), line.c_str(), static_cast<unsigned long long>(draws - gap.draws), static_cast<unsigned long long>(dispatches - gap.dispatches), static_cast<unsigned long long>(waits - gap.waits));
+        std::fprintf(stderr, "[recode-long-frame] %.0f ms between flips at %.1f s: %s; draws %llu, dispatches %llu, waits %llu (parked %.0f ms in all, %llu over 50 ms, longest %.0f ms on queue 0x%x at %s0x%llx for 0x%llx, %s, submission %llu)\n", static_cast<double>(spent) / 1e6, std::chrono::duration<double>(now - started).count(), line.c_str(), static_cast<unsigned long long>(draws - gap.draws), static_cast<unsigned long long>(dispatches - gap.dispatches), static_cast<unsigned long long>(waits - gap.waits), static_cast<double>(gap.parkedNanoseconds) / 1e6, static_cast<unsigned long long>(gap.longWaits), static_cast<double>(gap.longestWait) / 1e6, gap.longestQueue, gap.longestAddress == 0u ? "rendering " : "", static_cast<unsigned long long>(gap.longestAddress), static_cast<unsigned long long>(gap.longestValue), gap.longestFromTable ? "label table" : "guest memory", static_cast<unsigned long long>(gap.longestSubmission));
     }
+    gap.parkedNanoseconds = 0;
+    gap.longWaits = 0;
+    gap.longestWait = 0;
     gap.spent.clear();
     gap.lastFlip = now;
     gap.draws = draws;
@@ -562,11 +573,27 @@ public:
             }
             return false;
         }
+        if (longFrameNanoseconds() != 0u) noteGapWait(*parked);
         auto item = std::move(*parked);
         parked.reset();
         stage("finishing an operation");
         finish(item);
         return true;
+    }
+
+    void noteGapWait(const Item& item) {
+        const auto& operation = item.operation;
+        const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkedSince).count());
+        auto& gap = gapStages();
+        gap.parkedNanoseconds += spent;
+        if (spent >= 50000000u) gap.longWaits++;
+        if (spent <= gap.longestWait) return;
+        gap.longestWait = spent;
+        gap.longestQueue = queue;
+        gap.longestAddress = operation.kind == OpKind::RenderingWait ? 0u : operation.address;
+        gap.longestValue = operation.value;
+        gap.longestFromTable = operation.kind != OpKind::RenderingWait && Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)).has_value();
+        gap.longestSubmission = operation.submission;
     }
 
     void Idle() {
