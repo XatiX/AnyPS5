@@ -11,7 +11,12 @@
 
 namespace AgcDriver::Unified::Images {
 
-ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {}
+ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {
+    if (const char* value = std::getenv("APS5_RECODE_POOL_BLOCK_MB"); value != nullptr) {
+        const auto megabytes = std::strtoull(value, nullptr, 10);
+        if (megabytes >= 16u && megabytes <= 256u) blockBytes = static_cast<VkDeviceSize>(megabytes) << 20u;
+    }
+}
 
 ImagePool::~ImagePool() {
     std::lock_guard lock(mutex);
@@ -61,7 +66,7 @@ void ImagePool::giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size) {
 VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out, VkDeviceSize pooledLimit) {
     out = {};
     const auto alignment = std::max<VkDeviceSize>(requirements.alignment, 1u);
-    if (requirements.size > std::min(pooledLimit, PoolBlockBytes)) {
+    if (requirements.size > std::min(pooledLimit, blockBytes)) {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memoryType;
@@ -95,12 +100,13 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     }
     auto block = std::make_unique<Block>();
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    allocation.allocationSize = PoolBlockBytes;
+    allocation.allocationSize = blockBytes;
     allocation.memoryTypeIndex = memoryType;
     const auto result = allocateMemory(device, &allocation, nullptr, &block->memory);
     if (result != VK_SUCCESS) return result;
     block->memoryType = memoryType;
-    block->free.emplace(0u, PoolBlockBytes);
+    block->largestFree = blockBytes;
+    block->free.emplace(0u, blockBytes);
     VkDeviceSize offset = 0;
     static_cast<void>(take(*block, requirements.size, alignment, offset));
     auto slot = std::find(blocks.begin(), blocks.end(), nullptr);
@@ -108,7 +114,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     out = {block->memory, offset, requirements.size, static_cast<std::uint32_t>(slot - blocks.begin()), false};
     *slot = std::move(block);
     counts.blocks++;
-    counts.blockBytes += PoolBlockBytes;
+    counts.blockBytes += blockBytes;
     counts.pooled++;
     counts.pooledBytes += requirements.size;
     return VK_SUCCESS;
@@ -194,7 +200,7 @@ void ImagePool::Free(const PooledMemory& allocation) {
     releaseMemory(device, block->memory, freeMemory);
     block.reset();
     counts.blocks--;
-    counts.blockBytes -= PoolBlockBytes;
+    counts.blockBytes -= blockBytes;
 }
 
 PoolCounts ImagePool::Counts() const {

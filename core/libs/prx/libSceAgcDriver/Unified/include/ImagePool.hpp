@@ -55,6 +55,7 @@ private:
     static void giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size);
 
     VkDevice device = VK_NULL_HANDLE;
+    VkDeviceSize blockBytes = PoolBlockBytes;
     PFN_vkAllocateMemory allocateMemory = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
     mutable std::mutex mutex;
