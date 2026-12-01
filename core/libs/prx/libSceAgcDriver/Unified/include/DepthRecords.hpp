@@ -2,6 +2,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -86,6 +87,8 @@ private:
     DepthKey key;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::shared_ptr<ImagePool> pool;
+    PooledMemory pooled;
     VkImageView view = VK_NULL_HANDLE;
     VkImageView depthView = VK_NULL_HANDLE;
     VkImageView stencilView = VK_NULL_HANDLE;

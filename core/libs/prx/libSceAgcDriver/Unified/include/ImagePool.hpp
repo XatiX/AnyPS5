@@ -37,7 +37,7 @@ public:
     ImagePool(const ImagePool&) = delete;
     ImagePool& operator=(const ImagePool&) = delete;
 
-    [[nodiscard]] VkResult Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out);
+    [[nodiscard]] VkResult Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out, VkDeviceSize pooledLimit = PooledLimitBytes);
     void Free(const PooledMemory& allocation);
     [[nodiscard]] PoolCounts Counts() const;
     [[nodiscard]] VkDevice Device() const { return device; }

@@ -51,6 +51,7 @@ struct SpareDepthImages {
 };
 
 constexpr std::size_t SpareDepthLimit = 16;
+constexpr VkDeviceSize DepthPooledLimitBytes = VkDeviceSize{32} << 20u;
 
 SpareDepthImages& spareDepthImages() {
     static auto* spares = new SpareDepthImages;
@@ -119,16 +120,27 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
     Graphics::Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage recode depth record");
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
-    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    allocation.allocationSize = requirements.size;
-    allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    const auto allocated = context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &memory);
+    const auto memoryType = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    static const bool pools = std::getenv("APS5_RECODE_DEPTH_DEDICATED") == nullptr;
+    VkResult allocated = VK_SUCCESS;
+    if (pools && PoolsImages()) {
+        pool = PoolFor(context);
+        allocated = pool->Allocate(requirements, memoryType, pooled, DepthPooledLimitBytes);
+    } else {
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = requirements.size;
+        allocation.memoryTypeIndex = memoryType;
+        allocated = context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &memory);
+    }
     if (allocated != VK_SUCCESS) {
         context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
         image = VK_NULL_HANDLE;
+        pool.reset();
         Graphics::Check(allocated, "vkAllocateMemory recode depth record");
     }
-    Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory recode depth record");
+    const auto boundMemory = pool != nullptr ? pooled.memory : memory;
+    const auto boundOffset = pool != nullptr ? pooled.offset : VkDeviceSize{0};
+    Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, boundMemory, boundOffset), "vkBindImageMemory recode depth record");
     VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     viewInfo.image = image;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -145,6 +157,7 @@ DepthRecord::~DepthRecord() {
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
+    if (pool != nullptr) pool->Free(pooled);
 }
 
 void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::uint8_t clearStencil) {

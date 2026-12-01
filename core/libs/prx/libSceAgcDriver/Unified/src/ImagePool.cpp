@@ -58,10 +58,10 @@ void ImagePool::giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size) {
     block.largestFree = std::max(block.largestFree, at->second);
 }
 
-VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out) {
+VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out, VkDeviceSize pooledLimit) {
     out = {};
     const auto alignment = std::max<VkDeviceSize>(requirements.alignment, 1u);
-    if (requirements.size > PooledLimitBytes) {
+    if (requirements.size > std::min(pooledLimit, PoolBlockBytes)) {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memoryType;
