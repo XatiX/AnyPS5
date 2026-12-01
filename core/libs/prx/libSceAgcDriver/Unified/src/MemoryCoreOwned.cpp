@@ -107,6 +107,24 @@ void MemoryCore::dropEarlierWrites(GpuWriteMark& mark, const std::vector<Written
 }
 
 void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty) {
+    static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
+    if (!alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
+        const auto end = address + size;
+        const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
+        const auto lastWhole = end & ~(PageBytes - 1);
+        if (firstWhole >= lastWhole) {
+            mark.open.push_back({address, size});
+            openBytes.fetch_add(size, std::memory_order_relaxed);
+        } else {
+            if (address < firstWhole) mark.open.push_back({address, firstWhole - address});
+            mark.owned.push_back({firstWhole, lastWhole - firstWhole});
+            if (lastWhole < end) mark.open.push_back({lastWhole, end - lastWhole});
+            openBytes.fetch_add((firstWhole - address) + (end - lastWhole), std::memory_order_relaxed);
+            ownedPages.fetch_add((lastWhole - firstWhole) / PageBytes, std::memory_order_relaxed);
+        }
+        quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard lock(mutex);
     auto take = pages.TakeForGpu(address, size, takeDirty);
     protector.Apply(take.changes);

@@ -51,6 +51,7 @@ struct MemoryCoreCounts {
     std::uint64_t imageFaults = 0;
     std::uint64_t imageWriteFaults = 0;
     std::uint64_t pieceWrites = 0;
+    std::uint64_t quietOwnedTakes = 0;
     std::uint64_t ownedUnviewedBytes = 0;
     std::uint64_t diffChainedBytes = 0;
     std::uint64_t diffForeignBytes = 0;
@@ -245,6 +246,7 @@ private:
     std::atomic<std::uint64_t> smallReads{0};
     std::atomic<std::uint64_t> smallReadBytes{0};
     std::atomic<std::uint64_t> pieceWrites{0};
+    std::atomic<std::uint64_t> quietOwnedTakes{0};
     std::atomic<std::uint64_t> ownedUnviewedBytes{0};
     std::atomic<std::uint64_t> diffChainedBytes{0};
     std::atomic<std::uint64_t> diffForeignBytes{0};

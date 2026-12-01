@@ -862,6 +862,20 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
     return true;
 }
 
+bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0) return false;
+    const auto end = endPage(address, bytes);
+    for (auto page = firstPage(address); page < end; ++page) {
+        const auto* region = tracked(page);
+        if (region == nullptr) return false;
+        const auto slot = slotOf(page);
+        const auto bit = std::uint64_t{1} << (slot % 64);
+        if (region->states[slot].load(std::memory_order_acquire) != PageState::GpuOwned) return false;
+        if (((region->faulted[slot / 64].load(std::memory_order_acquire) | region->opening[slot / 64].load(std::memory_order_acquire)) & bit) != 0u) return false;
+    }
+    return true;
+}
+
 bool PageTable::RegionDirty(std::uint64_t address) const {
     std::lock_guard lock(mutex);
     const_cast<PageTable*>(this)->drainFaults();
