@@ -12,6 +12,7 @@ namespace AgcDriver::Unified::Images {
 namespace {
 
 constexpr std::size_t ParkedRecords = 64;
+constexpr std::size_t ParkedHeldRecords = 1024;
 constexpr std::size_t RetiredLogEntries = 65536;
 constexpr std::uint64_t ParkedBytes = std::uint64_t{256} << 20u;
 
@@ -507,9 +508,33 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface) {
     if (parksShapes() && surface->device != nullptr) {
         parked.emplace_back(surface->key, surface->device);
         parkedBytes += surface->key.bytes;
-        while (!parked.empty() && (parked.size() > ParkedRecords || parkedBytes > ParkedBytes)) {
-            parkedBytes -= parked.front().first.bytes;
-            parked.pop_front();
+        static const bool countsHeld = std::getenv("APS5_RECODE_PARKED_COUNT_HELD") != nullptr;
+        if (countsHeld) {
+            while (!parked.empty() && (parked.size() > ParkedRecords || parkedBytes > ParkedBytes)) {
+                parkedBytes -= parked.front().first.bytes;
+                parked.pop_front();
+            }
+        } else {
+            std::uint64_t freeBytes = 0;
+            std::size_t freeRecords = 0;
+            for (const auto& [key, device] : parked) {
+                if (device.use_count() != 1) continue;
+                freeBytes += key.bytes;
+                ++freeRecords;
+            }
+            for (auto it = parked.begin(); it != parked.end() && (freeRecords > ParkedRecords || freeBytes > ParkedBytes || parked.size() > ParkedHeldRecords);) {
+                const bool free = it->second.use_count() == 1;
+                if (!free && parked.size() <= ParkedHeldRecords) {
+                    ++it;
+                    continue;
+                }
+                if (free) {
+                    freeBytes -= it->first.bytes;
+                    --freeRecords;
+                }
+                parkedBytes -= it->first.bytes;
+                it = parked.erase(it);
+            }
         }
     }
     dropStale(*surface);
