@@ -117,6 +117,11 @@ GapStages& gapStages() {
     return held;
 }
 
+std::chrono::steady_clock::duration waitReport() {
+    if (longFrameNanoseconds() != 0u) return std::chrono::milliseconds(1000);
+    return WaitReport;
+}
+
 void noteGapStage(const char* name, std::uint64_t spent) {
     auto& gap = gapStages();
     const auto found = std::find_if(gap.spent.begin(), gap.spent.end(), [&](const auto& entry) { return entry.first == name; });
@@ -556,7 +561,7 @@ public:
             if (device != nullptr && parked->resolved != nullptr) {
                 const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContext(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved);
                 if (pending) {
-                    if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
+                    if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > waitReport()) {
                         parkedWarned = now;
                         std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for a %s pipeline build (parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), IsDraw(operation.kind) ? "draw" : "dispatch", static_cast<unsigned long long>(operation.submission));
                     }
@@ -571,7 +576,7 @@ public:
         }
         if (operation.kind == OpKind::RenderingWait) {
             if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) {
-                if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
+                if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > waitReport()) {
                     parkedWarned = now;
                     std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for rendering (packet offset %llu; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.packetOffset), static_cast<unsigned long long>(operation.submission));
                 }
@@ -579,7 +584,7 @@ public:
             }
             renderingDone.reset();
         } else if (!probeWait(operation, parkedSince)) {
-            if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
+            if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > waitReport()) {
                 parkedWarned = now;
                 const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
                 const bool readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size));
