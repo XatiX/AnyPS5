@@ -246,7 +246,7 @@ bool revivesFromWords() {
 }
 
 bool revivesAcrossAddresses() {
-    static const bool revives = std::getenv("APS5_RECODE_PARKED_OTHER_ADDRESS") != nullptr;
+    static const bool revives = std::getenv("APS5_RECODE_PARKED_SAME_ADDRESS") == nullptr;
     return revives;
 }
 
