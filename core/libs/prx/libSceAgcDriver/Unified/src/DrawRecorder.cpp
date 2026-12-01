@@ -5978,7 +5978,7 @@ private:
     }
 
     static bool keepsReadShapes() {
-        static const bool keeps = std::getenv("APS5_RECODE_SHAPES_HAND_OVER_READS") == nullptr;
+        static const bool keeps = std::getenv("APS5_RECODE_SHAPES_KEEP_READS") != nullptr;
         return keeps;
     }
 

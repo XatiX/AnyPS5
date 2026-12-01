@@ -88,6 +88,62 @@ Totals& totals() {
     return held;
 }
 
+std::uint64_t longFrameNanoseconds() {
+    static const std::uint64_t limit = [] {
+        const char* text = std::getenv("APS5_RECODE_LONG_FRAME_MS");
+        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10)) * 1000000u : std::uint64_t{0};
+    }();
+    return limit;
+}
+
+struct GapStages {
+    std::vector<std::pair<const char*, std::uint64_t>> spent;
+    std::chrono::steady_clock::time_point lastFlip = std::chrono::steady_clock::now();
+    std::uint64_t draws = 0;
+    std::uint64_t dispatches = 0;
+    std::uint64_t waits = 0;
+};
+
+GapStages& gapStages() {
+    thread_local GapStages held;
+    return held;
+}
+
+void noteGapStage(const char* name, std::uint64_t spent) {
+    auto& gap = gapStages();
+    const auto found = std::find_if(gap.spent.begin(), gap.spent.end(), [&](const auto& entry) { return entry.first == name; });
+    if (found != gap.spent.end()) found->second += spent;
+    else gap.spent.emplace_back(name, spent);
+}
+
+void reportGap() {
+    const auto limit = longFrameNanoseconds();
+    if (limit == 0u) return;
+    static const auto started = std::chrono::steady_clock::now();
+    auto& gap = gapStages();
+    const auto now = std::chrono::steady_clock::now();
+    const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - gap.lastFlip).count());
+    const auto draws = totals().draws.load(std::memory_order_relaxed);
+    const auto dispatches = totals().dispatches.load(std::memory_order_relaxed);
+    const auto waits = totals().waits.load(std::memory_order_relaxed);
+    if (spent >= limit) {
+        std::ranges::sort(gap.spent, [](const auto& left, const auto& right) { return left.second > right.second; });
+        std::string line;
+        char text[128];
+        for (const auto& [name, stageSpent] : gap.spent) {
+            if (stageSpent < 1000000u) continue;
+            std::snprintf(text, sizeof(text), "%s%s %.0f ms", line.empty() ? "" : ", ", name, static_cast<double>(stageSpent) / 1e6);
+            line += text;
+        }
+        std::fprintf(stderr, "[recode-long-frame] %.0f ms between flips at %.1f s: %s; draws %llu, dispatches %llu, waits %llu\n", static_cast<double>(spent) / 1e6, std::chrono::duration<double>(now - started).count(), line.c_str(), static_cast<unsigned long long>(draws - gap.draws), static_cast<unsigned long long>(dispatches - gap.dispatches), static_cast<unsigned long long>(waits - gap.waits));
+    }
+    gap.spent.clear();
+    gap.lastFlip = now;
+    gap.draws = draws;
+    gap.dispatches = dispatches;
+    gap.waits = waits;
+}
+
 struct Progress {
     std::mutex mutex;
     std::condition_variable advanced;
@@ -804,6 +860,7 @@ private:
         totals().flipsReleased.fetch_add(1, std::memory_order_relaxed);
         Downgrades::NoteFrame();
         runFlipRelease(release);
+        reportGap();
     }
 
     static std::uint64_t codeOf(const Item& item) {
@@ -1198,6 +1255,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - stageSince).count());
         stageSince = now;
+        if (longFrameNanoseconds() != 0u) noteGapStage(stageName, spent);
         const auto found = std::find_if(stageTimes.begin(), stageTimes.end(), [&](const auto& entry) { return entry.first == stageName; });
         if (found != stageTimes.end()) found->second += spent;
         else stageTimes.emplace_back(stageName, spent);
