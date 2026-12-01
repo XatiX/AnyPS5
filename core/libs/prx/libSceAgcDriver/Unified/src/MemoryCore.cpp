@@ -220,7 +220,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
 }
 
 std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange> ranges) {
-    static const bool keepsUnlanded = std::getenv("APS5_RECODE_CONSUME_KEEPS_UNLANDED") != nullptr;
+    static const bool keepsUnlanded = std::getenv("APS5_RECODE_CONSUME_UPLOADS_UNLANDED") == nullptr;
     if (!keepsUnlanded || ranges.empty()) return ranges;
     std::vector<DirtyRange> kept;
     for (const auto& range : ranges) {

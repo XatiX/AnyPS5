@@ -279,8 +279,9 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
     diffUnchangedBytes.fetch_add(bytes - changed, std::memory_order_relaxed);
     if (changed != 0) Events::Shared().Note(address, bytes);
     const bool stale = std::memcmp(view, after.data(), bytes) != 0;
+    const auto uploads = stale ? withoutUnlandedWrites({DirtyRange{address, bytes}}) : std::vector<DirtyRange>{};
     lock.unlock();
-    if (stale) current.Upload(address, bytes);
+    for (const auto& upload : uploads) current.Upload(upload.address, upload.size);
 }
 
 void MemoryCore::openWithPreImage(std::uint64_t page) {
