@@ -713,8 +713,25 @@ bool PageTable::CleanIn(std::uint64_t address, std::uint64_t size) const {
 }
 
 void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
-    std::lock_guard lock(mutex);
     const auto end = endPage(address, size);
+    static const bool checksFirst = std::getenv("APS5_RECODE_LOCKED_GPU_WRITTEN_NOTE") == nullptr;
+    if (checksFirst) {
+        bool allNoted = true;
+        for (auto page = firstPage(address); page < end && allNoted;) {
+            const auto slot = slotOf(page);
+            const auto* region = tracked(page);
+            if (region == nullptr) {
+                allNoted = false;
+                break;
+            }
+            const auto span = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (slot % 64u);
+            if ((region->gpuWritten[slot / 64].load(std::memory_order_acquire) & mask) != mask) allNoted = false;
+            page += span;
+        }
+        if (allNoted) return;
+    }
+    std::lock_guard lock(mutex);
     for (auto page = firstPage(address); page < end; ++page) {
         auto* region = regionOf(page, true);
         const auto slot = slotOf(page);
