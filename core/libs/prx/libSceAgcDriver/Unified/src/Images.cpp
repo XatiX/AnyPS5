@@ -182,6 +182,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
         counts.refused++;
         return std::nullopt;
     }
+    noteRecreated(key, created);
     auto surface = std::make_shared<Surface>();
     surface->key = key;
     surface->device = std::move(created);
@@ -281,6 +282,14 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
     return nullptr;
 }
 
+void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<DeviceSurface>& created) {
+    const auto retiredBefore = recentlyRetired.find(key);
+    if (retiredBefore == recentlyRetired.end()) return;
+    counts.recreatedSameKey++;
+    if (const auto previous = retiredBefore->second.lock(); previous != nullptr && previous == created) counts.recreatedSameDevice++;
+    recentlyRetired.erase(retiredBefore);
+}
+
 std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
         if (revivesFromWords()) {
@@ -344,6 +353,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
         counts.refused++;
         return nullptr;
     }
+    noteRecreated(key, created);
     auto surface = std::make_shared<Surface>();
     surface->key = key;
     surface->device = std::move(created);
@@ -527,6 +537,8 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface) {
     if (surface == nullptr || surface->retired) return;
     surface->retired = true;
     surface->gpuNewer = false;
+    if (recentlyRetired.size() >= 8192u) recentlyRetired.clear();
+    recentlyRetired[surface->key] = surface->device;
     retiredSurfaces.push_back(surface);
     const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
     retiredLog.emplace_back(serial, surface.get());

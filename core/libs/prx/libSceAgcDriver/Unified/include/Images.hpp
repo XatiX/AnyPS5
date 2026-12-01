@@ -125,6 +125,8 @@ struct TableCounts {
     std::uint64_t revivedElsewhere = 0;
     std::uint64_t releasedForMemory = 0;
     std::uint64_t retriedAfterRelease = 0;
+    std::uint64_t recreatedSameKey = 0;
+    std::uint64_t recreatedSameDevice = 0;
 };
 
 class SurfaceTable {
@@ -177,12 +179,14 @@ private:
     template<typename TCreate>
     std::shared_ptr<Surface> createWith(const SurfaceKey& key, TCreate&& create, std::string& reason);
     std::shared_ptr<DeviceSurface> takeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource);
+    void noteRecreated(const SurfaceKey& key, const std::shared_ptr<DeviceSurface>& created);
 
     SurfaceDevice& device;
     const Events::ChangeLog& shared;
     const Events::ChangeLog& gpuWrites;
     mutable std::mutex mutex;
     std::unordered_map<SurfaceKey, std::shared_ptr<Surface>, KeyHash> surfaces;
+    std::unordered_map<SurfaceKey, std::weak_ptr<DeviceSurface>, KeyHash> recentlyRetired;
     std::multimap<std::uint64_t, std::shared_ptr<Surface>> byAddress;
     std::vector<std::shared_ptr<Surface>> large;
     std::uint64_t widest = 0;
