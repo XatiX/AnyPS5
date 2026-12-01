@@ -474,7 +474,13 @@ public:
             const auto device = Resolve::AttachedDevice();
             if (device != nullptr && parked->resolved != nullptr) {
                 const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContext(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved);
-                if (pending) return false;
+                if (pending) {
+                    if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
+                        parkedWarned = now;
+                        std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for a %s pipeline build (parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), IsDraw(operation.kind) ? "draw" : "dispatch", static_cast<unsigned long long>(operation.submission));
+                    }
+                    return false;
+                }
             }
             parkedForPipeline = false;
             auto item = std::move(*parked);
