@@ -636,6 +636,7 @@ struct Totals {
     std::uint64_t knownSkipped = 0;
     std::uint64_t knownWritten = 0;
     std::uint64_t knownWriteLookups = 0;
+    std::uint64_t knownWriteNotesSkipped = 0;
     std::uint64_t knownWriteBytes = 0;
     std::uint64_t copyBacks = 0;
     std::uint64_t copyBackBytes = 0;
@@ -2288,7 +2289,7 @@ public:
         line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
         line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
         line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
-        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
+        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.knownWriteNotesSkipped) + " repeat notes skipped, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
         line += text;
@@ -2723,6 +2724,21 @@ private:
         auto& residency = ResidencyService::Get();
         const auto span = residency.MirrorSpan(address, bytes);
         if (!span) return 0u;
+        static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
+        if (!notesEvery && (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u) {
+            if (notedWritesSerial != serial) {
+                notedWritesSerial = serial;
+                notedWrites.clear();
+            }
+            const std::pair<std::uint64_t, std::uint64_t> range{address, bytes};
+            if (std::ranges::find(notedWrites, range) != notedWrites.end() && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes)) {
+                totals.knownWriteNotesSkipped++;
+                totals.mirrorWriteBytes += bytes;
+                return span->address;
+            }
+            if (notedWrites.size() >= 64u) notedWrites.erase(notedWrites.begin());
+            notedWrites.push_back(range);
+        }
         UploadClash::NoteTracked(address, bytes);
         const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, serial);
         if (Downgrades::Watching()) {
@@ -6324,6 +6340,8 @@ private:
     std::vector<const Images::Surface*> retiredScratch;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;
+    std::uint64_t notedWritesSerial = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> notedWrites;
     std::vector<std::uint32_t> touchedScratch;
     const char* askOrigin = "other";
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
