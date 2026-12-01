@@ -12,7 +12,20 @@
 
 namespace AgcDriver::DriverDetail {
 
+void Driver::recodeAwaitsTitle(bool awaits) {
+    if (!awaits) {
+        queue0AwaitsTitle.store(false, std::memory_order_release);
+        return;
+    }
+    if (flipHolders.load(std::memory_order_acquire) == 0 || queue0AwaitsTitle.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex);
+    queue0AwaitsTitle.store(true, std::memory_order_release);
+    changed.notify_all();
+}
+
 void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, bool holds, bool working) {
+    static std::once_flag hooked;
+    std::call_once(hooked, [] { Unified::Loop::SetParkedStallHook([](bool stalled) { Driver::Get().recodeAwaitsTitle(stalled); }); });
     auto flip = submission.flips.at(cursor);
     const auto handle = submission.flipHandles.at(cursor);
     const auto queueId = submission.queue;

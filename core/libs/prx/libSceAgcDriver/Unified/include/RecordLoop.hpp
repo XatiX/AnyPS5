@@ -33,6 +33,7 @@ void SetCompletionHook(CompletionHook hook, void* owner);
 [[nodiscard]] bool Takes(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue);
 void TraceKept(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::uint64_t submission, std::size_t offset, bool flip);
 void HandFlip(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::function<void()> release);
+void SetParkedStallHook(void (*hook)(bool stalled));
 void TraceInterrupt(std::uint32_t queue, std::uint32_t context);
 void NoteRefreshedSegment(std::uint32_t queue, std::uint64_t submission, std::size_t offset);
 void Ensure(std::uint32_t queue);

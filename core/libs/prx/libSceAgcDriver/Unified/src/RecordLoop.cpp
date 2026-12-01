@@ -483,12 +483,20 @@ public:
             return true;
         }
         if (operation.kind == OpKind::RenderingWait) {
-            if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) return false;
+            if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) {
+                if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
+                    parkedWarned = now;
+                    std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for rendering (packet offset %llu; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.packetOffset), static_cast<unsigned long long>(operation.submission));
+                }
+                return false;
+            }
             renderingDone.reset();
         } else if (!probeWait(operation, parkedSince)) {
             if (const auto now = std::chrono::steady_clock::now(); now - parkedWarned > WaitReport) {
                 parkedWarned = now;
-                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), static_cast<unsigned long long>(operation.submission));
+                const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
+                const bool readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size));
+                std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s at 0x%llx (function %u ref 0x%llx mask 0x%llx; guest 0x%llx, label table %s0x%llx, pending %d; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), readable ? static_cast<unsigned long long>(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size))) : 0ull, latest ? "" : "none ", latest ? static_cast<unsigned long long>(latest->value) : 0ull, LabelsPending(operation.address, static_cast<std::size_t>(operation.size)) ? 1 : 0, static_cast<unsigned long long>(operation.submission));
             }
             return false;
         }
@@ -1248,6 +1256,7 @@ bool holdsToken() {
 
 constexpr auto TokenHoldLimit = std::chrono::milliseconds(2);
 constexpr auto ParkedProbeInterval = std::chrono::microseconds(250);
+constexpr auto ParkedStallLimit = std::chrono::milliseconds(20);
 constexpr auto IdleSleep = std::chrono::microseconds(1000);
 
 struct SharedThread {
@@ -1259,6 +1268,7 @@ struct SharedThread {
     std::atomic<std::uint64_t> resumes{0};
     std::atomic<std::uint64_t> yields{0};
     std::atomic<std::uint64_t> idles{0};
+    std::atomic<std::uint64_t> stallReleases{0};
     bool started = false;
 };
 
@@ -1266,6 +1276,8 @@ SharedThread& sharedThread() {
     static auto& shared = *new SharedThread();
     return shared;
 }
+
+std::atomic<void (*)(bool)> parkedStallHook{nullptr};
 
 bool submitsOnPark() {
     static const bool submits = std::getenv("APS5_RECODE_SHARED_WAKE_ON_WORK_ONLY") == nullptr;
@@ -1280,6 +1292,8 @@ void runSharedThread() {
     std::unique_lock<GuestMemory::GpuMutexType> token(GuestMemory::GpuMutex(), std::defer_lock);
     auto tokenSince = std::chrono::steady_clock::now();
     auto lastParkedSubmit = std::chrono::steady_clock::now();
+    std::optional<std::chrono::steady_clock::time_point> stalledSince;
+    bool stallReported = false;
     auto reported = std::chrono::steady_clock::now();
     const auto releaseToken = [&] {
         if (!token.owns_lock()) return;
@@ -1346,7 +1360,20 @@ void runSharedThread() {
         if (now - reported > std::chrono::seconds(10)) {
             reported = now;
             for (auto* runner : held) runner->Report();
+            std::fprintf(stderr, "[recode-record-thread] stalls with every queue parked that released a held flip: %llu\n", static_cast<unsigned long long>(shared.stallReleases.load()));
             std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()));
+        }
+        if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
+            if (ran || !anyParked || chosen != nullptr) {
+                stalledSince.reset();
+                if (std::exchange(stallReported, false)) hook(false);
+            } else if (!stalledSince) {
+                stalledSince = now;
+            } else if (!stallReported && now - *stalledSince >= ParkedStallLimit) {
+                stallReported = true;
+                shared.stallReleases.fetch_add(1, std::memory_order_relaxed);
+                hook(true);
+            }
         }
         if (ran) continue;
         releaseToken();
@@ -1399,6 +1426,11 @@ void TraceInterrupt(std::uint32_t queue, std::uint32_t context) {
     static const bool traced = std::getenv("APS5_RECODE_TRACE_LOOP") != nullptr;
     static const auto started = std::chrono::steady_clock::now();
     if (traced) std::fprintf(stderr, "[recode-loop-trace] interrupt queue 0x%x context 0x%x at %.3f s\n", queue, context, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+}
+
+void SetParkedStallHook(void (*hook)(bool stalled)) {
+    static const bool releases = std::getenv("APS5_RECODE_KEEP_FLIPS_HELD") == nullptr;
+    if (releases) parkedStallHook.store(hook, std::memory_order_release);
 }
 
 void HandFlip(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::function<void()> release) {
