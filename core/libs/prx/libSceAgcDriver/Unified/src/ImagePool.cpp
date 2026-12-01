@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -136,7 +137,13 @@ void runDeferredFrees() {
             shared.pending.pop_front();
         }
         const auto& [device, memory, free] = next;
-        free(device, memory, nullptr);
+        static const bool unserialized = std::getenv("APS5_RECODE_IMAGE_FREES_UNSERIALIZED") != nullptr;
+        if (unserialized) {
+            free(device, memory, nullptr);
+        } else {
+            std::lock_guard gpu(GuestMemory::GpuMutex());
+            free(device, memory, nullptr);
+        }
         shared.freed.fetch_add(1, std::memory_order_relaxed);
     }
 }

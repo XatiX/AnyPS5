@@ -3958,7 +3958,8 @@ private:
         if (fresh && emptyEntry) totals.tableWholeNew++;
         else if (fresh) totals.tableWholeDepth++;
         const bool rebased = !fresh && entry.base.lock() != base;
-        std::vector<bool> stale(fresh ? 0u : entry.elements.size(), false);
+        auto& stale = staleScratch;
+        stale.assign(fresh ? 0u : entry.elements.size(), false);
         bool anyStale = false;
         if (!fresh && depthsMoved) {
             totals.tableDepthRefreshes++;
@@ -3982,7 +3983,8 @@ private:
             }
             anyStale = true;
         }
-        std::vector<std::uint32_t> touched;
+        auto& touched = touchedScratch;
+        touched.clear();
         if (!fresh) entry.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), entry.imagesStamp, touched);
         if (!touched.empty()) {
             auto* table = Resolve::Surfaces();
@@ -6291,6 +6293,8 @@ private:
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
+    std::vector<bool> staleScratch;
+    std::vector<std::uint32_t> touchedScratch;
     const char* askOrigin = "other";
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
     std::chrono::steady_clock::time_point tableRetirementSweep{};
