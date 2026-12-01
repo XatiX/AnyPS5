@@ -28,6 +28,10 @@ struct PoolCounts {
     std::uint64_t pooledBytes = 0;
     std::uint64_t dedicated = 0;
     std::uint64_t dedicatedBytes = 0;
+    std::uint64_t spareBlocks = 0;
+    std::uint64_t blocksAllocated = 0;
+    std::uint64_t dedicatedAllocated = 0;
+    std::uint64_t sparesReleased = 0;
 };
 
 class ImagePool {
@@ -53,9 +57,11 @@ private:
 
     [[nodiscard]] bool take(Block& block, VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset);
     static void giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size);
+    std::uint64_t releaseSpares();
 
     VkDevice device = VK_NULL_HANDLE;
     VkDeviceSize blockBytes = PoolBlockBytes;
+    std::uint64_t spareLimit = 4;
     PFN_vkAllocateMemory allocateMemory = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
     mutable std::mutex mutex;

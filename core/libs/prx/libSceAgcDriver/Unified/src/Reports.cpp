@@ -108,11 +108,12 @@ std::string footprintLine() {
     const auto retired = surfaces != nullptr ? surfaces->RetiredAlive() : std::pair<std::uint64_t, std::uint64_t>{};
     const auto pool = Images::TotalPoolCounts();
     char line[768];
-    std::snprintf(line, sizeof(line), "[recode-footprint] GPU-visible guest memory %llu MiB in %llu ranges; registered %llu MiB; mirror bound %llu MiB; image records %llu MiB in %llu records, retired but alive %llu MiB in %llu; depth records %llu (%llu MiB); image pool %llu blocks %llu MiB holding %llu MiB in %llu allocations, %llu dedicated %llu MiB; parked %llu MiB\n",
+    std::snprintf(line, sizeof(line), "[recode-footprint] GPU-visible guest memory %llu MiB in %llu ranges; registered %llu MiB; mirror bound %llu MiB; image records %llu MiB in %llu records, retired but alive %llu MiB in %llu; depth records %llu (%llu MiB); image pool %llu blocks %llu MiB holding %llu MiB in %llu allocations, %llu dedicated %llu MiB, %llu spare blocks, %llu blocks and %llu dedicated allocated so far; parked %llu MiB\n",
         static_cast<unsigned long long>(gpuVisible >> 20), static_cast<unsigned long long>(gpuRanges), static_cast<unsigned long long>(RouteMemory::Counts().registeredBytes.load(std::memory_order_relaxed) >> 20),
         static_cast<unsigned long long>(ResidencyService::Get().BoundBytes() >> 20), static_cast<unsigned long long>(surfaces != nullptr ? surfaces->HeldBytes() >> 20 : 0u), static_cast<unsigned long long>(surfaces != nullptr ? surfaces->Size() : 0u),
         static_cast<unsigned long long>(retired.second >> 20), static_cast<unsigned long long>(retired.first), static_cast<unsigned long long>(Images::Depths().Size()), static_cast<unsigned long long>(Images::LiveDepthBytes() >> 20),
         static_cast<unsigned long long>(pool.blocks), static_cast<unsigned long long>(pool.blockBytes >> 20), static_cast<unsigned long long>(pool.pooledBytes >> 20), static_cast<unsigned long long>(pool.pooled), static_cast<unsigned long long>(pool.dedicated), static_cast<unsigned long long>(pool.dedicatedBytes >> 20),
+        static_cast<unsigned long long>(pool.spareBlocks), static_cast<unsigned long long>(pool.blocksAllocated), static_cast<unsigned long long>(pool.dedicatedAllocated),
         static_cast<unsigned long long>(surfaces != nullptr ? surfaces->ParkedMemory() >> 20 : 0u));
     return line;
 }
