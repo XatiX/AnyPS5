@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <chrono>
 
@@ -10,7 +11,14 @@ namespace AgcDriver::Unified {
 
 namespace {
 
-constexpr VkDeviceSize HeadroomBytes = VkDeviceSize{512} << 20u;
+VkDeviceSize headroomBytes() {
+    static const VkDeviceSize headroom = [] {
+        const char* value = std::getenv("APS5_RECODE_MIRROR_HEADROOM_MB");
+        const auto megabytes = value != nullptr ? std::strtoull(value, nullptr, 10) : 2048ull;
+        return static_cast<VkDeviceSize>(megabytes) << 20u;
+    }();
+    return headroom;
+}
 
 VkBuffer bufferOf(std::uint64_t handle) {
     return reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(handle));
@@ -237,7 +245,8 @@ std::uint64_t VulkanResidency::BudgetBytes() const {
     if (report.budget == 0) return 0;
     const auto spare = report.usage < report.budget ? report.budget - report.usage : 0;
     const auto room = owned + spare;
-    return room > HeadroomBytes ? room - HeadroomBytes : PoolBytes;
+    const auto headroom = headroomBytes();
+    return room > headroom ? room - headroom : PoolBytes;
 }
 
 }
