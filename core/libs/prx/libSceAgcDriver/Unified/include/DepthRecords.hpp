@@ -89,6 +89,7 @@ private:
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::shared_ptr<ImagePool> pool;
     PooledMemory pooled;
+    VkDeviceSize allocatedBytes = 0;
     VkImageView view = VK_NULL_HANDLE;
     VkImageView depthView = VK_NULL_HANDLE;
     VkImageView stencilView = VK_NULL_HANDLE;
@@ -223,5 +224,6 @@ private:
 DepthRecords& Depths();
 [[nodiscard]] bool DepthRecordsOn();
 [[nodiscard]] std::uint64_t ReusedDepthImages();
+[[nodiscard]] std::uint64_t LiveDepthBytes();
 
 }

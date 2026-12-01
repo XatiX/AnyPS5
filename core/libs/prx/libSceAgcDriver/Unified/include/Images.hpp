@@ -154,6 +154,7 @@ public:
     [[nodiscard]] TableCounts TakeCounts();
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::uint64_t HeldBytes() const;
+    [[nodiscard]] std::uint64_t ParkedMemory() const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> RetiredAlive() const;
     [[nodiscard]] std::uint64_t Retirements() const { return retirements.load(std::memory_order_acquire); }
     bool RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const;

@@ -41,7 +41,10 @@ struct SpareDepthImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkDeviceSize bytes = 0;
 };
+
+std::atomic<std::uint64_t> liveDepthBytes{0};
 
 struct SpareDepthImages {
     std::mutex mutex;
@@ -92,6 +95,10 @@ std::uint64_t ReusedDepthImages() {
     return spareDepthImages().reused.load(std::memory_order_relaxed);
 }
 
+std::uint64_t LiveDepthBytes() {
+    return liveDepthBytes.load(std::memory_order_relaxed);
+}
+
 DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) : device(context.device), key(key) {
     createView = context.Function<PFN_vkCreateImageView>("vkCreateImageView");
     destroyView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
@@ -104,6 +111,8 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
         image = spare->image;
         memory = spare->memory;
         view = spare->view;
+        allocatedBytes = spare->bytes;
+        liveDepthBytes.fetch_add(allocatedBytes, std::memory_order_relaxed);
         return;
     }
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -138,6 +147,8 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
         pool.reset();
         Graphics::Check(allocated, "vkAllocateMemory recode depth record");
     }
+    allocatedBytes = requirements.size;
+    liveDepthBytes.fetch_add(allocatedBytes, std::memory_order_relaxed);
     const auto boundMemory = pool != nullptr ? pooled.memory : memory;
     const auto boundOffset = pool != nullptr ? pooled.offset : VkDeviceSize{0};
     Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, boundMemory, boundOffset), "vkBindImageMemory recode depth record");
@@ -153,7 +164,8 @@ DepthRecord::~DepthRecord() {
     if (depthView != VK_NULL_HANDLE) destroyView(device, depthView, nullptr);
     if (arrayView != VK_NULL_HANDLE) destroyView(device, arrayView, nullptr);
     if (stencilView != VK_NULL_HANDLE) destroyView(device, stencilView, nullptr);
-    if (image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && view != VK_NULL_HANDLE && keepSpareDepthImage(device, key, {image, memory, view})) return;
+    liveDepthBytes.fetch_sub(allocatedBytes, std::memory_order_relaxed);
+    if (image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && view != VK_NULL_HANDLE && keepSpareDepthImage(device, key, {image, memory, view, allocatedBytes})) return;
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);

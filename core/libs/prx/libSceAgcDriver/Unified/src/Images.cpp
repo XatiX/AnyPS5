@@ -585,6 +585,11 @@ std::uint64_t SurfaceTable::HeldBytes() const {
     return heldBytes;
 }
 
+std::uint64_t SurfaceTable::ParkedMemory() const {
+    std::lock_guard lock(mutex);
+    return parkedBytes;
+}
+
 std::pair<std::uint64_t, std::uint64_t> SurfaceTable::RetiredAlive() const {
     std::lock_guard lock(mutex);
     std::erase_if(retiredSurfaces, [](const std::weak_ptr<Surface>& surface) { return surface.expired(); });

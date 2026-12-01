@@ -202,9 +202,46 @@ PoolCounts ImagePool::Counts() const {
     return counts;
 }
 
+namespace {
+
+struct PoolRegistry {
+    std::mutex mutex;
+    std::unordered_map<VkDevice, std::weak_ptr<ImagePool>> pools;
+};
+
+PoolRegistry& poolRegistry() {
+    static auto* registry = new PoolRegistry;
+    return *registry;
+}
+
+}
+
+PoolCounts TotalPoolCounts() {
+    auto& registry = poolRegistry();
+    std::vector<std::shared_ptr<ImagePool>> live;
+    {
+        std::lock_guard lock(registry.mutex);
+        for (const auto& [device, held] : registry.pools) {
+            if (auto pool = held.lock()) live.push_back(std::move(pool));
+        }
+    }
+    PoolCounts total;
+    for (const auto& pool : live) {
+        const auto counts = pool->Counts();
+        total.blocks += counts.blocks;
+        total.blockBytes += counts.blockBytes;
+        total.pooled += counts.pooled;
+        total.pooledBytes += counts.pooledBytes;
+        total.dedicated += counts.dedicated;
+        total.dedicatedBytes += counts.dedicatedBytes;
+    }
+    return total;
+}
+
 std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context) {
-    static std::mutex poolsMutex;
-    static std::unordered_map<VkDevice, std::weak_ptr<ImagePool>> pools;
+    auto& registry = poolRegistry();
+    auto& poolsMutex = registry.mutex;
+    auto& pools = registry.pools;
     std::lock_guard lock(poolsMutex);
     auto& held = pools[context.device];
     if (auto pool = held.lock()) return pool;

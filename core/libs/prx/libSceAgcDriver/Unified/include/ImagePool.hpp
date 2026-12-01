@@ -63,6 +63,7 @@ private:
 };
 
 [[nodiscard]] std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context);
+[[nodiscard]] PoolCounts TotalPoolCounts();
 [[nodiscard]] bool PoolsImages();
 
 }
