@@ -251,6 +251,13 @@ struct Sampler {
 
 // Debug aid: APS5_SAMPLE_THREADS=<file> samples every thread in the process every 2 ms and, every
 // 20 s, writes each busy thread's hottest frames ("module+offset self inclusive") to <file>.
+std::atomic<int> threadsGateOpen{0};
+
+bool threadsGated() {
+    static const bool gated = std::getenv("APS5_SAMPLE_THREADS_GATED") != nullptr;
+    return gated;
+}
+
 struct ProcessSampler {
     std::string path;
     DWORD self = 0;
@@ -278,6 +285,7 @@ struct ProcessSampler {
 
     void sample() {
         if (threads.empty() || std::chrono::steady_clock::now() - enumerated > std::chrono::seconds(5)) enumerate();
+        if (threadsGated() && threadsGateOpen.load(std::memory_order_relaxed) <= 0) return;
         for (auto& [id, thread] : threads) {
             if (thread.target != nullptr) thread.sample();
         }
@@ -414,6 +422,10 @@ void StopWorkerSampler() {
     if (committerSamplerThread.joinable()) committerSamplerThread.join();
     if (laneSamplerThread.joinable()) laneSamplerThread.join();
 }
+
+void GateThreadsSampler(bool open) {
+    threadsGateOpen.fetch_add(open ? 1 : -1, std::memory_order_relaxed);
+}
 #else
 bool ReadableStackRegion(std::uint64_t, std::uint64_t&, std::uint64_t&) { return false; }
 void StartWorkerSampler(std::uint32_t) {}
@@ -423,6 +435,7 @@ void StartLoopSampler(std::uint32_t) {}
 void StartHostCopySampler() {}
 void StartThreadsSampler() {}
 void StopWorkerSampler() {}
+void GateThreadsSampler(bool) {}
 #endif
 
 }

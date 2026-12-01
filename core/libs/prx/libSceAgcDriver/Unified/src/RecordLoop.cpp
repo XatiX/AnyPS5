@@ -536,6 +536,20 @@ public:
 
     bool Resume() {
         if (!parked) return false;
+        static const bool gatesThreads = std::getenv("APS5_SAMPLE_THREADS_GATED") != nullptr;
+        if (gatesThreads && !stallGateOpen && std::chrono::steady_clock::now() - parkedSince > std::chrono::milliseconds(300)) {
+            GateThreadsSampler(true);
+            stallGateOpen = true;
+        }
+        const bool resumed = resumeParked();
+        if (resumed && stallGateOpen) {
+            GateThreadsSampler(false);
+            stallGateOpen = false;
+        }
+        return resumed;
+    }
+
+    bool resumeParked() {
         const auto& operation = parked->operation;
         if (parkedForPipeline) {
             const auto device = Resolve::AttachedDevice();
@@ -1326,6 +1340,7 @@ private:
     std::shared_ptr<std::atomic<bool>> renderingDone;
     bool parkedForPipeline = false;
     std::chrono::steady_clock::time_point parkedSince{};
+    bool stallGateOpen = false;
     std::chrono::steady_clock::time_point parkedWarned{};
 };
 

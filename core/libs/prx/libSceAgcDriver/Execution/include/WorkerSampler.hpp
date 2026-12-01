@@ -12,6 +12,7 @@ void StartLoopSampler(std::uint32_t queue);
 void StartHostCopySampler();
 void StartThreadsSampler();
 void StopWorkerSampler();
+void GateThreadsSampler(bool open);
 bool ReadableStackRegion(std::uint64_t address, std::uint64_t& low, std::uint64_t& high);
 
 }
