@@ -5,7 +5,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <string_view>
+#include <tuple>
+#include <vector>
 
 namespace AgcDriver::Unified::Images {
 
@@ -30,6 +35,62 @@ std::uint64_t stencilBytes(const DepthKey& key) {
 
 }
 
+namespace {
+
+struct SpareDepthImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
+struct SpareDepthImages {
+    std::mutex mutex;
+    std::map<std::tuple<VkDevice, VkFormat, std::uint32_t, std::uint32_t>, std::vector<SpareDepthImage>> spares;
+    std::size_t held = 0;
+    std::atomic<std::uint64_t> reused{0};
+};
+
+constexpr std::size_t SpareDepthLimit = 16;
+
+SpareDepthImages& spareDepthImages() {
+    static auto* spares = new SpareDepthImages;
+    return *spares;
+}
+
+bool reusesDepthImages() {
+    static const bool reuses = std::getenv("APS5_RECODE_NO_DEPTH_IMAGE_REUSE") == nullptr;
+    return reuses;
+}
+
+std::optional<SpareDepthImage> takeSpareDepthImage(VkDevice device, const DepthKey& key) {
+    if (!reusesDepthImages()) return std::nullopt;
+    auto& shared = spareDepthImages();
+    std::lock_guard lock(shared.mutex);
+    const auto found = shared.spares.find({device, key.format, std::max(key.width, 1u), std::max(key.height, 1u)});
+    if (found == shared.spares.end() || found->second.empty()) return std::nullopt;
+    auto spare = found->second.back();
+    found->second.pop_back();
+    --shared.held;
+    shared.reused.fetch_add(1, std::memory_order_relaxed);
+    return spare;
+}
+
+bool keepSpareDepthImage(VkDevice device, const DepthKey& key, const SpareDepthImage& spare) {
+    if (!reusesDepthImages()) return false;
+    auto& shared = spareDepthImages();
+    std::lock_guard lock(shared.mutex);
+    if (shared.held >= SpareDepthLimit) return false;
+    shared.spares[{device, key.format, std::max(key.width, 1u), std::max(key.height, 1u)}].push_back(spare);
+    ++shared.held;
+    return true;
+}
+
+}
+
+std::uint64_t ReusedDepthImages() {
+    return spareDepthImages().reused.load(std::memory_order_relaxed);
+}
+
 DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) : device(context.device), key(key) {
     createView = context.Function<PFN_vkCreateImageView>("vkCreateImageView");
     destroyView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
@@ -38,6 +99,12 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
     pipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     clearImage = context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage");
     aspects = (hasDepth(key.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (hasStencil(key.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    if (const auto spare = takeSpareDepthImage(device, key)) {
+        image = spare->image;
+        memory = spare->memory;
+        view = spare->view;
+        return;
+    }
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = key.format;
@@ -74,6 +141,7 @@ DepthRecord::~DepthRecord() {
     if (depthView != VK_NULL_HANDLE) destroyView(device, depthView, nullptr);
     if (arrayView != VK_NULL_HANDLE) destroyView(device, arrayView, nullptr);
     if (stencilView != VK_NULL_HANDLE) destroyView(device, stencilView, nullptr);
+    if (image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && view != VK_NULL_HANDLE && keepSpareDepthImage(device, key, {image, memory, view})) return;
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);

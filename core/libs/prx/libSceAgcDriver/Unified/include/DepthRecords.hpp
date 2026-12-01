@@ -219,5 +219,6 @@ private:
 
 DepthRecords& Depths();
 [[nodiscard]] bool DepthRecordsOn();
+[[nodiscard]] std::uint64_t ReusedDepthImages();
 
 }
