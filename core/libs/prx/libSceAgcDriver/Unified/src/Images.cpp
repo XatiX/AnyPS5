@@ -240,7 +240,7 @@ void SurfaceTable::MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_
 namespace {
 
 bool revivesFromWords() {
-    static const bool revives = std::getenv("APS5_RECODE_PARKED_FROM_WORDS") != nullptr;
+    static const bool revives = std::getenv("APS5_RECODE_PARKED_RESOURCES_ONLY") == nullptr;
     return revives;
 }
 
@@ -265,12 +265,14 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
         counts.revived++;
         return revived;
     };
+    static const bool revivesShared = std::getenv("APS5_RECODE_PARKED_REVIVE_SHARED") != nullptr;
+    const auto free = [&](const auto& device) { return revivesShared || device.use_count() == 1; };
     for (auto it = parked.begin(); it != parked.end(); ++it) {
-        if (it->first == key && it->second->Matches(resource)) return take(it);
+        if (it->first == key && free(it->second) && it->second->Matches(resource)) return take(it);
     }
     if (!revivesAcrossAddresses()) return nullptr;
     for (auto it = parked.begin(); it != parked.end(); ++it) {
-        if (!sameShape(it->first, key) || !it->second->MatchesShape(resource)) continue;
+        if (!sameShape(it->first, key) || !free(it->second) || !it->second->MatchesShape(resource)) continue;
         it->second->Rebase(resource);
         counts.revivedElsewhere++;
         return take(it);
