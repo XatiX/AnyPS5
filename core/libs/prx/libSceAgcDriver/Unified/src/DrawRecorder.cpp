@@ -2816,9 +2816,13 @@ private:
                 totals.mapRetired++;
             }
         }
-        const auto bytes = std::max<std::size_t>(mirror.map.size() * sizeof(std::uint32_t), 16u);
+        const auto& words = mirror.source != nullptr ? mirror.source->map : mirror.map;
+        const auto bytes = std::max<std::size_t>(words.size() * sizeof(std::uint32_t), 16u);
         auto buffer = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ResidencyService::ShaderReadMemory(context, bytes));
-        std::memcpy(buffer->Bytes().data(), mirror.map.data(), mirror.map.size() * sizeof(std::uint32_t));
+        std::memcpy(buffer->Bytes().data(), words.data(), words.size() * sizeof(std::uint32_t));
+        for (const auto& [position, slot] : mirror.overrides) {
+            if (position < words.size()) std::memcpy(buffer->Bytes().data() + static_cast<std::size_t>(position) * sizeof(std::uint32_t), &slot, sizeof(slot));
+        }
         mapBytes += buffer->Bytes().size();
         maps[mirror.id] = {buffer, serial};
         totals.mapUploads++;
@@ -4101,10 +4105,22 @@ private:
         auto bound = std::make_shared<Tables::Mirror>();
         bound->id = nextTableImagesId++;
         bound->lineage = base->lineage;
-        bound->map = base->map;
         bound->slotBase = base->slotBase;
-        for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->map[base->slotBase + entry.elements[position].index] = entry.slots[position];
-        bound->owners = base->owners;
+        static const bool copiesMaps = std::getenv("APS5_RECODE_TABLE_MAP_COPY") != nullptr;
+        if (copiesMaps) {
+            bound->map = base->source != nullptr ? base->source->map : base->map;
+            for (const auto& [position, slot] : base->overrides) bound->map[position] = slot;
+            for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->map[base->slotBase + entry.elements[position].index] = entry.slots[position];
+            bound->owners = base->owners;
+        } else {
+            bound->source = base->source != nullptr ? base->source : base;
+            if (base->source != nullptr) {
+                bound->overrides = base->overrides;
+                bound->owners = base->owners;
+            }
+            bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
+            for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.slots[position]);
+        }
         for (const auto& owner : entry.owners) {
             if (owner != nullptr) bound->owners.push_back(owner);
         }

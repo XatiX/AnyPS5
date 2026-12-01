@@ -26,6 +26,8 @@ struct Mirror {
     std::vector<std::shared_ptr<const void>> owners;
     std::uint32_t slotBase = 0;
     std::vector<Heap::DeferredImage> deferred;
+    std::shared_ptr<const Mirror> source;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> overrides;
 };
 
 struct MirrorCounts {
