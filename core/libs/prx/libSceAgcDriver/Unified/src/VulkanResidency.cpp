@@ -147,7 +147,10 @@ bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> bind
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-        submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
+        submitted = [&] {
+            std::shared_lock gate(GuestMemory::SubmitGate());
+            return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
+        }();
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
     context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
@@ -224,6 +227,7 @@ bool VulkanResidency::submit(std::span<const VkSparseBufferMemoryBindInfo> buffe
     std::unique_lock<GuestMemory::GpuMutexType> gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
     else if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+    std::shared_lock gate(GuestMemory::SubmitGate());
     return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, VK_NULL_HANDLE) == VK_SUCCESS;
 }
 

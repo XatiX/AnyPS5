@@ -164,10 +164,14 @@ void runDeferredFrees() {
         }
         const auto& [device, memory, free] = next;
         static const bool unserialized = std::getenv("APS5_RECODE_IMAGE_FREES_UNSERIALIZED") != nullptr;
+        static const bool underGpuMutex = std::getenv("APS5_RECODE_FREES_UNDER_GPU_MUTEX") != nullptr;
         if (unserialized) {
             free(device, memory, nullptr);
-        } else {
+        } else if (underGpuMutex) {
             std::lock_guard gpu(GuestMemory::GpuMutex());
+            free(device, memory, nullptr);
+        } else {
+            std::unique_lock gate(GuestMemory::SubmitGate());
             free(device, memory, nullptr);
         }
         shared.freed.fetch_add(1, std::memory_order_relaxed);

@@ -378,7 +378,7 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &commands;
-        done = c.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(c.settleQueue, 1, &submit, fence) == VK_SUCCESS && c.Function<PFN_vkWaitForFences>("vkWaitForFences")(c.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        done = [&] { std::shared_lock gate(GuestMemory::SubmitGate()); return c.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(c.settleQueue, 1, &submit, fence); }() == VK_SUCCESS && c.Function<PFN_vkWaitForFences>("vkWaitForFences")(c.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
     }
     if (fence != VK_NULL_HANDLE) c.Function<PFN_vkDestroyFence>("vkDestroyFence")(c.device, fence, nullptr);
     c.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(c.device, c.settlePool, 1, &commands);

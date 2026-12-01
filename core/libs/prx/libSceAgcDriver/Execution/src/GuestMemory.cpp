@@ -3828,6 +3828,8 @@ struct GpuLockStats {
     std::array<double, GpuLockSiteCount> siteMaxHeldMs{};
     std::size_t holdSite = 0;
     std::chrono::steady_clock::time_point holdStart;
+    const void* holdCaller = nullptr;
+    std::unordered_map<const void*, std::pair<std::uint64_t, double>> longOtherHolds;
     // This thread's column of the holder matrix (-1 until its first hold), and what its contended
     // acquisitions waited behind: holds by (holder, site) that ended during the waits.
     int holderColumn = -1;
@@ -3868,6 +3870,11 @@ void EndHold() {
     const auto heldMs = static_cast<double>(heldNs) / 1e6;
     ++stats.siteHolds[stats.holdSite];
     stats.siteHeldMs[stats.holdSite] += heldMs;
+    if (stats.holdSite == static_cast<std::size_t>(GpuLockSite::Other) && stats.holdCaller != nullptr) {
+        auto& entry = stats.longOtherHolds[stats.holdCaller];
+        ++entry.first;
+        entry.second += heldMs;
+    }
     stats.siteMaxHeldMs[stats.holdSite] = std::max(stats.siteMaxHeldMs[stats.holdSite], heldMs);
     if (stats.holderColumn < 0) stats.holderColumn = static_cast<int>(HolderColumnFor(stats.tag));
     Holders().heldNs[static_cast<std::size_t>(stats.holderColumn)][stats.holdSite].fetch_add(static_cast<std::uint64_t>(heldNs), std::memory_order_relaxed);
@@ -4049,6 +4056,7 @@ void GpuMutexType::lock() {
         if (depth == 1 && holders) {
             stats.holdSite = site;
             stats.holdStart = now;
+            stats.holdCaller = __builtin_return_address(0);
         }
         const auto waitedMs = std::chrono::duration<double, std::milli>(now - start).count();
         stats.waitedMs += waitedMs;
@@ -4088,6 +4096,18 @@ void GpuMutexType::lock() {
         char counts[160];
         std::snprintf(counts, sizeof(counts), "; lock() %llu / try %llu / try failed %llu; locked GPU waits %llu / %.0f ms", static_cast<unsigned long long>(stats.acquisitions), static_cast<unsigned long long>(stats.tries), static_cast<unsigned long long>(stats.triesFailed), static_cast<unsigned long long>(stats.lockedGpuWaits), stats.lockedGpuWaitMs);
         holds += counts;
+        if (!stats.longOtherHolds.empty()) {
+            std::vector<std::tuple<double, std::uint64_t, const void*>> callers;
+            for (const auto& [caller, entry] : stats.longOtherHolds) callers.emplace_back(entry.second, entry.first, caller);
+            std::sort(callers.begin(), callers.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+            holds += "; other holds by caller:";
+            for (std::size_t i = 0; i < callers.size() && i < 4u; ++i) {
+                char text[96];
+                std::snprintf(text, sizeof(text), " +0x%llx %llux %.0f ms", CodeOffset(std::get<2>(callers[i])), static_cast<unsigned long long>(std::get<1>(callers[i])), std::get<0>(callers[i]));
+                holds += text;
+            }
+            stats.longOtherHolds.clear();
+        }
         if (stats.tag == 0xffffffffu) AgcDriver::ProfilePrint_nid_no_patch("[lock] %s waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.holderColumn == PresenterColumn ? "presenter" : "untagged thread", stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         else AgcDriver::ProfilePrint_nid_no_patch("[lock] queue 0x%x waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.tag, stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         stats.waitedMs = 0;
@@ -4107,7 +4127,10 @@ void GpuMutexType::lock() {
         return;
     }
     acquired();
-    if (depth == 1 && GpuHoldProfiled()) BeginHold(site);
+    if (depth == 1 && GpuHoldProfiled()) {
+        BeginHold(site);
+        stats.holdCaller = __builtin_return_address(0);
+    }
 }
 
 void TagGpuLockSite(GpuLockSite site) {
@@ -4134,6 +4157,11 @@ std::uint64_t ThreadCollectedBytes() {
 
 std::uint32_t GpuLockThreadTag() {
     return LockStats().tag;
+}
+
+std::shared_mutex& SubmitGate() {
+    static auto* gate = new std::shared_mutex;
+    return *gate;
 }
 
 GpuMutexType& GpuMutex() {
