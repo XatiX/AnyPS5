@@ -123,6 +123,8 @@ struct TableCounts {
     std::uint64_t retired = 0;
     std::uint64_t revived = 0;
     std::uint64_t revivedElsewhere = 0;
+    std::uint64_t releasedForMemory = 0;
+    std::uint64_t retriedAfterRelease = 0;
 };
 
 class SurfaceTable {

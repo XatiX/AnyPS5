@@ -309,6 +309,32 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     }
     lock.unlock();
     auto created = create(reason);
+    static const bool releasesParked = std::getenv("APS5_RECODE_NO_PARKED_RELEASE_ON_OOM") == nullptr;
+    if (created == nullptr && releasesParked && reason.find("result -2") != std::string::npos) {
+        std::vector<std::shared_ptr<DeviceSurface>> released;
+        lock.lock();
+        for (auto it = parked.begin(); it != parked.end();) {
+            if (it->second.use_count() != 1) {
+                ++it;
+                continue;
+            }
+            parkedBytes -= it->first.bytes;
+            released.push_back(std::move(it->second));
+            it = parked.erase(it);
+        }
+        counts.releasedForMemory += released.size();
+        lock.unlock();
+        if (!released.empty()) {
+            released.clear();
+            reason.clear();
+            created = create(reason);
+            if (created != nullptr) {
+                lock.lock();
+                counts.retriedAfterRelease++;
+                lock.unlock();
+            }
+        }
+    }
     lock.lock();
     if (const auto raced = surfaces.find(key); raced != surfaces.end()) {
         raced->second->used = ++clock;
