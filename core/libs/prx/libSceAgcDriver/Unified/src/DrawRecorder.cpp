@@ -4036,7 +4036,8 @@ private:
             noteTableStorage(context, entry);
             return true;
         }
-        std::vector<std::size_t> rebind;
+        auto& rebind = rebindScratch;
+        rebind.clear();
         if (fresh || rebased) {
             if (rebased) totals.tableImageRebased++;
             std::unordered_map<std::uint32_t, std::size_t> previous;
@@ -4132,6 +4133,7 @@ private:
             bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
             for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.slots[position]);
         }
+        bound->owners.reserve(bound->owners.size() + entry.owners.size());
         for (const auto& owner : entry.owners) {
             if (owner != nullptr) bound->owners.push_back(owner);
         }
@@ -6321,6 +6323,7 @@ private:
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
     std::vector<bool> staleScratch;
+    std::vector<std::size_t> rebindScratch;
     std::vector<std::uint32_t> touchedScratch;
     const char* askOrigin = "other";
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
