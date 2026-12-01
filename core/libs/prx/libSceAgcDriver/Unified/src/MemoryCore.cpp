@@ -198,6 +198,11 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
+    if (!alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
+        quietConsumes.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
     std::lock_guard hashLock(hashMutex);
     std::unique_lock lock(mutex);
     std::vector<ProtectionChange> changes;
@@ -478,6 +483,7 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.smallReadBytes = smallReadBytes.load(std::memory_order_relaxed);
     counts.pieceWrites = pieceWrites.load(std::memory_order_relaxed);
     counts.quietOwnedTakes = quietOwnedTakes.load(std::memory_order_relaxed);
+    counts.quietConsumes = quietConsumes.load(std::memory_order_relaxed);
     counts.ownedUnviewedBytes = ownedUnviewedBytes.load(std::memory_order_relaxed);
     counts.diffChainedBytes = diffChainedBytes.load(std::memory_order_relaxed);
     counts.diffForeignBytes = diffForeignBytes.load(std::memory_order_relaxed);

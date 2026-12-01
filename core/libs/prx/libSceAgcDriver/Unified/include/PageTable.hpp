@@ -110,6 +110,7 @@ public:
     [[nodiscard]] bool RegionDirty(std::uint64_t address) const;
     [[nodiscard]] bool QuietIn(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
     [[nodiscard]] std::size_t DirtyPages() const;
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);

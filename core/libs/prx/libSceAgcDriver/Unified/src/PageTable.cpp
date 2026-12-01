@@ -879,6 +879,26 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
     return true;
 }
 
+bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const {
+    std::uint64_t total = 0;
+    for (const auto& [address, size] : spans) {
+        if (size == 0u) continue;
+        total += endPage(address, size) - firstPage(address);
+        if (total > pageLimit) return false;
+    }
+    for (const auto& [address, size] : spans) {
+        if (size == 0u) continue;
+        const auto end = endPage(address, size);
+        if ((end - 1u) / RegionPages >= LeafCount * LeafRegions) return false;
+        for (auto page = firstPage(address); page < end; ++page) {
+            const auto* region = tracked(page);
+            if (region == nullptr) continue;
+            if (region->states[slotOf(page)].load(std::memory_order_acquire) == PageState::CpuDirty) return false;
+        }
+    }
+    return true;
+}
+
 bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const {
     if (bytes == 0) return false;
     const auto end = endPage(address, bytes);
