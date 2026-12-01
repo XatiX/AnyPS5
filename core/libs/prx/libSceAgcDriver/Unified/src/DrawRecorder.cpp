@@ -2692,8 +2692,9 @@ private:
         for (const auto& written : diffs) ranges.emplace_back(written.address, written.bytes);
         std::vector<PendingUpload> pieces;
         {
+            static const bool landingsLocked = std::getenv("APS5_RECODE_LANDINGS_LOCKED") != nullptr;
             std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
-            if (!GuestMemory::GpuMutex().HeldByThisThread()) gpu.lock();
+            if (!GuestMemory::GpuMutex().HeldByThisThread() && (landingsLocked || !ResidencyService::Get().ReadsOffGpuMutex())) gpu.lock();
             pieces = ResidencyService::Get().ReadBack(ranges);
         }
         auto& core = MemoryCore::Get();
