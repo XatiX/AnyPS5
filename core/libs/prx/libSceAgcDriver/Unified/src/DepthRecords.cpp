@@ -42,6 +42,8 @@ struct SpareDepthImage {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize bytes = 0;
+    std::shared_ptr<ImagePool> pool;
+    PooledMemory pooled{};
 };
 
 std::atomic<std::uint64_t> liveDepthBytes{0};
@@ -112,6 +114,8 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
         memory = spare->memory;
         view = spare->view;
         allocatedBytes = spare->bytes;
+        pool = spare->pool;
+        pooled = spare->pooled;
         liveDepthBytes.fetch_add(allocatedBytes, std::memory_order_relaxed);
         return;
     }
@@ -165,7 +169,7 @@ DepthRecord::~DepthRecord() {
     if (arrayView != VK_NULL_HANDLE) destroyView(device, arrayView, nullptr);
     if (stencilView != VK_NULL_HANDLE) destroyView(device, stencilView, nullptr);
     liveDepthBytes.fetch_sub(allocatedBytes, std::memory_order_relaxed);
-    if (image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && view != VK_NULL_HANDLE && keepSpareDepthImage(device, key, {image, memory, view, allocatedBytes})) return;
+    if (image != VK_NULL_HANDLE && (memory != VK_NULL_HANDLE || pool != nullptr) && view != VK_NULL_HANDLE && keepSpareDepthImage(device, key, {image, memory, view, allocatedBytes, pool, pooled})) return;
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
