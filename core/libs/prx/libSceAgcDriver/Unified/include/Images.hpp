@@ -69,6 +69,8 @@ public:
     [[nodiscard]] virtual std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string& reason) = 0;
     [[nodiscard]] virtual std::uint32_t Layout() const = 0;
     [[nodiscard]] virtual bool Matches(const Graphics::GuestTextureResource&) const { return false; }
+    [[nodiscard]] virtual bool MatchesShape(const Graphics::GuestTextureResource&) const { return false; }
+    virtual void Rebase(const Graphics::GuestTextureResource&) {}
     virtual void Recycle() {}
 };
 
@@ -120,6 +122,7 @@ struct TableCounts {
     std::uint64_t aliasServed = 0;
     std::uint64_t retired = 0;
     std::uint64_t revived = 0;
+    std::uint64_t revivedElsewhere = 0;
 };
 
 class SurfaceTable {
@@ -170,6 +173,7 @@ private:
     std::optional<Found> findWith(const SurfaceKey& key, TCreate&& create, std::string& reason);
     template<typename TCreate>
     std::shared_ptr<Surface> createWith(const SurfaceKey& key, TCreate&& create, std::string& reason);
+    std::shared_ptr<DeviceSurface> takeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource);
 
     SurfaceDevice& device;
     const Events::ChangeLog& shared;

@@ -309,6 +309,14 @@ bool VulkanSurface::Matches(const Graphics::GuestTextureResource& other) const {
     return own.baseAddress == other.baseAddress && own.width == other.width && own.height == other.height && own.depthOrLastArray == other.depthOrLastArray && own.baseArray == other.baseArray && own.mipCount == other.mipCount && own.baseLevel == other.baseLevel && own.tileMode == other.tileMode && own.dimension == other.dimension && own.format == other.format && own.dstSelX == other.dstSelX && own.dstSelY == other.dstSelY && own.dstSelZ == other.dstSelZ && own.dstSelW == other.dstSelW && own.pipeBankXor == other.pipeBankXor && own.bcSwizzle == other.bcSwizzle && own.lastLevel == other.lastLevel && own.dccAddress == other.dccAddress && own.dccAlphaOnMsb == other.dccAlphaOnMsb && own.dccPipeAligned == other.dccPipeAligned && own.iterate256 == other.iterate256 && own.minLod == other.minLod && own.allocatedMipCount == other.allocatedMipCount && own.samples == other.samples && own.gcnPitch == other.gcnPitch && own.gcnPow2Pad == other.gcnPow2Pad && own.gcnLinearGeneral == other.gcnLinearGeneral && own.linearPitch == other.linearPitch && own.fmaskCmaskAddress == other.fmaskCmaskAddress;
 }
 
+bool VulkanSurface::MatchesShape(const Graphics::GuestTextureResource& other) const {
+    auto moved = other;
+    moved.baseAddress = resource.baseAddress;
+    moved.dccAddress = (other.dccAddress == 0u) == (resource.dccAddress == 0u) ? resource.dccAddress : other.dccAddress;
+    moved.fmaskCmaskAddress = (other.fmaskCmaskAddress == 0u) == (resource.fmaskCmaskAddress == 0u) ? resource.fmaskCmaskAddress : other.fmaskCmaskAddress;
+    return Matches(moved);
+}
+
 void VulkanSurface::EnsureGeneral(VkCommandBuffer commands) {
     if (initialized) return;
     const bool reused = TakeRecycled();

@@ -39,6 +39,8 @@ public:
     [[nodiscard]] const Graphics::SurfaceGeometry& Geometry() const { return geometry; }
     [[nodiscard]] bool Initialized() const { return initialized; }
     [[nodiscard]] bool Matches(const Graphics::GuestTextureResource& other) const override;
+    [[nodiscard]] bool MatchesShape(const Graphics::GuestTextureResource& other) const override;
+    void Rebase(const Graphics::GuestTextureResource& other) override { resource = other; }
     void Recycle() override {
         initialized = false;
         recycled = true;
