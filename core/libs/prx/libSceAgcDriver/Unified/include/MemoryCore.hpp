@@ -173,6 +173,7 @@ private:
     void storeHashes(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
+    std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     bool resolveOwnedFault(std::uint64_t address, bool write);
     bool resolvePage(std::uint64_t page, bool write);
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);

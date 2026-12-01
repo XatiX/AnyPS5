@@ -171,7 +171,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
         Events::Shared().Note(range.address, range.size);
     }
-    auto narrowed = narrowShared(std::move(ranges));
+    auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     lock.unlock();
     storeHashes(changes);
     return narrowed;
@@ -213,10 +213,32 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
         Events::Shared().Note(range.address, range.size);
     }
-    auto narrowed = narrowShared(std::move(ranges));
+    auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     lock.unlock();
     storeHashes(changes);
     return narrowed;
+}
+
+std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange> ranges) {
+    static const bool keepsUnlanded = std::getenv("APS5_RECODE_CONSUME_KEEPS_UNLANDED") != nullptr;
+    if (!keepsUnlanded || ranges.empty()) return ranges;
+    std::vector<DirtyRange> kept;
+    for (const auto& range : ranges) {
+        auto cursor = range.address;
+        const auto end = range.address + range.size;
+        while (cursor < end) {
+            const auto next = std::min<std::uint64_t>(end, (cursor & ~(PageBytes - 1)) + PageBytes);
+            if (!written.In(cursor, next - cursor).empty()) {
+                keptGpuPages.fetch_add(1, std::memory_order_relaxed);
+            } else if (!kept.empty() && kept.back().address + kept.back().size == cursor) {
+                kept.back().size += next - cursor;
+            } else {
+                kept.push_back({cursor, next - cursor});
+            }
+            cursor = next;
+        }
+    }
+    return kept;
 }
 
 std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges) {
