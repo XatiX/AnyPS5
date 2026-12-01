@@ -171,6 +171,8 @@ LabelChanges& labelChanges() {
 void noteLabelChange() {
     auto& changes = labelChanges();
     changes.serial.fetch_add(1);
+    static const bool wakesShared = std::getenv("APS5_RECODE_SHARED_WAKE_ON_WORK_ONLY") == nullptr;
+    if (wakesShared) Wake();
     if (changes.waiters.load() == 0u) return;
     {
         std::lock_guard lock(changes.mutex);
@@ -470,7 +472,10 @@ public:
         const auto& operation = parked->operation;
         if (parkedForPipeline) {
             const auto device = Resolve::AttachedDevice();
-            if (device != nullptr && parked->resolved != nullptr && Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved)) return false;
+            if (device != nullptr && parked->resolved != nullptr) {
+                const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContext(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved);
+                if (pending) return false;
+            }
             parkedForPipeline = false;
             auto item = std::move(*parked);
             parked.reset();
@@ -806,6 +811,12 @@ private:
             return;
         }
         stage("building a draw pipeline");
+        static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
+        if (parkable && !buildsInline && Record::RecordDrawPipelinePending(device.graphicsContext(), *item.resolved)) {
+            parkNext = true;
+            parkedForPipeline = true;
+            return;
+        }
         Record::PrebuildDraw(device.graphicsContext(), *item.resolved);
         stage("GPU mutex wait");
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
@@ -1225,7 +1236,7 @@ std::map<std::uint32_t, std::thread> runners;
 bool oneRecordThread() {
     static const bool enabled = [] {
         const char* value = RouteValue("APS5_RECODE_ONE_RECORD_THREAD");
-        return value != nullptr && std::string_view(value) == "1";
+        return value == nullptr || std::string_view(value) != "0";
     }();
     return enabled;
 }
@@ -1254,6 +1265,11 @@ struct SharedThread {
 SharedThread& sharedThread() {
     static auto& shared = *new SharedThread();
     return shared;
+}
+
+bool submitsOnPark() {
+    static const bool submits = std::getenv("APS5_RECODE_SHARED_WAKE_ON_WORK_ONLY") == nullptr;
+    return submits;
 }
 
 void runSharedThread() {
@@ -1308,7 +1324,10 @@ void runSharedThread() {
                 }
                 chosen->Step(std::move(*item));
                 shared.operations.fetch_add(1, std::memory_order_relaxed);
-                if (chosen->Parked()) shared.parks.fetch_add(1, std::memory_order_relaxed);
+                if (chosen->Parked()) {
+                    shared.parks.fetch_add(1, std::memory_order_relaxed);
+                    if (submitsOnPark()) lastParkedSubmit = std::chrono::steady_clock::time_point{};
+                }
                 ran = true;
             }
         }

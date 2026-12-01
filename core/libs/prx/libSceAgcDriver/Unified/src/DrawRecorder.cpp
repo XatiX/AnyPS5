@@ -66,6 +66,7 @@
 #include <set>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 
 namespace AgcDriver::Graphics {
@@ -1744,6 +1745,97 @@ struct ComputePipeline {
     }
 };
 
+struct DrawPipelineJob {
+    std::uint64_t hash = 0;
+    Graphics::Context context;
+    std::shared_ptr<const Graphics::State> state;
+    Graphics::VertexInputLayout vertexInput;
+    VkDescriptorSetLayout main = VK_NULL_HANDLE;
+    VkDescriptorSetLayout fragment = VK_NULL_HANDLE;
+    VkDescriptorSetLayout heap = VK_NULL_HANDLE;
+    bool split = false;
+    std::vector<std::uint32_t> mainKey;
+    std::vector<std::uint32_t> fragmentKey;
+    std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>> results;
+    std::vector<Graphics::CompiledShader> shaders;
+};
+
+struct DrawPipelineBuilds {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<std::unique_ptr<DrawPipelineJob>> queue;
+    std::unordered_set<std::uint64_t> pending;
+    std::unordered_set<std::uint64_t> built;
+    bool started = false;
+};
+
+DrawPipelineBuilds& drawPipelineBuilds() {
+    static auto* builds = new DrawPipelineBuilds;
+    return *builds;
+}
+
+void runDrawPipelineBuilds() {
+    auto& builds = drawPipelineBuilds();
+    for (;;) {
+        std::unique_ptr<DrawPipelineJob> job;
+        {
+            std::unique_lock lock(builds.mutex);
+            builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
+            job = std::move(builds.queue.front());
+            builds.queue.pop_front();
+        }
+        try {
+            const Graphics::PipelineSetLayouts layouts{job->main, job->fragment, job->split, job->mainKey, job->fragmentKey, job->heap};
+            static_cast<void>(Graphics::CachedPipeline(job->context, *job->state, job->vertexInput, layouts, job->shaders, VK_IMAGE_LAYOUT_GENERAL));
+        } catch (const std::exception&) {
+        }
+        std::lock_guard lock(builds.mutex);
+        builds.pending.erase(job->hash);
+        builds.built.insert(job->hash);
+    }
+}
+
+bool queueDrawPipelineBuild(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders) {
+    thread_local std::vector<std::byte> key;
+    Graphics::BuildPipelineStoreKey(key, context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL);
+    if (key.empty()) return false;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto byte : key) {
+        hash ^= static_cast<std::uint8_t>(byte);
+        hash *= 0x100000001b3ull;
+    }
+    auto& builds = drawPipelineBuilds();
+    std::lock_guard lock(builds.mutex);
+    if (builds.built.contains(hash)) return false;
+    if (builds.pending.contains(hash)) return true;
+    auto job = std::make_unique<DrawPipelineJob>();
+    job->hash = hash;
+    job->context = context;
+    job->state = draw.state;
+    job->vertexInput = vertexInput;
+    job->main = sets.main;
+    job->fragment = sets.fragment;
+    job->heap = sets.heap;
+    job->split = sets.split;
+    job->mainKey.assign(sets.mainKey.begin(), sets.mainKey.end());
+    job->fragmentKey.assign(sets.fragmentKey.begin(), sets.fragmentKey.end());
+    for (std::size_t index = 0; index < draw.stages.size() && index < shaders.size(); ++index) {
+        job->results.push_back(draw.stages[index].program.result);
+        auto shader = shaders[index];
+        shader.program = job->results.back().get();
+        job->shaders.push_back(shader);
+    }
+    builds.pending.insert(hash);
+    builds.queue.push_back(std::move(job));
+    if (!builds.started) {
+        builds.started = true;
+        const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
+        for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDrawPipelineBuilds).detach();
+    }
+    builds.wake.notify_one();
+    return true;
+}
+
 struct PipelineJob {
     std::vector<std::uint64_t> key;
     Graphics::Context context;
@@ -1843,11 +1935,19 @@ public:
     }
 
     void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
+        static_cast<void>(drawPipeline(context, draw, false));
+    }
+
+    bool DrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw) {
+        return drawPipeline(context, draw, true);
+    }
+
+    bool drawPipeline(const Context& context, const Resolve::ResolvedDraw& draw, bool deferred) {
         const auto* heap = Resolve::HeapDevice();
-        if (heap == nullptr || draw.state == nullptr || draw.stages.empty()) return;
+        if (heap == nullptr || draw.state == nullptr || draw.stages.empty()) return false;
         std::vector<Graphics::CompiledShader> shaders;
         for (const auto& stage : draw.stages) {
-            if (stage.program.result == nullptr) return;
+            if (stage.program.result == nullptr) return false;
             shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
         }
         Graphics::VertexInputLayout vertexInput;
@@ -1855,7 +1955,7 @@ public:
         if (!attributes.empty()) {
             vertexInput = Graphics::BuildVertexInputLayout(context, attributes);
             for (std::size_t index = 0; index < attributes.size(); ++index) {
-                if (vertexInput.attributes[index].format != Graphics::DecodeVertexFormat(attributes[index]).format) return;
+                if (vertexInput.attributes[index].format != Graphics::DecodeVertexFormat(attributes[index]).format) return false;
             }
         }
         Graphics::PipelineSetLayouts sets;
@@ -1869,8 +1969,15 @@ public:
         sets.fragmentKey = draw.layout.keys[1];
         sets.heap = heap->Layout();
         const auto started = std::chrono::steady_clock::now();
+        if (deferred) {
+            const bool pending = queueDrawPipelineBuild(context, draw, vertexInput, sets, shaders);
+            drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
+            if (pending) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
+            return pending;
+        }
         static_cast<void>(Graphics::CachedPipeline(context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL));
         drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
+        return false;
     }
 
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
@@ -2211,7 +2318,7 @@ public:
             if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits);
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
-        line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times; indirect index ranges clamped to committed memory " + std::to_string(totals.indexRangesClamped);
+        line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times, draw pipeline checks that found a build pending " + std::to_string(drawPipelinesParked.load(std::memory_order_relaxed)) + "; indirect index ranges clamped to committed memory " + std::to_string(totals.indexRangesClamped);
         std::snprintf(text, sizeof(text), "; fault buffers %zu in flight, %llu read: %llu faults (%llu unmapped), %llu fault pages served, %llu written ranges (%llu pieces landed late), %llu written overflows", faults.size(), static_cast<unsigned long long>(totals.faultReads), static_cast<unsigned long long>(totals.faults), static_cast<unsigned long long>(totals.unmappedFaults), static_cast<unsigned long long>(totals.faultPages), static_cast<unsigned long long>(totals.writtenRanges), static_cast<unsigned long long>(totals.writtenLate), static_cast<unsigned long long>(totals.writtenOverflows));
         line += text;
         if (Mirror::WritesEnabled()) {
@@ -6131,6 +6238,7 @@ private:
 
     std::mutex mutex;
     std::atomic<std::uint64_t> drawPrebuildNanoseconds{0};
+    std::atomic<std::uint64_t> drawPipelinesParked{0};
     struct LargeKnown {
         std::uint64_t bytes = 0;
         std::uint64_t mapped = 0;
@@ -7024,6 +7132,11 @@ bool RecordResolved(const Context& context, const Resolve::ResolvedDraw& draw, c
 void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
     if (!RecordActive()) return;
     shared().PrebuildDraw(context, draw);
+}
+
+bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw) {
+    if (!RecordActive()) return false;
+    return shared().DrawPipelinePending(context, draw);
 }
 
 bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {

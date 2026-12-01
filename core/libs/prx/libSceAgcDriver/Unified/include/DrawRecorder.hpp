@@ -68,6 +68,7 @@ bool RecordDispatchPrecheck(const Graphics::Context& context, VulkanDevice& owne
 bool RecordDispatchPipelinePending(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 bool RecordDispatch(const Graphics::Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason);
 void PrebuildDraw(const Graphics::Context& context, const Resolve::ResolvedDraw& draw);
+bool RecordDrawPipelinePending(const Graphics::Context& context, const Resolve::ResolvedDraw& draw);
 void PrebuildDispatch(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::string_view reason);
 void NoteExistingDraw(std::uint64_t firstCode, std::uint64_t lastCode, const Pm4::DrawParameters& parameters);
