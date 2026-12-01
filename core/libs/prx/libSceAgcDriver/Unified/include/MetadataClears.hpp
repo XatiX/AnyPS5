@@ -70,6 +70,8 @@ private:
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     mutable std::mutex mutex;
     std::map<std::uint64_t, Target> targets;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> spans;
+    std::uint64_t longestSpan = 0;
     std::uint64_t batch = 0;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;

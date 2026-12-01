@@ -95,6 +95,8 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     if (color.dccAddress == 0u && (color.cmaskAddress == 0u || !color.cmaskFastClear)) return;
     std::lock_guard lock(mutex);
     auto& target = targets[color.address];
+    if (target.dcc != 0u) spans.erase({target.dcc, color.address * 2u});
+    if (target.cmask != 0u) spans.erase({target.cmask, color.address * 2u + 1u});
     const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
     if (target.bytes != color.bytes || target.dcc != color.dccAddress) target.dccPending = false;
     if (target.bytes != color.bytes || target.cmask != cmask) target.cmaskPending = false;
@@ -107,11 +109,37 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     target.elementBytes = color.elementBytes;
     target.alphaOnMsb = color.dccAlphaOnMsb;
     target.clearWords = color.clearWords;
+    if (target.dcc != 0u) {
+        spans[{target.dcc, color.address * 2u}] = target.dcc + target.dccKeys;
+        longestSpan = std::max(longestSpan, target.dccKeys);
+    }
+    if (target.cmask != 0u) {
+        spans[{target.cmask, color.address * 2u + 1u}] = target.cmask + target.cmaskBytes;
+        longestSpan = std::max(longestSpan, target.cmaskBytes);
+    }
 }
 
 void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0u) return;
     std::lock_guard lock(mutex);
+    static const bool scans = std::getenv("APS5_RECODE_METADATA_WRITE_SCAN") != nullptr;
+    if (!scans) {
+        const auto from = address > longestSpan ? address - longestSpan : 0u;
+        for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < address + size; ++span) {
+            if (span->second <= address) continue;
+            const auto found = targets.find(span->first.second / 2u);
+            if (found == targets.end()) continue;
+            auto& target = found->second;
+            if ((span->first.second & 1u) != 0u) {
+                if (!target.cmaskPending) counts.pendingCmask++;
+                target.cmaskPending = true;
+            } else {
+                if (!target.dccPending) counts.pendingDcc++;
+                target.dccPending = true;
+            }
+        }
+        return;
+    }
     for (auto& [at, target] : targets) {
         if (target.dcc != 0u && address < target.dcc + target.dccKeys && target.dcc < address + size) {
             if (!target.dccPending) counts.pendingDcc++;
