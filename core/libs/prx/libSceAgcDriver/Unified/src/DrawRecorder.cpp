@@ -5734,6 +5734,7 @@ private:
             std::uint32_t containingLayer = 0;
             Absorbed absorbed;
             bool replaced = false;
+            askOrigin = "target";
             auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed, &replaced);
             if (owned == nullptr && ownedWhy.empty()) {
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy);
@@ -5901,7 +5902,12 @@ private:
             }
             if (Downgrades::Active()) {
                 char pair[256];
-                std::snprintf(pair, sizeof(pair), "%ux%ux%u mips %u format %u dim %u by %016llx retired %ux%ux%u mips %u format %u dim %u", key.width, key.height, key.depth, key.mips, key.format, key.dimension, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), record->key.width, record->key.height, record->key.depth, record->key.mips, record->key.format, record->key.dimension);
+                const auto& held = record->key;
+                const auto written = std::snprintf(pair, sizeof(pair), "%s %ux%ux%u mips %u format %u dim %u by %016llx retired %ux%ux%u mips %u format %u dim %u", askOrigin, key.width, key.height, key.depth, key.mips, key.format, key.dimension, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), held.width, held.height, held.depth, held.mips, held.format, held.dimension);
+                if (written > 0 && static_cast<std::size_t>(written) < sizeof(pair) && key.width == held.width && key.height == held.height && key.format == held.format && key.mips == held.mips) {
+                    const long long delta = static_cast<long long>(key.address) - static_cast<long long>(held.address);
+                    std::snprintf(pair + written, sizeof(pair) - static_cast<std::size_t>(written), " (address %+lld, bytes %llu/%llu, tile %u/%u, pitch %u/%u, xor %u/%u)", delta, static_cast<unsigned long long>(key.bytes), static_cast<unsigned long long>(held.bytes), key.tileMode, held.tileMode, key.pitch, held.pitch, key.pipeBankXor, held.pipeBankXor);
+                }
                 totals.shapeHandOvers[pair]++;
             }
             if (!handOverShape(context, table, record, why)) return nullptr;
@@ -6005,6 +6011,7 @@ private:
         std::uint32_t layer = 0;
         Absorbed absorbed;
         bool replaced = false;
+        askOrigin = "storage";
         auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
         if (record == nullptr && why.empty()) {
             layer = 0;
@@ -6144,6 +6151,7 @@ private:
         }
         std::uint32_t layer = 0;
         Absorbed absorbed;
+        askOrigin = "sampled";
         auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed);
         if (record == nullptr && why.empty()) {
             layer = 0;
@@ -6283,6 +6291,7 @@ private:
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
+    const char* askOrigin = "other";
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
     std::chrono::steady_clock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
