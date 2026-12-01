@@ -280,6 +280,33 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
         }
     }
     if (pieces.empty()) return pieces;
+    static const bool stagingLocked = std::getenv("APS5_RECODE_READBACK_STAGING_LOCKED") != nullptr;
+    if (!stagingLocked && ReadsOffGpuMutex()) {
+        lock.unlock();
+        bool read = false;
+        {
+            Graphics::Buffer staging(*context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            read = readOnSettleQueue(pieces, staging.Handle());
+            if (read) {
+                staging.Invalidate();
+                const auto bytes = staging.Bytes();
+                std::size_t at = 0;
+                for (auto& piece : pieces) {
+                    std::memcpy(piece.bytes.data(), bytes.data() + at, piece.bytes.size());
+                    at += piece.bytes.size();
+                }
+            }
+        }
+        lock.lock();
+        if (!read) {
+            ++readBackFailures;
+            return {};
+        }
+        ++settleReadBacks;
+        ++readBacks;
+        readBackBytes += total;
+        return pieces;
+    }
     Graphics::Buffer staging(*context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (ReadsOffGpuMutex()) {
         lock.unlock();
