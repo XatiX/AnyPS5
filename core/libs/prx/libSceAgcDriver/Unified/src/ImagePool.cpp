@@ -75,9 +75,17 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
         return VK_SUCCESS;
     }
     std::lock_guard lock(mutex);
+    static const bool firstFit = std::getenv("APS5_RECODE_POOL_FIRST_FIT") != nullptr;
+    thread_local std::vector<std::size_t> candidates;
+    candidates.clear();
     for (std::size_t index = 0; index < blocks.size(); ++index) {
-        auto& block = blocks[index];
+        const auto& block = blocks[index];
         if (block == nullptr || block->memoryType != memoryType || block->largestFree < requirements.size) continue;
+        candidates.push_back(index);
+    }
+    if (!firstFit) std::ranges::stable_sort(candidates, [&](std::size_t left, std::size_t right) { return blocks[left]->used > blocks[right]->used; });
+    for (const auto index : candidates) {
+        auto& block = blocks[index];
         VkDeviceSize offset = 0;
         if (!take(*block, requirements.size, alignment, offset)) continue;
         out = {block->memory, offset, requirements.size, static_cast<std::uint32_t>(index), false};
