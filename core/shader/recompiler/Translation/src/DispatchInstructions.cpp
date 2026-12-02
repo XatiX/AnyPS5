@@ -278,7 +278,8 @@ bool ExactF32Arithmetic() {
         if (text == nullptr || *text == '\0') return !recodeMemoryRequested();
         return std::strcmp(text, "0") == 0;
     }();
-    return exact;
+    static const bool probedExact = std::getenv("APS5_PROBE_EXACT_F32") != nullptr;
+    return exact || (probedExact && g_debugProbeActive);
 }
 
 DebugProbe DebugProbeConfig() {
