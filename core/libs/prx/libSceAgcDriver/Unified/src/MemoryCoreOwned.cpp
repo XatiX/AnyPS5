@@ -299,38 +299,6 @@ void MemoryCore::openWithPreImage(std::uint64_t page) {
     Events::Shared().Note(page, PageBytes, 0, "pre-image opens");
 }
 
-std::vector<DirtyRange> MemoryCore::TakeOpenedChanges(std::uint64_t address, std::uint64_t size) {
-    std::vector<DirtyRange> changes;
-    auto* current = host.load(std::memory_order_acquire);
-    if (current == nullptr || size == 0) return changes;
-    const auto end = address + size;
-    std::lock_guard lock(mutex);
-    if (preImages.empty()) return changes;
-    for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
-        const auto found = preImages.find(page);
-        if (found == preImages.end()) continue;
-        const auto* view = current->View(page, PageBytes);
-        if (view == nullptr) continue;
-        auto& before = found->second;
-        const auto first = std::max(address, page) - page;
-        const auto last = std::min(end, page + PageBytes) - page;
-        for (auto at = first; at < last;) {
-            if (view[at] == before[at]) {
-                ++at;
-                continue;
-            }
-            const auto runBegin = at;
-            while (at < last && view[at] != before[at]) {
-                before[at] = view[at];
-                ++at;
-            }
-            if (!changes.empty() && changes.back().address + changes.back().size == page + runBegin) changes.back().size += at - runBegin;
-            else changes.push_back({page + runBegin, at - runBegin});
-        }
-    }
-    return changes;
-}
-
 std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end) {
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return 0;

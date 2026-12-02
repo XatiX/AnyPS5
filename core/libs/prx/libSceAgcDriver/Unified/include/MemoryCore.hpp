@@ -133,7 +133,6 @@ public:
     void LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view = nullptr);
     void CollectWrites(std::uint64_t address, std::uint64_t size, PageTable::WrittenRun written, void* context);
     void NoteDriverWrite(std::uint64_t address, std::uint64_t size);
-    [[nodiscard]] std::vector<DirtyRange> TakeOpenedChanges(std::uint64_t address, std::uint64_t size);
     void SetHost(MemoryHost* next);
     [[nodiscard]] std::uint64_t CompletedSerial() const {
         auto* current = host.load(std::memory_order_acquire);
