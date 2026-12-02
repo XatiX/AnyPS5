@@ -4256,7 +4256,26 @@ private:
         const auto lastWriter = record->lastWriter;
         const bool gpuNewer = record->gpuNewer;
         const auto recordFormat = record->key.format;
-        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat] {
+        std::string neighbours;
+        if (read && lastWriter == 0u) {
+            if (auto* table = Resolve::Surfaces(); table != nullptr) {
+                std::uint32_t listed = 0;
+                for (const auto& other : table->Overlapping(address, record->key.bytes)) {
+                    if (other.get() == record.get()) continue;
+                    if (listed++ == 6u) {
+                        neighbours += " ...";
+                        break;
+                    }
+                    char text[200];
+                    std::snprintf(text, sizeof(text), " [0x%llx+0x%llx %ux%u fmt %u tile %u state %u%s%s writer %016llx]", static_cast<unsigned long long>(other->key.address), static_cast<unsigned long long>(other->key.bytes), other->key.width, other->key.height, other->key.format, other->key.tileMode, static_cast<unsigned>(other->state), other->retired ? " retired" : "", other->gpuNewer ? " gpu-newer" : "", static_cast<unsigned long long>(other->lastWriter));
+                    neighbours += text;
+                }
+            }
+            char own[96];
+            std::snprintf(own, sizeof(own), "; own tile %u seeded %u mirror-stale %u; overlapping", record->key.tileMode, record->seeded ? 1u : 0u, record->mirrorStale ? 1u : 0u);
+            neighbours = own + (neighbours.empty() ? std::string(" none") : neighbours);
+        }
+        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat, neighbours] {
             buffer->Invalidate();
             const auto bytes = buffer->Bytes();
             if (const auto& dump = censusDump(); sequence < dump.count) {
@@ -4326,6 +4345,7 @@ private:
             const double mean = counted == 0u ? 0.0 : sum / static_cast<double>(counted);
             if (read) std::fprintf(stderr, "[recode-nan-read] %u program %016llx reads record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
             if (read) std::fprintf(stderr, ", layers with content %u of %u, guest memory samples non-zero %llu, record format %u, last written by %s%016llx%s", filledLayers, layers, static_cast<unsigned long long>(guestNonzero), recordFormat, lastWriter == 0u ? "memory " : "", static_cast<unsigned long long>(lastWriter), gpuNewer ? " (GPU-newer)" : "");
+            if (read && (bad != 0u || huge != 0u)) std::fputs(neighbours.c_str(), stderr);
             if (read) std::fputc(10, stderr);
             else if (!censusSizes().empty()) {
                 std::fprintf(stderr, "[recode-nan] %u program %016llx record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
