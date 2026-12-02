@@ -667,6 +667,8 @@ struct Totals {
     std::uint64_t shapesKeptPartial = 0;
     std::uint64_t writtenBackUnderLive = 0;
     std::uint64_t ownRecordsRestamped = 0;
+    std::uint64_t writeBackSelfRestamps = 0;
+    std::uint64_t writeBackNewerRestamps = 0;
     std::uint64_t shapesReadFirst = 0;
     std::uint64_t recordsStartedCleared = 0;
     std::uint64_t layerTargets = 0;
@@ -715,6 +717,8 @@ struct Totals {
     std::uint64_t inputsMerged = 0;
     std::map<std::string, std::uint64_t> reasons;
     std::map<std::string, std::uint64_t> dropSources;
+    std::map<std::string, std::uint64_t> foreignOverlaps;
+    std::uint64_t foreignOverlapLines = 0;
 };
 
 std::uint64_t elapsed(std::chrono::steady_clock::time_point from) {
@@ -2320,10 +2324,15 @@ public:
             line += "; HTILE checks finished: every tile cleared " + std::to_string(outcomes.cleared) + ", no tile cleared " + std::to_string(outcomes.untouched) + ", tiles disagree (not applied) " + std::to_string(outcomes.mixed);
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
-        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
+        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
         if (!totals.dropSources.empty()) {
             line += "; dropped hand-overs by ownerless change source:";
             for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
+            line.pop_back();
+        }
+        if (!totals.foreignOverlaps.empty()) {
+            line += "; dispatch writes over live GPU-written records of other work by use kind:";
+            for (const auto& [kind, count] : totals.foreignOverlaps) line += " " + kind + " " + std::to_string(count) + ",";
             line.pop_back();
         }
         line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write)" + "; wide buffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
@@ -4848,6 +4857,7 @@ private:
             watchWrittenBy(stage.program.codeAddress, use.address, use.size);
             if (std::ranges::any_of(writtenRecords, [&](const std::shared_ptr<Images::Surface>& record) { return record->key.address <= use.address && use.address + use.size <= record->key.address + record->key.bytes; })) continue;
             writtenRanges.emplace_back(use.address, use.address + use.size);
+            reportForeignOverlap(dispatch, index, stage.program.codeAddress);
         }
         auto ownRecords = std::exchange(writtenRecords, {});
         if (Downgrades::Watching()) {
@@ -5123,7 +5133,9 @@ private:
                     if (seen.insert("reader write-back: " + reason).second) std::fprintf(stderr, "[recode-record] first refused write-back for a buffer reader: %s\n", reason.c_str());
                     continue;
                 }
+                const auto writtenAt = record->stamp;
                 noteWrittenBack(*context.recorder, record->key.address, record->key.bytes);
+                restampAfterWriteBack(*table, record, writtenAt, true);
                 table->MarkWrittenBack(*record);
                 totals.readerWriteBacks++;
                 totals.readerWriteBackBytes += record->key.bytes;
@@ -5219,6 +5231,20 @@ private:
         if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "draw writes");
         restampOwnRecords(ownRecords, writtenRanges);
         return true;
+    }
+
+    void reportForeignOverlap(const Resolve::ResolvedDraw& work, std::size_t index, std::uint64_t codeAddress) {
+        static const bool reports = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
+        auto* table = Resolve::Surfaces();
+        if (!reports || table == nullptr) return;
+        const auto& use = work.uses[index];
+        for (const auto& record : table->Overlapping(use.address, use.size)) {
+            if (record->retired || !record->gpuNewer || std::ranges::any_of(writtenRecords, [&](const auto& own) { return own.get() == record.get(); })) continue;
+            const char* kind = index >= work.targetBegin && index < work.targetEnd ? "target" : index >= work.imageBegin ? "image" : "buffer";
+            totals.foreignOverlaps[kind]++;
+            if (totals.foreignOverlapLines++ < 24u) std::fprintf(stderr, "[recode-images] dispatch %016llx %s write #%zu (image uses from #%zu) 0x%llx+0x%llx over live GPU-written record 0x%llx+0x%llx %ux%u format %u%s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), kind, index, static_cast<std::size_t>(work.imageBegin), static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size), static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.format, wideWrite(use.size) ? " (wide, kept)" : "");
+            break;
+        }
     }
 
     void restampOwnRecords(const std::vector<std::shared_ptr<Images::Surface>>& records, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
@@ -6120,7 +6146,9 @@ private:
                 if (seen.insert("unwritten hand-over: " + reason).second) std::fprintf(stderr, "[recode-images] first record retired unwritten at a hand-over: %s\n", reason.c_str());
                 if (Downgrades::Watching()) Downgrades::WatchTouch(("a GPU-written record retired unwritten at a hand-over, " + reason).c_str(), record->key.address, record->key.bytes);
             } else {
+                const auto writtenAt = record->stamp;
                 noteWrittenBack(*context.recorder, record->key.address, record->key.bytes, writesBackAnyway);
+                restampAfterWriteBack(table, record, writtenAt, false);
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
             }
@@ -6128,6 +6156,20 @@ private:
         table.Retire(record);
         totals.shapesHandedOver++;
         return true;
+    }
+
+    void restampAfterWriteBack(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, std::uint64_t writtenAt, bool stays) {
+        static const bool restamps = std::getenv("APS5_RECODE_WRITE_BACK_NO_RESTAMP") == nullptr;
+        if (!restamps) return;
+        if (stays && !record->retired && record->gpuNewer) {
+            table.MarkGpuWritten(*record);
+            totals.writeBackSelfRestamps++;
+        }
+        for (const auto& other : table.Overlapping(record->key.address, record->key.bytes)) {
+            if (other.get() == record.get() || other->retired || !other->gpuNewer || other->stamp <= writtenAt) continue;
+            table.MarkGpuWritten(*other);
+            totals.writeBackNewerRestamps++;
+        }
     }
 
     void noteWrittenBack(Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool beneathLive = false) {
