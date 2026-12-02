@@ -35,7 +35,7 @@ namespace {
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
-constexpr std::array<const char*, 16> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words", "table counts and flags", "table read ranges", "table ranges", "registered image extents and access"};
+constexpr std::array<const char*, 18> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words", "table counts and flags", "table read ranges", "table ranges", "registered image extents and access", "partial threads", "push offset and pixel state"};
 
 std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot) {
     std::array<std::uint64_t, MissPartNames.size()> parts{};
@@ -107,11 +107,28 @@ struct TemplateMisses {
     std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
 };
 
-void noteTemplateMiss(std::uint64_t codeAddress, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+void noteTemplateMiss(std::uint64_t codeAddress, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request) {
     static const bool noted = std::getenv("APS5_RECODE_TEMPLATE_MISS_FIELDS") != nullptr;
     if (!noted) return;
     static auto& misses = *new TemplateMisses();
-    const auto parts = missParts(snapshot);
+    auto parts = missParts(snapshot);
+    const auto mix = [](std::uint64_t& hash, std::uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    if (request.context.compute) {
+        for (const auto threads : request.context.compute->partialThreads) mix(parts[16], threads);
+    }
+    mix(parts[17], request.layout.pushConstantOffsetBytes);
+    if (request.context.pixel) {
+        for (const auto mapping : request.context.pixel->targetExportMapping) mix(parts[17], mapping);
+        for (const auto packing : request.context.pixel->targetExportPacking) mix(parts[17], static_cast<std::uint64_t>(packing));
+        mix(parts[17], request.context.pixel->dualSourceBlend);
+        mix(parts[17], request.context.pixel->reversedBlend);
+        mix(parts[17], static_cast<std::uint64_t>(request.context.pixel->rasterPrimitive));
+        mix(parts[17], request.context.pixel->layerExported);
+        mix(parts[17], request.context.pixel->targetMerges.size());
+    }
     std::lock_guard lock(misses.mutex);
     const auto [found, inserted] = misses.last.try_emplace(codeAddress, parts);
     if (!inserted) {
@@ -371,7 +388,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         shape = inputs.templates->Find(key);
         const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture);
         if (shape == nullptr || stale) {
-            noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot);
+            noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot, invocation.Request());
             shape = invocation.BuildTemplate(*capture);
             inputs.templates->CountBuild(stale);
             inputs.templates->Store(key, shape);
