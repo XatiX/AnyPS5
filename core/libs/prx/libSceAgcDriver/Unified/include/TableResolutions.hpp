@@ -22,6 +22,13 @@ struct ResolutionCounts {
     std::uint64_t samplersChanged = 0;
     std::uint64_t changedTables = 0;
     std::uint64_t changedBase = 0;
+    std::uint64_t movedOnly = 0;
+    std::uint64_t movedWords = 0;
+    std::uint64_t movedMore = 0;
+    std::uint64_t movePatched = 0;
+    std::uint64_t moveMismatches = 0;
+    std::uint64_t wordsDiffering = 0;
+    std::uint64_t wordsCompared = 0;
     std::uint64_t changedSize = 0;
     std::uint64_t changedKeys = 0;
     std::uint64_t changedFlags = 0;

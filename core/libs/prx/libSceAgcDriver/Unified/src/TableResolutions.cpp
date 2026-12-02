@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
 #include <algorithm>
+#include <cstdlib>
 
 namespace AgcDriver::Unified::Tables {
 
@@ -29,15 +30,54 @@ bool sameValues(const ShaderRecompiler::SharedValues<T>& left, const ShaderRecom
     return std::equal(left.begin(), left.end(), right.begin());
 }
 
+std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> movedResolution(const ShaderRecompiler::ResolvedImageTables& previous, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    if (!snapshot.tables.nested.empty()) return nullptr;
+    for (const auto& column : snapshot.tables.tables) {
+        if (column.nested || column.pointerKeyed) return nullptr;
+    }
+    auto moved = std::make_shared<ShaderRecompiler::ResolvedImageTables>(previous);
+    for (std::uint32_t table = 0; table < snapshot.tables.tables.size(); ++table) {
+        const auto header = Abi::TableHeader(table);
+        if (header + Abi::TableBaseHigh >= moved->map.size()) return nullptr;
+        const auto base = snapshot.tables.tables[table].base;
+        moved->map[header + Abi::TableBaseLow] = static_cast<std::uint32_t>(base);
+        moved->map[header + Abi::TableBaseHigh] = static_cast<std::uint32_t>(base >> 32u);
+    }
+    return moved;
+}
+
+std::pair<std::uint64_t, std::uint64_t> differingWords(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after) {
+    std::uint64_t differing = 0;
+    std::uint64_t total = 0;
+    for (std::size_t index = 0; index < before.size() && index < after.size(); ++index) {
+        const auto& a = before[index].words;
+        const auto& b = after[index].words;
+        total += b.size();
+        if (a.Shares(b) || a.size() != b.size()) {
+            if (a.size() != b.size()) differing += b.size();
+            continue;
+        }
+        for (std::size_t word = 0; word < b.size(); ++word) {
+            if (!(a[word].dwords == b[word].dwords) || a[word].dwordCount != b[word].dwordCount) differing++;
+        }
+    }
+    return {differing, total};
+}
+
+bool sameResolution(const ShaderRecompiler::ResolvedImageTables& left, const ShaderRecompiler::ResolvedImageTables& right) {
+    return left.map == right.map && left.faults == right.faults && left.elements.size() == right.elements.size() && left.samplers.size() == right.samplers.size() && left.poison.size() == right.poison.size();
+}
+
 enum class Change { Tables, Base, Size, Keys, Flags, Pointers, Codes, Views, Words, Identities };
 
-Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after) {
+Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after, bool& moved) {
     if (before.size() != after.size()) return Change::Tables;
     auto worst = Change::Identities;
     for (std::size_t index = 0; index < before.size(); ++index) {
         const auto& a = before[index];
         const auto& b = after[index];
-        if (a.base != b.base) return Change::Base;
+        if (a.base != b.base) moved = true;
         if (a.size != b.size) worst = std::min(worst, Change::Size);
         else if (a.records != b.records || a.keys != b.keys) worst = std::min(worst, Change::Keys);
         else if (a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) worst = std::min(worst, Change::Flags);
@@ -115,8 +155,15 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
             }
         }
     }
+    std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> patched;
     if (known && !samplersOnly && latest != nullptr) {
-        const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latest->tables, snapshot.tables.tables), classifyColumns(latest->nested, snapshot.tables.nested));
+        bool moved = false;
+        const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latest->tables, snapshot.tables.tables, moved), classifyColumns(latest->nested, snapshot.tables.nested, moved));
+        if (moved) {
+            if (change == Change::Identities) counts.movedOnly++;
+            else if (change == Change::Words) counts.movedWords++;
+            else counts.movedMore++;
+        }
         switch (change) {
         case Change::Tables: counts.changedTables++; break;
         case Change::Base: counts.changedBase++; break;
@@ -129,8 +176,29 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
         case Change::Words: counts.changedWords++; break;
         case Change::Identities: counts.changedIdentities++; break;
         }
+        if (change == Change::Words) {
+            const auto [differing, total] = differingWords(latest->tables, snapshot.tables.tables);
+            counts.wordsDiffering += differing;
+            counts.wordsCompared += total;
+        }
+        static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
+        if (patchesMoves && moved && change == Change::Identities) patched = movedResolution(*latest->resolved, snapshot);
     }
-    auto resolved = resolve();
+    std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
+    if (patched != nullptr) {
+        static const bool verifiesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_VERIFY") != nullptr;
+        resolved = patched;
+        counts.movePatched++;
+        if (verifiesMoves) {
+            const auto full = resolve();
+            if (full != nullptr && !sameResolution(*full, *patched)) {
+                counts.moveMismatches++;
+                resolved = full;
+            }
+        }
+    } else {
+        resolved = resolve();
+    }
     if (resolved == nullptr) return resolved;
     if (samplersOnly) counts.samplersChanged++;
     else if (known) counts.changed++;
