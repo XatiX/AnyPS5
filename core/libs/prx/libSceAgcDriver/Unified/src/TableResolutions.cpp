@@ -66,7 +66,16 @@ std::pair<std::uint64_t, std::uint64_t> differingWords(const std::vector<ShaderR
 }
 
 bool sameResolution(const ShaderRecompiler::ResolvedImageTables& left, const ShaderRecompiler::ResolvedImageTables& right) {
-    return left.map == right.map && left.faults == right.faults && left.elements.size() == right.elements.size() && left.samplers.size() == right.samplers.size() && left.poison.size() == right.poison.size();
+    if (left.map != right.map || left.faults != right.faults || left.elements.size() != right.elements.size() || left.samplers.size() != right.samplers.size() || left.poison.size() != right.poison.size()) return false;
+    for (std::size_t index = 0; index < left.elements.size(); ++index) {
+        const auto& a = left.elements[index];
+        const auto& b = right.elements[index];
+        if (a.words != b.words || a.dimension != b.dimension || a.depthCompare != b.depthCompare || a.kind != b.kind || a.samplers != b.samplers || a.atomic != b.atomic || a.atomic64 != b.atomic64) return false;
+    }
+    for (std::size_t index = 0; index < left.samplers.size(); ++index) {
+        if (left.samplers[index].words != right.samplers[index].words || left.samplers[index].compare != right.samplers[index].compare || left.samplers[index].point != right.samplers[index].point) return false;
+    }
+    return true;
 }
 
 enum class Change { Tables, Base, Size, Keys, Flags, Pointers, Codes, Views, Words, Identities };
@@ -182,11 +191,21 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
             counts.wordsCompared += total;
         }
         static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
-        if (patchesMoves && moved && change == Change::Identities) patched = movedResolution(*latest->resolved, snapshot);
+        static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH") != nullptr;
+        if (patchesWords && (change == Change::Words || change == Change::Identities)) {
+            const char* refusal = "";
+            patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latest->tables, *latest->resolved, refusal);
+            if (patched == nullptr) {
+                counts.patchRefused++;
+                counts.refusals[refusal]++;
+            }
+        } else if (patchesMoves && moved && change == Change::Identities) {
+            patched = movedResolution(*latest->resolved, snapshot);
+        }
     }
     std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
     if (patched != nullptr) {
-        static const bool verifiesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_VERIFY") != nullptr;
+        static const bool verifiesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_VERIFY") != nullptr || std::getenv("APS5_RECODE_TABLE_PATCH_VERIFY") != nullptr;
         resolved = patched;
         counts.movePatched++;
         if (verifiesMoves) {

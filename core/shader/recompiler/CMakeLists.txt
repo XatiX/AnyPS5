@@ -274,6 +274,7 @@ function(add_shader_recompiler target runtimeTarget)
             ImageBindingResourceClass
             ResourceMaterializer::RuntimeImageMode
             ResourceMaterializer::ResolveImageTablesShared
+            ResourceMaterializer::PatchImageTables
             ResourceMaterializer::TableReuse
             RefillTemplate
             TemplateWordsDifference

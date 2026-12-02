@@ -2432,6 +2432,194 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     return resolved;
 }
 
+std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const std::vector<ImageTableColumnSnapshot>& previousTables, const ResolvedImageTables& previous, const char*& refusal) {
+    namespace Abi = ImageTableAbi;
+    const auto& tables = snapshot.tables.tables;
+    if (!snapshot.tables.nested.empty()) {
+        refusal = "nested tables";
+        return nullptr;
+    }
+    if (tables.size() != previousTables.size()) {
+        refusal = "table count";
+        return nullptr;
+    }
+    const auto count = static_cast<std::uint32_t>(tables.size());
+    std::vector<std::uint32_t> users(count, 0u);
+    std::vector<std::uint32_t> imageOf(count, NoTable);
+    std::vector<bool> samplerTable(count, false);
+    for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+        const auto table = info.images[resource].table;
+        if (table == NoTable) continue;
+        if (table >= count) {
+            refusal = "table index";
+            return nullptr;
+        }
+        users[table]++;
+        imageOf[table] = resource;
+    }
+    for (const auto& sampler : info.samplers) {
+        if (sampler.table == NoTable) continue;
+        if (sampler.table >= count) {
+            refusal = "table index";
+            return nullptr;
+        }
+        users[sampler.table]++;
+        samplerTable[sampler.table] = true;
+    }
+    auto out = std::make_shared<ResolvedImageTables>(previous);
+    for (std::uint32_t table = 0; table < count; table++) {
+        const auto& before = previousTables[table];
+        const auto& after = tables[table];
+        if (before.size != after.size || before.records != after.records || before.keys != after.keys || before.fault != after.fault || before.outside != after.outside || before.nested != after.nested || before.pointerKeyed != after.pointerKeyed || after.nested || after.pointerKeyed) {
+            refusal = "table header";
+            return nullptr;
+        }
+        if (!(before.codes.Shares(after.codes) || std::ranges::equal(before.codes.Span(), after.codes.Span()))) {
+            refusal = "codes";
+            return nullptr;
+        }
+        if (!before.resourceViews.empty() || !after.resourceViews.empty()) {
+            refusal = "resource views";
+            return nullptr;
+        }
+        const auto header = Abi::TableHeader(table);
+        if (header + Abi::TableWords > out->map.size()) {
+            refusal = "map shape";
+            return nullptr;
+        }
+        out->map[header + Abi::TableBaseLow] = static_cast<std::uint32_t>(after.base);
+        out->map[header + Abi::TableBaseHigh] = static_cast<std::uint32_t>(after.base >> 32u);
+    }
+    std::vector<std::uint32_t> elementUses;
+    const auto countElementUses = [&]() -> bool {
+        elementUses.assign(out->elements.size(), 0u);
+        for (std::uint32_t table = 0; table < count; table++) {
+            if (users[table] == 0u || samplerTable[table]) continue;
+            if (users[table] != 1u) return false;
+            const auto header = Abi::TableHeader(table);
+            if (out->map[header + Abi::TableFault] != 0u) continue;
+            const auto mapStart = out->map[header + Abi::TableMapStart];
+            std::vector<bool> seen(out->map.size(), false);
+            for (std::uint32_t key = 0; key < tables[table].keys; key++) {
+                const auto offset = out->map.at(mapStart + key);
+                if (offset == Abi::NullCode || (offset & Abi::PoisonFlag) != 0u) continue;
+                if (offset >= seen.size()) return false;
+                if (seen[offset]) continue;
+                seen[offset] = true;
+                const auto flags = out->map.at(offset + Abi::ImageRecordFlags);
+                if ((flags & Abi::PoisonFlag) != 0u) continue;
+                const auto element = out->map.at(offset + Abi::ImageRecordElement);
+                if (element >= elementUses.size()) return false;
+                elementUses[element]++;
+            }
+        }
+        return true;
+    };
+    bool usesCounted = false;
+    std::vector<std::uint64_t> directSamplers(info.images.size(), 0u);
+    for (const auto& pair : info.sampledPairs) {
+        if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
+    }
+    const auto reducingSampler = reducingSamplers(info, snapshot);
+    for (std::uint32_t table = 0; table < count; table++) {
+        const auto& before = previousTables[table];
+        const auto& after = tables[table];
+        if (before.words.Shares(after.words) || std::ranges::equal(before.words.Span(), after.words.Span())) continue;
+        if (users[table] == 0u) continue;
+        if (samplerTable[table] || users[table] != 1u) {
+            refusal = samplerTable[table] ? "sampler table" : "shared table";
+            return nullptr;
+        }
+        if (before.words.size() != after.words.size()) {
+            refusal = "word count";
+            return nullptr;
+        }
+        const auto header = Abi::TableHeader(table);
+        if (out->map[header + Abi::TableFault] != 0u) {
+            refusal = "faulted table";
+            return nullptr;
+        }
+        const auto resource = imageOf[table];
+        const auto& image = info.images[resource];
+        const auto& modes = info.runtimeImageModes.at(resource);
+        const auto mapStart = out->map[header + Abi::TableMapStart];
+        std::vector<std::uint32_t> firstKey(after.words.size(), ~0u);
+        for (std::uint32_t key = 0; key < after.keys; key++) {
+            const auto code = after.codes[key];
+            if ((code & Abi::PoisonFlag) == 0u && code < firstKey.size() && firstKey[code] == ~0u) firstKey[code] = key;
+        }
+        for (std::uint32_t code = 0; code < after.words.size(); code++) {
+            if (before.words[code] == after.words[code] || firstKey[code] == ~0u) continue;
+            const auto offset = out->map.at(mapStart + firstKey[code]);
+            if (offset == Abi::NullCode || (offset & Abi::PoisonFlag) != 0u || (out->map.at(offset + Abi::ImageRecordFlags) & Abi::PoisonFlag) != 0u) {
+                refusal = "null or poisoned record";
+                return nullptr;
+            }
+            const auto words = gcnTableImageWords(after.words[code]);
+            if ((words.availableDwordMask & (1u << 3u)) == 0u || nullImageDescriptor(image, words)) {
+                refusal = "new value null or outside";
+                return nullptr;
+            }
+            const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
+            if ((decoded & DecodeFailed) != 0u) {
+                refusal = "new value poisoned";
+                return nullptr;
+            }
+            const auto& mode = modes.at(decoded);
+            if (mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray || (requiresPointSampler(mode) && reducingSampler[resource])) {
+                refusal = "new value poisoned";
+                return nullptr;
+            }
+            auto element = words.dwords;
+            if (image.packed && image.resourceClass == ImageResourceClass::Storage) {
+                auto viewFormat = mode.packedFormat;
+                switch (viewFormat) {
+                    case IrBufferFormat::Format16SInt: viewFormat = IrBufferFormat::Format16UInt; break;
+                    case IrBufferFormat::Format8_8SInt: viewFormat = IrBufferFormat::Format8_8UInt; break;
+                    case IrBufferFormat::Format16_16SInt: viewFormat = IrBufferFormat::Format16_16UInt; break;
+                    case IrBufferFormat::Format32SInt: viewFormat = IrBufferFormat::Format32UInt; break;
+                    case IrBufferFormat::Format32_32SInt: viewFormat = IrBufferFormat::Format32_32UInt; break;
+                    case IrBufferFormat::Format32_32_32_32SInt: viewFormat = IrBufferFormat::Format32_32_32_32UInt; break;
+                    default: break;
+                }
+                element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
+            }
+            if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+            const auto kind = DescriptorBindingForImage(mode);
+            const auto current = out->map.at(offset + Abi::ImageRecordElement);
+            if (current >= out->elements.size()) {
+                refusal = "map shape";
+                return nullptr;
+            }
+            const auto existing = std::ranges::find_if(out->elements, [&](const ImageTableElement& entry) {
+                return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
+            });
+            if (existing != out->elements.end()) {
+                if (static_cast<std::uint32_t>(existing - out->elements.begin()) != current) {
+                    refusal = "value already present";
+                    return nullptr;
+                }
+            } else {
+                if (!usesCounted) {
+                    if (!countElementUses()) {
+                        refusal = "shared table";
+                        return nullptr;
+                    }
+                    usesCounted = true;
+                }
+                if (elementUses[current] != 1u) {
+                    refusal = "element shared";
+                    return nullptr;
+                }
+                out->elements[current] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
+            }
+            out->map[offset + Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
+            out->map[offset + Abi::ImageRecordDword3] = words.dwords[3];
+        }
+    }
+    return out;
+}
+
 std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageResource& image) {
     if (image.targetMerge) return {image};
     const bool table = image.table != NoTable;

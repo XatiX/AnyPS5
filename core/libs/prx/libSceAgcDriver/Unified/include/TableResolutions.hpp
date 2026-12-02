@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +31,8 @@ struct ResolutionCounts {
     std::uint64_t moveMismatches = 0;
     std::uint64_t wordsDiffering = 0;
     std::uint64_t wordsCompared = 0;
+    std::uint64_t patchRefused = 0;
+    std::map<std::string, std::uint64_t> refusals;
     std::uint64_t changedSize = 0;
     std::uint64_t changedKeys = 0;
     std::uint64_t changedFlags = 0;
