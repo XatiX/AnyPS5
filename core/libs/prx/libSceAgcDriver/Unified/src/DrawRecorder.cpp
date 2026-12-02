@@ -2470,7 +2470,7 @@ public:
                 if (record->retired || table->ChangedSinceWrite(*record)) continue;
                 std::string reason;
                 if (!surfaceDetiler->WriteBack(recorder, record, reason)) continue;
-                noteWrittenBack(recorder, record->key.address, record->key.bytes);
+                noteWrittenBack(recorder, record->key.address, record->key.bytes, false, "flush write-backs");
                 table->MarkWrittenBack(*record);
                 ++written;
             }
@@ -2481,7 +2481,7 @@ public:
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> planes;
                 std::string reason;
                 if (!surfaceDetiler->WriteBackDepth(recorder, record, planes, reason)) continue;
-                for (const auto& [begin, size] : planes) noteWrittenBack(recorder, begin, size);
+                for (const auto& [begin, size] : planes) noteWrittenBack(recorder, begin, size, false, "depth flush write-backs");
                 ++written;
             }
         }
@@ -5061,7 +5061,7 @@ private:
         const auto commands = recorder.Commands();
         context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, buffer, target.htileAddress - span.origin, bytes, Images::ExpandedHtileWord(target.htileStencil));
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-        noteWrittenBack(recorder, target.htileAddress, bytes);
+        noteWrittenBack(recorder, target.htileAddress, bytes, false, "HTILE write-backs");
         record->SetHtileSaysCleared(false);
         totals.depthHtileExpanded++;
     }
@@ -5077,7 +5077,7 @@ private:
                 reason = "writing back the superseded record: " + reason;
                 break;
             }
-            for (const auto& [begin, size] : written) noteWrittenBack(recorder, begin, size);
+            for (const auto& [begin, size] : written) noteWrittenBack(recorder, begin, size, false, "depth write-backs for readers");
         }
         if (reason.empty() && surfaceDetiler->SeedDepth(recorder, record, reason)) {
             if (totals.depthSupersedeSeeds++ == 0u) std::fprintf(stderr, "[recode-depth] first record seeded from the record it superseded: 0x%llx from %zu records\n", static_cast<unsigned long long>(record->Key().address), predecessors.size());
@@ -5167,7 +5167,7 @@ private:
                 continue;
             }
             if (totals.depthWriteBacks++ == 0u) std::fprintf(stderr, "[recode-depth] first depth write-back: record 0x%llx %ux%u format %d pipe-bank xor %u, %zu planes\n", static_cast<unsigned long long>(record->Key().address), record->Key().width, record->Key().height, static_cast<int>(record->Key().format), record->PipeBankXor(), written.size());
-            for (const auto& [begin, size] : written) noteWrittenBack(*context.recorder, begin, size);
+            for (const auto& [begin, size] : written) noteWrittenBack(*context.recorder, begin, size, false, "depth write-backs for writers");
         }
     }
 
@@ -5205,7 +5205,7 @@ private:
         drainSurfaces(context, *context.recorder);
         std::string reason;
         const bool applied = metadataClears->Apply(*context.recorder, record->key.address, *vulkan, reason);
-        for (const auto& [begin, size] : metadataClears->TakeExpanded()) noteWrittenBack(*context.recorder, begin, size);
+        for (const auto& [begin, size] : metadataClears->TakeExpanded()) noteWrittenBack(*context.recorder, begin, size, false, "metadata expansions");
         if (applied || !reason.empty()) context.recorder->Keep(record);
         if (applied) {
             markRecordWritten(*context.recorder, *table, *record);
@@ -5247,7 +5247,7 @@ private:
                     continue;
                 }
                 const auto writtenAt = record->stamp;
-                noteWrittenBack(*context.recorder, record->key.address, record->key.bytes);
+                noteWrittenBack(*context.recorder, record->key.address, record->key.bytes, false, "reader write-backs");
                 restampAfterWriteBack(*table, record, writtenAt, true);
                 table->MarkWrittenBack(*record);
                 totals.readerWriteBacks++;
@@ -6291,7 +6291,7 @@ private:
                 if (Downgrades::Watching()) Downgrades::WatchTouch(("a GPU-written record retired unwritten at a hand-over, " + reason).c_str(), record->key.address, record->key.bytes);
             } else {
                 const auto writtenAt = record->stamp;
-                noteWrittenBack(*context.recorder, record->key.address, record->key.bytes, writesBackAnyway);
+                noteWrittenBack(*context.recorder, record->key.address, record->key.bytes, writesBackAnyway, "hand-over write-backs");
                 restampAfterWriteBack(table, record, writtenAt, false);
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
@@ -6312,7 +6312,7 @@ private:
             std::string reason;
             if (!surfaceDetiler->WriteBack(*context.recorder, other, reason)) continue;
             const auto writtenAt = other->stamp;
-            noteWrittenBack(*context.recorder, other->key.address, other->key.bytes);
+            noteWrittenBack(*context.recorder, other->key.address, other->key.bytes, false, "older-first write-backs");
             restampAfterWriteBack(table, other, writtenAt, true);
             table.MarkWrittenBack(*other);
             totals.olderWrittenBackFirst++;
@@ -6333,7 +6333,7 @@ private:
         }
     }
 
-    void noteWrittenBack(Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool beneathLive = false) {
+    void noteWrittenBack(Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, bool beneathLive = false, const char* source = "record write-backs") {
         if (!Mirror::WritesEnabled()) return;
         if (notesRecordRanges()) {
             UploadClash::NoteTracked(address, bytes);
@@ -6343,7 +6343,7 @@ private:
         Downgrades::WatchTouch(beneathLive ? "a record written back beneath a live newer record" : "a record written back", address, bytes);
         if (beneathLive) return;
         const std::array written{std::pair{address, address + bytes}};
-        Events::NoteRanges(written, 0, "record write-backs");
+        Events::NoteRanges(written, 0, source);
     }
 
     static std::string& lastRefusedImage() {
