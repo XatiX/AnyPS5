@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include <algorithm>
@@ -15,6 +16,8 @@ namespace AgcDriver::Unified::Images {
 
 ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {
     if (Graphics::MemoryAccounting::Enabled()) accountingContext = std::make_shared<const Graphics::Context>(context);
+    if (std::getenv("APS5_RECODE_POOL_NO_BUFFER_RECLAIM") == nullptr) buffers = context.bufferPool;
+    if (buffers != nullptr && std::getenv("APS5_RECODE_POOL_NO_PRESSURE_RELIEF") == nullptr) budgetContext = std::make_shared<const Graphics::Context>(context);
     if (const char* value = std::getenv("APS5_RECODE_POOL_BLOCK_MB"); value != nullptr) {
         const auto megabytes = std::strtoull(value, nullptr, 10);
         if (megabytes >= 16u && megabytes <= 256u) blockBytes = static_cast<VkDeviceSize>(megabytes) << 20u;
@@ -72,6 +75,14 @@ void ImagePool::account(VkDeviceMemory memory, const VkMemoryAllocateInfo& alloc
     Graphics::MemoryAccounting::Record(device, memory, allocation, accountingContext->memory, category);
 }
 
+bool ImagePool::reclaimIdle(VkDeviceSize bytes) {
+    if (buffers == nullptr) return false;
+    const auto reclaimed = buffers->ReclaimIdleDevice(std::max<VkDeviceSize>(bytes, VkDeviceSize{256} << 20u), std::chrono::steady_clock::now());
+    if (reclaimed == 0u) return false;
+    counts.bufferBytesReclaimed += reclaimed;
+    return true;
+}
+
 void ImagePool::reportMemory() {
     if (accountingContext == nullptr || accountingContext->memoryProperties2 == nullptr) return;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -81,9 +92,33 @@ void ImagePool::reportMemory() {
     Graphics::MemoryAccounting::Report(*accountingContext, reported, Graphics::StorageTextureBudgetSnapshot{});
 }
 
+void ImagePool::relieve(std::uint32_t memoryType) {
+    if (budgetContext == nullptr || budgetContext->memoryProperties2 == nullptr || memoryType >= budgetContext->memory.memoryTypeCount) return;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(mutex);
+        if (now - lastRelief < std::chrono::seconds(2)) return;
+        lastRelief = now;
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    properties.pNext = &reported;
+    budgetContext->memoryProperties2(budgetContext->physical, &properties);
+    const auto heap = budgetContext->memory.memoryTypes[memoryType].heapIndex;
+    const auto budget = reported.heapBudget[heap];
+    const auto usage = reported.heapUsage[heap];
+    if (budget == 0u || usage / 100u * 100u < budget / 100u * 92u) return;
+    const auto target = budget / 100u * 85u;
+    const auto reclaimed = usage > target ? buffers->ReclaimIdleDevice(usage - target, now) : VkDeviceSize{0};
+    std::lock_guard lock(mutex);
+    counts.pressureReliefs++;
+    counts.bufferBytesReclaimed += reclaimed;
+}
+
 VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out, VkDeviceSize pooledLimit) {
     out = {};
     reportMemory();
+    relieve(memoryType);
     const auto alignment = std::max<VkDeviceSize>(requirements.alignment, 1u);
     if (requirements.size > std::min(pooledLimit, blockBytes)) {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -93,8 +128,9 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             std::unique_lock lock(mutex);
             const auto released = releaseSpares();
+            const bool reclaimed = reclaimIdle(requirements.size);
             lock.unlock();
-            if (released != 0u) result = allocateMemory(device, &allocation, nullptr, &out.memory);
+            if (released != 0u || reclaimed) result = allocateMemory(device, &allocation, nullptr, &out.memory);
         }
         if (result != VK_SUCCESS) return result;
         account(out.memory, allocation, "recode dedicated image");
@@ -132,7 +168,10 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     allocation.allocationSize = blockBytes;
     allocation.memoryTypeIndex = memoryType;
     auto result = allocateMemory(device, &allocation, nullptr, &block->memory);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && releaseSpares() != 0u) result = allocateMemory(device, &allocation, nullptr, &block->memory);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        const auto released = releaseSpares();
+        if (released != 0u || reclaimIdle(blockBytes)) result = allocateMemory(device, &allocation, nullptr, &block->memory);
+    }
     if (result != VK_SUCCESS) return result;
     account(block->memory, allocation, "recode image pool block");
     block->memoryType = memoryType;
@@ -303,6 +342,8 @@ PoolCounts TotalPoolCounts() {
         total.blocksAllocated += counts.blocksAllocated;
         total.dedicatedAllocated += counts.dedicatedAllocated;
         total.sparesReleased += counts.sparesReleased;
+        total.bufferBytesReclaimed += counts.bufferBytesReclaimed;
+        total.pressureReliefs += counts.pressureReliefs;
     }
     return total;
 }
