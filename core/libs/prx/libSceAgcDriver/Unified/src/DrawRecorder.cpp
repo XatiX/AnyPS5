@@ -1645,7 +1645,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
         return false;
     }
     const auto& state = *draw.state;
-    static const bool recordsTessellation = std::getenv("APS5_RECODE_TESSELLATION") != nullptr;
+    static const bool recordsTessellation = std::getenv("APS5_RECODE_NO_TESSELLATION") == nullptr;
     if ((state.stages.tessellation && (!recordsTessellation || state.stages.tessellationGeometry || state.stages.mesh)) || state.tessellationCapture != nullptr) {
         reason = state.stages.tessellationGeometry || state.tessellationCapture != nullptr ? "tessellation with geometry" : "tessellation";
         return false;

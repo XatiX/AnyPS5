@@ -496,7 +496,7 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
         }
     }
     const bool meshOnly = state.stages.mesh && !state.stages.tessellation && !state.stages.tessellationGeometry && inputs.context.meshShader;
-    static const bool recordsTessellation = std::getenv("APS5_RECODE_TESSELLATION") != nullptr;
+    static const bool recordsTessellation = std::getenv("APS5_RECODE_NO_TESSELLATION") == nullptr;
     const bool tessellationOnly = recordsTessellation && state.stages.tessellation && !state.stages.tessellationGeometry && !state.stages.mesh && inputs.context.tessellationShader;
     if (static std::atomic<std::uint32_t> lines{0}; (state.stages.mesh || state.stages.tessellation) && Downgrades::Active() && lines.fetch_add(1, std::memory_order_relaxed) < 4u) std::fprintf(stderr, "[recode-mesh] decoded: mesh %d tessellation %d with geometry %d, device mesh %d, path %d, roles %zu\n", state.stages.mesh ? 1 : 0, state.stages.tessellation ? 1 : 0, state.stages.tessellationGeometry ? 1 : 0, inputs.context.meshShader ? 1 : 0, static_cast<int>(state.stages.path), decode.roles.size());
     if (!meshOnly && !tessellationOnly && (state.stages.mesh || state.stages.tessellation || state.stages.tessellationGeometry)) {
