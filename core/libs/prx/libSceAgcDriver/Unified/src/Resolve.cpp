@@ -35,6 +35,7 @@
 #include <exception>
 #include <iterator>
 #include <limits>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -352,6 +353,61 @@ void waitCapturedWriters(std::uint32_t queue) {
     }
 }
 
+struct CatchUp {
+    std::mutex mutex;
+    std::map<std::uint32_t, std::pair<std::uint64_t, std::uint32_t>> lastPushed;
+    std::atomic<std::uint64_t> waits{0}, timeouts{0};
+};
+
+CatchUp& catchUp() {
+    static auto& state = *new CatchUp();
+    return state;
+}
+
+bool resolvesAfterRecord(std::uint32_t queue) {
+    static const std::vector<std::uint32_t> queues = [] {
+        std::vector<std::uint32_t> parsed;
+        const char* text = std::getenv("APS5_RECODE_RESOLVE_AFTER_RECORD");
+        if (text == nullptr || !Loop::OwnsLoop()) return parsed;
+        if (std::strcmp(text, "all") == 0) {
+            parsed.push_back(~0u);
+            return parsed;
+        }
+        while (*text != 0) {
+            char* end = nullptr;
+            const auto value = std::strtoul(text, &end, 16);
+            if (end == text) break;
+            parsed.push_back(static_cast<std::uint32_t>(value));
+            text = *end == ',' ? end + 1 : end;
+        }
+        return parsed;
+    }();
+    return std::ranges::any_of(queues, [&](std::uint32_t listed) { return listed == ~0u || listed == queue; });
+}
+
+void notePushed(const Operation& operation) {
+    if (!resolvesAfterRecord(operation.queue)) return;
+    auto& state = catchUp();
+    std::lock_guard lock(state.mutex);
+    state.lastPushed[operation.queue] = {operation.submission, operation.packetOffset};
+}
+
+void awaitOwnRecord(std::uint32_t queue) {
+    if (!resolvesAfterRecord(queue)) return;
+    auto& state = catchUp();
+    std::pair<std::uint64_t, std::uint32_t> last;
+    {
+        std::lock_guard lock(state.mutex);
+        const auto found = state.lastPushed.find(queue);
+        if (found == state.lastPushed.end()) return;
+        last = found->second;
+    }
+    if (Loop::Passed(queue, last.first, last.second)) return;
+    state.waits.fetch_add(1, std::memory_order_relaxed);
+    if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
+    if (state.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-resolve-after-record] queue 0x%x waited 2 s for submission %llu offset %u to be recorded\n", queue, static_cast<unsigned long long>(last.first), last.second);
+}
+
 class Resolver {
 public:
     void Attach(const std::shared_ptr<VulkanDevice>& device) {
@@ -450,6 +506,7 @@ public:
             std::shared_ptr<const ResolvedDraw> dispatch;
             std::shared_ptr<VulkanDevice> device;
             const Graphics::Context* bound = nullptr;
+            awaitOwnRecord(operation.queue);
             waitCapturedWriters(operation.queue);
             {
                 std::lock_guard lock(mutex);
@@ -463,17 +520,22 @@ public:
             if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
             if (Loop::OwnsLoop()) {
                 Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(dispatch), state));
+                notePushed(operation);
                 return;
             }
             dispatchHandoff.Offer(operation.queue, operation.submission, operation.packetOffset, std::move(dispatch));
             return;
         }
         if (!IsDraw(operation.kind)) {
-            if (Loop::OwnsLoop()) Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
+            if (Loop::OwnsLoop()) {
+                Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
+                notePushed(operation);
+            }
             return;
         }
         std::shared_ptr<const ResolvedDraw> draw;
         if (operation.resolved) {
+            awaitOwnRecord(operation.queue);
             waitCapturedWriters(operation.queue);
             std::lock_guard lock(mutex);
             resolvingQueue = operation.queue;
@@ -483,6 +545,7 @@ public:
         noteWriters(operation, draw.get());
         if (Loop::OwnsLoop()) {
             Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(draw), state));
+            notePushed(operation);
             return;
         }
         handoff.Offer(operation.queue, operation.submission, operation.packetOffset, std::move(draw));

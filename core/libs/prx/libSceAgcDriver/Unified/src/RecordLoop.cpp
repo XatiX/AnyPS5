@@ -1150,6 +1150,12 @@ private:
         const auto context = device.graphicsContext();
         if (opcode == 0x37u || opcode == 0x49u) {
             if (const auto label = Pm4::DecodeLabelWrite(item.words)) {
+                if (Record::CapturesLoopEvents()) {
+                    std::uint64_t value = 0;
+                    const auto bytes = label->Bytes();
+                    std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+                    captureLoopEvent("label store", item.operation, label->address, value, 's');
+                }
                 storeBytes(context, label->address, label->Bytes());
                 submitSoon(*context.recorder);
             }
@@ -1251,7 +1257,10 @@ private:
         stage("waiting on memory");
         const auto started = std::chrono::steady_clock::now();
         if (parkable) {
-            if (!probeWait(operation, started)) parkNext = true;
+            if (!probeWait(operation, started)) {
+                parkNext = true;
+                captureLoopEvent("wait blocked", operation, operation.address, 0u, '-');
+            }
             return;
         }
         auto warned = started;
@@ -1303,7 +1312,15 @@ private:
         return false;
     }
 
+    void captureLoopEvent(const char* what, const Operation& operation, std::uint64_t address, std::uint64_t value, char source) const {
+        if (!Record::CapturesLoopEvents()) return;
+        char line[256];
+        std::snprintf(line, sizeof(line), "q%u submission %llu offset %u %s 0x%llx function %u ref 0x%llx mask 0x%llx value 0x%llx from %c", queue, static_cast<unsigned long long>(operation.submission), static_cast<unsigned>(operation.packetOffset), what, static_cast<unsigned long long>(address), static_cast<unsigned>(operation.function), static_cast<unsigned long long>(operation.value), static_cast<unsigned long long>(operation.mask), static_cast<unsigned long long>(value), source);
+        Record::NoteCaptureEvent(line);
+    }
+
     void noteWait(const auto& operation, char source, std::uint64_t guest, std::chrono::steady_clock::time_point started) const {
+        captureLoopEvent("wait passed", operation, operation.address, guest, source);
         static const bool noted = std::getenv("APS5_RECODE_HANG_PROGRAMS") != nullptr;
         if (!noted) return;
         static const auto origin = std::chrono::steady_clock::now();

@@ -41,14 +41,24 @@ using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
 void traceDescriptorBases(std::uint64_t address, std::size_t bytes) {
-    static const std::pair<std::uint64_t, std::uint64_t> window = [] {
+    struct Filter {
+        std::uint64_t low = 0;
+        std::uint64_t high = 0;
+        std::uint32_t format = 7;
+        std::uint32_t tile = 4;
+    };
+    static const Filter filter = [] {
+        Filter parsed;
         const char* value = std::getenv("APS5_RECODE_TRACE_TSHARP_SHAPE");
-        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        if (value == nullptr) return parsed;
         char* end = nullptr;
-        const auto low = std::strtoull(value, &end, 16);
-        const auto high = end != nullptr && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : 0ull;
-        return std::pair<std::uint64_t, std::uint64_t>{low, high};
+        parsed.low = std::strtoull(value, &end, 16);
+        if (end != nullptr && *end == '-') parsed.high = std::strtoull(end + 1, &end, 16);
+        if (end != nullptr && *end == ':') parsed.format = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
+        if (end != nullptr && *end == ':') parsed.tile = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
+        return parsed;
     }();
+    const std::pair<std::uint64_t, std::uint64_t> window{filter.low, filter.high};
     if (window.second <= window.first || address >= window.second || address + bytes <= window.first) return;
     const auto begin = std::max(address, window.first);
     const auto end = std::min<std::uint64_t>(address + bytes, window.second);
@@ -68,7 +78,7 @@ void traceDescriptorBases(std::uint64_t address, std::size_t bytes) {
         std::memcpy(words.data(), data.data() + offset, sizeof(words));
         if (((words[1] >> 30u) | ((words[2] & 0xfffu) << 2u)) != 1023u || ((words[2] >> 14u) & 0x3fffu) != 1023u) continue;
         const auto decoded = Graphics::TryDecodeTextureResource(words);
-        if (decoded.rejection != nullptr || decoded.resource.format != 7u || static_cast<std::uint32_t>(decoded.resource.tileMode) != 4u) continue;
+        if (decoded.rejection != nullptr || decoded.resource.format != filter.format || static_cast<std::uint32_t>(decoded.resource.tileMode) != filter.tile) continue;
         const auto slot = begin + offset;
         std::lock_guard lock(mutex);
         if (printed >= 40000u || (last.size() >= 64u && !last.contains(slot))) continue;

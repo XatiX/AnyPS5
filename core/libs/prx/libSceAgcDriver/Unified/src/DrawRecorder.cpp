@@ -639,6 +639,7 @@ struct Totals {
     std::uint64_t knownWriteNotesSkipped = 0;
     std::uint64_t readShapesKept = 0;
     std::uint64_t readShapesRetiredOnWrite = 0;
+    std::uint64_t readSizesKeptOverWrites = 0;
     std::uint64_t sameBackingSeveral = 0;
     std::uint64_t newerOverlapping = 0;
     std::uint64_t wideWritesKept = 0;
@@ -1209,6 +1210,22 @@ const FrameCapture& frameCapture() {
         return parsed;
     }();
     return capture;
+}
+
+struct CaptureEvents {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+};
+
+CaptureEvents& captureEvents() {
+    static CaptureEvents events;
+    return events;
+}
+
+std::vector<std::string> takeCaptureEvents() {
+    auto& events = captureEvents();
+    std::lock_guard lock(events.mutex);
+    return std::exchange(events.lines, {});
 }
 
 const std::string& targetTraceList() {
@@ -2413,7 +2430,7 @@ public:
             for (const auto& [kind, count] : totals.foreignOverlaps) line += " " + kind + " " + std::to_string(count) + ",";
             line.pop_back();
         }
-        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write)" + "; wide buffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
+        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
         line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
         {
@@ -3424,10 +3441,12 @@ private:
         context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, arguments, groupReads->Handle(), 1, &region);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         recorder.Keep(groupReads);
-        recorder.OnComplete([buffer = groupReads, slot, codeAddress] {
+        const auto capturedOp = captureManifest != nullptr && captureOp < frameCapture().ops ? static_cast<std::int64_t>(captureOp) : std::int64_t{-1};
+        recorder.OnComplete([buffer = groupReads, slot, codeAddress, capturedOp] {
             std::uint32_t counts[3] = {};
             std::memcpy(counts, buffer->Bytes().data() + slot * SlotBytes, sizeof(counts));
             Downgrades::NoteGroups(codeAddress, static_cast<std::uint64_t>(counts[0]) * counts[1] * counts[2]);
+            if (capturedOp >= 0) NoteCaptureEvent("indirect groups of op " + std::to_string(capturedOp) + " program " + std::to_string(Downgrades::ProgramHash(codeAddress)) + ": " + std::to_string(counts[0]) + "x" + std::to_string(counts[1]) + "x" + std::to_string(counts[2]));
         });
     }
 
@@ -4659,6 +4678,7 @@ private:
     void captureOpEnd(const Context& context, Graphics::Recorder& recorder, const char* kind, const Resolve::ResolvedDraw& draw, std::uint64_t program, const std::array<std::uint32_t, 3>& groups) {
         auto depth = std::move(captureDrawDepth);
         captureDrawDepth.reset();
+        const auto events = takeCaptureEvents();
         const auto& capture = frameCapture();
         if (!captureArmed && !capture.from.empty() && std::chrono::steady_clock::now() - censusClock >= std::chrono::seconds(capture.seconds) && Downgrades::ListedHash(capture.from, program)) {
             captureArmed = true;
@@ -4667,6 +4687,7 @@ private:
         if (!capturing()) return;
         captureDepthRun(context, recorder, depth);
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - captureStart).count();
+        for (const auto& event : events) std::fprintf(captureManifest, "loop before op %u %s\n", captureOp, event.c_str());
         std::fprintf(captureManifest, "op %u %s program %016llx stages %zu queue %u submission %llu at %.3f ms groups %ux%ux%u depth 0x%llx uses %zu:", captureOp, kind, static_cast<unsigned long long>(program), draw.stages.size(), static_cast<unsigned>(draw.operation.queue), static_cast<unsigned long long>(draw.operation.submission), static_cast<double>(elapsed) / 1000.0, groups[0], groups[1], groups[2], depth != nullptr ? static_cast<unsigned long long>(depth->Key().address) : 0ull, draw.uses.size());
         for (std::size_t index = 0; index < draw.uses.size() && index < 48u; ++index) std::fprintf(captureManifest, " %s0x%llx+0x%llx", draw.uses[index].write ? "w" : "r", static_cast<unsigned long long>(draw.uses[index].address), static_cast<unsigned long long>(draw.uses[index].size));
         std::fputc('\n', captureManifest);
@@ -6427,6 +6448,10 @@ private:
                 totals.readShapesKept++;
                 continue;
             }
+            if (replaced == nullptr && keepsWrittenSizesForReads() && record->gpuNewer && record->key.width != key.width && record->key.height != key.height) {
+                totals.readSizesKeptOverWrites++;
+                continue;
+            }
             if (replaced == nullptr && record->gpuNewer && overlapsDrawTargets(*record)) {
                 totals.targetsKeptForReads++;
                 continue;
@@ -6464,6 +6489,11 @@ private:
             const auto& use = work.uses[index];
             if (use.size != 0u) drawTargets.emplace_back(use.address, use.address + use.size);
         }
+    }
+
+    static bool keepsWrittenSizesForReads() {
+        static const bool keeps = std::getenv("APS5_RECODE_READS_KEEP_WRITTEN_SIZES") != nullptr;
+        return keeps;
     }
 
     static bool keepsReadShapes() {
@@ -7025,6 +7055,16 @@ bool LandingsPending() {
 
 bool RecordsHtileClears() {
     return Images::DepthRecordsOn() && Images::HtileClearsOn();
+}
+
+bool CapturesLoopEvents() {
+    return frameCapture().ops != 0u;
+}
+
+void NoteCaptureEvent(std::string line) {
+    auto& events = captureEvents();
+    std::lock_guard lock(events.mutex);
+    if (events.lines.size() < 65536u) events.lines.push_back(std::move(line));
 }
 
 void runLanding(const std::function<void()>& landing) {

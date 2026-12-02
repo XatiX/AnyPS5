@@ -58,6 +58,8 @@ struct GdsTransferHooks {
 void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t queue);
 [[nodiscard]] bool LandingsPending();
 [[nodiscard]] bool RecordsHtileClears();
+[[nodiscard]] bool CapturesLoopEvents();
+void NoteCaptureEvent(std::string line);
 void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing);
 void AfterLandings(std::function<void()> action);
 void DrainHostCopies();
