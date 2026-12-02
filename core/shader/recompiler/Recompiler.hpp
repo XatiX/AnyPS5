@@ -1085,6 +1085,8 @@ void SetResourcePlanReportHook(std::function<void()> hook);
 // cache keys on it.
 void SetDebugProbeActive(bool active);
 [[nodiscard]] bool DebugProbeActive();
+void SetSrtAllBranches(bool enabled);
+[[nodiscard]] bool SrtAllBranches();
 [[nodiscard]] bool RayTracingStrict();
 [[nodiscard]] bool RayTracingMiss();
 [[nodiscard]] bool ExactF32Arithmetic();

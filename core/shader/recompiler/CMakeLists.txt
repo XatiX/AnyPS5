@@ -276,6 +276,7 @@ function(add_shader_recompiler target runtimeTarget)
             ResourceMaterializer::ResolveImageTablesShared
             ResourceMaterializer::PatchImageTables
             ResourceMaterializer::TableReuse
+            SetSrtAllBranches
             RefillTemplate
             TemplateWordsDifference
             ResultTemplateBytes

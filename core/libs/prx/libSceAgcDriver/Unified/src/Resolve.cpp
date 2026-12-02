@@ -24,6 +24,7 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanHeap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "Recompiler.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1093,7 +1094,9 @@ Resolver& shared() {
 bool Active() {
     static const bool enabled = [] {
         const auto* value = RouteValue("APS5_RECODE_DRAW");
-        return value != nullptr && (value[0] == '1' || std::string_view(value) == "record");
+        const bool on = value != nullptr && (value[0] == '1' || std::string_view(value) == "record");
+        if (on && std::getenv("APS5_RECODE_SRT_PRUNED_BRANCHES") == nullptr) ShaderRecompiler::SetSrtAllBranches(true);
+        return on;
     }();
     return enabled;
 }

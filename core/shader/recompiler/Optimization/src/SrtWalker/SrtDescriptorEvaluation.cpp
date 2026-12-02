@@ -1,6 +1,7 @@
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
+#include "Recompiler.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
 #include <cstdio>
@@ -11,6 +12,25 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+namespace ShaderRecompiler {
+
+namespace {
+
+std::atomic<bool> srtAllBranches{false};
+
+}
+
+void SetSrtAllBranches(bool enabled) {
+    srtAllBranches.store(enabled, std::memory_order_relaxed);
+}
+
+bool SrtAllBranches() {
+    static const bool forced = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
+    return forced || srtAllBranches.load(std::memory_order_relaxed);
+}
+
+}
 
 namespace ShaderRecompiler::Detail {
 
@@ -120,8 +140,7 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
         cleanEvaluator.ReportInaccessibleReads(nullptr);
         cleanEvaluator.ReportNullRootReads(nullptr);
         if (!ApplySourceBlockGuards(program, visited, active)) return Fail("invalid copied descriptor read guard");
-        static const bool allBranches = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
-        if (allBranches) {
+        if (SrtAllBranches()) {
             pruned = active;
             for (const auto& block : program.controlFlow) {
                 for (const auto source : block.sources) active.at(source) = 1u;
@@ -405,8 +424,7 @@ bool ApplySourceBlockGuards(const IrResourcePlan& program, std::span<const std::
 }
 
 bool EvaluateRuntimeSourcesImpl(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, bool evaluateFlat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison, std::uint32_t* nullRootReads) {
-    static const bool allBranches = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
-    const bool planInputs = !allBranches && evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
+    const bool planInputs = !SrtAllBranches() && evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
     if (planInputs) {
         if (const auto* tape = SrtTape::For(program); tape != nullptr) {
             const auto leavesBefore = runtime.readTrace != nullptr ? runtime.readTrace->leaves.size() : 0;
