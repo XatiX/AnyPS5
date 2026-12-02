@@ -32,6 +32,7 @@ Table& table() {
     return shared;
 }
 
+#ifdef _WIN32
 std::optional<std::uint32_t> coherentType(const Graphics::Context& context, std::uint32_t types) {
     constexpr VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (std::uint32_t index = 0; index < context.memory.memoryTypeCount; ++index) {
@@ -85,6 +86,14 @@ Region import(const Graphics::Context& context, std::uint64_t base) {
     region.failed = false;
     return region;
 }
+#else
+
+Region import(const Graphics::Context&, std::uint64_t) {
+    Region region;
+    region.failed = true;
+    return region;
+}
+#endif
 
 }
 

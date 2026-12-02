@@ -11,6 +11,8 @@
 #include <psapi.h>
 #else
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 namespace AgcDriver::Unified {
@@ -116,8 +118,10 @@ bool Protector::Readable(std::uint64_t address) {
     const auto access = memory.Protect & 0xffu;
     return (memory.Protect & PAGE_GUARD) == 0 && access != PAGE_NOACCESS && access != 0;
 #else
-    static_cast<void>(address);
-    return false;
+    std::byte probe{};
+    const iovec local{&probe, 1};
+    const iovec remote{reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), 1};
+    return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == 1;
 #endif
 }
 
