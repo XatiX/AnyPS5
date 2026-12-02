@@ -32,6 +32,7 @@ struct PoolCounts {
     std::uint64_t blocksAllocated = 0;
     std::uint64_t dedicatedAllocated = 0;
     std::uint64_t sparesReleased = 0;
+    std::uint64_t bufferBytesReclaimed = 0;
 };
 
 class ImagePool {
@@ -65,6 +66,8 @@ private:
     PFN_vkAllocateMemory allocateMemory = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
     std::shared_ptr<const Graphics::Context> accountingContext;
+    std::shared_ptr<Graphics::BufferPool> buffers;
+    bool reclaimIdle(VkDeviceSize bytes);
     void account(VkDeviceMemory memory, const VkMemoryAllocateInfo& allocation, const char* category);
     void reportMemory();
     mutable std::mutex mutex;

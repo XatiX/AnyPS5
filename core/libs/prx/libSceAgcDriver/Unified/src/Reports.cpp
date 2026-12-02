@@ -115,7 +115,12 @@ std::string footprintLine() {
         static_cast<unsigned long long>(pool.blocks), static_cast<unsigned long long>(pool.blockBytes >> 20), static_cast<unsigned long long>(pool.pooledBytes >> 20), static_cast<unsigned long long>(pool.pooled), static_cast<unsigned long long>(pool.dedicated), static_cast<unsigned long long>(pool.dedicatedBytes >> 20),
         static_cast<unsigned long long>(pool.spareBlocks), static_cast<unsigned long long>(pool.blocksAllocated), static_cast<unsigned long long>(pool.dedicatedAllocated),
         static_cast<unsigned long long>(surfaces != nullptr ? surfaces->ParkedMemory() >> 20 : 0u));
-    return line;
+    std::string text = line;
+    if (pool.bufferBytesReclaimed != 0u && !text.empty() && text.back() == '\n') {
+        text.pop_back();
+        text += "; idle buffers reclaimed for images " + std::to_string(pool.bufferBytesReclaimed >> 20) + " MiB\n";
+    }
+    return text;
 }
 
 std::string memoryLine() {
