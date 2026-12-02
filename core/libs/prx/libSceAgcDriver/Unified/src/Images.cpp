@@ -424,6 +424,22 @@ bool SurfaceTable::ChangedSinceWrite(const Surface& surface) const {
     return gpuWrites.ChangedOwner(surface.key.address, surface.key.bytes, surface.imageStamp) != Events::TargetOwner;
 }
 
+bool SurfaceTable::ChangedOnlyByLiveRecords(const Surface& surface) const {
+    std::lock_guard lock(mutex);
+    if (shared.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.stamp) || gpuWrites.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.imageStamp)) return false;
+    const auto own = OwnerOf(surface);
+    const auto live = [&](std::uintptr_t owner) {
+        if (owner == 0u || owner == own) return owner == own;
+        for (const auto& [key, other] : surfaces) {
+            if (OwnerOf(*other) == owner) return !other->retired && other->gpuNewer;
+        }
+        return false;
+    };
+    const auto sharedOwner = shared.ChangedOwner(surface.key.address, surface.key.bytes, surface.stamp);
+    const auto writeOwner = gpuWrites.ChangedOwner(surface.key.address, surface.key.bytes, surface.imageStamp);
+    return (sharedOwner == 0u || live(sharedOwner)) && (writeOwner == 0u || writeOwner == Events::TargetOwner || live(writeOwner));
+}
+
 bool SurfaceTable::ChangedWithoutOwnerSinceWrite(const Surface& surface) const {
     std::lock_guard lock(mutex);
     return shared.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.stamp) || gpuWrites.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.imageStamp);
