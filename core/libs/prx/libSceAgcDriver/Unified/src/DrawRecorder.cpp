@@ -6095,8 +6095,9 @@ private:
         }
         Downgrades::WatchTouch(beneathLive ? "a record written back beneath a live newer record" : "a record written back", address, bytes);
         if (beneathLive) return;
+        static const bool unowned = std::getenv("APS5_RECODE_WRITE_BACKS_UNOWNED") != nullptr;
         const std::array written{std::pair{address, address + bytes}};
-        Events::NoteRanges(written);
+        Events::NoteRanges(written, unowned ? std::uintptr_t{0} : Events::WriteBackOwner);
     }
 
     static std::string& lastRefusedImage() {

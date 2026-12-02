@@ -429,6 +429,7 @@ bool SurfaceTable::ChangedOnlyByLiveRecords(const Surface& surface) const {
     if (shared.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.stamp) || gpuWrites.ChangedWithoutOwnerSince(surface.key.address, surface.key.bytes, surface.imageStamp)) return false;
     const auto own = OwnerOf(surface);
     const auto live = [&](std::uintptr_t owner) {
+        if (owner == Events::WriteBackOwner) return true;
         if (owner == 0u || owner == own) return owner == own;
         for (const auto& [key, other] : surfaces) {
             if (OwnerOf(*other) == owner) return !other->retired && other->gpuNewer;
