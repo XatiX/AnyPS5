@@ -5885,11 +5885,11 @@ private:
             if (argumentPatch) {
                 using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
                 const auto& args = *parameters.indirect;
-                const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, args.instanceRule == Rule::Constant ? 1u : minOneInstance() ? 2u : 0u, args.InstanceDwordOffset() / 4u, args.instanceConstant};
+                const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
                 if (argumentPatch->sourceDevice != 0u && recorder->RecordDrawArguments(commands, argumentPatch->sourceDevice, ringAddress + argumentPatch->ringOffset, rules)) totals.checkedArguments++;
                 else {
                     PatchIndirectArguments(context, commands, args, argumentPatch->source, argumentPatch->sourceOffset, ring->Handle(), argumentPatch->ringOffset);
-                    if (minOneInstance() && args.instanceRule != Rule::Constant) {
+                    if (minOneInstance()) {
                         const std::uint32_t one = 1u;
                         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                         for (std::uint32_t record = 0; record < args.count; ++record) context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, ring->Handle(), argumentPatch->ringOffset + static_cast<VkDeviceSize>(record) * args.stride + 4u, 4, &one);
