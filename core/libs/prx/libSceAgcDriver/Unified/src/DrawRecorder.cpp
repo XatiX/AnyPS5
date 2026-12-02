@@ -2210,6 +2210,19 @@ public:
         std::fprintf(stderr, "[recode-writer] watching writers of bad census input 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
     }
 
+    static void watchRecordEvent(const char* event, const Images::Surface& record, std::uint64_t program, const std::string& detail = {}) {
+        auto& watched = censusWatched();
+        if (!watched.any.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard lock(watched.mutex);
+            if (std::ranges::none_of(watched.ranges, [&](const auto& range) { return range.first < record.key.address + record.key.bytes && record.key.address < range.first + range.second; })) return;
+        }
+        static std::atomic<std::uint32_t> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) >= 400u) return;
+        const auto& key = record.key;
+        std::fprintf(stderr, "[recode-watch-record] %s record %p 0x%llx+0x%llx %ux%ux%u mips %u format %u tile %u dimension %u pitch %u xor %u gpu-newer %u mirror-stale %u by %016llx%s%s\n", event, static_cast<const void*>(&record), static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.depth, key.mips, key.format, key.tileMode, key.dimension, key.pitch, key.pipeBankXor, record.gpuNewer ? 1u : 0u, record.mirrorStale ? 1u : 0u, static_cast<unsigned long long>(program), detail.empty() ? "" : ": ", detail.c_str());
+    }
+
     void traceWriters(const Resolve::ResolvedDraw& work, const char* what) {
         static const std::vector<std::pair<std::uint64_t, std::uint64_t>> watched = [] {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> parsed;
@@ -4299,6 +4312,7 @@ private:
         const auto lastWriter = record->lastWriter;
         const bool gpuNewer = record->gpuNewer;
         const auto recordFormat = record->key.format;
+        if (read) watchRecordEvent("census read", *record, program);
         std::string neighbours;
         if (read && lastWriter == 0u) {
             if (auto* table = Resolve::Surfaces(); table != nullptr) {
@@ -4672,6 +4686,7 @@ private:
         const bool wasNewer = record.gpuNewer;
         table.MarkGpuWritten(record);
         record.lastWriter = Downgrades::ProgramHash(recordingProgram);
+        watchRecordEvent("written", record, record.lastWriter);
         if (!wasNewer && keepsReadShapes()) {
             for (const auto& other : table.Overlapping(record.key.address, record.key.bytes)) {
                 if (other.get() == &record || !other->seeded || other->retired || other->gpuNewer || other->mirrorStale || Images::SameBacking(other->key, record.key)) continue;
@@ -6158,6 +6173,7 @@ private:
         const bool changed = record->gpuNewer && table.ChangedSinceWrite(*record);
         const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
+        if (censusWatched().any.load(std::memory_order_acquire)) watchRecordEvent(changed && !writesBackAnyway ? "dropped at hand-over" : record->gpuNewer ? "written back at hand-over" : "retired at hand-over", *record, Downgrades::ProgramHash(recordingProgram), changed ? table.ChangeOf(*record) : std::string());
         if (changed && !writesBackAnyway) {
             if (Downgrades::Active() && totals.staleShapes < 16u) {
                 const auto& held = record->key;
