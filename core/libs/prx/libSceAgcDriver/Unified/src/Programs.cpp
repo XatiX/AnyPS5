@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Programs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -34,6 +35,31 @@ namespace {
 
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
+
+ShaderMemory::PendingWrite capturePendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
+    static const bool traces = std::getenv("APS5_RECODE_TRACE_CAPTURE_PENDING") != nullptr;
+    static const bool settles = std::getenv("APS5_RECODE_SETTLE_CAPTURE") != nullptr;
+    if ((traces || settles) && MemoryCore::Get().Written().Any(address, bytes)) {
+        static std::atomic<std::uint64_t> overlaps{0};
+        static std::atomic<std::uint64_t> settled{0};
+        static std::atomic<std::uint64_t> unsettled{0};
+        overlaps.fetch_add(1, std::memory_order_relaxed);
+        if (settles) (MemoryCore::Get().SettleGpuWrites(address, bytes) ? settled : unsettled).fetch_add(1, std::memory_order_relaxed);
+        if (traces) {
+            static std::mutex mutex;
+            static std::vector<std::uint64_t> pages;
+            std::lock_guard lock(mutex);
+            const auto page = address & ~std::uint64_t{0xfff};
+            if (pages.size() < 400u && std::ranges::find(pages, page) == pages.end()) {
+                pages.push_back(page);
+                const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                const auto [waitsFailed, stillPending] = MemoryCore::Get().SettleFailures();
+                std::fprintf(stderr, "[recode-capture-pending] at %lld us 0x%llx+0x%llx GPU-written not landed, overlaps %llu, settled %llu, unsettled %llu (waits failed %llu, still pending %llu)\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(overlaps.load()), static_cast<unsigned long long>(settled.load()), static_cast<unsigned long long>(unsettled.load()), static_cast<unsigned long long>(waitsFailed), static_cast<unsigned long long>(stillPending));
+            }
+        }
+    }
+    return DriverDetail::Driver::QueryPendingSpan(address, bytes, known);
+}
 
 constexpr std::array<const char*, 18> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words", "table counts and flags", "table read ranges", "table ranges", "registered image extents and access", "partial threads", "push offset and pixel state"};
 
@@ -496,6 +522,14 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
             return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(text.substr(0, dash).c_str(), nullptr, 16), std::strtoull(text.substr(dash + 1).c_str(), nullptr, 16)};
         }();
         std::lock_guard lock(mutex);
+        if (static std::unordered_map<std::uint32_t, std::uint64_t> lastAddress; state.depth->address >= window.first && state.depth->address < window.second && lastAddress.size() < 4096u) {
+            const auto size = DriverDetail::readRegister(queue.context, 0x007);
+            if (const auto last = lastAddress.find(size); last == lastAddress.end() || last->second != state.depth->address) {
+                lastAddress[size] = state.depth->address;
+                const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                std::fprintf(stderr, "[recode-depth-change] at %lld us size %08x depth 0x%llx program %016llx\n", static_cast<long long>(microseconds), size, static_cast<unsigned long long>(state.depth->address), static_cast<unsigned long long>(program));
+            }
+        }
         if (state.depth->address >= window.first && state.depth->address < window.second && std::ranges::find(seen, key) == seen.end() && seen.size() < 4096u) {
             seen.push_back(key);
             std::fprintf(stderr, "[recode-depth-state] program %016llx depth control %08llx z info %08llx clear %08llx render control %08llx depth 0x%llx colours %llu; z read %08x write %08x stencil read %08x write %08x depth view %08x size %08x bounds %08x %08x\n", static_cast<unsigned long long>(key[6]), static_cast<unsigned long long>(key[0]), static_cast<unsigned long long>(key[1]), static_cast<unsigned long long>(key[2]), static_cast<unsigned long long>(key[3]), static_cast<unsigned long long>(key[4]), static_cast<unsigned long long>(key[5]), DriverDetail::readRegister(queue.context, 0x012), DriverDetail::readRegister(queue.context, 0x014), DriverDetail::readRegister(queue.context, 0x013), DriverDetail::readRegister(queue.context, 0x015), DriverDetail::readRegister(queue.context, 0x002), DriverDetail::readRegister(queue.context, 0x007), DriverDetail::readRegister(queue.context, 0x008), DriverDetail::readRegister(queue.context, 0x009));
@@ -660,7 +694,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
         Graphics::ApplyPointSize(state, info);
         vertexInfos[i] = info;
     }
-    ShaderMemory shaderMemory(memory, &DriverDetail::Driver::QueryPendingSpan, nullptr, nullptr, &DriverDetail::Driver::QueryPendingSpan);
+    ShaderMemory shaderMemory(memory, &capturePendingSpan, nullptr, nullptr, &capturePendingSpan);
     const bool hasFragment = std::ranges::any_of(programs, [](const DriverDetail::DrawProgram& program) { return program.binary.stage == Stage::Fragment; });
     std::uint32_t pushCursor = 0;
     for (std::size_t i = 0; i < programs.size(); ++i) {
@@ -778,7 +812,7 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
         {0, 0, 0, budget},
     };
     lap(PhaseDecode);
-    ShaderMemory shaderMemory(memory, &DriverDetail::Driver::QueryPendingSpan, nullptr, nullptr, &DriverDetail::Driver::QueryPendingSpan);
+    ShaderMemory shaderMemory(memory, &capturePendingSpan, nullptr, nullptr, &capturePendingSpan);
     StageProgram built;
     if (!materializeStage(inputs, request, *snapshot, codeOffset, budget, shaderMemory, out, lap, built, reason)) return false;
     built.stage = Stage::Compute;

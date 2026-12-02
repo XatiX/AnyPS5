@@ -481,6 +481,23 @@ bool MemoryCore::GpuWritesPending(std::uint64_t address, std::uint64_t size) con
     return written.Pending(address, size) > current->Completed();
 }
 
+bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
+    if (size == 0 || !written.Any(address, size)) return true;
+    auto* current = host.load(std::memory_order_acquire);
+    if (current == nullptr) return false;
+    const auto serial = written.Pending(address, size);
+    if (current->Completed() < serial && !current->WaitFor(serial)) {
+        settleWaitsFailed.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    FlushGpuWrites(address, size);
+    if (written.Pending(address, size) > current->Completed()) {
+        settleStillPending.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
 void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     if (size == 0 || !written.Any(address, size)) return;
     auto* current = host.load(std::memory_order_acquire);

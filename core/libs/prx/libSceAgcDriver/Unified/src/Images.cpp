@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -46,13 +47,19 @@ std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::stri
     }();
     if (resource.baseAddress >= traced.first && resource.baseAddress < traced.second) {
         static std::mutex mutex;
-        static std::vector<std::array<std::uint32_t, 8>> seen;
+        static std::vector<std::array<std::uint32_t, 8>> recent;
+        static std::uint32_t lines = 0;
         std::array<std::uint32_t, 8> copy{};
         std::ranges::copy(words, copy.begin());
         std::lock_guard lock(mutex);
-        if (seen.size() < 4096u && std::ranges::find(seen, copy) == seen.end()) {
-            seen.push_back(copy);
-            std::fprintf(stderr, "[recode-image-words] 0x%llx %ux%u mips %u levels %u-%u format %u tile %u xor %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.mipCount, resource.baseLevel, resource.lastLevel, resource.format, static_cast<std::uint32_t>(resource.tileMode), resource.pipeBankXor, copy[0], copy[1], copy[2], copy[3], copy[4], copy[5], copy[6], copy[7]);
+        if (const auto found = std::ranges::find(recent, copy); found != recent.end()) {
+            std::rotate(recent.begin(), found, found + 1);
+        } else if (lines < 20000u) {
+            recent.insert(recent.begin(), copy);
+            if (recent.size() > 64u) recent.pop_back();
+            lines++;
+            const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::fprintf(stderr, "[recode-image-words] at %lld us 0x%llx %ux%u mips %u levels %u-%u format %u tile %u xor %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.mipCount, resource.baseLevel, resource.lastLevel, resource.format, static_cast<std::uint32_t>(resource.tileMode), resource.pipeBankXor, copy[0], copy[1], copy[2], copy[3], copy[4], copy[5], copy[6], copy[7]);
         }
     }
     return KeyOf(resource, reason);

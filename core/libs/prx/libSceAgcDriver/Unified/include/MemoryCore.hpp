@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include <atomic>
+#include <utility>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -147,6 +148,8 @@ public:
     void TrackGpuShared(std::uint64_t address, std::uint64_t size);
     void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);
+    bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> SettleFailures() const { return {settleWaitsFailed.load(std::memory_order_relaxed), settleStillPending.load(std::memory_order_relaxed)}; }
     [[nodiscard]] bool GpuWritesPending(std::uint64_t address, std::uint64_t size) const;
     void LandAhead();
     void LandOpened();
@@ -237,6 +240,8 @@ private:
     std::atomic<std::uint64_t> diffUnchangedBytes{0};
     std::atomic<std::uint64_t> flushes{0};
     std::atomic<std::uint64_t> flushPendingBytes{0};
+    std::atomic<std::uint64_t> settleWaitsFailed{0};
+    std::atomic<std::uint64_t> settleStillPending{0};
     std::atomic<std::uint64_t> hotLandedPages{0};
     std::atomic<std::uint64_t> preImageCount{0};
     std::atomic<std::uint64_t> unviewedBytes{0};
