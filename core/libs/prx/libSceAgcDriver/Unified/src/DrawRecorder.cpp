@@ -1189,6 +1189,7 @@ struct FrameCapture {
     std::int64_t seconds = 0;
     std::uint32_t ops = 0;
     std::uint64_t bytes = 0;
+    std::string from;
 };
 
 const FrameCapture& frameCapture() {
@@ -1204,6 +1205,7 @@ const FrameCapture& frameCapture() {
         if (end != nullptr && *end == ':') parsed.ops = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
         if (end != nullptr && *end == ':') parsed.bytes = static_cast<std::uint64_t>(std::strtoull(end + 1, &end, 10)) << 20;
         parsed.directory = directory;
+        if (const char* from = std::getenv("APS5_RECODE_FRAME_CAPTURE_FROM"); from != nullptr) parsed.from = from;
         return parsed;
     }();
     return capture;
@@ -4512,6 +4514,7 @@ private:
     bool capturing() {
         const auto& capture = frameCapture();
         if (capture.ops == 0u || captureOp >= capture.ops || captureBytes >= capture.bytes) return false;
+        if (!captureArmed && !capture.from.empty()) return false;
         const auto now = std::chrono::steady_clock::now();
         if (now - censusClock < std::chrono::seconds(capture.seconds)) return false;
         if (captureManifest == nullptr) {
@@ -4528,25 +4531,12 @@ private:
         return true;
     }
 
-    void captureRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, bool read) {
-        if (!capturing()) return;
-        const auto& key = record->key;
-        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
-        std::fprintf(captureManifest, "%s op %u program %016llx record 0x%llx+0x%llx %ux%u mips %u format %u tile %u dimension %u vk %u stamp %llu image-stamp %llu writer %016llx state %u%s%s%s%s", read ? "read" : "write", captureOp, static_cast<unsigned long long>(program), static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.mips, key.format, key.tileMode, key.dimension, vulkan != nullptr ? static_cast<unsigned>(vulkan->Format()) : 0u, static_cast<unsigned long long>(record->stamp), static_cast<unsigned long long>(record->imageStamp), static_cast<unsigned long long>(record->lastWriter), static_cast<unsigned>(record->state), record->gpuNewer ? " gpu-newer" : "", record->seeded ? " seeded" : "", record->retired ? " retired" : "", record->mirrorStale ? " mirror-stale" : "");
-        if (vulkan == nullptr || vulkan->Compressed()) {
-            std::fputs(vulkan == nullptr ? " file none (not a Vulkan surface)\n" : " file none (block-compressed)\n", captureManifest);
-            return;
-        }
-        if (read) {
-            if (const auto found = capturedRecords.find(record.get()); found != capturedRecords.end() && std::get<0>(found->second) == record->stamp && std::get<1>(found->second) == record->imageStamp && std::get<2>(found->second) == record->lastWriter) {
-                std::fprintf(captureManifest, " file %s (unchanged)\n", std::get<3>(found->second).c_str());
-                return;
-            }
-        }
-        const auto& geometry = vulkan->Geometry();
-        const auto elementBytes = Graphics::BytesPerElement(vulkan->Resource().format);
+    std::string copyCaptured(const Context& context, Graphics::Recorder& recorder, Images::Surface& record, Images::VulkanSurface& vulkan, const std::string& name) {
+        const auto& key = record.key;
+        const auto& geometry = vulkan.Geometry();
+        const auto elementBytes = Graphics::BytesPerElement(vulkan.Resource().format);
         const auto levels = static_cast<std::uint32_t>(std::max<std::size_t>(geometry.mips.size(), 1u));
-        const bool volume = vulkan->Volume();
+        const bool volume = vulkan.Volume();
         const auto layers = volume ? 1u : std::max(geometry.imageLayers, 1u);
         std::vector<VkBufferImageCopy> regions;
         std::size_t total = 0;
@@ -4558,15 +4548,12 @@ private:
             total += static_cast<std::size_t>(region.imageExtent.width) * region.imageExtent.height * region.imageExtent.depth * layers * elementBytes;
             regions.push_back(region);
         }
-        char name[96];
-        std::snprintf(name, sizeof(name), "op%05u-%s-%llx.raw", captureOp, read ? "in" : "out", static_cast<unsigned long long>(key.address));
-        std::fprintf(captureManifest, " file %s levels %u layers %u depth %u element %u bytes %zu\n", name, levels, layers, volume ? geometry.imageDepth : 1u, static_cast<unsigned>(elementBytes), total);
-        capturedRecords[record.get()] = {record->stamp, record->imageStamp, record->lastWriter, name};
+        capturedRecords[&record] = {record.stamp, record.imageStamp, record.lastWriter, name};
         captureBytes += total;
         auto buffer = std::make_shared<Graphics::Buffer>(context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan.Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         recorder.OnComplete([buffer, file = frameCapture().directory + "\\" + name] {
@@ -4580,16 +4567,114 @@ private:
             std::fwrite(bytes.data(), 1, bytes.size(), out);
             std::fclose(out);
         });
+        char text[160];
+        std::snprintf(text, sizeof(text), "file %s levels %u layers %u depth %u element %u bytes %zu", name.c_str(), levels, layers, volume ? geometry.imageDepth : 1u, static_cast<unsigned>(elementBytes), total);
+        return text;
     }
 
-    void captureOpEnd(const char* kind, const Resolve::ResolvedDraw& draw, std::uint64_t program, const std::array<std::uint32_t, 3>& groups) {
+    void captureRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, bool read) {
         if (!capturing()) return;
+        const auto& key = record->key;
+        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+        std::fprintf(captureManifest, "%s op %u program %016llx record 0x%llx+0x%llx %ux%u mips %u format %u tile %u dimension %u vk %u stamp %llu image-stamp %llu writer %016llx state %u%s%s%s%s", read ? "read" : "write", captureOp, static_cast<unsigned long long>(program), static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.mips, key.format, key.tileMode, key.dimension, vulkan != nullptr ? static_cast<unsigned>(vulkan->Format()) : 0u, static_cast<unsigned long long>(record->stamp), static_cast<unsigned long long>(record->imageStamp), static_cast<unsigned long long>(record->lastWriter), static_cast<unsigned>(record->state), record->gpuNewer ? " gpu-newer" : "", record->seeded ? " seeded" : "", record->retired ? " retired" : "", record->mirrorStale ? " mirror-stale" : "");
+        if (vulkan == nullptr || vulkan->Compressed()) {
+            std::fputs(vulkan == nullptr ? " file none (not a Vulkan surface)\n" : " file none (block-compressed)\n", captureManifest);
+            return;
+        }
+        const auto run = std::ranges::find_if(captureRuns, [&](const CaptureRun& entry) { return entry.record.get() == record.get(); });
+        if (!read) {
+            if (run != captureRuns.end()) {
+                run->op = captureOp;
+                run->touched = true;
+            } else {
+                captureRuns.push_back(CaptureRun{record, captureOp, true});
+            }
+            std::fputs(" file run\n", captureManifest);
+            return;
+        }
+        if (run != captureRuns.end()) {
+            std::fprintf(captureManifest, " file run (written by op %u)\n", run->op);
+            return;
+        }
+        if (const auto found = capturedRecords.find(record.get()); found != capturedRecords.end() && std::get<0>(found->second) == record->stamp && std::get<1>(found->second) == record->imageStamp && std::get<2>(found->second) == record->lastWriter) {
+            std::fprintf(captureManifest, " file %s (unchanged)\n", std::get<3>(found->second).c_str());
+            return;
+        }
+        char name[96];
+        std::snprintf(name, sizeof(name), "op%05u-in-%llx.raw", captureOp, static_cast<unsigned long long>(key.address));
+        std::fprintf(captureManifest, " %s\n", copyCaptured(context, recorder, *record, *vulkan, name).c_str());
+    }
+
+    void finishCaptureRuns(const Context& context, Graphics::Recorder& recorder, bool all) {
+        for (auto run = captureRuns.begin(); run != captureRuns.end();) {
+            if (!all && run->touched) {
+                run->touched = false;
+                ++run;
+                continue;
+            }
+            auto& record = *run->record;
+            auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
+            if (vulkan != nullptr) {
+                char name[96];
+                std::snprintf(name, sizeof(name), "op%05u-out-%llx.raw", run->op, static_cast<unsigned long long>(record.key.address));
+                const auto text = copyCaptured(context, recorder, record, *vulkan, name);
+                std::fprintf(captureManifest, "dump op %u record 0x%llx+0x%llx %ux%u mips %u format %u tile %u vk %u after op %u %s\n", run->op, static_cast<unsigned long long>(record.key.address), static_cast<unsigned long long>(record.key.bytes), record.key.width, record.key.height, record.key.mips, record.key.format, record.key.tileMode, static_cast<unsigned>(vulkan->Format()), captureOp, text.c_str());
+            }
+            run = captureRuns.erase(run);
+        }
+    }
+
+    void captureDepthRun(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& next) {
+        if (captureDepth != nullptr && captureDepth != next) {
+            const auto& key = captureDepth->Key();
+            const auto elementBytes = key.format == VK_FORMAT_D16_UNORM || key.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
+            const auto total = static_cast<std::size_t>(key.width) * key.height * elementBytes;
+            char name[96];
+            std::snprintf(name, sizeof(name), "op%05u-depth-%llx.raw", captureDepthOp, static_cast<unsigned long long>(key.address));
+            std::fprintf(captureManifest, "depth op %u record 0x%llx %ux%u vk %u stencil 0x%llx htile 0x%llx slice %u initialized %u after op %u file %s element %u bytes %zu\n", captureDepthOp, static_cast<unsigned long long>(key.address), key.width, key.height, static_cast<unsigned>(key.format), static_cast<unsigned long long>(key.stencilAddress), static_cast<unsigned long long>(key.htileAddress), key.slice, captureDepth->Initialized() ? 1u : 0u, captureOp, name, elementBytes, total);
+            captureBytes += total;
+            auto buffer = std::make_shared<Graphics::Buffer>(context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            const auto commands = recorder.Commands();
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+            region.imageExtent = {key.width, key.height, 1u};
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, captureDepth->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            recorder.Keep(buffer);
+            recorder.Keep(captureDepth);
+            recorder.OnComplete([buffer, file = frameCapture().directory + "\\" + name] {
+                auto* out = std::fopen(file.c_str(), "wb");
+                if (out == nullptr) return;
+                buffer->Invalidate();
+                const auto bytes = buffer->Bytes();
+                std::fwrite(bytes.data(), 1, bytes.size(), out);
+                std::fclose(out);
+            });
+        }
+        captureDepth = next;
+        if (next != nullptr) captureDepthOp = captureOp;
+    }
+
+    void captureOpEnd(const Context& context, Graphics::Recorder& recorder, const char* kind, const Resolve::ResolvedDraw& draw, std::uint64_t program, const std::array<std::uint32_t, 3>& groups) {
+        auto depth = std::move(captureDrawDepth);
+        captureDrawDepth.reset();
+        const auto& capture = frameCapture();
+        if (!captureArmed && !capture.from.empty() && std::chrono::steady_clock::now() - censusClock >= std::chrono::seconds(capture.seconds) && Downgrades::ListedHash(capture.from, program)) {
+            captureArmed = true;
+            return;
+        }
+        if (!capturing()) return;
+        captureDepthRun(context, recorder, depth);
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - captureStart).count();
-        std::fprintf(captureManifest, "op %u %s program %016llx stages %zu queue %u submission %llu at %.3f ms groups %ux%ux%u uses %zu:", captureOp, kind, static_cast<unsigned long long>(program), draw.stages.size(), static_cast<unsigned>(draw.operation.queue), static_cast<unsigned long long>(draw.operation.submission), static_cast<double>(elapsed) / 1000.0, groups[0], groups[1], groups[2], draw.uses.size());
+        std::fprintf(captureManifest, "op %u %s program %016llx stages %zu queue %u submission %llu at %.3f ms groups %ux%ux%u depth 0x%llx uses %zu:", captureOp, kind, static_cast<unsigned long long>(program), draw.stages.size(), static_cast<unsigned>(draw.operation.queue), static_cast<unsigned long long>(draw.operation.submission), static_cast<double>(elapsed) / 1000.0, groups[0], groups[1], groups[2], depth != nullptr ? static_cast<unsigned long long>(depth->Key().address) : 0ull, draw.uses.size());
         for (std::size_t index = 0; index < draw.uses.size() && index < 48u; ++index) std::fprintf(captureManifest, " %s0x%llx+0x%llx", draw.uses[index].write ? "w" : "r", static_cast<unsigned long long>(draw.uses[index].address), static_cast<unsigned long long>(draw.uses[index].size));
         std::fputc('\n', captureManifest);
+        const bool last = captureOp + 1u >= capture.ops || captureBytes >= capture.bytes;
+        finishCaptureRuns(context, recorder, last);
+        if (last) captureDepthRun(context, recorder, nullptr);
         std::fflush(captureManifest);
-        if (++captureOp >= frameCapture().ops || captureBytes >= frameCapture().bytes) std::fprintf(stderr, "[recode-capture] finished after %u operations, %llu MB of images\n", captureOp, static_cast<unsigned long long>(captureBytes >> 20));
+        if (++captureOp >= capture.ops || captureBytes >= capture.bytes) std::fprintf(stderr, "[recode-capture] finished after %u operations, %llu MB of images\n", captureOp, static_cast<unsigned long long>(captureBytes >> 20));
     }
 
     void zeroRecord(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
@@ -5073,7 +5158,7 @@ private:
         }
         if (frameCapture().ops != 0u) {
             for (const auto& record : writtenRecords) captureRecord(context, *recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), false);
-            captureOpEnd("dispatch", dispatch, Downgrades::ProgramHash(stage.program.codeAddress), groups);
+            captureOpEnd(context, *recorder, "dispatch", dispatch, Downgrades::ProgramHash(stage.program.codeAddress), groups);
         }
         std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenRanges;
         for (std::size_t index = 0; index < dispatch.uses.size(); ++index) {
@@ -5658,6 +5743,7 @@ private:
                 if (depthRecord == nullptr && seen.insert("depth: " + why).second) std::fprintf(stderr, "[recode-depth] first refusal: %s (0x%llx %ux%u format %d samples %u slices %u-%u)", why.c_str(), static_cast<unsigned long long>(state.depth->address), state.depth->extent.width, state.depth->extent.height, static_cast<int>(state.depth->format), state.depth->samples, state.depth->firstSlice, state.depth->lastSlice), std::fputc(10, stderr);
                 if (depthRecord != nullptr) prepareDepth(context, *recorder, depthRecord, *state.depth, recordingProgram);
                 if (depthRecord != nullptr) maybeDumpDepth(context, *recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
+                if (frameCapture().ops != 0u) captureDrawDepth = depthRecord;
             }
             if (depthRecord != nullptr) {
                 depthRecord->MarkDrawn();
@@ -6100,7 +6186,7 @@ private:
                 recorder->Keep(record);
             }
         }
-        if (frameCapture().ops != 0u) captureOpEnd("draw", draw, draw.stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(draw.stages.back().program.codeAddress), {parameters.instanceCount, parameters.indexCount, 0u});
+        if (frameCapture().ops != 0u) captureOpEnd(context, *recorder, "draw", draw, draw.stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(draw.stages.back().program.codeAddress), {parameters.instanceCount, parameters.indexCount, 0u});
         std::vector<bool> storeNow(residents.size(), false);
         for (std::size_t index = 0; index < residents.size(); ++index) {
             auto& resident = residents[index];
@@ -6855,6 +6941,16 @@ private:
     std::FILE* captureManifest = nullptr;
     std::chrono::steady_clock::time_point captureStart{};
     std::unordered_map<const Images::Surface*, std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::string>> capturedRecords;
+    struct CaptureRun {
+        std::shared_ptr<Images::Surface> record;
+        std::uint32_t op = 0;
+        bool touched = false;
+    };
+    std::vector<CaptureRun> captureRuns;
+    bool captureArmed = false;
+    std::shared_ptr<Images::DepthRecord> captureDrawDepth;
+    std::shared_ptr<Images::DepthRecord> captureDepth;
+    std::uint32_t captureDepthOp = 0;
     std::set<std::uint32_t> seenFaults;
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
