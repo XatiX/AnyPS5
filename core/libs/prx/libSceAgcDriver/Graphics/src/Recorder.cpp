@@ -4932,7 +4932,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
         GuestMemory::BreakProofs();
     }
 #if ANYPS5_UNIFIED
-    Unified::Events::Shared().Note(address, bytes.size());
+    Unified::Events::Shared().Note(address, bytes.size(), 0, "completion stores");
 #endif
     // The table entry before the write note: the note bumps the generation a poller watches, and a
     // poller that sees the bump then finds the label without the GPU mutex.

@@ -713,6 +713,7 @@ struct Totals {
     std::uint64_t inputsAliased = 0;
     std::uint64_t inputsMerged = 0;
     std::map<std::string, std::uint64_t> reasons;
+    std::map<std::string, std::uint64_t> dropSources;
 };
 
 std::uint64_t elapsed(std::chrono::steady_clock::time_point from) {
@@ -2319,6 +2320,11 @@ public:
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
         line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
+        if (!totals.dropSources.empty()) {
+            line += "; dropped hand-overs by ownerless change source:";
+            for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
+            line.pop_back();
+        }
         line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write)" + "; wide buffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
         line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
@@ -2658,7 +2664,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ends;
         ends.reserve(written.size());
         for (const auto& [begin, size] : written) ends.emplace_back(begin, begin + size);
-        Events::NoteRanges(ends);
+        Events::NoteRanges(ends, 0, "landed writes");
     }
 
     void landOwned(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, const std::vector<std::uint64_t>& serials) {
@@ -3496,7 +3502,7 @@ private:
                     }
                     info = {import->buffer, Graphics::HostImportOffset(*import, gds), Pm4::GdsBytes};
                     const std::array written{std::pair{gds, gds + Pm4::GdsBytes}};
-                    Events::NoteRanges(written);
+                    Events::NoteRanges(written, 0, "descriptor-set writes");
                     if (context.recorder != nullptr) context.recorder->NotePendingWrite(gds, Pm4::GdsBytes);
                     totals.gdsBindings++;
                     break;
@@ -4852,7 +4858,7 @@ private:
             }
         }
         keepNarrowRanges(writtenRanges);
-        if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges);
+        if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "dispatch writes");
         if (marksDispatchWrites()) {
             for (const auto& [begin, end] : writtenRanges) {
                 MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
@@ -5208,7 +5214,7 @@ private:
             for (const auto& [begin, end] : writtenRanges) Downgrades::WatchTouch("a draw storage write outside its records", begin, end - begin);
         }
         keepNarrowRanges(writtenRanges);
-        if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges);
+        if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "draw writes");
         return true;
     }
 
@@ -6084,6 +6090,7 @@ private:
                 std::fprintf(stderr, "[recode-images] not written back: record 0x%llx+0x%llx %ux%u depth %u mips %u format %u dimension %u; %s\n", static_cast<unsigned long long>(held.address), static_cast<unsigned long long>(held.bytes), held.width, held.height, held.depth, held.mips, held.format, held.dimension, table.ChangeOf(*record).c_str());
             }
             totals.staleShapes++;
+            if (const auto* source = Events::Shared().SourceWithoutOwner(record->key.address, record->key.bytes, record->stamp); source != nullptr) totals.dropSources[source]++;
             if (Downgrades::Watching()) Downgrades::WatchTouch(("a GPU-written record dropped at a hand-over, " + table.ChangeOf(*record)).c_str(), record->key.address, record->key.bytes);
         } else if (record->gpuNewer) {
             std::string reason = "no recorder";
@@ -6116,7 +6123,7 @@ private:
         Downgrades::WatchTouch(beneathLive ? "a record written back beneath a live newer record" : "a record written back", address, bytes);
         if (beneathLive) return;
         const std::array written{std::pair{address, address + bytes}};
-        Events::NoteRanges(written);
+        Events::NoteRanges(written, 0, "record write-backs");
     }
 
     static std::string& lastRefusedImage() {
@@ -6724,7 +6731,7 @@ bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, s
     recorder.Keep(buffer);
     const std::array written{std::pair{address, address + bytes}};
     RouteMemory::NoteGpuWrites(written);
-    Events::NoteRanges(written);
+    Events::NoteRanges(written, 0, "sample dumps");
     LandAfterBatch(recorder, [buffer, offset, address, bytes] {
         buffer->Invalidate();
         MemoryCore::Get().LandGpuWrite(address, std::span<const std::byte>(buffer->Bytes().data() + offset, static_cast<std::size_t>(bytes)));
@@ -6846,7 +6853,7 @@ int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uin
         if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
         sequence = mark.sequence;
     }
-    Events::NoteRanges(written);
+    Events::NoteRanges(written, 0, "packet stores");
     recorder.NoteLabel(address, bytes, stamp, queue);
     LandAfterBatch(recorder, [address, sequence, recorded = std::chrono::steady_clock::now(), stored = std::vector<std::byte>(bytes.begin(), bytes.end())] {
         auto& core = MemoryCore::Get();
@@ -6933,7 +6940,7 @@ bool CopyInMirror(const Context& context, Graphics::Recorder& recorder, const Pm
         mark = MemoryCore::Get().NoteGpuWrite(copy.destination, copy.bytes, recorder.OpenBatchSerial());
         if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
     }
-    Events::NoteRanges(written);
+    Events::NoteRanges(written, 0, "packet copies");
     LandAfterBatch(recorder, [landing, sequence = mark.sequence, address = copy.destination, bytes = copy.bytes] {
         landing->Invalidate();
         auto& core = MemoryCore::Get();
@@ -7054,7 +7061,7 @@ bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span
         recorder.RecordStore(gdsBuffer, gdsBase + (destinationAddress - gds), current, destinationAddress);
         recorder.FlushStores();
         const std::array written{std::pair{destinationAddress, destinationAddress + bytes}};
-        Events::NoteRanges(written);
+        Events::NoteRanges(written, 0, "GDS transfers");
         recorder.NotePendingWrite(destinationAddress, static_cast<std::size_t>(bytes));
         gdsTransfers.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -7084,7 +7091,7 @@ bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span
         }
         close();
         const std::array written{std::pair{destinationAddress, destinationAddress + bytes}};
-        Events::NoteRanges(written);
+        Events::NoteRanges(written, 0, "GDS transfers");
         recorder.NotePendingWrite(destinationAddress, static_cast<std::size_t>(bytes));
         gdsTransfers.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -7108,7 +7115,7 @@ bool TransferGds(const Context& context, Graphics::Recorder& recorder, std::span
         const auto mark = MemoryCore::Get().NoteGpuWrite(destinationAddress, bytes, recorder.OpenBatchSerial());
         if (!mark.upload.empty()) ResidencyService::Get().NoteDirty(mark.upload);
         sequence = mark.sequence;
-        Events::NoteRanges(written);
+        Events::NoteRanges(written, 0, "GDS transfers");
     }
     {
         auto& landings = gdsLandings();

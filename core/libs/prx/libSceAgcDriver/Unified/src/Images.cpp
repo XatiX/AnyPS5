@@ -473,7 +473,11 @@ std::string SurfaceTable::ChangeOf(const Surface& surface) const {
         }
         return text + (owner == own ? ": itself" : ": not a live record");
     };
-    if (shared.ChangedSince(surface.key.address, surface.key.bytes, surface.stamp, own)) return describe("shared", shared.ChangedOwner(surface.key.address, surface.key.bytes, surface.stamp));
+    if (shared.ChangedSince(surface.key.address, surface.key.bytes, surface.stamp, own)) {
+        auto text = describe("shared", shared.ChangedOwner(surface.key.address, surface.key.bytes, surface.stamp));
+        if (const auto* source = shared.SourceWithoutOwner(surface.key.address, surface.key.bytes, surface.stamp); source != nullptr) text += std::string("; ownerless change by ") + source;
+        return text;
+    }
     if (gpuWrites.ChangedSince(surface.key.address, surface.key.bytes, surface.imageStamp, own)) return describe("gpu writes", gpuWrites.ChangedOwner(surface.key.address, surface.key.bytes, surface.imageStamp));
     return "unchanged";
 }

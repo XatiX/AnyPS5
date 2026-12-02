@@ -169,7 +169,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     }
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
-        Events::Shared().Note(range.address, range.size);
+        Events::Shared().Note(range.address, range.size, 0, "CPU dirty ranges");
     }
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     lock.unlock();
@@ -193,7 +193,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     std::vector<ProtectionChange> changes;
     auto ranges = pages.ConsumeDirty(changes);
     protector.Apply(changes);
-    for (const auto& range : ranges) Events::Shared().Note(range.address, range.size);
+    for (const auto& range : ranges) Events::Shared().Note(range.address, range.size, 0, "CPU dirty ranges");
     return narrowShared(std::move(ranges));
 }
 
@@ -211,7 +211,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     protector.Apply(changes);
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
-        Events::Shared().Note(range.address, range.size);
+        Events::Shared().Note(range.address, range.size, 0, "CPU dirty ranges");
     }
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     lock.unlock();
@@ -298,7 +298,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     if (write && lockFreeFaults() && pages.BeginWriteFault(address)) {
         const auto page = address & ~(PageBytes - 1);
         Downgrades::WatchTouch("a CPU write fault", page, PageBytes);
-        Events::Shared().Note(page, PageBytes);
+        Events::Shared().Note(page, PageBytes, 0, "write faults");
         faultTableNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);
         const auto grown = growsFaults() ? pages.GrowWriteFault(address) : std::vector<DirtyRange>{};
         bool held = false;
@@ -339,7 +339,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     }
     if (state != PageState::CpuClean) {
         staleFaults.fetch_add(1, std::memory_order_relaxed);
-        Events::Shared().Note(address & ~(PageBytes - 1), PageBytes);
+        Events::Shared().Note(address & ~(PageBytes - 1), PageBytes, 0, "write faults");
         const ProtectionChange reopen{address & ~(PageBytes - 1), PageBytes, Protection::ReadWrite};
         bool held = false;
         return protector.Apply(std::span(&reopen, 1), &held) == 1 && !held;
@@ -348,7 +348,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     const auto tableStart = std::chrono::steady_clock::now();
     if (!pages.HandleWrite(address, changes)) return false;
     Downgrades::WatchTouch("a CPU write fault", address & ~(PageBytes - 1), PageBytes);
-    Events::Shared().Note(address & ~(PageBytes - 1), PageBytes);
+    Events::Shared().Note(address & ~(PageBytes - 1), PageBytes, 0, "write faults");
     faultTableNanoseconds.fetch_add(since(tableStart), std::memory_order_relaxed);
     if (!sharedPages.empty()) {
         for (const auto& change : changes) {
@@ -366,7 +366,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
 void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     Downgrades::WatchTouch("a host write", address, size);
-    Events::Shared().Note(address, size);
+    Events::Shared().Note(address, size, 0, "host writes");
     std::lock_guard lock(mutex);
     std::vector<ProtectionChange> changes;
     const auto end = address + size;

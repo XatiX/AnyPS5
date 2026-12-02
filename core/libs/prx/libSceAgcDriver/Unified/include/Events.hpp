@@ -49,7 +49,8 @@ public:
     ChangeLog();
 
     [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }
-    std::uint64_t Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = 0);
+    std::uint64_t Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner = 0, const char* source = nullptr);
+    [[nodiscard]] const char* SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner = 0, bool* exempted = nullptr) const;
     [[nodiscard]] ChangeLogCounts Counts() const;
     [[nodiscard]] std::uintptr_t ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
@@ -82,6 +83,7 @@ private:
     std::unique_ptr<Bucket[]> buckets;
     std::unique_ptr<Bucket[]> blocks;
     std::unique_ptr<std::atomic<std::uint64_t>[]> regions;
+    std::unique_ptr<std::atomic<const char*>[]> sources;
     std::array<std::mutex, WriterStripes> stripes;
     std::array<std::mutex, WriterStripes> blockStripes;
     mutable StripedCount notes;
@@ -114,7 +116,7 @@ public:
 private:
     std::uintptr_t previous;
 };
-void NoteRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uintptr_t owner = 0);
+void NoteRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uintptr_t owner = 0, const char* source = nullptr);
 
 }
 

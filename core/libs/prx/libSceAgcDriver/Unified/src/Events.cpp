@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include <algorithm>
+#include <cstdlib>
 
 namespace AgcDriver::Unified::Events {
 
@@ -30,6 +31,25 @@ std::uint64_t StripedCount::Sum() const noexcept {
 
 ChangeLog::ChangeLog() : buckets(new Bucket[BucketCount]), blocks(new Bucket[BlockCount]), regions(new std::atomic<std::uint64_t>[RegionCount]) {
     for (std::size_t region = 0; region < RegionCount; ++region) regions[region].store(0, std::memory_order_relaxed);
+    static const bool tracksSources = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
+    if (tracksSources) {
+        sources.reset(new std::atomic<const char*>[BucketCount]);
+        for (std::size_t bucket = 0; bucket < BucketCount; ++bucket) sources[bucket].store(nullptr, std::memory_order_relaxed);
+    }
+}
+
+const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
+    if (!sources || bytes == 0) return nullptr;
+    const auto first = address / BucketBytes;
+    const auto last = std::min<std::uint64_t>((address + bytes - 1) / BucketBytes, first + BucketCount - 1);
+    for (auto index = first; index <= last; ++index) {
+        const auto bucket = bucketOf(index * BucketBytes);
+        if (buckets[bucket].epochWithoutOwner.load(std::memory_order_acquire) > stamp || blocks[blockOf(index)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) {
+            const auto* source = sources[bucket].load(std::memory_order_relaxed);
+            return source != nullptr ? source : "untagged";
+        }
+    }
+    return nullptr;
 }
 
 void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner) {
@@ -53,7 +73,7 @@ bool ChangeLog::moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owne
     return true;
 }
 
-std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner) {
+std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source) {
     if (bytes == 0) return Serial();
     const auto epoch = serial.fetch_add(1, std::memory_order_acq_rel) + 1;
     notes.Add();
@@ -61,6 +81,9 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
     const auto first = address / BucketBytes;
     const auto last = (address + bytes - 1) / BucketBytes;
     const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
+    if (sources && owner == 0u) {
+        for (auto index = first; index < end; ++index) sources[bucketOf(index * BucketBytes)].store(source != nullptr ? source : "untagged", std::memory_order_relaxed);
+    }
     for (auto index = first; index < end;) {
         if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
             const auto block = blockOf(index);
@@ -183,7 +206,7 @@ thread_local std::uintptr_t storeOwner = 0;
 
 void noteStore(std::uint64_t address, std::uint64_t bytes) {
     if (storeOwner == 0u) Downgrades::WatchTouch("a guest store", address, bytes);
-    Shared().Note(address, bytes, storeOwner);
+    Shared().Note(address, bytes, storeOwner, "guest store");
 }
 
 }
@@ -217,14 +240,14 @@ ChangeLog& GpuWrites() {
 
 void NoteImage(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner) {
     if (owner == 0u) Downgrades::WatchTouch("an existing-cache image note", address, bytes);
-    Shared().Note(address, bytes, owner);
+    Shared().Note(address, bytes, owner, "existing-cache image");
     Images().Note(address, bytes, owner);
     if (owner != ImageSetOwner) GpuWrites().Note(address, bytes, owner);
 }
 
-void NoteRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uintptr_t owner) {
+void NoteRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uintptr_t owner, const char* source) {
     for (const auto& [begin, end] : ranges) {
-        if (end > begin) Shared().Note(begin, end - begin, owner);
+        if (end > begin) Shared().Note(begin, end - begin, owner, source);
     }
     RouteMemory::NoteGpuWrites(ranges);
 }
