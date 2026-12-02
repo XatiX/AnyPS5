@@ -46,7 +46,9 @@ void traceDescriptorBases(std::uint64_t address, std::size_t bytes) {
         std::uint64_t high = 0;
         std::uint32_t format = 7;
         std::uint32_t tile = 4;
+        double afterSeconds = 0.0;
     };
+    static const auto start = std::chrono::steady_clock::now();
     static const Filter filter = [] {
         Filter parsed;
         const char* value = std::getenv("APS5_RECODE_TRACE_TSHARP_SHAPE");
@@ -56,10 +58,12 @@ void traceDescriptorBases(std::uint64_t address, std::size_t bytes) {
         if (end != nullptr && *end == '-') parsed.high = std::strtoull(end + 1, &end, 16);
         if (end != nullptr && *end == ':') parsed.format = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
         if (end != nullptr && *end == ':') parsed.tile = static_cast<std::uint32_t>(std::strtoul(end + 1, &end, 10));
+        if (end != nullptr && *end == ':') parsed.afterSeconds = std::strtod(end + 1, &end);
         return parsed;
     }();
     const std::pair<std::uint64_t, std::uint64_t> window{filter.low, filter.high};
     if (window.second <= window.first || address >= window.second || address + bytes <= window.first) return;
+    if (filter.afterSeconds > 0.0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < filter.afterSeconds) return;
     const auto begin = std::max(address, window.first);
     const auto end = std::min<std::uint64_t>(address + bytes, window.second);
     if (end - begin > (std::uint64_t{64} << 20u)) return;
