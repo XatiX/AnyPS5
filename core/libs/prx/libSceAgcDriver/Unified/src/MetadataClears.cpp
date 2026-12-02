@@ -322,14 +322,15 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
         reason = "DCC clear descriptor pool full";
         return false;
     }
-    auto result = std::make_shared<Graphics::Buffer>(context, 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u) * 4u;
+    auto result = std::make_shared<Graphics::Buffer>(context, ResultBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto offset = target.dcc - span.origin;
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto descriptorOffset = offset - offset % alignment;
     const auto base = offset - descriptorOffset;
     const VkDescriptorBufferInfo keyInfo{buffer, descriptorOffset, (base + target.dccKeys + 3u) & ~std::uint64_t{3u}};
-    const VkDescriptorBufferInfo resultInfo{result->Handle(), 0, 16};
+    const VkDescriptorBufferInfo resultInfo{result->Handle(), 0, ResultBytes};
     const VkDescriptorImageInfo imageInfo{VK_NULL_HANDLE, surface.SlicesStorageView(0u, elementBytes), VK_IMAGE_LAYOUT_GENERAL};
     std::array<VkWriteDescriptorSet, 3> writes{};
     for (std::uint32_t index = 0; index < writes.size(); ++index) {
@@ -343,7 +344,7 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     writes[1].pBufferInfo = &resultInfo;
     writes[2].pImageInfo = &imageInfo;
     context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, result->Handle(), 0, 16, 0u);
+    context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, result->Handle(), 0, ResultBytes, 0u);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, surface.Volume() ? volumePipeline : pipeline);
     context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
@@ -367,13 +368,22 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     expand(recorder, buffer, target.dcc, offset, target.dccKeys);
     recorder.Keep(std::static_pointer_cast<void>(result));
     recorder.OnComplete([result, mixed = mixedKeys, dcc = target.dcc, keys = target.dccKeys, width = resource.width, height = resource.height, format = target.format, elementBytes, volume = surface.Volume()] {
-        std::array<std::uint32_t, 4> state{};
+        std::array<std::uint32_t, 4u + 8u + 256u> state{};
         std::memcpy(state.data(), result->Bytes().data(), sizeof(state));
         if (state[0] == 0u) return;
         mixed->fetch_add(1, std::memory_order_relaxed);
         static std::atomic<std::uint32_t> lines{0};
         if (volume || lines.fetch_add(1, std::memory_order_relaxed) >= 40u) return;
-        std::fprintf(stderr, "[recode-metadata] mixed DCC keys at 0x%llx: %llu keys for %ux%u format %d (%u bytes per element), %u differ from the first, first at %llu, last at %u\n", static_cast<unsigned long long>(dcc), static_cast<unsigned long long>(keys), width, height, static_cast<int>(format), elementBytes, state[3], static_cast<unsigned long long>(keys - state[1]), state[2]);
+        std::string phases;
+        for (std::size_t phase = 0; phase < 8u; ++phase) phases += " " + std::to_string(state[4u + phase]);
+        std::string codes;
+        for (std::size_t code = 0; code < 256u; ++code) {
+            if (state[12u + code] == 0u) continue;
+            char text[32];
+            std::snprintf(text, sizeof(text), " %02zx:%u", code, state[12u + code]);
+            codes += text;
+        }
+        std::fprintf(stderr, "[recode-metadata] mixed DCC keys at 0x%llx: %llu keys for %ux%u format %d (%u bytes per element), %u differ from the first, first at %llu, last at %u; differing by index mod 8:%s; codes:%s\n", static_cast<unsigned long long>(dcc), static_cast<unsigned long long>(keys), width, height, static_cast<int>(format), elementBytes, state[3], static_cast<unsigned long long>(keys - state[1]), state[2], phases.c_str(), codes.c_str());
     });
     std::lock_guard lock(mutex);
     counts.dccApplied++;

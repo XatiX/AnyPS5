@@ -3,7 +3,7 @@
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Keys { uint words[]; } keys;
-layout(set = 0, binding = 1, std430) buffer Result { uint mixed; uint firstFromEnd; uint lastDiffering; uint differing; } result;
+layout(set = 0, binding = 1, std430) buffer Result { uint mixed; uint firstFromEnd; uint lastDiffering; uint differing; uint byPhase[8]; uint byCode[256]; } result;
 layout(set = 0, binding = 2) writeonly uniform uimage2DArray target;
 
 layout(push_constant) uniform Push {
@@ -35,11 +35,14 @@ int slotOf(uint code) {
 void main() {
     uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
     if (push.mode == 0u) {
-        if (index < push.count && keyAt(index) != keyAt(0u)) {
+        if (index >= push.count) return;
+        atomicAdd(result.byCode[keyAt(index)], 1u);
+        if (keyAt(index) != keyAt(0u)) {
             atomicOr(result.mixed, 1u);
             atomicMax(result.firstFromEnd, push.count - index);
             atomicMax(result.lastDiffering, index);
             atomicAdd(result.differing, 1u);
+            atomicAdd(result.byPhase[index % 8u], 1u);
         }
         return;
     }
