@@ -639,6 +639,8 @@ struct Totals {
     std::uint64_t knownWriteNotesSkipped = 0;
     std::uint64_t readShapesKept = 0;
     std::uint64_t readShapesRetiredOnWrite = 0;
+    std::uint64_t sameBackingSeveral = 0;
+    std::uint64_t newerOverlapping = 0;
     std::uint64_t knownWriteBytes = 0;
     std::uint64_t copyBacks = 0;
     std::uint64_t copyBackBytes = 0;
@@ -2313,7 +2315,7 @@ public:
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
         line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
-        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write)";
+        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write)" + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
         line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
         {
@@ -5915,8 +5917,31 @@ private:
         return any;
     }
 
+    void noteNewestRecord(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
+        const Images::Surface* first = nullptr;
+        const Images::Surface* newest = nullptr;
+        std::size_t backings = 0;
+        for (const auto& record : overlapping) {
+            if (!record->seeded || record->retired) continue;
+            if (Images::SameBacking(record->key, key)) {
+                backings++;
+                if (first == nullptr) first = record.get();
+            }
+            if (record->gpuNewer && (newest == nullptr || record->imageStamp > newest->imageStamp)) newest = record.get();
+        }
+        if (backings > 1u) totals.sameBackingSeveral++;
+        if (first == nullptr || newest == nullptr || newest == first || newest->imageStamp <= first->imageStamp) return;
+        totals.newerOverlapping++;
+        if (totals.newerOverlapping > 24u) return;
+        const auto& a = first->key;
+        const auto& b = newest->key;
+        std::fprintf(stderr, "[recode-newest] %s by %016llx asked 0x%llx %ux%u fmt %u: same-backing record %ux%u fmt %u tile %u (gpu %d stamp %llu) is older than overlapping 0x%llx %ux%u fmt %u tile %u (stamp %llu)\n", askOrigin, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), static_cast<unsigned long long>(key.address), key.width, key.height, key.format, a.width, a.height, a.format, a.tileMode, first->gpuNewer ? 1 : 0, static_cast<unsigned long long>(first->imageStamp), static_cast<unsigned long long>(b.address), b.width, b.height, b.format, b.tileMode, static_cast<unsigned long long>(newest->imageStamp));
+    }
+
     std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr) {
         const auto overlapping = table.Overlapping(key.address, key.bytes);
+        static const bool checksNewest = std::getenv("APS5_RECODE_CHECK_NEWEST_RECORD") != nullptr;
+        if (checksNewest) noteNewestRecord(overlapping, key);
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
             table.Touch(*record);
