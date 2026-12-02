@@ -2,12 +2,15 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -22,6 +25,7 @@
 #include <set>
 #include <spirv/unified1/spirv.hpp>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <string>
@@ -36,9 +40,50 @@ namespace {
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
+void traceDescriptorBases(std::uint64_t address, std::size_t bytes) {
+    static const std::pair<std::uint64_t, std::uint64_t> window = [] {
+        const char* value = std::getenv("APS5_RECODE_TRACE_TSHARP_SHAPE");
+        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        char* end = nullptr;
+        const auto low = std::strtoull(value, &end, 16);
+        const auto high = end != nullptr && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : 0ull;
+        return std::pair<std::uint64_t, std::uint64_t>{low, high};
+    }();
+    if (window.second <= window.first || address >= window.second || address + bytes <= window.first) return;
+    const auto begin = std::max(address, window.first);
+    const auto end = std::min<std::uint64_t>(address + bytes, window.second);
+    if (end - begin > (std::uint64_t{64} << 20u)) return;
+    std::vector<std::byte> data(static_cast<std::size_t>(end - begin));
+    try {
+        GuestMemory::ReadCommitted(begin, data);
+    } catch (const std::exception&) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::uint64_t> last;
+    static std::uint64_t printed = 0;
+    const auto first = static_cast<std::size_t>((32u - (begin & 31u)) & 31u);
+    for (std::size_t offset = first; offset + 32u <= data.size(); offset += 32u) {
+        std::array<std::uint32_t, 8> words{};
+        std::memcpy(words.data(), data.data() + offset, sizeof(words));
+        if (((words[1] >> 30u) | ((words[2] & 0xfffu) << 2u)) != 1023u || ((words[2] >> 14u) & 0x3fffu) != 1023u) continue;
+        const auto decoded = Graphics::TryDecodeTextureResource(words);
+        if (decoded.rejection != nullptr || decoded.resource.format != 7u || static_cast<std::uint32_t>(decoded.resource.tileMode) != 4u) continue;
+        const auto slot = begin + offset;
+        std::lock_guard lock(mutex);
+        if (printed >= 40000u || (last.size() >= 64u && !last.contains(slot))) continue;
+        if (const auto found = last.find(slot); found != last.end() && found->second == decoded.resource.baseAddress) continue;
+        last[slot] = decoded.resource.baseAddress;
+        ++printed;
+        const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "[recode-tsharp-shape] at %lld us slot 0x%llx base 0x%llx gpu-written %d pending %d\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(slot), static_cast<unsigned long long>(decoded.resource.baseAddress), MemoryCore::Get().Written().Any(slot, 32u) ? 1 : 0, MemoryCore::Get().GpuWritesPending(slot, 32u) ? 1 : 0);
+    }
+}
+
 ShaderMemory::PendingWrite capturePendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
     static const bool traces = std::getenv("APS5_RECODE_TRACE_CAPTURE_PENDING") != nullptr;
     static const bool settles = std::getenv("APS5_RECODE_SETTLE_CAPTURE") != nullptr;
+    if (settles) NoteCaptureHazard(address, bytes);
     if ((traces || settles) && MemoryCore::Get().Written().Any(address, bytes)) {
         static std::atomic<std::uint64_t> overlaps{0};
         static std::atomic<std::uint64_t> settled{0};
@@ -54,10 +99,12 @@ ShaderMemory::PendingWrite capturePendingSpan(std::uint64_t address, std::size_t
                 pages.push_back(page);
                 const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 const auto [waitsFailed, stillPending] = MemoryCore::Get().SettleFailures();
-                std::fprintf(stderr, "[recode-capture-pending] at %lld us 0x%llx+0x%llx GPU-written not landed, overlaps %llu, settled %llu, unsettled %llu (waits failed %llu, still pending %llu)\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(overlaps.load()), static_cast<unsigned long long>(settled.load()), static_cast<unsigned long long>(unsettled.load()), static_cast<unsigned long long>(waitsFailed), static_cast<unsigned long long>(stillPending));
+                const auto [writerWaits, writerTimeouts] = ResolvedWriterWaits();
+                std::fprintf(stderr, "[recode-capture-pending] at %lld us 0x%llx+0x%llx GPU-written not landed, overlaps %llu, settled %llu, unsettled %llu (waits failed %llu, still pending %llu), waits for resolved writers %llu (timed out %llu)\n", static_cast<long long>(microseconds), static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(overlaps.load()), static_cast<unsigned long long>(settled.load()), static_cast<unsigned long long>(unsettled.load()), static_cast<unsigned long long>(waitsFailed), static_cast<unsigned long long>(stillPending), static_cast<unsigned long long>(writerWaits), static_cast<unsigned long long>(writerTimeouts));
             }
         }
     }
+    traceDescriptorBases(address, bytes);
     return DriverDetail::Driver::QueryPendingSpan(address, bytes, known);
 }
 

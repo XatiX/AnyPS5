@@ -25,6 +25,7 @@
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "Recompiler.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -40,6 +42,7 @@
 #include <span>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace AgcDriver::Unified::Resolve {
@@ -250,6 +253,105 @@ ResolveInput copyOf(const DecodeState& state) {
     return input;
 }
 
+struct PendingWriter {
+    std::uint32_t queue = 0;
+    std::uint64_t submission = 0;
+    std::uint32_t packetOffset = 0;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+};
+
+struct QueueWrites {
+    std::deque<PendingWriter> entries;
+    std::deque<PendingWriter> large;
+    std::unordered_map<std::uint64_t, std::uint32_t> pages;
+};
+
+struct PendingWriters {
+    static constexpr std::size_t Bound = 4096;
+    static constexpr std::size_t CapturedBound = 512;
+    static constexpr std::uint64_t CapturedGrain = 0x10000;
+    static constexpr std::uint64_t LargeBytes = std::uint64_t{16} << 20u;
+    std::mutex mutex;
+    std::deque<PendingWriter> writers;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> captured;
+    std::map<std::uint32_t, QueueWrites> queues;
+    std::atomic<std::uint64_t> waits{0};
+    std::atomic<std::uint64_t> timeouts{0};
+    std::atomic<std::uint64_t> hazards{0};
+};
+
+PendingWriters& pendingWriters() {
+    static auto& writers = *new PendingWriters();
+    return writers;
+}
+
+bool tracksWriters() {
+    static const bool tracks = std::getenv("APS5_RECODE_SETTLE_CAPTURE") != nullptr && Loop::OwnsLoop();
+    return tracks;
+}
+
+thread_local std::uint32_t resolvingQueue = ~0u;
+
+bool capturedOverlaps(const PendingWriters& all, std::uint64_t begin, std::uint64_t end) {
+    return std::ranges::any_of(all.captured, [&](const auto& range) { return range.first < end && begin < range.second; });
+}
+
+bool passed(const PendingWriter& writer) {
+    return Loop::Passed(writer.queue, writer.submission, writer.packetOffset);
+}
+
+void pruneQueueWrites(QueueWrites& writes) {
+    while (!writes.entries.empty() && passed(writes.entries.front())) {
+        const auto& entry = writes.entries.front();
+        for (auto page = entry.begin / PendingWriters::CapturedGrain; page * PendingWriters::CapturedGrain < entry.end; ++page) {
+            if (const auto found = writes.pages.find(page); found != writes.pages.end() && --found->second == 0u) writes.pages.erase(found);
+        }
+        writes.entries.pop_front();
+    }
+    while (!writes.large.empty() && passed(writes.large.front())) writes.large.pop_front();
+}
+
+void noteWriters(const Operation& operation, const ResolvedDraw* resolved) {
+    if (resolved == nullptr || !tracksWriters()) return;
+    auto& all = pendingWriters();
+    std::lock_guard lock(all.mutex);
+    auto& writes = all.queues[operation.queue];
+    pruneQueueWrites(writes);
+    if (!all.captured.empty()) std::erase_if(all.writers, passed);
+    for (const auto& use : resolved->uses) {
+        if (!use.write || use.size == 0u) continue;
+        const PendingWriter writer{operation.queue, operation.submission, operation.packetOffset, use.address, use.address + use.size};
+        if (use.size > PendingWriters::LargeBytes) {
+            if (writes.large.size() < PendingWriters::Bound) writes.large.push_back(writer);
+        } else if (writes.entries.size() < PendingWriters::Bound) {
+            writes.entries.push_back(writer);
+            for (auto page = writer.begin / PendingWriters::CapturedGrain; page * PendingWriters::CapturedGrain < writer.end; ++page) ++writes.pages[page];
+        }
+        if (!capturedOverlaps(all, writer.begin, writer.end)) continue;
+        if (all.writers.size() >= PendingWriters::Bound) all.writers.pop_front();
+        all.writers.push_back(writer);
+    }
+}
+
+void waitCapturedWriters(std::uint32_t queue) {
+    if (!tracksWriters()) return;
+    auto& all = pendingWriters();
+    std::vector<PendingWriter> due;
+    {
+        std::lock_guard lock(all.mutex);
+        std::erase_if(all.writers, [](const PendingWriter& writer) { return Loop::Passed(writer.queue, writer.submission, writer.packetOffset); });
+        std::ranges::copy_if(all.writers, std::back_inserter(due), [&](const PendingWriter& writer) { return writer.queue == queue; });
+    }
+    for (const auto& writer : due) {
+        all.waits.fetch_add(1, std::memory_order_relaxed);
+        if (Loop::WaitPassed(writer.queue, writer.submission, writer.packetOffset, std::chrono::milliseconds(2000))) continue;
+        if (all.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-capture-writer] waited 2 s for queue 0x%x submission %llu offset %u (writes 0x%llx+0x%llx) to be recorded\n", writer.queue, static_cast<unsigned long long>(writer.submission), writer.packetOffset, static_cast<unsigned long long>(writer.begin), static_cast<unsigned long long>(writer.end - writer.begin));
+        std::lock_guard lock(all.mutex);
+        std::erase_if(all.writers, [&](const PendingWriter& held) { return held.queue == writer.queue && held.submission == writer.submission && held.packetOffset == writer.packetOffset; });
+    }
+}
+
 class Resolver {
 public:
     void Attach(const std::shared_ptr<VulkanDevice>& device) {
@@ -348,12 +450,16 @@ public:
             std::shared_ptr<const ResolvedDraw> dispatch;
             std::shared_ptr<VulkanDevice> device;
             const Graphics::Context* bound = nullptr;
+            waitCapturedWriters(operation.queue);
             {
                 std::lock_guard lock(mutex);
+                resolvingQueue = operation.queue;
                 dispatch = resolveDispatch(operation, state);
+                resolvingQueue = ~0u;
                 device = attached;
                 bound = context.get();
             }
+            noteWriters(operation, dispatch.get());
             if (dispatch != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *dispatch);
             if (Loop::OwnsLoop()) {
                 Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(dispatch), state));
@@ -368,9 +474,13 @@ public:
         }
         std::shared_ptr<const ResolvedDraw> draw;
         if (operation.resolved) {
+            waitCapturedWriters(operation.queue);
             std::lock_guard lock(mutex);
+            resolvingQueue = operation.queue;
             draw = resolve(operation, state);
+            resolvingQueue = ~0u;
         }
+        noteWriters(operation, draw.get());
         if (Loop::OwnsLoop()) {
             Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(draw), state));
             return;
@@ -1184,6 +1294,47 @@ void Consume(const Operation& operation, const DecodeState& state) {
     jobs.jobs.emplace_back(operation, std::move(input));
     jobs.deepest = std::max(jobs.deepest, jobs.jobs.size());
     jobs.ready.notify_one();
+}
+
+void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes) {
+    static const std::pair<std::uint64_t, std::uint64_t> window = [] {
+        const char* value = std::getenv("APS5_RECODE_CAPTURE_HAZARD_WINDOW");
+        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0, ~std::uint64_t{0}};
+        char* end = nullptr;
+        const auto low = std::strtoull(value, &end, 16);
+        const auto high = end != nullptr && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : ~0ull;
+        return std::pair<std::uint64_t, std::uint64_t>{low, high};
+    }();
+    if (bytes == 0u || !tracksWriters() || resolvingQueue == ~0u || address >= window.second || address + bytes <= window.first) return;
+    auto& all = pendingWriters();
+    const auto begin = address & ~(PendingWriters::CapturedGrain - 1u);
+    const auto end = (address + bytes + PendingWriters::CapturedGrain - 1u) & ~(PendingWriters::CapturedGrain - 1u);
+    std::lock_guard lock(all.mutex);
+    const auto found = all.queues.find(resolvingQueue);
+    if (found == all.queues.end()) return;
+    auto& writes = found->second;
+    pruneQueueWrites(writes);
+    bool pending = false;
+    for (auto page = begin / PendingWriters::CapturedGrain; !pending && page * PendingWriters::CapturedGrain < end; ++page) pending = writes.pages.contains(page);
+    for (const auto& writer : writes.large) {
+        if (pending) break;
+        pending = writer.begin < address + bytes && address < writer.end;
+    }
+    if (!pending || capturedOverlaps(all, begin, end)) return;
+    all.hazards.fetch_add(1, std::memory_order_relaxed);
+    if (all.captured.size() < 40u) std::fprintf(stderr, "[recode-capture-hazard] queue 0x%x captures 0x%llx+0x%llx while an earlier resolved write to it is not recorded yet\n", resolvingQueue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+    for (auto& range : all.captured) {
+        if (range.first <= end && begin <= range.second) {
+            range = {std::min(range.first, begin), std::max(range.second, end)};
+            return;
+        }
+    }
+    if (all.captured.size() < PendingWriters::CapturedBound) all.captured.emplace_back(begin, end);
+}
+
+std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits() {
+    auto& all = pendingWriters();
+    return {all.waits.load(std::memory_order_relaxed), all.timeouts.load(std::memory_order_relaxed)};
 }
 
 std::string Line() {

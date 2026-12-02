@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -66,6 +67,8 @@ struct ResolvedDraw {
 [[nodiscard]] bool DispatchesRoutedOn(std::uint32_t queue);
 void Attach(const std::shared_ptr<VulkanDevice>& device);
 void Consume(const Operation& operation, const DecodeState& state);
+void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
+[[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits();
 [[nodiscard]] std::string Line();
 [[nodiscard]] std::string TakeRefusal();
 [[nodiscard]] std::chrono::milliseconds HandoffWait();
