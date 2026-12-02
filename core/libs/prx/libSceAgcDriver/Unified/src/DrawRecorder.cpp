@@ -3947,6 +3947,7 @@ private:
     }
 
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
+        recordingProgram = dispatch.stages.empty() ? 0u : dispatch.stages.back().program.codeAddress;
         dumpImageReads(context, dispatch);
         writtenRecords.clear();
         stageStorageImages.clear();
