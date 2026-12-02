@@ -31,11 +31,39 @@ std::uint64_t StripedCount::Sum() const noexcept {
 
 ChangeLog::ChangeLog() : buckets(new Bucket[BucketCount]), blocks(new Bucket[BlockCount]), regions(new std::atomic<std::uint64_t>[RegionCount]) {
     for (std::size_t region = 0; region < RegionCount; ++region) regions[region].store(0, std::memory_order_relaxed);
+    static const bool precise = std::getenv("APS5_RECODE_COARSE_CHANGES") == nullptr;
+    if (precise) recent.reset(new Recent[RecentCount]);
     static const bool tracksSources = std::getenv("APS5_RECODE_NOTE_SOURCES") != nullptr;
     if (tracksSources) {
         sources.reset(new std::atomic<const char*>[BucketCount]);
         for (std::size_t bucket = 0; bucket < BucketCount; ++bucket) sources[bucket].store(nullptr, std::memory_order_relaxed);
     }
+}
+
+bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::uintptr_t* changedOwner) const {
+    if (!ChangedSince(address, bytes, stamp, owner)) return false;
+    const auto coarse = [&] {
+        if (changedOwner != nullptr) *changedOwner = ChangedOwner(address, bytes, stamp);
+        return true;
+    };
+    if (!recent) return coarse();
+    const auto end = address + bytes;
+    std::lock_guard lock(recentMutex);
+    const auto count = std::min<std::uint64_t>(recentNext, RecentCount);
+    std::uint32_t older = 0;
+    for (std::uint64_t step = 1; step <= count; ++step) {
+        const auto& entry = recent[(recentNext - step) & (RecentCount - 1)];
+        if (entry.epoch <= stamp) {
+            if (++older == 64u) return false;
+            continue;
+        }
+        older = 0;
+        if (entry.begin >= end || entry.end <= address || (owner != 0u && entry.owner == owner)) continue;
+        if (changedOwner != nullptr) *changedOwner = entry.owner;
+        return true;
+    }
+    if (recentNext <= RecentCount) return false;
+    return coarse();
 }
 
 const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
@@ -83,6 +111,11 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
     const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
     if (sources && owner == 0u) {
         for (auto index = first; index < end; ++index) sources[bucketOf(index * BucketBytes)].store(source != nullptr ? source : "untagged", std::memory_order_relaxed);
+    }
+    if (recent) {
+        std::lock_guard lock(recentMutex);
+        recent[recentNext & (RecentCount - 1)] = {address, address + bytes, epoch, owner};
+        ++recentNext;
     }
     for (auto index = first; index < end;) {
         if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {

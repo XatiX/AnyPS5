@@ -419,9 +419,10 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlapping(std::uint64
 bool SurfaceTable::ChangedSinceWrite(const Surface& surface) const {
     std::lock_guard lock(mutex);
     const auto owner = OwnerOf(surface);
-    if (shared.ChangedSince(surface.key.address, surface.key.bytes, surface.stamp, owner)) return true;
-    if (!gpuWrites.ChangedSince(surface.key.address, surface.key.bytes, surface.imageStamp, owner)) return false;
-    return gpuWrites.ChangedOwner(surface.key.address, surface.key.bytes, surface.imageStamp) != Events::TargetOwner;
+    if (shared.ChangedSincePrecise(surface.key.address, surface.key.bytes, surface.stamp, owner)) return true;
+    std::uintptr_t writer = 0;
+    if (!gpuWrites.ChangedSincePrecise(surface.key.address, surface.key.bytes, surface.imageStamp, owner, &writer)) return false;
+    return writer != Events::TargetOwner;
 }
 
 bool SurfaceTable::ChangedOnlyByLiveRecords(const Surface& surface) const {
