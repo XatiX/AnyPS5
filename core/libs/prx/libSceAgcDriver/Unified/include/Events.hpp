@@ -91,7 +91,7 @@ private:
         std::uint64_t epoch = 0;
         std::uintptr_t owner = 0;
     };
-    static constexpr std::size_t RecentCount = std::size_t{1} << 15u;
+    static constexpr std::size_t RecentCount = std::size_t{1} << 18u;
     std::unique_ptr<Recent[]> recent;
     std::uint64_t recentNext = 0;
     mutable std::mutex recentMutex;
