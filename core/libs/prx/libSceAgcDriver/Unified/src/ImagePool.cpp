@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -12,6 +14,7 @@
 namespace AgcDriver::Unified::Images {
 
 ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {
+    if (Graphics::MemoryAccounting::Enabled()) accountingContext = std::make_shared<const Graphics::Context>(context);
     if (const char* value = std::getenv("APS5_RECODE_POOL_BLOCK_MB"); value != nullptr) {
         const auto megabytes = std::strtoull(value, nullptr, 10);
         if (megabytes >= 16u && megabytes <= 256u) blockBytes = static_cast<VkDeviceSize>(megabytes) << 20u;
@@ -64,8 +67,23 @@ void ImagePool::giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size) {
     block.largestFree = std::max(block.largestFree, at->second);
 }
 
+void ImagePool::account(VkDeviceMemory memory, const VkMemoryAllocateInfo& allocation, const char* category) {
+    if (accountingContext == nullptr) return;
+    Graphics::MemoryAccounting::Record(device, memory, allocation, accountingContext->memory, category);
+}
+
+void ImagePool::reportMemory() {
+    if (accountingContext == nullptr || accountingContext->memoryProperties2 == nullptr) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    properties.pNext = &reported;
+    accountingContext->memoryProperties2(accountingContext->physical, &properties);
+    Graphics::MemoryAccounting::Report(*accountingContext, reported, Graphics::StorageTextureBudgetSnapshot{});
+}
+
 VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint32_t memoryType, PooledMemory& out, VkDeviceSize pooledLimit) {
     out = {};
+    reportMemory();
     const auto alignment = std::max<VkDeviceSize>(requirements.alignment, 1u);
     if (requirements.size > std::min(pooledLimit, blockBytes)) {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -79,6 +97,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
             if (released != 0u) result = allocateMemory(device, &allocation, nullptr, &out.memory);
         }
         if (result != VK_SUCCESS) return result;
+        account(out.memory, allocation, "recode dedicated image");
         out.size = requirements.size;
         out.dedicated = true;
         std::lock_guard lock(mutex);
@@ -115,6 +134,7 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     auto result = allocateMemory(device, &allocation, nullptr, &block->memory);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && releaseSpares() != 0u) result = allocateMemory(device, &allocation, nullptr, &block->memory);
     if (result != VK_SUCCESS) return result;
+    account(block->memory, allocation, "recode image pool block");
     block->memoryType = memoryType;
     block->largestFree = blockBytes;
     block->free.emplace(0u, blockBytes);
@@ -179,6 +199,10 @@ void runDeferredFrees() {
 }
 
 void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free) {
+    if (Graphics::MemoryAccounting::Enabled()) {
+        Graphics::MemoryAccounting::Free(free, device, memory, nullptr);
+        return;
+    }
     if (freesInline()) {
         free(device, memory, nullptr);
         return;

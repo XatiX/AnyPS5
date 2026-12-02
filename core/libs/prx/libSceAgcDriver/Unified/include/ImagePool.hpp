@@ -64,6 +64,9 @@ private:
     std::uint64_t spareLimit = 4;
     PFN_vkAllocateMemory allocateMemory = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
+    std::shared_ptr<const Graphics::Context> accountingContext;
+    void account(VkDeviceMemory memory, const VkMemoryAllocateInfo& allocation, const char* category);
+    void reportMemory();
     mutable std::mutex mutex;
     std::vector<std::unique_ptr<Block>> blocks;
     PoolCounts counts;
