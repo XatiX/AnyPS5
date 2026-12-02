@@ -671,6 +671,7 @@ struct Totals {
     std::uint64_t writeBackNewerRestamps = 0;
     std::uint64_t olderWrittenBackFirst = 0;
     std::uint64_t targetsKeptForReads = 0;
+    std::uint64_t flushRestamps = 0;
     std::uint64_t shapesReadFirst = 0;
     std::uint64_t recordsStartedCleared = 0;
     std::uint64_t layerTargets = 0;
@@ -2374,7 +2375,7 @@ public:
             line += "; HTILE checks finished: every tile cleared " + std::to_string(outcomes.cleared) + ", no tile cleared " + std::to_string(outcomes.untouched) + ", tiles disagree (not applied) " + std::to_string(outcomes.mixed);
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
-        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.olderWrittenBackFirst) + " older overlapping records written back before a newer one, " + std::to_string(totals.targetsKeptForReads) + " live targets of the draw kept through a read of another shape over them, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
+        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.olderWrittenBackFirst) + " older overlapping records written back before a newer one, " + std::to_string(totals.targetsKeptForReads) + " live targets of the draw kept through a read of another shape over them, " + std::to_string(totals.flushRestamps) + " records re-stamped after a full write-back flush, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
         if (!totals.dropSources.empty()) {
             line += "; dropped hand-overs by ownerless change source:";
             for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
@@ -2466,13 +2467,26 @@ public:
         if (device != context.device) return 0u;
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         if (auto* table = Resolve::Surfaces(); table != nullptr && ownsImages()) {
-            for (const auto& record : table->StaleOverlapping(0u, MirrorWindow())) {
+            static const bool unordered = std::getenv("APS5_RECODE_WRITE_BACK_ALL_UNORDERED") != nullptr;
+            auto stale = table->StaleOverlapping(0u, MirrorWindow());
+            if (!unordered) std::ranges::stable_sort(stale, {}, [](const std::shared_ptr<Images::Surface>& record) { return record->stamp; });
+            std::vector<std::shared_ptr<Images::Surface>> done;
+            for (const auto& record : stale) {
                 if (record->retired || table->ChangedSinceWrite(*record)) continue;
                 std::string reason;
                 if (!surfaceDetiler->WriteBack(recorder, record, reason)) continue;
                 noteWrittenBack(recorder, record->key.address, record->key.bytes);
                 table->MarkWrittenBack(*record);
+                done.push_back(record);
                 ++written;
+            }
+            if (!unordered) {
+                for (const auto& record : done) {
+                    if (record->retired || !record->gpuNewer) continue;
+                    table->MarkGpuWritten(*record);
+                    table->MarkWrittenBack(*record);
+                    totals.flushRestamps++;
+                }
             }
         }
         if (Images::DepthRecordsOn()) {
