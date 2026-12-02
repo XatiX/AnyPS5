@@ -86,11 +86,12 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
         std::memset(bytes.data(), 0, bytes.size());
         const auto window = ledger->OpenWindow();
         const Abi::Header mirror{Abi::MirrorVersion, 0, sizeof(std::uint64_t), 0};
-        const std::uint64_t limit = MirrorWindow();
+        const std::uint64_t limit = MirrorWindowEnd();
+        const std::uint64_t base = window - MirrorGuestBase();
         std::memcpy(bytes.data(), &mirror, sizeof(mirror));
-        std::memcpy(bytes.data() + Abi::MirrorBaseWord * sizeof(std::uint32_t), &window, sizeof(window));
+        std::memcpy(bytes.data() + Abi::MirrorBaseWord * sizeof(std::uint32_t), &base, sizeof(base));
         std::memcpy(bytes.data() + Abi::MirrorLimitWord * sizeof(std::uint32_t), &limit, sizeof(limit));
-        std::fprintf(stderr, "[recode-residency] mirror addressing: guest 0x0+0x%llx at device 0x%llx\n", static_cast<unsigned long long>(limit), static_cast<unsigned long long>(window));
+        std::fprintf(stderr, "[recode-residency] mirror addressing: guest 0x%llx+0x%llx at device 0x%llx\n", static_cast<unsigned long long>(MirrorGuestBase()), static_cast<unsigned long long>(MirrorWindow()), static_cast<unsigned long long>(window));
         if (window == 0u) throw std::runtime_error("the mirror window could not be created");
     }
     for (const auto& [address, size] : queued) ledger->Add(address, size);
@@ -104,7 +105,7 @@ void ResidencyService::Detach() {
     std::lock_guard lock(mutex);
     if (!attached.load(std::memory_order_acquire)) return;
     if (ledger != nullptr) {
-        for (const auto& span : ledger->Covering(0u, MirrorWindow())) queued.emplace_back(span.address, span.size);
+        for (const auto& span : ledger->Covering(MirrorGuestBase(), MirrorWindow())) queued.emplace_back(span.address, span.size);
     }
     uploads.reset();
     ledger.reset();
@@ -406,7 +407,7 @@ std::uint64_t ResidencyService::TranslateMapped(std::uint64_t address, std::uint
 std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint64_t address, std::uint64_t size) const {
     if (!Attached() || size == 0) return {0u, 0u};
     std::lock_guard lock(mutex);
-    if (address + size > MirrorWindow()) return {0u, 0u};
+    if (address < MirrorGuestBase() || address + size > MirrorWindowEnd()) return {0u, 0u};
     const auto held = ledger->HeldPrefix(address, size);
     if (held == 0u) return {0u, 0u};
     return {ledger->MirrorAddress(address), held};

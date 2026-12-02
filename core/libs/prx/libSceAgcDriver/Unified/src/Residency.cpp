@@ -33,12 +33,21 @@ constexpr std::uint64_t chunkBase(std::uint64_t address) {
 
 std::uint64_t Residency::OpenWindow() {
     std::lock_guard lock(mutex);
-    const auto* window = segments.empty() ? segmentFor(0) : segmentOf(0);
+    const auto start = MirrorGuestBase();
+    const auto* window = segments.empty() ? segmentFor(start) : segmentOf(start);
     return window != nullptr ? window->address : 0u;
 }
 
 std::uint64_t MirrorWindow() {
     return mirrorWindow.load(std::memory_order_acquire);
+}
+
+std::uint64_t MirrorGuestBase() {
+    static const std::uint64_t base = [] {
+        const char* value = std::getenv("APS5_RECODE_MIRROR_GUEST_BASE");
+        return value != nullptr ? std::strtoull(value, nullptr, 0) & ~(ChunkBytes - 1) : std::uint64_t{0};
+    }();
+    return base;
 }
 
 void SetMirrorWindow(std::uint64_t bytes) {
@@ -79,7 +88,7 @@ const DeviceBuffer* Residency::segmentFor(std::uint64_t address) {
     const auto base = segmentBase(address);
     if (const auto found = segments.find(base); found != segments.end()) return &found->second;
     auto buffer = device.CreateBuffer(MirrorSegmentSize(base));
-    while (!buffer && base == 0u && segments.empty() && MirrorWindow() > MirrorWindowStep) {
+    while (!buffer && base == MirrorGuestBase() && segments.empty() && MirrorWindow() > MirrorWindowStep) {
         SetMirrorWindow(MirrorWindow() - MirrorWindowStep);
         buffer = device.CreateBuffer(MirrorWindow());
     }

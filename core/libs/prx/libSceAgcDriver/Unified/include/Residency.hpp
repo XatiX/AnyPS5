@@ -22,18 +22,27 @@ inline constexpr std::uint64_t MirrorWindowStep = std::uint64_t{32} << 30;
 
 [[nodiscard]] std::uint64_t MirrorWindow();
 void SetMirrorWindow(std::uint64_t bytes);
+[[nodiscard]] std::uint64_t MirrorGuestBase();
+
+[[nodiscard]] inline std::uint64_t MirrorWindowEnd() {
+    return MirrorGuestBase() + MirrorWindow();
+}
 
 [[nodiscard]] inline std::uint64_t MirrorSegmentBase(std::uint64_t address) {
-    const auto window = MirrorWindow();
-    if (address < window) return 0u;
+    const auto start = MirrorGuestBase();
+    const auto end = start + MirrorWindow();
+    if (address >= start && address < end) return start;
     const auto segment = address & ~(MirrorSegmentBytes - 1);
-    return segment < window ? window : segment;
+    if (address >= end) return segment < end ? end : segment;
+    return segment;
 }
 
 [[nodiscard]] inline std::uint64_t MirrorSegmentSize(std::uint64_t base) {
-    const auto window = MirrorWindow();
-    if (base == 0u) return window;
-    if (base == window && (window & (MirrorSegmentBytes - 1)) != 0u) return ((window + MirrorSegmentBytes - 1) & ~(MirrorSegmentBytes - 1)) - window;
+    const auto start = MirrorGuestBase();
+    const auto end = start + MirrorWindow();
+    if (base == start) return MirrorWindow();
+    if (base == end && (end & (MirrorSegmentBytes - 1)) != 0u) return ((end + MirrorSegmentBytes - 1) & ~(MirrorSegmentBytes - 1)) - end;
+    if (base < start && base + MirrorSegmentBytes > start) return start - base;
     return MirrorSegmentBytes;
 }
 
