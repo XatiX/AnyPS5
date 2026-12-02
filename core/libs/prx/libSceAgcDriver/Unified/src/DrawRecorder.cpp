@@ -2190,6 +2190,26 @@ public:
         std::fprintf(stderr, "%s\n", line.c_str());
     }
 
+    struct CensusWatched {
+        std::mutex mutex;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        std::atomic<bool> any{false};
+    };
+
+    static CensusWatched& censusWatched() {
+        static CensusWatched watched;
+        return watched;
+    }
+
+    static void watchCensusRange(std::uint64_t address, std::uint64_t bytes) {
+        auto& watched = censusWatched();
+        std::lock_guard lock(watched.mutex);
+        if (watched.ranges.size() >= 8u || std::ranges::any_of(watched.ranges, [&](const auto& range) { return range.first == address; })) return;
+        watched.ranges.emplace_back(address, bytes);
+        watched.any.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[recode-writer] watching writers of bad census input 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+    }
+
     void traceWriters(const Resolve::ResolvedDraw& work, const char* what) {
         static const std::vector<std::pair<std::uint64_t, std::uint64_t>> watched = [] {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> parsed;
@@ -2208,12 +2228,18 @@ public:
             }
             return parsed;
         }();
-        if (watched.empty() || work.stages.empty()) return;
+        auto& found = censusWatched();
+        if ((watched.empty() && !found.any.load(std::memory_order_acquire)) || work.stages.empty()) return;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges = watched;
+        if (found.any.load(std::memory_order_acquire)) {
+            std::lock_guard lock(found.mutex);
+            ranges.insert(ranges.end(), found.ranges.begin(), found.ranges.end());
+        }
         const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
         for (std::size_t index = 0; index < work.uses.size(); ++index) {
             const auto& use = work.uses[index];
             if (!use.write) continue;
-            for (const auto& [address, bytes] : watched) {
+            for (const auto& [address, bytes] : ranges) {
                 if (use.address >= address + bytes || address >= use.address + use.size) continue;
                 if (!writersSeen.insert({program, use.address}).second) continue;
                 const char* kind = index >= work.imageBegin ? "image" : index >= work.targetBegin && index < work.targetEnd ? "target" : "memory";
@@ -4293,7 +4319,8 @@ private:
             std::snprintf(own, sizeof(own), "; own tile %u seeded %u mirror-stale %u; memory last changed by owner %llu, ownerless source %s; overlapping", record->key.tileMode, record->seeded ? 1u : 0u, record->mirrorStale ? 1u : 0u, static_cast<unsigned long long>(Events::Shared().ChangedOwner(address, record->key.bytes, 0u)), lastSource != nullptr ? lastSource : "unknown");
             neighbours = own + (neighbours.empty() ? std::string(" none") : neighbours);
         }
-        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat, neighbours] {
+        const auto recordBytes = record->key.bytes;
+        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat, neighbours, recordBytes] {
             buffer->Invalidate();
             const auto bytes = buffer->Bytes();
             if (const auto& dump = censusDump(); sequence < dump.count) {
@@ -4364,6 +4391,7 @@ private:
             if (read) std::fprintf(stderr, "[recode-nan-read] %u program %016llx reads record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
             if (read) std::fprintf(stderr, ", layers with content %u of %u, guest memory samples non-zero %llu, record format %u, last written by %s%016llx%s", filledLayers, layers, static_cast<unsigned long long>(guestNonzero), recordFormat, lastWriter == 0u ? "memory " : "", static_cast<unsigned long long>(lastWriter), gpuNewer ? " (GPU-newer)" : "");
             if (read && (bad != 0u || huge != 0u)) std::fputs(neighbours.c_str(), stderr);
+            if (read && bad != 0u && lastWriter == 0u) watchCensusRange(address, recordBytes);
             if (read) std::fputc(10, stderr);
             else if (!censusSizes().empty()) {
                 std::fprintf(stderr, "[recode-nan] %u program %016llx record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
