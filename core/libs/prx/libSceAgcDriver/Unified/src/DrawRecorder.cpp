@@ -666,6 +666,7 @@ struct Totals {
     std::uint64_t shapesKeptChanged = 0;
     std::uint64_t shapesKeptPartial = 0;
     std::uint64_t writtenBackUnderLive = 0;
+    std::uint64_t ownRecordsRestamped = 0;
     std::uint64_t shapesReadFirst = 0;
     std::uint64_t recordsStartedCleared = 0;
     std::uint64_t layerTargets = 0;
@@ -2319,7 +2320,7 @@ public:
             line += "; HTILE checks finished: every tile cleared " + std::to_string(outcomes.cleared) + ", no tile cleared " + std::to_string(outcomes.untouched) + ", tiles disagree (not applied) " + std::to_string(outcomes.mixed);
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
-        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
+        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
         if (!totals.dropSources.empty()) {
             line += "; dropped hand-overs by ownerless change source:";
             for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
@@ -4848,7 +4849,7 @@ private:
             if (std::ranges::any_of(writtenRecords, [&](const std::shared_ptr<Images::Surface>& record) { return record->key.address <= use.address && use.address + use.size <= record->key.address + record->key.bytes; })) continue;
             writtenRanges.emplace_back(use.address, use.address + use.size);
         }
-        writtenRecords.clear();
+        auto ownRecords = std::exchange(writtenRecords, {});
         if (Downgrades::Watching()) {
             char what[80];
             std::snprintf(what, sizeof(what), "a write of dispatch %016llx outside its records", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)));
@@ -4859,6 +4860,7 @@ private:
         }
         keepNarrowRanges(writtenRanges);
         if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "dispatch writes");
+        restampOwnRecords(ownRecords, writtenRanges);
         if (marksDispatchWrites()) {
             for (const auto& [begin, end] : writtenRanges) {
                 MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
@@ -5209,13 +5211,28 @@ private:
             noteStorageWrites(context, *context.recorder, written);
             totals.drawStorageWrites += written.size() + writtenRecords.size();
         }
-        writtenRecords.clear();
+        auto ownRecords = std::exchange(writtenRecords, {});
         if (Downgrades::Watching()) {
             for (const auto& [begin, end] : writtenRanges) Downgrades::WatchTouch("a draw storage write outside its records", begin, end - begin);
         }
         keepNarrowRanges(writtenRanges);
         if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "draw writes");
+        restampOwnRecords(ownRecords, writtenRanges);
         return true;
+    }
+
+    void restampOwnRecords(const std::vector<std::shared_ptr<Images::Surface>>& records, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+        static const bool restamps = std::getenv("APS5_RECODE_OWN_WRITES_NO_RESTAMP") == nullptr;
+        auto* table = Resolve::Surfaces();
+        if (!restamps || table == nullptr || records.empty() || ranges.empty()) return;
+        for (const auto& record : records) {
+            if (record == nullptr || record->retired || !record->gpuNewer) continue;
+            const auto begin = record->key.address;
+            const auto end = begin + record->key.bytes;
+            if (std::ranges::none_of(ranges, [&](const auto& range) { return range.first < end && range.second > begin; })) continue;
+            table->MarkGpuWritten(*record);
+            totals.ownRecordsRestamped++;
+        }
     }
 
     bool recordWithSlots(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
