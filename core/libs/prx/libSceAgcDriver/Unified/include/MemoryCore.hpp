@@ -222,6 +222,7 @@ private:
     std::atomic<std::uint64_t> staleFaults{0};
     std::atomic<std::uint64_t> landedBytes{0};
     std::atomic<std::uint64_t> keptGpuPages{0};
+    std::atomic<std::uint64_t> uploadedBesideGpuBytes{0};
     std::atomic<std::uint64_t> driverPagesSettled{0};
     std::atomic<std::uint64_t> rearmedChanged{0};
     std::atomic<std::uint64_t> ownedPages{0};

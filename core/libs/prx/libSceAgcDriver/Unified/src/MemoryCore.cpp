@@ -2,9 +2,11 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -221,22 +223,49 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
 
 std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange> ranges) {
     static const bool keepsUnlanded = std::getenv("APS5_RECODE_CONSUME_UPLOADS_UNLANDED") == nullptr;
+    static const bool dropsPages = std::getenv("APS5_RECODE_CONSUME_DROPS_GPU_PAGES") != nullptr;
     if (!keepsUnlanded || ranges.empty()) return ranges;
     std::vector<DirtyRange> kept;
+    const auto keep = [&](std::uint64_t begin, std::uint64_t stop) {
+        if (stop <= begin) return;
+        if (!kept.empty() && kept.back().address + kept.back().size == begin) kept.back().size += stop - begin;
+        else kept.push_back({begin, stop - begin});
+    };
     for (const auto& range : ranges) {
         auto cursor = range.address;
         const auto end = range.address + range.size;
         while (cursor < end) {
             const auto next = std::min<std::uint64_t>(end, (cursor & ~(PageBytes - 1)) + PageBytes);
-            if (!written.In(cursor, next - cursor).empty()) {
+            auto pieces = written.In(cursor, next - cursor);
+            if (pieces.empty()) {
+                keep(cursor, next);
+            } else if (dropsPages) {
                 keptGpuPages.fetch_add(1, std::memory_order_relaxed);
-            } else if (!kept.empty() && kept.back().address + kept.back().size == cursor) {
-                kept.back().size += next - cursor;
             } else {
-                kept.push_back({cursor, next - cursor});
+                keptGpuPages.fetch_add(1, std::memory_order_relaxed);
+                std::ranges::sort(pieces, {}, &WrittenRange::begin);
+                auto at = cursor;
+                for (const auto& piece : pieces) {
+                    const auto pieceBegin = std::max(piece.begin, cursor);
+                    const auto pieceEnd = std::min(piece.end, next);
+                    if (pieceBegin > at) {
+                        keep(at, pieceBegin);
+                        uploadedBesideGpuBytes.fetch_add(pieceBegin - at, std::memory_order_relaxed);
+                    }
+                    at = std::max(at, pieceEnd);
+                }
+                if (at < next) {
+                    keep(at, next);
+                    uploadedBesideGpuBytes.fetch_add(next - at, std::memory_order_relaxed);
+                }
             }
             cursor = next;
         }
+    }
+    static std::atomic<std::int64_t> lastReport{0};
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (auto last = lastReport.load(std::memory_order_relaxed); now - last >= 10 && lastReport.compare_exchange_strong(last, now)) {
+        std::fprintf(stderr, "[recode-memory] CPU-dirty pages with unlanded GPU writes %llu, CPU bytes uploaded beside those writes %llu\n", static_cast<unsigned long long>(keptGpuPages.load(std::memory_order_relaxed)), static_cast<unsigned long long>(uploadedBesideGpuBytes.load(std::memory_order_relaxed)));
     }
     return kept;
 }
