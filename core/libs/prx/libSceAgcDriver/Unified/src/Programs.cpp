@@ -35,7 +35,7 @@ namespace {
 using Stage = ShaderRecompiler::ShaderStage;
 using Role = ShaderRecompiler::ProgramRole;
 
-constexpr std::array<const char*, 12> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words"};
+constexpr std::array<const char*, 16> MissPartNames{"buffers", "image addresses in descriptors", "samplers", "image records", "image addresses", "image descriptors", "table bases", "table words", "table pointers and codes", "uniform fill", "srt and user-data sizes", "other image descriptor words", "table counts and flags", "table read ranges", "table ranges", "registered image extents and access"};
 
 std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler::ResourceSnapshot& snapshot) {
     std::array<std::uint64_t, MissPartNames.size()> parts{};
@@ -67,6 +67,10 @@ std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler
         mix(parts[4], view.allocationAddress);
         for (const auto word : view.provenance.dwords) mix(parts[5], word);
         for (const auto word : view.effective.dwords) mix(parts[5], word);
+        mix(parts[15], view.resource);
+        mix(parts[15], view.rangeBytes);
+        mix(parts[15], view.allocationBytes);
+        mix(parts[15], (view.hasRange ? 1u : 0u) | (view.readable ? 2u : 0u) | (view.writable ? 4u : 0u) | (view.gpu ? 8u : 0u));
     }
     const auto table = [&](const ShaderRecompiler::ImageTableColumnSnapshot& column) {
         mix(parts[6], column.base);
@@ -74,9 +78,19 @@ std::array<std::uint64_t, MissPartNames.size()> missParts(const ShaderRecompiler
         mix(parts[7], column.words.Hash());
         mix(parts[8], column.pointers.Hash());
         mix(parts[8], column.codes.Hash());
+        mix(parts[12], column.records);
+        mix(parts[12], column.keys);
+        mix(parts[12], column.fault);
+        mix(parts[12], (column.outside ? 1u : 0u) | (column.nested ? 2u : 0u) | (column.pointerKeyed ? 4u : 0u));
+        mix(parts[13], column.readRanges.Hash());
     };
+    mix(parts[12], snapshot.tables.shader);
     for (const auto& column : snapshot.tables.tables) table(column);
     for (const auto& column : snapshot.tables.nested) table(column);
+    for (const auto& [base, size] : snapshot.tables.ranges) {
+        mix(parts[14], base);
+        mix(parts[14], size);
+    }
     mix(parts[9], static_cast<std::uint64_t>(snapshot.uniformFill.kind));
     mix(parts[9], snapshot.uniformFill.value);
     mix(parts[10], snapshot.flattenedSrt.size());
