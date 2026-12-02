@@ -513,4 +513,8 @@ bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextur
     return view.dimension == TextureDimension::k2DArray && view.depthOrLastArray <= surface.depthOrLastArray;
 }
 
+TextureDimension StorageDimension(const GuestTextureResource& resource) {
+    return resource.dimension == TextureDimension::k2DArray && resource.baseArray == 0 && resource.depthOrLastArray == 0 ? TextureDimension::k2D : resource.dimension;
+}
+
 }
