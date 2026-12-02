@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_IMAGEPOOL_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -33,6 +34,7 @@ struct PoolCounts {
     std::uint64_t dedicatedAllocated = 0;
     std::uint64_t sparesReleased = 0;
     std::uint64_t bufferBytesReclaimed = 0;
+    std::uint64_t pressureReliefs = 0;
 };
 
 class ImagePool {
@@ -67,7 +69,10 @@ private:
     PFN_vkFreeMemory freeMemory = nullptr;
     std::shared_ptr<const Graphics::Context> accountingContext;
     std::shared_ptr<Graphics::BufferPool> buffers;
+    std::shared_ptr<const Graphics::Context> budgetContext;
+    std::chrono::steady_clock::time_point lastRelief{};
     bool reclaimIdle(VkDeviceSize bytes);
+    void relieve(std::uint32_t memoryType);
     void account(VkDeviceMemory memory, const VkMemoryAllocateInfo& allocation, const char* category);
     void reportMemory();
     mutable std::mutex mutex;

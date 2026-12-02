@@ -118,7 +118,7 @@ std::string footprintLine() {
     std::string text = line;
     if (pool.bufferBytesReclaimed != 0u && !text.empty() && text.back() == '\n') {
         text.pop_back();
-        text += "; idle buffers reclaimed for images " + std::to_string(pool.bufferBytesReclaimed >> 20) + " MiB\n";
+        text += "; idle buffers reclaimed for images " + std::to_string(pool.bufferBytesReclaimed >> 20) + " MiB (" + std::to_string(pool.pressureReliefs) + " times above 92 % of the heap budget)\n";
     }
     return text;
 }
