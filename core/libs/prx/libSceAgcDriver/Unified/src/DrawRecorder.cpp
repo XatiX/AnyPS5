@@ -670,6 +670,7 @@ struct Totals {
     std::uint64_t writeBackSelfRestamps = 0;
     std::uint64_t writeBackNewerRestamps = 0;
     std::uint64_t olderWrittenBackFirst = 0;
+    std::uint64_t targetsKeptForReads = 0;
     std::uint64_t shapesReadFirst = 0;
     std::uint64_t recordsStartedCleared = 0;
     std::uint64_t layerTargets = 0;
@@ -2364,7 +2365,7 @@ public:
             line += "; HTILE checks finished: every tile cleared " + std::to_string(outcomes.cleared) + ", no tile cleared " + std::to_string(outcomes.untouched) + ", tiles disagree (not applied) " + std::to_string(outcomes.mixed);
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
-        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.olderWrittenBackFirst) + " older overlapping records written back before a newer one, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
+        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.olderWrittenBackFirst) + " older overlapping records written back before a newer one, " + std::to_string(totals.targetsKeptForReads) + " live targets of the draw kept through a read of another shape over them, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
         if (!totals.dropSources.empty()) {
             line += "; dropped hand-overs by ownerless change source:";
             for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
@@ -3948,6 +3949,7 @@ private:
 
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
         recordingProgram = dispatch.stages.empty() ? 0u : dispatch.stages.back().program.codeAddress;
+        drawTargets.clear();
         dumpImageReads(context, dispatch);
         writtenRecords.clear();
         stageStorageImages.clear();
@@ -5233,6 +5235,7 @@ private:
     }
 
     bool record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
+        noteDrawTargets(draw);
         writtenRecords.clear();
         stageStorageImages.clear();
         consumeForUses(draw);
@@ -6144,6 +6147,10 @@ private:
                 totals.readShapesKept++;
                 continue;
             }
+            if (replaced == nullptr && record->gpuNewer && overlapsDrawTargets(*record)) {
+                totals.targetsKeptForReads++;
+                continue;
+            }
             if (Downgrades::Active() && firstShapePair(key, record->key)) {
                 const auto& held = record->key;
                 std::fprintf(stderr, "[recode-images] another shape: asked 0x%llx+0x%llx %ux%u depth %u mips %u format %u tile %u dimension %u pitch %u xor %u; record 0x%llx+0x%llx %ux%u depth %u mips %u format %u tile %u dimension %u pitch %u xor %u layers %u%s\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.depth, key.mips, key.format, key.tileMode, key.dimension, key.pitch, key.pipeBankXor, static_cast<unsigned long long>(held.address), static_cast<unsigned long long>(held.bytes), held.width, held.height, held.depth, held.mips, held.format, held.tileMode, held.dimension, held.pitch, held.pipeBankXor, record->device != nullptr && dynamic_cast<Images::VulkanSurface*>(record->device.get()) != nullptr ? dynamic_cast<Images::VulkanSurface*>(record->device.get())->Geometry().imageLayers : 0u, record->gpuNewer ? " (GPU-written: written back)" : "");
@@ -6161,6 +6168,22 @@ private:
             if (!handOverShape(context, table, record, why)) return nullptr;
         }
         return nullptr;
+    }
+
+    bool overlapsDrawTargets(const Images::Surface& record) const {
+        static const bool handsOver = std::getenv("APS5_RECODE_READS_HAND_OVER_TARGETS") != nullptr;
+        if (handsOver) return false;
+        const auto begin = record.key.address;
+        const auto end = begin + record.key.bytes;
+        return std::ranges::any_of(drawTargets, [&](const auto& range) { return range.first < end && range.second > begin; });
+    }
+
+    void noteDrawTargets(const Resolve::ResolvedDraw& work) {
+        drawTargets.clear();
+        for (std::size_t index = work.targetBegin; index < work.targetEnd && index < work.uses.size(); ++index) {
+            const auto& use = work.uses[index];
+            if (use.size != 0u) drawTargets.emplace_back(use.address, use.address + use.size);
+        }
     }
 
     static bool keepsReadShapes() {
@@ -6561,6 +6584,7 @@ private:
     std::deque<FaultBuffer> faults;
     std::deque<KnownWrite> knownWrites;
     std::vector<std::shared_ptr<Images::Surface>> writtenRecords;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> drawTargets;
     std::vector<std::pair<VkImage, bool>> stageStorageImages;
     std::string lastTargetRefusal;
     std::set<std::uint64_t> usesNoted;
