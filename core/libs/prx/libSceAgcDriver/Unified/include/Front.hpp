@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Order.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SpscRing.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -54,6 +55,7 @@ private:
         bool reset = false;
         bool prepared = false;
         bool frameEnd = false;
+        std::chrono::steady_clock::time_point pushedAt{};
     };
 
     Consumer consumer;

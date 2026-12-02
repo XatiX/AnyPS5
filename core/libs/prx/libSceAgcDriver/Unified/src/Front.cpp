@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace AgcDriver::Unified {
 
@@ -41,7 +44,24 @@ struct Front::Lane {
     std::mutex publishedMutex;
     LaneTotals published;
     std::thread thread;
+    std::uint64_t lagNanoseconds = 0;
+    std::uint64_t lagLongest = 0;
+    std::uint64_t lagCount = 0;
+    std::atomic<std::uint64_t> throttledShared{0};
+    std::chrono::steady_clock::time_point lagReported = std::chrono::steady_clock::now();
 };
+
+namespace {
+
+std::uint64_t laneMaxPending() {
+    static const std::uint64_t limit = [] {
+        const char* text = std::getenv("APS5_RECODE_LANE_MAX_PENDING");
+        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10)) : std::uint64_t{0};
+    }();
+    return limit;
+}
+
+}
 
 Front::Front(Consumer consumer, bool resolve, UseSink uses) : consumer(std::move(consumer)), resolve(resolve), uses(std::move(uses)) {}
 
@@ -76,7 +96,15 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
 void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, bool prepared, bool frameEnd) {
     Lane& lane = laneFor(submission->queue);
     const bool reset = submission->queue == 0 && graphicsReset.exchange(false, std::memory_order_relaxed);
-    Input item{std::move(submission), reset, prepared, frameEnd};
+    if (const auto limit = laneMaxPending(); limit != 0u) {
+        bool waited = false;
+        for (auto done = lane.decoded.load(std::memory_order_acquire); lane.pushed.load(std::memory_order_acquire) - done >= limit; done = lane.decoded.load(std::memory_order_acquire)) {
+            waited = true;
+            lane.decoded.wait(done, std::memory_order_acquire);
+        }
+        if (waited) lane.throttledShared.fetch_add(1, std::memory_order_relaxed);
+    }
+    Input item{std::move(submission), reset, prepared, frameEnd, std::chrono::steady_clock::now()};
     while (!lane.input.TryPush(item)) std::this_thread::yield();
     lane.pushed.fetch_add(1, std::memory_order_release);
     lane.wake.fetch_add(1, std::memory_order_release);
@@ -94,6 +122,20 @@ void Front::run(Lane& lane) {
             continue;
         }
         const auto start = std::chrono::steady_clock::now();
+        static const bool reportsLag = std::getenv("APS5_RECODE_LANE_LAG") != nullptr;
+        if (reportsLag) {
+            const auto lag = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(start - next->pushedAt).count());
+            lane.lagNanoseconds += lag;
+            lane.lagLongest = std::max(lane.lagLongest, lag);
+            lane.lagCount++;
+            if (start - lane.lagReported >= std::chrono::seconds(10)) {
+                std::fprintf(stderr, "[recode-lane-lag] queue 0x%x: %llu submissions, push to decode mean %.1f ms, longest %.1f ms; %llu submits throttled\n", lane.state.Queue(), static_cast<unsigned long long>(lane.lagCount), lane.lagCount != 0u ? static_cast<double>(lane.lagNanoseconds) / 1e6 / static_cast<double>(lane.lagCount) : 0.0, static_cast<double>(lane.lagLongest) / 1e6, static_cast<unsigned long long>(lane.throttledShared.exchange(0, std::memory_order_relaxed)));
+                lane.lagNanoseconds = 0;
+                lane.lagLongest = 0;
+                lane.lagCount = 0;
+                lane.lagReported = start;
+            }
+        }
         if (next->reset) lane.state.ResetQueueState();
         if (next->prepared && prepare) prepare(next->frameEnd);
         lane.state.Hold(next->submission);
