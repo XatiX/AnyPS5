@@ -29,15 +29,19 @@ bool sameValues(const ShaderRecompiler::SharedValues<T>& left, const ShaderRecom
     return std::equal(left.begin(), left.end(), right.begin());
 }
 
-enum class Change { Header, Pointers, Codes, Views, Words, Identities };
+enum class Change { Tables, Base, Size, Keys, Flags, Pointers, Codes, Views, Words, Identities };
 
 Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after) {
-    if (before.size() != after.size()) return Change::Header;
+    if (before.size() != after.size()) return Change::Tables;
     auto worst = Change::Identities;
     for (std::size_t index = 0; index < before.size(); ++index) {
         const auto& a = before[index];
         const auto& b = after[index];
-        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) return Change::Header;
+        if (a.base != b.base) return Change::Base;
+        if (a.size != b.size) worst = std::min(worst, Change::Size);
+        else if (a.records != b.records || a.keys != b.keys) worst = std::min(worst, Change::Keys);
+        else if (a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) worst = std::min(worst, Change::Flags);
+        if (worst <= Change::Flags) continue;
         if (!sameValues(a.pointers, b.pointers, true)) return Change::Pointers;
         if (!sameValues(a.codes, b.codes, true)) {
             worst = std::min(worst, Change::Codes);
@@ -112,9 +116,13 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
         }
     }
     if (known && !samplersOnly && latest != nullptr) {
-        const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Header : std::min(classifyColumns(latest->tables, snapshot.tables.tables), classifyColumns(latest->nested, snapshot.tables.nested));
+        const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latest->tables, snapshot.tables.tables), classifyColumns(latest->nested, snapshot.tables.nested));
         switch (change) {
-        case Change::Header: counts.changedHeader++; break;
+        case Change::Tables: counts.changedTables++; break;
+        case Change::Base: counts.changedBase++; break;
+        case Change::Size: counts.changedSize++; break;
+        case Change::Keys: counts.changedKeys++; break;
+        case Change::Flags: counts.changedFlags++; break;
         case Change::Pointers: counts.changedPointers++; break;
         case Change::Codes: counts.changedCodes++; break;
         case Change::Views: counts.changedViews++; break;

@@ -20,7 +20,11 @@ struct ResolutionCounts {
     std::uint64_t fresh = 0;
     std::uint64_t changed = 0;
     std::uint64_t samplersChanged = 0;
-    std::uint64_t changedHeader = 0;
+    std::uint64_t changedTables = 0;
+    std::uint64_t changedBase = 0;
+    std::uint64_t changedSize = 0;
+    std::uint64_t changedKeys = 0;
+    std::uint64_t changedFlags = 0;
     std::uint64_t changedPointers = 0;
     std::uint64_t changedCodes = 0;
     std::uint64_t changedViews = 0;
