@@ -366,10 +366,14 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
     expand(recorder, buffer, target.dcc, offset, target.dccKeys);
     recorder.Keep(std::static_pointer_cast<void>(result));
-    recorder.OnComplete([result, mixed = mixedKeys] {
-        std::uint32_t state = 0;
-        std::memcpy(&state, result->Bytes().data(), sizeof(state));
-        if (state != 0u) mixed->fetch_add(1, std::memory_order_relaxed);
+    recorder.OnComplete([result, mixed = mixedKeys, dcc = target.dcc, keys = target.dccKeys, width = resource.width, height = resource.height, format = target.format, elementBytes, volume = surface.Volume()] {
+        std::array<std::uint32_t, 4> state{};
+        std::memcpy(state.data(), result->Bytes().data(), sizeof(state));
+        if (state[0] == 0u) return;
+        mixed->fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> lines{0};
+        if (volume || lines.fetch_add(1, std::memory_order_relaxed) >= 40u) return;
+        std::fprintf(stderr, "[recode-metadata] mixed DCC keys at 0x%llx: %llu keys for %ux%u format %d (%u bytes per element), %u differ from the first, first at %llu, last at %u\n", static_cast<unsigned long long>(dcc), static_cast<unsigned long long>(keys), width, height, static_cast<int>(format), elementBytes, state[3], static_cast<unsigned long long>(keys - state[1]), state[2]);
     });
     std::lock_guard lock(mutex);
     counts.dccApplied++;
