@@ -29,6 +29,36 @@ bool sameValues(const ShaderRecompiler::SharedValues<T>& left, const ShaderRecom
     return std::equal(left.begin(), left.end(), right.begin());
 }
 
+enum class Change { Header, Pointers, Codes, Views, Words, Identities };
+
+Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after) {
+    if (before.size() != after.size()) return Change::Header;
+    auto worst = Change::Identities;
+    for (std::size_t index = 0; index < before.size(); ++index) {
+        const auto& a = before[index];
+        const auto& b = after[index];
+        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) return Change::Header;
+        if (!sameValues(a.pointers, b.pointers, true)) return Change::Pointers;
+        if (!sameValues(a.codes, b.codes, true)) {
+            worst = std::min(worst, Change::Codes);
+            continue;
+        }
+        if (a.resourceViews.size() != b.resourceViews.size()) {
+            worst = std::min(worst, Change::Views);
+            continue;
+        }
+        bool viewsDiffer = false;
+        bool wordsDiffer = !sameValues(a.words, b.words, true);
+        for (std::size_t view = 0; view < a.resourceViews.size(); ++view) {
+            if (a.resourceViews[view].resource != b.resourceViews[view].resource) viewsDiffer = true;
+            else if (!sameValues(a.resourceViews[view].words, b.resourceViews[view].words, true)) wordsDiffer = true;
+        }
+        if (viewsDiffer) worst = std::min(worst, Change::Views);
+        else if (wordsDiffer) worst = std::min(worst, Change::Words);
+    }
+    return worst;
+}
+
 }
 
 bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right, bool byContent) {
@@ -36,7 +66,7 @@ bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& 
     for (std::size_t index = 0; index < left.size(); ++index) {
         const auto& a = left[index];
         const auto& b = right[index];
-        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested) return false;
+        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) return false;
         if (!sameValues(a.pointers, b.pointers, byContent) || !sameValues(a.codes, b.codes, byContent) || !sameValues(a.words, b.words, byContent) || a.resourceViews != b.resourceViews) return false;
     }
     return true;
@@ -55,8 +85,12 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
     auto samplers = DirectSamplers(info, snapshot);
     bool known = false;
     bool samplersOnly = false;
+    const Entry* latest = nullptr;
     if (const auto found = byKey.find(memoKey); found != byKey.end()) {
         known = !found->second.empty();
+        for (const auto entry : found->second) {
+            if (entry->samplers == samplers && (latest == nullptr || entry->used > latest->used)) latest = &*entry;
+        }
         for (const bool byContent : {false, true}) {
             if (byContent && !comparesContent) break;
             for (const auto entry : found->second) {
@@ -75,6 +109,17 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
                 }
                 samplersOnly = samplersOnly || columns;
             }
+        }
+    }
+    if (known && !samplersOnly && latest != nullptr) {
+        const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Header : std::min(classifyColumns(latest->tables, snapshot.tables.tables), classifyColumns(latest->nested, snapshot.tables.nested));
+        switch (change) {
+        case Change::Header: counts.changedHeader++; break;
+        case Change::Pointers: counts.changedPointers++; break;
+        case Change::Codes: counts.changedCodes++; break;
+        case Change::Views: counts.changedViews++; break;
+        case Change::Words: counts.changedWords++; break;
+        case Change::Identities: counts.changedIdentities++; break;
         }
     }
     auto resolved = resolve();

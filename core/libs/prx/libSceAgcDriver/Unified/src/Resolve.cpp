@@ -790,6 +790,8 @@ public:
             const auto memoCounts = resolutions.Counts();
             std::snprintf(text, sizeof(text), "; table memo %llu hits, %llu by content, %llu new, %llu changed, %llu samplers changed, %llu evicted, %llu held (%llu MiB)", static_cast<unsigned long long>(memoCounts.hits), static_cast<unsigned long long>(memoCounts.contentHits),static_cast<unsigned long long>(memoCounts.fresh), static_cast<unsigned long long>(memoCounts.changed), static_cast<unsigned long long>(memoCounts.samplersChanged), static_cast<unsigned long long>(memoCounts.evicted), static_cast<unsigned long long>(memoCounts.held), static_cast<unsigned long long>(memoCounts.bytes >> 20u));
             line += text;
+            std::snprintf(text, sizeof(text), " (changed by: header %llu, pointers %llu, codes %llu, views %llu, words only %llu, identities only %llu)", static_cast<unsigned long long>(memoCounts.changedHeader), static_cast<unsigned long long>(memoCounts.changedPointers), static_cast<unsigned long long>(memoCounts.changedCodes), static_cast<unsigned long long>(memoCounts.changedViews), static_cast<unsigned long long>(memoCounts.changedWords), static_cast<unsigned long long>(memoCounts.changedIdentities));
+            line += text;
         }
         std::snprintf(text, sizeof(text), "; per draw: decode %.1f, prepare %.1f, capture %.1f, materialize %.1f, variant %.1f us", perDraw(totals.phases[PhaseDecode]), perDraw(totals.phases[PhasePrepare]), perDraw(totals.phases[PhaseCapture]), perDraw(totals.phases[PhaseMaterialize]), perDraw(totals.phases[PhaseVariant]));
         line += text;
