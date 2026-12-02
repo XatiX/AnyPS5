@@ -710,6 +710,9 @@ struct Totals {
     std::uint64_t indirectDispatches = 0;
     std::uint64_t gdsBindings = 0;
     std::uint64_t knownGpuWritten = 0;
+    std::uint64_t knownPendingOverlays = 0;
+    std::uint64_t knownPendingPieces = 0;
+    std::uint64_t knownPendingFromGuest = 0;
     std::uint64_t inputsWritten = 0;
     std::uint64_t inputsCopied = 0;
     std::uint64_t inputsMirrored = 0;
@@ -2344,7 +2347,7 @@ public:
         line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
         line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
         line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
-        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.knownWriteNotesSkipped) + " repeat notes skipped, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
+        line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownPendingOverlays) + " over unlanded GPU writes with " + std::to_string(totals.knownPendingPieces) + " pieces from the mirror, " + std::to_string(totals.knownPendingFromGuest) + " over unlanded GPU writes taken whole from guest memory, " + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.knownWriteNotesSkipped) + " repeat notes skipped, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
         line += text;
@@ -3075,7 +3078,7 @@ private:
             }
             const bool preferOwned = preferOwnedReads && index < infos.size() && !infos[index].Pointer();
             const auto copyReadOnly = [&] {
-                const auto copied = copyKnownBuffer(address, bytes, serial, completed);
+                const auto copied = copyKnownBuffer(context, address, bytes, serial, completed);
                 if (copied == 0u) return false;
                 totals.knownCopied++;
                 noteKnownPath("copied", address, bytes);
@@ -3086,7 +3089,8 @@ private:
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
             const bool cpuDirty = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes && !MemoryCore::Get().Pages().CleanIn(address, bytes);
             if (cpuDirty) totals.knownDirtyCopies++;
-            if ((!preferOwned || cpuDirty) && copyReadOnly()) continue;
+            const bool pendingRead = knownPendingFromGuest() && bytes <= KnownCopyLimitBytes && gpuPending(address, bytes);
+            if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
             const bool large = bytes >= LargeKnownBytes;
             const auto removals = large ? ResidencyService::Get().Removals() : 0u;
             if (large) {
@@ -3454,14 +3458,57 @@ private:
         return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
     }
 
-    std::uint64_t copyKnownBuffer(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
+    std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
-        if ((refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) || gpuPending(address, bytes)) {
+        static const bool overlays = std::getenv("APS5_RECODE_KNOWN_PENDING_OVERLAY") != nullptr || knownPendingFromGuest();
+        const bool pending = gpuPending(address, bytes);
+        if ((refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) || (pending && (!overlays || context.recorder == nullptr || ring == nullptr))) {
             totals.knownGpuWritten++;
             return 0u;
         }
-        const auto offset = ringCopy(address, bytes, serial, completed);
-        return offset.has_value() ? ringAddress + *offset : 0u;
+        const auto offset = pending ? ringCopyOverPending(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed);
+        if (!offset.has_value()) return 0u;
+        if (pending && knownPendingFromGuest()) {
+            totals.knownPendingFromGuest++;
+        } else if (pending) {
+            if (!overlayPendingWrites(context, address, bytes, *offset)) {
+                totals.knownGpuWritten++;
+                return 0u;
+            }
+            totals.knownPendingOverlays++;
+        }
+        return ringAddress + *offset;
+    }
+
+    static bool knownPendingFromGuest() {
+        static const bool fromGuest = std::getenv("APS5_RECODE_KNOWN_PENDING_FROM_GUEST") != nullptr;
+        return fromGuest;
+    }
+
+    std::optional<std::uint64_t> ringCopyOverPending(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return std::nullopt;
+        const auto committed = GuestMemory::CommittedRanges(address, static_cast<std::size_t>(bytes));
+        if (committed.size() != 1u || committed.front().first > address || committed.front().second < address + bytes) return std::nullopt;
+        if (!MemoryCore::Get().Pages().GpuOwnedIn(address, bytes).empty()) return std::nullopt;
+        return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
+    }
+
+    bool overlayPendingWrites(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t ringOffset) {
+        const auto pieces = MemoryCore::Get().Written().In(address, bytes);
+        if (pieces.empty()) return true;
+        std::vector<std::pair<VkBuffer, VkBufferCopy>> copies;
+        copies.reserve(pieces.size());
+        for (const auto& piece : pieces) {
+            const auto source = mirrorInput(piece.begin, piece.end - piece.begin);
+            if (!source) return false;
+            copies.emplace_back(source->buffer, VkBufferCopy{source->offset, ringOffset + (piece.begin - address), piece.end - piece.begin});
+        }
+        const auto commands = context.recorder->Commands();
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const auto& [buffer, region] : copies) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, buffer, ring->Handle(), 1, &region);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+        totals.knownPendingPieces += copies.size();
+        return true;
     }
 
     struct InputCopy {
