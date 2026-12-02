@@ -65,6 +65,7 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
     BasicEvaluator<TNode> cleanEvaluator(program, cleanRuntime);
     BasicEvaluator<TNode> evaluator(program, runtime, cleanFlatSlots, &cleanEvaluator);
     std::vector<std::uint8_t> active;
+    std::vector<std::uint8_t> pruned;
     std::vector<std::uint8_t> activeFlat;
     if (evaluateFlat) {
         active.assign(program.descriptorSources.size() + program.info.images.size(), 1u);
@@ -119,6 +120,14 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
         cleanEvaluator.ReportInaccessibleReads(nullptr);
         cleanEvaluator.ReportNullRootReads(nullptr);
         if (!ApplySourceBlockGuards(program, visited, active)) return Fail("invalid copied descriptor read guard");
+        static const bool allBranches = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
+        if (allBranches) {
+            pruned = active;
+            for (const auto& block : program.controlFlow) {
+                for (const auto source : block.sources) active.at(source) = 1u;
+                for (const auto image : block.images) active.at(program.descriptorSources.size() + image) = 1u;
+            }
+        }
     }
     InaccessibleRead inaccessible;
     std::uint32_t nullRoots = 0;
@@ -154,6 +163,10 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
                         if (debug) std::fprintf(stderr, "[srt] descriptor source %u reads inaccessible 0x%llx at pc 0x%x: zero words\n", sourceIndex, static_cast<unsigned long long>(inaccessible.address), inaccessible.read->Flags<MemoryFlags>().pc);
                         value.dwords.fill(0u);
                         zeroedSources.emplace_back(sourceIndex, inaccessible);
+                        break;
+                    }
+                    if (!pruned.empty() && sourceIndex < pruned.size() && pruned[sourceIndex] == 0u) {
+                        value = DescriptorValue{};
                         break;
                     }
                     std::string detail = DescribeValue(source->dwords[index], 4);
@@ -392,7 +405,8 @@ bool ApplySourceBlockGuards(const IrResourcePlan& program, std::span<const std::
 }
 
 bool EvaluateRuntimeSourcesImpl(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, bool evaluateFlat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison, std::uint32_t* nullRootReads) {
-    const bool planInputs = evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
+    static const bool allBranches = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
+    const bool planInputs = !allBranches && evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
     if (planInputs) {
         if (const auto* tape = SrtTape::For(program); tape != nullptr) {
             const auto leavesBefore = runtime.readTrace != nullptr ? runtime.readTrace->leaves.size() : 0;
