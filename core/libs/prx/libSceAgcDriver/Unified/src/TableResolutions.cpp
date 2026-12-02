@@ -191,7 +191,7 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
             counts.wordsCompared += total;
         }
         static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
-        static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH") != nullptr;
+        static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH_OFF") == nullptr;
         if (patchesWords && (change == Change::Words || change == Change::Identities)) {
             const char* refusal = "";
             patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latest->tables, *latest->resolved, refusal);
