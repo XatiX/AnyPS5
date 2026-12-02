@@ -4235,7 +4235,10 @@ private:
                 for (std::uint64_t at = 0; at < record->key.bytes; at += 64u) guestNonzero += view[at] != std::byte{0} ? 1u : 0u;
             }
         }
-        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero] {
+        const auto lastWriter = record->lastWriter;
+        const bool gpuNewer = record->gpuNewer;
+        const auto recordFormat = record->key.format;
+        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat] {
             buffer->Invalidate();
             const auto bytes = buffer->Bytes();
             if (const auto& dump = censusDump(); sequence < dump.count) {
@@ -4304,11 +4307,11 @@ private:
             }
             const double mean = counted == 0u ? 0.0 : sum / static_cast<double>(counted);
             if (read) std::fprintf(stderr, "[recode-nan-read] %u program %016llx reads record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
-            if (read) std::fprintf(stderr, ", layers with content %u of %u, guest memory samples non-zero %llu", filledLayers, layers, static_cast<unsigned long long>(guestNonzero));
+            if (read) std::fprintf(stderr, ", layers with content %u of %u, guest memory samples non-zero %llu, record format %u, last written by %s%016llx%s", filledLayers, layers, static_cast<unsigned long long>(guestNonzero), recordFormat, lastWriter == 0u ? "memory " : "", static_cast<unsigned long long>(lastWriter), gpuNewer ? " (GPU-newer)" : "");
             if (read) std::fputc(10, stderr);
             else if (!censusSizes().empty()) {
                 std::fprintf(stderr, "[recode-nan] %u program %016llx record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
-                std::fprintf(stderr, ", content %s", filledLayers != 0u ? "yes" : "none");
+                std::fprintf(stderr, ", content %s, record format %u", filledLayers != 0u ? "yes" : "none", recordFormat);
                 std::fputc(10, stderr);
             } else if (bad != 0u || huge != 0u) std::fprintf(stderr, read ? "[recode-nan-read] %u program %016llx reads record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768\n" : "[recode-nan] %u program %016llx record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768\n", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge));
         });
@@ -4584,6 +4587,7 @@ private:
         const bool wasStale = record.mirrorStale;
         const bool wasNewer = record.gpuNewer;
         table.MarkGpuWritten(record);
+        record.lastWriter = Downgrades::ProgramHash(recordingProgram);
         if (!wasNewer && keepsReadShapes()) {
             for (const auto& other : table.Overlapping(record.key.address, record.key.bytes)) {
                 if (other.get() == &record || !other->seeded || other->retired || other->gpuNewer || other->mirrorStale || Images::SameBacking(other->key, record.key)) continue;

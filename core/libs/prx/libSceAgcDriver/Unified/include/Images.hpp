@@ -88,6 +88,7 @@ struct Surface {
     std::uint64_t stamp = 0;
     std::uint64_t imageStamp = 0;
     std::uint64_t used = 0;
+    std::uint64_t lastWriter = 0;
     bool retired = false;
     bool gpuNewer = false;
     bool seeded = false;

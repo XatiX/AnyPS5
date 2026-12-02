@@ -236,6 +236,7 @@ void SurfaceTable::MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_
     surface.state = State::Ready;
     surface.stamp = stamp;
     surface.imageStamp = imageStamp;
+    surface.lastWriter = 0;
     counts.detiled++;
 }
 
