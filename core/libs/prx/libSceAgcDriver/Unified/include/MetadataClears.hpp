@@ -30,6 +30,7 @@ struct MetadataCounts {
     std::uint64_t dccMixed = 0;
     std::uint64_t expanded = 0;
     std::uint64_t refused = 0;
+    std::uint64_t earlyWrites = 0;
 };
 
 class MetadataClears {
@@ -72,6 +73,8 @@ private:
     std::map<std::uint64_t, Target> targets;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> spans;
     std::uint64_t longestSpan = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
+    std::size_t earlyNext = 0;
     std::uint64_t batch = 0;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;

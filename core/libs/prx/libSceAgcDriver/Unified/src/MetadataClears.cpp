@@ -37,6 +37,13 @@ struct Push {
     std::uint32_t patterns[5][4]{};
 };
 
+bool keepsEarlyWrites() {
+    static const bool on = std::getenv("APS5_RECODE_METADATA_EARLY_WRITES") != nullptr;
+    return on;
+}
+
+constexpr std::size_t EarlyWrites = 256;
+
 bool sliceClears() {
     static const bool on = std::getenv("APS5_RECODE_NO_SLICE_CLEARS") == nullptr;
     return on;
@@ -110,6 +117,25 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     target.elementBytes = color.elementBytes;
     target.alphaOnMsb = color.dccAlphaOnMsb;
     target.clearWords = color.clearWords;
+    if (keepsEarlyWrites() && !earlyWrites.empty()) {
+        const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) {
+            return begin != 0u && bytes != 0u && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < begin + bytes && begin < write.second; });
+        };
+        if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
+            target.dccPending = true;
+            counts.pendingDcc++;
+            counts.earlyWrites++;
+        }
+        if (!target.cmaskPending && covered(target.cmask, target.cmaskBytes)) {
+            target.cmaskPending = true;
+            counts.pendingCmask++;
+            counts.earlyWrites++;
+        }
+        std::erase_if(earlyWrites, [&](const auto& write) {
+            return (target.dcc != 0u && write.first < target.dcc + target.dccKeys && target.dcc < write.second) || (target.cmask != 0u && write.first < target.cmask + target.cmaskBytes && target.cmask < write.second);
+        });
+        earlyNext = std::min(earlyNext, earlyWrites.size());
+    }
     if (target.dcc != 0u) {
         spans[{target.dcc, color.address * 2u}] = target.dcc + target.dccKeys;
         longestSpan = std::max(longestSpan, target.dccKeys);
@@ -126,10 +152,12 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     static const bool scans = std::getenv("APS5_RECODE_METADATA_WRITE_SCAN") != nullptr;
     if (!scans) {
         const auto from = address > longestSpan ? address - longestSpan : 0u;
+        bool matched = false;
         for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < address + size; ++span) {
             if (span->second <= address) continue;
             const auto found = targets.find(span->first.second / 2u);
             if (found == targets.end()) continue;
+            matched = true;
             auto& target = found->second;
             if ((span->first.second & 1u) != 0u) {
                 if (!target.cmaskPending) counts.pendingCmask++;
@@ -137,6 +165,13 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
             } else {
                 if (!target.dccPending) counts.pendingDcc++;
                 target.dccPending = true;
+            }
+        }
+        if (!matched && keepsEarlyWrites()) {
+            if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, address + size);
+            else {
+                earlyWrites[earlyNext % EarlyWrites] = {address, address + size};
+                earlyNext = (earlyNext + 1u) % EarlyWrites;
             }
         }
         return;
