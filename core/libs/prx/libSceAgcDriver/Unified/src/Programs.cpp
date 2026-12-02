@@ -489,8 +489,14 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
         const auto& last = decode.programs.empty() ? nullptr : decode.programs.back().snapshot;
         const auto program = last != nullptr ? Downgrades::ProgramHash(last->codeAddress + decode.programs.back().codeOffset * sizeof(std::uint32_t)) : 0u;
         const std::array<std::uint64_t, 7> key{DriverDetail::readRegister(queue.context, 0x200), DriverDetail::readRegister(queue.context, 0x010), DriverDetail::readRegister(queue.context, 0x00b), DriverDetail::readRegister(queue.context, 0x000), state.depth->address, state.colors.size(), program};
+        static const auto window = [] {
+            const std::string text = std::getenv("APS5_RECODE_TRACE_DEPTH_STATE");
+            const auto dash = text.find('-');
+            if (dash == std::string::npos) return std::pair<std::uint64_t, std::uint64_t>{0u, ~std::uint64_t{0}};
+            return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(text.substr(0, dash).c_str(), nullptr, 16), std::strtoull(text.substr(dash + 1).c_str(), nullptr, 16)};
+        }();
         std::lock_guard lock(mutex);
-        if (std::ranges::find(seen, key) == seen.end() && seen.size() < 200u) {
+        if (state.depth->address >= window.first && state.depth->address < window.second && std::ranges::find(seen, key) == seen.end() && seen.size() < 4096u) {
             seen.push_back(key);
             std::fprintf(stderr, "[recode-depth-state] program %016llx depth control %08llx z info %08llx clear %08llx render control %08llx depth 0x%llx colours %llu; z read %08x write %08x stencil read %08x write %08x depth view %08x size %08x bounds %08x %08x\n", static_cast<unsigned long long>(key[6]), static_cast<unsigned long long>(key[0]), static_cast<unsigned long long>(key[1]), static_cast<unsigned long long>(key[2]), static_cast<unsigned long long>(key[3]), static_cast<unsigned long long>(key[4]), static_cast<unsigned long long>(key[5]), DriverDetail::readRegister(queue.context, 0x012), DriverDetail::readRegister(queue.context, 0x014), DriverDetail::readRegister(queue.context, 0x013), DriverDetail::readRegister(queue.context, 0x015), DriverDetail::readRegister(queue.context, 0x002), DriverDetail::readRegister(queue.context, 0x007), DriverDetail::readRegister(queue.context, 0x008), DriverDetail::readRegister(queue.context, 0x009));
         }

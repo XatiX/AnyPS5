@@ -3,9 +3,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace AgcDriver::Unified::Images {
 
@@ -30,6 +35,25 @@ std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::stri
     } catch (const std::exception& error) {
         reason = std::string("image decode: ") + error.what();
         return std::nullopt;
+    }
+    static const auto traced = [] {
+        const char* value = std::getenv("APS5_RECODE_TRACE_IMAGE_WORDS");
+        if (value == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
+        const std::string text(value);
+        const auto dash = text.find('-');
+        if (dash == std::string::npos) return std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
+        return std::pair<std::uint64_t, std::uint64_t>{std::strtoull(text.substr(0, dash).c_str(), nullptr, 16), std::strtoull(text.substr(dash + 1).c_str(), nullptr, 16)};
+    }();
+    if (resource.baseAddress >= traced.first && resource.baseAddress < traced.second) {
+        static std::mutex mutex;
+        static std::vector<std::array<std::uint32_t, 8>> seen;
+        std::array<std::uint32_t, 8> copy{};
+        std::ranges::copy(words, copy.begin());
+        std::lock_guard lock(mutex);
+        if (seen.size() < 4096u && std::ranges::find(seen, copy) == seen.end()) {
+            seen.push_back(copy);
+            std::fprintf(stderr, "[recode-image-words] 0x%llx %ux%u mips %u levels %u-%u format %u tile %u xor %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.mipCount, resource.baseLevel, resource.lastLevel, resource.format, static_cast<std::uint32_t>(resource.tileMode), resource.pipeBankXor, copy[0], copy[1], copy[2], copy[3], copy[4], copy[5], copy[6], copy[7]);
+        }
     }
     return KeyOf(resource, reason);
 }
