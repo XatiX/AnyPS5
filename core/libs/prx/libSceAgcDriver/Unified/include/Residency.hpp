@@ -147,6 +147,7 @@ private:
     const DeviceBuffer* segmentFor(std::uint64_t address);
     std::optional<Chunk> take();
     void put(Chunk chunk);
+    void trimPools();
     std::uint64_t release(Range& range);
 
     ResidencyDevice& device;
@@ -156,8 +157,11 @@ private:
     Ranges ranges;
     std::map<std::uint64_t, DeviceBuffer> segments;
     std::unordered_map<std::uint64_t, Held> bound;
-    std::vector<Chunk> free;
+    std::vector<std::vector<std::uint32_t>> poolFree;
+    std::vector<std::uint32_t> retiredPools;
     std::uint32_t pools = 0;
+    std::uint32_t livePools = 0;
+    std::uint64_t poolsReleased = 0;
     std::uint64_t budget = 0;
     std::uint64_t boundBytes = 0;
     std::uint64_t boundCount = 0;

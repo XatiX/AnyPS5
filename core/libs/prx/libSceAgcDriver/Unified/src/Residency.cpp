@@ -176,19 +176,55 @@ bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
 }
 
 std::optional<Chunk> Residency::take() {
-    if (free.empty()) {
-        if (pools == std::numeric_limits<std::uint32_t>::max() || !device.CreatePool(pools)) return std::nullopt;
-        free.reserve(free.size() + PoolChunks);
-        for (auto index = PoolChunks; index-- > 0;) free.push_back({pools, index});
-        ++pools;
+    std::optional<std::uint32_t> pick;
+    std::size_t fewest = std::numeric_limits<std::size_t>::max();
+    for (std::uint32_t pool = 0; pool < poolFree.size(); ++pool) {
+        const auto available = poolFree[pool].size();
+        if (available != 0u && available < fewest) {
+            fewest = available;
+            pick = pool;
+        }
     }
-    const auto chunk = free.back();
-    free.pop_back();
+    if (!pick) {
+        const bool reuses = !retiredPools.empty();
+        const auto pool = reuses ? retiredPools.back() : pools;
+        if ((!reuses && pools == std::numeric_limits<std::uint32_t>::max()) || !device.CreatePool(pool)) return std::nullopt;
+        if (reuses) retiredPools.pop_back();
+        else ++pools;
+        if (poolFree.size() <= pool) poolFree.resize(pool + 1u);
+        poolFree[pool].reserve(PoolChunks);
+        for (auto index = PoolChunks; index-- > 0;) poolFree[pool].push_back(index);
+        ++livePools;
+        pick = pool;
+    }
+    auto& available = poolFree[*pick];
+    const Chunk chunk{*pick, available.back()};
+    available.pop_back();
     return chunk;
 }
 
 void Residency::put(Chunk chunk) {
-    free.push_back(chunk);
+    if (poolFree.size() <= chunk.pool) poolFree.resize(chunk.pool + 1u);
+    poolFree[chunk.pool].push_back(chunk.index);
+}
+
+void Residency::trimPools() {
+    static const bool keeps = std::getenv("APS5_RECODE_RESIDENCY_KEEP_POOLS") != nullptr;
+    if (keeps) return;
+    bool spareKept = false;
+    for (std::uint32_t pool = 0; pool < poolFree.size(); ++pool) {
+        if (poolFree[pool].size() != PoolChunks) continue;
+        if (!spareKept) {
+            spareKept = true;
+            continue;
+        }
+        device.DestroyPool(pool);
+        poolFree[pool].clear();
+        poolFree[pool].shrink_to_fit();
+        retiredPools.push_back(pool);
+        --livePools;
+        ++poolsReleased;
+    }
 }
 
 std::uint64_t Residency::release(Range& range) {
@@ -207,6 +243,7 @@ std::uint64_t Residency::release(Range& range) {
         bound.erase(found);
     }
     if (segment != nullptr && !binds.empty()) device.Bind(segment->handle, binds);
+    if (!binds.empty()) trimPools();
     const auto released = binds.size() * ChunkBytes;
     boundBytes -= released;
     range.heldChunks = 0;
@@ -428,7 +465,7 @@ void Residency::SetKeep(Keep next) {
 
 ResidencyCounts Residency::Counts() const {
     std::lock_guard lock(mutex);
-    return {ranges.size(), pools, boundBytes, budget, boundCount, evictedCount, refusedCount, sharedPages, segments.size(), removals, sharedChunks, gapRanges};
+    return {ranges.size(), livePools, boundBytes, budget, boundCount, evictedCount, refusedCount, sharedPages, segments.size(), removals, sharedChunks, gapRanges};
 }
 
 }
