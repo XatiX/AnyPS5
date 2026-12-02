@@ -130,6 +130,9 @@ struct TableCounts {
     std::uint64_t recreatedSameDevice = 0;
 };
 
+[[nodiscard]] bool WatchesRecords();
+void WatchRecord(const char* event, const Surface& surface, const std::string& detail);
+
 class SurfaceTable {
 public:
     SurfaceTable(SurfaceDevice& device, const Events::ChangeLog& shared, const Events::ChangeLog& gpuWrites, std::uint64_t budgetBytes = 0) : device(device), shared(shared), gpuWrites(gpuWrites), budget(budgetBytes) {}
@@ -154,7 +157,7 @@ public:
     void Requeue(const std::shared_ptr<Surface>& surface);
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t bytes) const;
     void NoteRefused(std::string_view reason);
-    void Retire(const std::shared_ptr<Surface>& surface);
+    void Retire(const std::shared_ptr<Surface>& surface, const char* why = "unnamed");
     [[nodiscard]] std::shared_ptr<Surface> Seed(const std::shared_ptr<Surface>& surface);
     [[nodiscard]] std::string OwnersLine() const;
     [[nodiscard]] TableCounts TakeCounts();
@@ -174,6 +177,7 @@ private:
     void dropStale(Surface& surface);
     void indexSurface(const std::shared_ptr<Surface>& surface);
     void unindexSurface(const Surface& surface);
+    [[nodiscard]] std::string changeOf(const Surface& surface) const;
     template<typename TVisit>
     bool visitOverlapping(std::uint64_t address, std::uint64_t bytes, TVisit&& visit) const;
     template<typename TCreate>

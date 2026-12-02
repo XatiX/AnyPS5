@@ -4973,7 +4973,7 @@ private:
         if (!wasNewer && keepsReadShapes()) {
             for (const auto& other : table.Overlapping(record.key.address, record.key.bytes)) {
                 if (other.get() == &record || !other->seeded || other->retired || other->gpuNewer || other->mirrorStale || Images::SameBacking(other->key, record.key)) continue;
-                table.Retire(other);
+                table.Retire(other, "read shape under a new write");
                 totals.readShapesRetiredOnWrite++;
             }
         }
@@ -5425,12 +5425,14 @@ private:
 
     void applyMetadataClear(const Context& context, const std::shared_ptr<Images::Surface>& record, std::uint64_t program) {
         if (metadataClears == nullptr || record == nullptr || context.recorder == nullptr || !metadataClears->Pending(record->key.address, record->key.bytes)) return;
+        if (Images::WatchesRecords()) Images::WatchRecord("metadata clear pending", *record, std::to_string(program));
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         auto* table = Resolve::Surfaces();
         if (vulkan == nullptr || table == nullptr) return;
         drainSurfaces(context, *context.recorder);
         std::string reason;
         const bool applied = metadataClears->Apply(*context.recorder, record->key.address, *vulkan, reason);
+        if (Images::WatchesRecords()) Images::WatchRecord(applied ? "metadata clear applied" : "metadata clear not applied", *record, reason);
         for (const auto& [begin, size] : metadataClears->TakeExpanded()) noteWrittenBack(*context.recorder, begin, size, false, "metadata expansions");
         if (applied || !reason.empty()) context.recorder->Keep(record);
         if (applied) {
@@ -5517,8 +5519,9 @@ private:
                     totals.shapeHandOvers[pair]++;
                 }
                 std::string why;
+                if (Images::WatchesRecords()) handOverAsk = "buffer write by " + std::to_string(Downgrades::ProgramHash(recordingProgram));
                 if (record->mirrorStale) static_cast<void>(handOverShape(context, *table, record, why));
-                else table->Retire(record);
+                else table->Retire(record, "buffer write over it");
                 totals.writerHandOvers++;
             }
         }
@@ -6351,7 +6354,7 @@ private:
                 copied = true;
             }
         }
-        for (const auto& [held, first] : absorbed) table.Retire(held);
+        for (const auto& [held, first] : absorbed) table.Retire(held, "absorbed as a layer");
         if (copied) markRecordWritten(*context.recorder, table, *record);
     }
 
@@ -6427,7 +6430,7 @@ private:
         if (replaced != nullptr && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
             for (const auto& record : overlapping) {
                 if (!record->seeded || record->retired) continue;
-                table.Retire(record);
+                table.Retire(record, "replaced by another shape");
                 totals.shapesReplaced++;
             }
             *replaced = true;
@@ -6470,6 +6473,11 @@ private:
                 }
                 totals.shapeHandOvers[pair]++;
             }
+            if (Images::WatchesRecords()) {
+                char asked[200];
+                std::snprintf(asked, sizeof(asked), "%s 0x%llx+0x%llx %ux%u mips %u format %u tile %u by %016llx", askOrigin, static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.mips, key.format, key.tileMode, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)));
+                handOverAsk = asked;
+            }
             if (!handOverShape(context, table, record, why)) return nullptr;
         }
         return nullptr;
@@ -6508,7 +6516,9 @@ private:
         const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (censusWatched().any.load(std::memory_order_acquire)) watchRecordEvent(changed && !writesBackAnyway ? "dropped at hand-over" : record->gpuNewer ? "written back at hand-over" : "retired at hand-over", *record, Downgrades::ProgramHash(recordingProgram), changed ? table.ChangeOf(*record) : std::string());
+        std::string outcome = "handed over to another shape";
         if (changed && !writesBackAnyway) {
+            if (Images::WatchesRecords()) outcome += ", dropped (" + table.ChangeOf(*record) + ")";
             if (Downgrades::Active() && totals.staleShapes < 16u) {
                 const auto& held = record->key;
                 std::fprintf(stderr, "[recode-images] not written back: record 0x%llx+0x%llx %ux%u depth %u mips %u format %u dimension %u; %s\n", static_cast<unsigned long long>(held.address), static_cast<unsigned long long>(held.bytes), held.width, held.height, held.depth, held.mips, held.format, held.dimension, table.ChangeOf(*record).c_str());
@@ -6523,6 +6533,7 @@ private:
                 if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
                 if (surfaceDetiler->WriteBack(*context.recorder, record, reason)) reason.clear();
             }
+            if (Images::WatchesRecords()) outcome += reason.empty() ? ", written back" : ", unwritten (" + reason + ")";
             if (!reason.empty()) {
                 totals.writeBacksUnserved++;
                 if (seen.insert("unwritten hand-over: " + reason).second) std::fprintf(stderr, "[recode-images] first record retired unwritten at a hand-over: %s\n", reason.c_str());
@@ -6535,7 +6546,11 @@ private:
                 totals.writeBackBytes += record->key.bytes;
             }
         }
-        table.Retire(record);
+        if (Images::WatchesRecords()) {
+            outcome += ", asked " + handOverAsk;
+            handOverAsk.clear();
+        }
+        table.Retire(record, outcome.c_str());
         totals.shapesHandedOver++;
         return true;
     }
@@ -6938,6 +6953,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> notedWrites;
     std::vector<std::uint32_t> touchedScratch;
     const char* askOrigin = "other";
+    std::string handOverAsk;
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
     std::chrono::steady_clock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,66 @@ bool parksShapes() {
     return parks;
 }
 
+struct LifeWatch {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::atomic<std::uint32_t> lines{0};
+    double afterMilliseconds = 0.0;
+    std::uint32_t width = 0;
+    std::uint32_t format = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+};
+
+LifeWatch& lifeWatch() {
+    static LifeWatch watch;
+    static const bool parsed = [] {
+        if (const char* after = std::getenv("APS5_RECODE_WATCH_RECORDS_AFTER"); after != nullptr) watch.afterMilliseconds = std::strtod(after, nullptr) * 1000.0;
+        if (const char* width = std::getenv("APS5_RECODE_WATCH_RECORDS_WIDTH"); width != nullptr) {
+            char* end = nullptr;
+            watch.width = static_cast<std::uint32_t>(std::strtoul(width, &end, 10));
+            if (end != nullptr && *end == ':') watch.format = static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 10));
+        }
+        const char* value = std::getenv("APS5_RECODE_WATCH_RECORDS");
+        for (const char* at = value; at != nullptr && *at != '\0';) {
+            char* end = nullptr;
+            const auto address = std::strtoull(at, &end, 16);
+            std::uint64_t bytes = 1;
+            if (end != nullptr && *end == '+') bytes = std::strtoull(end + 1, &end, 16);
+            if (end == at) break;
+            watch.ranges.emplace_back(address, bytes);
+            at = end;
+            while (*at == ',' || *at == ' ') ++at;
+        }
+        return true;
+    }();
+    static_cast<void>(parsed);
+    return watch;
+}
+
+void watchLife(const char* event, const Surface& surface, const std::string& detail = {}) {
+    auto& watch = lifeWatch();
+    if (watch.ranges.empty()) return;
+    const auto& key = surface.key;
+    if (watch.width != 0u && key.width != watch.width) return;
+    if (watch.format != 0u && key.format != watch.format) return;
+    if (std::ranges::none_of(watch.ranges, [&](const auto& range) { return range.first < key.address + key.bytes && key.address < range.first + range.second; })) return;
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - watch.start).count();
+    if (elapsed < watch.afterMilliseconds) return;
+    if (watch.lines.fetch_add(1, std::memory_order_relaxed) >= 4000u) return;
+    std::fprintf(stderr, "[recode-record-life] %.3f ms %s %p 0x%llx+0x%llx %ux%u mips %u format %u tile %u gpu-newer %u state %u writer %016llx%s%s\n", elapsed, event, static_cast<const void*>(&surface), static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.mips, key.format, key.tileMode, surface.gpuNewer ? 1u : 0u, static_cast<unsigned>(surface.state), static_cast<unsigned long long>(surface.lastWriter), detail.empty() ? "" : ": ", detail.c_str());
+}
+
+bool watchesLife() {
+    return !lifeWatch().ranges.empty();
+}
+
+}
+
+bool WatchesRecords() {
+    return watchesLife();
+}
+
+void WatchRecord(const char* event, const Surface& surface, const std::string& detail) {
+    watchLife(event, surface, detail);
 }
 
 std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::string& reason) {
@@ -176,7 +237,10 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     const auto owner = found != surfaces.end() ? OwnerOf(*found->second) : std::uintptr_t{0};
     const auto since = found != surfaces.end() && found->second->gpuNewer ? found->second->imageStamp : std::uint64_t{0};
     if (gpuWrites.ChangedSince(key.address, key.bytes, since, owner)) {
-        if (found != surfaces.end()) found->second->gpuNewer = false;
+        if (found != surfaces.end()) {
+            if (watchesLife()) watchLife("lookup finds GPU writes over it", *found->second, changeOf(*found->second));
+            found->second->gpuNewer = false;
+        }
         counts.gpuWritten++;
         return Found{nullptr, false, true};
     }
@@ -189,11 +253,13 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
                 counts.ready++;
                 return Found{surface, true};
             }
+            if (watchesLife()) watchLife("lookup finds memory changed under a GPU-newer record", *surface, changeOf(*surface));
             surface->gpuNewer = false;
             counts.gpuWritten++;
             return Found{nullptr, false, true};
         }
         if (surface->state == State::Ready && (shared.ChangedSince(key.address, key.bytes, surface->stamp, Events::ImageSetOwner) || gpuWrites.ChangedSince(key.address, key.bytes, surface->imageStamp))) {
+            if (watchesLife()) watchLife("lookup refills from memory", *surface, changeOf(*surface));
             surface->state = State::Stale;
             work.push_back(surface);
             counts.stale++;
@@ -222,6 +288,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     indexSurface(surface);
     heldBytes += key.bytes;
     work.push_back(surface);
+    watchLife("created for a lookup", *surface);
     counts.created++;
     counts.pending++;
     if (budget != 0u && heldBytes > budget) evict();
@@ -241,6 +308,7 @@ void SurfaceTable::evict() {
             counts.evictionsKept++;
             continue;
         }
+        watchLife("evicted", *found->second);
         found->second->retired = true;
         retiredSurfaces.push_back(found->second);
         const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
@@ -268,6 +336,7 @@ void SurfaceTable::MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_
     surface.stamp = stamp;
     surface.imageStamp = imageStamp;
     surface.lastWriter = 0;
+    watchLife("filled from memory", surface);
     counts.detiled++;
 }
 
@@ -393,6 +462,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     surfaces.emplace(key, surface);
     indexSurface(surface);
     heldBytes += key.bytes;
+    watchLife("created", *surface);
     counts.created++;
     if (budget != 0u && heldBytes > budget) evict();
     return surface;
@@ -402,6 +472,7 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
     std::lock_guard lock(mutex);
     if (!surface.gpuNewer) {
         if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) newer.push_back(found->second);
+        watchLife("GPU write", surface);
     }
     surface.state = State::Ready;
     surface.gpuNewer = true;
@@ -419,6 +490,7 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
 
 void SurfaceTable::ClearGpuNewer(Surface& surface) {
     std::lock_guard lock(mutex);
+    if (surface.gpuNewer) watchLife("GPU-newer cleared", surface);
     surface.gpuNewer = false;
     dropStale(surface);
 }
@@ -486,6 +558,7 @@ bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->retired || surface->gpuNewer || surface->state != State::Ready) return false;
     if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
+    if (watchesLife()) watchLife("refresh refills from memory", *surface, changeOf(*surface));
     surface->state = State::Pending;
     work.push_back(surface);
     counts.stale++;
@@ -494,6 +567,10 @@ bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
 
 std::string SurfaceTable::ChangeOf(const Surface& surface) const {
     std::lock_guard lock(mutex);
+    return changeOf(surface);
+}
+
+std::string SurfaceTable::changeOf(const Surface& surface) const {
     const auto own = OwnerOf(surface);
     const auto describe = [&](const char* log, std::uintptr_t owner) {
         std::string text = std::string(log) + " owner " + (owner == 0u ? std::string("none (CPU or untracked)") : std::to_string(owner));
@@ -585,9 +662,10 @@ bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface
     return true;
 }
 
-void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface) {
+void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* why) {
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->retired) return;
+    watchLife("retired", *surface, why);
     surface->retired = true;
     surface->gpuNewer = false;
     if (recentlyRetired.size() >= 8192u) recentlyRetired.clear();

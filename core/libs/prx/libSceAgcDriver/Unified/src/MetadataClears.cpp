@@ -32,7 +32,8 @@ struct Push {
     std::uint32_t height = 0;
     std::uint32_t mode = 0;
     std::uint32_t slices = 1;
-    std::uint32_t reserved[2]{};
+    std::uint32_t overExpanded = 0;
+    std::uint32_t reserved = 0;
     std::uint32_t patterns[5][4]{};
 };
 
@@ -322,7 +323,7 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
         reason = "DCC clear descriptor pool full";
         return false;
     }
-    constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u) * 4u;
+    constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u + 2u) * 4u;
     auto result = std::make_shared<Graphics::Buffer>(context, ResultBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto offset = target.dcc - span.origin;
@@ -356,6 +357,8 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     std::uint32_t x = 0;
     std::uint32_t y = 0;
     push.mode = 0u;
+    static const bool overExpanded = std::getenv("APS5_RECODE_DCC_CLEAR_OVER_EXPANDED") != nullptr;
+    push.overExpanded = overExpanded ? 1u : 0u;
     context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     groups(target.dccKeys, x, y);
     context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, x, y, 1);
@@ -373,7 +376,7 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
         if (state[0] == 0u) return;
         mixed->fetch_add(1, std::memory_order_relaxed);
         static std::atomic<std::uint32_t> lines{0};
-        if (volume || lines.fetch_add(1, std::memory_order_relaxed) >= 40u) return;
+        if (volume || lines.fetch_add(1, std::memory_order_relaxed) >= (WatchesRecords() ? 2000u : 40u)) return;
         std::string phases;
         for (std::size_t phase = 0; phase < 8u; ++phase) phases += " " + std::to_string(state[4u + phase]);
         std::string codes;

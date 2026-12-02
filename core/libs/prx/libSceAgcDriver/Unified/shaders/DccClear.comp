@@ -3,7 +3,7 @@
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Keys { uint words[]; } keys;
-layout(set = 0, binding = 1, std430) buffer Result { uint mixed; uint firstFromEnd; uint lastDiffering; uint differing; uint byPhase[8]; uint byCode[256]; } result;
+layout(set = 0, binding = 1, std430) buffer Result { uint mixed; uint firstFromEnd; uint lastDiffering; uint differing; uint byPhase[8]; uint byCode[256]; uint clearCodes; uint otherCodes; } result;
 layout(set = 0, binding = 2) writeonly uniform uimage2DArray target;
 
 layout(push_constant) uniform Push {
@@ -13,7 +13,7 @@ layout(push_constant) uniform Push {
     uint height;
     uint mode;
     uint slices;
-    uint reserved1;
+    uint overExpanded;
     uint reserved2;
     uvec4 patterns[5];
 } push;
@@ -36,7 +36,10 @@ void main() {
     uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
     if (push.mode == 0u) {
         if (index >= push.count) return;
-        atomicAdd(result.byCode[keyAt(index)], 1u);
+        uint key = keyAt(index);
+        atomicAdd(result.byCode[key], 1u);
+        if (slotOf(key) >= 0) atomicOr(result.clearCodes, 1u << uint(slotOf(key)));
+        else if (key != 0xffu) atomicOr(result.otherCodes, 1u);
         if (keyAt(index) != keyAt(0u)) {
             atomicOr(result.mixed, 1u);
             atomicMax(result.firstFromEnd, push.count - index);
@@ -46,8 +49,11 @@ void main() {
         }
         return;
     }
-    if (result.mixed != 0u) return;
     int slot = slotOf(keyAt(0u));
+    if (result.mixed != 0u) {
+        if (push.overExpanded == 0u || result.otherCodes != 0u || bitCount(result.clearCodes) != 1) return;
+        slot = findLSB(result.clearCodes);
+    }
     uint plane = push.width * push.height;
     if (slot < 0 || index >= plane * push.slices) return;
     uint texel = index % plane;
