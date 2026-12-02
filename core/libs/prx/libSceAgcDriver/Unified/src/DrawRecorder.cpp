@@ -671,6 +671,7 @@ struct Totals {
     std::uint64_t writeBackNewerRestamps = 0;
     std::uint64_t olderWrittenBackFirst = 0;
     std::uint64_t targetsKeptForReads = 0;
+    std::uint64_t colourKeptOverDepth = 0;
     std::uint64_t shapesReadFirst = 0;
     std::uint64_t recordsStartedCleared = 0;
     std::uint64_t layerTargets = 0;
@@ -2374,7 +2375,7 @@ public:
             line += "; HTILE checks finished: every tile cleared " + std::to_string(outcomes.cleared) + ", no tile cleared " + std::to_string(outcomes.untouched) + ", tiles disagree (not applied) " + std::to_string(outcomes.mixed);
         }
         line += "; records written back for buffer readers " + std::to_string(totals.readerWriteBacks) + " (" + std::to_string(totals.readerWriteBackBytes >> 20u) + " MiB, " + std::to_string(totals.readerWriteBackRefusals) + " refused, " + std::to_string(totals.readerStale) + " skipped: memory changed since their GPU write), handed over before a buffer writer " + std::to_string(totals.writerHandOvers);
-        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.olderWrittenBackFirst) + " older overlapping records written back before a newer one, " + std::to_string(totals.targetsKeptForReads) + " live targets of the draw kept through a read of another shape over them, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
+        line += "; GPU-written records replaced by another shape without a write-back " + std::to_string(totals.shapesReplaced) + ", records started cleared over them " + std::to_string(totals.recordsStartedCleared) + "; hand-overs kept through memory: " + std::to_string(totals.shapesKeptForLayers) + " over a layer run, " + std::to_string(totals.shapesKeptCpuContent) + " over CPU content, " + std::to_string(totals.shapesKeptChanged) + " over memory changed by no record since the GPU write, " + std::to_string(totals.shapesKeptPartial) + " not covered by the new shape, " + std::to_string(totals.writtenBackUnderLive) + " changed only by live records and written back anyway, " + std::to_string(totals.ownRecordsRestamped) + " records re-stamped after their own writer's range note, " + std::to_string(totals.writeBackSelfRestamps) + " after their own write-back, " + std::to_string(totals.writeBackNewerRestamps) + " newer records after an older write-back over them, " + std::to_string(totals.olderWrittenBackFirst) + " older overlapping records written back before a newer one, " + std::to_string(totals.targetsKeptForReads) + " live targets of the draw kept through a read of another shape over them, " + std::to_string(totals.colourKeptOverDepth) + " GPU-written colour records kept through a depth write-back over them, " + std::to_string(totals.shapesReadFirst) + " lookups for a sampled or read-only shape";
         if (!totals.dropSources.empty()) {
             line += "; dropped hand-overs by ownerless change source:";
             for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
@@ -5077,7 +5078,10 @@ private:
                 reason = "writing back the superseded record: " + reason;
                 break;
             }
-            for (const auto& [begin, size] : written) noteWrittenBack(recorder, begin, size, false, "depth write-backs for readers");
+            for (const auto& [begin, size] : written) {
+                noteWrittenBack(recorder, begin, size, false, "depth write-backs for readers");
+                keepColourOver(begin, size);
+            }
         }
         if (reason.empty() && surfaceDetiler->SeedDepth(recorder, record, reason)) {
             if (totals.depthSupersedeSeeds++ == 0u) std::fprintf(stderr, "[recode-depth] first record seeded from the record it superseded: 0x%llx from %zu records\n", static_cast<unsigned long long>(record->Key().address), predecessors.size());
@@ -5167,7 +5171,10 @@ private:
                 continue;
             }
             if (totals.depthWriteBacks++ == 0u) std::fprintf(stderr, "[recode-depth] first depth write-back: record 0x%llx %ux%u format %d pipe-bank xor %u, %zu planes\n", static_cast<unsigned long long>(record->Key().address), record->Key().width, record->Key().height, static_cast<int>(record->Key().format), record->PipeBankXor(), written.size());
-            for (const auto& [begin, size] : written) noteWrittenBack(*context.recorder, begin, size, false, "depth write-backs for writers");
+            for (const auto& [begin, size] : written) {
+                noteWrittenBack(*context.recorder, begin, size, false, "depth write-backs for writers");
+                keepColourOver(begin, size);
+            }
         }
     }
 
@@ -6316,6 +6323,17 @@ private:
             restampAfterWriteBack(table, other, writtenAt, true);
             table.MarkWrittenBack(*other);
             totals.olderWrittenBackFirst++;
+        }
+    }
+
+    void keepColourOver(std::uint64_t begin, std::uint64_t size) {
+        static const bool drops = std::getenv("APS5_RECODE_DEPTH_WRITE_BACK_DROPS") != nullptr;
+        auto* table = Resolve::Surfaces();
+        if (drops || table == nullptr || size == 0u) return;
+        for (const auto& record : table->Overlapping(begin, size)) {
+            if (record->retired || !record->gpuNewer || !record->mirrorStale) continue;
+            table->MarkGpuWritten(*record);
+            totals.colourKeptOverDepth++;
         }
     }
 
