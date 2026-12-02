@@ -917,6 +917,11 @@ std::atomic<std::uint64_t> storesRewrittenByCpu{0};std::atomic<std::uint64_t> st
 std::atomic<std::uint64_t> storeLandingNanoseconds{0};
 std::atomic<std::uint64_t> storeLandingMaxNanoseconds{0};
 
+bool minOneInstance() {
+    static const bool forced = std::getenv("APS5_RECODE_INDIRECT_MIN_ONE_INSTANCE") != nullptr;
+    return forced;
+}
+
 bool argumentCensusOn() {
     static const bool on = std::getenv("APS5_RECODE_ARGUMENT_CENSUS") != nullptr;
     return on;
@@ -5880,7 +5885,7 @@ private:
             if (argumentPatch) {
                 using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
                 const auto& args = *parameters.indirect;
-                const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, args.instanceRule == Rule::Constant ? 1u : 0u, args.InstanceDwordOffset() / 4u, args.instanceConstant};
+                const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, args.instanceRule == Rule::Constant ? 1u : minOneInstance() ? 2u : 0u, args.InstanceDwordOffset() / 4u, args.instanceConstant};
                 if (argumentPatch->sourceDevice != 0u && recorder->RecordDrawArguments(commands, argumentPatch->sourceDevice, ringAddress + argumentPatch->ringOffset, rules)) totals.checkedArguments++;
                 else PatchIndirectArguments(context, commands, args, argumentPatch->source, argumentPatch->sourceOffset, ring->Handle(), argumentPatch->ringOffset);
                 totals.patchedArguments++;
