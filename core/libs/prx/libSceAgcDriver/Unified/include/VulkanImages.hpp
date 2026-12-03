@@ -30,7 +30,7 @@ public:
     [[nodiscard]] std::uint32_t Slices(std::uint32_t level) const;
     [[nodiscard]] bool Volume() const { return resource.dimension == Graphics::TextureDimension::k3D; }
     [[nodiscard]] bool Line() const { return resource.dimension == Graphics::TextureDimension::k1D || resource.dimension == Graphics::TextureDimension::k1DArray; }
-    [[nodiscard]] VkImageView ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer = 0);
+    [[nodiscard]] VkImageView ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer = 0, std::uint32_t guestFormat = 0);
     [[nodiscard]] VkImageView AttachmentView(VkFormat viewFormat, std::uint32_t level, std::uint32_t layer, std::uint32_t layers, std::string& reason);
     [[nodiscard]] bool Attachable() const { return attachable; }
     [[nodiscard]] VkImage Image() const { return image; }
@@ -67,7 +67,7 @@ private:
     std::mutex mutex;
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> views;
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> storageViews;
-    std::map<std::tuple<std::uint32_t, std::uint32_t, bool, bool, std::uint32_t>, VkImageView> shapedStorageViews;
+    std::map<std::tuple<std::uint32_t, std::uint32_t, bool, bool, std::uint32_t, std::uint32_t>, VkImageView> shapedStorageViews;
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> attachmentViews;
     bool attachable = false;
 };
