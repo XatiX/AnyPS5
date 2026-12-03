@@ -57,7 +57,7 @@ void testAddBindsNothing() {
     Residency residency(device, 0);
     Expect(residency.Add(0x10008000, 0x30000), "a range is added");
     Expect(!residency.Add(0x10010000, 0x1000), "an overlapping range is refused");
-    Expect(device.buffers.size() == 1 && device.buffers.begin()->second == MirrorWindowBytes, "a range below 960 GiB lies in the one mirror buffer over the window");
+    Expect(device.buffers.size() == 1 && device.buffers.begin()->second == MirrorWindowBytes, "a range below 512 GiB lies in the one mirror buffer over the window");
     Expect(device.bound.empty() && device.pools.empty(), "adding a range binds no memory");
     Expect(residency.Owns(0x10008000, 0x30000) && !residency.Owns(0x10008000, 0x30001) && !residency.Owns(0x10000000, 1), "ownership follows the added bytes");
     Expect(!residency.Translate(0x10008000, 4).has_value(), "an unbound page has no device address");
@@ -243,7 +243,7 @@ void testRemovedRangesKeepTheMirror() {
     residency.MakeResident(0x90000000, ChunkBytes, 2);
     const auto after = residency.Translate(0x90000000, 4);
     Expect(before && after && before->address == after->address && before->handle == after->handle, "a range added again at an address has the device address it had");
-    Expect(residency.Add(std::uint64_t{3} << MirrorSegmentBits, ChunkBytes) && device.buffers.size() == 1, "a range elsewhere below 960 GiB uses the same window buffer");
+    Expect(residency.Add(std::uint64_t{3} << MirrorSegmentBits, ChunkBytes) && device.buffers.size() == 1, "a range elsewhere below 512 GiB uses the same window buffer");
     Expect(residency.Add(MirrorWindowBytes + (std::uint64_t{3} << MirrorSegmentBits), ChunkBytes) && device.buffers.size() == 2, "a range above the window gets the buffer of its 64 GiB segment");
     Expect(!residency.Add(MirrorWindowBytes - ChunkBytes, 2 * ChunkBytes) && residency.Counts().refused == 1, "a range across the end of the window is refused");
 }

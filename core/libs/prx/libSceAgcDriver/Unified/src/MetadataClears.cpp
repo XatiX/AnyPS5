@@ -38,7 +38,10 @@ struct Push {
 };
 
 bool keepsEarlyWrites() {
-    static const bool on = std::getenv("APS5_RECODE_METADATA_EARLY_WRITES") != nullptr;
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_METADATA_EARLY_WRITES");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
     return on;
 }
 

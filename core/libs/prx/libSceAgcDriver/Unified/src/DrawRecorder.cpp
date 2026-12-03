@@ -6502,12 +6502,18 @@ private:
     }
 
     static bool keepsWrittenSizesForReads() {
-        static const bool keeps = std::getenv("APS5_RECODE_READS_KEEP_WRITTEN_SIZES") != nullptr;
+        static const bool keeps = [] {
+            const char* value = std::getenv("APS5_RECODE_READS_KEEP_WRITTEN_SIZES");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
         return keeps;
     }
 
     static bool keepsReadShapes() {
-        static const bool keeps = std::getenv("APS5_RECODE_SHAPES_KEEP_READS") != nullptr;
+        static const bool keeps = [] {
+            const char* value = std::getenv("APS5_RECODE_SHAPES_KEEP_READS");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
         return keeps;
     }
 
