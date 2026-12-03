@@ -131,10 +131,11 @@ void SurfaceDetiler::recordOne(Graphics::Recorder& recorder, VkCommandBuffer com
     counts.bytes += surface.key.bytes;
 }
 
-void SurfaceDetiler::writeBackLine(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers) {
+void SurfaceDetiler::writeBackThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers) {
     const auto& resource = surface.Resource();
     const auto& geometry = surface.Geometry();
     const auto elementBytes = Graphics::BytesPerElement(resource.format);
+    const auto blockWidth = std::max(Graphics::BlockWidth(resource.format), 1u);
     Graphics::DetileWindow window;
     window.pipeBankXor = resource.pipeBankXor;
     std::uint64_t total = 0;
@@ -145,20 +146,23 @@ void SurfaceDetiler::writeBackLine(Graphics::Recorder& recorder, VkCommandBuffer
     for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
         const auto& mip = geometry.mips[level];
         if (mip.pitchBytes == 0u || mip.pitchBytes % elementBytes != 0u) throw std::runtime_error("linear mip pitch");
+        const auto rowTexels = mip.pitchBytes / elementBytes * blockWidth;
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
             if (!geometry.HasLayer(level, layer)) continue;
             VkBufferImageCopy region{};
             region.bufferOffset = static_cast<std::uint64_t>(layer) * layerBytes + mip.linearOffset;
-            region.bufferRowLength = mip.pitchBytes / elementBytes;
+            region.bufferRowLength = rowTexels;
+            region.bufferImageHeight = 0u;
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, geometry.CopyLayer(layer), 1u};
-            region.imageExtent = {std::max(resource.width >> level, 1u), 1u, 1u};
+            region.imageOffset = {0, 0, geometry.CopyDepth(layer)};
+            region.imageExtent = {std::max(resource.width >> level, 1u), surface.Line() ? 1u : std::max(resource.height >> level, 1u), 1u};
             regions.push_back(region);
             parts.emplace_back(level, layer);
         }
     }
     if (regions.empty()) return;
     auto scratch = std::make_shared<Graphics::DeviceBuffer>(context, static_cast<std::size_t>(layerBytes * layers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    imageBarrier(context, commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    imageBarrier(context, commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, scratch->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     for (std::size_t index = 0; index < regions.size(); ++index) {
@@ -232,7 +236,8 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
         reason = "block-compressed record";
         return false;
     }
-    if (vulkan->Geometry().thick || vulkan->Geometry().imageDepth > 1u) {
+    static const bool volumeWriteBack = std::getenv("APS5_RECODE_NO_VOLUME_WRITEBACK") == nullptr;
+    if (!volumeWriteBack && (vulkan->Geometry().thick || vulkan->Geometry().imageDepth > 1u)) {
         reason = "thick or volume record";
         return false;
     }
@@ -262,17 +267,20 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
     const auto& resource = vulkan->Resource();
     const auto& geometry = vulkan->Geometry();
     const auto elementBytes = Graphics::BytesPerElement(resource.format);
-    const auto layers = std::min(geometry.layers, std::max(geometry.imageLayers, 1u));
+    const auto layers = copyLayers(geometry);
     Graphics::DetileWindow window;
     window.pipeBankXor = resource.pipeBankXor;
     try {
-        if (vulkan->Line()) writeBackLine(recorder, commands, *vulkan, buffer, base, layers);
-        for (std::uint32_t level = 0; level < geometry.mips.size() && !vulkan->Line(); ++level) {
-            const auto& mip = geometry.mips[level];
-            for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                if (!geometry.HasLayer(level, layer)) continue;
-                detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(layer, mip), vulkan->StorageView(level, layer, elementBytes), mip, true, layer, window);
-                counts.writeBackDispatches++;
+        if (vulkan->Line() || geometry.thick || geometry.imageDepth > 1u) {
+            writeBackThroughBuffer(recorder, commands, *vulkan, buffer, base, layers);
+        } else {
+            for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
+                const auto& mip = geometry.mips[level];
+                for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                    if (!geometry.HasLayer(level, layer)) continue;
+                    detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(layer, mip), vulkan->StorageView(level, layer, elementBytes), mip, true, layer, window);
+                    counts.writeBackDispatches++;
+                }
             }
         }
     } catch (const std::exception& error) {

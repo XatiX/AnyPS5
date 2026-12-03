@@ -663,9 +663,10 @@ void NoteImageResultsDropped(std::uint64_t address, std::uint64_t bytes) {
 ExistingPath ExistingPathMode() {
     static const ExistingPath mode = [] {
         const char* value = std::getenv("APS5_RECODE_EXISTING_PATH");
-        if (value == nullptr) return ExistingPath::Abort;
+        if (value == nullptr) return ExistingPath::Drop;
+        if (std::strcmp(value, "abort") == 0) return ExistingPath::Abort;
         if (std::strcmp(value, "drop") == 0 || std::strcmp(value, "log") == 0) return ExistingPath::Drop;
-        return ExistingPath::Abort;
+        return ExistingPath::Drop;
     }();
     return mode;
 }

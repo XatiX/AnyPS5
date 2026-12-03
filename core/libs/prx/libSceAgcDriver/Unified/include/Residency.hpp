@@ -17,7 +17,7 @@ inline constexpr std::uint64_t PoolBytes = 0x10000000;
 inline constexpr std::uint32_t PoolChunks = static_cast<std::uint32_t>(PoolBytes / ChunkBytes);
 inline constexpr unsigned MirrorSegmentBits = 36;
 inline constexpr std::uint64_t MirrorSegmentBytes = std::uint64_t{1} << MirrorSegmentBits;
-inline constexpr std::uint64_t MirrorWindowBytes = std::uint64_t{0xF0} << 32;
+inline constexpr std::uint64_t MirrorWindowBytes = std::uint64_t{0x80} << 32;
 inline constexpr std::uint64_t MirrorWindowStep = std::uint64_t{32} << 30;
 
 [[nodiscard]] std::uint64_t MirrorWindow();
