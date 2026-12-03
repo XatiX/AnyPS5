@@ -162,6 +162,7 @@ struct DepthCounts {
     std::uint64_t gpuHtileWrites = 0;
     std::uint64_t cpuPlaneWrites = 0;
     std::uint64_t superseded = 0;
+    std::uint64_t retired = 0;
 };
 
 class DepthRecords {
@@ -173,6 +174,7 @@ public:
     [[nodiscard]] std::vector<PendingGather> Gathers(std::uint64_t drawingDepth);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
+    std::size_t RetireOverlapping(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteCpuWrites(std::uint64_t address, std::uint64_t bytes);

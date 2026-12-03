@@ -435,6 +435,42 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::Overlapping(std::uint64_
     return found;
 }
 
+std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return 0;
+    std::lock_guard lock(mutex);
+    const auto end = address + bytes;
+    std::size_t removed = 0;
+    for (auto at = records.begin(); at != records.end();) {
+        const auto& key = at->first;
+        const bool hitsDepth = key.address < end && address < key.address + planeBytes(key);
+        const bool hitsStencil = key.stencilAddress != 0u && key.stencilAddress < end && address < key.stencilAddress + stencilBytes(key);
+        if (hitsDepth || hitsStencil) {
+            if (key.stencilAddress != 0u) {
+                if (const auto stencil = byStencil.find(key.stencilAddress); stencil != byStencil.end()) {
+                    stencil->second.erase(key);
+                    if (stencil->second.empty()) byStencil.erase(stencil);
+                }
+            }
+            at = records.erase(at);
+            extentsCurrent = false;
+            removed++;
+            counts.retired++;
+            continue;
+        }
+        ++at;
+    }
+    if (removed != 0u) {
+        for (auto at = arrays.begin(); at != arrays.end();) {
+            const auto& [arrAddr, layers, format, width, height] = at->first;
+            const DepthKey head{arrAddr, 0u, 0u, width, height, format, 0u};
+            if (arrAddr < end && address < arrAddr + planeBytes(head) * layers) at = arrays.erase(at);
+            else ++at;
+        }
+        generation.fetch_add(1, std::memory_order_release);
+    }
+    return removed;
+}
+
 std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stencil) {
     std::lock_guard lock(mutex);
     static const bool scans = std::getenv("APS5_RECODE_DEPTH_AT_SCAN") != nullptr;
@@ -558,9 +594,10 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         return found->second;
     }
     std::vector<std::shared_ptr<DepthRecord>> superseded;
+    bool erased = false;
     for (auto at = records.begin(); at != records.end();) {
         const auto& held = at->first;
-        if (held.address != key.address && held.address < key.address + planeBytes(key) && key.address < held.address + planeBytes(held)) {
+        if (held.address < key.address + planeBytes(key) && key.address < held.address + planeBytes(held)) {
             counts.superseded++;
             if (at->second->Initialized()) superseded.push_back(at->second);
             if (held.stencilAddress != 0u) {
@@ -571,9 +608,19 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
             }
             at = records.erase(at);
             extentsCurrent = false;
+            erased = true;
             continue;
         }
         ++at;
+    }
+    if (erased) {
+        const auto end = key.address + planeBytes(key);
+        for (auto at = arrays.begin(); at != arrays.end();) {
+            const auto& [arrAddr, layers, format, width, height] = at->first;
+            const DepthKey head{arrAddr, 0u, 0u, width, height, format, 0u};
+            if (arrAddr < end && key.address < arrAddr + planeBytes(head) * layers) at = arrays.erase(at);
+            else ++at;
+        }
     }
     auto created = std::make_shared<DepthRecord>(context, key);
     created->SetPredecessors(std::move(superseded));
