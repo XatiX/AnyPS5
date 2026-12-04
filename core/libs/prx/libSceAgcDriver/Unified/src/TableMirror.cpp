@@ -156,10 +156,13 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
 }
 
 void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const {
+    const bool sharedMoved = sharedStamp != shared.Serial();
+    const bool imagesMoved = imagesStamp != images.Serial();
+    if (!sharedMoved && !imagesMoved) return;
     candidates.clear();
     std::size_t matchedRegions = 0;
     for (std::size_t position = 0; position < regions.size(); ++position) {
-        if (!shared.RegionChangedSince(regions[position], sharedStamp) && !images.RegionChangedSince(regions[position], imagesStamp)) continue;
+        if ((!sharedMoved || !shared.RegionChangedSince(regions[position], sharedStamp)) && (!imagesMoved || !images.RegionChangedSince(regions[position], imagesStamp))) continue;
         matchedRegions++;
         candidates.insert(candidates.end(), regionSpans.begin() + regionStarts[position], regionSpans.begin() + regionStarts[position + 1u]);
     }
@@ -170,11 +173,11 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
     }
     for (const auto span : candidates) {
         const auto& [begin, end] = spans[span];
-        if (!shared.ChangedSince(begin, end - begin, sharedStamp) && !images.ChangedSince(begin, end - begin, imagesStamp)) continue;
+        if ((!sharedMoved || !shared.ChangedSince(begin, end - begin, sharedStamp)) && (!imagesMoved || !images.ChangedSince(begin, end - begin, imagesStamp))) continue;
         for (auto at = spanStarts[span]; at < spanStarts[span + 1u]; ++at) {
             const auto element = spanElements[at];
             const auto& piece = memory[element];
-            if (shared.ChangedSince(piece.address, piece.bytes, sharedStamp) || images.ChangedSince(piece.address, piece.bytes, imagesStamp)) elements.push_back(element);
+            if ((sharedMoved && shared.ChangedSince(piece.address, piece.bytes, sharedStamp)) || (imagesMoved && images.ChangedSince(piece.address, piece.bytes, imagesStamp))) elements.push_back(element);
         }
     }
 }

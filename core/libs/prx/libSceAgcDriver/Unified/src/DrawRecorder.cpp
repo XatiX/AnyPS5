@@ -513,6 +513,7 @@ struct TableImages {
     std::vector<std::shared_ptr<Images::Surface>> records;
     std::vector<std::size_t> storagePositions;
     std::vector<std::size_t> depthPositions;
+    bool hasUnowned = false;
 };
 
 struct FaultBuffer {
@@ -4568,7 +4569,8 @@ private:
         }
         auto& touched = touchedScratch;
         touched.clear();
-        if (!fresh && (entry.sharedStamp != sharedStamp || entry.imagesStamp != imagesStamp)) entry.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), entry.imagesStamp, touched, elementCandidatesScratch);
+        const bool checkImages = entry.hasUnowned && entry.imagesStamp != imagesStamp;
+        if (!fresh && (entry.sharedStamp != sharedStamp || checkImages)) entry.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), checkImages ? entry.imagesStamp : imagesStamp, touched, elementCandidatesScratch);
         if (!touched.empty()) {
             auto* table = Resolve::Surfaces();
             bool refreshed = false;
@@ -4579,7 +4581,7 @@ private:
                     continue;
                 }
                 if (record != nullptr && !record->retired && table != nullptr) {
-                    if (refreshesRecords() && table->RefreshIfChanged(record)) {
+                    if (refreshesRecords() && !record->gpuNewer && !record->mirrorStale && table->RefreshIfChanged(record)) {
                         totals.recordsRefreshed++;
                         refreshed = true;
                     }
@@ -4752,6 +4754,14 @@ private:
             if (owner != nullptr) bound->owners.push_back(owner);
         }
         if (fresh || rebased || memoryChanged) entry.index.Build(entry.memory);
+        entry.hasUnowned = false;
+        const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
+        for (std::size_t position = 0; position < ownCount; ++position) {
+            if (entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
+                entry.hasUnowned = true;
+                break;
+            }
+        }
         entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         entry.bound = bound;
         stage.tableMap = std::move(bound);
