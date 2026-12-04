@@ -1081,6 +1081,33 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
     return true;
 }
 
+bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit) const {
+    if (size == 0u) return true;
+    const auto first = firstPage(address);
+    const auto end = endPage(address, size);
+    if (end - first > pageLimit) return false;
+    if ((end - 1u) / RegionPages >= LeafCount * LeafRegions) return false;
+    for (auto page = first; page < end;) {
+        const auto* region = tracked(page);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        if (region != nullptr) {
+            for (auto at = slot; at < stop;) {
+                const auto word = at / 64u;
+                const auto bitOffset = at % 64u;
+                const auto span = std::min<std::size_t>(stop - at, 64u - bitOffset);
+                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << bitOffset;
+                const auto bits = region->faulted[word].load(std::memory_order_acquire)
+                                | region->opening[word].load(std::memory_order_acquire);
+                if ((bits & mask) != 0u) return false;
+                at += span;
+            }
+        }
+        page += stop - slot;
+    }
+    return true;
+}
+
 bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const {
     if (bytes == 0) return false;
     const auto end = endPage(address, bytes);

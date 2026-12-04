@@ -53,6 +53,8 @@ class ElementIndex {
 public:
     void Build(std::span<const Heap::Span> memory);
     void Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements) const;
+    void Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const;
+    void AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const;
 
 private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;

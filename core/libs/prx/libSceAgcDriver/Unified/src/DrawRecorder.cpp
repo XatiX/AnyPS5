@@ -512,6 +512,7 @@ struct TableImages {
     std::vector<std::shared_ptr<const void>> owners;
     std::vector<std::shared_ptr<Images::Surface>> records;
     std::vector<std::size_t> storagePositions;
+    std::vector<std::size_t> depthPositions;
 };
 
 struct FaultBuffer {
@@ -2675,6 +2676,7 @@ public:
         tableImages.clear();
         lastTableLineage = 0;
         lastTableEntry = nullptr;
+        depthPrimaryGeneration = ~std::uint64_t{0};
         surfaceDetiler.reset();
         metadataClears.reset();
         htileClears.reset();
@@ -4512,9 +4514,10 @@ private:
         };
         if (!fresh && depthsMoved) {
             totals.tableDepthRefreshes++;
-            Images::Depths().SnapshotPrimary(depthSnapshotScratch);
+            ensureDepthSnapshot(depthGeneration);
             const auto count = std::min({entry.elements.size(), entry.memory.size(), entry.owners.size(), entry.records.size()});
-            for (std::size_t position = 0; position < count; ++position) {
+            for (const auto position : entry.depthPositions) {
+                if (position >= count) continue;
                 const auto& span = entry.memory[position];
                 if (span.bytes == 0u) continue;
                 const Images::DepthRecord* depth = nullptr;
@@ -4529,6 +4532,19 @@ private:
                 markStale(position);
                 totals.tableDepthRebinds++;
             }
+            for (const auto& candidate : depthSnapshotScratch) {
+                depthQueryScratch.clear();
+                entry.index.AtAddress(candidate.address, depthQueryScratch);
+                if (candidate.stencilAddress != 0u && candidate.stencilAddress != candidate.address) entry.index.AtAddress(candidate.stencilAddress, depthQueryScratch);
+                for (const auto position : depthQueryScratch) {
+                    if (position >= count) continue;
+                    if (staleInit && stale[position]) continue;
+                    const bool wasDepth = entry.records[position] == nullptr && entry.owners[position] != nullptr;
+                    if (wasDepth && entry.owners[position].get() == candidate.record) continue;
+                    markStale(position);
+                    totals.tableDepthRebinds++;
+                }
+            }
             if (!anyStale) entry.depths = depthGeneration;
         }
         if (!fresh && entry.bound == nullptr) {
@@ -4542,7 +4558,7 @@ private:
         }
         auto& touched = touchedScratch;
         touched.clear();
-        if (!fresh && (entry.sharedStamp != sharedStamp || entry.imagesStamp != imagesStamp)) entry.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), entry.imagesStamp, touched);
+        if (!fresh && (entry.sharedStamp != sharedStamp || entry.imagesStamp != imagesStamp)) entry.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), entry.imagesStamp, touched, elementCandidatesScratch);
         if (!touched.empty()) {
             auto* table = Resolve::Surfaces();
             bool refreshed = false;
@@ -4638,9 +4654,11 @@ private:
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
         }
         auto& refusedImage = lastRefusedImage();
+        bool memoryChanged = false;
         for (const auto position : rebind) {
             const auto& deferred = entry.elements[position];
             if (!refusedImage.empty()) refusedImage.clear();
+            const auto prevMemory = entry.memory[position];
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
                 auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
                 if (record == nullptr) {
@@ -4651,6 +4669,7 @@ private:
                     return false;
                 }
                 entry.memory[position] = {record->key.address, record->key.bytes};
+                if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
                 entry.owners[position] = record;
                 entry.records[position] = std::move(record);
                 continue;
@@ -4670,6 +4689,24 @@ private:
                     entry.memory[position] = {resource.baseAddress, Graphics::SurfaceGuestBytes(resource)};
                 } catch (const std::exception&) {
                     entry.memory[position] = {};
+                }
+            }
+            if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
+        }
+        if (fresh || rebased) {
+            entry.depthPositions.clear();
+            const auto depthCount = std::min(entry.records.size(), entry.owners.size());
+            for (std::size_t position = 0; position < depthCount; ++position) {
+                if (entry.records[position] == nullptr && entry.owners[position] != nullptr) entry.depthPositions.push_back(position);
+            }
+        } else if (!rebind.empty()) {
+            for (const auto position : rebind) {
+                const bool isDepth = position < entry.records.size() && position < entry.owners.size() && entry.records[position] == nullptr && entry.owners[position] != nullptr;
+                const auto found = std::ranges::find(entry.depthPositions, position);
+                if (isDepth) {
+                    if (found == entry.depthPositions.end()) entry.depthPositions.push_back(position);
+                } else if (found != entry.depthPositions.end()) {
+                    entry.depthPositions.erase(found);
                 }
             }
         }
@@ -4704,7 +4741,7 @@ private:
         for (const auto& owner : entry.owners) {
             if (owner != nullptr) bound->owners.push_back(owner);
         }
-        if (fresh || rebased) entry.index.Build(entry.memory);
+        if (fresh || rebased || memoryChanged) entry.index.Build(entry.memory);
         entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         entry.bound = bound;
         stage.tableMap = std::move(bound);
@@ -7610,24 +7647,24 @@ private:
     };
     void consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        const bool canCache = !rehashEveryDraw && !MemoryCore::Get().Pages().HasPendingFaults();
+        const bool canCache = !rehashEveryDraw;
+        const auto& pages = MemoryCore::Get().Pages();
         const auto epoch = canCache ? MemoryCore::Get().ConsumeEpoch() : 0u;
         if (canCache) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 const auto& entry = cleanConsumeCache[(((range.first >> 12u) * 0x9e3779b97f4a7c15ull) ^ (range.second >> 12u)) & (cleanConsumeCache.size() - 1u)];
-                if (entry.epoch == epoch && entry.address == range.first && entry.size == range.second) continue;
+                if (entry.epoch == epoch && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second)) continue;
                 ranges[kept++] = range;
             }
             ranges.resize(kept);
             if (ranges.empty()) return;
         }
         if (!rehashEveryDraw) {
-            const auto& pages = MemoryCore::Get().Pages();
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), 32768u)) {
-                    if (canCache && MemoryCore::Get().ConsumeEpoch() == epoch && !pages.HasPendingFaults()) {
+                    if (canCache && MemoryCore::Get().ConsumeEpoch() == epoch && pages.NoFaultsIn(range.first, range.second)) {
                         cleanConsumeCache[(((range.first >> 12u) * 0x9e3779b97f4a7c15ull) ^ (range.second >> 12u)) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch};
                     }
                     continue;
@@ -7638,8 +7675,9 @@ private:
             if (ranges.empty()) return;
         }
         const auto consumed = RouteMemory::ConsumeIn(ranges, true);
-        if (consumed == 0u && canCache && MemoryCore::Get().ConsumeEpoch() == epoch && !MemoryCore::Get().Pages().HasPendingFaults()) {
+        if (consumed == 0u && canCache && MemoryCore::Get().ConsumeEpoch() == epoch) {
             for (const auto& range : ranges) {
+                if (!pages.NoFaultsIn(range.first, range.second)) continue;
                 cleanConsumeCache[(((range.first >> 12u) * 0x9e3779b97f4a7c15ull) ^ (range.second >> 12u)) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch};
             }
         }
@@ -7789,16 +7827,18 @@ private:
     std::vector<Images::DepthRecords::PrimaryEntry> depthSnapshotScratch;
     std::uint64_t depthPrimaryGeneration = ~std::uint64_t{0};
     std::vector<std::uint64_t> depthPrimaryAddresses;
-    bool isPrimaryDepthAddress(std::uint64_t address, std::uint64_t generation) {
-        if (depthPrimaryGeneration != generation) {
-            Images::Depths().SnapshotPrimary(depthSnapshotScratch);
-            depthPrimaryAddresses.clear();
-            for (const auto& entry : depthSnapshotScratch) {
-                if (entry.address != 0u) depthPrimaryAddresses.push_back(entry.address);
-                if (entry.stencilAddress != 0u) depthPrimaryAddresses.push_back(entry.stencilAddress);
-            }
-            depthPrimaryGeneration = generation;
+    void ensureDepthSnapshot(std::uint64_t generation) {
+        if (depthPrimaryGeneration == generation) return;
+        Images::Depths().SnapshotPrimary(depthSnapshotScratch);
+        depthPrimaryAddresses.clear();
+        for (const auto& entry : depthSnapshotScratch) {
+            if (entry.address != 0u) depthPrimaryAddresses.push_back(entry.address);
+            if (entry.stencilAddress != 0u) depthPrimaryAddresses.push_back(entry.stencilAddress);
         }
+        depthPrimaryGeneration = generation;
+    }
+    bool isPrimaryDepthAddress(std::uint64_t address, std::uint64_t generation) {
+        ensureDepthSnapshot(generation);
         for (const auto candidate : depthPrimaryAddresses) {
             if (candidate == address) return true;
         }
@@ -7807,6 +7847,8 @@ private:
     std::uint64_t notedWritesSerial = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> notedWrites;
     std::vector<std::uint32_t> touchedScratch;
+    std::vector<std::uint32_t> elementCandidatesScratch;
+    std::vector<std::uint32_t> depthQueryScratch;
     const char* askOrigin = "other";
     std::string handOverAsk;
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;

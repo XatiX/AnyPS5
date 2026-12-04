@@ -113,6 +113,7 @@ public:
     void DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount) const;
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
+    [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
     [[nodiscard]] std::size_t DirtyPages() const;
     [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0; }
     [[nodiscard]] PageTableCounts Counts() const;

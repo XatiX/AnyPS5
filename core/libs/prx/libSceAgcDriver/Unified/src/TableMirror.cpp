@@ -152,13 +152,22 @@ void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
 
 void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements) const {
     std::vector<std::uint32_t> candidates;
+    Changed(shared, sharedStamp, images, imagesStamp, elements, candidates);
+}
+
+void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t sharedStamp, const Events::ChangeLog& images, std::uint64_t imagesStamp, std::vector<std::uint32_t>& elements, std::vector<std::uint32_t>& candidates) const {
+    candidates.clear();
+    std::size_t matchedRegions = 0;
     for (std::size_t position = 0; position < regions.size(); ++position) {
         if (!shared.RegionChangedSince(regions[position], sharedStamp) && !images.RegionChangedSince(regions[position], imagesStamp)) continue;
+        matchedRegions++;
         candidates.insert(candidates.end(), regionSpans.begin() + regionStarts[position], regionSpans.begin() + regionStarts[position + 1u]);
     }
     if (candidates.empty()) return;
-    std::sort(candidates.begin(), candidates.end());
-    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    if (matchedRegions > 1u) {
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    }
     for (const auto span : candidates) {
         const auto& [begin, end] = spans[span];
         if (!shared.ChangedSince(begin, end - begin, sharedStamp) && !images.ChangedSince(begin, end - begin, imagesStamp)) continue;
@@ -167,6 +176,18 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
             const auto& piece = memory[element];
             if (shared.ChangedSince(piece.address, piece.bytes, sharedStamp) || images.ChangedSince(piece.address, piece.bytes, imagesStamp)) elements.push_back(element);
         }
+    }
+}
+
+void ElementIndex::AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const {
+    if (address == 0u || spans.empty()) return;
+    const auto next = std::upper_bound(spans.begin(), spans.end(), address, [](std::uint64_t addr, const auto& span) { return addr < span.first; });
+    if (next == spans.begin()) return;
+    const auto span = static_cast<std::size_t>(std::prev(next) - spans.begin());
+    if (address >= spans[span].second) return;
+    for (auto at = spanStarts[span]; at < spanStarts[span + 1u]; ++at) {
+        const auto element = spanElements[at];
+        if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
     }
 }
 

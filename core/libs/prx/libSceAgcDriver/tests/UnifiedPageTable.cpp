@@ -643,7 +643,26 @@ void testBusyPagesAreHashedOncePerFrame() {
     Expect(table.StateOf(Base) == PageState::CpuDirty, "the busy page stays open");
 }
 
+void testNoFaultsInChecksOnlyTheTargetRange() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    table.Register(Base, 4 * PageBytes);
+    table.ConsumeDirty(changes);
+    Expect(table.NoFaultsIn(Base, 4 * PageBytes), "clean pages have no faults");
+    Expect(table.BeginWriteFault(Base + 2 * PageBytes), "fault on page 2 succeeds");
+    Expect(table.NoFaultsIn(Base, 2 * PageBytes), "unrelated pages stay fault-free even while another page has a pending fault");
+    Expect(!table.NoFaultsIn(Base + 2 * PageBytes, PageBytes), "the faulting page itself reports a fault");
+    Expect(!table.NoFaultsIn(Base, 3 * PageBytes), "a range overlapping the faulting page reports a fault");
+    table.EndWriteFault(Base + 2 * PageBytes);
+    Expect(!table.NoFaultsIn(Base + 2 * PageBytes, PageBytes), "faulted bit stays set until consumed");
+    changes.clear();
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> span{{Base + 2 * PageBytes, PageBytes}};
+    Expect(table.ConsumeDirtyIn(span, changes).size() == 1, "ranged consume drains the fault");
+    Expect(table.NoFaultsIn(Base, 4 * PageBytes), "all pages are fault-free again after consume");
+}
+
 int main() {
+    testNoFaultsInChecksOnlyTheTargetRange();
     testBusyPagesAreHashedOncePerFrame();
     testFaultOpensItsChunk();
     testImageSourceOpensWhole();
