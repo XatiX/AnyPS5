@@ -4624,14 +4624,28 @@ private:
                 if (stale[position]) rebind.push_back(position);
             }
         }
+        SampledHoist hoist;
+        if (!rebind.empty()) {
+            hoist.table = Resolve::Surfaces();
+            hoist.memoizes = memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching();
+            hoist.refreshes = refreshesRecords();
+            hoist.hasSampledHooks = sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u;
+            hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
+            hoist.depthGeneration = depthGeneration;
+            hoist.currentFrame = ResidencyService::Get().Frame();
+            hoist.currentShared = sharedStamp;
+            hoist.currentHeap = Resolve::HeapDevice();
+            hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+        }
+        auto& refusedImage = lastRefusedImage();
         for (const auto position : rebind) {
             const auto& deferred = entry.elements[position];
-            lastRefusedImage().clear();
+            if (!refusedImage.empty()) refusedImage.clear();
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
-                auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress);
+                auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
                 if (record == nullptr) {
                     entry.bound.reset();
-                    const auto why = "table storage image without a record (" + (lastRefusedImage().empty() ? std::string("not held") : lastRefusedImage()) + ")";
+                    const auto why = "table storage image without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + ")";
                     noteImage(stage, Downgrades::Kind::UpstreamStorage, deferred.index, deferred.request, why.c_str());
                     reason = why;
                     return false;
@@ -4641,24 +4655,29 @@ private:
                 entry.records[position] = std::move(record);
                 continue;
             }
-            if (!ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position])) {
+            if (!ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist)) {
                 entry.bound.reset();
-                const auto why = "table image without a record (" + (lastRefusedImage().empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : lastRefusedImage()) + ")";
+                const auto why = "table image without a record (" + (refusedImage.empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : refusedImage) + ")";
                 noteImage(stage, Downgrades::Kind::UpstreamSampled, deferred.index, deferred.request, why.c_str());
                 reason = why;
                 return false;
             }
-            try {
-                const auto resource = Graphics::DecodeTextureResource(deferred.request.words);
-                entry.memory[position] = {resource.baseAddress, Graphics::SurfaceGuestBytes(resource)};
-            } catch (const std::exception&) {
-                entry.memory[position] = {};
+            if (entry.records[position] != nullptr) {
+                entry.memory[position] = {entry.records[position]->key.address, entry.records[position]->key.bytes};
+            } else {
+                try {
+                    const auto resource = Graphics::DecodeTextureResource(deferred.request.words);
+                    entry.memory[position] = {resource.baseAddress, Graphics::SurfaceGuestBytes(resource)};
+                } catch (const std::exception&) {
+                    entry.memory[position] = {};
+                }
             }
         }
         if (!sweepsAll) {
             for (const auto position : rebind) {
                 if (position >= entry.records.size() || entry.records[position] == nullptr) continue;
                 auto& lineages = recordTables[entry.records[position].get()];
+                if (!lineages.empty() && lineages.back() == base->lineage) continue;
                 if (std::ranges::find(lineages, base->lineage) == lineages.end()) lineages.push_back(base->lineage);
             }
         }
