@@ -5,6 +5,8 @@
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -17,6 +19,48 @@ struct PendingUpload {
     std::uint64_t offset = 0;
     std::uint64_t guest = 0;
     std::vector<std::byte> bytes;
+};
+
+struct FlatUpload {
+    std::uint64_t handle = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t guest = 0;
+    std::size_t dataOffset = 0;
+    std::size_t dataSize = 0;
+};
+
+class UploadByteSlab {
+public:
+    std::byte* Allocate(std::size_t bytes) {
+        const std::size_t start = used;
+        const std::size_t needed = start + bytes;
+        if (needed > cap) {
+            std::size_t nextCap = cap == 0u ? std::size_t{65536} : cap;
+            while (nextCap < needed) nextCap *= 2u;
+            auto next = std::make_unique_for_overwrite<std::byte[]>(nextCap);
+            if (used != 0u) std::memcpy(next.get(), storage.get(), used);
+            storage = std::move(next);
+            cap = nextCap;
+        }
+        used = needed;
+        return storage.get() + start;
+    }
+
+    void Clear(std::size_t maxRetain = std::size_t{16} << 20u) {
+        used = 0;
+        if (cap > maxRetain) {
+            storage.reset();
+            cap = 0;
+        }
+    }
+
+    [[nodiscard]] const std::byte* Data() const { return storage.get(); }
+    [[nodiscard]] std::size_t Size() const { return used; }
+
+private:
+    std::unique_ptr<std::byte[]> storage;
+    std::size_t used = 0;
+    std::size_t cap = 0;
 };
 
 struct UploadCounts {
@@ -33,16 +77,19 @@ public:
     using Committed = std::vector<std::pair<std::uint64_t, std::uint64_t>> (*)(std::uint64_t address, std::size_t bytes, bool writable);
 
     using View = const std::byte* (*)(std::uint64_t address, std::size_t bytes);
+    using Accessible = bool (*)(const void* pointer, std::size_t bytes, bool writable);
 
     explicit ResidentUploads(Residency& residency, Committed committed = nullptr);
 
     void SetView(View next);
+    void SetAccessible(Accessible next);
     using Reader = void (*)(std::uint64_t address, std::span<std::byte> destination);
     void SetReader(Reader next);
     void NoteDirty(std::span<const DirtyRange> ranges);
     bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     std::vector<PendingUpload> Take();
+    void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
     [[nodiscard]] bool Pending() const;
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     [[nodiscard]] UploadCounts Counts() const;
@@ -53,10 +100,12 @@ private:
     Residency& residency;
     Committed committed;
     View view = nullptr;
+    Accessible accessible = nullptr;
     Reader reader = nullptr;
     void copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const;
     mutable std::mutex mutex;
-    std::vector<PendingUpload> pending;
+    std::vector<FlatUpload> pending;
+    UploadByteSlab pendingBytes;
     UploadCounts counts;
 };
 

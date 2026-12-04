@@ -4,6 +4,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace AgcDriver::Unified::Resolve {
@@ -21,8 +22,8 @@ public:
 
     [[nodiscard]] std::shared_ptr<const ShaderRecompiler::ResultTemplate> Find(std::uint64_t key);
     void Store(std::uint64_t key, std::shared_ptr<const ShaderRecompiler::ResultTemplate> entry);
-    [[nodiscard]] std::uint64_t HeldBytes() const { return heldBytes; }
-    [[nodiscard]] std::size_t Size() const { return entries.size(); }
+    [[nodiscard]] std::uint64_t HeldBytes() const;
+    [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] Counts TakeCounts();
     void CountBuild(bool rebuild);
 
@@ -35,6 +36,7 @@ private:
 
     void evict();
 
+    mutable std::mutex mutex;
     std::unordered_map<std::uint64_t, Entry> entries;
     std::uint64_t budget = 0;
     std::uint64_t heldBytes = 0;

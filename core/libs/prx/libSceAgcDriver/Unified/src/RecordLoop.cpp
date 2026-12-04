@@ -40,9 +40,9 @@ constexpr std::size_t GpuStoreLimit = 65536;
 constexpr auto WaitReport = std::chrono::seconds(5);
 constexpr auto WaitSubmitInterval = std::chrono::microseconds(500);
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
-constexpr auto RecorderLabelDeadline = std::chrono::microseconds(250);
-constexpr auto RecorderReapInterval = std::chrono::microseconds(250);
-constexpr std::uint64_t RecorderBatchCap = 512;
+constexpr auto RecorderLabelDeadline = std::chrono::microseconds(1000);
+constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
+constexpr std::uint64_t RecorderBatchCap = 1024;
 
 struct Totals {
     std::atomic<std::uint64_t> draws{0};
@@ -184,6 +184,7 @@ struct Progress {
     std::atomic<std::uint32_t> busyOffset{0};
     std::atomic<std::uint32_t> busyOpcode{0};
     std::atomic<const char*> stage{"idle"};
+    std::atomic<std::uint32_t> waiters{0};
 };
 
 struct Hook {
@@ -517,6 +518,10 @@ public:
     void Step(Item item) {
         auto& progress = *busy;
         stage("operation");
+        if (item.operation.submission != lastSubmission) {
+            lastSubmission = item.operation.submission;
+            MemoryCore::Get().BumpConsumeEpoch();
+        }
         lastWork = std::chrono::steady_clock::now();
         progress.busySubmission.store(item.operation.submission, std::memory_order_relaxed);
         progress.busyOffset.store(item.operation.packetOffset, std::memory_order_relaxed);
@@ -646,9 +651,15 @@ private:
             progress.offset = item.operation.packetOffset;
             progress.any = true;
         }
-        progress.advanced.notify_all();
+        if (progress.waiters.load(std::memory_order_acquire) != 0u) progress.advanced.notify_all();
+        if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) MemoryCore::Get().BumpConsumeEpoch();
         if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
-        keepRecorderMoving();
+        if (++opsSinceKeep >= 8u || (!IsDraw(item.operation.kind) && !IsDispatch(item.operation.kind))) {
+            opsSinceKeep = 0;
+            stage("keeping recorder moving");
+            keepRecorderMoving();
+            stage("finishing an operation");
+        }
         if (gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
     }
 
@@ -944,12 +955,15 @@ private:
         }
         stage("building a draw pipeline");
         static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
-        if (parkable && !buildsInline && Record::RecordDrawPipelinePending(device.graphicsContext(), *item.resolved)) {
-            parkNext = true;
-            parkedForPipeline = true;
-            return;
+        if (parkable && !buildsInline) {
+            if (Record::RecordDrawPipelinePending(device.graphicsContext(), *item.resolved)) {
+                parkNext = true;
+                parkedForPipeline = true;
+                return;
+            }
+        } else {
+            Record::PrebuildDraw(device.graphicsContext(), *item.resolved);
         }
-        Record::PrebuildDraw(device.graphicsContext(), *item.resolved);
         stage("GPU mutex wait");
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
         std::lock_guard lock(GuestMemory::GpuMutex());
@@ -1023,6 +1037,18 @@ private:
             GuestMemory::Write(address, bytes, 4);
             dropPendingLabel(address, bytes.size());
             totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (bytes.size() <= 8u) {
+            std::array<std::byte, 8> inlineBytes{};
+            const auto len = static_cast<std::uint8_t>(bytes.size());
+            if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
+            auto land = [address, inlineBytes, len] {
+                GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
+                dropPendingLabel(address, len);
+            };
+            if (context.recorder->AfterRecordedWork([land] { Record::AfterLandings(land); })) return;
+            Record::AfterLandings(std::move(land));
             return;
         }
         auto held = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
@@ -1297,6 +1323,7 @@ private:
         if (!pending) {
             if (readable() && compares(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)))) {
                 totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
+                MemoryCore::Get().BumpConsumeEpoch();
                 noteWait(operation, 'g', Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)), started);
                 return true;
             }
@@ -1369,6 +1396,8 @@ private:
     bool drawnSinceSeal = false;
     std::chrono::steady_clock::time_point lastSubmit{};
     std::chrono::steady_clock::time_point lastReap{};
+    std::uint32_t opsSinceKeep = 0;
+    std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
     std::chrono::steady_clock::time_point stageSince = std::chrono::steady_clock::now();
     std::vector<std::pair<const char*, std::uint64_t>> stageTimes;
@@ -1452,6 +1481,8 @@ void runSharedThread() {
         token.unlock();
         shared.yields.fetch_add(1, std::memory_order_relaxed);
     };
+    auto now = std::chrono::steady_clock::now();
+    std::uint32_t opsSinceClock = 0;
     for (;;) {
         if (const auto now = shared.registered.load(std::memory_order_acquire); now != seenRegistered) {
             std::lock_guard lock(shared.mutex);
@@ -1497,7 +1528,10 @@ void runSharedThread() {
                 ran = true;
             }
         }
-        const auto now = std::chrono::steady_clock::now();
+        if (++opsSinceClock >= 16u || anyParked || !ran || (token.owns_lock() && GuestMemory::GpuMutex().Waiters() != 0u)) {
+            opsSinceClock = 0;
+            now = std::chrono::steady_clock::now();
+        }
         if (anyParked && now - lastParkedSubmit >= WaitSubmitInterval) {
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
@@ -1693,6 +1727,12 @@ bool WaitCaughtUp(std::chrono::milliseconds limit) {
 bool WaitPassed(std::uint32_t queue, std::uint64_t submission, std::uint32_t packetOffset, std::chrono::milliseconds limit) {
     auto& progress = progressFor(queue);
     std::unique_lock lock(progress.mutex);
+    if (reached(progress, submission, packetOffset)) return true;
+    progress.waiters.fetch_add(1, std::memory_order_acq_rel);
+    struct ClearWaiter {
+        std::atomic<std::uint32_t>& count;
+        ~ClearWaiter() { count.fetch_sub(1, std::memory_order_release); }
+    } clearWaiter{progress.waiters};
     return progress.advanced.wait_for(lock, limit, [&] { return reached(progress, submission, packetOffset); });
 }
 

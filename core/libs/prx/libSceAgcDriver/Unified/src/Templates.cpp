@@ -7,6 +7,7 @@ namespace AgcDriver::Unified::Resolve {
 TemplateTable::TemplateTable(std::uint64_t budgetBytes) : budget(budgetBytes) {}
 
 std::shared_ptr<const ShaderRecompiler::ResultTemplate> TemplateTable::Find(std::uint64_t key) {
+    std::lock_guard lock(mutex);
     const auto found = entries.find(key);
     if (found == entries.end()) return nullptr;
     found->second.used = ++clock;
@@ -15,6 +16,7 @@ std::shared_ptr<const ShaderRecompiler::ResultTemplate> TemplateTable::Find(std:
 }
 
 void TemplateTable::Store(std::uint64_t key, std::shared_ptr<const ShaderRecompiler::ResultTemplate> entry) {
+    std::lock_guard lock(mutex);
     const auto bytes = ShaderRecompiler::ResultTemplateBytes(*entry);
     auto& slot = entries[key];
     heldBytes -= slot.bytes;
@@ -24,11 +26,23 @@ void TemplateTable::Store(std::uint64_t key, std::shared_ptr<const ShaderRecompi
 }
 
 void TemplateTable::CountBuild(bool rebuild) {
+    std::lock_guard lock(mutex);
     counts.builds++;
     if (rebuild) counts.rebuilds++;
 }
 
+std::uint64_t TemplateTable::HeldBytes() const {
+    std::lock_guard lock(mutex);
+    return heldBytes;
+}
+
+std::size_t TemplateTable::Size() const {
+    std::lock_guard lock(mutex);
+    return entries.size();
+}
+
 TemplateTable::Counts TemplateTable::TakeCounts() {
+    std::lock_guard lock(mutex);
     const auto taken = counts;
     counts = {};
     return taken;

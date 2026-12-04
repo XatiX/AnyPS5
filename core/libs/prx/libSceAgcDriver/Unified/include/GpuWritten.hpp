@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -31,6 +32,7 @@ public:
     std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     std::uint64_t TakeNoted(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     [[nodiscard]] std::uint64_t Pending(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool Empty() const { return !hasPieces.load(std::memory_order_acquire); }
     [[nodiscard]] bool Any(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<WrittenRange> In(std::uint64_t address, std::uint64_t size) const;
     std::vector<WrittenRange> Take(std::uint64_t address, std::uint64_t size, std::uint64_t completed);
@@ -51,6 +53,7 @@ private:
 
     mutable std::mutex mutex;
     Pieces pieces;
+    std::atomic<bool> hasPieces{false};
     std::uint64_t nextSequence = 0;
     std::uint64_t heldBytes = 0;
     GpuWrittenCounts counts;

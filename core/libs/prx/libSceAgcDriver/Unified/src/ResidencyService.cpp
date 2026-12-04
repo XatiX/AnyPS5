@@ -77,6 +77,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     ledger = std::make_unique<Residency>(*device, 0);
     ledger->SetKeep(keep);
     uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges);
+    uploads->SetAccessible(GuestMemory::Accessible);
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
     uploads->SetReader([](std::uint64_t address, std::span<std::byte> destination) { GuestMemory::ReadCommittedUnsynced(address, destination); });
     if (MirrorAddressing()) {
@@ -97,6 +98,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     for (const auto& [address, size] : queued) ledger->Add(address, size);
     queued.clear();
     queued.shrink_to_fit();
+    clearMappedCache();
     attached.store(true, std::memory_order_release);
     return true;
 }
@@ -107,12 +109,18 @@ void ResidencyService::Detach() {
     if (ledger != nullptr) {
         for (const auto& span : ledger->Covering(MirrorGuestBase(), MirrorWindow())) queued.emplace_back(span.address, span.size);
     }
+    clearMappedCache();
     uploads.reset();
     ledger.reset();
     device.reset();
+    refreshPendingLocked();
     mirrorTable.reset();
     served.clear();
     importSpaces.clear();
+    cmdCopyBufferFn = nullptr;
+    copyRegionsScratch.clear();
+    takenUploadsScratch.clear();
+    takenBytesScratch.Clear(0);
     context.reset();
     detaches.fetch_add(1, std::memory_order_relaxed);
     attached.store(false, std::memory_order_release);
@@ -137,6 +145,7 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     }
     if (!GuestMemory::GpuMutex().HeldByThisThread()) {
         for (const auto& range : ranges) {
+            if (MemoryCore::Get().Pages().NoGpuOwnedIn(range.address, range.size)) continue;
             for (const auto& owned : MemoryCore::Get().Pages().GpuOwnedIn(range.address, range.size)) {
                 for (auto page = owned.address; page < owned.address + owned.size; page += PageBytes) {
                     if (GuestMemory::OwnStoreTarget(page, PageBytes) == nullptr) static_cast<void>(*reinterpret_cast<const volatile std::uint8_t*>(static_cast<std::uintptr_t>(page)));
@@ -147,7 +156,10 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     std::lock_guard lock(mutex);
     const MemoryCore::OpensOwnedReads opens;
     uploads->NoteDirty(ranges);
-    if (served.empty()) return;
+    if (served.empty()) {
+        refreshPendingLocked();
+        return;
+    }
     const auto now = frame.load(std::memory_order_relaxed);
     for (const auto& range : ranges) {
         auto it = served.upper_bound(range.address);
@@ -155,11 +167,16 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
         --it;
         if (range.address < it->second) uploads->Prepare(range.address, std::min(range.size, it->second - range.address), now);
     }
+    refreshPendingLocked();
 }
 
 std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::uint64_t size, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed, std::uint64_t owner, std::uint64_t ownerSize) {
     if (!Attached() || size == 0) return std::nullopt;
     std::lock_guard lock(mutex);
+    struct PendingSync {
+        ResidencyService& service;
+        ~PendingSync() { service.refreshPendingLocked(); }
+    } sync{*this};
     const MemoryCore::OpensOwnedReads opens;
     const auto end = address + size;
     if (!ledger->Owns(address, size)) {
@@ -194,6 +211,10 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
 bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocation, std::uint64_t allocationBytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed) {
     if (!Attached()) return false;
     std::lock_guard lock(mutex);
+    struct PendingSync {
+        ResidencyService& service;
+        ~PendingSync() { service.refreshPendingLocked(); }
+    } sync{*this};
     const MemoryCore::OpensOwnedReads opens;
     const auto end = page + ChunkBytes;
     if (ledger->Translate(page, ChunkBytes)) {
@@ -248,6 +269,54 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address
     std::lock_guard lock(mutex);
     for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
         if (!ledger->Translate(page, ChunkBytes)) missing.push_back(page);
+    }
+    return missing;
+}
+
+void ResidencyService::clearMappedCache() const {
+    for (auto& slot : mappedChunkCache) slot.store(0, std::memory_order_relaxed);
+}
+
+std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    std::vector<std::uint64_t> missing;
+    if (!Attached() || ranges.empty()) return missing;
+    const auto unbinds = Residency::Unbinds();
+    const auto detachGen = detaches.load(std::memory_order_acquire);
+    if (unbinds == mappedCacheUnbinds.load(std::memory_order_acquire) && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
+        bool allHit = true;
+        for (const auto& [address, size] : ranges) {
+            if (address == 0 || size == 0) continue;
+            for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
+                const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
+                if (mappedChunkCache[slot].load(std::memory_order_acquire) != (page | 1u)) {
+                    allHit = false;
+                    break;
+                }
+            }
+            if (!allHit) break;
+        }
+        if (allHit) return missing;
+    }
+    std::lock_guard lock(mutex);
+    if (ledger == nullptr) return missing;
+    const auto curUnbinds = Residency::Unbinds();
+    const auto curDetaches = detaches.load(std::memory_order_acquire);
+    if (curUnbinds != mappedCacheUnbinds.load(std::memory_order_relaxed) || curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) {
+        clearMappedCache();
+        mappedCacheUnbinds.store(curUnbinds, std::memory_order_release);
+        mappedCacheDetaches.store(curDetaches, std::memory_order_release);
+    }
+    for (const auto& [address, size] : ranges) {
+        if (address == 0 || size == 0) continue;
+        for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
+            const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
+            if (mappedChunkCache[slot].load(std::memory_order_relaxed) == (page | 1u)) continue;
+            if (ledger->Translate(page, ChunkBytes)) {
+                mappedChunkCache[slot].store(page | 1u, std::memory_order_release);
+            } else if (std::ranges::find(missing, page) == missing.end()) {
+                missing.push_back(page);
+            }
+        }
     }
     return missing;
 }
@@ -390,7 +459,9 @@ bool ResidencyService::Prepare(std::uint64_t address, std::uint64_t size) {
     if (!Attached()) return false;
     std::lock_guard lock(mutex);
     const MemoryCore::OpensOwnedReads opens;
-    return uploads->Prepare(address, size, frame.load(std::memory_order_relaxed));
+    const bool ready = uploads->Prepare(address, size, frame.load(std::memory_order_relaxed));
+    refreshPendingLocked();
+    return ready;
 }
 
 std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std::uint64_t size) const {
@@ -437,10 +508,12 @@ std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
     return created;
 }
 
+void ResidencyService::refreshPendingLocked() {
+    pendingWork.store((uploads != nullptr && uploads->Pending()) || (device != nullptr && device->Queued()), std::memory_order_release);
+}
+
 bool ResidencyService::Pending() const {
-    if (!Attached()) return false;
-    std::lock_guard lock(mutex);
-    return uploads->Pending() || device->Queued();
+    return attached.load(std::memory_order_acquire) && pendingWork.load(std::memory_order_acquire);
 }
 
 void ResidencyService::SetBatchedBinds(bool enabled) {
@@ -465,30 +538,43 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
         for (const auto& [address, end] : served) ledger->Touch(address, now);
         touchedFrame = now;
     }
-    auto taken = uploads->Take();
+    uploads->TakeFlat(takenUploadsScratch, takenBytesScratch);
+    const auto& taken = takenUploadsScratch;
+    const auto* takenData = takenBytesScratch.Data();
+    refreshPendingLocked();
     if (taken.empty()) return 0;
     std::size_t uploadBytes = 0;
-    for (const auto& upload : taken) uploadBytes += upload.bytes.size();
+    for (const auto& upload : taken) uploadBytes += upload.dataSize;
     if (Downgrades::Watching()) {
         for (const auto& upload : taken) {
-            Downgrades::WatchTouch("an upload recorded into the mirror", upload.guest, upload.bytes.size());
-            Downgrades::WatchWords("that upload", upload.guest, upload.bytes);
+            Downgrades::WatchTouch("an upload recorded into the mirror", upload.guest, upload.dataSize);
+            Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(takenData + upload.dataOffset, upload.dataSize));
         }
     }
     auto staging = this->staging(uploadBytes);
     auto bytes = staging->Bytes();
     std::size_t at = 0;
     for (const auto& upload : taken) {
-        std::memcpy(bytes.data() + at, upload.bytes.data(), upload.bytes.size());
-        at += upload.bytes.size();
+        if (upload.dataSize != 0u) std::memcpy(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
+        at += upload.dataSize;
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
-    const auto copy = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     at = 0;
+    copyRegionsScratch.clear();
+    std::uint64_t batchHandle = 0;
     for (const auto& upload : taken) {
-        const VkBufferCopy region{at, upload.offset, upload.bytes.size()};
-        copy(commands, staging->Handle(), bufferOf(upload.handle), 1, &region);
-        at += upload.bytes.size();
+        if (!copyRegionsScratch.empty() && upload.handle != batchHandle) {
+            cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
+            copyRegionsScratch.clear();
+        }
+        batchHandle = upload.handle;
+        copyRegionsScratch.push_back(VkBufferCopy{at, upload.offset, upload.dataSize});
+        at += upload.dataSize;
+    }
+    if (!copyRegionsScratch.empty()) {
+        cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
+        copyRegionsScratch.clear();
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, ResidentAccess);
     kept.push_back(std::move(staging));
@@ -503,6 +589,7 @@ void ResidencyService::AdvanceFrame() {
     std::lock_guard lock(mutex);
     ledger->SetBudget(device->BudgetBytes());
     uploads->Evict(now);
+    refreshPendingLocked();
 }
 
 std::optional<DeviceSpan> ResidencyService::MirrorSpan(std::uint64_t address, std::uint64_t size) {
@@ -564,6 +651,7 @@ void ResidencyService::serveSpaces(std::span<const SpaceCommit> commits) {
             ++spacesRefused;
         }
     }
+    refreshPendingLocked();
 }
 
 void ResidencyService::SetKeep(Residency::Keep next) {

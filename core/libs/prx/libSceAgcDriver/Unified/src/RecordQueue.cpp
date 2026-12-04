@@ -45,12 +45,22 @@ void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit) {
     signal.waiters.fetch_sub(1, std::memory_order_seq_cst);
 }
 
+void RecordQueue::syncFrontLocked() {
+    if (items.empty()) {
+        hasFront.store(false, std::memory_order_release);
+    } else {
+        frontSubmission.store(items.front().operation.submission, std::memory_order_relaxed);
+        hasFront.store(true, std::memory_order_release);
+    }
+}
+
 void RecordQueue::Push(Item item) {
     {
         std::lock_guard lock(mutex);
         items.push_back(std::move(item));
         counts.pushed++;
         counts.deepest = std::max(counts.deepest, items.size());
+        syncFrontLocked();
     }
     ready.notify_one();
     Wake();
@@ -62,6 +72,7 @@ std::optional<Item> RecordQueue::TryPop() {
     auto item = std::move(items.front());
     items.pop_front();
     counts.popped++;
+    syncFrontLocked();
     return item;
 }
 
@@ -75,6 +86,7 @@ std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     auto item = std::move(items.front());
     items.pop_front();
     counts.popped++;
+    syncFrontLocked();
     return item;
 }
 
@@ -92,9 +104,10 @@ std::size_t RecordQueue::Size() const {
 }
 
 std::optional<std::uint64_t> RecordQueue::FrontSubmission() const {
-    std::lock_guard lock(mutex);
-    if (items.empty()) return std::nullopt;
-    return items.front().operation.submission;
+    if (!hasFront.load(std::memory_order_acquire)) return std::nullopt;
+    const auto submission = frontSubmission.load(std::memory_order_relaxed);
+    if (!hasFront.load(std::memory_order_acquire)) return std::nullopt;
+    return submission;
 }
 
 std::uint64_t RecordQueue::Popped() const {

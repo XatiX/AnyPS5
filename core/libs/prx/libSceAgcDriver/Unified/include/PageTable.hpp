@@ -79,7 +79,7 @@ class PageTable {
 public:
     static constexpr std::uint32_t MaxGapPages = 3;
     static constexpr std::uint8_t BusyAfterWrites = 3;
-    static constexpr std::uint8_t BusyConsumes = 64;
+    static constexpr std::uint32_t BusyConsumes = 256;
     static constexpr std::uint32_t QuietEpochs = 2;
     static constexpr std::uint32_t HistoryFrames = 8;
 
@@ -99,6 +99,7 @@ public:
     GpuTake TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty = true);
     std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size);
     std::vector<DirtyRange> GpuOwnedIn(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool NoGpuOwnedIn(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool CleanIn(std::uint64_t address, std::uint64_t size) const;
     void NoteGpuWritten(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;
@@ -109,9 +110,11 @@ public:
     void Collect(std::uint64_t address, std::uint64_t size, WrittenRun written, void* context, const WriteCheck& changed = {});
     [[nodiscard]] bool RegionDirty(std::uint64_t address) const;
     [[nodiscard]] bool QuietIn(std::uint64_t address, std::uint64_t bytes) const;
+    void DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount) const;
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
     [[nodiscard]] std::size_t DirtyPages() const;
+    [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0; }
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
     void EndWriteFault(std::uint64_t address);
@@ -144,12 +147,12 @@ private:
         std::array<std::uint8_t, RegionPages> history{};
         std::array<std::uint32_t, RegionPages> busyUntil{};
         std::array<std::uint32_t, RegionPages> lastConsume{};
-        std::array<std::uint64_t, RegionPages / 64> listed{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> listed{};
         std::array<std::uint64_t, RegionPages / 64> unreported{};
         std::array<std::uint64_t, RegionPages / 64> written{};
         std::array<std::uint64_t, RegionPages / 64> device{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
-        std::uint32_t dirtyPages = 0;
+        std::atomic<std::uint32_t> dirtyPages{0};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::uint32_t unreportedPages = 0;
@@ -163,6 +166,9 @@ private:
     Region* regionOf(std::uint64_t page, bool create);
     const Region* regionOf(std::uint64_t page) const;
     Region* tracked(std::uint64_t page) const;
+    [[nodiscard]] bool cleanLocked(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool needsConsumeLocked(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool quietForConsume(std::uint64_t address, std::uint64_t bytes, bool checkFaults) const;
     PageState setState(std::uint64_t page, PageState next);
     void account(Region& region, std::size_t slot, PageState state, PageState next);
     void settle(Region& region, std::uint64_t page, bool listed);
@@ -180,12 +186,14 @@ private:
     std::vector<std::pair<std::uint64_t, std::unique_ptr<Region>>> regions;
     std::unordered_map<std::uint64_t, Region*> farRegions;
     std::atomic<std::uint64_t> pendingFaults{0};
+    std::atomic<std::uint64_t> gpuOwnedCount{0};
     std::atomic<bool> anyGpuWritten{false};
     Hasher hasher = nullptr;
     std::atomic<std::uint64_t> grownFaults{0};
     std::atomic<std::uint64_t> grownPages{0};
     std::atomic<std::uint64_t> wholeFaults{0};
     std::vector<UnprovenPage> rearmedUnproven;
+    std::vector<std::uint64_t> consumePagesScratch;
     std::atomic<std::uint64_t> adjacentFaults{0};
     std::atomic<std::uint64_t> chunkFirstFaults{0};
     std::vector<std::uint64_t> dirty;

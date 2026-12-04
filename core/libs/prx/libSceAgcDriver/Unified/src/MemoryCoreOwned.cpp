@@ -127,6 +127,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
     }
     std::lock_guard lock(mutex);
     auto take = pages.TakeForGpu(address, size, takeDirty);
+    if (!take.changes.empty()) readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(take.changes);
     protector.Apply(pages.Register(address, size));
     std::uint64_t owned = 0;

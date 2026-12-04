@@ -14,6 +14,17 @@
 
 namespace AgcDriver::Unified::Images {
 
+namespace {
+
+std::atomic<std::uint64_t> pendingSurfaceRelief{0};
+
+}
+
+std::uint64_t TakePressureReliefBytes() {
+    if (pendingSurfaceRelief.load(std::memory_order_relaxed) == 0u) return 0u;
+    return pendingSurfaceRelief.exchange(0u, std::memory_order_acq_rel);
+}
+
 ImagePool::ImagePool(const Graphics::Context& context) : device(context.device), allocateMemory(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")), freeMemory(context.Function<PFN_vkFreeMemory>("vkFreeMemory")) {
     if (Graphics::MemoryAccounting::Enabled()) accountingContext = std::make_shared<const Graphics::Context>(context);
     if (std::getenv("APS5_RECODE_POOL_NO_BUFFER_RECLAIM") == nullptr) buffers = context.bufferPool;
@@ -97,7 +108,7 @@ void ImagePool::relieve(std::uint32_t memoryType) {
     const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard lock(mutex);
-        if (now - lastRelief < std::chrono::seconds(2)) return;
+        if (now - lastRelief < std::chrono::milliseconds(500)) return;
         lastRelief = now;
     }
     VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -107,9 +118,17 @@ void ImagePool::relieve(std::uint32_t memoryType) {
     const auto heap = budgetContext->memory.memoryTypes[memoryType].heapIndex;
     const auto budget = reported.heapBudget[heap];
     const auto usage = reported.heapUsage[heap];
-    if (budget == 0u || usage / 100u * 100u < budget / 100u * 92u) return;
-    const auto target = budget / 100u * 85u;
-    const auto reclaimed = usage > target ? buffers->ReclaimIdleDevice(usage - target, now) : VkDeviceSize{0};
+    if (budget == 0u || usage < budget / 100u * 80u) return;
+    const auto target = budget / 100u * 70u;
+    const auto needed = usage > target ? usage - target : VkDeviceSize{0};
+    std::uint64_t released = 0;
+    {
+        std::lock_guard lock(mutex);
+        released = releaseSpares();
+    }
+    const auto reclaimed = buffers != nullptr ? buffers->ReclaimIdleDevice(needed, now) : VkDeviceSize{0};
+    const auto freed = released * blockBytes + reclaimed;
+    if (needed > freed) pendingSurfaceRelief.store(needed - freed, std::memory_order_release);
     std::lock_guard lock(mutex);
     counts.pressureReliefs++;
     counts.bufferBytesReclaimed += reclaimed;

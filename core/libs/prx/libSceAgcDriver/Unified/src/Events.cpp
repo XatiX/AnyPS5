@@ -172,12 +172,14 @@ bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::ui
     bool exempted = false;
     for (auto index = first; index <= last; ++index) {
         if (index == first || index % BucketsPerBlock == 0) {
-            if (moved(read(blocks[blockOf(index)]), stamp, owner, exempted)) {
+            const auto& blk = blocks[blockOf(index)];
+            if (blk.epoch.load(std::memory_order_acquire) > stamp && moved(read(blk), stamp, owner, exempted)) {
                 changed.Add();
                 return true;
             }
         }
-        if (!moved(read(buckets[bucketOf(index * BucketBytes)]), stamp, owner, exempted)) continue;
+        const auto& bkt = buckets[bucketOf(index * BucketBytes)];
+        if (bkt.epoch.load(std::memory_order_acquire) <= stamp || !moved(read(bkt), stamp, owner, exempted)) continue;
         changed.Add();
         return true;
     }

@@ -38,20 +38,41 @@ std::uint64_t stencilBytes(const DepthKey& key) {
 namespace {
 
 struct SpareDepthImage {
+    VkDevice device = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
+    VkImageView arrayView = VK_NULL_HANDLE;
+    VkImageView stencilView = VK_NULL_HANDLE;
     VkDeviceSize bytes = 0;
     std::shared_ptr<ImagePool> pool;
     PooledMemory pooled{};
+    PFN_vkDestroyImageView destroyView = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
 };
+
+void destroySpareDepthImage(const SpareDepthImage& spare) {
+    if (spare.destroyView != nullptr) {
+        if (spare.depthView != VK_NULL_HANDLE) spare.destroyView(spare.device, spare.depthView, nullptr);
+        if (spare.arrayView != VK_NULL_HANDLE) spare.destroyView(spare.device, spare.arrayView, nullptr);
+        if (spare.stencilView != VK_NULL_HANDLE) spare.destroyView(spare.device, spare.stencilView, nullptr);
+        if (spare.view != VK_NULL_HANDLE) spare.destroyView(spare.device, spare.view, nullptr);
+    }
+    if (spare.destroyImage != nullptr && spare.image != VK_NULL_HANDLE) spare.destroyImage(spare.device, spare.image, nullptr);
+    if (spare.freeMemory != nullptr && spare.memory != VK_NULL_HANDLE) spare.freeMemory(spare.device, spare.memory, nullptr);
+    if (spare.pool != nullptr) spare.pool->Free(spare.pooled);
+}
 
 std::atomic<std::uint64_t> liveDepthBytes{0};
 
 struct SpareDepthImages {
     std::mutex mutex;
-    std::map<std::tuple<VkDevice, VkFormat, std::uint32_t, std::uint32_t>, std::vector<SpareDepthImage>> spares;
-    std::size_t held = 0;
+    std::vector<SpareDepthImage> spares;
     std::atomic<std::uint64_t> reused{0};
 };
 
@@ -70,24 +91,35 @@ bool reusesDepthImages() {
 
 std::optional<SpareDepthImage> takeSpareDepthImage(VkDevice device, const DepthKey& key) {
     if (!reusesDepthImages()) return std::nullopt;
+    const auto width = std::max(key.width, 1u);
+    const auto height = std::max(key.height, 1u);
     auto& shared = spareDepthImages();
     std::lock_guard lock(shared.mutex);
-    const auto found = shared.spares.find({device, key.format, std::max(key.width, 1u), std::max(key.height, 1u)});
-    if (found == shared.spares.end() || found->second.empty()) return std::nullopt;
-    auto spare = found->second.back();
-    found->second.pop_back();
-    --shared.held;
-    shared.reused.fetch_add(1, std::memory_order_relaxed);
-    return spare;
+    for (std::size_t i = shared.spares.size(); i-- > 0;) {
+        const auto& s = shared.spares[i];
+        if (s.device == device && s.format == key.format && s.width == width && s.height == height) {
+            auto spare = std::move(shared.spares[i]);
+            shared.spares.erase(shared.spares.begin() + static_cast<std::ptrdiff_t>(i));
+            shared.reused.fetch_add(1, std::memory_order_relaxed);
+            return spare;
+        }
+    }
+    return std::nullopt;
 }
 
-bool keepSpareDepthImage(VkDevice device, const DepthKey& key, const SpareDepthImage& spare) {
+bool keepSpareDepthImage(SpareDepthImage spare) {
     if (!reusesDepthImages()) return false;
-    auto& shared = spareDepthImages();
-    std::lock_guard lock(shared.mutex);
-    if (shared.held >= SpareDepthLimit) return false;
-    shared.spares[{device, key.format, std::max(key.width, 1u), std::max(key.height, 1u)}].push_back(spare);
-    ++shared.held;
+    std::optional<SpareDepthImage> evicted;
+    {
+        auto& shared = spareDepthImages();
+        std::lock_guard lock(shared.mutex);
+        if (shared.spares.size() >= SpareDepthLimit) {
+            evicted = std::move(shared.spares.front());
+            shared.spares.erase(shared.spares.begin());
+        }
+        shared.spares.push_back(std::move(spare));
+    }
+    if (evicted.has_value()) destroySpareDepthImage(*evicted);
     return true;
 }
 
@@ -113,6 +145,9 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
         image = spare->image;
         memory = spare->memory;
         view = spare->view;
+        depthView = spare->depthView;
+        arrayView = spare->arrayView;
+        stencilView = spare->stencilView;
         allocatedBytes = spare->bytes;
         pool = spare->pool;
         pooled = spare->pooled;
@@ -165,11 +200,11 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
 }
 
 DepthRecord::~DepthRecord() {
+    liveDepthBytes.fetch_sub(allocatedBytes, std::memory_order_relaxed);
+    if (image != VK_NULL_HANDLE && (memory != VK_NULL_HANDLE || pool != nullptr) && view != VK_NULL_HANDLE && keepSpareDepthImage({device, key.format, std::max(key.width, 1u), std::max(key.height, 1u), image, memory, view, depthView, arrayView, stencilView, allocatedBytes, std::move(pool), pooled, destroyView, destroyImage, freeMemory})) return;
     if (depthView != VK_NULL_HANDLE) destroyView(device, depthView, nullptr);
     if (arrayView != VK_NULL_HANDLE) destroyView(device, arrayView, nullptr);
     if (stencilView != VK_NULL_HANDLE) destroyView(device, stencilView, nullptr);
-    liveDepthBytes.fetch_sub(allocatedBytes, std::memory_order_relaxed);
-    if (image != VK_NULL_HANDLE && (memory != VK_NULL_HANDLE || pool != nullptr) && view != VK_NULL_HANDLE && keepSpareDepthImage(device, key, {image, memory, view, allocatedBytes, pool, pooled})) return;
     if (view != VK_NULL_HANDLE) destroyView(device, view, nullptr);
     if (image != VK_NULL_HANDLE) destroyImage(device, image, nullptr);
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
@@ -416,6 +451,29 @@ std::size_t DepthRecords::NoteGpuHtileWrites(std::uint64_t address, std::uint64_
     return noted;
 }
 
+std::size_t DepthRecords::NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (ranges.empty()) return 0u;
+    std::lock_guard lock(mutex);
+    if (records.empty()) return 0u;
+    std::size_t notedTotal = 0;
+    for (const auto& [address, bytes] : ranges) {
+        if (bytes == 0u) continue;
+        std::size_t noted = 0;
+        for (const auto& [key, record] : records) {
+            if (key.htileAddress == 0u) continue;
+            if (address < key.htileAddress + record->HtileBytes() && key.htileAddress < address + bytes) {
+                record->NoteGpuHtileWrite();
+                ++noted;
+            }
+        }
+        if (noted != 0u) {
+            counts.gpuHtileWrites++;
+            notedTotal += noted;
+        }
+    }
+    return notedTotal;
+}
+
 std::size_t DepthRecords::NoteCpuWrites(std::uint64_t address, std::uint64_t bytes) {
     std::lock_guard lock(mutex);
     std::vector<std::size_t> orders;
@@ -432,6 +490,26 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::Overlapping(std::uint64_
     thread_local std::vector<std::size_t> orders;
     overlapping(address, bytes, orders);
     for (const auto order : orders) found.push_back(ordered[order]);
+    return found;
+}
+
+std::vector<std::shared_ptr<DepthRecord>> DepthRecords::OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    std::vector<std::shared_ptr<DepthRecord>> found;
+    if (ranges.empty()) return found;
+    std::lock_guard lock(mutex);
+    if (ordered.empty()) return found;
+    thread_local std::vector<std::size_t> seenOrders;
+    thread_local std::vector<std::size_t> orders;
+    seenOrders.clear();
+    for (const auto& [address, bytes] : ranges) {
+        overlapping(address, bytes, orders);
+        for (const auto order : orders) seenOrders.push_back(order);
+    }
+    if (seenOrders.empty()) return found;
+    std::sort(seenOrders.begin(), seenOrders.end());
+    seenOrders.erase(std::unique(seenOrders.begin(), seenOrders.end()), seenOrders.end());
+    found.reserve(seenOrders.size());
+    for (const auto order : seenOrders) found.push_back(ordered[order]);
     return found;
 }
 
@@ -466,6 +544,7 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
             if (arrAddr < end && address < arrAddr + planeBytes(head) * layers) at = arrays.erase(at);
             else ++at;
         }
+        hasArrays.store(!arrays.empty(), std::memory_order_release);
         generation.fetch_add(1, std::memory_order_release);
     }
     return removed;
@@ -504,6 +583,14 @@ std::shared_ptr<DepthRecord> DepthRecords::At(std::uint64_t address, bool& stenc
     return record->Initialized() ? record : nullptr;
 }
 
+void DepthRecords::SnapshotPrimary(std::vector<PrimaryEntry>& out) const {
+    out.clear();
+    std::lock_guard lock(mutex);
+    for (const auto& [key, record] : records) {
+        if (key.slice == 0u) out.push_back({key.address, key.stencilAddress, record != nullptr && record->Initialized() ? record.get() : nullptr});
+    }
+}
+
 std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources) {
     sources.clear();
     if (layers < 2u) return nullptr;
@@ -531,6 +618,7 @@ std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& conte
     }
     const auto& head = first->Key();
     auto& made = arrays[{address, layers, head.format, head.width, head.height}];
+    hasArrays.store(true, std::memory_order_release);
     if (made == nullptr) {
         made = std::make_shared<DepthArray>(context, head.format, head.width, head.height, layers);
         std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, head.width, head.height, static_cast<int>(head.format));
@@ -556,6 +644,7 @@ std::shared_ptr<DepthRecord> DepthRecords::LayerAt(std::uint64_t address, std::u
 }
 
 std::vector<PendingGather> DepthRecords::Gathers(std::uint64_t drawingDepth) {
+    if (!hasArrays.load(std::memory_order_acquire)) return {};
     std::lock_guard lock(mutex);
     std::vector<PendingGather> found;
     for (const auto& [shape, array] : arrays) {
@@ -621,6 +710,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
             if (arrAddr < end && key.address < arrAddr + planeBytes(head) * layers) at = arrays.erase(at);
             else ++at;
         }
+        hasArrays.store(!arrays.empty(), std::memory_order_release);
     }
     auto created = std::make_shared<DepthRecord>(context, key);
     created->SetPredecessors(std::move(superseded));

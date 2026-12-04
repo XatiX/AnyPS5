@@ -139,6 +139,7 @@ public:
 
     [[nodiscard]] std::optional<Found> Find(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason);
     [[nodiscard]] std::optional<Found> FindResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason);
+    [[nodiscard]] bool HasWork() const { return hasWork.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> TakeWork();
     void MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_t imageStamp);
     [[nodiscard]] std::shared_ptr<Surface> Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason);
@@ -147,6 +148,8 @@ public:
     void ClearGpuNewer(Surface& surface);
     void MarkWrittenBack(Surface& surface);
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> StaleOverlapping(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] std::vector<std::shared_ptr<Surface>> StaleOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    [[nodiscard]] std::vector<std::shared_ptr<Surface>> GpuNewerOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] bool ChangedSinceWrite(const Surface& surface) const;
     [[nodiscard]] bool ChangedWithoutOwnerSinceWrite(const Surface& surface) const;
     [[nodiscard]] bool ChangedOnlyByLiveRecords(const Surface& surface) const;
@@ -174,6 +177,7 @@ private:
     };
 
     void evict();
+    void reclaimLocked(std::uint64_t bytes);
     void dropStale(Surface& surface);
     void indexSurface(const std::shared_ptr<Surface>& surface);
     void unindexSurface(const Surface& surface);
@@ -197,6 +201,7 @@ private:
     std::vector<std::shared_ptr<Surface>> large;
     std::uint64_t widest = 0;
     std::vector<std::shared_ptr<Surface>> work;
+    std::atomic<bool> hasWork{false};
     std::vector<std::shared_ptr<Surface>> newer;
     mutable std::vector<std::weak_ptr<Surface>> retiredSurfaces;
     std::deque<std::pair<SurfaceKey, std::shared_ptr<DeviceSurface>>> parked;
@@ -207,6 +212,14 @@ private:
     std::uint64_t refusedImages = 0;
     mutable std::mutex staleMutex;
     std::map<std::uint64_t, std::shared_ptr<Surface>> stale;
+    struct StaleSpan {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::shared_ptr<Surface> surface;
+    };
+    mutable std::vector<StaleSpan> staleFlat;
+    mutable bool staleFlatDirty = false;
+    std::atomic<std::size_t> staleCount{0};
     std::uint64_t staleSpan = 0;
     TableCounts counts;
     std::uint64_t budget = 0;

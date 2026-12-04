@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/OperationGuard.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -55,11 +56,15 @@ public:
     [[nodiscard]] QueueCounts Counts() const;
 
 private:
+    void syncFrontLocked();
+
     mutable std::mutex mutex;
     std::condition_variable ready;
     std::deque<Item> items;
     QueueCounts counts;
     bool closed = false;
+    std::atomic<bool> hasFront{false};
+    std::atomic<std::uint64_t> frontSubmission{0};
 };
 
 [[nodiscard]] bool OwnsLoop();

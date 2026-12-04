@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 #include "prx/libc/include/GuestArena.hpp"
 
 namespace AgcDriver::Unified {
@@ -69,7 +70,7 @@ MemoryCore& MemoryCore::Get() {
 
 bool MemoryCore::Install() {
     pages.SetHasher(&MemoryCore::readableHash);
-    pages.SetWindowed(std::getenv("APS5_RECODE_BUSY_WINDOW") != nullptr);
+    pages.SetWindowed(std::getenv("APS5_RECODE_NO_BUSY_WINDOW") == nullptr);
     FaultSites::Install();
 #ifdef _WIN32
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
@@ -107,16 +108,62 @@ void MemoryCore::MakeResident(std::uint64_t address, std::uint64_t size) {
 
 void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
     std::lock_guard lock(mutex);
+    readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.Unregister(address, size));
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.2")))
+static std::uint64_t pageHashCrc32(std::uint64_t page) {
+    const auto* words = reinterpret_cast<const std::uint64_t*>(page * PageBytes);
+    std::uint64_t h0 = 0x9e3779b97f4a7c15ull;
+    std::uint64_t h1 = 0xc2b2ae3d27d4eb4full;
+    std::uint64_t h2 = 0x165667b19e3779f9ull;
+    std::uint64_t h3 = 0x27d4eb2f165667c5ull;
+    for (std::size_t i = 0; i < PageBytes / sizeof(std::uint64_t); i += 4) {
+        h0 = __builtin_ia32_crc32di(h0, words[i]);
+        h1 = __builtin_ia32_crc32di(h1, words[i + 1]);
+        h2 = __builtin_ia32_crc32di(h2, words[i + 2]);
+        h3 = __builtin_ia32_crc32di(h3, words[i + 3]);
+    }
+    return h0 ^ (h1 << 16u) ^ (h2 << 32u) ^ (h3 << 48u) ^ (h1 >> 48u) ^ (h2 >> 32u) ^ (h3 >> 16u);
+}
+#endif
+
 std::uint64_t MemoryCore::PageHash(std::uint64_t page) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool hasCrc32 = __builtin_cpu_supports("sse4.2");
+    if (hasCrc32) return pageHashCrc32(page);
+#endif
     const auto* words = reinterpret_cast<const std::uint64_t*>(page * PageBytes);
     std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
     for (std::size_t i = 0; i < PageBytes / sizeof(std::uint64_t); i += lanes.size()) {
         for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = (lanes[lane] ^ words[i + lane]) * 0x100000001b3ull + (lanes[lane] >> 29u);
     }
     return lanes[0] ^ (lanes[1] * 31u) ^ (lanes[2] * 131u) ^ (lanes[3] * 1031u);
+}
+
+bool MemoryCore::pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd) {
+    if (address >= okBegin && address < okEnd) return true;
+    const auto gen = readableGen.load(std::memory_order_acquire);
+    if (gen != cachedReadableGen) {
+        readableSpans.fill({0, 0});
+        nextReadableSpan = 0;
+        cachedReadableGen = gen;
+    }
+    for (const auto& span : readableSpans) {
+        if (address >= span.first && address < span.second) {
+            okBegin = span.first;
+            okEnd = span.second;
+            return true;
+        }
+    }
+    if (!Protector::ReadableSpan(address, okBegin, okEnd)) {
+        okBegin = okEnd = 0;
+        return false;
+    }
+    readableSpans[nextReadableSpan++ & 15u] = {okBegin, okEnd};
+    return true;
 }
 
 bool MemoryCore::readableHash(std::uint64_t page, std::uint64_t& hash) {
@@ -126,12 +173,34 @@ bool MemoryCore::readableHash(std::uint64_t page, std::uint64_t& hash) {
 }
 
 bool MemoryCore::rehash(std::uint64_t page, bool proven) {
-    if (!Protector::Readable(page * PageBytes)) {
+    std::uint64_t okBegin = 0;
+    std::uint64_t okEnd = 0;
+    return rehash(page, proven, okBegin, okEnd);
+}
+
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd) {
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+    auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
+    if (!rehashEveryDraw && !proven && page != 0u && fast.page == page && fast.epoch == epoch) return false;
+    const auto address = page * PageBytes;
+    if (!pageReadableCached(address, okBegin, okEnd)) {
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
         return proven;
     }
     const auto hash = PageHash(page);
+    if (page != 0u && fast.page == page) {
+        if (!proven && fast.hash == hash) {
+            fast.epoch = epoch;
+            return false;
+        }
+        fast.hash = hash;
+        fast.epoch = epoch;
+        busyHashes[page] = hash;
+        return true;
+    }
     auto [entry, inserted] = busyHashes.try_emplace(page, hash);
+    if (page != 0u) fast = {page, hash, epoch};
     if (inserted || proven || entry->second != hash) {
         entry->second = hash;
         return true;
@@ -142,30 +211,33 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
 std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
     static const bool unlockedHash = std::getenv("APS5_RECODE_NO_UNLOCKED_HASH") == nullptr;
-    std::lock_guard hashLock(hashMutex);
+    std::unique_lock hashLock(hashMutex);
     std::unordered_map<std::uint64_t, bool> hashed;
+    std::uint64_t okBegin = 0;
+    std::uint64_t okEnd = 0;
     if (hashBusy && unlockedHash && pages.BusyHashDue()) {
-        for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false));
+        for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false, okBegin, okEnd));
     }
     std::unique_lock lock(mutex);
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
-    const PageTable::WriteCheck written = [this, &hashed, &unchanged](std::uint64_t page, bool proven) {
+    const PageTable::WriteCheck written = [this, &hashed, &unchanged, &okBegin, &okEnd](std::uint64_t page, bool proven) {
         bool changed = false;
         if (const auto found = hashed.find(page); !proven && found != hashed.end()) changed = found->second;
-        else changed = rehash(page, proven);
+        else changed = rehash(page, proven, okBegin, okEnd);
         if (!changed) unchanged.push_back(page);
         return changed;
     };
     auto ranges = hashBusy ? pages.ConsumeDirty(changes, written) : pages.ConsumeDirty(changes);
     protector.Apply(changes);
+    okBegin = okEnd = 0;
     for (const auto& [page, hash] : pages.TakeRearmedUnproven()) {
         if (pages.StateOf(page * PageBytes) != PageState::CpuClean || PageHash(page) == hash) continue;
         ranges.push_back({page * PageBytes, PageBytes});
         rearmedChanged.fetch_add(1, std::memory_order_relaxed);
     }
     for (const auto page : unchanged) {
-        if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !rehash(page, false)) continue;
+        if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !rehash(page, false, okBegin, okEnd)) continue;
         ranges.push_back({page * PageBytes, PageBytes});
         rearmedChanged.fetch_add(1, std::memory_order_relaxed);
     }
@@ -175,17 +247,51 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     }
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     lock.unlock();
+    hashLock.unlock();
     storeHashes(changes);
     return narrowed;
 }
 
 void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
     if (!growsFaults()) return;
+    struct StoreHashReadableCache {
+        std::uint64_t gen = ~std::uint64_t{0};
+        std::size_t next = 0;
+        std::pair<std::uint64_t, std::uint64_t> spans[16]{};
+    };
+    static_assert(std::is_trivially_destructible_v<StoreHashReadableCache>);
+    thread_local StoreHashReadableCache cache;
+    const auto gen = readableGen.load(std::memory_order_acquire);
+    if (gen != cache.gen) {
+        for (auto& span : cache.spans) span = {0, 0};
+        cache.next = 0;
+        cache.gen = gen;
+    }
+    std::uint64_t okBegin = 0;
+    std::uint64_t okEnd = 0;
     for (const auto& change : changes) {
         if (change.protection != Protection::ReadOnly) continue;
         for (auto page = change.address / PageBytes; page < (change.address + change.size) / PageBytes; ++page) {
-            std::uint64_t hash = 0;
-            if (readableHash(page, hash)) pages.StoreHash(page, hash);
+            const auto address = page * PageBytes;
+            if (address < okBegin || address >= okEnd) {
+                bool cachedHit = false;
+                for (const auto& span : cache.spans) {
+                    if (address >= span.first && address < span.second) {
+                        okBegin = span.first;
+                        okEnd = span.second;
+                        cachedHit = true;
+                        break;
+                    }
+                }
+                if (!cachedHit) {
+                    if (!Protector::ReadableSpan(address, okBegin, okEnd)) {
+                        okBegin = okEnd = 0;
+                        continue;
+                    }
+                    cache.spans[cache.next++ & 15u] = {okBegin, okEnd};
+                }
+            }
+            pages.StoreHash(page, PageHash(page));
         }
     }
 }
@@ -199,33 +305,41 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     return narrowShared(std::move(ranges));
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
-    if (!alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
+    if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
-    std::lock_guard hashLock(hashMutex);
+    std::unique_lock hashLock(hashMutex);
     std::unique_lock lock(mutex);
-    std::vector<ProtectionChange> changes;
-    const PageTable::WriteCheck written = [this](std::uint64_t page, bool proven) { return rehash(page, proven); };
+    auto& changes = consumeChangesScratch;
+    changes.clear();
+    std::uint64_t okBegin = 0;
+    std::uint64_t okEnd = 0;
+    const PageTable::WriteCheck written = [this, &okBegin, &okEnd](std::uint64_t page, bool proven) { return rehash(page, proven, okBegin, okEnd); };
     auto ranges = pages.ConsumeDirtyIn(spans, changes, written);
+    if (changes.empty() && ranges.empty()) return {};
     protector.Apply(changes);
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
         Events::Shared().Note(range.address, range.size, 0, "CPU dirty ranges");
     }
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
+    std::vector<ProtectionChange> toHash;
+    if (!changes.empty()) toHash.swap(changes);
     lock.unlock();
-    storeHashes(changes);
+    hashLock.unlock();
+    if (!toHash.empty()) storeHashes(toHash);
     return narrowed;
 }
 
 std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange> ranges) {
     static const bool keepsUnlanded = std::getenv("APS5_RECODE_CONSUME_UPLOADS_UNLANDED") == nullptr;
     static const bool dropsPages = std::getenv("APS5_RECODE_CONSUME_DROPS_GPU_PAGES") != nullptr;
-    if (!keepsUnlanded || ranges.empty()) return ranges;
+    if (!keepsUnlanded || ranges.empty() || written.Empty()) return ranges;
     std::vector<DirtyRange> kept;
+    kept.reserve(ranges.size());
     const auto keep = [&](std::uint64_t begin, std::uint64_t stop) {
         if (stop <= begin) return;
         if (!kept.empty() && kept.back().address + kept.back().size == begin) kept.back().size += stop - begin;
@@ -234,20 +348,25 @@ std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange
     for (const auto& range : ranges) {
         auto cursor = range.address;
         const auto end = range.address + range.size;
+        if (!written.Any(cursor, range.size)) {
+            keep(cursor, end);
+            continue;
+        }
+        const auto allPieces = written.In(cursor, range.size);
+        std::size_t pieceIndex = 0;
         while (cursor < end) {
             const auto next = std::min<std::uint64_t>(end, (cursor & ~(PageBytes - 1)) + PageBytes);
-            auto pieces = written.In(cursor, next - cursor);
-            if (pieces.empty()) {
+            while (pieceIndex < allPieces.size() && allPieces[pieceIndex].end <= cursor) ++pieceIndex;
+            if (pieceIndex >= allPieces.size() || allPieces[pieceIndex].begin >= next) {
                 keep(cursor, next);
             } else if (dropsPages) {
                 keptGpuPages.fetch_add(1, std::memory_order_relaxed);
             } else {
                 keptGpuPages.fetch_add(1, std::memory_order_relaxed);
-                std::ranges::sort(pieces, {}, &WrittenRange::begin);
                 auto at = cursor;
-                for (const auto& piece : pieces) {
-                    const auto pieceBegin = std::max(piece.begin, cursor);
-                    const auto pieceEnd = std::min(piece.end, next);
+                for (std::size_t k = pieceIndex; k < allPieces.size() && allPieces[k].begin < next; ++k) {
+                    const auto pieceBegin = std::max(allPieces[k].begin, cursor);
+                    const auto pieceEnd = std::min(allPieces[k].end, next);
                     if (pieceBegin > at) {
                         keep(at, pieceBegin);
                         uploadedBesideGpuBytes.fetch_add(pieceBegin - at, std::memory_order_relaxed);
@@ -319,6 +438,7 @@ void MemoryCore::keepSharedPreImage(std::uint64_t page) {
 
 void MemoryCore::MarkGpuOwned(std::uint64_t address, std::uint64_t size) {
     std::lock_guard lock(mutex);
+    readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.MarkGpuOwned(address, size));
 }
 
@@ -394,6 +514,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
 
 void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
+    consumeEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().Note(address, size, 0, "host writes");
     std::lock_guard lock(mutex);

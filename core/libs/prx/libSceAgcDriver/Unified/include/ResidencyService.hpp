@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanResidency.hpp"
 #include "BdaAbi.hpp"
+#include <array>
 #include <atomic>
 #include <deque>
 #include <map>
@@ -42,6 +43,7 @@ public:
     bool ServeFaultPage(std::uint64_t page, std::uint64_t allocation, std::uint64_t allocationBytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed);
     void MapImports(std::uint64_t serial, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges);
     [[nodiscard]] std::vector<std::uint64_t> UnmappedPages(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::vector<std::uint64_t> UnmappedPagesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::shared_ptr<Graphics::Buffer> MirrorTable() const;
     std::vector<PendingUpload> ReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     [[nodiscard]] bool Pending() const;
@@ -52,6 +54,7 @@ public:
     [[nodiscard]] bool ReadsOffGpuMutex() const;
     std::optional<DeviceSpan> MirrorSpan(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::uint64_t Frame() const { return frame.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t Detaches() const { return detaches.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t Removals() const;
     [[nodiscard]] std::uint64_t ReadBackBytes() const;
     [[nodiscard]] std::uint64_t BoundBytes() const;
@@ -67,6 +70,7 @@ private:
     };
 
     void serveSpaces(std::span<const SpaceCommit> commits);
+    void refreshPendingLocked();
     bool claim(std::uint64_t address, std::uint64_t size, const char* user);
     void noteRefusal(const char* why, std::uint64_t address, std::uint64_t size);
     bool readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging);
@@ -102,6 +106,7 @@ private:
     std::uint64_t ownerRanges = 0;
     std::atomic<std::uint64_t> frame{1};
     std::atomic<bool> attached{false};
+    std::atomic<bool> pendingWork{false};
     std::atomic<bool> refused{false};
     std::atomic<std::uint64_t> detaches{0};
     std::uint64_t recordedUploads = 0;
@@ -109,6 +114,14 @@ private:
     std::vector<std::shared_ptr<Graphics::Buffer>> stagingPool;
     std::uint64_t stagingCreated = 0;
     std::uint64_t stagingReused = 0;
+    PFN_vkCmdCopyBuffer cmdCopyBufferFn = nullptr;
+    std::vector<VkBufferCopy> copyRegionsScratch;
+    std::vector<FlatUpload> takenUploadsScratch;
+    UploadByteSlab takenBytesScratch;
+    void clearMappedCache() const;
+    mutable std::array<std::atomic<std::uint64_t>, 65536> mappedChunkCache{};
+    mutable std::atomic<std::uint64_t> mappedCacheUnbinds{0};
+    mutable std::atomic<std::uint64_t> mappedCacheDetaches{0};
 };
 
 }

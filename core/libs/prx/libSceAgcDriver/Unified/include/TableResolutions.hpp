@@ -80,6 +80,7 @@ private:
     std::size_t bytes = 0;
     std::uint64_t clock = 0;
     ResolutionCounts counts;
+    std::vector<ShaderRecompiler::DescriptorValue> samplersScratch;
 };
 
 }

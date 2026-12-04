@@ -30,6 +30,34 @@ bool sameValues(const ShaderRecompiler::SharedValues<T>& left, const ShaderRecom
     return std::equal(left.begin(), left.end(), right.begin());
 }
 
+template <typename T>
+bool sameValuesTrack(const ShaderRecompiler::SharedValues<T>& left, const ShaderRecompiler::SharedValues<T>& right, bool byContent, bool& usedContent) {
+    if (left.Shares(right)) return true;
+    if (!byContent || left.size() != right.size() || left.Hash() != right.Hash()) return false;
+    if (!std::equal(left.begin(), left.end(), right.begin())) return false;
+    usedContent = true;
+    return true;
+}
+
+bool sameColumnsOnePass(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right, bool byContent, bool& usedContent) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        const auto& a = left[index];
+        const auto& b = right[index];
+        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) return false;
+        if (!sameValuesTrack(a.pointers, b.pointers, byContent, usedContent) || !sameValuesTrack(a.codes, b.codes, byContent, usedContent) || !sameValuesTrack(a.words, b.words, byContent, usedContent) || a.resourceViews != b.resourceViews) return false;
+    }
+    return true;
+}
+
+void fillDirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<ShaderRecompiler::DescriptorValue>& out) {
+    out.clear();
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table != ShaderRecompiler::NoTable) continue;
+        out.push_back(pair.sampler < snapshot.samplers.size() ? snapshot.samplers[pair.sampler] : ShaderRecompiler::DescriptorValue{});
+    }
+}
+
 std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> movedResolution(const ShaderRecompiler::ResolvedImageTables& previous, const ShaderRecompiler::ResourceSnapshot& snapshot) {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
     if (!snapshot.tables.nested.empty()) return nullptr;
@@ -127,40 +155,43 @@ bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& 
 
 std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot) {
     std::vector<ShaderRecompiler::DescriptorValue> samplers;
-    for (const auto& pair : info.sampledPairs) {
-        if (pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table != ShaderRecompiler::NoTable) continue;
-        samplers.push_back(pair.sampler < snapshot.samplers.size() ? snapshot.samplers[pair.sampler] : ShaderRecompiler::DescriptorValue{});
-    }
+    fillDirectSamplers(info, snapshot, samplers);
     return samplers;
 }
 
 std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve) {
-    auto samplers = DirectSamplers(info, snapshot);
+    fillDirectSamplers(info, snapshot, samplersScratch);
     bool known = false;
     bool samplersOnly = false;
     const Entry* latest = nullptr;
     if (const auto found = byKey.find(memoKey); found != byKey.end()) {
         known = !found->second.empty();
         for (const auto entry : found->second) {
-            if (entry->samplers == samplers && (latest == nullptr || entry->used > latest->used)) latest = &*entry;
-        }
-        for (const bool byContent : {false, true}) {
-            if (byContent && !comparesContent) break;
-            for (const auto entry : found->second) {
-                const bool columns = SameColumns(entry->tables, snapshot.tables.tables, byContent) && SameColumns(entry->nested, snapshot.tables.nested, byContent);
-                if (columns && entry->samplers == samplers) {
-                    order.splice(order.begin(), order, entry);
-                    entry->used = ++clock;
-                    if (byContent) {
-                        entry->tables = snapshot.tables.tables;
-                        entry->nested = snapshot.tables.nested;
-                        counts.contentHits++;
-                    } else {
-                        counts.hits++;
-                    }
-                    return entry->resolved;
+            if (entry->samplers != samplersScratch) continue;
+            bool usedContent = false;
+            const bool columns = sameColumnsOnePass(entry->tables, snapshot.tables.tables, comparesContent, usedContent) && sameColumnsOnePass(entry->nested, snapshot.tables.nested, comparesContent, usedContent);
+            if (columns) {
+                if (entry != order.begin()) order.splice(order.begin(), order, entry);
+                entry->used = ++clock;
+                if (usedContent) {
+                    entry->tables = snapshot.tables.tables;
+                    entry->nested = snapshot.tables.nested;
+                    counts.contentHits++;
+                } else {
+                    counts.hits++;
                 }
-                samplersOnly = samplersOnly || columns;
+                return entry->resolved;
+            }
+        }
+        for (const auto entry : found->second) {
+            if (entry->samplers == samplersScratch) {
+                if (latest == nullptr || entry->used > latest->used) latest = &*entry;
+            } else if (!samplersOnly) {
+                if (SameColumns(entry->tables, snapshot.tables.tables, false) && SameColumns(entry->nested, snapshot.tables.nested, false)) {
+                    samplersOnly = true;
+                } else if (comparesContent && SameColumns(entry->tables, snapshot.tables.tables, true) && SameColumns(entry->nested, snapshot.tables.nested, true)) {
+                    samplersOnly = true;
+                }
             }
         }
     }
@@ -222,7 +253,7 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
     if (samplersOnly) counts.samplersChanged++;
     else if (known) counts.changed++;
     else counts.fresh++;
-    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, std::move(samplers), resolved, 0u, ++clock};
+    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, samplersScratch, resolved, 0u, ++clock};
     entry.bytes = sizeof(Entry) + columnBytes(entry.tables) + columnBytes(entry.nested) + resolvedBytes(*resolved);
     if (entry.bytes <= budget) insert(std::move(entry));
     return resolved;

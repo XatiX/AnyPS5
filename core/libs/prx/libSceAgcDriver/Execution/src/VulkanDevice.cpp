@@ -14,6 +14,8 @@
 #endif
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "ShaderCacheDirectory.hpp"
+#include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
@@ -3075,6 +3077,23 @@ void VulkanDevice::SavePipelineCache() {
 
 void VulkanDevice::RequestPipelineCacheSave() {
     if (state->pipelineCache) state->pipelineCache->RequestSave();
+}
+
+std::filesystem::path VulkanDevice::ComputePipelineCacheDirectory() const {
+    if (!state->pipelineCache) return {};
+    const auto directory = ShaderRecompiler::ShaderCacheDirectory();
+    if (directory.empty()) return {};
+    std::string uuid;
+    for (const auto byte : state->properties.pipelineCacheUUID) {
+        char digits[3];
+        std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(byte));
+        uuid += digits;
+    }
+    char version[17];
+    std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
+    char folder[192];
+    std::snprintf(folder, sizeof(folder), "vk-cs-%04x-%04x-%08x-%s", state->properties.vendorID, state->properties.deviceID, state->properties.driverVersion, uuid.c_str());
+    return directory / version / folder;
 }
 
 std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
