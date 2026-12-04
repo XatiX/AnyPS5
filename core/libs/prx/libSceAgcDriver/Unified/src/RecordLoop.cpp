@@ -40,9 +40,9 @@ constexpr std::size_t GpuStoreLimit = 65536;
 constexpr auto WaitReport = std::chrono::seconds(5);
 constexpr auto WaitSubmitInterval = std::chrono::microseconds(500);
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
-constexpr auto RecorderLabelDeadline = std::chrono::microseconds(1000);
+constexpr auto RecorderLabelDeadline = std::chrono::microseconds(4000);
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
-constexpr std::uint64_t RecorderBatchCap = 1024;
+constexpr std::uint64_t RecorderBatchCap = 2048;
 
 struct Totals {
     std::atomic<std::uint64_t> draws{0};
@@ -1111,7 +1111,7 @@ private:
 
     void submitSoon(Graphics::Recorder& recorder) {
         const auto now = std::chrono::steady_clock::now();
-        if (now - lastSubmit < std::chrono::microseconds(500)) {
+        if (now - lastSubmit < std::chrono::microseconds(4000)) {
             totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
             return;
         }
