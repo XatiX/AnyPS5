@@ -108,7 +108,7 @@ void ImagePool::relieve(std::uint32_t memoryType) {
     const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard lock(mutex);
-        if (now - lastRelief < std::chrono::milliseconds(500)) return;
+        if (now - lastRelief < std::chrono::seconds(2)) return;
         lastRelief = now;
     }
     VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -118,8 +118,8 @@ void ImagePool::relieve(std::uint32_t memoryType) {
     const auto heap = budgetContext->memory.memoryTypes[memoryType].heapIndex;
     const auto budget = reported.heapBudget[heap];
     const auto usage = reported.heapUsage[heap];
-    if (budget == 0u || usage < budget / 100u * 80u) return;
-    const auto target = budget / 100u * 70u;
+    if (budget == 0u || usage < budget / 100u * 92u) return;
+    const auto target = budget / 100u * 85u;
     const auto needed = usage > target ? usage - target : VkDeviceSize{0};
     std::uint64_t released = 0;
     {

@@ -1332,7 +1332,7 @@ private:
 
     static std::uint64_t surfaceBudget() {
         const auto* value = std::getenv("APS5_RECODE_SURFACE_MB");
-        const std::uint64_t megabytes = value == nullptr || *value == '\0' ? 2048u : std::strtoull(value, nullptr, 10);
+        const std::uint64_t megabytes = value == nullptr || *value == '\0' ? 4096u : std::strtoull(value, nullptr, 10);
         return megabytes << 20u;
     }
 

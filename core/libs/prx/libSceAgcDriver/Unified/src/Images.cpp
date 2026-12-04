@@ -333,31 +333,6 @@ void SurfaceTable::reclaimLocked(std::uint64_t bytes) {
             ++it;
         }
     }
-    if (reclaimed >= bytes || surfaces.size() <= 1u) return;
-    std::vector<std::pair<std::uint64_t, SurfaceKey>> order;
-    order.reserve(surfaces.size());
-    for (const auto& [key, surface] : surfaces) order.emplace_back(surface->used, key);
-    std::ranges::sort(order, {}, &std::pair<std::uint64_t, SurfaceKey>::first);
-    for (const auto& [used, key] : order) {
-        if (reclaimed >= bytes || surfaces.size() <= 1u) break;
-        const auto found = surfaces.find(key);
-        if (found->second->gpuNewer) {
-            counts.evictionsKept++;
-            continue;
-        }
-        watchLife("evicted", *found->second);
-        found->second->retired = true;
-        retiredSurfaces.push_back(found->second);
-        const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
-        retiredLog.emplace_back(serial, found->second.get());
-        if (retiredLog.size() > RetiredLogEntries) retiredLog.pop_front();
-        dropStale(*found->second);
-        unindexSurface(*found->second);
-        heldBytes -= key.bytes;
-        reclaimed += key.bytes;
-        surfaces.erase(found);
-        counts.evicted++;
-    }
 }
 
 std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeWork() {
