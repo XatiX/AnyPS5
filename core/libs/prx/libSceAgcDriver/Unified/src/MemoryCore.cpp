@@ -144,26 +144,9 @@ std::uint64_t MemoryCore::PageHash(std::uint64_t page) {
 }
 
 bool MemoryCore::pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd) {
-    if (address >= okBegin && address < okEnd) return true;
-    const auto gen = readableGen.load(std::memory_order_acquire);
-    if (gen != cachedReadableGen) {
-        readableSpans.fill({0, 0});
-        nextReadableSpan = 0;
-        cachedReadableGen = gen;
-    }
-    for (const auto& span : readableSpans) {
-        if (address >= span.first && address < span.second) {
-            okBegin = span.first;
-            okEnd = span.second;
-            return true;
-        }
-    }
-    if (!Protector::ReadableSpan(address, okBegin, okEnd)) {
-        okBegin = okEnd = 0;
-        return false;
-    }
-    readableSpans[nextReadableSpan++ & 15u] = {okBegin, okEnd};
-    return true;
+    okBegin = 0;
+    okEnd = 0;
+    return Protector::Readable(address);
 }
 
 bool MemoryCore::readableHash(std::uint64_t page, std::uint64_t& hash) {
@@ -254,43 +237,10 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
 
 void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
     if (!growsFaults()) return;
-    struct StoreHashReadableCache {
-        std::uint64_t gen = ~std::uint64_t{0};
-        std::size_t next = 0;
-        std::pair<std::uint64_t, std::uint64_t> spans[16]{};
-    };
-    static_assert(std::is_trivially_destructible_v<StoreHashReadableCache>);
-    thread_local StoreHashReadableCache cache;
-    const auto gen = readableGen.load(std::memory_order_acquire);
-    if (gen != cache.gen) {
-        for (auto& span : cache.spans) span = {0, 0};
-        cache.next = 0;
-        cache.gen = gen;
-    }
-    std::uint64_t okBegin = 0;
-    std::uint64_t okEnd = 0;
     for (const auto& change : changes) {
         if (change.protection != Protection::ReadOnly) continue;
         for (auto page = change.address / PageBytes; page < (change.address + change.size) / PageBytes; ++page) {
-            const auto address = page * PageBytes;
-            if (address < okBegin || address >= okEnd) {
-                bool cachedHit = false;
-                for (const auto& span : cache.spans) {
-                    if (address >= span.first && address < span.second) {
-                        okBegin = span.first;
-                        okEnd = span.second;
-                        cachedHit = true;
-                        break;
-                    }
-                }
-                if (!cachedHit) {
-                    if (!Protector::ReadableSpan(address, okBegin, okEnd)) {
-                        okBegin = okEnd = 0;
-                        continue;
-                    }
-                    cache.spans[cache.next++ & 15u] = {okBegin, okEnd};
-                }
-            }
+            if (!Protector::Readable(page * PageBytes)) continue;
             pages.StoreHash(page, PageHash(page));
         }
     }
