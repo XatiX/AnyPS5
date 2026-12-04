@@ -1081,11 +1081,16 @@ bool landsInCompletions() {
 
 void landInCompletion(const std::vector<KnownWrite>& writes) {
     auto& landings = batchLandings();
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    ranges.reserve(writes.size());
-    for (const auto& written : writes) ranges.emplace_back(written.address, written.bytes);
-    const auto pieces = ResidencyService::Get().ReadBack(ranges);
     auto& core = MemoryCore::Get();
+    const auto ahead = core.TakeLandAheadPages();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    ranges.reserve(writes.size() + ahead.size());
+    for (const auto& written : writes) ranges.emplace_back(written.address, written.bytes);
+    for (const auto page : ahead) {
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == page) ranges.back().second += PageBytes;
+        else ranges.emplace_back(page, PageBytes);
+    }
+    const auto pieces = ResidencyService::Get().ReadBack(ranges);
     for (const auto& written : writes) {
         std::vector<std::byte> after(static_cast<std::size_t>(written.bytes));
         std::uint64_t covered = 0;
@@ -1105,7 +1110,12 @@ void landInCompletion(const std::vector<KnownWrite>& writes) {
         core.LandDiff(written.address, *written.before, after, written.serial);
         landings.landedBytes.fetch_add(written.bytes, std::memory_order_relaxed);
     }
-    core.LandAhead();
+    if (!ahead.empty() && !pieces.empty()) {
+        std::vector<MemoryCore::MirrorPiece> mirrorPieces;
+        mirrorPieces.reserve(pieces.size());
+        for (const auto& piece : pieces) mirrorPieces.push_back({piece.guest, piece.bytes});
+        core.ApplyLandAhead(ahead, mirrorPieces);
+    }
     landings.ran.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -8020,21 +8030,32 @@ bool usesHostCopyThread() {
 void hostCopyLoop() {
     StartHostCopySampler();
     auto& copies = hostCopies();
+    std::deque<std::function<void()>> batch;
     std::unique_lock lock(copies.mutex);
     for (;;) {
         copies.wake.wait(lock, [&] { return !copies.queue.empty(); });
-        auto landing = std::move(copies.queue.front());
-        copies.queue.pop_front();
+        batch.swap(copies.queue);
         copies.running = true;
-        copies.deepest = std::max(copies.deepest, copies.queue.size() + 1u);
+        copies.deepest = std::max(copies.deepest, batch.size());
         lock.unlock();
         const auto started = std::chrono::steady_clock::now();
-        runLanding(landing);
+        const auto count = batch.size();
+        for (const auto& landing : batch) {
+            try {
+                landing();
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+            }
+        }
+        batch.clear();
         const auto finished = std::chrono::steady_clock::now();
+        const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
+        StageCosts::Note(StageCosts::Stage::HostCopy, spent);
+        batchLandings().pending.fetch_sub(count, std::memory_order_acq_rel);
         lock.lock();
         copies.running = false;
-        copies.landings++;
-        copies.busyNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
+        copies.landings += count;
+        copies.busyNanoseconds += spent;
         if (finished - copies.reported >= std::chrono::seconds(10)) {
             std::fprintf(stderr, "[recode-host-copy] stage (10 s): %llu landings, busy %.0f ms, deepest queue %zu\n", static_cast<unsigned long long>(copies.landings), static_cast<double>(copies.busyNanoseconds) / 1e6, copies.deepest);
             copies.reported = finished;

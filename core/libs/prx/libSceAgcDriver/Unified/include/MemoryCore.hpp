@@ -153,7 +153,13 @@ public:
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> SettleFailures() const { return {settleWaitsFailed.load(std::memory_order_relaxed), settleStillPending.load(std::memory_order_relaxed)}; }
     [[nodiscard]] bool GpuWritesPending(std::uint64_t address, std::uint64_t size) const;
+    struct MirrorPiece {
+        std::uint64_t address = 0;
+        std::span<const std::byte> bytes;
+    };
     void LandAhead();
+    [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
+    void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
     void LandOpened();
     [[nodiscard]] std::vector<DirtyRange> WithoutGpuWritten(std::span<const DirtyRange> ranges) const;
     [[nodiscard]] GpuWritten& Written() { return written; }

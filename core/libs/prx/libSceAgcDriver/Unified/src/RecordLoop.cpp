@@ -912,6 +912,7 @@ private:
     }
 
     void releaseFlip(const Item& item) {
+        openLabelBatch.reset();
         stage("releasing a flip");
         totals().flips.fetch_add(1, std::memory_order_relaxed);
         auto& shared = flipHandOver();
@@ -1043,14 +1044,41 @@ private:
             std::array<std::byte, 8> inlineBytes{};
             const auto len = static_cast<std::uint8_t>(bytes.size());
             if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
-            auto land = [address, inlineBytes, len] {
+            const auto serial = context.recorder->OpenBatchSerial();
+            const auto recorderId = context.recorder->Id();
+            if (openLabelBatch != nullptr && openLabelRecorder == recorderId && openLabelSerial == serial && serial != 0u) {
+                std::lock_guard lock(openLabelBatch->mutex);
+                openLabelBatch->entries.push_back({address, inlineBytes, len});
+                return;
+            }
+            auto held = std::make_shared<LabelLandingBatch>();
+            held->entries.push_back({address, inlineBytes, len});
+            if (context.recorder->AfterRecordedWork([held] {
+                    Record::AfterLandings([held] {
+                        std::vector<LabelLandingEntry> entries;
+                        {
+                            std::lock_guard lock(held->mutex);
+                            entries = std::move(held->entries);
+                        }
+                        for (const auto& entry : entries) {
+                            GuestMemory::Write(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), 1);
+                            dropPendingLabel(entry.address, entry.length);
+                        }
+                    });
+                })) {
+                openLabelBatch = std::move(held);
+                openLabelRecorder = recorderId;
+                openLabelSerial = serial;
+                return;
+            }
+            openLabelBatch.reset();
+            Record::AfterLandings([address, inlineBytes, len] {
                 GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
                 dropPendingLabel(address, len);
-            };
-            if (context.recorder->AfterRecordedWork([land] { Record::AfterLandings(land); })) return;
-            Record::AfterLandings(std::move(land));
+            });
             return;
         }
+        openLabelBatch.reset();
         auto held = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
         auto land = [address, held = std::move(held)] {
             GuestMemory::Write(address, *held, 1);
@@ -1188,6 +1216,7 @@ private:
             if (opcode == 0x49u && item.words.size() >= 8u && item.operation.function == 0u) {
                 const auto select = (item.words[2] >> 24u) & 7u;
                 if (select != 0u && select != 3u) {
+                    openLabelBatch.reset();
                     const auto interrupt = item.words[7] & 0x0fffffffu;
                     const auto target = queue;
                     const auto reached = std::chrono::steady_clock::now();
@@ -1409,6 +1438,18 @@ private:
     std::chrono::steady_clock::time_point lastWaitSubmit{};
     std::chrono::steady_clock::time_point lastIdleReport{};
     std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+    struct LabelLandingEntry {
+        std::uint64_t address = 0;
+        std::array<std::byte, 8> bytes{};
+        std::uint8_t length = 0;
+    };
+    struct LabelLandingBatch {
+        std::mutex mutex;
+        std::vector<LabelLandingEntry> entries;
+    };
+    std::shared_ptr<LabelLandingBatch> openLabelBatch;
+    std::uint64_t openLabelRecorder = 0;
+    std::uint64_t openLabelSerial = 0;
     bool parkable = false;
     bool parkNext = false;
     std::optional<Item> parked;
