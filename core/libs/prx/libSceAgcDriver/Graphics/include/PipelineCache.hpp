@@ -69,6 +69,7 @@ private:
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
     bool holdsFile = false;
+    bool strippedOnLoad = false;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
@@ -86,6 +87,8 @@ struct PipelineCacheTestAccess {
         return cache.readHeader().has_value();
     }
 };
+
+bool StripNvidiaPipelineCacheDict(std::vector<std::byte>& blob);
 
 }
 

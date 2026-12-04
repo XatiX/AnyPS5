@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -169,14 +170,22 @@ class DepthRecords {
 public:
     [[nodiscard]] std::shared_ptr<DepthRecord> Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason);
     [[nodiscard]] std::shared_ptr<DepthRecord> At(std::uint64_t address, bool& stencil);
+    struct PrimaryEntry {
+        std::uint64_t address = 0;
+        std::uint64_t stencilAddress = 0;
+        const DepthRecord* record = nullptr;
+    };
+    void SnapshotPrimary(std::vector<PrimaryEntry>& out) const;
     [[nodiscard]] std::shared_ptr<DepthArray> ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources);
     [[nodiscard]] std::shared_ptr<DepthRecord> LayerAt(std::uint64_t address, std::uint32_t layer);
     [[nodiscard]] std::vector<PendingGather> Gathers(std::uint64_t drawingDepth);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     std::size_t RetireOverlapping(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes);
+    std::size_t NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     std::size_t NoteCpuWrites(std::uint64_t address, std::uint64_t bytes);
     void NoteCleared() {
         std::lock_guard lock(mutex);
@@ -216,6 +225,7 @@ private:
     std::map<DepthKey, std::shared_ptr<DepthRecord>> records;
     std::map<std::uint64_t, std::set<DepthKey>> byStencil;
     std::map<std::tuple<std::uint64_t, std::uint32_t, VkFormat, std::uint32_t, std::uint32_t>, std::shared_ptr<DepthArray>> arrays;
+    std::atomic<bool> hasArrays{false};
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
     mutable bool extentsCurrent = false;

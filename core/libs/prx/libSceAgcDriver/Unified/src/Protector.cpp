@@ -169,6 +169,23 @@ std::vector<DirtyRange> Protector::ReadableRanges(std::uint64_t address, std::ui
     return readable;
 }
 
+bool Protector::ReadableSpan(std::uint64_t address, std::uint64_t& begin, std::uint64_t& end) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<const void*>(pageDown(address)), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+    const auto access = memory.Protect & 0xffu;
+    if ((memory.Protect & PAGE_GUARD) != 0 || access == PAGE_NOACCESS || access == 0) return false;
+    begin = reinterpret_cast<std::uint64_t>(memory.BaseAddress);
+    end = begin + memory.RegionSize;
+    return true;
+#else
+    if (!Readable(address)) return false;
+    begin = pageDown(address);
+    end = begin + PageBytes;
+    return true;
+#endif
+}
+
 void Protector::Track(Tracker next) {
     std::lock_guard lock(mutex);
     tracker.store(next, std::memory_order_release);

@@ -433,6 +433,7 @@ void LandGpuWrites(GuestRanges ranges) {
 
 void NoteDriverStore(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
+    MemoryCore::Get().BumpConsumeEpoch();
     if (ResidentDrawInputs()) {
         const std::array written{std::pair{address, address + bytes}};
         NoteGpuWrites(written);
@@ -498,9 +499,9 @@ void ConsumeNow() {
     if (Active()) consumeMemory();
 }
 
-std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
     if (!Active() || !Installed() || !Mirror::WritesEnabled()) return 0;
-    const auto ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans);
+    const auto ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck);
     if (ranges.empty()) return 0;
     const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
     UploadClash::CheckUploads(upload);

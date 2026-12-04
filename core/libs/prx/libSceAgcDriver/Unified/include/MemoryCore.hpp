@@ -125,8 +125,10 @@ public:
     void Unregister(std::uint64_t address, std::uint64_t size);
     std::vector<DirtyRange> ConsumeDirty();
     std::vector<DirtyRange> ConsumeDirtyQuick();
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans);
-    void AdvanceFrame() { pages.AdvanceFrame(); }
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
+    void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
+    [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
+    void AdvanceFrame() { readableGen.fetch_add(1, std::memory_order_release); consumeEpoch.fetch_add(1, std::memory_order_release); pages.AdvanceFrame(); }
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
     void PrepareHostWrite(std::uint64_t address, std::uint64_t size);
@@ -151,7 +153,13 @@ public:
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> SettleFailures() const { return {settleWaitsFailed.load(std::memory_order_relaxed), settleStillPending.load(std::memory_order_relaxed)}; }
     [[nodiscard]] bool GpuWritesPending(std::uint64_t address, std::uint64_t size) const;
+    struct MirrorPiece {
+        std::uint64_t address = 0;
+        std::span<const std::byte> bytes;
+    };
     void LandAhead();
+    [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
+    void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
     void LandOpened();
     [[nodiscard]] std::vector<DirtyRange> WithoutGpuWritten(std::span<const DirtyRange> ranges) const;
     [[nodiscard]] GpuWritten& Written() { return written; }
@@ -173,8 +181,10 @@ private:
 
     static std::uint64_t PageHash(std::uint64_t page);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
+    bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
     void storeHashes(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
+    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     bool resolveOwnedFault(std::uint64_t address, bool write);
@@ -194,7 +204,19 @@ private:
     std::mutex mutex;
     PageTable pages;
     std::unordered_map<std::uint64_t, std::uint64_t> busyHashes;
+    struct BusyHashEntry {
+        std::uint64_t page = 0;
+        std::uint64_t hash = 0;
+        std::uint64_t epoch = 0;
+    };
+    std::array<BusyHashEntry, 4096> busyHashFast{};
+    std::atomic<std::uint64_t> consumeEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;
+    std::atomic<std::uint64_t> readableGen{0};
+    std::uint64_t cachedReadableGen = ~std::uint64_t{0};
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 16> readableSpans{};
+    std::size_t nextReadableSpan = 0;
+    std::vector<ProtectionChange> consumeChangesScratch;
     Protector protector;
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};

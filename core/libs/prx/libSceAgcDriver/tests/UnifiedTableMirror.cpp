@@ -285,9 +285,41 @@ void testReleasedTablesAreDropped() {
     Expect(fixture.mirror.Build(held, reason) == first && fixture.mirror.Counts().unchanged != 0u, "live tables keep their entry");
 }
 
+void testElementIndexAtAddressAndChanged() {
+    Events::ChangeLog shared;
+    Events::ChangeLog images;
+    Tables::ElementIndex index;
+    const std::vector<Heap::Span> memory{
+        {0x100000000ull, 0x2000u},
+        {0x200000000ull, 0x4000u},
+        {0x100000000ull, 0x1000u},
+        {0u, 0u},
+    };
+    index.Build(memory);
+    std::vector<std::uint32_t> found;
+    index.AtAddress(0x100000000ull, found);
+    Expect(found.size() == 2u && found[0] == 0u && found[1] == 2u, "AtAddress returns every element at that exact base address");
+    found.clear();
+    index.AtAddress(0x200000000ull, found);
+    Expect(found.size() == 1u && found[0] == 1u, "AtAddress finds the second span");
+    found.clear();
+    index.AtAddress(0x100001000ull, found);
+    Expect(found.empty(), "AtAddress ignores interior addresses that are not an element base");
+    found.clear();
+    index.AtAddress(0x500000000ull, found);
+    Expect(found.empty(), "AtAddress returns empty for unindexed addresses");
+    const auto sharedStamp = shared.Serial();
+    const auto imagesStamp = images.Serial();
+    static_cast<void>(images.Note(0x200001000ull, 0x100u));
+    std::vector<std::uint32_t> candidates;
+    index.Changed(shared, sharedStamp, images, imagesStamp, found, candidates);
+    Expect(found.size() == 1u && found[0] == 1u, "6-arg Changed reports only the touched element");
+}
+
 }
 
 int main() {
+    testElementIndexAtAddressAndChanged();
     testReleasedTablesAreDropped();
     testBoundedSpansMergeSmallestGaps();
     testQuietRegionsSkipSpanQueries();

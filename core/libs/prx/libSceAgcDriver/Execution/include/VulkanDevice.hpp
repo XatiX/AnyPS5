@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -97,6 +98,7 @@ public:
     void WaitForPipelineJournalReplay();
     void SavePipelineCache();
     void RequestPipelineCacheSave();
+    std::filesystem::path ComputePipelineCacheDirectory() const;
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
     ~VulkanDevice();

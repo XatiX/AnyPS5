@@ -12,6 +12,11 @@ void ResidentUploads::SetView(View next) {
     view = next;
 }
 
+void ResidentUploads::SetAccessible(Accessible next) {
+    std::lock_guard lock(mutex);
+    accessible = next;
+}
+
 void ResidentUploads::SetReader(Reader next) {
     std::lock_guard lock(mutex);
     reader = next;
@@ -33,29 +38,44 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
     for (const auto& piece : residency.ResidentPieces(address, size)) {
         const auto cursor = piece.guest;
         const auto stop = piece.guest + piece.device.bytes;
+        const auto len = static_cast<std::size_t>(stop - cursor);
         if (full) {
             covered += piece.device.bytes;
-            PendingUpload upload{piece.device.handle, piece.device.offset, cursor, std::vector<std::byte>(static_cast<std::size_t>(stop - cursor))};
-            if (committed != nullptr) {
-                for (const auto& [from, to] : committed(cursor, upload.bytes.size(), false)) {
-                    copy(upload.bytes.data() + (from - cursor), from, static_cast<std::size_t>(to - from));
-                }
+            const std::size_t dataOffset = pendingBytes.Size();
+            auto* dst = pendingBytes.Allocate(len);
+            if (committed == nullptr || (accessible != nullptr && accessible(reinterpret_cast<const void*>(cursor), len, false))) {
+                copy(dst, cursor, len);
             } else {
-                copy(upload.bytes.data(), cursor, upload.bytes.size());
+                std::memset(dst, 0, len);
+                for (const auto& [from, to] : committed(cursor, len, false)) {
+                    copy(dst + (from - cursor), from, static_cast<std::size_t>(to - from));
+                }
             }
             ++counts.fullUploads;
-            counts.fullBytes += stop - cursor;
-            pending.push_back(std::move(upload));
+            counts.fullBytes += len;
+            pending.push_back(FlatUpload{piece.device.handle, piece.device.offset, cursor, dataOffset, len});
             continue;
         }
-        const auto readable = committed != nullptr ? committed(cursor, static_cast<std::size_t>(stop - cursor), false) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{{cursor, stop}};
-        for (const auto& [from, to] : readable) {
-            covered += to - from;
-            PendingUpload upload{piece.device.handle, piece.device.offset + (from - cursor), from, std::vector<std::byte>(static_cast<std::size_t>(to - from))};
-            copy(upload.bytes.data(), from, upload.bytes.size());
+        if (committed == nullptr || (accessible != nullptr && accessible(reinterpret_cast<const void*>(cursor), len, false))) {
+            covered += len;
+            const std::size_t dataOffset = pendingBytes.Size();
+            auto* dst = pendingBytes.Allocate(len);
+            copy(dst, cursor, len);
             ++counts.dirtyUploads;
-            counts.dirtyBytes += to - from;
-            pending.push_back(std::move(upload));
+            counts.dirtyBytes += len;
+            pending.push_back(FlatUpload{piece.device.handle, piece.device.offset, cursor, dataOffset, len});
+        } else {
+            const auto readable = committed(cursor, len, false);
+            for (const auto& [from, to] : readable) {
+                const auto subLen = static_cast<std::size_t>(to - from);
+                covered += subLen;
+                const std::size_t dataOffset = pendingBytes.Size();
+                auto* dst = pendingBytes.Allocate(subLen);
+                copy(dst, from, subLen);
+                ++counts.dirtyUploads;
+                counts.dirtyBytes += subLen;
+                pending.push_back(FlatUpload{piece.device.handle, piece.device.offset + (from - cursor), from, dataOffset, subLen});
+            }
         }
     }
     counts.skippedBytes += size - covered;
@@ -91,8 +111,24 @@ bool ResidentUploads::PrepareFilled(std::uint64_t address, std::uint64_t size, s
 std::vector<PendingUpload> ResidentUploads::Take() {
     std::lock_guard lock(mutex);
     std::vector<PendingUpload> taken;
-    taken.swap(pending);
+    taken.reserve(pending.size());
+    const auto* data = pendingBytes.Data();
+    for (const auto& item : pending) {
+        std::vector<std::byte> bytes(item.dataSize);
+        if (item.dataSize != 0u) std::memcpy(bytes.data(), data + item.dataOffset, item.dataSize);
+        taken.push_back(PendingUpload{item.handle, item.offset, item.guest, std::move(bytes)});
+    }
+    pending.clear();
+    pendingBytes.Clear();
     return taken;
+}
+
+void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes) {
+    outUploads.clear();
+    outBytes.Clear();
+    std::lock_guard lock(mutex);
+    outUploads.swap(pending);
+    std::swap(outBytes, pendingBytes);
 }
 
 bool ResidentUploads::Pending() const {
@@ -105,9 +141,10 @@ std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     auto evicted = residency.Evict(frame);
     counts.evictedRanges += evicted.size();
     if (!evicted.empty()) {
-        std::erase_if(pending, [&](const PendingUpload& upload) {
+        std::erase_if(pending, [&](const FlatUpload& upload) {
             return std::any_of(evicted.begin(), evicted.end(), [&](const GuestSpan& span) { return upload.guest >= span.address && upload.guest < span.address + span.size; });
         });
+        if (pending.empty()) pendingBytes.Clear();
     }
     return evicted;
 }

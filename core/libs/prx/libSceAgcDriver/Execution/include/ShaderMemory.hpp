@@ -136,6 +136,7 @@ private:
         bool wordwise = false;
         bool lazy = false;
         std::uint64_t backing = 0;
+        std::uint64_t backingGeneration = 0;
     };
 
     struct Supplied {
@@ -173,6 +174,14 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> keptRanges;
     std::uint64_t lastBase = ~std::uint64_t{0};
     Page* lastPage = nullptr;
+    struct PageCacheSlot {
+        std::uint64_t base = ~std::uint64_t{0};
+        Page* page = nullptr;
+    };
+    static constexpr std::size_t PageCacheSize = 32;
+    std::array<PageCacheSlot, PageCacheSize> pageCache{};
+    std::uint64_t initialBegin = ~std::uint64_t{0};
+    std::uint64_t initialEnd = 0;
     std::vector<Supplied> supplied;
     std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> spilled;
     PendingWriteQuery pendingWrite = nullptr;

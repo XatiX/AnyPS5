@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -19,7 +20,9 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#include <zstd.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -117,6 +120,11 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     if (!path.empty()) {
         std::lock_guard pathLock(pathMutex(path));
         if (loadFromFile) load(initialData);
+    }
+    if (!initialData.empty() && StripNvidiaPipelineCacheDict(initialData)) {
+        loadedBytes = initialData.size();
+        strippedOnLoad = true;
+        std::fprintf(stderr, "[pipeline-cache] stripped _NVDICT_ from %s -> %.1f KiB\n", path.string().c_str(), static_cast<double>(initialData.size()) / 1024.0);
     }
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = initialData.size();
@@ -281,7 +289,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
     const auto onDisk = readHeader();
-    if (liveBytes == settledBytes && onDisk == settledFile) return;
+    if (!strippedOnLoad && liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
@@ -295,7 +303,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     if (disk.state == FileState::Invalid) std::fprintf(stderr, "[pipeline-cache] replacing %s: %s\n", path.string().c_str(), disk.invalidReason);
-    std::size_t floor = fileUnchanged ? std::max<std::size_t>(loadedBytes, settledFile->dataBytes) : 0;
+    std::size_t floor = fileUnchanged ? (strippedOnLoad ? loadedBytes : std::max<std::size_t>(loadedBytes, settledFile->dataBytes)) : 0;
     VkPipelineCache merged = VK_NULL_HANDLE;
     bool mergedWithFile = false;
     struct DestroyMerged {
@@ -396,6 +404,15 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         settle(fileUnchanged ? *settledFile : disk.header);
         return;
     }
+    if (mapped == nullptr && size >= 36u) {
+        std::vector<std::byte> vkData(file.begin() + sizeof(FileHeader), file.begin() + sizeof(FileHeader) + size);
+        if (StripNvidiaPipelineCacheDict(vkData)) {
+            size = vkData.size();
+            file.resize(sizeof(FileHeader) + size);
+            std::memcpy(file.data() + sizeof(FileHeader), vkData.data(), size);
+            contents = file.data();
+        }
+    }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
     std::memcpy(contents, &header, sizeof(header));
     bool throughMapping = false;
@@ -420,6 +437,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
     }
     settle(header);
+    strippedOnLoad = false;
     if (source == cache) holdsFile = true;
     if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", throughMapping ? " (written through a mapped file)" : "", final ? " (teardown)" : "");
@@ -485,6 +503,196 @@ void PipelineCache::run() {
         SaveUnlessBusy();
         lock.lock();
     }
+}
+
+namespace {
+
+std::uint32_t readLe32(const std::byte* data, std::size_t offset) {
+    std::uint32_t value = 0;
+    std::memcpy(&value, data + offset, sizeof(value));
+    return value;
+}
+
+std::uint64_t readLe64(const std::byte* data, std::size_t offset) {
+    std::uint64_t value = 0;
+    std::memcpy(&value, data + offset, sizeof(value));
+    return value;
+}
+
+void writeLe32(std::byte* data, std::uint32_t value) {
+    std::memcpy(data, &value, sizeof(value));
+}
+
+void appendLe32(std::vector<std::byte>& out, std::uint32_t value) {
+    const auto at = out.size();
+    out.resize(at + sizeof(value));
+    std::memcpy(out.data() + at, &value, sizeof(value));
+}
+
+void appendLe64(std::vector<std::byte>& out, std::uint64_t value) {
+    const auto at = out.size();
+    out.resize(at + sizeof(value));
+    std::memcpy(out.data() + at, &value, sizeof(value));
+}
+
+std::uint64_t nvFmix64(std::uint64_t k) {
+    k ^= k >> 33u;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33u;
+    k *= 0xc4ceb9fe1a85ec53ull;
+    k ^= k >> 33u;
+    return k;
+}
+
+std::uint64_t nvPipelineCacheHash64(const std::byte* data, std::size_t len) {
+    std::uint64_t c1 = 0x87c37b91114253d5ull;
+    std::uint64_t c2 = 0x4cf5ad432745937full;
+    std::uint64_t h1 = 0x9368e53c2f6af274ull;
+    std::uint64_t h2 = 0x586dcd208f7cd3fdull;
+    const std::size_t blocks = len / 16u;
+    for (std::size_t i = 0; i < blocks; ++i) {
+        std::uint64_t k1 = readLe64(data, i * 16u);
+        std::uint64_t k2 = readLe64(data, i * 16u + 8u);
+        k1 = std::rotl(k1 * c1, 23) * c2;
+        k2 = std::rotl(k2 * c2, 23) * c1;
+        c2 = c2 * 5ull + 0x6bce6396ull;
+        h1 ^= k1;
+        h1 += h2;
+        h2 = std::rotl(h2, 41);
+        h2 ^= k2;
+        h2 += h1;
+        h1 = h1 * 3ull + 0x52dce729ull;
+        h2 = h2 * 3ull + 0x38495ab5ull;
+        c1 = (c1 + 0x18b29decull) * 5ull;
+    }
+    const std::size_t rem = len & 15u;
+    if (rem != 0u) {
+        const std::byte* tail = data + blocks * 16u;
+        std::uint64_t k1 = 0;
+        std::uint64_t k2 = 0;
+        for (std::size_t i = rem; i-- > 0u;) {
+            const auto byte = static_cast<std::uint64_t>(static_cast<std::uint8_t>(tail[i]));
+            if (i >= 8u) k2 = (k2 << 8u) | byte;
+            else k1 = (k1 << 8u) | byte;
+        }
+        k1 = std::rotl(k1 * c1, 23) * c2;
+        k2 = std::rotl(k2 * c2, 23) * c1;
+        h1 ^= k1;
+        h1 += h2;
+        h2 = std::rotl(h2, 41);
+        h2 ^= k2;
+        h2 += h1;
+        h1 = h1 * 3ull + 0x52dce729ull;
+        h2 = h2 * 3ull + 0x38495ab5ull;
+    }
+    h2 ^= static_cast<std::uint64_t>(len);
+    h1 += h2;
+    h2 += h1;
+    h1 = nvFmix64(h1);
+    h2 = nvFmix64(h2);
+    return h1 + h2;
+}
+
+}
+
+bool StripNvidiaPipelineCacheDict(std::vector<std::byte>& blob) {
+    if (blob.size() < 36u) return false;
+    const std::byte* base = blob.data();
+    if (readLe32(base, 0) != 32u || readLe32(base, 4) != 1u || readLe32(base, 8) != 0x10deu) return false;
+    const std::uint32_t entryCount = readLe32(base, 32);
+    if (entryCount < 2u) return false;
+    struct ParsedEntry {
+        std::size_t off;
+        std::uint32_t sz;
+        bool isDict;
+    };
+    std::vector<ParsedEntry> entries;
+    entries.reserve(entryCount);
+    std::size_t off = 36u;
+    bool anyDict = false;
+    for (std::uint32_t i = 0; i < entryCount; ++i) {
+        if (off + 60u > blob.size()) return false;
+        const std::uint32_t sz = readLe32(base, off + 16u);
+        if (sz > blob.size() - (off + 60u)) return false;
+        if (readLe32(base, off + 20u) != 0x564b5043u || readLe32(base, off + 52u) != sz) return false;
+        const bool isDict = std::memcmp(base + off + 8u, "_NVDICT_", 8) == 0;
+        if (isDict) anyDict = true;
+        entries.push_back({off, sz, isDict});
+        off += 60u + sz;
+    }
+    if (off != blob.size() || !anyDict) return false;
+
+    struct ZstdGuards {
+        ZSTD_DCtx* dctx = ZSTD_createDCtx();
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        std::unordered_map<std::uint32_t, ZSTD_DDict*> ddicts;
+        ~ZstdGuards() {
+            for (auto& [id, ddict] : ddicts) {
+                if (ddict != nullptr) ZSTD_freeDDict(ddict);
+            }
+            if (cctx != nullptr) ZSTD_freeCCtx(cctx);
+            if (dctx != nullptr) ZSTD_freeDCtx(dctx);
+        }
+    } zstd;
+    if (zstd.dctx == nullptr || zstd.cctx == nullptr) return false;
+
+    for (const auto& entry : entries) {
+        if (!entry.isDict || entry.sz < 8u) continue;
+        const std::byte* payload = base + entry.off + 60u;
+        if (readLe32(payload, 0) != 0xec30a437u) continue;
+        const std::uint32_t dictId = readLe32(payload, 4);
+        if (!zstd.ddicts.contains(dictId)) {
+            ZSTD_DDict* ddict = ZSTD_createDDict(payload, entry.sz);
+            if (ddict == nullptr) return false;
+            zstd.ddicts.emplace(dictId, ddict);
+        }
+    }
+
+    std::vector<std::byte> out;
+    out.reserve(blob.size());
+    out.insert(out.end(), blob.begin(), blob.begin() + 36);
+    std::uint32_t newCount = 0;
+    std::vector<std::byte> raw;
+    std::vector<std::byte> comp;
+
+    for (const auto& entry : entries) {
+        if (entry.isDict) continue;
+        const std::byte* entryPtr = base + entry.off;
+        const std::byte* payload = entryPtr + 60u;
+        const bool isDictCompressed = entry.sz >= 9u && readLe32(payload, 4) == 0xfd2fb528u && (static_cast<std::uint8_t>(payload[8]) & 0x03u) != 0u;
+        if (isDictCompressed) {
+            const std::uint32_t usz = readLe32(payload, 0);
+            const std::uint32_t dictId = ZSTD_getDictID_fromFrame(payload + 4, entry.sz - 4u);
+            const auto foundDict = zstd.ddicts.find(dictId);
+            if (usz == 0u || foundDict == zstd.ddicts.end()) return false;
+            raw.resize(usz);
+            const std::size_t decSize = ZSTD_decompress_usingDDict(zstd.dctx, raw.data(), usz, payload + 4, entry.sz - 4u, foundDict->second);
+            if (ZSTD_isError(decSize) || decSize != usz) return false;
+            const std::size_t bound = ZSTD_compressBound(usz);
+            comp.resize(bound);
+            const std::size_t compSize = ZSTD_compressCCtx(zstd.cctx, comp.data(), bound, raw.data(), usz, 1);
+            if (ZSTD_isError(compSize)) return false;
+            const std::uint32_t newSz = static_cast<std::uint32_t>(4u + compSize);
+            std::vector<std::byte> newPayload(newSz);
+            writeLe32(newPayload.data(), usz);
+            std::memcpy(newPayload.data() + 4u, comp.data(), compSize);
+            const std::uint64_t newH8 = nvPipelineCacheHash64(newPayload.data(), newSz);
+            out.insert(out.end(), entryPtr, entryPtr + 16);
+            appendLe32(out, newSz);
+            out.insert(out.end(), entryPtr + 20, entryPtr + 44);
+            appendLe64(out, newH8);
+            appendLe32(out, newSz);
+            appendLe32(out, 0u);
+            out.insert(out.end(), newPayload.begin(), newPayload.end());
+        } else {
+            out.insert(out.end(), entryPtr, entryPtr + 60u + entry.sz);
+        }
+        ++newCount;
+    }
+
+    writeLe32(out.data() + 32, newCount);
+    blob.swap(out);
+    return true;
 }
 
 }

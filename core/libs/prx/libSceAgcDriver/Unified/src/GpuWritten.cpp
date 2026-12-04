@@ -70,6 +70,7 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
         sequence = 0;
     }
     pieces.emplace(begin, Piece{last, serial, sequence});
+    hasPieces.store(true, std::memory_order_release);
     heldBytes += end - address;
     ++counts.noted;
     counts.notedBytes += end - address;
@@ -80,13 +81,14 @@ std::uint64_t GpuWritten::TakeNoted(std::uint64_t address, std::uint64_t size, s
     if (size == 0 || sequence == 0) return 0;
     std::lock_guard lock(mutex);
     const auto bytes = carve(address, endOf(address, size), Never, nullptr, sequence);
+    hasPieces.store(!pieces.empty(), std::memory_order_release);
     ++counts.taken;
     counts.takenBytes += bytes;
     return bytes;
 }
 
 std::uint64_t GpuWritten::Pending(std::uint64_t address, std::uint64_t size) const {
-    if (size == 0) return 0;
+    if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return 0;
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
     std::uint64_t serial = 0;
@@ -95,7 +97,7 @@ std::uint64_t GpuWritten::Pending(std::uint64_t address, std::uint64_t size) con
 }
 
 bool GpuWritten::Any(std::uint64_t address, std::uint64_t size) const {
-    if (size == 0) return false;
+    if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return false;
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
     const auto it = firstOverlapping(address);
@@ -104,7 +106,7 @@ bool GpuWritten::Any(std::uint64_t address, std::uint64_t size) const {
 
 std::vector<WrittenRange> GpuWritten::In(std::uint64_t address, std::uint64_t size) const {
     std::vector<WrittenRange> ranges;
-    if (size == 0) return ranges;
+    if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return ranges;
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) ranges.push_back({std::max(it->first, address), std::min(it->second.end, end), it->second.serial});
@@ -116,6 +118,7 @@ std::vector<WrittenRange> GpuWritten::Take(std::uint64_t address, std::uint64_t 
     if (size == 0) return taken;
     std::lock_guard lock(mutex);
     const auto bytes = carve(address, endOf(address, size), completed, &taken);
+    hasPieces.store(!pieces.empty(), std::memory_order_release);
     counts.taken += taken.size();
     counts.takenBytes += bytes;
     return taken;
@@ -125,6 +128,7 @@ std::uint64_t GpuWritten::Discard(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return 0;
     std::lock_guard lock(mutex);
     const auto bytes = carve(address, endOf(address, size), Never, nullptr);
+    hasPieces.store(!pieces.empty(), std::memory_order_release);
     counts.discardedBytes += bytes;
     return bytes;
 }

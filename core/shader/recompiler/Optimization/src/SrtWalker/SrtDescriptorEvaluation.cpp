@@ -84,9 +84,25 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
     cleanRuntime.readMemory = runtime.readSpecializationMemory;
     BasicEvaluator<TNode> cleanEvaluator(program, cleanRuntime);
     BasicEvaluator<TNode> evaluator(program, runtime, cleanFlatSlots, &cleanEvaluator);
-    std::vector<std::uint8_t> active;
-    std::vector<std::uint8_t> pruned;
-    std::vector<std::uint8_t> activeFlat;
+    struct SrtEvalScratch {
+        std::vector<std::uint8_t> active;
+        std::vector<std::uint8_t> pruned;
+        std::vector<std::uint8_t> activeFlat;
+        std::vector<std::uint8_t> visited;
+        std::vector<std::uint32_t> pending;
+        std::vector<std::pair<std::uint32_t, InaccessibleRead>> zeroedSources;
+        std::vector<DescriptorValue> evaluated;
+        std::vector<std::uint32_t> flattened;
+        std::vector<SrtReadPoison> poisoned;
+    };
+    struct SrtEvalScratchTag {};
+    auto& scratch = HostThreadLocal<SrtEvalScratch, SrtEvalScratchTag>();
+    auto& active = scratch.active;
+    auto& pruned = scratch.pruned;
+    auto& activeFlat = scratch.activeFlat;
+    active.clear();
+    pruned.clear();
+    activeFlat.clear();
     if (evaluateFlat) {
         active.assign(program.descriptorSources.size() + program.info.images.size(), 1u);
         activeFlat.assign(program.srtReads.size(), 1u);
@@ -101,8 +117,11 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
             }
             for (const auto slot : block.flatSlots) activeFlat.at(slot) = 0u;
         }
-        std::vector<std::uint8_t> visited(program.controlFlow.size());
-        std::vector<std::uint32_t> pending {0};
+        auto& visited = scratch.visited;
+        auto& pending = scratch.pending;
+        visited.assign(program.controlFlow.size(), 0u);
+        pending.clear();
+        pending.push_back(0u);
         InaccessibleRead conditionRead;
         std::uint32_t conditionNullRoots = 0;
         cleanEvaluator.ReportInaccessibleReads(&conditionRead);
@@ -158,8 +177,10 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
             cleanEvaluator.ReportNullRootReads(&nullRoots);
         }
     }
-    std::vector<std::pair<std::uint32_t, InaccessibleRead>> zeroedSources;
-    std::vector<DescriptorValue> evaluated;
+    auto& zeroedSources = scratch.zeroedSources;
+    auto& evaluated = scratch.evaluated;
+    zeroedSources.clear();
+    evaluated.clear();
     evaluated.reserve(sources.size());
     for (const auto sourceIndex : sources) {
         const auto* source = Source(program, sourceIndex);
@@ -200,10 +221,12 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
         }
         evaluated.push_back(value);
     }
-    std::vector<std::uint32_t> flattened;
-    std::vector<SrtReadPoison> poisoned;
+    auto& flattened = scratch.flattened;
+    auto& poisoned = scratch.poisoned;
+    flattened.clear();
+    poisoned.clear();
     if (evaluateFlat) {
-        flattened.resize(program.srtReads.size());
+        flattened.assign(program.srtReads.size(), 0u);
         for (std::uint32_t slot = 0; slot < program.srtReads.size(); ++slot) {
             const auto& read = program.srtReads[slot];
             if (read.flatOffset < activeFlat.size() && activeFlat[read.flatOffset] == 0u) continue;
@@ -240,13 +263,13 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
             }
         }
     }
-    results = std::move(evaluated);
-    activeSources = std::move(active);
+    results.assign(evaluated.begin(), evaluated.end());
+    activeSources.assign(active.begin(), active.end());
     if (evaluateFlat) {
-        flat = std::move(flattened);
+        flat.assign(flattened.begin(), flattened.end());
     }
     if (poison != nullptr) {
-        *poison = std::move(poisoned);
+        poison->assign(poisoned.begin(), poisoned.end());
     }
     if (nullRootReads != nullptr) {
         if (debug && nullRoots != 0u) std::fprintf(stderr, "[srt] %u reads through a null user-data pointer: zero words\n", nullRoots);

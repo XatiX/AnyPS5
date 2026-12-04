@@ -232,6 +232,15 @@ void testOwnedPagesLandOnFault() {
     Expect(core.Counts().ownedUnviewedBytes == unviewedBefore.ownedUnviewedBytes + PageBytes && core.Counts().gpuOnlyBytes == unviewedBefore.gpuOnlyBytes, "such a write is not counted as lost");
     fake.split.store(0);
 
+    static_cast<void>(core.NoteGpuWrite(base + 2 * PageBytes, PageBytes, 15));
+    fake.completed.store(15);
+    std::vector<std::byte> aheadPiece(PageBytes, std::byte{0x9d});
+    const auto due = core.TakeLandAheadPages();
+    Expect(std::ranges::find(due, base + 2 * PageBytes) != due.end(), "hot GpuOwned page is scheduled for batched land-ahead");
+    const std::array aheadPieces{MemoryCore::MirrorPiece{base + 2 * PageBytes, aheadPiece}};
+    core.ApplyLandAhead(due, aheadPieces);
+    Expect(fake.shadow[2 * PageBytes + 7] == std::byte{0x9d} && core.Pages().StateOf(base + 2 * PageBytes) == PageState::CpuClean && !core.Written().Any(base + 2 * PageBytes, PageBytes), "batched ApplyLandAhead lands the hot page from the mirror piece");
+
     RemoveVectoredExceptionHandler(handler);
     core.SetHost(nullptr);
     core.Uninstall();

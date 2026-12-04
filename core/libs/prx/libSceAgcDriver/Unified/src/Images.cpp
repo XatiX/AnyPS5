@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -221,8 +222,8 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     std::unique_lock lock(mutex);
     counts.lookups++;
     const auto found = surfaces.find(key);
-    std::erase_if(newer, [](const std::shared_ptr<Surface>& surface) { return !surface->gpuNewer || surface->retired; });
     if (!newer.empty() && (found == surfaces.end() || !found->second->gpuNewer)) {
+        std::erase_if(newer, [](const std::shared_ptr<Surface>& surface) { return !surface->gpuNewer || surface->retired; });
         for (auto& other : newer) {
             const auto& otherKey = other->key;
             if (otherKey == key || !SameBacking(otherKey, key)) continue;
@@ -258,6 +259,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
             if (watchesLife()) watchLife("lookup refills from memory", *surface, changeOf(*surface));
             surface->state = State::Stale;
             work.push_back(surface);
+            hasWork.store(true, std::memory_order_release);
             counts.stale++;
         }
         if (surface->state == State::Ready) counts.ready++;
@@ -284,10 +286,12 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     indexSurface(surface);
     heldBytes += key.bytes;
     work.push_back(surface);
+    hasWork.store(true, std::memory_order_release);
     watchLife("created for a lookup", *surface);
     counts.created++;
     counts.pending++;
     if (budget != 0u && heldBytes > budget) evict();
+    if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return Found{surface, false};
 }
 
@@ -318,10 +322,24 @@ void SurfaceTable::evict() {
     }
 }
 
+void SurfaceTable::reclaimLocked(std::uint64_t bytes) {
+    std::uint64_t reclaimed = 0;
+    for (auto it = parked.begin(); it != parked.end() && reclaimed < bytes;) {
+        if (it->second.use_count() == 1) {
+            reclaimed += it->first.bytes;
+            parkedBytes -= it->first.bytes;
+            it = parked.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeWork() {
     std::lock_guard lock(mutex);
     std::vector<std::shared_ptr<Surface>> taken;
     taken.swap(work);
+    hasWork.store(false, std::memory_order_release);
     std::erase_if(taken, [](const std::shared_ptr<Surface>& surface) { return surface->retired || surface->gpuNewer; });
     return taken;
 }
@@ -366,15 +384,17 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
     };
     static const bool revivesShared = std::getenv("APS5_RECODE_PARKED_REVIVE_SHARED") != nullptr;
     const auto free = [&](const auto& device) { return revivesShared || device.use_count() == 1; };
+    const bool across = revivesAcrossAddresses();
+    auto shapeMatch = parked.end();
     for (auto it = parked.begin(); it != parked.end(); ++it) {
-        if (it->first == key && free(it->second) && it->second->Matches(resource)) return take(it);
+        if (!free(it->second)) continue;
+        if (it->first == key && it->second->Matches(resource)) return take(it);
+        if (across && shapeMatch == parked.end() && sameShape(it->first, key) && it->second->MatchesShape(resource)) shapeMatch = it;
     }
-    if (!revivesAcrossAddresses()) return nullptr;
-    for (auto it = parked.begin(); it != parked.end(); ++it) {
-        if (!sameShape(it->first, key) || !free(it->second) || !it->second->MatchesShape(resource)) continue;
-        it->second->Rebase(resource);
+    if (shapeMatch != parked.end()) {
+        shapeMatch->second->Rebase(resource);
         counts.revivedElsewhere++;
-        return take(it);
+        return take(shapeMatch);
     }
     return nullptr;
 }
@@ -461,6 +481,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     watchLife("created", *surface);
     counts.created++;
     if (budget != 0u && heldBytes > budget) evict();
+    if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return surface;
 }
 
@@ -480,7 +501,9 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
         surface.mirrorStale = true;
         std::lock_guard staleLock(staleMutex);
         stale[surface.key.address] = found->second;
+        staleFlatDirty = true;
         staleSpan = std::max(staleSpan, surface.key.bytes);
+        staleCount.store(stale.size(), std::memory_order_release);
     }
 }
 
@@ -500,17 +523,69 @@ void SurfaceTable::dropStale(Surface& surface) {
     if (!surface.mirrorStale) return;
     surface.mirrorStale = false;
     std::lock_guard staleLock(staleMutex);
-    if (const auto found = stale.find(surface.key.address); found != stale.end() && found->second.get() == &surface) stale.erase(found);
+    if (const auto found = stale.find(surface.key.address); found != stale.end() && found->second.get() == &surface) {
+        stale.erase(found);
+        staleFlatDirty = true;
+    }
+    staleCount.store(stale.size(), std::memory_order_release);
 }
 
 std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlapping(std::uint64_t address, std::uint64_t bytes) const {
     std::vector<std::shared_ptr<Surface>> found;
+    if (staleCount.load(std::memory_order_acquire) == 0u || bytes == 0u) return found;
     std::lock_guard staleLock(staleMutex);
-    if (stale.empty() || bytes == 0u) return found;
+    if (stale.empty()) return found;
     const auto end = address + bytes;
     for (auto at = stale.lower_bound(address > staleSpan ? address - staleSpan : 0u); at != stale.end() && at->first < end; ++at) {
         const auto& surface = at->second;
         if (surface->key.address + surface->key.bytes > address) found.push_back(surface);
+    }
+    return found;
+}
+
+std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    std::vector<std::shared_ptr<Surface>> found;
+    if (staleCount.load(std::memory_order_acquire) == 0u || ranges.empty()) return found;
+    std::lock_guard staleLock(staleMutex);
+    if (staleFlatDirty) {
+        staleFlat.clear();
+        staleFlat.reserve(stale.size());
+        for (const auto& [addr, surface] : stale) {
+            staleFlat.push_back({addr, surface->key.address + surface->key.bytes, surface});
+        }
+        staleFlatDirty = false;
+    }
+    if (staleFlat.empty()) return found;
+    const std::uint64_t staleMin = staleFlat.front().begin;
+    const std::uint64_t staleLast = staleFlat.back().begin;
+    const std::uint64_t staleMaxEnd = staleLast <= std::numeric_limits<std::uint64_t>::max() - staleSpan ? staleLast + staleSpan : std::numeric_limits<std::uint64_t>::max();
+    const bool smallFlat = staleFlat.size() <= 32u;
+    for (const auto& [address, bytes] : ranges) {
+        if (bytes == 0u) continue;
+        const auto end = address <= std::numeric_limits<std::uint64_t>::max() - bytes ? address + bytes : std::numeric_limits<std::uint64_t>::max();
+        if (end <= staleMin || address >= staleMaxEnd) continue;
+        auto it = staleFlat.begin();
+        if (!smallFlat) {
+            const auto bound = address > staleSpan ? address - staleSpan : 0u;
+            it = std::lower_bound(staleFlat.begin(), staleFlat.end(), bound, [](const StaleSpan& span, std::uint64_t value) { return span.begin < value; });
+        }
+        for (; it != staleFlat.end() && it->begin < end; ++it) {
+            if (it->end > address && std::ranges::none_of(found, [&](const auto& held) { return held.get() == it->surface.get(); })) found.push_back(it->surface);
+        }
+    }
+    return found;
+}
+
+std::vector<std::shared_ptr<Surface>> SurfaceTable::GpuNewerOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    std::vector<std::shared_ptr<Surface>> found;
+    if (ranges.empty()) return found;
+    std::lock_guard lock(mutex);
+    for (const auto& [address, bytes] : ranges) {
+        if (bytes == 0u) continue;
+        visitOverlapping(address, bytes, [&](const std::shared_ptr<Surface>& surface) {
+            if (surface->seeded && !surface->retired && surface->gpuNewer && std::ranges::find(found, surface) == found.end()) found.push_back(surface);
+            return false;
+        });
     }
     return found;
 }
@@ -679,7 +754,7 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
                 parkedBytes -= parked.front().first.bytes;
                 parked.pop_front();
             }
-        } else {
+        } else if (parked.size() > ParkedRecords || parkedBytes > ParkedBytes) {
             std::uint64_t freeBytes = 0;
             std::size_t freeRecords = 0;
             for (const auto& [key, device] : parked) {
@@ -709,7 +784,7 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
         heldBytes -= surface->key.bytes;
         surfaces.erase(found);
     }
-    std::erase_if(newer, [&](const std::shared_ptr<Surface>& other) { return other == surface; });
+    if (!newer.empty()) std::erase_if(newer, [&](const std::shared_ptr<Surface>& other) { return other == surface; });
     counts.retired++;
 }
 
@@ -717,7 +792,10 @@ std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surf
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->seeded) return surface;
     surface->seeded = true;
-    if (surface->state == State::Pending && !surface->gpuNewer) work.push_back(surface);
+    if (surface->state == State::Pending && !surface->gpuNewer) {
+        work.push_back(surface);
+        hasWork.store(true, std::memory_order_release);
+    }
     return surface;
 }
 
@@ -731,6 +809,7 @@ std::string SurfaceTable::OwnersLine() const {
 void SurfaceTable::Requeue(const std::shared_ptr<Surface>& surface) {
     std::lock_guard lock(mutex);
     work.push_back(surface);
+    hasWork.store(true, std::memory_order_release);
 }
 
 TableCounts SurfaceTable::TakeCounts() {

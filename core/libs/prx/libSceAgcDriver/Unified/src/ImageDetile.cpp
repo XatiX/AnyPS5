@@ -80,9 +80,11 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         }
         commands = recorder.Commands();
         timing = recorder.BeginGpuTiming(DetileTimingKey);
-        std::vector<std::shared_ptr<void>> kept;
-        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
-            for (auto& object : kept) recorder.Keep(std::move(object));
+        if (RouteMemory::UploadsPending()) {
+            std::vector<std::shared_ptr<void>> kept;
+            if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+                for (auto& object : kept) recorder.Keep(std::move(object));
+            }
         }
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     } catch (const std::exception& error) {
@@ -258,9 +260,11 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
     }
     const auto commands = recorder.Commands();
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
-    std::vector<std::shared_ptr<void>> kept;
-    if (RouteMemory::RecordUploads(commands, kept) != 0u) {
-        for (auto& object : kept) recorder.Keep(std::move(object));
+    if (RouteMemory::UploadsPending()) {
+        std::vector<std::shared_ptr<void>> kept;
+        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+            for (auto& object : kept) recorder.Keep(std::move(object));
+        }
     }
     imageBarrier(context, commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
@@ -358,9 +362,11 @@ VkCommandBuffer SurfaceDetiler::depthCommands(Graphics::Recorder& recorder) {
         batch = serial;
     }
     const auto commands = recorder.Commands();
-    std::vector<std::shared_ptr<void>> kept;
-    if (RouteMemory::RecordUploads(commands, kept) != 0u) {
-        for (auto& object : kept) recorder.Keep(std::move(object));
+    if (RouteMemory::UploadsPending()) {
+        std::vector<std::shared_ptr<void>> kept;
+        if (RouteMemory::RecordUploads(commands, kept) != 0u) {
+            for (auto& object : kept) recorder.Keep(std::move(object));
+        }
     }
     return commands;
 }

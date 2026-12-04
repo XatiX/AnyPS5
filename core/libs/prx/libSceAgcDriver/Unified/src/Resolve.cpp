@@ -353,6 +353,21 @@ void waitCapturedWriters(std::uint32_t queue) {
     }
 }
 
+bool parallelResolveEnabled() {
+    static const bool on = std::getenv("APS5_RECODE_NO_PARALLEL_RESOLVE") == nullptr;
+    return on;
+}
+
+bool hasPendingWriters(std::uint32_t queue) {
+    if (!tracksWriters()) return false;
+    auto& all = pendingWriters();
+    std::lock_guard lock(all.mutex);
+    for (const auto& writer : all.writers) {
+        if (writer.queue == queue && !Loop::Passed(writer.queue, writer.submission, writer.packetOffset)) return true;
+    }
+    return false;
+}
+
 struct CatchUp {
     std::mutex mutex;
     std::map<std::uint32_t, std::pair<std::uint64_t, std::uint32_t>> lastPushed;
@@ -408,10 +423,79 @@ void awaitOwnRecord(std::uint32_t queue) {
     if (state.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-resolve-after-record] queue 0x%x waited 2 s for submission %llu offset %u to be recorded\n", queue, static_cast<unsigned long long>(last.first), last.second);
 }
 
+struct BuiltDrawJob {
+    Operation operation;
+    QueueState queueState;
+    const DriverDetail::Submission* submission = nullptr;
+    Loop::Item item;
+    const Graphics::Context* context = nullptr;
+    ShaderRecompiler::SpirvTarget target;
+    bool fixedSlots = false;
+    TemplateTable* templates = nullptr;
+    bool verify = false;
+    ProgramSet programs;
+    std::string reason;
+    bool built = false;
+    std::uint64_t buildNanoseconds = 0;
+    std::atomic<bool> done{false};
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
+};
+
+class ProgramBuilderPool {
+public:
+    static constexpr std::size_t Workers = 4;
+
+    void Submit(std::shared_ptr<BuiltDrawJob> job) {
+        std::lock_guard lock(mutex);
+        if (!started) {
+            started = true;
+            for (std::size_t i = 0; i < Workers; ++i) std::thread([this] { worker(); }).detach();
+        }
+        queue.push_back(std::move(job));
+        cv.notify_one();
+    }
+
+private:
+    void worker() {
+        for (;;) {
+            std::shared_ptr<BuiltDrawJob> job;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return !queue.empty(); });
+                job = std::move(queue.front());
+                queue.pop_front();
+            }
+            const auto startedAt = std::chrono::steady_clock::now();
+            resolvingQueue = job->operation.queue;
+            try {
+                const ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
+                job->built = BuildPrograms(inputs, job->operation.draw, job->programs, job->reason);
+            } catch (const std::exception& error) {
+                job->built = false;
+                job->reason = error.what();
+            }
+            resolvingQueue = ~0u;
+            job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
+            {
+                std::lock_guard doneLock(job->doneMutex);
+                job->done.store(true, std::memory_order_release);
+            }
+            job->doneCv.notify_all();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<BuiltDrawJob>> queue;
+    bool started = false;
+};
+
 class Resolver {
 public:
     void Attach(const std::shared_ptr<VulkanDevice>& device) {
         if (device == nullptr || device.get() == attachedDevice.load(std::memory_order_acquire)) return;
+        drainAllQueues();
         std::lock_guard lock(mutex);
         if (device.get() == attached.get()) return;
         if (attached != nullptr && surfaces != nullptr) {
@@ -431,9 +515,12 @@ public:
         fixedSlots = device->GraphicsPipelineLibraries();
         published.store(nullptr, std::memory_order_release);
         mirror.reset();
+        fastTables.fill({});
+        fastLayouts.fill({});
         heap.reset();
         table.reset();
         memo.reset();
+        hasRefill.store(false, std::memory_order_release);
         refill.reset();
         try {
             if (!Heap::VulkanHeapDevice::Supported(*context)) {
@@ -452,11 +539,15 @@ public:
                 targetViews = std::make_unique<Images::TargetViews>(*context);
                 publishedSurfaces.store(surfaces.get(), std::memory_order_release);
             }
+            hasRefill.store(true, std::memory_order_release);
             published.store(heap.get(), std::memory_order_release);
             std::fprintf(stderr, "[recode-resolve] descriptor heap: %u sampled, %u storage, %u sampler slots\n", heap->SampledSlotCount(), heap->StorageSlotCount(), heap->SamplerSlotCount());
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[recode-resolve] descriptor heap unavailable: %s\n", error.what());
+            hasRefill.store(false, std::memory_order_release);
             mirror.reset();
+        fastTables.fill({});
+        fastLayouts.fill({});
             heap.reset();
             table.reset();
             memo.reset();
@@ -503,6 +594,7 @@ public:
     void Consume(const Operation& operation, const ResolveInput& state) {
         if (IsDispatch(operation.kind)) {
             if (!routesQueue(operation.queue)) return;
+            drainQueue(operation.queue);
             std::shared_ptr<const ResolvedDraw> dispatch;
             std::shared_ptr<VulkanDevice> device;
             const Graphics::Context* bound = nullptr;
@@ -527,12 +619,39 @@ public:
             return;
         }
         if (!IsDraw(operation.kind)) {
+            drainQueue(operation.queue);
             if (Loop::OwnsLoop()) {
                 Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
                 notePushed(operation);
             }
             return;
         }
+        if (operation.resolved && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
+            if (hasPendingWriters(operation.queue)) {
+                drainQueue(operation.queue);
+                waitCapturedWriters(operation.queue);
+            }
+            awaitOwnRecord(operation.queue);
+            auto job = std::make_shared<BuiltDrawJob>();
+            job->operation = operation;
+            job->queueState = state.Live();
+            job->submission = state.CurrentSubmission();
+            job->item = loopItem(operation, nullptr, state);
+            job->context = context.get();
+            job->target = target;
+            job->fixedSlots = fixedSlots;
+            job->templates = &templates;
+            job->verify = verifyTemplates();
+            {
+                std::lock_guard pendingLock(pendingMutex);
+                pendingBuilds[operation.queue].push_back(job);
+            }
+            builderPool.Submit(job);
+            drainQueue(operation.queue, 8u, false);
+            drainQueue(operation.queue, 0u, true);
+            return;
+        }
+        drainQueue(operation.queue);
         std::shared_ptr<const ResolvedDraw> draw;
         if (operation.resolved) {
             awaitOwnRecord(operation.queue);
@@ -576,22 +695,42 @@ public:
     const Heap::VulkanHeapDevice* Device() const { return published.load(std::memory_order_acquire); }
     Images::SurfaceTable* SurfaceTableOf() const { return publishedSurfaces.load(std::memory_order_acquire); }
 
+    struct DecodedSpanEntry {
+        std::array<std::uint32_t, 8> words{};
+        Heap::Span span{};
+        bool valid = false;
+    };
+
+    static std::optional<Heap::Span> decodedSpanCached(const std::array<std::uint32_t, 8>& words) {
+        thread_local std::array<DecodedSpanEntry, 512> cache{};
+        std::uint64_t h = 0xcbf29ce484222325ull;
+        for (const auto w : words) h = (h ^ w) * 0x100000001b3ull;
+        auto& entry = cache[(h ^ (h >> 32u)) & (cache.size() - 1u)];
+        if (entry.valid && entry.words == words) return entry.span;
+        try {
+            const auto resource = Graphics::DecodeTextureResource(words);
+            const Heap::Span span{resource.baseAddress, Graphics::SurfaceGuestBytes(resource)};
+            entry = {words, span, true};
+            return span;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
     std::optional<Heap::Span> storageWrittenRead(const Heap::SlotRequest& request) {
         if ((request.flags & Heap::RequestFlag::Storage) != 0u) return std::nullopt;
+        if (surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll()) return decodedSpanCached(request.words);
         {
             std::lock_guard lock(storageWrittenMutex);
             if (storageWritten.empty()) return std::nullopt;
         }
-        try {
-            const auto resource = Graphics::DecodeTextureResource(request.words);
-            const auto bytes = Graphics::SurfaceGuestBytes(resource);
-            const auto begin = resource.baseAddress;
-            const auto end = begin + bytes;
-            std::lock_guard lock(storageWrittenMutex);
-            for (const auto& [writtenBegin, writtenEnd] : storageWritten) {
-                if (begin < writtenEnd && writtenBegin < end) return Heap::Span{begin, bytes};
-            }
-        } catch (const std::exception&) {
+        const auto span = decodedSpanCached(request.words);
+        if (!span.has_value()) return std::nullopt;
+        const auto begin = span->address;
+        const auto end = begin + span->bytes;
+        std::lock_guard lock(storageWrittenMutex);
+        for (const auto& [writtenBegin, writtenEnd] : storageWritten) {
+            if (begin < writtenEnd && writtenBegin < end) return span;
         }
         return std::nullopt;
     }
@@ -677,6 +816,94 @@ private:
     std::uint64_t storageRecords = 0;
     std::uint64_t storageRecordRefusals = 0;
     std::map<std::string, std::uint64_t> recordRefusalReasons;
+
+    std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job) {
+        totals.draws++;
+        if (refill == nullptr) {
+            totals.noDevice++;
+            noteRefusal("no device");
+            return nullptr;
+        }
+        for (std::size_t phase = 0; phase < PhaseCount; ++phase) totals.phases[phase] += job.programs.nanoseconds[phase];
+        if (job.programs.templateMismatches != 0) {
+            totals.templateMismatches += job.programs.templateMismatches;
+            totals.templateMismatch = job.programs.templateMismatch;
+        }
+        totals.programNanoseconds += job.buildNanoseconds;
+        if (!job.built) {
+            std::vector<GuestUse> targets;
+            TargetUses(job.queueState, targets);
+            noteTargetWrites(targets);
+            refuse(totals, job.reason);
+            return nullptr;
+        }
+        const auto slotsStarted = std::chrono::steady_clock::now();
+        if (!firstBuilt) {
+            firstBuilt = true;
+            std::fprintf(stderr, "[recode-resolve] first program set: %zu stages\n", job.programs.stages.size());
+        }
+        ResolvedDraw draw{job.operation, {}, {}, true};
+        const auto& facts = job.operation.draw;
+        if (facts.indexed && facts.indexAddress != 0u) draw.uses.push_back({facts.indexAddress, static_cast<std::uint64_t>(facts.indexCount) * facts.indexSize, false});
+        if (facts.indirect) {
+            totals.indirect++;
+            if (facts.indirectAddress != 0u && facts.indirectBytes != 0u) draw.uses.push_back({facts.indirectAddress, facts.indirectBytes, false});
+            else draw.complete = false;
+            if (facts.countAddress != 0u) draw.uses.push_back({facts.countAddress, sizeof(std::uint32_t), false});
+        }
+        draw.decodeReads = job.programs.decodeReads;
+        for (const auto& [address, size] : draw.decodeReads) {
+            if (address != 0u && size != 0u) draw.uses.push_back({address, size, false});
+        }
+        const auto beforeTargets = draw.uses.size();
+        TargetUses(job.programs.decode.state, draw.uses);
+        noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(beforeTargets));
+        totals.targetUses += draw.uses.size() - beforeTargets;
+        draw.targetBegin = beforeTargets;
+        draw.targetEnd = draw.uses.size();
+        draw.state = std::make_shared<const Graphics::State>(job.programs.decode.state);
+        return resolveStages(totals, std::move(draw), job.programs, beforeTargets, slotsStarted);
+    }
+
+    void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false) {
+        for (;;) {
+            std::shared_ptr<BuiltDrawJob> job;
+            {
+                std::lock_guard pendingLock(pendingMutex);
+                auto found = pendingBuilds.find(queue);
+                if (found == pendingBuilds.end() || found->second.size() <= keepLimit) break;
+                if (onlyReady && !found->second.front()->done.load(std::memory_order_acquire)) break;
+                job = std::move(found->second.front());
+                found->second.pop_front();
+            }
+            const auto wallStarted = std::chrono::steady_clock::now();
+            if (!job->done.load(std::memory_order_acquire)) {
+                std::unique_lock doneLock(job->doneMutex);
+                job->doneCv.wait(doneLock, [&] { return job->done.load(std::memory_order_acquire); });
+            }
+            StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 1u);
+            std::shared_ptr<const ResolvedDraw> draw;
+            {
+                std::lock_guard lock(mutex);
+                draw = finishBuiltDraw(*job);
+            }
+            noteWriters(job->operation, draw.get());
+            job->item.resolved = std::move(draw);
+            Loop::QueueFor(queue).Push(std::move(job->item));
+            notePushed(job->operation);
+        }
+    }
+
+    void drainAllQueues() {
+        std::vector<std::uint32_t> queues;
+        {
+            std::lock_guard pendingLock(pendingMutex);
+            for (const auto& [queue, list] : pendingBuilds) {
+                if (!list.empty()) queues.push_back(queue);
+            }
+        }
+        for (const auto queue : queues) drainQueue(queue);
+    }
 
     std::shared_ptr<const ResolvedDraw> resolve(const Operation& operation, const ResolveInput& state) {
         totals.draws++;
@@ -782,8 +1009,10 @@ private:
         std::string reason;
         const auto beforeBuffers = draw.uses.size();
         const auto placeholdersBefore = refill->Counts().placeholders;
-        std::vector<Heap::ImageUse> imageUses;
-        std::vector<Heap::ImageUse> tableUses;
+        auto& imageUses = imageUsesScratch;
+        auto& tableUses = tableUsesScratch;
+        imageUses.clear();
+        tableUses.clear();
         std::uint64_t tablePlaceholdersHere = 0;
         for (auto& stage : programs.stages) {
             const Downgrades::ProgramScope programScope(stage.codeAddress);
@@ -791,7 +1020,8 @@ private:
             bufferUses(*stage.variant, stage.capture->snapshot, draw.uses);
             counts.bufferNanoseconds += elapsed(partStarted);
             partStarted = std::chrono::steady_clock::now();
-            std::vector<Heap::SlotRequest> requests;
+            auto& requests = requestsScratch;
+            requests.clear();
             if (stage.result->directHeap) {
                 Heap::SlotStatistics statistics;
                 const ShaderRecompiler::ResourceSnapshot* snapshot = &stage.capture->snapshot;
@@ -856,14 +1086,24 @@ private:
                 std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
                 partStarted = std::chrono::steady_clock::now();
                 const auto resolutionsBefore = ShaderRecompiler::ResourceMaterializer::TableReuse().resolutions;
-                try {
-                    const auto& info = resolved.program.variant->info.info;
-                    const auto& snapshot = resolved.program.capture->snapshot;
-                    const auto memoKey = resolved.program.variant->artifact.variantId;
-                    const auto resolveShared = [&] { return ShaderRecompiler::ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey); };
-                    tables = memoizesTables() && memoKey != 0u && !snapshot.tables.tables.empty() ? resolutions.Find(info, snapshot, memoKey, resolveShared) : resolveShared();
-                } catch (const std::exception& error) {
-                    reason = std::string("image tables: ") + error.what();
+                const auto* capturePtr = resolved.program.capture.get();
+                const void* variantPtr = resolved.program.variant.get();
+                const auto memoKey = resolved.program.variant->artifact.variantId;
+                const bool useFastTable = memoizesTables() && memoKey != 0u;
+                const std::size_t fastTableSlot = ((reinterpret_cast<std::uintptr_t>(capturePtr) >> 6u) ^ memoKey) & (fastTables.size() - 1u);
+                auto& fastTable = fastTables[fastTableSlot];
+                if (useFastTable && fastTable.tables != nullptr && fastTable.capturePtr == capturePtr && fastTable.variantPtr == variantPtr && fastTable.memoKey == memoKey && !fastTable.capture.expired()) {
+                    tables = fastTable.tables;
+                } else {
+                    try {
+                        const auto& info = resolved.program.variant->info.info;
+                        const auto& snapshot = resolved.program.capture->snapshot;
+                        const auto resolveShared = [&] { return ShaderRecompiler::ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey); };
+                        tables = useFastTable && !snapshot.tables.tables.empty() ? resolutions.Find(info, snapshot, memoKey, resolveShared) : resolveShared();
+                        if (tables != nullptr && useFastTable) fastTable = {resolved.program.capture, capturePtr, variantPtr, memoKey, tables};
+                    } catch (const std::exception& error) {
+                        reason = std::string("image tables: ") + error.what();
+                    }
                 }
                 const auto tableSpent = elapsed(partStarted);
                 counts.tableNanoseconds += tableSpent;
@@ -892,24 +1132,75 @@ private:
         }
         const auto layoutStarted = std::chrono::steady_clock::now();
         draw.imageBegin = draw.uses.size();
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+        auto& held = heldScratch;
+        held.clear();
         for (auto index = beforeTargets; index < beforeBuffers; ++index) held.emplace_back(draw.uses[index].address, draw.uses[index].address + draw.uses[index].size);
+        draw.uses.reserve(draw.uses.size() + tableUses.size() + imageUses.size());
         for (const auto& use : tableUses) {
-            const auto pieces = Tables::Outside({use.memory.address, use.memory.address + use.memory.bytes}, held);
-            if (pieces.size() != 1u || pieces.front().second - pieces.front().first != use.memory.bytes) counts.tableTargetHolds++;
-            for (const auto& [begin, end] : pieces) {
-                draw.uses.push_back({begin, end - begin, use.write});
+            const auto useBegin = use.memory.address;
+            const auto useEnd = useBegin + use.memory.bytes;
+            bool overlapsHeld = false;
+            for (const auto& [hBegin, hEnd] : held) {
+                if (useBegin < hEnd && hBegin < useEnd) {
+                    overlapsHeld = true;
+                    break;
+                }
+            }
+            if (!overlapsHeld) {
+                draw.uses.push_back({useBegin, use.memory.bytes, use.write});
                 counts.tableUses++;
+            } else {
+                const auto pieces = Tables::Outside({useBegin, useEnd}, held);
+                if (pieces.size() != 1u || pieces.front().second - pieces.front().first != use.memory.bytes) counts.tableTargetHolds++;
+                for (const auto& [begin, end] : pieces) {
+                    draw.uses.push_back({begin, end - begin, use.write});
+                    counts.tableUses++;
+                }
             }
         }
         counts.tablePlaceholders += tablePlaceholdersHere;
-        std::vector<Bindings::StageInput> inputsOfLayout;
-        inputsOfLayout.reserve(draw.stages.size());
-        for (const auto& stage : draw.stages) inputsOfLayout.push_back({stage.program.stage, stage.program.result.get()});
-        if (!Bindings::Describe(inputsOfLayout, draw.layout, reason)) {
-            refuse(counts, reason);
-            noteSlots(counts, slotsStarted);
-            return nullptr;
+        if (draw.stages.size() <= 4u) {
+            std::size_t layoutHash = draw.stages.size();
+            for (const auto& stage : draw.stages) {
+                layoutHash = layoutHash * 1315423911u ^ static_cast<std::size_t>(stage.program.stage) ^ (reinterpret_cast<std::uintptr_t>(stage.program.result.get()) >> 5u);
+            }
+            auto& fastLayout = fastLayouts[layoutHash & (fastLayouts.size() - 1u)];
+            bool fastHit = fastLayout.count == draw.stages.size();
+            if (fastHit) {
+                for (std::size_t i = 0; i < fastLayout.count; ++i) {
+                    if (fastLayout.stages[i] != draw.stages[i].program.stage || fastLayout.results[i] != draw.stages[i].program.result.get() || fastLayout.owners[i].expired()) {
+                        fastHit = false;
+                        break;
+                    }
+                }
+            }
+            if (fastHit) {
+                draw.layout = fastLayout.layout;
+            } else {
+                std::array<Bindings::StageInput, 4> inputsStorage{};
+                for (std::size_t i = 0; i < draw.stages.size(); ++i) inputsStorage[i] = {draw.stages[i].program.stage, draw.stages[i].program.result.get()};
+                if (!Bindings::Describe(std::span<const Bindings::StageInput>(inputsStorage.data(), draw.stages.size()), draw.layout, reason)) {
+                    refuse(counts, reason);
+                    noteSlots(counts, slotsStarted);
+                    return nullptr;
+                }
+                fastLayout.count = static_cast<std::uint32_t>(draw.stages.size());
+                for (std::size_t i = 0; i < draw.stages.size(); ++i) {
+                    fastLayout.stages[i] = draw.stages[i].program.stage;
+                    fastLayout.results[i] = draw.stages[i].program.result.get();
+                    fastLayout.owners[i] = draw.stages[i].program.result;
+                }
+                fastLayout.layout = draw.layout;
+            }
+        } else {
+            std::vector<Bindings::StageInput> inputsOfLayout;
+            inputsOfLayout.reserve(draw.stages.size());
+            for (const auto& stage : draw.stages) inputsOfLayout.push_back({stage.program.stage, stage.program.result.get()});
+            if (!Bindings::Describe(inputsOfLayout, draw.layout, reason)) {
+                refuse(counts, reason);
+                noteSlots(counts, slotsStarted);
+                return nullptr;
+            }
         }
         Bindings::CountSources(draw.layout, counts.sources);
         counts.bufferUses += draw.uses.size() - beforeBuffers;
@@ -1105,6 +1396,12 @@ private:
     }
 
     std::optional<Heap::ResolvedImage> deferredImage(const Heap::SlotRequest& request) {
+        if (const auto span = decodedSpanCached(request.words)) {
+            Heap::ResolvedImage deferred;
+            deferred.memory = *span;
+            deferred.deferred = true;
+            return deferred;
+        }
         try {
             const auto resource = Graphics::DecodeTextureResource(request.words);
             Heap::ResolvedImage deferred;
@@ -1119,6 +1416,7 @@ private:
 
     bool ownedByRecord(const Heap::SlotRequest& request) const {
         if (!Images::OwnersEnabled()) return false;
+        if (SampledRecordsAll()) return decodedSpanCached(request.words).has_value();
         try {
             const auto resource = Graphics::DecodeTextureResource(request.words);
             return surfaces->Holds(resource.baseAddress, Graphics::SurfaceGuestBytes(resource)) || SampledRecordFor(resource.baseAddress, Graphics::SurfaceGuestBytes(resource));
@@ -1238,8 +1536,32 @@ private:
     std::unique_ptr<Heap::SlotTable> table;
     std::unique_ptr<Heap::Memo> memo;
     std::unique_ptr<Heap::Refill> refill;
+    std::atomic<bool> hasRefill{false};
+    std::mutex pendingMutex;
+    std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
+    ProgramBuilderPool builderPool;
     std::unique_ptr<Tables::TableMirror> mirror;
     Tables::TableResolutions resolutions{Tables::ResolutionBytes, std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr};
+    struct FastTableEntry {
+        std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
+        const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;
+        const void* variantPtr = nullptr;
+        std::uint64_t memoKey = 0;
+        std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
+    };
+    std::array<FastTableEntry, 256> fastTables{};
+    struct FastLayoutEntry {
+        std::uint32_t count = 0;
+        std::array<decltype(StageProgram::stage), 4> stages{};
+        std::array<const ShaderRecompiler::RecompileResult*, 4> results{};
+        std::array<std::weak_ptr<const ShaderRecompiler::RecompileResult>, 4> owners{};
+        Bindings::Layout layout;
+    };
+    std::array<FastLayoutEntry, 256> fastLayouts{};
+    std::vector<Heap::ImageUse> imageUsesScratch;
+    std::vector<Heap::ImageUse> tableUsesScratch;
+    std::vector<Heap::SlotRequest> requestsScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> heldScratch;
     TemplateTable templates{templateBudget()};
     PacketTable<ResolvedDraw> handoff;
     PacketTable<ResolvedDraw> dispatchHandoff;

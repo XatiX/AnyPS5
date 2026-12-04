@@ -109,8 +109,8 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     if (target.dcc != 0u) spans.erase({target.dcc, color.address * 2u});
     if (target.cmask != 0u) spans.erase({target.cmask, color.address * 2u + 1u});
     const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
-    if (target.bytes != color.bytes || target.dcc != color.dccAddress) target.dccPending = false;
-    if (target.bytes != color.bytes || target.cmask != cmask) target.cmaskPending = false;
+    if (target.bytes != color.bytes || target.dcc != color.dccAddress) setPending(color.address, target, false, target.cmaskPending);
+    if (target.bytes != color.bytes || target.cmask != cmask) setPending(color.address, target, target.dccPending, false);
     target.bytes = color.bytes;
     target.dcc = color.dccAddress;
     target.dccKeys = color.dccAddress != 0u ? Graphics::DccKeyBytes(color.bytes) : 0u;
@@ -125,12 +125,12 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
             return begin != 0u && bytes != 0u && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < begin + bytes && begin < write.second; });
         };
         if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
-            target.dccPending = true;
+            setPending(color.address, target, true, target.cmaskPending);
             counts.pendingDcc++;
             counts.earlyWrites++;
         }
         if (!target.cmaskPending && covered(target.cmask, target.cmaskBytes)) {
-            target.cmaskPending = true;
+            setPending(color.address, target, target.dccPending, true);
             counts.pendingCmask++;
             counts.earlyWrites++;
         }
@@ -152,6 +152,18 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
 void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0u) return;
     std::lock_guard lock(mutex);
+    noteWriteLocked(address, size);
+}
+
+void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (ranges.empty()) return;
+    std::lock_guard lock(mutex);
+    for (const auto& [address, size] : ranges) {
+        if (size != 0u) noteWriteLocked(address, size);
+    }
+}
+
+void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) {
     static const bool scans = std::getenv("APS5_RECODE_METADATA_WRITE_SCAN") != nullptr;
     if (!scans) {
         const auto from = address > longestSpan ? address - longestSpan : 0u;
@@ -164,10 +176,10 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
             auto& target = found->second;
             if ((span->first.second & 1u) != 0u) {
                 if (!target.cmaskPending) counts.pendingCmask++;
-                target.cmaskPending = true;
+                setPending(found->first, target, target.dccPending, true);
             } else {
                 if (!target.dccPending) counts.pendingDcc++;
-                target.dccPending = true;
+                setPending(found->first, target, true, target.cmaskPending);
             }
         }
         if (!matched && keepsEarlyWrites()) {
@@ -182,16 +194,35 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     for (auto& [at, target] : targets) {
         if (target.dcc != 0u && address < target.dcc + target.dccKeys && target.dcc < address + size) {
             if (!target.dccPending) counts.pendingDcc++;
-            target.dccPending = true;
+            setPending(at, target, true, target.cmaskPending);
         }
         if (target.cmask != 0u && address < target.cmask + target.cmaskBytes && target.cmask < address + size) {
             if (!target.cmaskPending) counts.pendingCmask++;
-            target.cmaskPending = true;
+            setPending(at, target, target.dccPending, true);
         }
     }
 }
 
+void MetadataClears::setPending(std::uint64_t address, Target& target, bool dcc, bool cmask) {
+    const bool before = target.dccPending || target.cmaskPending;
+    target.dccPending = dcc;
+    target.cmaskPending = cmask;
+    const bool after = dcc || cmask;
+    if (!before && after) {
+        pendingTargets.push_back(address);
+        pendingMask.fetch_or(std::uint64_t{1} << pendingBit(address), std::memory_order_release);
+        pendingCount.fetch_add(1u, std::memory_order_release);
+    } else if (before && !after) {
+        std::erase(pendingTargets, address);
+        std::uint64_t mask = 0;
+        for (const auto addr : pendingTargets) mask |= std::uint64_t{1} << pendingBit(addr);
+        pendingMask.store(mask, std::memory_order_release);
+        pendingCount.fetch_sub(1u, std::memory_order_release);
+    }
+}
+
 bool MetadataClears::Pending(std::uint64_t target, std::uint64_t bytes) const {
+    if ((pendingMask.load(std::memory_order_acquire) & (std::uint64_t{1} << pendingBit(target))) == 0u) return false;
     std::lock_guard lock(mutex);
     const auto found = targets.find(target);
     return found != targets.end() && found->second.bytes == bytes && (found->second.dccPending || found->second.cmaskPending);
@@ -204,8 +235,7 @@ bool MetadataClears::Apply(Graphics::Recorder& recorder, std::uint64_t address, 
         const auto found = targets.find(address);
         if (found == targets.end() || (!found->second.dccPending && !found->second.cmaskPending)) return false;
         target = found->second;
-        found->second.dccPending = false;
-        found->second.cmaskPending = false;
+        setPending(address, found->second, false, false);
     }
     const bool slices = surface.Volume() || std::max(surface.Geometry().imageLayers, 1u) != 1u;
     if (surface.Compressed() || (slices && (target.cmaskPending || !sliceClears()))) {

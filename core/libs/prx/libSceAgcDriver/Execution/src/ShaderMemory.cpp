@@ -82,10 +82,79 @@ std::uint64_t imageViewGeneration(void*) {
     return GuestAllocations::GuestAllocationsGeneration_nid_postfix();
 }
 
-std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes) {
+struct AllocRangeEntry {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t allocationAddress = 0;
+    std::uint64_t allocationBytes = 0;
+    std::uint64_t backingSerial = 0;
+    bool readable = false;
+    bool writable = false;
+    bool gpu = false;
+    bool hostReadable = false;
+};
+
+struct AllocRangeCache {
+    std::uint64_t generation = ~std::uint64_t{0};
+    std::size_t count = 0;
+    std::size_t next = 0;
+    std::size_t last = 0;
+    std::array<AllocRangeEntry, 64> entries{};
+};
+
+thread_local AllocRangeCache allocCache;
+
+const AllocRangeEntry* lookupAllocRangeCached(std::uint64_t address, std::uint64_t gen) {
+    if (allocCache.generation != gen) {
+        allocCache.generation = gen;
+        allocCache.count = 0;
+        allocCache.next = 0;
+        allocCache.last = 0;
+    }
+    if (allocCache.count != 0u) {
+        const auto& recent = allocCache.entries[allocCache.last];
+        if (address >= recent.address && address < recent.address + recent.bytes) return &recent;
+        for (std::size_t i = 0; i < allocCache.count; ++i) {
+            const auto& entry = allocCache.entries[i];
+            if (address >= entry.address && address < entry.address + entry.bytes) {
+                allocCache.last = i;
+                return &entry;
+            }
+        }
+    }
+    const auto looked = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+    if (looked == nullptr || looked->bytes == 0u) return nullptr;
+    const std::size_t slot = allocCache.next;
+    allocCache.next = (slot + 1u) % allocCache.entries.size();
+    if (allocCache.count < allocCache.entries.size()) ++allocCache.count;
+    allocCache.last = slot;
+    auto& entry = allocCache.entries[slot];
+    entry.address = looked->address;
+    entry.bytes = looked->bytes;
+    entry.allocationAddress = looked->allocationAddress;
+    entry.allocationBytes = looked->allocationBytes;
+    entry.backingSerial = looked->backingSerial;
+    entry.readable = looked->readable;
+    entry.writable = looked->writable;
+    entry.gpu = looked->gpu;
+    entry.hostReadable = looked->HostReadable();
+    return &entry;
+}
+
+std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes, std::uint64_t gen) {
     std::uint64_t mix = 1469598103934665603ull;
     const auto fold = [&](std::uint64_t value) { mix = (mix ^ value) * 1099511628211ull; };
     for (auto cursor = base; cursor < base + bytes;) {
+        if (const auto* cached = lookupAllocRangeCached(cursor, gen); cached != nullptr) {
+            fold(cached->address);
+            fold(cached->bytes);
+            fold(cached->allocationAddress);
+            fold(cached->allocationBytes);
+            fold(cached->backingSerial);
+            fold((cached->readable ? 1u : 0u) | (cached->writable ? 2u : 0u) | (cached->gpu ? 4u : 0u));
+            cursor = cached->address + cached->bytes;
+            continue;
+        }
         const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(cursor), true);
         if (range == nullptr || range->address >= base + bytes) break;
         fold(range->address);
@@ -99,11 +168,12 @@ std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes) {
 }
 
 bool normalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity) {
-    identity.generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto gen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    identity.generation = gen;
     if (((descriptor[3] >> 28u) & 0xfu) != 12u) return false;
     const auto resource = Graphics::DecodeTextureResource(descriptor);
     identity.address = resource.baseAddress;
-    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(resource.baseAddress), false);
+    const auto* range = lookupAllocRangeCached(resource.baseAddress, gen);
     if (range != nullptr) {
         identity.hasRange = true;
         identity.readable = range->readable;
@@ -123,7 +193,7 @@ bool normalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uin
         const auto* equation = Graphics::FindTextureSwizzleEquation(xorMode, Graphics::BytesPerElement(resource.format));
         if (equation == nullptr || std::any_of(equation->bits.begin(), equation->bits.end(), [](std::uint32_t bit) { return (bit & 0xff000000u) != 0u; })) return false;
     }
-    if (!range->HostReadable() || !range->gpu || range->bytes == 0u || range->address > std::numeric_limits<std::uint64_t>::max() - range->bytes || range->allocationAddress > std::numeric_limits<std::uint64_t>::max() - range->allocationBytes) return false;
+    if (!range->hostReadable || !range->gpu || range->bytes == 0u || range->address > std::numeric_limits<std::uint64_t>::max() - range->bytes || range->allocationAddress > std::numeric_limits<std::uint64_t>::max() - range->allocationBytes) return false;
     const auto rangeEnd = range->address + range->bytes;
     const auto allocationEnd = range->allocationAddress + range->allocationBytes;
     if (resource.baseAddress < range->address || resource.baseAddress > rangeEnd || range->address < range->allocationAddress || rangeEnd > allocationEnd) return false;
@@ -244,6 +314,8 @@ ShaderMemory::ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> regio
     initial.reserve(regions.size());
     for (const auto& region : regions) initial.emplace_back(region.guestAddress, region.bytes);
     std::sort(initial.begin(), initial.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    initialBegin = initial.empty() ? ~std::uint64_t{0} : initial.front().first;
+    initialEnd = initial.empty() ? 0u : InitialEnd(initial);
 }
 
 ShaderMemory::~ShaderMemory() {
@@ -329,19 +401,29 @@ ShaderMemory::Page& ShaderMemory::addPage(std::size_t position, std::uint64_t ba
     owned->kept.Reset();
     owned->wordwise = false;
     owned->lazy = false;
-    owned->backing = PageBacking(base, PageBytes);
+    const auto gen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    owned->backingGeneration = gen;
+    owned->backing = PageBacking(base, PageBytes, gen);
     pages.insert(pages.begin() + static_cast<std::ptrdiff_t>(position), {base, owned.get()});
     lastBase = base;
     lastPage = owned.release();
+    pageCache[(base >> 12u) & (PageCacheSize - 1u)] = {base, lastPage};
     return *lastPage;
 }
 
 ShaderMemory::Page& ShaderMemory::page(std::uint64_t base) {
     if (base == lastBase) return *lastPage;
+    auto& cached = pageCache[(base >> 12u) & (PageCacheSize - 1u)];
+    if (cached.base == base) {
+        lastBase = base;
+        lastPage = cached.page;
+        return *lastPage;
+    }
     const auto position = pageAtOrAfter(base);
     if (position != pages.size() && pages[position].first == base) {
         lastBase = base;
         lastPage = pages[position].second;
+        cached = {base, lastPage};
         return *lastPage;
     }
     auto& page = addPage(position, base);
@@ -373,6 +455,32 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         throw std::runtime_error("AGC driver: invalid shader memory read address");
     }
     if (CaptureProfiled()) ++CaptureTotals().reads;
+    if ((address < self.initialBegin || address >= self.initialEnd) && self.supplied.empty()) {
+        const auto base = address & ~static_cast<std::uint64_t>(PageBytes - 1);
+        Page* fastPage = nullptr;
+        if (base == self.lastBase) {
+            fastPage = self.lastPage;
+        } else {
+            const auto& cached = self.pageCache[(base >> 12u) & (PageCacheSize - 1u)];
+            if (cached.base == base) {
+                self.lastBase = base;
+                self.lastPage = cached.page;
+                fastPage = cached.page;
+            }
+        }
+        if (fastPage != nullptr && fastPage->lazy && !fastPage->wordwise) {
+            const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
+            if (!fastPage->valid.Test(index)) {
+                const auto first = index / BlockWords * BlockWords;
+                GuestMemory::CopyGuestBytes(&fastPage->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t));
+                fastPage->valid.SetBlock(index);
+            }
+            fastPage->read.Set(index);
+            fastPage->recent.Set(index);
+            *value = fastPage->words[index];
+            return true;
+        }
+    }
     if (!self.initial.empty() && address + sizeof(*value) > self.initial.begin()->first && address < InitialEnd(self.initial)) {
         const auto next = std::upper_bound(self.initial.begin(), self.initial.end(), address, [](std::uint64_t value, const auto& entry) { return value < entry.first; });
         if (next != self.initial.begin()) {
@@ -512,8 +620,11 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
 
 bool ShaderMemory::pagesCurrent() {
     bool current = true;
+    const auto gen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     for (auto& [pageBase, existing] : pages) {
-        const auto backing = PageBacking(pageBase, PageBytes);
+        if (existing->backingGeneration == gen) continue;
+        const auto backing = PageBacking(pageBase, PageBytes, gen);
+        existing->backingGeneration = gen;
         if (backing == existing->backing) continue;
         existing->valid.Reset();
         existing->raw.Reset();
@@ -706,6 +817,21 @@ std::uint64_t ShaderMemory::descriptorScope(void* context, std::size_t bytes) {
 bool ShaderMemory::accessible(void* context, std::uint64_t address, std::uint64_t bytes) {
     auto& self = *static_cast<ShaderMemory*>(context);
     if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
+    if (bytes == sizeof(std::uint32_t) && (address & 3u) == 0u && (address < self.initialBegin || address >= self.initialEnd)) {
+        const auto base = address & ~static_cast<std::uint64_t>(PageBytes - 1);
+        Page* fastPage = nullptr;
+        if (base == self.lastBase) {
+            fastPage = self.lastPage;
+        } else {
+            const auto& cached = self.pageCache[(base >> 12u) & (PageCacheSize - 1u)];
+            if (cached.base == base) {
+                self.lastBase = base;
+                self.lastPage = cached.page;
+                fastPage = cached.page;
+            }
+        }
+        if (fastPage != nullptr && (fastPage->lazy || fastPage->wordwise)) return true;
+    }
     const auto end = address + bytes;
     while (address < end) {
         if (!self.initial.empty() && address < InitialEnd(self.initial)) {
