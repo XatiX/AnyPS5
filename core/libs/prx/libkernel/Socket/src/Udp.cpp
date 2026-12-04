@@ -3384,8 +3384,10 @@ static int SendAll(Socket& socket, const void* data, std::uint64_t length, std::
     return 0;
 }
 static int SendIovecs(Socket& socket, const KernelIovec* iov, int count, std::int64_t& sent) {
-    for (int i = 0; iov && i < count; ++i)
+    for (int i = 0; iov && i < count; ++i) {
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(iov[i].base, iov[i].length);
         if (const int error = SendAll(socket, iov[i].base, iov[i].length, sent)) return error;
+    }
     return 0;
 }
 int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset, std::uint64_t length,
@@ -3550,9 +3552,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 continue;
             }
             if (File::IsRandomDevice(entry.descriptor)) {
-                if (unknownEvents) UnsupportedPollEvents(entry.events, "the random device");
                 const short readable = static_cast<short>(entry.events & GuestPollReadable);
                 entry.revents = readable != 0 ? readable : entry.events;
+                if ((entry.revents & GuestPollHangUp) != 0) entry.revents = static_cast<short>(entry.revents & ~GuestPollWritable);
                 if (entry.revents) ++ready;
                 continue;
             }
