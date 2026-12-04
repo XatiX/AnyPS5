@@ -237,10 +237,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     const auto owner = found != surfaces.end() ? OwnerOf(*found->second) : std::uintptr_t{0};
     const auto since = found != surfaces.end() && found->second->gpuNewer ? found->second->imageStamp : std::uint64_t{0};
     if (gpuWrites.ChangedSince(key.address, key.bytes, since, owner)) {
-        if (found != surfaces.end()) {
-            if (watchesLife()) watchLife("lookup finds GPU writes over it", *found->second, changeOf(*found->second));
-            found->second->gpuNewer = false;
-        }
+        if (found != surfaces.end() && watchesLife()) watchLife("lookup finds GPU writes over it", *found->second, changeOf(*found->second));
         counts.gpuWritten++;
         return Found{nullptr, false, true};
     }
@@ -254,11 +251,10 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
                 return Found{surface, true};
             }
             if (watchesLife()) watchLife("lookup finds memory changed under a GPU-newer record", *surface, changeOf(*surface));
-            surface->gpuNewer = false;
             counts.gpuWritten++;
             return Found{nullptr, false, true};
         }
-        if (surface->state == State::Ready && (shared.ChangedSince(key.address, key.bytes, surface->stamp, Events::ImageSetOwner) || gpuWrites.ChangedSince(key.address, key.bytes, surface->imageStamp))) {
+        if (!surface->mirrorStale && surface->state == State::Ready && (shared.ChangedSince(key.address, key.bytes, surface->stamp, Events::ImageSetOwner) || gpuWrites.ChangedSince(key.address, key.bytes, surface->imageStamp))) {
             if (watchesLife()) watchLife("lookup refills from memory", *surface, changeOf(*surface));
             surface->state = State::Stale;
             work.push_back(surface);
@@ -556,7 +552,7 @@ void SurfaceTable::Touch(Surface& surface) {
 
 bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
     std::lock_guard lock(mutex);
-    if (surface == nullptr || surface->retired || surface->gpuNewer || surface->state != State::Ready) return false;
+    if (surface == nullptr || surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
     if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
     if (watchesLife()) watchLife("refresh refills from memory", *surface, changeOf(*surface));
     surface->state = State::Pending;

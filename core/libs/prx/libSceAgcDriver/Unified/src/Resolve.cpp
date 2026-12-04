@@ -618,7 +618,7 @@ public:
             const auto shape = (request.kind - Heap::LastSampledKind - 1u) % StorageShapes;
             const auto resource = Graphics::DecodeTextureResource(request.words);
             const auto mip = std::min(request.flags >> Heap::RequestFlag::MipShift, std::max(resource.mipCount, 1u) - 1u);
-            const auto view = vulkan->ShapedStorageView(mip, storageShapeOf(shape), (request.flags & Heap::RequestFlag::UintView) != 0u, (request.flags & Heap::RequestFlag::Atomic) != 0u, why, layer + resource.baseArray);
+            const auto view = vulkan->ShapedStorageView(mip, storageShapeOf(shape), (request.flags & Heap::RequestFlag::UintView) != 0u, (request.flags & Heap::RequestFlag::Atomic) != 0u, why, layer + resource.baseArray, resource.format);
             if (view == VK_NULL_HANDLE) return noteRecordRefusal(why);
             slot = table->ImageSlot(request.kind, {reinterpret_cast<std::uint64_t>(view), static_cast<std::uint32_t>(VK_IMAGE_LAYOUT_GENERAL), record});
             if (slot == Heap::NoSlot) return noteRecordRefusal("image heap full");

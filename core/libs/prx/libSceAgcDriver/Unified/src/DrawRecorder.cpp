@@ -1397,6 +1397,11 @@ bool seedsStorageRecords() {
     return seeds;
 }
 
+bool clearsTransientWrites() {
+    static const bool clears = std::getenv("APS5_RECODE_SEED_TRANSIENT") == nullptr;
+    return clears;
+}
+
 bool handsOverThroughMemory() {
     static const bool through = std::getenv("APS5_RECODE_HANDOVERS_THROUGH_MEMORY") != nullptr;
     return through;
@@ -4708,7 +4713,7 @@ private:
 
     void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
-        if (vulkan == nullptr || vulkan->Initialized() || vulkan->Compressed() || record.state == Images::State::Ready) return;
+        if (vulkan == nullptr || vulkan->Compressed() || record.state == Images::State::Ready) return;
         clearRecord(context, recorder, *vulkan, VkClearColorValue{});
         table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
         totals.recordsStartedCleared++;
@@ -4726,7 +4731,7 @@ private:
     static void clearRecord(const Context& context, Graphics::Recorder& recorder, Images::VulkanSurface& surface, const VkClearColorValue& value) {
         auto* vulkan = &surface;
         const auto commands = recorder.Commands();
-        const bool reused = vulkan->TakeRecycled();
+        const bool reused = vulkan->TakeRecycled() || vulkan->Initialized();
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcAccessMask = reused ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0u;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -6264,7 +6269,7 @@ private:
             if (owned == nullptr && ownedWhy.empty()) {
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy);
                 poisonRecord(context, adopted.get());
-                if (replaced && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted);
+                if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted);
                 if (adopted != nullptr && (ownedKey->surface.mips > 1u || zeroesAllNewTargets()) && zeroesNewChains() && context.recorder != nullptr) zeroRecord(context, *context.recorder, *table, *adopted);
                 owned = table->Seed(adopted);
                 absorbLayers(context, *table, owned, absorbed);
@@ -6678,7 +6683,7 @@ private:
             layer = 0;
             record = table->Create(surface, request.words, why);
             poisonRecord(context, record.get());
-            if (replaced && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
+            if ((replaced || ((request.flags & Heap::RequestFlag::Written) != 0u && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u))) && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
             record = table->Seed(record);
             if (record != nullptr) {
                 if (seedsStorageRecords() && context.recorder != nullptr) {

@@ -379,7 +379,7 @@ VkImageView VulkanSurface::AttachmentView(VkFormat viewFormat, std::uint32_t lev
     return created;
 }
 
-VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer) {
+VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer, std::uint32_t guestFormat) {
     if (compressed && !blockStorage) {
         reason = "storage view of a compressed surface";
         return VK_NULL_HANDLE;
@@ -402,7 +402,8 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
         reason = "storage view past the levels";
         return VK_NULL_HANDLE;
     }
-    const auto storageFormat = linearStorageFormat(Graphics::ResolveTextureFormat(resource.format));
+    const auto effectiveFormat = guestFormat != 0u ? guestFormat : resource.format;
+    const auto storageFormat = linearStorageFormat(Graphics::ResolveTextureFormat(effectiveFormat));
     if (atomic && storageFormat != VK_FORMAT_R32_UINT && storageFormat != VK_FORMAT_R32_SINT && storageFormat != VK_FORMAT_R32_SFLOAT) {
         reason = "atomic storage view of a format that is not 32-bit single-channel";
         return VK_NULL_HANDLE;
@@ -414,7 +415,7 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
         reason = "storage view past the layers";
         return VK_NULL_HANDLE;
     }
-    const auto key = std::make_tuple(level, static_cast<std::uint32_t>(shape), uintView, atomic, layer);
+    const auto key = std::make_tuple(level, static_cast<std::uint32_t>(shape), uintView, atomic, layer, effectiveFormat);
     std::lock_guard lock(mutex);
     if (const auto found = shapedStorageViews.find(key); found != shapedStorageViews.end()) return found->second;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};

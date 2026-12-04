@@ -175,9 +175,31 @@ void testForeignWritesHandTheSurfaceBack() {
     table.MarkGpuWritten(*created->surface);
     static_cast<void>(shared.Note(key.address + 0x100u, 0x10));
     const auto stored = table.Find(key, words, reason);
-    Expect(stored.has_value() && stored->gpuWritten && stored->surface == nullptr && !created->surface->gpuNewer, "a store over a GPU-newer surface hands it back");
+    Expect(stored.has_value() && stored->gpuWritten && stored->surface == nullptr && created->surface->gpuNewer, "a store over a GPU-newer surface hands it back");
     static_cast<void>(gpuWrites.Note(key.address, 0x10, 8u));
     Expect(table.Find(key, words, reason)->gpuWritten, "another GPU writer hands it back");
+}
+
+void testFindDoesNotClearGpuNewerForFutureWrites() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto key = Key(0xa10000000ull);
+    const auto created = table.Find(key, words, reason);
+    auto work = table.TakeWork();
+    table.MarkReady(*work.front(), shared.Serial(), gpuWrites.Serial());
+    auto record = created->surface;
+    table.MarkGpuWritten(*record);
+    Expect(record->gpuNewer && record->mirrorStale, "GPU write marks record newer and mirror stale");
+    static_cast<void>(gpuWrites.Note(key.address, key.bytes, Events::TargetOwner));
+    const auto first = table.Find(key, words, reason);
+    const auto second = table.Find(key, words, reason);
+    Expect(first.has_value() && first->gpuWritten && first->surface == nullptr, "first speculative lookup defers to record thread");
+    Expect(second.has_value() && second->gpuWritten && second->surface == nullptr, "second speculative lookup defers to record thread");
+    Expect(record->gpuNewer && record->mirrorStale && table.TakeWork().empty(), "speculative lookups keep gpuNewer and mirrorStale intact without queueing detile");
+    Expect(!table.RefreshIfChanged(record) && table.TakeWork().empty(), "refresh refuses mirror-stale and gpu-newer record");
 }
 
 void testCpuReuseMakesARecordStale() {
@@ -330,6 +352,7 @@ int main() {
     testRefusals();
     testOwnGpuWritesKeepTheSurface();
     testForeignWritesHandTheSurfaceBack();
+    testFindDoesNotClearGpuNewerForFutureWrites();
     testCpuReuseMakesARecordStale();
     testRetiredRecordLeavesTheTable();
     testStaleMirrorIndex();

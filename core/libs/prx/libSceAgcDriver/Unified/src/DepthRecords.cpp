@@ -599,7 +599,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         const auto& held = at->first;
         if (held.address < key.address + planeBytes(key) && key.address < held.address + planeBytes(held)) {
             counts.superseded++;
-            if (at->second->Initialized()) superseded.push_back(at->second);
+            if (at->second->Initialized() && held.address == key.address && held.width == key.width && held.height == key.height && held.format == key.format) superseded.push_back(at->second);
             if (held.stencilAddress != 0u) {
                 if (const auto stencil = byStencil.find(held.stencilAddress); stencil != byStencil.end()) {
                     stencil->second.erase(held);
