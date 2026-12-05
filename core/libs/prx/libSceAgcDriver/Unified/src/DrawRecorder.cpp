@@ -3100,18 +3100,13 @@ private:
         }
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
         if (!notesEvery && (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u) {
-            if (notedWritesSerial != serial) {
-                notedWritesSerial = serial;
-                notedWrites.clear();
-            }
-            const std::pair<std::uint64_t, std::uint64_t> range{address, bytes};
-            if (std::ranges::find(notedWrites, range) != notedWrites.end() && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes)) {
+            auto& entry = notedWriteCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 55u) & (notedWriteCache.size() - 1u)];
+            if (entry.serial == serial && entry.address == address && entry.bytes == bytes && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes)) {
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += bytes;
                 return spanAddress;
             }
-            if (notedWrites.size() >= 64u) notedWrites.erase(notedWrites.begin());
-            notedWrites.push_back(range);
+            entry = {address, bytes, serial};
         }
         UploadClash::NoteTracked(address, bytes);
         const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, serial);
@@ -8327,8 +8322,12 @@ private:
         }
         return false;
     }
-    std::uint64_t notedWritesSerial = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> notedWrites;
+    struct NotedWriteEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t serial = 0;
+    };
+    std::array<NotedWriteEntry, 512> notedWriteCache{};
     std::vector<std::uint32_t> touchedScratch;
     std::vector<std::uint32_t> elementCandidatesScratch;
     std::vector<std::uint32_t> depthQueryScratch;

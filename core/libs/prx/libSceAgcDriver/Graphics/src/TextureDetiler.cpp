@@ -46,6 +46,8 @@ struct Push {
     std::uint32_t rowBegin;
     std::uint32_t pipeBankXor;
     std::uint32_t splitStride;
+    std::uint32_t srcSliceStride = 0;
+    std::uint32_t dstSliceStride = 0;
 };
 
 std::uint32_t BlockBytesFor(TextureTileMode tileMode) {
@@ -419,11 +421,11 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
 
-void TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, VkBuffer destination, std::span<const SliceDispatch> slices, bool retile, bool thick, const DetileWindow& window) {
-    if (slices.empty()) return;
+std::uint32_t TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, VkBuffer destination, std::span<const SliceDispatch> slices, bool retile, bool thick, const DetileWindow& window) {
+    if (slices.empty()) return 0u;
     if (slices.size() == 1u) {
         Dispatch(commands, tileMode, elementBytes, source, slices[0].sourceOffset, destination, slices[0].destinationOffset, *slices[0].layout, retile, slices[0].slice, thick, window);
-        return;
+        return 1u;
     }
     Require(commands != VK_NULL_HANDLE, "texture detiling requires an active command buffer");
     Require(window.rangeBegin < window.rangeEnd && window.tiledBase <= window.rangeBegin, "texture detiling window is empty");
@@ -451,7 +453,7 @@ void TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode ti
     const auto maxRange = std::min<std::uint64_t>(context.limits.maxStorageBufferRange, UINT32_MAX - 4u);
     if (srcSpanRange > maxRange || dstSpanRange > maxRange || maxSrcEnd - srcDescOffset > UINT32_MAX || maxDstEnd - dstDescOffset > UINT32_MAX) {
         for (const auto& item : slices) Dispatch(commands, tileMode, elementBytes, source, item.sourceOffset, destination, item.destinationOffset, *item.layout, retile, item.slice, thick, window);
-        return;
+        return static_cast<std::uint32_t>(slices.size());
     }
     const auto set = allocateSet();
     const VkDescriptorBufferInfo sourceInfo{source, srcDescOffset, srcSpanRange};
@@ -473,9 +475,12 @@ void TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode ti
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
     const auto cmdPush = context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants");
     const auto cmdDisp = context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch");
+    const std::uint32_t maxGroupsZ = std::max(context.limits.maxComputeWorkGroupCount[2], 1u);
     VkPipeline boundTarget = VK_NULL_HANDLE;
-    for (const auto& item : slices) {
-        const auto& layout = *item.layout;
+    std::uint32_t emitted = 0u;
+    for (std::size_t i = 0; i < slices.size();) {
+        const auto& first = slices[i];
+        const auto& layout = *first.layout;
         std::uint32_t columnEnd = 0, rowEnd = 0;
         checkWindow(layout, window, columnEnd, rowEnd);
         const auto target = pipeline(MipTileMode(tileMode, layout), elementBytes, retile, thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled));
@@ -483,9 +488,25 @@ void TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode ti
             context.BindComputePipeline(commands, target);
             boundTarget = target;
         }
+        const bool noLayerXor = layout.gcnMicroTiled || !IsGcnMacroTiled(tileMode);
+        std::size_t run = 1u;
+        std::uint64_t srcStride = 0u;
+        std::uint64_t dstStride = 0u;
+        if (noLayerXor && maxGroupsZ > 1u && i + 1u < slices.size() && slices[i + 1u].layout == first.layout && slices[i + 1u].slice == first.slice + 1u && slices[i + 1u].sourceOffset >= first.sourceOffset && slices[i + 1u].destinationOffset >= first.destinationOffset) {
+            const auto ds = slices[i + 1u].sourceOffset - first.sourceOffset;
+            const auto dd = slices[i + 1u].destinationOffset - first.destinationOffset;
+            if (ds <= UINT32_MAX && dd <= UINT32_MAX) {
+                srcStride = ds;
+                dstStride = dd;
+                run = 2u;
+                while (i + run < slices.size() && run < maxGroupsZ && slices[i + run].layout == first.layout && slices[i + run].slice == first.slice + run && slices[i + run].sourceOffset == first.sourceOffset + run * srcStride && slices[i + run].destinationOffset == first.destinationOffset + run * dstStride) {
+                    ++run;
+                }
+            }
+        }
         Push push{};
-        push.srcBase = static_cast<std::uint32_t>(item.sourceOffset - srcDescOffset);
-        push.dstBase = static_cast<std::uint32_t>(item.destinationOffset - dstDescOffset);
+        push.srcBase = static_cast<std::uint32_t>(first.sourceOffset - srcDescOffset);
+        push.dstBase = static_cast<std::uint32_t>(first.destinationOffset - dstDescOffset);
         push.width = layout.width;
         push.height = layout.height;
         push.pitchBytes = layout.pitchBytes;
@@ -494,20 +515,25 @@ void TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode ti
         push.tailX = layout.tailX;
         push.tailY = layout.tailY;
         push.elementBytes = elementBytes;
-        push.slice = item.slice;
+        push.slice = first.slice;
         push.rangeBegin = window.rangeBegin;
         push.rangeEnd = window.rangeEnd;
         push.tiledBase = window.tiledBase;
         push.linearBase = window.linearBase;
         push.columnBegin = window.columnBegin;
         push.rowBegin = window.rowBegin;
-        push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, item.slice);
+        push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, first.slice);
         push.splitStride = layout.gcnSplitStride;
+        push.srcSliceStride = static_cast<std::uint32_t>(srcStride);
+        push.dstSliceStride = static_cast<std::uint32_t>(dstStride);
         cmdPush(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
         const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
         const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
-        cmdDisp(commands, groupsX, groupsY, 1);
+        cmdDisp(commands, groupsX, groupsY, static_cast<std::uint32_t>(run));
+        emitted++;
+        i += run;
     }
+    return emitted;
 }
 
 void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {

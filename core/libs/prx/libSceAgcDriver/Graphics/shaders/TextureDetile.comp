@@ -69,10 +69,13 @@ layout(push_constant) uniform Push {
     uint rowBegin;
     uint pipeBankXor;
     uint splitStride;
+    uint srcSliceStride;
+    uint dstSliceStride;
 } params;
 
 uint equationBit(uint mask, uvec2 p) {
-    uint selected = (p.x & (mask & 0xfffu)) ^ ((p.y << 12) & (mask & 0xfff000u)) ^ ((params.slice << 24) & (mask & 0xff000000u));
+    uint activeSlice = params.slice + gl_GlobalInvocationID.z;
+    uint selected = (p.x & (mask & 0xfffu)) ^ ((p.y << 12) & (mask & 0xfff000u)) ^ ((activeSlice << 24) & (mask & 0xff000000u));
     return bitCount(selected) & 1u;
 }
 
@@ -208,6 +211,8 @@ void copyElement(uint src, uint dst) {
 #endif
 
 bool locate(uvec2 p, out uint src, out uint dst, out uint ranged) {
+    uint sliceSrcBase = params.srcBase + gl_GlobalInvocationID.z * params.srcSliceStride;
+    uint sliceDstBase = params.dstBase + gl_GlobalInvocationID.z * params.dstSliceStride;
     uint linearOffset = p.y * params.pitchBytes + p.x * ELEMENT_BYTES;
 
     if (TILE_FAMILY == 0u) {
@@ -216,15 +221,15 @@ bool locate(uvec2 p, out uint src, out uint dst, out uint ranged) {
             return false;
         }
 #ifdef LINEAR_IMAGE
-        src = params.srcBase + linearOffset - params.tiledBase;
-        dst = params.dstBase + linearOffset - params.tiledBase;
+        src = sliceSrcBase + linearOffset - params.tiledBase;
+        dst = sliceDstBase + linearOffset - params.tiledBase;
 #else
         if (RETILE != 0u) {
-            src = params.srcBase + linearOffset - params.linearBase;
-            dst = params.dstBase + linearOffset - params.tiledBase;
+            src = sliceSrcBase + linearOffset - params.linearBase;
+            dst = sliceDstBase + linearOffset - params.tiledBase;
         } else {
-            src = params.srcBase + linearOffset - params.tiledBase;
-            dst = params.dstBase + linearOffset - params.linearBase;
+            src = sliceSrcBase + linearOffset - params.tiledBase;
+            dst = sliceDstBase + linearOffset - params.linearBase;
         }
 #endif
         return true;
@@ -252,15 +257,15 @@ bool locate(uvec2 p, out uint src, out uint dst, out uint ranged) {
     linearOffset -= params.linearBase;
 
 #ifdef LINEAR_IMAGE
-    src = params.srcBase + tiledOffset;
-    dst = params.dstBase + tiledOffset;
+    src = sliceSrcBase + tiledOffset;
+    dst = sliceDstBase + tiledOffset;
 #else
     if (RETILE != 0u) {
-        src = params.srcBase + linearOffset;
-        dst = params.dstBase + tiledOffset;
+        src = sliceSrcBase + linearOffset;
+        dst = sliceDstBase + tiledOffset;
     } else {
-        src = params.srcBase + tiledOffset;
-        dst = params.dstBase + linearOffset;
+        src = sliceSrcBase + tiledOffset;
+        dst = sliceDstBase + linearOffset;
     }
 #endif
     return true;

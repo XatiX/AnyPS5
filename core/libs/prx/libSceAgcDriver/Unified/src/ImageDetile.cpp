@@ -273,8 +273,7 @@ void SurfaceDetiler::writeBackThroughBuffer(Graphics::Recorder& recorder, VkComm
         const auto& mip = geometry.mips[level];
         dispatches.push_back({regions[index].bufferOffset, base + geometry.GuestOffset(layer, mip), &mip, layer});
     }
-    detiler->DispatchSlices(commands, resource.tileMode, elementBytes, scratch->Handle(), destination, dispatches, true, geometry.thick, window);
-    counts.writeBackDispatches += dispatches.size();
+    counts.writeBackDispatches += detiler->DispatchSlices(commands, resource.tileMode, elementBytes, scratch->Handle(), destination, dispatches, true, geometry.thick, window);
     recorder.Keep(scratch);
 }
 
@@ -319,8 +318,7 @@ bool SurfaceDetiler::recordThroughBuffer(Graphics::Recorder& recorder, VkCommand
             dispatches.push_back({base + geometry.GuestOffset(layer, mip), regions[index++].bufferOffset, &mip, layer});
         }
     }
-    detiler->DispatchSlices(commands, resource.tileMode, elementBytes, source, scratch->Handle(), dispatches, false, geometry.thick, window);
-    counts.dispatches += dispatches.size();
+    counts.dispatches += detiler->DispatchSlices(commands, resource.tileMode, elementBytes, source, scratch->Handle(), dispatches, false, geometry.thick, window);
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     imageBarrier(context, commands, surface.Image(), surface.Initialized() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     context.Resolved(&Graphics::DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage")(commands, scratch->Handle(), surface.Image(), VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(regions.size()), regions.data());
