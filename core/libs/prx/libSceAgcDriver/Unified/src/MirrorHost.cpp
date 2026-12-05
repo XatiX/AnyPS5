@@ -232,15 +232,16 @@ std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) 
         std::uint64_t size = 0;
         std::uint64_t generation = 0;
         std::vector<DirtyRange> pieces;
+        bool valid = false;
     };
-    static auto& cache = *new std::array<ViewedPiecesEntry, 256>{};
+    static auto& cache = *new std::array<ViewedPiecesEntry, 1024>{};
     static auto& cacheMutex = *new std::mutex();
-    const auto cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (size * 14029467366897019727ull)) >> 56u) & 255u;
+    const auto cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (size * 14029467366897019727ull)) >> 54u) & 1023u;
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (size != 0) {
         std::lock_guard lock(cacheMutex);
         const auto& entry = cache[cacheSlot];
-        if (entry.address == address && entry.size == size && entry.generation == generation && !entry.pieces.empty()) return entry.pieces;
+        if (entry.address == address && entry.size == size && entry.generation == generation && entry.valid) return entry.pieces;
     }
     std::vector<DirtyRange> pieces;
     const auto end = address + size;
@@ -268,9 +269,9 @@ std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) 
         covered += viewed - cursor;
         cursor = viewed;
     }
-    if (size != 0 && covered == size && !pieces.empty() && GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation) {
+    if (size != 0 && GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation) {
         std::lock_guard lock(cacheMutex);
-        cache[cacheSlot] = {address, size, generation, pieces};
+        cache[cacheSlot] = {address, size, generation, pieces, true};
     }
     return pieces;
 }

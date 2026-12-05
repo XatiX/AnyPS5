@@ -181,6 +181,11 @@ void MemoryCore::leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::u
     const auto drop = [&](std::uint64_t begin, std::uint64_t stop) {
         std::lock_guard lock(mutex);
         static const bool perPage = std::getenv("APS5_RECODE_DISCARD_PER_PAGE") != nullptr;
+        if (!perPage && stop > begin && pages.NoGpuOwnedIn(begin, stop - begin)) {
+            written.Discard(begin, stop - begin);
+            gpuOnlyBytes.fetch_add(stop - begin, std::memory_order_relaxed);
+            return;
+        }
         std::uint64_t run = 0;
         std::uint64_t runEnd = 0;
         const auto flush = [&] {

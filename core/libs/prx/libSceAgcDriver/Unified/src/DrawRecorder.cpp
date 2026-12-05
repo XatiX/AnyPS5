@@ -3099,17 +3099,26 @@ private:
             spanEntry = {address, bytes, removals, spanAddress};
         }
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
-        if (!notesEvery && (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u) {
-            auto& entry = notedWriteCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
-            if (entry.serial == serial && entry.address == address && entry.bytes == bytes && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes)) {
+        const bool pageAligned = (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u;
+        auto& entry = notedWriteCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
+        if (!notesEvery && entry.serial == serial && entry.address == address && entry.bytes == bytes) {
+            const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+            const bool stillOwned = !entry.gpuOnly && pageAligned && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes);
+            if (stillGpuOnly || stillOwned) {
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += bytes;
                 return spanAddress;
             }
-            entry = {address, bytes, serial};
         }
         UploadClash::NoteTracked(address, bytes);
         const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, serial);
+        if (!notesEvery) {
+            if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
+                entry = {address, bytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
+            } else if (pageAligned) {
+                entry = {address, bytes, serial, 0u, false};
+            }
+        }
         if (Downgrades::Watching()) {
             for (const auto& range : mark.upload) Downgrades::WatchTouch("a range queued for upload before a known-buffer write", range.address, range.size);
         }
@@ -8332,6 +8341,8 @@ private:
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
         std::uint64_t serial = 0;
+        std::uint64_t allocGen = 0;
+        bool gpuOnly = false;
     };
     std::array<NotedWriteEntry, 2048> notedWriteCache{};
     std::array<NotedWriteEntry, 256> notedOpenWriteCache{};
