@@ -109,10 +109,22 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Outside(std::pair<std::uint
 
 void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
     memory.assign(elementMemory.begin(), elementMemory.end());
-    std::vector<Heap::ImageUse> uses;
-    uses.reserve(memory.size());
-    for (const auto& span : memory) uses.push_back({span, false});
-    spans = CoalescedSpans(uses);
+    spans.clear();
+    spans.reserve(memory.size());
+    for (const auto& span : memory) {
+        if (span.bytes != 0u && span.address + span.bytes >= span.address) {
+            spans.emplace_back(span.address, span.address + span.bytes);
+        }
+    }
+    std::sort(spans.begin(), spans.end());
+    if (!spans.empty()) {
+        std::size_t kept = 0;
+        for (std::size_t index = 1; index < spans.size(); ++index) {
+            if (spans[index].first <= spans[kept].second) spans[kept].second = std::max(spans[kept].second, spans[index].second);
+            else spans[++kept] = spans[index];
+        }
+        spans.resize(kept + 1u);
+    }
     std::vector<std::uint32_t> spanOf(memory.size(), NoSpan);
     spanStarts.assign(spans.size() + 1u, 0u);
     for (std::size_t element = 0; element < memory.size(); ++element) {
@@ -129,6 +141,7 @@ void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
         if (spanOf[element] != NoSpan) spanElements[cursor[spanOf[element]]++] = static_cast<std::uint32_t>(element);
     }
     std::vector<std::pair<std::uint32_t, std::uint32_t>> regionSpan;
+    regionSpan.reserve(spans.size() * 2u);
     std::vector<std::uint32_t> touched;
     for (std::size_t span = 0; span < spans.size(); ++span) {
         touched.clear();
