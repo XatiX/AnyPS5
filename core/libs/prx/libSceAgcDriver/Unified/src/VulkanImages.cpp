@@ -220,6 +220,7 @@ std::uint64_t VulkanSurface::View(const ViewKey& view, std::uint32_t kind, std::
     const auto layers = volume ? 1u : std::max(geometry.imageLayers, 1u);
     const auto baseLevel = std::min(view.baseLevel, levels - 1u);
     const auto lastLevel = std::clamp(view.lastLevel, baseLevel, levels - 1u);
+    const std::uint32_t clampedMinLod = view.minLod > baseLevel * 256u ? std::min(view.minLod - baseLevel * 256u, (lastLevel - baseLevel) * 256u) : 0u;
     const auto baseLayer = volume ? 0u : std::min(view.baseArray, layers - 1u);
     const auto layerCount = type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? std::max(std::min(view.lastArray, layers - 1u), baseLayer) - baseLayer + 1u : 1u;
     const auto guestFormat = view.format != 0u && (!compressed || (view.format != resource.format && CompressedSiblings(view.format, resource.format) && hasCompressedSibling(format))) ? view.format : resource.format;
@@ -233,7 +234,7 @@ std::uint64_t VulkanSurface::View(const ViewKey& view, std::uint32_t kind, std::
         }
         viewIdentity = Graphics::IsConvertedTextureFormat(guestFormat) && viewFormat != VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     }
-    const auto key = std::make_tuple(baseLevel, lastLevel, baseLayer, layerCount, view.swizzle, static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(viewFormat));
+    const auto key = std::make_tuple(baseLevel, lastLevel, baseLayer, layerCount, view.swizzle, static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(viewFormat), clampedMinLod);
     std::lock_guard lock(mutex);
     if (const auto found = views.find(key); found != views.end()) return reinterpret_cast<std::uint64_t>(found->second);
     VkComponentMapping components{};
@@ -250,6 +251,12 @@ std::uint64_t VulkanSurface::View(const ViewKey& view, std::uint32_t kind, std::
     usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     info.pNext = compressed && !blockStorage ? nullptr : &usage;
+    VkImageViewMinLodCreateInfoEXT minLodInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT};
+    if (clampedMinLod != 0u && context.imageViewMinLod) {
+        minLodInfo.minLod = static_cast<float>(clampedMinLod) / 256.0f;
+        minLodInfo.pNext = info.pNext;
+        info.pNext = &minLodInfo;
+    }
     info.image = image;
     info.viewType = type;
     info.format = viewFormat;

@@ -46,6 +46,7 @@ struct ViewKey {
     std::uint32_t lastArray = 0;
     std::uint32_t swizzle = 0;
     std::uint32_t format = 0;
+    std::uint32_t minLod = 0;
     bool operator==(const ViewKey&) const = default;
 };
 
