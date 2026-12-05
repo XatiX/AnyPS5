@@ -2536,6 +2536,18 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
     for (const auto& pair : info.sampledPairs) {
         if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
     }
+    const auto elementFaultsStart = out->map[Abi::HeaderElementFaults];
+    if (elementFaultsStart > out->map.size()) {
+        refusal = "map shape";
+        return nullptr;
+    }
+    bool tailTruncated = false;
+    const auto ensureTailTruncated = [&] {
+        if (!tailTruncated) {
+            out->map.resize(elementFaultsStart);
+            tailTruncated = true;
+        }
+    };
     const auto reducingSampler = reducingSamplers(info, snapshot);
     for (std::uint32_t table = 0; table < count; table++) {
         const auto& before = previousTables[table];
@@ -2567,14 +2579,25 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
         for (std::uint32_t code = 0; code < after.words.size(); code++) {
             if (before.words[code] == after.words[code] || firstKey[code] == ~0u) continue;
             const auto offset = out->map.at(mapStart + firstKey[code]);
-            if (offset == Abi::NullCode || (offset & Abi::PoisonFlag) != 0u || (out->map.at(offset + Abi::ImageRecordFlags) & Abi::PoisonFlag) != 0u) {
+            const bool wasNull = offset == Abi::NullCode;
+            if (!wasNull && ((offset & Abi::PoisonFlag) != 0u || (out->map.at(offset + Abi::ImageRecordFlags) & Abi::PoisonFlag) != 0u)) {
                 refusal = "null or poisoned record";
                 return nullptr;
             }
             const auto words = gcnTableImageWords(after.words[code]);
-            if ((words.availableDwordMask & (1u << 3u)) == 0u || nullImageDescriptor(image, words)) {
+            if ((words.availableDwordMask & (1u << 3u)) == 0u) {
                 refusal = "new value null or outside";
                 return nullptr;
+            }
+            if (nullImageDescriptor(image, words)) {
+                if (!wasNull) {
+                    const auto current = out->map.at(offset + Abi::ImageRecordElement);
+                    if (usesCounted && current < elementUses.size() && elementUses[current] > 0u) elementUses[current]--;
+                    for (std::uint32_t key = 0; key < after.keys; key++) {
+                        if (after.codes[key] == code) out->map[mapStart + key] = Abi::NullCode;
+                    }
+                }
+                continue;
             }
             const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
             if ((decoded & DecodeFailed) != 0u) {
@@ -2602,17 +2625,21 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             }
             if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
             const auto kind = DescriptorBindingForImage(mode);
-            const auto current = out->map.at(offset + Abi::ImageRecordElement);
-            if (current >= out->elements.size()) {
-                refusal = "map shape";
-                return nullptr;
+            std::uint32_t current = 0u;
+            if (!wasNull) {
+                current = out->map.at(offset + Abi::ImageRecordElement);
+                if (current >= out->elements.size()) {
+                    refusal = "map shape";
+                    return nullptr;
+                }
             }
             const auto existing = std::ranges::find_if(out->elements, [&](const ImageTableElement& entry) {
                 return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
             });
+            std::uint32_t targetSlot = 0u;
             if (existing != out->elements.end()) {
-                const auto existingIndex = static_cast<std::uint32_t>(existing - out->elements.begin());
-                if (existingIndex != current) {
+                targetSlot = static_cast<std::uint32_t>(existing - out->elements.begin());
+                if (wasNull || targetSlot != current) {
                     if (!usesCounted) {
                         if (!countElementUses()) {
                             refusal = "shared table";
@@ -2620,10 +2647,9 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                         }
                         usesCounted = true;
                     }
-                    out->map[offset + Abi::ImageRecordElement] = existingIndex;
-                    out->elements[existingIndex].samplers |= directSamplers[resource];
-                    if (elementUses[current] > 0u) elementUses[current]--;
-                    elementUses[existingIndex]++;
+                    out->elements[targetSlot].samplers |= directSamplers[resource];
+                    if (!wasNull && elementUses[current] > 0u) elementUses[current]--;
+                    elementUses[targetSlot]++;
                 }
             } else {
                 if (!usesCounted) {
@@ -2633,7 +2659,8 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                     }
                     usesCounted = true;
                 }
-                if (elementUses[current] == 1u) {
+                if (!wasNull && elementUses[current] == 1u) {
+                    targetSlot = current;
                     out->elements[current] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
                 } else {
                     std::uint32_t slot = ~0u;
@@ -2646,22 +2673,45 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                     if (slot != ~0u) {
                         out->elements[slot] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
                         elementUses[slot] = 1u;
+                        targetSlot = slot;
                     } else if (out->elements.size() < 32768u) {
-                        slot = static_cast<std::uint32_t>(out->elements.size());
+                        ensureTailTruncated();
+                        targetSlot = static_cast<std::uint32_t>(out->elements.size());
                         out->elements.push_back({element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64});
-                        out->map[Abi::HeaderElementCount] = static_cast<std::uint32_t>(out->elements.size());
                         elementUses.push_back(1u);
                     } else {
                         refusal = "element shared";
                         return nullptr;
                     }
-                    if (elementUses[current] > 0u) elementUses[current]--;
-                    out->map[offset + Abi::ImageRecordElement] = slot;
+                    if (!wasNull && elementUses[current] > 0u) elementUses[current]--;
                 }
             }
-            out->map[offset + Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
-            out->map[offset + Abi::ImageRecordDword3] = words.dwords[3];
+            if (wasNull) {
+                if (out->map.size() + Abi::ImageRecordWords + out->elements.size() + out->samplers.size() / Abi::SamplerEntryElements > 1048576u) {
+                    refusal = "map size";
+                    return nullptr;
+                }
+                ensureTailTruncated();
+                const auto newOffset = static_cast<std::uint32_t>(out->map.size());
+                out->map.push_back(decoded << Abi::ModeShift);
+                out->map.push_back(words.dwords[3]);
+                out->map.push_back(targetSlot);
+                for (std::uint32_t key = 0; key < after.keys; key++) {
+                    if (after.codes[key] == code) out->map[mapStart + key] = newOffset;
+                }
+            } else {
+                out->map[offset + Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
+                out->map[offset + Abi::ImageRecordDword3] = words.dwords[3];
+                out->map[offset + Abi::ImageRecordElement] = targetSlot;
+            }
         }
+    }
+    if (tailTruncated) {
+        out->map[Abi::HeaderElementCount] = static_cast<std::uint32_t>(out->elements.size());
+        out->map[Abi::HeaderElementFaults] = static_cast<std::uint32_t>(out->map.size());
+        out->map.resize(out->map.size() + out->elements.size(), 0u);
+        out->map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(out->map.size());
+        out->map.resize(out->map.size() + out->samplers.size() / Abi::SamplerEntryElements, 0u);
     }
     return out;
 }

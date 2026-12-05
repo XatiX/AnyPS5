@@ -208,8 +208,10 @@ std::uint64_t shapeKey(std::span<const std::uint32_t> map) {
     const auto mix = [&](std::uint64_t value) {
         hash = (hash ^ value) * 0x100000001b3ull;
     };
-    mix(map.size());
-    if (map.size() < Abi::HeaderWords) return hash;
+    if (map.size() < Abi::HeaderWords) {
+        mix(map.size());
+        return hash;
+    }
     const auto tableCount = map[Abi::HeaderTableCount];
     mix(tableCount);
     mix(map[Abi::HeaderSamplerCount]);
@@ -539,7 +541,7 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
     if (base == cache.end()) {
         if (const auto previous = shapePredecessors.find(shape); previous != shapePredecessors.end()) {
             const auto found = cache.find(previous->second);
-            if (found != cache.end() && found->second.map.size() == tables->map.size()) base = found;
+            if (found != cache.end() && found->second.map.size() <= tables->map.size()) base = found;
         }
     }
     if (base == cache.end()) return false;
