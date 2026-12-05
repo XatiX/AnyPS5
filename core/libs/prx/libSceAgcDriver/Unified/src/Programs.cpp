@@ -445,6 +445,8 @@ struct CaptureMemoKey {
     std::array<std::uint32_t, 40> userData{};
     std::uint64_t pixelHash = 0;
     std::uint64_t floatModeBits = 0;
+    std::uint64_t vertexHash = 0;
+    std::uint64_t computeHash = 0;
 
     bool operator==(const CaptureMemoKey&) const = default;
 };
@@ -463,6 +465,8 @@ std::uint64_t hashCaptureMemoKey(const CaptureMemoKey& key) {
     for (std::uint32_t i = 0; i < key.userDataCount; ++i) mix(key.userData[i]);
     mix(key.pixelHash);
     mix(key.floatModeBits);
+    mix(key.vertexHash);
+    mix(key.computeHash);
     return hash;
 }
 
@@ -569,6 +573,28 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (request.context.floatMode.has_value()) {
             const auto& mode = *request.context.floatMode;
             memoKey.floatModeBits = static_cast<std::uint64_t>(mode.floatMode) | (mode.dx10Clamp ? (std::uint64_t{1} << 32u) : 0u) | (mode.ieeeMode ? (std::uint64_t{1} << 33u) : 0u) | (mode.fp16Overflow ? (std::uint64_t{1} << 34u) : 0u) | (std::uint64_t{1} << 35u);
+        }
+        if (request.context.vertex.has_value()) {
+            std::uint64_t vertexHash = 14695981039346656037ull;
+            const auto mix = [&](std::uint64_t value) {
+                vertexHash ^= value;
+                vertexHash *= 1099511628211ull;
+            };
+            mix(request.context.vertex->resources.size());
+            for (const auto& resource : request.context.vertex->resources) {
+                mix(resource.fields[3]);
+                mix(resource.fields[1] >> 16u);
+            }
+            memoKey.vertexHash = vertexHash;
+        }
+        if (request.context.compute.has_value()) {
+            std::uint64_t computeHash = 14695981039346656037ull;
+            const auto mix = [&](std::uint64_t value) {
+                computeHash ^= value;
+                computeHash *= 1099511628211ull;
+            };
+            for (const auto threads : request.context.compute->partialThreads) mix(threads);
+            memoKey.computeHash = computeHash;
         }
         memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
         auto& table = captureMemoTable();

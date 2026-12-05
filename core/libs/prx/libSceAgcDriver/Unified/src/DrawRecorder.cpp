@@ -3885,11 +3885,16 @@ private:
         static const bool overlays = std::getenv("APS5_RECODE_KNOWN_PENDING_OVERLAY") != nullptr || knownPendingFromGuest();
         const bool pending = gpuPending(address, bytes);
         const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (copiedKnownCache.size() - 1u);
-        const auto currentShared = Events::Shared().Serial();
+        const auto& events = Events::Shared();
+        const auto currentShared = events.Serial();
         const bool isQuiet = !pending && (quietHint >= 0 ? (quietHint != 0) : MemoryCore::Get().Pages().QuietIn(address, bytes));
         if (!pending && isQuiet) {
             auto& cached = copiedKnownCache[cacheSlot];
-            if (cached.serial == serial && cached.sharedStamp == currentShared && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u) return cached.deviceAddress;
+            if (cached.serial == serial && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u &&
+                (cached.sharedStamp == currentShared || (cached.sharedStamp != 0u && !events.ChangedSince(address, bytes, cached.sharedStamp)))) {
+                cached.sharedStamp = currentShared;
+                return cached.deviceAddress;
+            }
         }
         const bool fromGuest = pending && knownPendingFromGuest();
         if ((!fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) || (pending && (!overlays || context.recorder == nullptr || ring == nullptr))) {
