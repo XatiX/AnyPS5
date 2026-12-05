@@ -55,6 +55,7 @@
 #include "RuntimeAbi.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -488,7 +489,8 @@ constexpr std::uint64_t RingZeroBytes = 256;
 constexpr std::uint64_t KnownReadableBytes = 32;
 constexpr std::uint32_t PoolSets = 2048;
 constexpr std::uint32_t PoolBuffers = 16384;
-constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
+constexpr std::uint64_t MapBudgetBytes = 128ull << 20u;
+constexpr std::uint64_t SpareMapBudgetBytes = 128ull << 20u;
 constexpr std::size_t TableImagesBound = 1024;
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
@@ -2777,9 +2779,11 @@ public:
         pools.clear();
         spare.clear();
         maps.clear();
+        spareMaps.clear();
         lastMapId = 0;
         lastMapHandle = VK_NULL_HANDLE;
         mapBytes = 0;
+        spareMapBytes = 0;
         copiedKnownCache.fill({});
         mappedKnownCache.fill({});
         ownedKnownCache.fill({});
@@ -3226,14 +3230,27 @@ private:
                     lastMapId = 0;
                     lastMapHandle = VK_NULL_HANDLE;
                 }
-                mapBytes -= at->second.buffer->Bytes().size();
+                const auto retiredBytes = at->second.buffer->Bytes().size();
+                mapBytes -= retiredBytes;
+                if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
+                    spareMaps[retiredBytes].push_back(std::move(at->second.buffer));
+                    spareMapBytes += retiredBytes;
+                }
                 at = maps.erase(at);
                 totals.mapRetired++;
             }
         }
         const auto& words = mirror.source != nullptr ? mirror.source->map : mirror.map;
         const auto bytes = std::max<std::size_t>(words.size() * sizeof(std::uint32_t), 16u);
-        auto buffer = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ResidencyService::ShaderReadMemory(context, bytes));
+        const auto allocBytes = std::bit_ceil(std::max<std::size_t>(bytes, std::size_t{4096}));
+        std::shared_ptr<Graphics::Buffer> buffer;
+        if (const auto bucket = spareMaps.find(allocBytes); bucket != spareMaps.end() && !bucket->second.empty()) {
+            buffer = std::move(bucket->second.back());
+            bucket->second.pop_back();
+            spareMapBytes -= allocBytes;
+        } else {
+            buffer = std::make_shared<Graphics::Buffer>(context, allocBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ResidencyService::ShaderReadMemory(context, allocBytes));
+        }
         std::memcpy(buffer->Bytes().data(), words.data(), words.size() * sizeof(std::uint32_t));
         for (const auto& [position, slot] : mirror.overrides) {
             if (position < words.size()) std::memcpy(buffer->Bytes().data() + static_cast<std::size_t>(position) * sizeof(std::uint32_t), &slot, sizeof(slot));
@@ -8320,7 +8337,9 @@ private:
     std::vector<VkDescriptorPool> spare;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> outputs;
     std::unordered_map<std::uint64_t, MapBuffer> maps;
+    std::unordered_map<std::size_t, std::vector<std::shared_ptr<Graphics::Buffer>>> spareMaps;
     std::uint64_t mapBytes = 0;
+    std::uint64_t spareMapBytes = 0;
     std::unordered_map<std::uint64_t, TableImages> tableImages;
     std::size_t tableImagesSweepAt = TableImagesBound;
     std::uint64_t lastTableLineage = 0;

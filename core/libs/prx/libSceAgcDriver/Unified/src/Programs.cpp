@@ -508,6 +508,9 @@ struct CaptureMemoTable {
     std::atomic<std::uint64_t> skipBytes{0};
     std::atomic<std::uint64_t> skipCap{0};
     std::atomic<std::size_t> totalWatchedBytes{0};
+    std::atomic<std::size_t> evictCursor{0};
+    std::atomic<bool> evicting{false};
+    std::atomic<std::uint64_t> evicted{0};
     std::atomic<std::chrono::steady_clock::rep> nextReport{0};
 };
 
@@ -516,11 +519,54 @@ CaptureMemoTable& captureMemoTable() {
     return *table;
 }
 
+void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
+    if (table.evicting.exchange(true, std::memory_order_acq_rel)) return;
+    struct ResetGuard {
+        std::atomic<bool>& flag;
+        ~ResetGuard() { flag.store(false, std::memory_order_release); }
+    } reset{table.evicting};
+    for (int pass = 0; pass < 2 && table.totalWatchedBytes.load(std::memory_order_relaxed) > targetBytes; ++pass) {
+        const auto nowClock = table.clock.load(std::memory_order_relaxed);
+        for (std::size_t step = 0; step < CaptureMemoTable::Stripes && table.totalWatchedBytes.load(std::memory_order_relaxed) > targetBytes; ++step) {
+            const auto stripe = table.evictCursor.fetch_add(1u, std::memory_order_relaxed) & (CaptureMemoTable::Stripes - 1u);
+            std::size_t freedBytes = 0;
+            std::uint64_t freedEntries = 0;
+            {
+                std::lock_guard lock(table.stripes[stripe]);
+                for (std::size_t slot = stripe; slot < CaptureMemoTable::Sets; slot += CaptureMemoTable::Stripes) {
+                    auto& ways = table.sets[slot];
+                    if (pass == 0) {
+                        for (auto& way : ways) {
+                            if (way.occupied && way.used + 65536u < nowClock) {
+                                freedBytes += way.watchedBytes;
+                                ++freedEntries;
+                                way = CaptureMemoEntry{};
+                            }
+                        }
+                    } else {
+                        CaptureMemoEntry* victim = nullptr;
+                        for (auto& way : ways) {
+                            if (way.occupied && (victim == nullptr || way.used < victim->used)) victim = &way;
+                        }
+                        if (victim != nullptr) {
+                            freedBytes += victim->watchedBytes;
+                            ++freedEntries;
+                            *victim = CaptureMemoEntry{};
+                        }
+                    }
+                }
+            }
+            if (freedBytes != 0u) table.totalWatchedBytes.fetch_sub(freedBytes, std::memory_order_relaxed);
+            if (freedEntries != 0u) table.evicted.fetch_add(freedEntries, std::memory_order_relaxed);
+        }
+    }
+}
+
 void maybeReportCaptureMemo(CaptureMemoTable& table) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "[recode-capture-memo] hits %llu misses %llu invalidated %llu (allocGen %llu watched %llu) skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+    std::fprintf(stderr, "[recode-capture-memo] hits %llu misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
 }
 
 template <typename Lap>
@@ -763,6 +809,9 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     watched.push_back(std::move(span));
                 }
                 auto& table = captureMemoTable();
+                if (table.totalWatchedBytes.load(std::memory_order_relaxed) + totalBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
+                    evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
+                }
                 std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
                 auto& ways = table.sets[memoSlot];
                 CaptureMemoEntry* target = nullptr;
