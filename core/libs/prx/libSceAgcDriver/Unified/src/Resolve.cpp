@@ -184,6 +184,11 @@ bool memoizesTables() {
     return enabled;
 }
 
+bool fastStagesEnabled() {
+    static const bool on = std::getenv("APS5_RECODE_NO_FAST_STAGE") == nullptr;
+    return on;
+}
+
 struct Totals {
     std::uint64_t draws = 0;
     std::uint64_t resolved = 0;
@@ -217,6 +222,8 @@ struct Totals {
     std::uint64_t tablePlaceholders = 0;
     std::uint64_t surfaceRefusals = 0;
     std::uint64_t templateMismatches = 0;
+    std::uint64_t fastStageHits = 0;
+    std::uint64_t fastStageMisses = 0;
     const char* templateMismatch = nullptr;
     Bindings::SourceCounts sources;
     std::map<std::string, std::uint64_t> reasons;
@@ -517,6 +524,7 @@ public:
         mirror.reset();
         fastTables.fill({});
         fastLayouts.fill({});
+        fastStages.fill({});
         heap.reset();
         table.reset();
         memo.reset();
@@ -548,6 +556,7 @@ public:
             mirror.reset();
         fastTables.fill({});
         fastLayouts.fill({});
+        fastStages.fill({});
             heap.reset();
             table.reset();
             memo.reset();
@@ -1028,6 +1037,83 @@ private:
         std::uint64_t tablePlaceholdersHere = 0;
         for (auto& stage : programs.stages) {
             const Downgrades::ProgramScope programScope(stage.codeAddress);
+            const bool allowStorage = storageDispatches() && (&counts == &dispatchTotals || storageDraws());
+            const bool canFastStage = fastStagesEnabled() && stage.targetMerges.empty() && stage.capture != nullptr && stage.variant != nullptr && stage.result != nullptr;
+            const auto* capturePtr = stage.capture.get();
+            const auto* variantPtr = stage.variant.get();
+            const auto* resultPtr = stage.result.get();
+            const std::size_t fastStageSlot = ((reinterpret_cast<std::uintptr_t>(capturePtr) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(variantPtr) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(resultPtr) >> 6u)) & (fastStages.size() - 1u);
+            if (canFastStage) {
+                auto& entry = fastStages[fastStageSlot];
+                bool fastHit = entry.capturePtr == capturePtr && entry.variantPtr == variantPtr && entry.resultPtr == resultPtr && entry.allowStorage == allowStorage && !entry.capture.expired() && !entry.variant.expired() && !entry.result.expired();
+                if (fastHit && !entry.nonDeferredImageSpans.empty()) {
+                    if (entry.storageWrittenVersion != storageWrittenVersion.load(std::memory_order_relaxed)) {
+                        fastHit = false;
+                    } else {
+                        const auto now = memo->Now();
+                        if (now.shared != entry.stamps.shared || now.images != entry.stamps.images) {
+                            for (const auto& span : entry.nonDeferredImageSpans) {
+                                if (Events::Shared().ChangedSince(span.address, span.bytes, entry.stamps.shared) || Events::Images().ChangedSince(span.address, span.bytes, entry.stamps.images)) {
+                                    fastHit = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::vector<std::shared_ptr<const void>> lockedOwners;
+                if (fastHit) {
+                    lockedOwners.reserve(entry.owners.size());
+                    for (const auto& weakOwner : entry.owners) {
+                        auto locked = weakOwner.lock();
+                        if (locked == nullptr) {
+                            fastHit = false;
+                            break;
+                        }
+                        lockedOwners.push_back(std::move(locked));
+                    }
+                }
+                if (fastHit) {
+                    counts.fastStageHits++;
+                    if (Downgrades::Active()) {
+                        for (const auto& [code, message] : entry.samplerDowngrades) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, code, message);
+                    }
+                    draw.uses.insert(draw.uses.end(), entry.bufferUses.begin(), entry.bufferUses.end());
+                    ResolvedStage resolved{std::move(stage), entry.slots, {}, std::move(lockedOwners), entry.deferredImages};
+                    if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) {
+                        refuse(counts, reason);
+                        noteSlots(counts, slotsStarted);
+                        return nullptr;
+                    }
+                    imageUses.insert(imageUses.end(), entry.imageUses.begin(), entry.imageUses.end());
+                    counts.slots += resolved.slots.size();
+                    if (entry.hasTableMap) {
+                        const auto partStarted = std::chrono::steady_clock::now();
+                        const auto tablePlaceholders = refill->Counts().placeholders;
+                        const auto mirrorsBefore = mirror->Counts();
+                        if (entry.tables != nullptr) resolved.tableMap = mirror->Build(entry.tables, reason, &tableUses);
+                        const auto mirrorSpent = elapsed(partStarted);
+                        counts.mirrorNanoseconds += mirrorSpent;
+                        const auto mirrorsAfter = mirror->Counts();
+                        if (mirrorsAfter.unchanged != mirrorsBefore.unchanged) counts.mirrorUnchangedNanoseconds += mirrorSpent;
+                        else if (mirrorsAfter.inPlace != mirrorsBefore.inPlace) counts.mirrorInPlaceNanoseconds += mirrorSpent;
+                        if (resolved.tableMap == nullptr) {
+                            refuse(counts, reason);
+                            noteSlots(counts, slotsStarted);
+                            return nullptr;
+                        }
+                        tablePlaceholdersHere += refill->Counts().placeholders - tablePlaceholders;
+                        counts.tableStages++;
+                    }
+                    draw.stages.push_back(std::move(resolved));
+                    continue;
+                }
+            }
+            const auto beforeStageUses = draw.uses.size();
+            const auto beforeStageImageUses = imageUses.size();
+            const auto stagePlaceholdersBefore = refill->Counts().placeholders;
+            const auto beforeStamps = memo->Now();
+            const auto beforeStorageVer = storageWrittenVersion.load(std::memory_order_relaxed);
             auto partStarted = std::chrono::steady_clock::now();
             bufferUses(*stage.variant, stage.capture->snapshot, draw.uses);
             counts.bufferNanoseconds += elapsed(partStarted);
@@ -1049,19 +1135,28 @@ private:
                     }
                     snapshot = &merged;
                 }
-                if (!Heap::BuildSlotRequests(stage.variant->info, *snapshot, requests, statistics, reason, storageDispatches() && (&counts == &dispatchTotals || storageDraws()))) {
+                if (!Heap::BuildSlotRequests(stage.variant->info, *snapshot, requests, statistics, reason, allowStorage)) {
                     refuse(counts, reason);
                     noteSlots(counts, slotsStarted);
                     return nullptr;
                 }
             }
             counts.requestNanoseconds += elapsed(partStarted);
+            std::vector<std::pair<std::uint32_t, const char*>> stageSamplerDowngrades;
             if (Downgrades::Active()) {
                 for (std::size_t index = 0; index < requests.size(); ++index) {
                     const auto& request = requests[index];
                     if ((request.flags & Heap::RequestFlag::Sampler) == 0u) continue;
-                    if (((request.words[0] >> 20u) & 1u) != 0u) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, static_cast<std::uint32_t>(index), "sampler forces sRGB decoding; its texture is bound without an sRGB view");
-                    if (((request.words[0] >> 15u) & 1u) != 0u && (request.flags & Heap::RequestFlag::Unnormalized) == 0u) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, static_cast<std::uint32_t>(index), "sampler uses unnormalized coordinates; bound as normalized");
+                    if (((request.words[0] >> 20u) & 1u) != 0u) {
+                        const char* msg = "sampler forces sRGB decoding; its texture is bound without an sRGB view";
+                        Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, static_cast<std::uint32_t>(index), msg);
+                        stageSamplerDowngrades.emplace_back(static_cast<std::uint32_t>(index), msg);
+                    }
+                    if (((request.words[0] >> 15u) & 1u) != 0u && (request.flags & Heap::RequestFlag::Unnormalized) == 0u) {
+                        const char* msg = "sampler uses unnormalized coordinates; bound as normalized";
+                        Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, static_cast<std::uint32_t>(index), msg);
+                        stageSamplerDowngrades.emplace_back(static_cast<std::uint32_t>(index), msg);
+                    }
                 }
                 std::uint32_t bindingIndex = 0;
                 for (const auto& binding : stage.result->bindings) {
@@ -1075,8 +1170,16 @@ private:
                     for (std::size_t element = 0; element < binding.imageUnnormalized.size(); ++element) {
                         if (binding.imageUnnormalized[element] && (element >= binding.imageUnnormalizedBaseLevel.size() || !binding.imageUnnormalizedBaseLevel[element])) unnormalizedAcrossLevels = true;
                     }
-                    if (unnormalizedAcrossLevels) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, 0x100u + bindingIndex, "image fetched with unnormalized coordinates beyond its base level; bound with all its levels");
-                    if (any(binding.samplerIntegerBorder)) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, 0x300u + bindingIndex, "sampler with an integer border colour; bound with a float border");
+                    if (unnormalizedAcrossLevels) {
+                        const char* msg = "image fetched with unnormalized coordinates beyond its base level; bound with all its levels";
+                        Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, 0x100u + bindingIndex, msg);
+                        stageSamplerDowngrades.emplace_back(0x100u + bindingIndex, msg);
+                    }
+                    if (any(binding.samplerIntegerBorder)) {
+                        const char* msg = "sampler with an integer border colour; bound with a float border";
+                        Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, 0x300u + bindingIndex, msg);
+                        stageSamplerDowngrades.emplace_back(0x300u + bindingIndex, msg);
+                    }
                     ++bindingIndex;
                 }
             }
@@ -1089,7 +1192,9 @@ private:
             }
             counts.fillNanoseconds += elapsed(partStarted);
             counts.slots += resolved.slots.size();
-            if (std::ranges::any_of(resolved.program.result->bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; })) {
+            const bool hasTableMap = std::ranges::any_of(resolved.program.result->bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
+            std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolvedTables;
+            if (hasTableMap) {
                 if (!resolved.program.result->directHeap) {
                     refuse(counts, "image tables outside heap mode");
                     noteSlots(counts, slotsStarted);
@@ -1098,13 +1203,13 @@ private:
                 std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
                 partStarted = std::chrono::steady_clock::now();
                 const auto resolutionsBefore = ShaderRecompiler::ResourceMaterializer::TableReuse().resolutions;
-                const auto* capturePtr = resolved.program.capture.get();
-                const void* variantPtr = resolved.program.variant.get();
+                const auto* stageCapturePtr = resolved.program.capture.get();
+                const void* stageVariantPtr = resolved.program.variant.get();
                 const auto memoKey = resolved.program.variant->artifact.variantId;
                 const bool useFastTable = memoizesTables() && memoKey != 0u;
-                const std::size_t fastTableSlot = ((reinterpret_cast<std::uintptr_t>(capturePtr) >> 6u) ^ memoKey) & (fastTables.size() - 1u);
+                const std::size_t fastTableSlot = ((reinterpret_cast<std::uintptr_t>(stageCapturePtr) >> 6u) ^ memoKey) & (fastTables.size() - 1u);
                 auto& fastTable = fastTables[fastTableSlot];
-                if (useFastTable && fastTable.tables != nullptr && fastTable.capturePtr == capturePtr && fastTable.variantPtr == variantPtr && fastTable.memoKey == memoKey && !fastTable.capture.expired()) {
+                if (useFastTable && fastTable.tables != nullptr && fastTable.capturePtr == stageCapturePtr && fastTable.variantPtr == stageVariantPtr && fastTable.memoKey == memoKey && !fastTable.capture.expired()) {
                     tables = fastTable.tables;
                 } else {
                     try {
@@ -1112,7 +1217,7 @@ private:
                         const auto& snapshot = resolved.program.capture->snapshot;
                         const auto resolveShared = [&] { return ShaderRecompiler::ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey); };
                         tables = useFastTable && !snapshot.tables.tables.empty() ? resolutions.Find(info, snapshot, memoKey, resolveShared) : resolveShared();
-                        if (tables != nullptr && useFastTable) fastTable = {resolved.program.capture, capturePtr, variantPtr, memoKey, tables};
+                        if (tables != nullptr && useFastTable) fastTable = {resolved.program.capture, stageCapturePtr, stageVariantPtr, memoKey, tables};
                     } catch (const std::exception& error) {
                         reason = std::string("image tables: ") + error.what();
                     }
@@ -1137,8 +1242,47 @@ private:
                     noteSlots(counts, slotsStarted);
                     return nullptr;
                 }
+                resolvedTables = std::move(tables);
                 tablePlaceholdersHere += refill->Counts().placeholders - tablePlaceholders;
                 counts.tableStages++;
+            }
+            counts.fastStageMisses++;
+            if (canFastStage && refill->Counts().placeholders == stagePlaceholdersBefore) {
+                bool hasWrittenStorage = false;
+                for (const auto& request : requests) {
+                    if ((request.flags & (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) == (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) {
+                        hasWrittenStorage = true;
+                        break;
+                    }
+                }
+                if (!hasWrittenStorage) {
+                    auto& entry = fastStages[fastStageSlot];
+                    entry.capture = resolved.program.capture;
+                    entry.variant = resolved.program.variant;
+                    entry.result = resolved.program.result;
+                    entry.capturePtr = resolved.program.capture.get();
+                    entry.variantPtr = resolved.program.variant.get();
+                    entry.resultPtr = resolved.program.result.get();
+                    entry.allowStorage = allowStorage;
+                    entry.hasTableMap = hasTableMap;
+                    entry.stamps = beforeStamps;
+                    entry.storageWrittenVersion = beforeStorageVer;
+                    entry.bufferUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(beforeStageUses), draw.uses.end());
+                    entry.slots = resolved.slots;
+                    entry.owners.clear();
+                    entry.owners.reserve(resolved.owners.size());
+                    for (const auto& owner : resolved.owners) entry.owners.push_back(owner);
+                    entry.deferredImages = resolved.deferredImages;
+                    entry.imageUses.assign(imageUses.begin() + static_cast<std::ptrdiff_t>(beforeStageImageUses), imageUses.end());
+                    entry.nonDeferredImageSpans.clear();
+                    if (!resolved.owners.empty()) {
+                        for (const auto& use : entry.imageUses) {
+                            if (use.memory.bytes != 0u) entry.nonDeferredImageSpans.push_back(use.memory);
+                        }
+                    }
+                    entry.tables = std::move(resolvedTables);
+                    entry.samplerDowngrades = std::move(stageSamplerDowngrades);
+                }
             }
             draw.stages.push_back(std::move(resolved));
         }
@@ -1294,7 +1438,7 @@ public:
         std::snprintf(text, sizeof(text), "; bindings words %llu, guest %llu, page table %llu, fault %llu, gds %llu, table map %llu", static_cast<unsigned long long>(totals.sources.words), static_cast<unsigned long long>(totals.sources.guest), static_cast<unsigned long long>(totals.sources.pageTable), static_cast<unsigned long long>(totals.sources.fault), static_cast<unsigned long long>(totals.sources.gds), static_cast<unsigned long long>(totals.sources.tableMap));
         line += text;
         const auto shapes = templates.TakeCounts();
-        std::snprintf(text, sizeof(text), "; templates %llu hits, %llu builds (%llu stale), %llu evicted, %zu held, %.1f MiB", static_cast<unsigned long long>(shapes.hits), static_cast<unsigned long long>(shapes.builds), static_cast<unsigned long long>(shapes.rebuilds), static_cast<unsigned long long>(shapes.evictions), templates.Size(), static_cast<double>(templates.HeldBytes()) / 1048576.0);
+        std::snprintf(text, sizeof(text), "; templates %llu hits, %llu builds (%llu stale), %llu evicted, %zu held, %.1f MiB; fast stages %llu hits, %llu misses", static_cast<unsigned long long>(shapes.hits), static_cast<unsigned long long>(shapes.builds), static_cast<unsigned long long>(shapes.rebuilds), static_cast<unsigned long long>(shapes.evictions), templates.Size(), static_cast<double>(templates.HeldBytes()) / 1048576.0, static_cast<unsigned long long>(totals.fastStageHits), static_cast<unsigned long long>(totals.fastStageMisses));
         line += text;
         if (verifyTemplates()) line += "; template mismatches " + std::to_string(totals.templateMismatches) + (totals.templateMismatch != nullptr ? std::string(" (") + totals.templateMismatch + ")" : std::string());
         for (const auto& [reason, count] : totals.reasons) line += "; " + reason + " " + std::to_string(count);
@@ -1482,7 +1626,10 @@ private:
                 else noteTargetWrites(std::span<const GuestUse>(&use, 1));
                 std::lock_guard lock(storageWrittenMutex);
                 const std::pair range{deferred.memory.address, deferred.memory.address + deferred.memory.bytes};
-                if (std::ranges::find(storageWritten, range) == storageWritten.end()) storageWritten.push_back(range);
+                if (std::ranges::find(storageWritten, range) == storageWritten.end()) {
+                    storageWritten.push_back(range);
+                    storageWrittenVersion.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             return deferred;
         } catch (const std::exception& error) {
@@ -1570,6 +1717,27 @@ private:
         Bindings::Layout layout;
     };
     std::array<FastLayoutEntry, 256> fastLayouts{};
+    struct FastStageEntry {
+        std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
+        std::weak_ptr<const ShaderRecompiler::CompiledVariant> variant;
+        std::weak_ptr<const ShaderRecompiler::RecompileResult> result;
+        const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;
+        const ShaderRecompiler::CompiledVariant* variantPtr = nullptr;
+        const ShaderRecompiler::RecompileResult* resultPtr = nullptr;
+        bool allowStorage = false;
+        bool hasTableMap = false;
+        Heap::Stamps stamps{};
+        std::uint64_t storageWrittenVersion = 0;
+        std::vector<GuestUse> bufferUses;
+        std::vector<std::uint32_t> slots;
+        std::vector<std::weak_ptr<const void>> owners;
+        std::vector<Heap::DeferredImage> deferredImages;
+        std::vector<Heap::ImageUse> imageUses;
+        std::vector<Heap::Span> nonDeferredImageSpans;
+        std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
+        std::vector<std::pair<std::uint32_t, const char*>> samplerDowngrades;
+    };
+    std::array<FastStageEntry, 2048> fastStages{};
     std::vector<Heap::ImageUse> imageUsesScratch;
     std::vector<Heap::ImageUse> tableUsesScratch;
     std::vector<Heap::SlotRequest> requestsScratch;
@@ -1586,6 +1754,7 @@ private:
     std::set<std::pair<std::uint64_t, std::uint64_t>> writtenTargets;
     std::mutex storageWrittenMutex;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> storageWritten;
+    std::atomic<std::uint64_t> storageWrittenVersion{0};
     std::map<std::string, std::uint64_t> surfaceReasons;
     bool firstBuilt = false;
     bool firstImage = false;
