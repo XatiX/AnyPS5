@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
@@ -224,9 +225,25 @@ std::byte* PatientView(std::uint64_t address, std::size_t bytes) {
 }
 
 std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) {
+    struct ViewedPiecesEntry {
+        std::uint64_t address = 0;
+        std::uint64_t size = 0;
+        std::uint64_t generation = 0;
+        std::vector<DirtyRange> pieces;
+    };
+    static auto& cache = *new std::array<ViewedPiecesEntry, 256>{};
+    static auto& cacheMutex = *new std::mutex();
+    const auto cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (size * 14029467366897019727ull)) >> 56u) & 255u;
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    if (size != 0) {
+        std::lock_guard lock(cacheMutex);
+        const auto& entry = cache[cacheSlot];
+        if (entry.address == address && entry.size == size && entry.generation == generation && !entry.pieces.empty()) return entry.pieces;
+    }
     std::vector<DirtyRange> pieces;
     const auto end = address + size;
     std::uint64_t holes = 0;
+    std::uint64_t covered = 0;
     for (auto cursor = address; cursor < end && holes < PieceHolePages;) {
         const auto pageEnd = cursor + firstPageBytes(cursor, end - cursor);
         if (PatientView(cursor, static_cast<std::size_t>(pageEnd - cursor)) == nullptr) {
@@ -246,7 +263,12 @@ std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) 
             }
         }
         pieces.push_back({cursor, viewed - cursor});
+        covered += viewed - cursor;
         cursor = viewed;
+    }
+    if (size != 0 && covered == size && !pieces.empty() && GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation) {
+        std::lock_guard lock(cacheMutex);
+        cache[cacheSlot] = {address, size, generation, pieces};
     }
     return pieces;
 }

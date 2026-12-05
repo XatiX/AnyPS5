@@ -83,6 +83,17 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
         quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
         return mark;
     }
+    if (!hasPatientView && current != nullptr && !alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
+        const auto viewed = current->ViewedPieces(address, size);
+        std::uint64_t covered = 0;
+        for (const auto& piece : viewed) covered += piece.size;
+        if (covered == size && !viewed.empty()) {
+            mark.sequence = written.Note(address, size, serial);
+            for (const auto& piece : viewed) takeViewed(mark, piece.address, piece.size, takeDirty);
+            pieceWrites.fetch_add(1, std::memory_order_relaxed);
+            return mark;
+        }
+    }
     static const bool keepsEarlierWrites = std::getenv("APS5_RECODE_UPLOAD_OVER_GPU_WRITES") == nullptr;
     const auto earlier = keepsEarlierWrites ? written.In(address, size) : std::vector<WrittenRange>{};
     mark.sequence = written.Note(address, size, serial);

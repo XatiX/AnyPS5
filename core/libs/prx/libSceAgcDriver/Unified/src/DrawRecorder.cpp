@@ -651,6 +651,8 @@ struct Totals {
     std::array<std::uint64_t, 8> hotSplit{};
     std::array<std::uint64_t, 4> tableSplit{};
     std::array<std::uint64_t, 4> knownSplit{};
+    std::array<std::uint64_t, 4> serveSub{};
+    std::array<std::uint64_t, 4> rebindSub{};
     std::map<std::string, std::uint64_t> sampledCreations;
     std::map<std::string, std::uint64_t> shapeHandOvers;
     std::uint64_t meshDraws = 0;
@@ -2560,6 +2562,7 @@ public:
         std::fprintf(stderr, "[recode-dispatch-split] ms: pre %.1f, deferred %.1f, sets and known %.1f, decode and uploads %.1f, dispatch %.1f, post %.1f\n", totals.dispatchSplit[0] / 1e6, totals.dispatchSplit[1] / 1e6, totals.dispatchSplit[2] / 1e6, totals.dispatchSplit[3] / 1e6, totals.dispatchSplit[4] / 1e6, totals.dispatchSplit[5] / 1e6);
         std::fprintf(stderr, "[recode-hot-split] ms: unmapped %.1f, dirtyCheck %.1f, consumeIn %.1f, uploads %.1f; dispCopy %.1f, dispTable %.1f, storage %.1f, sampled %.1f\n", totals.hotSplit[0] / 1e6, totals.hotSplit[1] / 1e6, totals.hotSplit[2] / 1e6, totals.hotSplit[3] / 1e6, totals.hotSplit[4] / 1e6, totals.hotSplit[5] / 1e6, totals.hotSplit[6] / 1e6, totals.hotSplit[7] / 1e6);
         std::fprintf(stderr, "[recode-detail-split] ms: table(retire %.1f, changed %.1f, rebind %.1f, build %.1f); known(sets %.1f, serve %.1f, copy %.1f, args %.1f)\n", totals.tableSplit[0] / 1e6, totals.tableSplit[1] / 1e6, totals.tableSplit[2] / 1e6, totals.tableSplit[3] / 1e6, totals.knownSplit[0] / 1e6, totals.knownSplit[1] / 1e6, totals.knownSplit[2] / 1e6, totals.knownSplit[3] / 1e6);
+        std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6);
         const auto pipelineCounts = takePipelineCounts();
         char text[768];
         const auto draws = totals.recorded + totals.refused;
@@ -2774,6 +2777,7 @@ public:
         copiedKnownCache.fill({});
         mappedKnownCache.fill({});
         ownedKnownCache.fill({});
+        mirrorSpanCache.fill({});
         cleanConsumeCache.fill({});
         staticSetCache.fill({});
         tableImages.clear();
@@ -3078,8 +3082,17 @@ private:
     std::uint64_t mirrorKnownWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial) {
         if (bytes > KnownBufferLimitBytes) return 0u;
         auto& residency = ResidencyService::Get();
-        const auto span = residency.MirrorSpan(address, bytes);
-        if (!span) return 0u;
+        const auto removals = residency.Removals();
+        auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
+        std::uint64_t spanAddress = 0u;
+        if (spanEntry.mapped != 0u && spanEntry.address == address && spanEntry.bytes == bytes && spanEntry.removals == removals) {
+            spanAddress = spanEntry.mapped;
+        } else {
+            const auto span = residency.MirrorSpan(address, bytes);
+            if (!span) return 0u;
+            spanAddress = span->address;
+            spanEntry = {address, bytes, removals, spanAddress};
+        }
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
         if (!notesEvery && (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u) {
             if (notedWritesSerial != serial) {
@@ -3090,7 +3103,7 @@ private:
             if (std::ranges::find(notedWrites, range) != notedWrites.end() && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes)) {
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += bytes;
-                return span->address;
+                return spanAddress;
             }
             if (notedWrites.size() >= 64u) notedWrites.erase(notedWrites.begin());
             notedWrites.push_back(range);
@@ -3113,7 +3126,7 @@ private:
             knownWrites.push_back({serial, range.address, range.size, std::move(before)});
         }
         totals.mirrorWriteBytes += bytes;
-        return span->address;
+        return spanAddress;
     }
 
     void readFaults(Graphics::Buffer& buffer, std::uint64_t serial) {
@@ -3370,6 +3383,7 @@ private:
             }
             dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
             if (index < infos.size() && infos[index].written && mirrorPart("writes")) {
+                const auto subMark = std::chrono::steady_clock::now();
                 auto served = bytes;
                 auto mapped = mirrorKnownWrite(address, bytes, serial);
                 if (mapped == 0u) {
@@ -3387,6 +3401,7 @@ private:
                     totals.knownWriteLookups++;
                     noteKnown(stage, Downgrades::Kind::KnownWriteRefused, index, address, bytes, 0u);
                 }
+                totals.serveSub[0] += elapsed(subMark);
                 write(mapped, mapped != 0u ? served : 0u);
                 continue;
             }
@@ -3401,7 +3416,9 @@ private:
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
             auto& pageState = MemoryCore::Get().Pages();
             const bool checkQuiet = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes;
+            const auto quietMark = std::chrono::steady_clock::now();
             const bool quiet = checkQuiet ? pageState.QuietIn(address, bytes) : false;
+            if (checkQuiet) totals.serveSub[1] += elapsed(quietMark);
             const bool cpuDirty = checkQuiet && !quiet;
             if (cpuDirty) totals.knownDirtyCopies++;
             const int quietHint = checkQuiet ? (quiet ? 1 : 0) : -1;
@@ -3428,9 +3445,17 @@ private:
                 }
             }
             const auto reach = std::max(bytes, KnownReadableBytes);
-            if (preferOwned && bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach)) {
+            bool gpuWritten = false;
+            if (bytes <= KnownBufferLimitBytes) {
+                const auto gpuMark = std::chrono::steady_clock::now();
+                gpuWritten = pageState.GpuWrittenIn(address, reach);
+                totals.serveSub[1] += elapsed(gpuMark);
+            }
+            if (preferOwned && bytes <= KnownBufferLimitBytes && !gpuWritten) {
+                const auto ownedMark = std::chrono::steady_clock::now();
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped != 0u && ownedEntry.address == address && ownedEntry.bytes == bytes && ownedEntry.removals == currentRemovals && ownedEntry.frame == currentFrame) {
+                    totals.serveSub[2] += elapsed(ownedMark);
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
@@ -3440,6 +3465,7 @@ private:
                 RouteMemory::OwnedSpan span;
                 if (((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
                     ownedEntry = {address, bytes, currentRemovals, currentFrame, span.address};
+                    totals.serveSub[2] += elapsed(ownedMark);
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
@@ -3447,9 +3473,12 @@ private:
                     write(span.address, bytes);
                     continue;
                 }
-            } else if (bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach)) {
+                totals.serveSub[2] += elapsed(ownedMark);
+            } else if (bytes <= KnownBufferLimitBytes && !gpuWritten) {
+                const auto ownedMark = std::chrono::steady_clock::now();
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped != 0u && ownedEntry.address == address && ownedEntry.bytes == bytes && ownedEntry.removals == currentRemovals && ownedEntry.frame == currentFrame) {
+                    totals.serveSub[2] += elapsed(ownedMark);
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
@@ -3459,6 +3488,7 @@ private:
                 RouteMemory::OwnedSpan span;
                 if (((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
                     ownedEntry = {address, bytes, currentRemovals, currentFrame, span.address};
+                    totals.serveSub[2] += elapsed(ownedMark);
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
@@ -3466,8 +3496,10 @@ private:
                     write(span.address, bytes);
                     continue;
                 }
+                totals.serveSub[2] += elapsed(ownedMark);
             }
             if (preferOwned && copyReadOnly()) continue;
+            const auto mappedMark = std::chrono::steady_clock::now();
             auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
             std::uint64_t mapped = 0u;
             if (mappedEntry.mapped != 0u && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
@@ -3485,6 +3517,7 @@ private:
                 }
                 if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped};
             }
+            totals.serveSub[3] += elapsed(mappedMark);
             if (mapped != 0u) {
                 totals.knownMapped++;
                 noteKnownPath("mapped", address, bytes);
@@ -4929,6 +4962,7 @@ private:
                 if (stale[position]) rebind.push_back(position);
             }
         }
+        totals.rebindSub[0] += elapsed(tMark);
         SampledHoist hoist;
         if (!rebind.empty()) {
             hoist.table = Resolve::Surfaces();
@@ -4949,7 +4983,9 @@ private:
             if (!refusedImage.empty()) refusedImage.clear();
             const auto prevMemory = entry.memory[position];
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
+                const auto storageMark = std::chrono::steady_clock::now();
                 auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
+                totals.rebindSub[3] += elapsed(storageMark);
                 if (record == nullptr) {
                     entry.bound.reset();
                     const auto why = "table storage image without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + ")";
@@ -4963,7 +4999,11 @@ private:
                 entry.records[position] = std::move(record);
                 continue;
             }
-            if (!ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist)) {
+            const auto slotMark = std::chrono::steady_clock::now();
+            const auto hitsBefore = totals.sampledMemoHits;
+            const bool slotOk = ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
+            totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
+            if (!slotOk) {
                 entry.bound.reset();
                 const auto why = "table image without a record (" + (refusedImage.empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : refusedImage) + ")";
                 noteImage(stage, Downgrades::Kind::UpstreamSampled, deferred.index, deferred.request, why.c_str());
@@ -8111,6 +8151,7 @@ private:
     std::array<CleanConsumeEntry, 2048> cleanConsumeCache{};
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
     std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
+    std::array<MappedKnownEntry, 4096> mirrorSpanCache{};
     std::array<StaticSetEntry, 256> staticSetCache{};
     PFN_vkAllocateDescriptorSets allocateDescriptorSetsFn = nullptr;
     std::uint64_t cachedSetSerial = 0;
