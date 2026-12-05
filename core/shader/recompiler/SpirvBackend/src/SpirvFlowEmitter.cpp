@@ -191,7 +191,7 @@ std::uint32_t EmitWaveMaskBranchCondition(SpirvValueEmitContext& ctx, const Bloc
 
 std::uint32_t EmitBranchCondition(SpirvValueEmitContext& ctx, const BlockInfo& info) {
     const auto condition = info.terminator.condition;
-    if (ctx.otherHalf == nullptr && IsWaveMaskBranch(condition)) {
+    if (!ctx.state.independentLane && ctx.otherHalf == nullptr && IsWaveMaskBranch(condition)) {
         return EmitWaveMaskBranchCondition(ctx, info);
     }
     if (ctx.otherHalf == nullptr || condition == BranchCondition::ScalarInstruction || condition == BranchCondition::GotoVariable || condition == BranchCondition::IndirectTarget) {
@@ -1341,7 +1341,7 @@ std::uint32_t emitLaneWords(SpirvValueEmitContext& ctx, const IrValue* low, cons
 void prepareLaneFold(SpirvEmitterState& state) {
     if (state.laneFoldReady) return;
     state.laneFoldReady = true;
-    if (!state.spannedWave || state.laneCount != 1u || state.program.WaveSize() != 64u || !laneFoldEnabled()) return;
+    if ((!state.spannedWave && !state.independentLane) || state.laneCount != 1u || state.program.WaveSize() != 64u || !laneFoldEnabled()) return;
     std::unordered_set<const IrValue*> candidates;
     for (const IrBlock* block : state.program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
@@ -1509,6 +1509,165 @@ bool PrecedesEveryMemoryAccess(const IrProgram& program, const IrValue& barrier)
     return false;
 }
 
+}
+
+bool isSelectOpcode(IrOpcode op) {
+    return op == IrOpcode::Select || op == IrOpcode::SelectU1 || op == IrOpcode::SelectF32 || op == IrOpcode::SelectU32;
+}
+
+bool CanUseIndependentLane(SpirvEmitterState& state) {
+    static const bool enabled = std::getenv("APS5_RECODE_NO_INDEPENDENT_LANE") == nullptr;
+    if (!enabled) return false;
+    if (state.program.Resources().stage != IrShaderStage::Compute || state.program.WaveSize() != 64u || state.hostSubgroupSize != 32u) return false;
+    if (state.requirements.computeDerivatives || state.program.Metadata().splitState ||
+        state.requirements.ldsLock || state.requirements.ldsBufferInt64Atomics ||
+        state.requirements.bufferAtomicLocks || state.requirements.imageAtomicLocks || state.requirements.subgroupShuffle) {
+        return false;
+    }
+    state.independentLane = true;
+    state.laneFoldReady = false;
+    prepareLaneFold(state);
+    bool ok = true;
+    for (const IrBlock* block : state.program.BlockOrder()) {
+        if (block == nullptr) continue;
+        for (const IrValue* inst : block->Instructions()) {
+            if (SharedAccessOf(inst->Opcode()) != SharedAccess::None) {
+                ok = false;
+                break;
+            }
+            switch (inst->Opcode()) {
+                case IrOpcode::Barrier:
+                case IrOpcode::ReadFirstLane:
+                case IrOpcode::ReadLane:
+                case IrOpcode::WriteLane:
+                case IrOpcode::DppMoveU32:
+                case IrOpcode::DppUpdateU32:
+                case IrOpcode::Permlane16U32:
+                case IrOpcode::BpermuteU32:
+                case IrOpcode::PermuteU32:
+                case IrOpcode::SwizzleU32:
+                case IrOpcode::WindowLaneGuard:
+                case IrOpcode::GetExec:
+                case IrOpcode::SetExec:
+                case IrOpcode::GetExecLo:
+                case IrOpcode::SetExecLo:
+                case IrOpcode::GetExecHi:
+                case IrOpcode::SetExecHi:
+                    ok = false;
+                    break;
+                case IrOpcode::Ballot:
+                case IrOpcode::LaneId:
+                    if (!state.laneFoldSkip.contains(inst)) ok = false;
+                    break;
+                default:
+                    break;
+            }
+            if (!ok) break;
+        }
+        if (!ok) break;
+    }
+    if (ok) {
+        const auto& blocks = state.program.BlockOrder();
+        const auto& blockInfo = state.program.Metadata().blockInfo;
+        if (blocks.size() != blockInfo.size()) {
+            ok = false;
+        } else {
+            std::unordered_map<const IrBlock*, const BlockInfo*> blockInfoMap;
+            blockInfoMap.reserve(blocks.size());
+            for (std::size_t i = 0; i < blocks.size(); ++i) {
+                if (blocks[i] != nullptr) blockInfoMap.emplace(blocks[i], &blockInfo[i]);
+            }
+            const auto collectRegion = [](std::span<const IrBlock* const> starts, const IrBlock* stopBlock) {
+                std::unordered_set<const IrBlock*> inside;
+                std::vector<const IrBlock*> stack;
+                for (const IrBlock* start : starts) {
+                    if (start != nullptr && start != stopBlock && inside.insert(start).second) stack.push_back(start);
+                }
+                while (!stack.empty()) {
+                    const IrBlock* current = stack.back();
+                    stack.pop_back();
+                    for (const IrBlock* succ : current->Successors()) {
+                        if (succ != nullptr && succ != stopBlock && inside.insert(succ).second) stack.push_back(succ);
+                    }
+                }
+                return inside;
+            };
+            const auto isSafeLiveOut = [&](const IrValue* inst, const std::unordered_set<const IrBlock*>& inside) {
+                if (state.laneFoldSkip.contains(inst) || state.laneFoldRoots.contains(inst) || isSelectOpcode(inst->Opcode())) return true;
+                if (inst->Opcode() != IrOpcode::Phi) return false;
+                for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
+                    const IrValue* arg = inst->Argument(a)->Resolve();
+                    if (arg->HasImmediate()) continue;
+                    if (inside.contains(arg->Parent()) && !isSelectOpcode(arg->Opcode())) return false;
+                }
+                return true;
+            };
+            const auto checkRegion = [&](const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge) {
+                for (const IrBlock* b : inside) {
+                    for (const IrValue* inst : b->Instructions()) {
+                        for (const IrValue* user : inst->Uses()) {
+                            if (!inside.contains(user->Parent()) && !isSafeLiveOut(inst, inside)) return false;
+                        }
+                    }
+                }
+                for (const IrValue* inst : merge->Instructions()) {
+                    if (inst->Opcode() != IrOpcode::Phi) break;
+                    if (state.laneFoldSkip.contains(inst) || state.laneFoldRoots.contains(inst)) continue;
+                    const IrValue* first = nullptr;
+                    bool allSame = true;
+                    bool allSelect = true;
+                    for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
+                        const IrValue* arg = inst->Argument(a)->Resolve();
+                        if (first == nullptr) first = arg;
+                        else if (arg != first) allSame = false;
+                        if (arg->HasImmediate() || !isSelectOpcode(arg->Opcode())) allSelect = false;
+                    }
+                    if (!allSame && !allSelect) return false;
+                }
+                return true;
+            };
+            for (std::size_t i = 0; i < blocks.size() && ok; ++i) {
+                if (blocks[i] == nullptr) continue;
+                const auto& info = blockInfo[i];
+                if (info.terminator.loopHeader) {
+                    if (info.terminator.mergeBlock == InvalidControlFlowId) {
+                        ok = false;
+                        break;
+                    }
+                    const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
+                    const std::array<const IrBlock*, 1> starts{blocks[i]};
+                    const auto inside = collectRegion(starts, merge);
+                    bool hasWaveMaskBranch = false;
+                    for (const IrBlock* b : inside) {
+                        const auto found = blockInfoMap.find(b);
+                        if (found != blockInfoMap.end() && IsWaveMaskBranch(found->second->terminator.condition)) {
+                            hasWaveMaskBranch = true;
+                            break;
+                        }
+                    }
+                    if (hasWaveMaskBranch && !checkRegion(inside, merge)) ok = false;
+                } else if (IsWaveMaskBranch(info.terminator.condition)) {
+                    if (info.terminator.mergeBlock == InvalidControlFlowId) {
+                        ok = false;
+                        break;
+                    }
+                    const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
+                    const auto& succs = blocks[i]->Successors();
+                    std::vector<const IrBlock*> starts(succs.begin(), succs.end());
+                    const auto inside = collectRegion(starts, merge);
+                    if (!checkRegion(inside, merge)) ok = false;
+                }
+            }
+        }
+    }
+    if (!ok) {
+        state.independentLane = false;
+        state.laneFoldReady = false;
+        state.laneFoldRoots.clear();
+        state.laneFoldSkip.clear();
+        return false;
+    }
+    return true;
 }
 
 void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& functionState, const IrProgram& program) {
