@@ -3385,12 +3385,18 @@ private:
                 totals.knownSkipped++;
                 tallyKnownPath(stage, "zero-block");
                 if (Downgrades::Active()) {
-                    char detail[160] = "not captured";
-                    if (index < known.size()) {
-                        const auto& value = known[index];
-                        std::snprintf(detail, sizeof(detail), "%s %u words, available mask %02x, words %08x %08x %08x %08x", index < infos.size() && infos[index].Pointer() ? "pointer" : "descriptor", value.dwordCount, static_cast<unsigned>(value.availableDwordMask), value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3]);
+                    auto& noted = knownNullNotedCache[static_cast<std::size_t>(((stage.program.codeAddress * 11400714819323198485ull) ^ (static_cast<std::uint64_t>(index) * 14029467366897019727ull)) >> 55u) & (knownNullNotedCache.size() - 1u)];
+                    if (stage.program.codeAddress != 0u && noted.first == stage.program.codeAddress && noted.second == index) {
+                        Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::KnownNull, index, {});
+                    } else {
+                        char detail[160] = "not captured";
+                        if (index < known.size()) {
+                            const auto& value = known[index];
+                            std::snprintf(detail, sizeof(detail), "%s %u words, available mask %02x, words %08x %08x %08x %08x", index < infos.size() && infos[index].Pointer() ? "pointer" : "descriptor", value.dwordCount, static_cast<unsigned>(value.availableDwordMask), value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3]);
+                        }
+                        Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::KnownNull, index, detail);
+                        noted = {stage.program.codeAddress, index};
                     }
-                    Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::KnownNull, index, detail);
                 }
                 write(zero, 0u);
                 continue;
@@ -8175,6 +8181,7 @@ private:
         std::uint64_t epoch = 0;
     };
     std::array<CleanConsumeEntry, 8192> cleanConsumeCache{};
+    std::array<std::pair<std::uint64_t, std::uint32_t>, 512> knownNullNotedCache{};
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
     std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
     std::array<MappedKnownEntry, 4096> mirrorSpanCache{};
