@@ -2552,14 +2552,11 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
     for (std::uint32_t table = 0; table < count; table++) {
         const auto& before = previousTables[table];
         const auto& after = tables[table];
-        if (before.words.Shares(after.words) || std::ranges::equal(before.words.Span(), after.words.Span())) continue;
+        const bool sameCodes = before.codes.Shares(after.codes) || std::ranges::equal(before.codes.Span(), after.codes.Span());
+        if (sameCodes && (before.words.Shares(after.words) || std::ranges::equal(before.words.Span(), after.words.Span()))) continue;
         if (users[table] == 0u) continue;
         if (samplerTable[table] || users[table] != 1u) {
             refusal = samplerTable[table] ? "sampler table" : "shared table";
-            return nullptr;
-        }
-        if (before.words.size() != after.words.size()) {
-            refusal = "word count";
             return nullptr;
         }
         const auto header = Abi::TableHeader(table);
@@ -2571,6 +2568,150 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
         const auto& image = info.images[resource];
         const auto& modes = info.runtimeImageModes.at(resource);
         const auto mapStart = out->map[header + Abi::TableMapStart];
+        const auto findOrAddPoison = [&](const DescriptorValue& descWords, PoisonReason poisonReason) -> std::uint32_t {
+            std::uint32_t poisonIndex = static_cast<std::uint32_t>(out->poison.size());
+            for (std::uint32_t idx = 0; idx < out->poison.size(); ++idx) {
+                const auto& record = out->poison[idx];
+                if (record.resource == resource && record.reason == poisonReason && record.words == descWords.dwords && record.dwordCount == descWords.dwordCount) {
+                    poisonIndex = idx;
+                    break;
+                }
+            }
+            if (poisonIndex == out->poison.size()) {
+                out->poison.push_back({descWords.dwords, descWords.dwordCount, resource, poisonReason});
+                out->map[Abi::HeaderPoisonCount] = static_cast<std::uint32_t>(out->poison.size());
+            }
+            return Abi::PoisonCode(poisonIndex);
+        };
+        if (!sameCodes || before.words.size() != after.words.size()) {
+            if (before.keys != after.keys) {
+                refusal = "key count";
+                return nullptr;
+            }
+            std::vector<std::uint32_t> codeOffsets(after.words.size(), ~0u);
+            for (std::uint32_t key = 0; key < after.keys; ++key) {
+                const auto oldCode = before.codes[key];
+                const auto newCode = after.codes[key];
+                if ((oldCode & Abi::PoisonFlag) != 0u && oldCode == newCode) continue;
+                if ((oldCode & Abi::PoisonFlag) == 0u && (newCode & Abi::PoisonFlag) == 0u && oldCode < before.words.size() && newCode < after.words.size() && before.words[oldCode] == after.words[newCode]) continue;
+                if (!usesCounted) {
+                    if (!countElementUses()) {
+                        refusal = "shared table";
+                        return nullptr;
+                    }
+                    usesCounted = true;
+                }
+                const auto oldOffset = out->map.at(mapStart + key);
+                if (oldOffset != Abi::NullCode && (oldOffset & Abi::PoisonFlag) == 0u && (out->map.at(oldOffset + Abi::ImageRecordFlags) & Abi::PoisonFlag) == 0u) {
+                    const auto oldElement = out->map.at(oldOffset + Abi::ImageRecordElement);
+                    if (oldElement < elementUses.size() && elementUses[oldElement] > 0u) elementUses[oldElement]--;
+                }
+                std::uint32_t newMapped = Abi::NullCode;
+                if ((newCode & Abi::PoisonFlag) != 0u) {
+                    const auto pReason = static_cast<PoisonReason>(newCode & ~Abi::PoisonFlag);
+                    newMapped = (pReason == PoisonReason::OutsideDomain) ? Abi::PoisonCode(Abi::OutsideDomainPoison) : findOrAddPoison(DescriptorValue{}, pReason);
+                } else if (newCode >= after.words.size()) {
+                    refusal = "code out of range";
+                    return nullptr;
+                } else if (codeOffsets[newCode] != ~0u) {
+                    newMapped = codeOffsets[newCode];
+                } else {
+                    const auto words = gcnTableImageWords(after.words[newCode]);
+                    if ((words.availableDwordMask & (1u << 3u)) == 0u) {
+                        refusal = "new value null or outside";
+                        return nullptr;
+                    }
+                    if (nullImageDescriptor(image, words)) {
+                        newMapped = Abi::NullCode;
+                    } else {
+                        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
+                        if ((decoded & DecodeFailed) != 0u) {
+                            newMapped = findOrAddPoison(words, static_cast<PoisonReason>(decoded & ~DecodeFailed));
+                        } else {
+                            const auto& mode = modes.at(decoded);
+                            if (mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray) {
+                                newMapped = findOrAddPoison(words, PoisonReason::Multisampled);
+                            } else if (requiresPointSampler(mode) && reducingSampler[resource]) {
+                                newMapped = findOrAddPoison(words, PoisonReason::Reduction);
+                            } else {
+                                auto element = words.dwords;
+                                if (image.packed && image.resourceClass == ImageResourceClass::Storage) {
+                                    auto viewFormat = mode.packedFormat;
+                                    switch (viewFormat) {
+                                        case IrBufferFormat::Format16SInt: viewFormat = IrBufferFormat::Format16UInt; break;
+                                        case IrBufferFormat::Format8_8SInt: viewFormat = IrBufferFormat::Format8_8UInt; break;
+                                        case IrBufferFormat::Format16_16SInt: viewFormat = IrBufferFormat::Format16_16UInt; break;
+                                        case IrBufferFormat::Format32SInt: viewFormat = IrBufferFormat::Format32UInt; break;
+                                        case IrBufferFormat::Format32_32SInt: viewFormat = IrBufferFormat::Format32_32UInt; break;
+                                        case IrBufferFormat::Format32_32_32_32SInt: viewFormat = IrBufferFormat::Format32_32_32_32UInt; break;
+                                        default: break;
+                                    }
+                                    element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
+                                }
+                                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                                const auto kind = DescriptorBindingForImage(mode);
+                                const auto existing = std::ranges::find_if(out->elements, [&](const ImageTableElement& entry) {
+                                    return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
+                                });
+                                std::uint32_t targetSlot = 0u;
+                                if (existing != out->elements.end()) {
+                                    targetSlot = static_cast<std::uint32_t>(existing - out->elements.begin());
+                                    out->elements[targetSlot].samplers |= directSamplers[resource];
+                                    elementUses[targetSlot]++;
+                                } else {
+                                    std::uint32_t slot = ~0u;
+                                    for (std::uint32_t i = 0; i < elementUses.size(); ++i) {
+                                        if (elementUses[i] == 0u) {
+                                            slot = i;
+                                            break;
+                                        }
+                                    }
+                                    if (slot != ~0u) {
+                                        out->elements[slot] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
+                                        elementUses[slot] = 1u;
+                                        targetSlot = slot;
+                                    } else if (out->elements.size() < 32768u) {
+                                        ensureTailTruncated();
+                                        targetSlot = static_cast<std::uint32_t>(out->elements.size());
+                                        out->elements.push_back({element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64});
+                                        elementUses.push_back(1u);
+                                    } else {
+                                        refusal = "element shared";
+                                        return nullptr;
+                                    }
+                                }
+                                if (out->map.size() + Abi::ImageRecordWords + out->elements.size() + out->samplers.size() / Abi::SamplerEntryElements > 1048576u) {
+                                    refusal = "map size";
+                                    return nullptr;
+                                }
+                                ensureTailTruncated();
+                                const auto newOffset = static_cast<std::uint32_t>(out->map.size());
+                                out->map.push_back(decoded << Abi::ModeShift);
+                                out->map.push_back(words.dwords[3]);
+                                out->map.push_back(targetSlot);
+                                newMapped = newOffset;
+                            }
+                        }
+                    }
+                    codeOffsets[newCode] = newMapped;
+                }
+                if (newMapped != Abi::NullCode && (newMapped & Abi::PoisonFlag) == 0u && (out->map.at(newMapped + Abi::ImageRecordFlags) & Abi::PoisonFlag) == 0u && codeOffsets[newCode] == newMapped) {
+                    const auto mappedElement = out->map.at(newMapped + Abi::ImageRecordElement);
+                    if (key > 0u && mappedElement < elementUses.size()) {
+                        bool firstForCode = true;
+                        for (std::uint32_t prev = 0; prev < key; ++prev) {
+                            if (after.codes[prev] == newCode) {
+                                firstForCode = false;
+                                break;
+                            }
+                        }
+                        if (!firstForCode) elementUses[mappedElement]++;
+                    }
+                }
+                out->map[mapStart + key] = newMapped;
+            }
+            continue;
+        }
         std::vector<std::uint32_t> firstKey(after.words.size(), ~0u);
         for (std::uint32_t key = 0; key < after.keys; key++) {
             const auto code = after.codes[key];

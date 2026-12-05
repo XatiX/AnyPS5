@@ -558,9 +558,16 @@ struct CaptureMemoTable {
     std::array<std::mutex, Stripes> maskStripes;
     std::array<std::array<CaptureMemoEntry, Ways>, Sets> sets{};
     std::array<ArtifactMask, MaskSlots> artifactMasks{};
+    std::array<CaptureMemoKey, MaskSlots> lastArtifactKey{};
     std::atomic<std::uint64_t> clock{0};
     std::atomic<std::uint64_t> hits{0};
     std::atomic<std::uint64_t> misses{0};
+    std::atomic<std::uint64_t> missFirstArtifact{0};
+    std::atomic<std::uint64_t> missUserData{0};
+    std::atomic<std::uint64_t> missPixelHash{0};
+    std::atomic<std::uint64_t> missVertexHash{0};
+    std::atomic<std::uint64_t> missComputeHash{0};
+    std::atomic<std::uint64_t> missOtherKey{0};
     std::atomic<std::uint64_t> invalidated{0};
     std::atomic<std::uint64_t> missAllocGen{0};
     std::atomic<std::uint64_t> missWatched{0};
@@ -654,7 +661,7 @@ void maybeReportCaptureMemo(CaptureMemoTable& table) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "[recode-capture-memo] hits %llu misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+    std::fprintf(stderr, "[recode-capture-memo] hits %llu misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)));
 }
 
 template <typename Lap>
@@ -812,7 +819,19 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             else table.missWatched.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-        if (!foundKey) table.misses.fetch_add(1, std::memory_order_relaxed);
+        if (!foundKey) {
+            table.misses.fetch_add(1, std::memory_order_relaxed);
+            const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
+            std::lock_guard whyLock(table.maskStripes[whySlot & (CaptureMemoTable::Stripes - 1u)]);
+            auto& prev = table.lastArtifactKey[whySlot];
+            if (prev.artifact != memoKey.artifact) table.missFirstArtifact.fetch_add(1, std::memory_order_relaxed);
+            else if (prev.userDataCount != memoKey.userDataCount || prev.userDataMask != memoKey.userDataMask || prev.userData != memoKey.userData) table.missUserData.fetch_add(1, std::memory_order_relaxed);
+            else if (prev.pixelHash != memoKey.pixelHash) table.missPixelHash.fetch_add(1, std::memory_order_relaxed);
+            else if (prev.vertexHash != memoKey.vertexHash) table.missVertexHash.fetch_add(1, std::memory_order_relaxed);
+            else if (prev.computeHash != memoKey.computeHash) table.missComputeHash.fetch_add(1, std::memory_order_relaxed);
+            else table.missOtherKey.fetch_add(1, std::memory_order_relaxed);
+            prev = memoKey;
+        }
         maybeReportCaptureMemo(table);
     }
     auto invocation = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
@@ -965,6 +984,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 slot.shape = stage.shape;
                 slot.words = stage.words;
                 slot.targetMerges = stage.targetMerges;
+            }
+            {
+                const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
+                std::lock_guard whyLock(table.maskStripes[whySlot & (CaptureMemoTable::Stripes - 1u)]);
+                table.lastArtifactKey[whySlot] = memoKey;
             }
         }
     }
