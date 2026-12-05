@@ -588,14 +588,16 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const auto& written = core.Written();
                 const auto& pages = core.Pages();
                 const bool anyWritten = !written.Empty();
-                currentShared = Events::Shared().Serial();
-                const bool canSkipMemcmp = currentShared != 0u && entry.verifiedSerial == currentShared && !pages.HasPendingFaults();
+                const auto& events = Events::Shared();
+                currentShared = events.Serial();
+                const bool noPendingFaults = currentShared != 0u && !pages.HasPendingFaults();
+                const bool sameSerial = noPendingFaults && entry.verifiedSerial == currentShared;
                 for (const auto& span : entry.watched) {
                     if (anyWritten && written.Any(span.address, span.bytes.size())) {
                         matched = false;
                         break;
                     }
-                    if (canSkipMemcmp && pages.QuietIn(span.address, span.bytes.size())) continue;
+                    if (noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(span.address, span.bytes.size(), entry.verifiedSerial))) && pages.QuietIn(span.address, span.bytes.size())) continue;
                     const void* live = GuestMemory::OwnStoreTarget(span.address, span.bytes.size());
                     if (live == nullptr || std::memcmp(live, span.bytes.data(), span.bytes.size()) != 0) {
                         matched = false;
@@ -717,12 +719,12 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     if (!canMemo) {
         captureMemoTable().skipCanMemo.fetch_add(1, std::memory_order_relaxed);
     } else if (capture->snapshot.tables.nested.empty()) {
-        if (recent.size() > 256u) {
+        if (recent.size() > 512u) {
             captureMemoTable().skipRegions.fetch_add(1, std::memory_order_relaxed);
         } else {
             std::size_t totalBytes = 0;
             for (const auto& region : recent) totalBytes += region.bytes.size();
-            if (totalBytes > 524288u) {
+            if (totalBytes > 2097152u) {
                 captureMemoTable().skipBytes.fetch_add(1, std::memory_order_relaxed);
             } else {
                 std::vector<WatchedSpan> watched;
