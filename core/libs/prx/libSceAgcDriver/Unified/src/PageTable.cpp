@@ -514,7 +514,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
     return ranges;
 }
 
-std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written) {
+std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written, const std::function<void(std::span<const std::uint64_t>)>& prepare, std::size_t* pageCursor) {
     std::lock_guard lock(mutex);
     auto& pages = consumePagesScratch;
     pages.clear();
@@ -564,7 +564,10 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
     const auto epoch = framePaced ? frameEpoch : consumeEpoch;
     std::uint64_t cachedRegionIdx = ~std::uint64_t{0};
     Region* cachedRegion = nullptr;
-    for (const auto page : pages) {
+    if (prepare && pages.size() > 1u) prepare(pages);
+    for (std::size_t idx = 0; idx < pages.size(); ++idx) {
+        if (pageCursor != nullptr) *pageCursor = idx;
+        const auto page = pages[idx];
         const auto rIdx = page / RegionPages;
         if (rIdx != cachedRegionIdx) {
             cachedRegionIdx = rIdx;

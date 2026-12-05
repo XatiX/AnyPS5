@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +123,35 @@ bool Protector::Readable(std::uint64_t address) {
     const iovec local{&probe, 1};
     const iovec remote{reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), 1};
     return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == 1;
+#endif
+}
+
+void Protector::QueryReadableBatch(std::span<const std::uint64_t> addresses, std::vector<std::uint8_t>& readable) {
+    readable.resize(addresses.size());
+    if (addresses.empty()) return;
+#ifdef _WIN32
+    constexpr std::size_t ChunkPages = 1024u;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, ChunkPages> info{};
+    const auto process = GetCurrentProcess();
+    for (std::size_t base = 0; base < addresses.size(); base += ChunkPages) {
+        const auto count = std::min(ChunkPages, addresses.size() - base);
+        for (std::size_t k = 0; k < count; ++k) {
+            info[k].VirtualAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(pageDown(addresses[base + k])));
+            info[k].VirtualAttributes.Flags = 0;
+        }
+        const bool ok = K32QueryWorkingSetEx(process, info.data(), static_cast<DWORD>(count * sizeof(PSAPI_WORKING_SET_EX_INFORMATION))) != 0;
+        for (std::size_t k = 0; k < count; ++k) {
+            if (ok && info[k].VirtualAttributes.Valid != 0) {
+                const auto protection = static_cast<DWORD>(info[k].VirtualAttributes.Win32Protection);
+                const auto held = protection & 0xffu;
+                readable[base + k] = ((protection & PAGE_GUARD) == 0 && held != PAGE_NOACCESS && held != 0) ? 1u : 0u;
+            } else {
+                readable[base + k] = Readable(addresses[base + k]) ? 1u : 0u;
+            }
+        }
+    }
+#else
+    for (std::size_t i = 0; i < addresses.size(); ++i) readable[i] = Readable(addresses[i]) ? 1u : 0u;
 #endif
 }
 

@@ -32,6 +32,7 @@ public:
     void AllowArm(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool NeverArmed(std::uint64_t address) const;
     [[nodiscard]] static bool Readable(std::uint64_t address);
+    static void QueryReadableBatch(std::span<const std::uint64_t> addresses, std::vector<std::uint8_t>& readable);
     [[nodiscard]] static const char* RegionKind(std::uint64_t address);
     [[nodiscard]] static bool SectionBacked(std::uint64_t address);
     [[nodiscard]] static std::vector<DirtyRange> ReadableRanges(std::uint64_t address, std::uint64_t size);

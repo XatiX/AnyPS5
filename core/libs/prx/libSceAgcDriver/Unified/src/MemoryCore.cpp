@@ -161,13 +161,14 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
     return rehash(page, proven, okBegin, okEnd);
 }
 
-bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd) {
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint) {
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     const auto epoch = consumeEpoch.load(std::memory_order_acquire);
     auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
     if (!rehashEveryDraw && !proven && page != 0u && fast.page == page && fast.epoch == epoch) return false;
     const auto address = page * PageBytes;
-    if (!pageReadableCached(address, okBegin, okEnd)) {
+    const bool isReadable = readableHint >= 0 ? (readableHint != 0) : pageReadableCached(address, okBegin, okEnd);
+    if (!isReadable) {
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
         return proven;
     }
@@ -267,8 +268,34 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     changes.clear();
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    const PageTable::WriteCheck written = [this, &okBegin, &okEnd](std::uint64_t page, bool proven) { return rehash(page, proven, okBegin, okEnd); };
-    auto ranges = pages.ConsumeDirtyIn(spans, changes, written);
+    std::vector<std::uint8_t> batchReadable;
+    std::vector<std::uint64_t> batchAddrs;
+    std::vector<std::size_t> batchIndices;
+    std::vector<std::uint8_t> batchOut;
+    std::size_t pageCursor = 0;
+    const auto prepare = [&](std::span<const std::uint64_t> dirtyPages) {
+        batchReadable.assign(dirtyPages.size(), 2u);
+        batchAddrs.clear();
+        batchIndices.clear();
+        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+        const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+        for (std::size_t i = 0; i < dirtyPages.size(); ++i) {
+            const auto page = dirtyPages[i];
+            const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
+            if (!rehashEveryDraw && page != 0u && fast.page == page && fast.epoch == epoch) continue;
+            batchIndices.push_back(i);
+            batchAddrs.push_back(page * PageBytes);
+        }
+        if (!batchAddrs.empty()) {
+            Protector::QueryReadableBatch(batchAddrs, batchOut);
+            for (std::size_t k = 0; k < batchIndices.size(); ++k) batchReadable[batchIndices[k]] = batchOut[k];
+        }
+    };
+    const PageTable::WriteCheck written = [this, &okBegin, &okEnd, &batchReadable, &pageCursor](std::uint64_t page, bool proven) {
+        const int hint = pageCursor < batchReadable.size() && batchReadable[pageCursor] != 2u ? static_cast<int>(batchReadable[pageCursor]) : -1;
+        return rehash(page, proven, okBegin, okEnd, hint);
+    };
+    auto ranges = pages.ConsumeDirtyIn(spans, changes, written, prepare, &pageCursor);
     if (changes.empty() && ranges.empty()) return {};
     protector.Apply(changes);
     for (const auto& range : ranges) {

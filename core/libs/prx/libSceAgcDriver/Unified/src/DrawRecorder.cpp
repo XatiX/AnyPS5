@@ -3102,9 +3102,9 @@ private:
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
         const bool pageAligned = (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u;
         auto& entry = notedWriteCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
-        if (!notesEvery && entry.serial == serial && entry.address == address && entry.bytes == bytes) {
+        if (!notesEvery && entry.address == address && entry.bytes == bytes) {
             const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-            const bool stillOwned = !entry.gpuOnly && pageAligned && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes);
+            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && pageAligned && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes);
             if (stillGpuOnly || stillOwned) {
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += bytes;
