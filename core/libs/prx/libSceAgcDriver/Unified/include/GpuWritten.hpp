@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -47,13 +48,22 @@ private:
     };
     using Pieces = std::map<std::uint64_t, Piece>;
 
+    static constexpr std::uint32_t RegionShift = 22u;
+    static constexpr std::size_t RegionBuckets = 1024u;
+    static constexpr std::size_t RegionWords = RegionBuckets / 64u;
+
     Pieces::iterator firstOverlapping(std::uint64_t begin);
     Pieces::const_iterator firstOverlapping(std::uint64_t begin) const;
     std::uint64_t carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence = 0);
+    void markRange(std::uint64_t begin, std::uint64_t end, std::int32_t delta);
+    bool mayOverlap(std::uint64_t address, std::uint64_t end) const;
 
     mutable std::mutex mutex;
     Pieces pieces;
     std::atomic<bool> hasPieces{false};
+    std::array<std::uint32_t, RegionBuckets> regionCounts{};
+    std::array<std::atomic<std::uint64_t>, RegionWords> regionBits{};
+    std::atomic<std::uint32_t> widePieces{0};
     std::uint64_t nextSequence = 0;
     std::uint64_t heldBytes = 0;
     GpuWrittenCounts counts;

@@ -26,6 +26,49 @@ GpuWritten::Pieces::const_iterator GpuWritten::firstOverlapping(std::uint64_t be
     return it;
 }
 
+void GpuWritten::markRange(std::uint64_t begin, std::uint64_t end, std::int32_t delta) {
+    if (end <= begin) return;
+    const auto first = begin >> RegionShift;
+    const auto last = (end - 1) >> RegionShift;
+    if (last - first >= RegionBuckets) {
+        if (delta > 0) {
+            widePieces.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            widePieces.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        return;
+    }
+    for (auto b = first; b <= last; ++b) {
+        const auto bucket = static_cast<std::size_t>(b & (RegionBuckets - 1));
+        const auto word = bucket >> 6;
+        const auto mask = std::uint64_t{1} << (bucket & 63u);
+        if (delta > 0) {
+            if (regionCounts[bucket]++ == 0) {
+                regionBits[word].fetch_or(mask, std::memory_order_release);
+            }
+        } else {
+            if (--regionCounts[bucket] == 0) {
+                regionBits[word].fetch_and(~mask, std::memory_order_release);
+            }
+        }
+    }
+}
+
+bool GpuWritten::mayOverlap(std::uint64_t address, std::uint64_t end) const {
+    if (end <= address) return false;
+    if (widePieces.load(std::memory_order_acquire) != 0) return true;
+    const auto first = address >> RegionShift;
+    const auto last = (end - 1) >> RegionShift;
+    if (last - first >= RegionBuckets) return true;
+    for (auto b = first; b <= last; ++b) {
+        const auto bucket = static_cast<std::size_t>(b & (RegionBuckets - 1));
+        const auto word = bucket >> 6;
+        const auto mask = std::uint64_t{1} << (bucket & 63u);
+        if ((regionBits[word].load(std::memory_order_acquire) & mask) != 0) return true;
+    }
+    return false;
+}
+
 std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence) {
     std::uint64_t bytes = 0;
     for (auto it = firstOverlapping(begin); it != pieces.end() && it->first < end;) {
@@ -38,8 +81,15 @@ std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uin
         const auto from = std::max(pieceBegin, begin);
         const auto to = std::min(piece.end, end);
         it = pieces.erase(it);
-        if (pieceBegin < from) pieces.emplace(pieceBegin, Piece{from, piece.serial, piece.sequence});
-        if (to < piece.end) it = pieces.emplace(to, Piece{piece.end, piece.serial, piece.sequence}).first;
+        if (pieceBegin < from) {
+            pieces.emplace(pieceBegin, Piece{from, piece.serial, piece.sequence});
+            markRange(pieceBegin, from, 1);
+        }
+        if (to < piece.end) {
+            it = pieces.emplace(to, Piece{piece.end, piece.serial, piece.sequence}).first;
+            markRange(to, piece.end, 1);
+        }
+        markRange(pieceBegin, piece.end, -1);
         if (removed != nullptr) removed->push_back({from, to, piece.serial});
         bytes += to - from;
     }
@@ -52,25 +102,49 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
     auto sequence = ++nextSequence;
+    if (const auto exact = pieces.find(address); exact != pieces.end() && exact->second.end == end) {
+        exact->second.serial = serial;
+        exact->second.sequence = sequence;
+        ++counts.noted;
+        counts.notedBytes += size;
+        return sequence;
+    }
+    markRange(address, end, 1);
     carve(address, end, Never, nullptr);
     auto begin = address;
     auto last = end;
+    bool hasPrev = false;
+    std::uint64_t prevBegin = 0;
+    std::uint64_t prevEnd = 0;
+    bool hasNext = false;
+    std::uint64_t nextBegin = 0;
+    std::uint64_t nextEnd = 0;
     auto next = pieces.lower_bound(begin);
     if (next != pieces.begin()) {
         const auto previous = std::prev(next);
         if (previous->second.end == begin && previous->second.serial == serial) {
-            begin = previous->first;
+            hasPrev = true;
+            prevBegin = previous->first;
+            prevEnd = previous->second.end;
+            begin = prevBegin;
             pieces.erase(previous);
             sequence = 0;
         }
     }
     if (next != pieces.end() && next->first == last && next->second.serial == serial) {
-        last = next->second.end;
+        hasNext = true;
+        nextBegin = next->first;
+        nextEnd = next->second.end;
+        last = nextEnd;
         pieces.erase(next);
         sequence = 0;
     }
     pieces.emplace(begin, Piece{last, serial, sequence});
+    markRange(begin, last, 1);
     hasPieces.store(true, std::memory_order_release);
+    if (hasPrev) markRange(prevBegin, prevEnd, -1);
+    if (hasNext) markRange(nextBegin, nextEnd, -1);
+    markRange(address, end, -1);
     heldBytes += end - address;
     ++counts.noted;
     counts.notedBytes += end - address;
@@ -90,6 +164,7 @@ std::uint64_t GpuWritten::TakeNoted(std::uint64_t address, std::uint64_t size, s
 std::uint64_t GpuWritten::Pending(std::uint64_t address, std::uint64_t size) const {
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return 0;
     const auto end = endOf(address, size);
+    if (!mayOverlap(address, end)) return 0;
     std::lock_guard lock(mutex);
     std::uint64_t serial = 0;
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) serial = std::max(serial, it->second.serial);
@@ -99,6 +174,7 @@ std::uint64_t GpuWritten::Pending(std::uint64_t address, std::uint64_t size) con
 bool GpuWritten::Any(std::uint64_t address, std::uint64_t size) const {
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return false;
     const auto end = endOf(address, size);
+    if (!mayOverlap(address, end)) return false;
     std::lock_guard lock(mutex);
     const auto it = firstOverlapping(address);
     return it != pieces.end() && it->first < end;
@@ -108,6 +184,7 @@ std::vector<WrittenRange> GpuWritten::In(std::uint64_t address, std::uint64_t si
     std::vector<WrittenRange> ranges;
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return ranges;
     const auto end = endOf(address, size);
+    if (!mayOverlap(address, end)) return ranges;
     std::lock_guard lock(mutex);
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) ranges.push_back({std::max(it->first, address), std::min(it->second.end, end), it->second.serial});
     return ranges;
