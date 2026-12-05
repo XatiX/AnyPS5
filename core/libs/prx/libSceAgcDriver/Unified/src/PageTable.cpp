@@ -1109,15 +1109,34 @@ bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint6
 }
 
 bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const {
-    if (bytes == 0) return false;
+    if (bytes == 0 || gpuOwnedCount.load(std::memory_order_acquire) == 0) return false;
+    static_assert(sizeof(std::atomic<PageState>) == 1);
+    constexpr std::uint64_t allOwned = 0x0101010101010101ull * static_cast<std::uint8_t>(PageState::GpuOwned);
     const auto end = endPage(address, bytes);
-    for (auto page = firstPage(address); page < end; ++page) {
+    for (auto page = firstPage(address); page < end;) {
         const auto* region = tracked(page);
         if (region == nullptr) return false;
         const auto slot = slotOf(page);
-        const auto bit = std::uint64_t{1} << (slot % 64);
-        if (region->states[slot].load(std::memory_order_acquire) != PageState::GpuOwned) return false;
-        if (((region->faulted[slot / 64].load(std::memory_order_acquire) | region->opening[slot / 64].load(std::memory_order_acquire)) & bit) != 0u) return false;
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            if (((region->faulted[at / 64].load(std::memory_order_acquire) | region->opening[at / 64].load(std::memory_order_acquire)) & mask) != 0u) return false;
+            at += span;
+        }
+        auto at = slot;
+        for (; at < stop && at % 8u != 0; ++at) {
+            if (region->states[at].load(std::memory_order_acquire) != PageState::GpuOwned) return false;
+        }
+        for (; at + 8u <= stop; at += 8u) {
+            std::uint64_t wide = 0;
+            std::memcpy(&wide, &region->states[at], sizeof(wide));
+            if (wide != allOwned) return false;
+        }
+        for (; at < stop; ++at) {
+            if (region->states[at].load(std::memory_order_acquire) != PageState::GpuOwned) return false;
+        }
+        page += stop - slot;
     }
     return true;
 }

@@ -62,11 +62,31 @@ void MemoryCore::SetHost(MemoryHost* next) {
 GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty) {
     GpuWriteMark mark;
     if (size == 0) return mark;
+    auto* current = host.load(std::memory_order_acquire);
+    const bool hasPatientView = current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr;
+    static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
+    if (hasPatientView && !alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
+        mark.sequence = written.Note(address, size, serial);
+        const auto end = address + size;
+        const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
+        const auto lastWhole = end & ~(PageBytes - 1);
+        if (firstWhole >= lastWhole) {
+            mark.open.push_back({address, size});
+            openBytes.fetch_add(size, std::memory_order_relaxed);
+        } else {
+            if (address < firstWhole) mark.open.push_back({address, firstWhole - address});
+            mark.owned.push_back({firstWhole, lastWhole - firstWhole});
+            if (lastWhole < end) mark.open.push_back({lastWhole, end - lastWhole});
+            openBytes.fetch_add((firstWhole - address) + (end - lastWhole), std::memory_order_relaxed);
+            ownedPages.fetch_add((lastWhole - firstWhole) / PageBytes, std::memory_order_relaxed);
+        }
+        quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
+        return mark;
+    }
     static const bool keepsEarlierWrites = std::getenv("APS5_RECODE_UPLOAD_OVER_GPU_WRITES") == nullptr;
     const auto earlier = keepsEarlierWrites ? written.In(address, size) : std::vector<WrittenRange>{};
     mark.sequence = written.Note(address, size, serial);
-    auto* current = host.load(std::memory_order_acquire);
-    if (current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr) {
+    if (hasPatientView) {
         takeViewed(mark, address, size, takeDirty);
         dropEarlierWrites(mark, earlier);
         return mark;
