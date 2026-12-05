@@ -1225,6 +1225,40 @@ bool handsOverForWriters() {
     return hands;
 }
 
+bool knownCopyMemoEnabled() {
+    static const bool on = std::getenv("APS5_RECODE_NO_KNOWN_COPY_MEMO") == nullptr;
+    return on;
+}
+
+std::pair<std::uint64_t, std::uint64_t> digestKnownBytes(const void* data, std::size_t size) {
+    const auto* ptr = static_cast<const std::byte*>(data);
+    std::uint64_t h0 = 0x9e3779b97f4a7c15ull ^ size;
+    std::uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (size * 0x94d049bb133111ebull);
+    std::size_t offset = 0;
+    while (offset + 8u <= size) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, ptr + offset, 8u);
+        h0 = (h0 ^ word) * 0x9e3779b185ebca87ull;
+        h0 ^= h0 >> 29u;
+        h1 = (h1 ^ (word + 0x517cc1b727220a95ull)) * 0xc2b2ae3d27d4eb4full;
+        h1 ^= h1 >> 31u;
+        offset += 8u;
+    }
+    if (offset < size) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, ptr + offset, size - offset);
+        h0 = (h0 ^ tail) * 0x9e3779b185ebca87ull;
+        h1 = (h1 ^ (tail + 0x517cc1b727220a95ull)) * 0xc2b2ae3d27d4eb4full;
+    }
+    h0 ^= h0 >> 33u;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33u;
+    h1 ^= h1 >> 30u;
+    h1 *= 0xbf58476d1ce4e5b9ull;
+    h1 ^= h1 >> 27u;
+    return {h0, h1};
+}
+
 struct RecordDumpRequest {
     std::uint32_t width = 0;
     std::int64_t seconds = 0;
@@ -2789,6 +2823,7 @@ public:
         mapBytes = 0;
         spareMapBytes = 0;
         copiedKnownCache.fill({});
+        readableRangeCache.fill({});
         mappedKnownCache.fill({});
         ownedKnownCache.fill({});
         mirrorSpanCache.fill({});
@@ -3885,9 +3920,24 @@ private:
         Downgrades::Note(stage.program.codeAddress, kind, index, text);
     }
 
+    bool rangeReadableCached(std::uint64_t address, std::uint64_t bytes) {
+        if (knownCopyMemoEnabled()) {
+            const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+            const auto forget = GuestMemory::ForgetSerial();
+            const std::size_t slot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (readableRangeCache.size() - 1u);
+            auto& entry = readableRangeCache[slot];
+            if (entry.address == address && entry.bytes == bytes && entry.allocGen == allocGen && entry.forgetSerial == forget) return true;
+            if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return false;
+            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false)) return false;
+            entry = {address, bytes, allocGen, forget};
+            return true;
+        }
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return false;
+        return GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false);
+    }
+
     std::optional<std::uint64_t> ringCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, bool skipPendingCheck = false, bool skipOwnedCheck = false) {
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return std::nullopt;
-        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false)) return std::nullopt;
+        if (!rangeReadableCached(address, bytes)) return std::nullopt;
         if ((!skipOwnedCheck && !MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes)) || (!skipPendingCheck && gpuPending(address, bytes))) return std::nullopt;
         return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
     }
@@ -3916,6 +3966,19 @@ private:
                 return cached.deviceAddress;
             }
         }
+        std::pair<std::uint64_t, std::uint64_t> dirtyDigest{};
+        bool hasDirtyDigest = false;
+        if (!pending && !isQuiet && knownCopyMemoEnabled() && bytes <= 4096u) {
+            auto& cached = copiedKnownCache[cacheSlot];
+            if (cached.serial == serial && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u && cached.hasDigest &&
+                rangeReadableCached(address, bytes) && MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes)) {
+                dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
+                hasDirtyDigest = true;
+                if (dirtyDigest.first == cached.digestLo && dirtyDigest.second == cached.digestHi) {
+                    return cached.deviceAddress;
+                }
+            }
+        }
         const bool fromGuest = pending && knownPendingFromGuest();
         if ((!fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) || (pending && (!overlays || context.recorder == nullptr || ring == nullptr))) {
             totals.knownGpuWritten++;
@@ -3935,7 +3998,10 @@ private:
             }
             totals.knownPendingOverlays++;
         } else if (isQuiet) {
-            copiedKnownCache[cacheSlot] = {serial, currentShared, address, bytes, ringAddress + *offset};
+            copiedKnownCache[cacheSlot] = {serial, currentShared, address, bytes, ringAddress + *offset, 0u, 0u, false};
+        } else if (knownCopyMemoEnabled() && bytes <= 4096u) {
+            if (!hasDirtyDigest) dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
+            copiedKnownCache[cacheSlot] = {serial, 0u, address, bytes, ringAddress + *offset, dirtyDigest.first, dirtyDigest.second, true};
         }
         return ringAddress + *offset;
     }
@@ -8238,8 +8304,18 @@ private:
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
         std::uint64_t deviceAddress = 0;
+        std::uint64_t digestLo = 0;
+        std::uint64_t digestHi = 0;
+        bool hasDigest = false;
     };
     std::array<CopiedKnownEntry, 2048> copiedKnownCache{};
+    struct ReadableRangeEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t allocGen = 0;
+        std::uint64_t forgetSerial = 0;
+    };
+    std::array<ReadableRangeEntry, 4096> readableRangeCache{};
     struct MappedKnownEntry {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
