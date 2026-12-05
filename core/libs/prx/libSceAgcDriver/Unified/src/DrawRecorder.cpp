@@ -2265,6 +2265,75 @@ public:
         return false;
     }
 
+    bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+        if (!indirectPrepatchEnabled() || context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
+        const auto& args = *parameters.indirect;
+        if (args.countIndirect || args.RangeBytes() == 0u || !PatchableArguments(args)) return false;
+        using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+        const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
+        static const bool guardGpuCounts = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD") != nullptr;
+        if (!(rewritten || minOneInstance() || guardGpuCounts)) return false;
+        std::lock_guard lock(mutex);
+        const auto serial = context.recorder->OpenBatchSerial();
+        const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
+        if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) return false;
+        return true;
+    }
+
+    void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items) {
+        if (!indirectPrepatchEnabled() || context.recorder == nullptr || items.empty()) return;
+        std::lock_guard lock(mutex);
+        std::string attachReason;
+        if (!attach(context, attachReason) || ring == nullptr || !space.has_value() || ringAddress == 0u) return;
+        auto* recorder = context.recorder;
+        const auto commands = recorder->Commands();
+        const auto serial = recorder->OpenBatchSerial();
+        const auto completed = recorder->CompletedThrough();
+        if (prepatchedSerial != serial) {
+            prepatchedArguments.clear();
+            prepatchedSerial = serial;
+        }
+        bool anyPatched = false;
+        using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+        static const bool guardGpuCounts = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD") != nullptr;
+        static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
+        for (const auto& item : items) {
+            if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr || item.draw->state->stages.mesh.has_value()) continue;
+            const auto& args = *item.parameters->indirect;
+            const auto bytes = static_cast<std::size_t>(args.RangeBytes());
+            if (bytes == 0u || args.countIndirect || !PatchableArguments(args)) continue;
+            const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
+            if (!(rewritten || minOneInstance() || guardGpuCounts)) continue;
+            const PrepatchedArgumentKey key{item.draw->operation.queue, item.draw->operation.submission, item.draw->operation.packetOffset};
+            if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) continue;
+            if (!mirrorPart("args")) continue;
+            const auto argumentInput = mirrorInput(args.arguments, bytes);
+            if (!argumentInput) continue;
+            const bool needsGpuCheck = (rewritten || minOneInstance() || guardGpuCounts) && !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+            const auto mirrored = needsGpuCheck ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
+            const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentInput->buffer) && mirrored->offset == argumentInput->offset ? mirrored->address : 0u;
+            if (!(rewritten || sourceDevice != 0u)) continue;
+            const auto placed = space->Allocate(bytes, serial, completed);
+            if (!placed.has_value()) break;
+            const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
+            if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + *placed, rules)) {
+                totals.checkedArguments++;
+            } else {
+                PatchIndirectArguments(context, commands, args, argumentInput->buffer, argumentInput->offset, ring->Handle(), *placed);
+                if (minOneInstance()) {
+                    const std::uint32_t one = 1u;
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                    for (std::uint32_t record = 0; record < args.count; ++record) context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, ring->Handle(), *placed + static_cast<VkDeviceSize>(record) * args.stride + 4u, 4, &one);
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                }
+            }
+            prepatchedArguments.insert_or_assign(key, PrepatchedArgument{*placed, bytes, serial});
+            totals.patchedArguments++;
+            anyPatched = true;
+        }
+        if (anyPatched) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+    }
+
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
         const auto waitStarted = std::chrono::steady_clock::now();
         std::lock_guard lock(mutex);
@@ -2807,6 +2876,8 @@ public:
         listReplayStarted.store(false, std::memory_order_release);
         ring.reset();
         ringAddress = 0;
+        prepatchedArguments.clear();
+        prepatchedSerial = 0;
         cachedMirrorTable.reset();
         cachedMirrorDetaches = ~std::uint64_t{0};
         space.reset();
@@ -3948,6 +4019,14 @@ private:
 
     static bool indirectPassContinueEnabled() {
         static const bool enabled = std::getenv("APS5_RECODE_NO_INDIRECT_PASS_CONTINUE") == nullptr;
+        return enabled;
+    }
+
+    static bool indirectPrepatchEnabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("APS5_RECODE_NO_INDIRECT_PREPATCH");
+            return value == nullptr || std::strcmp(value, "0") == 0;
+        }();
         return enabled;
     }
 
@@ -7113,7 +7192,21 @@ private:
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
             const auto* source = reinterpret_cast<const std::byte*>(args.arguments);
             static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
-            if (meshIndirect) {
+            bool prepatched = false;
+            if (!meshIndirect && indirectPrepatchEnabled()) {
+                const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
+                if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end()) {
+                    if (found->second.serial == serial && found->second.bytes == bytes) {
+                        argumentBuffer = ring->Handle();
+                        argumentOffset = found->second.ringOffset;
+                        totals.mirrorArguments++;
+                        prepatched = true;
+                    }
+                    prepatchedArguments.erase(found);
+                }
+            }
+            if (prepatched) {
+            } else if (meshIndirect) {
                 if (ringAddress == 0u) {
                     reason = "mesh indirect requires buffer device address";
                     return false;
@@ -8634,6 +8727,28 @@ private:
     std::uint64_t alignment = 16;
     std::shared_ptr<Graphics::Buffer> ring;
     std::uint64_t ringAddress = 0;
+    struct PrepatchedArgumentKey {
+        std::uint32_t queue = 0;
+        std::uint64_t submission = 0;
+        std::uint32_t packetOffset = 0;
+        bool operator==(const PrepatchedArgumentKey&) const = default;
+    };
+    struct PrepatchedArgumentHash {
+        std::size_t operator()(const PrepatchedArgumentKey& k) const noexcept {
+            std::uint64_t h = 14695981039346656037ull;
+            h = (h ^ k.queue) * 1099511628211ull;
+            h = (h ^ k.submission) * 1099511628211ull;
+            h = (h ^ k.packetOffset) * 1099511628211ull;
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct PrepatchedArgument {
+        VkDeviceSize ringOffset = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t serial = 0;
+    };
+    std::unordered_map<PrepatchedArgumentKey, PrepatchedArgument, PrepatchedArgumentHash> prepatchedArguments;
+    std::uint64_t prepatchedSerial = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
     TargetMemo targetMemo;
     RecordTargetMemo recordTargetMemo;
@@ -9744,6 +9859,16 @@ void NoteKernel(Kernel kernel) {
 bool IdleStores() {
     static const bool idle = !RecordActive() || std::getenv("APS5_RECODE_IDLE_STORE") != nullptr;
     return idle;
+}
+
+bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
+    if (!RecordActive()) return false;
+    return shared().NeedsIndirectPrepatch(context, draw, parameters);
+}
+
+void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items) {
+    if (!RecordActive()) return;
+    shared().PrepatchIndirectArguments(context, items);
 }
 
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason) {

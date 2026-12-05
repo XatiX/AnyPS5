@@ -1035,6 +1035,40 @@ private:
         }
         std::lock_guard lock(RecordMutex());
         stage("recording a draw");
+        if (Record::NeedsIndirectPrepatch(device.graphicsContext(), *item.resolved, *item.parameters)) {
+            const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
+                for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
+                    if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
+                }
+                return false;
+            };
+            const auto samePassTargets = [](const Graphics::State& a, const Graphics::State& b) {
+                if (a.colors.size() != b.colors.size() || a.depth.has_value() != b.depth.has_value()) return false;
+                for (std::size_t index = 0; index < a.colors.size(); ++index) {
+                    if (a.colors[index].address != b.colors[index].address || a.colors[index].format != b.colors[index].format) return false;
+                }
+                if (a.depth.has_value() && a.depth->address != b.depth->address) return false;
+                return true;
+            };
+            if (item.resolved->state != nullptr && !hasNonTargetWrite(*item.resolved)) {
+                std::vector<Record::IndirectPrepatchItem> batch;
+                batch.reserve(64);
+                batch.push_back({item.resolved.get(), &*item.parameters});
+                QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
+                    if (batch.size() >= 64u) return false;
+                    if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
+                    if (next.colorMetadataPass != nullptr || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
+                    if (next.operation.submission != item.operation.submission) return false;
+                    if (!samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
+                    if (hasNonTargetWrite(*next.resolved)) return false;
+                    if (next.parameters->indirect.has_value() && Record::NeedsIndirectPrepatch(device.graphicsContext(), *next.resolved, *next.parameters)) {
+                        batch.push_back({next.resolved.get(), &*next.parameters});
+                    }
+                    return true;
+                });
+                if (batch.size() >= 2u) Record::PrepatchIndirectArguments(device.graphicsContext(), batch);
+            }
+        }
         if (Record::RecordResolved(device.graphicsContext(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
         drawnSinceSeal = true;
     }

@@ -64,6 +64,12 @@ void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing)
 void AfterLandings(std::function<void()> action);
 void DrainHostCopies();
 [[nodiscard]] bool IdleStores();
+struct IndirectPrepatchItem {
+    const Resolve::ResolvedDraw* draw = nullptr;
+    const Pm4::DrawParameters* parameters = nullptr;
+};
+[[nodiscard]] bool NeedsIndirectPrepatch(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
+void PrepatchIndirectArguments(const Graphics::Context& context, std::span<const IndirectPrepatchItem> items);
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);
