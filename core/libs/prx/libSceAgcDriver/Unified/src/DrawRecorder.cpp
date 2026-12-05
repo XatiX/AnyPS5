@@ -588,6 +588,8 @@ struct BatchedWrites {
     std::vector<KnownWrite> writes;
 };
 
+void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedWrites> held);
+
 struct Totals {
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
@@ -2974,14 +2976,7 @@ private:
         }
         auto held = std::make_shared<BatchedWrites>();
         held->writes = std::move(due);
-        LandAfterBatch(recorder, [held] {
-            std::vector<KnownWrite> writes;
-            {
-                std::lock_guard lock(held->mutex);
-                writes = std::move(held->writes);
-            }
-            landInCompletion(writes);
-        });
+        landWritesAfterBatch(recorder, held);
         openLanding = std::move(held);
         openLandingRecorder = recorder.Id();
         openLandingSerial = recorder.OpenBatchSerial();
@@ -8604,19 +8599,7 @@ bool LandingsPending() {
     return true;
 }
 
-bool RecordsHtileClears() {
-    return Images::DepthRecordsOn() && Images::HtileClearsOn();
-}
-
-bool CapturesLoopEvents() {
-    return frameCapture().ops != 0u;
-}
-
-void NoteCaptureEvent(std::string line) {
-    auto& events = captureEvents();
-    std::lock_guard lock(events.mutex);
-    if (events.lines.size() < 65536u) events.lines.push_back(std::move(line));
-}
+namespace {
 
 void runLanding(const std::function<void()>& landing) {
     const auto started = std::chrono::steady_clock::now();
@@ -8629,11 +8612,16 @@ void runLanding(const std::function<void()>& landing) {
     batchLandings().pending.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+struct HostCopyItem {
+    std::function<void()> action;
+    std::shared_ptr<BatchedWrites> writes;
+};
+
 struct HostCopies {
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable drained;
-    std::deque<std::function<void()>> queue;
+    std::deque<HostCopyItem> queue;
     bool running = false;
     bool started = false;
     std::uint64_t landings = 0;
@@ -8658,7 +8646,8 @@ bool usesHostCopyThread() {
 void hostCopyLoop() {
     StartHostCopySampler();
     auto& copies = hostCopies();
-    std::deque<std::function<void()>> batch;
+    std::deque<HostCopyItem> batch;
+    static const bool coalesceWrites = std::getenv("APS5_RECODE_NO_COALESCE_LANDINGS") == nullptr;
     std::unique_lock lock(copies.mutex);
     for (;;) {
         copies.wake.wait(lock, [&] { return !copies.queue.empty(); });
@@ -8668,11 +8657,46 @@ void hostCopyLoop() {
         lock.unlock();
         const auto started = std::chrono::steady_clock::now();
         const auto count = batch.size();
-        for (const auto& landing : batch) {
-            try {
-                landing();
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+        for (std::size_t i = 0; i < batch.size();) {
+            if (batch[i].writes != nullptr) {
+                if (coalesceWrites) {
+                    std::size_t j = i;
+                    std::vector<KnownWrite> merged;
+                    while (j < batch.size() && batch[j].writes != nullptr) {
+                        auto held = std::move(batch[j].writes);
+                        std::lock_guard heldLock(held->mutex);
+                        for (auto& written : held->writes) merged.push_back(std::move(written));
+                        held->writes.clear();
+                        ++j;
+                    }
+                    try {
+                        landInCompletion(merged);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                    }
+                    if (j - i > 1u) batchLandings().ran.fetch_add(j - i - 1u, std::memory_order_relaxed);
+                    i = j;
+                } else {
+                    auto held = std::move(batch[i].writes);
+                    std::vector<KnownWrite> writes;
+                    {
+                        std::lock_guard heldLock(held->mutex);
+                        writes = std::move(held->writes);
+                    }
+                    try {
+                        landInCompletion(writes);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                    }
+                    ++i;
+                }
+            } else {
+                try {
+                    batch[i].action();
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                }
+                ++i;
             }
         }
         batch.clear();
@@ -8699,13 +8723,62 @@ void queueHostCopy(std::function<void()> landing) {
     auto& copies = hostCopies();
     {
         std::lock_guard lock(copies.mutex);
-        copies.queue.push_back(std::move(landing));
+        copies.queue.push_back(HostCopyItem{std::move(landing), nullptr});
         if (!copies.started) {
             copies.started = true;
             std::thread(hostCopyLoop).detach();
         }
     }
     copies.wake.notify_one();
+}
+
+void queueHostCopyWrites(std::shared_ptr<BatchedWrites> held) {
+    auto& copies = hostCopies();
+    {
+        std::lock_guard lock(copies.mutex);
+        copies.queue.push_back(HostCopyItem{{}, std::move(held)});
+        if (!copies.started) {
+            copies.started = true;
+            std::thread(hostCopyLoop).detach();
+        }
+    }
+    copies.wake.notify_one();
+}
+
+void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedWrites> held) {
+    auto& landings = batchLandings();
+    landings.pending.fetch_add(1, std::memory_order_acq_rel);
+    landings.scheduled.fetch_add(1, std::memory_order_relaxed);
+    if (usesHostCopyThread()) {
+        recorder.OnComplete([held = std::move(held)]() mutable { queueHostCopyWrites(std::move(held)); });
+        return;
+    }
+    recorder.OnComplete([held = std::move(held)] {
+        runLanding([held] {
+            std::vector<KnownWrite> writes;
+            {
+                std::lock_guard lock(held->mutex);
+                writes = std::move(held->writes);
+            }
+            landInCompletion(writes);
+        });
+    });
+}
+
+}
+
+bool RecordsHtileClears() {
+    return Images::DepthRecordsOn() && Images::HtileClearsOn();
+}
+
+bool CapturesLoopEvents() {
+    return frameCapture().ops != 0u;
+}
+
+void NoteCaptureEvent(std::string line) {
+    auto& events = captureEvents();
+    std::lock_guard lock(events.mutex);
+    if (events.lines.size() < 65536u) events.lines.push_back(std::move(line));
 }
 
 void AfterLandings(std::function<void()> action) {
