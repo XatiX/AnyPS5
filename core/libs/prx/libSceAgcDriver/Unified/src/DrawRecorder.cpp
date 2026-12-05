@@ -526,10 +526,11 @@ public:
         std::vector<std::shared_ptr<const void>> owners;
         std::vector<std::shared_ptr<Images::Surface>> records;
         std::shared_ptr<const Tables::Mirror> bound;
+        std::vector<std::shared_ptr<const Tables::Mirror>> bounds;
     };
 
     void Enqueue(RetiredBatch&& batch) {
-        if (batch.tables.empty() && batch.owners.empty() && batch.records.empty() && batch.bound == nullptr) return;
+        if (batch.tables.empty() && batch.owners.empty() && batch.records.empty() && batch.bound == nullptr && batch.bounds.empty()) return;
         std::lock_guard lock(mutex);
         if (!started) {
             started = true;
@@ -4715,30 +4716,31 @@ private:
         }
         const auto* surfaces = Resolve::Surfaces();
         const auto retirements = surfaces != nullptr ? surfaces->Retirements() : std::uint64_t{0};
+        TableReaper::RetiredBatch retiredBatch;
         const auto releaseRetired = [&](TableImages& held) {
             held.retirements = retirements;
             bool released = false;
             for (std::size_t position = 0; position < held.records.size(); ++position) {
                 if (held.records[position] == nullptr || !held.records[position]->retired) continue;
-                held.records[position].reset();
-                if (position < held.owners.size()) held.owners[position].reset();
+                retiredBatch.records.push_back(std::move(held.records[position]));
+                if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 released = true;
             }
             if (!released) return;
             held.retiredPositions.clear();
             held.retiredScanAll = true;
-            held.bound.reset();
+            if (held.bound != nullptr) retiredBatch.bounds.push_back(std::move(held.bound));
             totals.tableImageEntriesDropped++;
         };
         const auto releaseRetiredAt = [&](TableImages& held, const Images::Surface* surface, std::size_t position) {
             held.retirements = retirements;
             if (position < held.records.size() && held.records[position].get() == surface) {
-                held.records[position].reset();
-                if (position < held.owners.size()) held.owners[position].reset();
+                retiredBatch.records.push_back(std::move(held.records[position]));
+                if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 if (!held.retiredScanAll) held.retiredPositions.push_back(position);
-                held.bound.reset();
+                if (held.bound != nullptr) retiredBatch.bounds.push_back(std::move(held.bound));
                 totals.tableImageEntriesDropped++;
             }
         };
@@ -4777,6 +4779,7 @@ private:
         auto& entry = *entryPtr;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
+        tableReaper().Enqueue(std::move(retiredBatch));
         totals.tableSplit[0] += elapsed(tMark);
         tMark = std::chrono::steady_clock::now();
         static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;

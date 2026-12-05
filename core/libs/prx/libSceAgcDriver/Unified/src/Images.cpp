@@ -580,12 +580,19 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::GpuNewerOverlappingIn(std::s
     std::vector<std::shared_ptr<Surface>> found;
     if (ranges.empty()) return found;
     std::lock_guard lock(mutex);
-    for (const auto& [address, bytes] : ranges) {
-        if (bytes == 0u) continue;
-        visitOverlapping(address, bytes, [&](const std::shared_ptr<Surface>& surface) {
-            if (surface->seeded && !surface->retired && surface->gpuNewer && std::ranges::find(found, surface) == found.end()) found.push_back(surface);
-            return false;
-        });
+    if (newer.empty()) return found;
+    for (const auto& surface : newer) {
+        if (surface == nullptr || !surface->seeded || surface->retired || !surface->gpuNewer) continue;
+        const auto sBegin = surface->key.address;
+        const auto sEnd = sBegin <= std::numeric_limits<std::uint64_t>::max() - surface->key.bytes ? sBegin + surface->key.bytes : std::numeric_limits<std::uint64_t>::max();
+        for (const auto& [address, bytes] : ranges) {
+            if (bytes == 0u) continue;
+            const auto rEnd = address <= std::numeric_limits<std::uint64_t>::max() - bytes ? address + bytes : std::numeric_limits<std::uint64_t>::max();
+            if (sBegin < rEnd && address < sEnd) {
+                found.push_back(surface);
+                break;
+            }
+        }
     }
     return found;
 }

@@ -193,7 +193,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
-    static const bool unlockedHash = std::getenv("APS5_RECODE_NO_UNLOCKED_HASH") == nullptr;
+    static const bool unlockedHash = std::getenv("APS5_RECODE_UNLOCKED_HASH") != nullptr;
     std::unique_lock hashLock(hashMutex);
     std::unordered_map<std::uint64_t, bool> hashed;
     std::uint64_t okBegin = 0;
