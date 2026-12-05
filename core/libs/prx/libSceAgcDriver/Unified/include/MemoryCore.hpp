@@ -217,6 +217,10 @@ private:
     std::array<std::pair<std::uint64_t, std::uint64_t>, 16> readableSpans{};
     std::size_t nextReadableSpan = 0;
     std::vector<ProtectionChange> consumeChangesScratch;
+    std::vector<std::uint8_t> consumeBatchReadableScratch;
+    std::vector<std::uint64_t> consumeBatchAddrsScratch;
+    std::vector<std::size_t> consumeBatchIndicesScratch;
+    std::vector<std::uint8_t> consumeBatchOutScratch;
     Protector protector;
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};

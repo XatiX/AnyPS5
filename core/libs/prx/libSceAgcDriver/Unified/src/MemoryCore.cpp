@@ -268,10 +268,11 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     changes.clear();
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    std::vector<std::uint8_t> batchReadable;
-    std::vector<std::uint64_t> batchAddrs;
-    std::vector<std::size_t> batchIndices;
-    std::vector<std::uint8_t> batchOut;
+    auto& batchReadable = consumeBatchReadableScratch;
+    auto& batchAddrs = consumeBatchAddrsScratch;
+    auto& batchIndices = consumeBatchIndicesScratch;
+    auto& batchOut = consumeBatchOutScratch;
+    batchReadable.clear();
     std::size_t pageCursor = 0;
     const auto prepare = [&](std::span<const std::uint64_t> dirtyPages) {
         batchReadable.assign(dirtyPages.size(), 2u);

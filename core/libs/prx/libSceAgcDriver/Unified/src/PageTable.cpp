@@ -141,10 +141,12 @@ void PageTable::account(Region& region, std::size_t slot, PageState state, PageS
     if (state == PageState::GpuOwned && next != PageState::GpuOwned) {
         --counts.gpuOwnedPages;
         gpuOwnedCount.fetch_sub(1, std::memory_order_release);
+        region.gpuOwnedPages.fetch_sub(1, std::memory_order_release);
     }
     if (state != PageState::GpuOwned && next == PageState::GpuOwned) {
         ++counts.gpuOwnedPages;
         gpuOwnedCount.fetch_add(1, std::memory_order_release);
+        region.gpuOwnedPages.fetch_add(1, std::memory_order_release);
     }
     const auto followed = [](PageState value) { return value == PageState::CpuClean || value == PageState::CpuDirty; };
     if (followed(state) != followed(next)) followed(next) ? ++region.trackedPages : --region.trackedPages;
@@ -755,7 +757,7 @@ std::vector<DirtyRange> PageTable::GpuOwnedIn(std::uint64_t address, std::uint64
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
         const auto base = page - slot;
         page = base + stop;
-        if (region == nullptr) continue;
+        if (region == nullptr || region->gpuOwnedPages.load(std::memory_order_relaxed) == 0u) continue;
         for (auto at = slot; at < stop; ++at) {
             if (region->states[at] != PageState::GpuOwned) continue;
             const auto found = (base + at) * PageBytes;
@@ -774,7 +776,7 @@ bool PageTable::NoGpuOwnedIn(std::uint64_t address, std::uint64_t bytes) const {
         const auto* region = tracked(page);
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        if (region != nullptr) {
+        if (region != nullptr && region->gpuOwnedPages.load(std::memory_order_acquire) != 0u) {
             for (auto at = slot; at < stop; ++at) {
                 if (region->states[at].load(std::memory_order_acquire) == PageState::GpuOwned) return false;
             }
@@ -1164,8 +1166,14 @@ bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const 
     for (auto page = firstPage(address); page < end;) {
         const auto* region = tracked(page);
         if (region == nullptr) return false;
+        const auto ownedInRegion = region->gpuOwnedPages.load(std::memory_order_acquire);
+        if (ownedInRegion == 0u) return false;
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        if (ownedInRegion == RegionPages && !region->hasFaults.load(std::memory_order_acquire)) {
+            page += stop - slot;
+            continue;
+        }
         for (auto at = slot; at < stop;) {
             const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
             const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
