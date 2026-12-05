@@ -602,6 +602,8 @@ struct Totals {
     std::array<std::uint64_t, 3> preSplit{};
     std::array<std::uint64_t, 6> dispatchSplit{};
     std::array<std::uint64_t, 8> hotSplit{};
+    std::array<std::uint64_t, 4> tableSplit{};
+    std::array<std::uint64_t, 4> knownSplit{};
     std::map<std::string, std::uint64_t> sampledCreations;
     std::map<std::string, std::uint64_t> shapeHandOvers;
     std::uint64_t meshDraws = 0;
@@ -1434,7 +1436,7 @@ struct SampledHoist {
     std::uint64_t batchSerial = 0;
 };
 
-constexpr std::size_t SampledMemosKept = 4096;
+constexpr std::size_t SampledMemosKept = 16384;
 
 bool refreshesRecords() {
     static const bool refreshes = [] {
@@ -2510,6 +2512,7 @@ public:
         std::fprintf(stderr, "[recode-record-split] ms: write-backs for readers %.1f, hand-overs for writers %.1f, deferred images %.1f; inputs %.1f, targets and pipeline %.1f, open batch %.1f, input copies and sets %.1f, push and draw inputs %.1f, uploads and stores %.1f, pass access %.1f, start pass %.1f, binds and draw %.1f\n", totals.preSplit[0] / 1e6, totals.preSplit[1] / 1e6, totals.preSplit[2] / 1e6, totals.recordSplit[0] / 1e6, totals.recordSplit[1] / 1e6, totals.recordSplit[2] / 1e6, totals.recordSplit[3] / 1e6, totals.recordSplit[4] / 1e6, totals.recordSplit[5] / 1e6, totals.recordSplit[6] / 1e6, totals.recordSplit[7] / 1e6, totals.recordSplit[8] / 1e6);
         std::fprintf(stderr, "[recode-dispatch-split] ms: pre %.1f, deferred %.1f, sets and known %.1f, decode and uploads %.1f, dispatch %.1f, post %.1f\n", totals.dispatchSplit[0] / 1e6, totals.dispatchSplit[1] / 1e6, totals.dispatchSplit[2] / 1e6, totals.dispatchSplit[3] / 1e6, totals.dispatchSplit[4] / 1e6, totals.dispatchSplit[5] / 1e6);
         std::fprintf(stderr, "[recode-hot-split] ms: unmapped %.1f, dirtyCheck %.1f, consumeIn %.1f, uploads %.1f; dispCopy %.1f, dispTable %.1f, storage %.1f, sampled %.1f\n", totals.hotSplit[0] / 1e6, totals.hotSplit[1] / 1e6, totals.hotSplit[2] / 1e6, totals.hotSplit[3] / 1e6, totals.hotSplit[4] / 1e6, totals.hotSplit[5] / 1e6, totals.hotSplit[6] / 1e6, totals.hotSplit[7] / 1e6);
+        std::fprintf(stderr, "[recode-detail-split] ms: table(retire %.1f, changed %.1f, rebind %.1f, build %.1f); known(sets %.1f, serve %.1f, copy %.1f, args %.1f)\n", totals.tableSplit[0] / 1e6, totals.tableSplit[1] / 1e6, totals.tableSplit[2] / 1e6, totals.tableSplit[3] / 1e6, totals.knownSplit[0] / 1e6, totals.knownSplit[1] / 1e6, totals.knownSplit[2] / 1e6, totals.knownSplit[3] / 1e6);
         const auto pipelineCounts = takePipelineCounts();
         char text[768];
         const auto draws = totals.recorded + totals.refused;
@@ -3270,6 +3273,12 @@ private:
     template<typename TPut>
     void serveKnownBuffers(const Context& context, const Resolve::ResolvedStage& stage, std::uint64_t serial, std::uint64_t completed, TPut&& put) {
         if (stage.program.variant == nullptr) return;
+        const auto serveStart = std::chrono::steady_clock::now();
+        struct ServeTimer {
+            std::uint64_t& out;
+            std::chrono::steady_clock::time_point start;
+            ~ServeTimer() { out += elapsed(start); }
+        } serveTimer{totals.knownSplit[1], serveStart};
         static const std::vector<ShaderRecompiler::DescriptorValue> none;
         const auto& layout = stage.program.variant->info.bindings;
         const auto& known = stage.program.capture != nullptr ? stage.program.capture->snapshot.knownBuffers : none;
@@ -3760,6 +3769,12 @@ private:
 
     std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1) {
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
+        const auto copyStart = std::chrono::steady_clock::now();
+        struct CopyTimer {
+            std::uint64_t& out;
+            std::chrono::steady_clock::time_point start;
+            ~CopyTimer() { out += elapsed(start); }
+        } copyTimer{totals.knownSplit[2], copyStart};
         static const bool overlays = std::getenv("APS5_RECODE_KNOWN_PENDING_OVERLAY") != nullptr || knownPendingFromGuest();
         const bool pending = gpuPending(address, bytes);
         const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (copiedKnownCache.size() - 1u);
@@ -4571,6 +4586,7 @@ private:
     bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason) {
         const auto base = stage.tableMap;
         if (base == nullptr || base->deferred.empty()) return true;
+        auto tMark = std::chrono::steady_clock::now();
         const auto sharedStamp = Events::Shared().Serial();
         const auto imagesStamp = Events::Images().Serial();
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
@@ -4646,6 +4662,8 @@ private:
         auto& entry = *entryPtr;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
+        totals.tableSplit[0] += elapsed(tMark);
+        tMark = std::chrono::steady_clock::now();
         static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;
         const bool emptyEntry = entry.bound == nullptr && entry.elements.empty();
         const bool depthsMoved = entry.depths != depthGeneration;
@@ -4748,6 +4766,7 @@ private:
         entry.sharedStamp = sharedStamp;
         entry.imagesStamp = imagesStamp;
         if (!fresh && !rebased && !anyStale) {
+            totals.tableSplit[1] += elapsed(tMark);
             totals.tableImageHits++;
             if (dumpsSampledEnabled() && dumpsSampled(Downgrades::ProgramHash(stage.program.codeAddress))) {
                 for (const auto& record : entry.records) {
@@ -4760,15 +4779,38 @@ private:
             noteTableStorage(context, entry);
             return true;
         }
+        totals.tableSplit[1] += elapsed(tMark);
+        tMark = std::chrono::steady_clock::now();
         auto& rebind = rebindScratch;
         rebind.clear();
         if (fresh || rebased) {
             if (rebased) totals.tableImageRebased++;
-            std::unordered_map<std::uint32_t, std::size_t> previous;
+            std::size_t rebaseMask = 0u;
             if (rebased) {
-                previous.reserve(entry.elements.size());
-                for (std::size_t position = 0; position < entry.elements.size(); ++position) previous.emplace(entry.elements[position].index, position);
+                std::size_t cap = 16u;
+                const auto minCap = std::max<std::size_t>(16u, entry.elements.size() * 2u);
+                while (cap < minCap) cap <<= 1u;
+                rebaseMapScratch.assign(cap, {RebaseEmptyKey, 0u});
+                rebaseMask = cap - 1u;
+                for (std::size_t position = 0; position < entry.elements.size(); ++position) {
+                    const auto key = entry.elements[position].index;
+                    if (key == RebaseEmptyKey) continue;
+                    auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
+                    while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
+                        slot = (slot + 1u) & rebaseMask;
+                    }
+                    if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
+                }
             }
+            const auto findPrevious = [&](std::uint32_t key) -> std::size_t {
+                if (!rebased || key == RebaseEmptyKey) return ~std::size_t{0};
+                auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
+                while (rebaseMapScratch[slot].first != RebaseEmptyKey) {
+                    if (rebaseMapScratch[slot].first == key) return rebaseMapScratch[slot].second;
+                    slot = (slot + 1u) & rebaseMask;
+                }
+                return ~std::size_t{0};
+            };
             const auto count = base->deferred.size();
             std::vector<std::uint32_t> slots(count, 0u);
             std::vector<Heap::Span> memory(count);
@@ -4779,14 +4821,14 @@ private:
             for (std::size_t position = 0; position < count; ++position) {
                 const auto& element = base->deferred[position];
                 if ((element.request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
-                const auto found = rebased ? previous.find(element.index) : previous.end();
-                if (found != previous.end() && (!staleInit || !stale[found->second]) && sameRequest(entry.elements[found->second].request, element.request)) {
-                    slots[position] = entry.slots[found->second];
-                    memory[position] = entry.memory[found->second];
-                    owners[position] = std::move(entry.owners[found->second]);
-                    records[position] = std::move(entry.records[found->second]);
-                    if (found->second == position && found->second < entry.indexedRecords.size()) {
-                        indexedRecords[position] = entry.indexedRecords[found->second];
+                const auto prevPos = findPrevious(element.index);
+                if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(entry.elements[prevPos].request, element.request)) {
+                    slots[position] = entry.slots[prevPos];
+                    memory[position] = entry.memory[prevPos];
+                    owners[position] = std::move(entry.owners[prevPos]);
+                    records[position] = std::move(entry.records[prevPos]);
+                    if (prevPos == position && prevPos < entry.indexedRecords.size()) {
+                        indexedRecords[position] = entry.indexedRecords[prevPos];
                     } else if (!sweepsAll && records[position] != nullptr) {
                         const auto* surface = records[position].get();
                         indexedRecords[position] = surface;
@@ -4867,6 +4909,8 @@ private:
             }
             if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
         }
+        totals.tableSplit[2] += elapsed(tMark);
+        tMark = std::chrono::steady_clock::now();
         if (fresh || rebased) {
             entry.depthPositions.clear();
             const auto depthCount = std::min(entry.records.size(), entry.owners.size());
@@ -4932,6 +4976,7 @@ private:
         totals.tableImageBuilds++;
         totals.tableImageBinds += rebind.size();
         noteTableStorage(context, entry);
+        totals.tableSplit[3] += elapsed(tMark);
         return true;
     }
 
@@ -5664,11 +5709,13 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;
         StaticSetEntry* staticSlot = nullptr;
         StaticSetEntry staticKey;
+        const auto setsStart = std::chrono::steady_clock::now();
         const bool reusedSet = tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, set, staticSlot, staticKey);
         if (!reusedSet) set = allocateSet(context, main, serial, completed);
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
         const auto& push = stageWords(0u, stage).pushConstants;
         const bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
+        totals.knownSplit[0] += elapsed(setsStart);
         if (!reusedSet && setWritten && staticSlot != nullptr) {
             staticKey.set = set;
             *staticSlot = staticKey;
@@ -5682,7 +5729,10 @@ private:
         VkBuffer argumentBuffer = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         VkDeviceAddress argumentDevice = 0u;
-        if (indirect && !placeDispatchArguments(context, *recorder, dispatch.operation.dispatch.indirectAddress, serial, completed, argumentBuffer, argumentOffset, argumentDevice, reason)) {
+        const auto argsStart = std::chrono::steady_clock::now();
+        const bool argsOk = !indirect || placeDispatchArguments(context, *recorder, dispatch.operation.dispatch.indirectAddress, serial, completed, argumentBuffer, argumentOffset, argumentDevice, reason);
+        totals.knownSplit[3] += elapsed(argsStart);
+        if (!argsOk) {
             return false;
         }
         totals.dispatchSplit[2] += elapsed(dMark);
@@ -8120,6 +8170,8 @@ private:
     std::vector<const Images::Surface*> retiredScratch;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;
+    static constexpr std::uint32_t RebaseEmptyKey = ~std::uint32_t{0};
+    std::vector<std::pair<std::uint32_t, std::size_t>> rebaseMapScratch;
     std::vector<Images::DepthRecords::PrimaryEntry> depthSnapshotScratch;
     std::uint64_t depthPrimaryGeneration = ~std::uint64_t{0};
     std::vector<std::uint64_t> depthPrimaryAddresses;
