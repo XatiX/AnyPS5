@@ -202,6 +202,30 @@ std::uint64_t mapKey(std::span<const std::uint32_t> map) {
     return hash;
 }
 
+std::uint64_t shapeKey(std::span<const std::uint32_t> map) {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t value) {
+        hash = (hash ^ value) * 0x100000001b3ull;
+    };
+    mix(map.size());
+    if (map.size() < Abi::HeaderWords) return hash;
+    const auto tableCount = map[Abi::HeaderTableCount];
+    mix(tableCount);
+    mix(map[Abi::HeaderSamplerCount]);
+    for (std::uint32_t t = 0; t < tableCount; ++t) {
+        const auto header = Abi::HeaderWords + t * Abi::TableWords;
+        if (header + Abi::TableWords > map.size()) break;
+        mix(map[header + Abi::TableMapStart]);
+        mix(map[header + Abi::TableKeyCount]);
+        mix(map[header + Abi::TableSizeLow]);
+        mix(map[header + Abi::TableSizeHigh]);
+        mix(map[header + Abi::TableOutsideCode]);
+        mix(map[header + Abi::TableFault]);
+    }
+    return hash;
+}
+
 bool refillsInPlace() {
     static const bool inPlace = std::getenv("APS5_RECODE_FULL_MIRROR_REFILL") == nullptr;
     return inPlace;
@@ -435,9 +459,10 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
         return found->second.mirror;
     }
     const auto key = mapKey(tables->map);
+    const auto shape = shapeKey(tables->map);
     if (!same && refillsInPlace()) {
         std::shared_ptr<const Mirror> inherited;
-        if (inherit(tables, key, reason, inherited, uses)) return inherited;
+        if (inherit(tables, key, shape, reason, inherited, uses)) return inherited;
     }
     const Cached* base = same ? &found->second : nullptr;
     if (base == nullptr) {
@@ -468,10 +493,12 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
     if (!same && cache.size() >= MirrorCacheBound) {
         cache.clear();
         predecessors.clear();
+        shapePredecessors.clear();
         counts.clears++;
     }
     cache[tables.get()] = std::move(next);
     predecessors[key] = tables.get();
+    shapePredecessors[shape] = tables.get();
     if (cache.size() >= pruneAt) prune();
     return mirror;
 }
@@ -503,35 +530,62 @@ std::shared_ptr<const Mirror> TableMirror::publish(Cached& entry, const ShaderRe
     return entry.mirror;
 }
 
-bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses) {
-    const auto previous = predecessors.find(key);
-    if (previous == predecessors.end()) return false;
-    const auto base = cache.find(previous->second);
-    if (base == cache.end() || base->second.map != tables->map) return false;
+bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses) {
+    auto base = cache.end();
+    if (const auto previous = predecessors.find(key); previous != predecessors.end()) {
+        const auto found = cache.find(previous->second);
+        if (found != cache.end() && found->second.map == tables->map) base = found;
+    }
+    if (base == cache.end()) {
+        if (const auto previous = shapePredecessors.find(shape); previous != shapePredecessors.end()) {
+            const auto found = cache.find(previous->second);
+            if (found != cache.end() && found->second.map.size() == tables->map.size()) base = found;
+        }
+    }
+    if (base == cache.end()) return false;
     std::vector<Heap::SlotRequest> requests;
     if (!ElementRequests(*tables, requests, reason)) {
         out = nullptr;
         return true;
     }
-    if (requests.size() != base->second.requests.size()) return false;
+    const auto oldCount = base->second.requests.size();
+    if (requests.size() < oldCount) return false;
+    if (requests.size() > oldCount && (!tables->samplers.empty() || requests.size() - oldCount > 256u)) return false;
     std::vector<std::uint32_t> differing;
-    for (std::size_t element = 0; element < requests.size(); ++element) {
+    for (std::size_t element = 0; element < oldCount; ++element) {
         if (!sameRequest(requests[element], base->second.requests[element])) differing.push_back(static_cast<std::uint32_t>(element));
     }
+    for (std::size_t element = oldCount; element < requests.size(); ++element) {
+        differing.push_back(static_cast<std::uint32_t>(element));
+    }
+    if (differing.size() > 64u && differing.size() * 4u > requests.size()) return false;
     Cached entry;
     if (base->second.tables.expired()) entry = std::move(cache.extract(base).mapped());
     else entry = base->second;
     entry.tables = tables;
     entry.requests = std::move(requests);
+    if (entry.requests.size() > oldCount) {
+        entry.slots.resize(entry.requests.size(), 0u);
+        entry.memory.resize(entry.requests.size());
+        entry.owners.resize(entry.requests.size());
+        entry.placeholders.resize(entry.requests.size(), false);
+        entry.deferred.resize(entry.requests.size(), false);
+    }
+    const bool mapChanged = entry.map != tables->map;
     bool slotsChanged = false;
     if (!refillInPlace(entry, scanSpans(entry), reason, slotsChanged, differing)) {
         out = nullptr;
         return true;
     }
+    if (mapChanged) {
+        entry.map = tables->map;
+        slotsChanged = true;
+    }
     counts.inherited++;
     auto& stored = cache[tables.get()];
     stored = std::move(entry);
     predecessors[key] = tables.get();
+    shapePredecessors[shape] = tables.get();
     out = publish(stored, *tables, slotsChanged, uses);
     if (cache.size() >= pruneAt) prune();
     return true;
@@ -539,8 +593,9 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
 
 void TableMirror::prune() {
     std::unordered_set<const void*> named;
-    named.reserve(predecessors.size());
+    named.reserve(predecessors.size() + shapePredecessors.size());
     for (const auto& [key, tables] : predecessors) named.insert(tables);
+    for (const auto& [shape, tables] : shapePredecessors) named.insert(tables);
     const auto before = cache.size();
     std::erase_if(cache, [&](const auto& entry) { return entry.second.tables.expired() && !named.contains(entry.first); });
     counts.dropped += before - cache.size();

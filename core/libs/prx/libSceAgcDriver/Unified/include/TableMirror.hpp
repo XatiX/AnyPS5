@@ -113,7 +113,7 @@ private:
     [[nodiscard]] bool refillInPlace(Cached& entry, const SpanScan& scan, std::string& reason, bool& slotsChanged, std::span<const std::uint32_t> differing = {});
     [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous);
     [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses);
-    [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses);
+    [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses);
     void prune();
 
     Heap::Refill& refill;
@@ -121,6 +121,7 @@ private:
     const Events::ChangeLog& images;
     std::unordered_map<const void*, Cached> cache;
     std::unordered_map<std::uint64_t, const void*> predecessors;
+    std::unordered_map<std::uint64_t, const void*> shapePredecessors;
     std::uint64_t nextId = 1;
     std::size_t pruneAt = MirrorPruneFloor;
     MirrorCounts counts;
