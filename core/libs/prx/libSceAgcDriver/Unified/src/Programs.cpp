@@ -472,9 +472,45 @@ std::uint64_t hashCaptureMemoKey(const CaptureMemoKey& key) {
     return hash;
 }
 
+struct SpanDigest {
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+    bool operator==(const SpanDigest&) const = default;
+};
+
+SpanDigest digestBytes(const void* data, std::size_t size) {
+    const auto* ptr = static_cast<const std::byte*>(data);
+    std::uint64_t h0 = 0x9e3779b97f4a7c15ull ^ size;
+    std::uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (size * 0x94d049bb133111ebull);
+    std::size_t offset = 0;
+    while (offset + 8u <= size) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, ptr + offset, 8u);
+        h0 = (h0 ^ word) * 0x9e3779b185ebca87ull;
+        h0 ^= h0 >> 29u;
+        h1 = (h1 ^ (word + 0x517cc1b727220a95ull)) * 0xc2b2ae3d27d4eb4full;
+        h1 ^= h1 >> 31u;
+        offset += 8u;
+    }
+    if (offset < size) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, ptr + offset, size - offset);
+        h0 = (h0 ^ tail) * 0x9e3779b185ebca87ull;
+        h1 = (h1 ^ (tail + 0x517cc1b727220a95ull)) * 0xc2b2ae3d27d4eb4full;
+    }
+    h0 ^= h0 >> 33u;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33u;
+    h1 ^= h1 >> 30u;
+    h1 *= 0xbf58476d1ce4e5b9ull;
+    h1 ^= h1 >> 27u;
+    return {h0, h1};
+}
+
 struct WatchedSpan {
     std::uint64_t address = 0;
-    std::vector<std::byte> bytes;
+    std::uint64_t size = 0;
+    SpanDigest digest{};
 };
 
 struct CaptureMemoEntry {
@@ -708,13 +744,13 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const bool noPendingFaults = currentShared != 0u && !pages.HasPendingFaults();
                 const bool sameSerial = noPendingFaults && entry.verifiedSerial == currentShared;
                 for (const auto& span : entry.watched) {
-                    if (anyWritten && written.Any(span.address, span.bytes.size())) {
+                    if (anyWritten && written.Any(span.address, span.size)) {
                         matched = false;
                         break;
                     }
-                    if (noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(span.address, span.bytes.size(), entry.verifiedSerial))) && pages.QuietIn(span.address, span.bytes.size())) continue;
-                    const void* live = GuestMemory::OwnStoreTarget(span.address, span.bytes.size());
-                    if (live == nullptr || std::memcmp(live, span.bytes.data(), span.bytes.size()) != 0) {
+                    if (noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(span.address, span.size, entry.verifiedSerial))) && pages.QuietIn(span.address, span.size)) continue;
+                    const void* live = GuestMemory::OwnStoreTarget(span.address, span.size);
+                    if (live == nullptr || digestBytes(live, span.size) != span.digest) {
                         matched = false;
                         break;
                     }
@@ -750,7 +786,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
                 stage.targetMerges = entry.targetMerges;
-                for (const auto& span : entry.watched) out.decodeReads.emplace_back(span.address, static_cast<std::uint64_t>(span.bytes.size()));
+                for (const auto& span : entry.watched) out.decodeReads.emplace_back(span.address, span.size);
                 lap(PhasePrepare);
                 lap(PhaseCapture);
                 lap(PhaseMaterialize);
@@ -857,71 +893,63 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (recent.size() > 512u) {
             captureMemoTable().skipRegions.fetch_add(1, std::memory_order_relaxed);
         } else {
-            std::size_t totalBytes = 0;
-            for (const auto& region : recent) totalBytes += region.bytes.size();
-            if (totalBytes > 2097152u) {
-                captureMemoTable().skipBytes.fetch_add(1, std::memory_order_relaxed);
+            std::vector<WatchedSpan> watched;
+            watched.reserve(recent.size());
+            for (const auto& region : recent) {
+                if (region.bytes.empty()) continue;
+                watched.push_back(WatchedSpan{region.guestAddress, region.bytes.size(), digestBytes(region.bytes.data(), region.bytes.size())});
+            }
+            const std::size_t storedBytes = watched.size() * sizeof(WatchedSpan);
+            auto& table = captureMemoTable();
+            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? ((capture->userDataUse.asBase | capture->userDataUse.asValue) & allUsedMask) : allUsedMask;
+            const std::uint64_t effectiveMask = updateArtifactMask(table, source->artifact.get(), entryMask) & allUsedMask;
+            if (effectiveMask != memoKey.userDataMask) {
+                memoKey.userDataMask = effectiveMask;
+                for (std::uint32_t i = 0; i < usedUserData; ++i) {
+                    memoKey.userData[i] = ((effectiveMask >> i) & 1u) != 0u ? request.context.userData[i] : 0u;
+                }
+                memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
+            }
+            if (table.totalWatchedBytes.load(std::memory_order_relaxed) + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
+                evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
+            }
+            std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
+            auto& ways = table.sets[memoSlot];
+            CaptureMemoEntry* target = nullptr;
+            for (auto& way : ways) {
+                if (way.occupied && way.key == memoKey) {
+                    target = &way;
+                    break;
+                }
+                if (!way.occupied && target == nullptr) target = &way;
+            }
+            if (target == nullptr) {
+                target = &ways[0];
+                for (std::size_t i = 1; i < CaptureMemoTable::Ways; ++i) {
+                    if ((ways[i].hitCount == 0u) != (target->hitCount == 0u) ? (ways[i].hitCount == 0u) : (ways[i].used < target->used)) target = &ways[i];
+                }
+            }
+            const std::size_t oldBytes = target->occupied ? target->watchedBytes : 0u;
+            const std::size_t currentTotal = table.totalWatchedBytes.load(std::memory_order_relaxed);
+            if (currentTotal - oldBytes + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
+                table.skipCap.fetch_add(1, std::memory_order_relaxed);
             } else {
-                std::vector<WatchedSpan> watched;
-                watched.reserve(recent.size());
-                for (const auto& region : recent) {
-                    if (region.bytes.empty()) continue;
-                    WatchedSpan span;
-                    span.address = region.guestAddress;
-                    span.bytes.assign(region.bytes.begin(), region.bytes.end());
-                    watched.push_back(std::move(span));
-                }
-                auto& table = captureMemoTable();
-                const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? ((capture->userDataUse.asBase | capture->userDataUse.asValue) & allUsedMask) : allUsedMask;
-                const std::uint64_t effectiveMask = updateArtifactMask(table, source->artifact.get(), entryMask) & allUsedMask;
-                if (effectiveMask != memoKey.userDataMask) {
-                    memoKey.userDataMask = effectiveMask;
-                    for (std::uint32_t i = 0; i < usedUserData; ++i) {
-                        memoKey.userData[i] = ((effectiveMask >> i) & 1u) != 0u ? request.context.userData[i] : 0u;
-                    }
-                    memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
-                }
-                if (table.totalWatchedBytes.load(std::memory_order_relaxed) + totalBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
-                    evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
-                }
-                std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
-                auto& ways = table.sets[memoSlot];
-                CaptureMemoEntry* target = nullptr;
-                for (auto& way : ways) {
-                    if (way.occupied && way.key == memoKey) {
-                        target = &way;
-                        break;
-                    }
-                    if (!way.occupied && target == nullptr) target = &way;
-                }
-                if (target == nullptr) {
-                    target = &ways[0];
-                    for (std::size_t i = 1; i < CaptureMemoTable::Ways; ++i) {
-                        if ((ways[i].hitCount == 0u) != (target->hitCount == 0u) ? (ways[i].hitCount == 0u) : (ways[i].used < target->used)) target = &ways[i];
-                    }
-                }
-                const std::size_t oldBytes = target->occupied ? target->watchedBytes : 0u;
-                const std::size_t currentTotal = table.totalWatchedBytes.load(std::memory_order_relaxed);
-                if (currentTotal - oldBytes + totalBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
-                    table.skipCap.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    if (totalBytes >= oldBytes) table.totalWatchedBytes.fetch_add(totalBytes - oldBytes, std::memory_order_relaxed);
-                    else table.totalWatchedBytes.fetch_sub(oldBytes - totalBytes, std::memory_order_relaxed);
-                    auto& slot = *target;
-                    slot.occupied = true;
-                    slot.hitCount = 0u;
-                    slot.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
-                    slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-                    slot.verifiedSerial = Events::Shared().Serial();
-                    slot.watchedBytes = totalBytes;
-                    slot.key = memoKey;
-                    slot.watched = std::move(watched);
-                    slot.capture = stage.capture;
-                    slot.result = stage.result;
-                    slot.shape = stage.shape;
-                    slot.words = stage.words;
-                    slot.targetMerges = stage.targetMerges;
-                }
+                if (storedBytes >= oldBytes) table.totalWatchedBytes.fetch_add(storedBytes - oldBytes, std::memory_order_relaxed);
+                else table.totalWatchedBytes.fetch_sub(oldBytes - storedBytes, std::memory_order_relaxed);
+                auto& slot = *target;
+                slot.occupied = true;
+                slot.hitCount = 0u;
+                slot.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
+                slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                slot.verifiedSerial = Events::Shared().Serial();
+                slot.watchedBytes = storedBytes;
+                slot.key = memoKey;
+                slot.watched = std::move(watched);
+                slot.capture = stage.capture;
+                slot.result = stage.result;
+                slot.shape = stage.shape;
+                slot.words = stage.words;
+                slot.targetMerges = stage.targetMerges;
             }
         }
     }
