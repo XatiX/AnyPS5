@@ -222,6 +222,9 @@ struct SpirvEmitterState {
     bool laneFoldReady = false;
     std::unordered_map<const IrValue*, std::pair<const IrValue*, const IrValue*>> laneFoldRoots;
     std::unordered_set<const IrValue*> laneFoldSkip;
+    std::unordered_map<const IrValue*, const IrValue*> laneFoldPhiPair;
+    std::unordered_map<const IrValue*, std::vector<std::pair<const IrValue*, const IrValue*>>> laneFoldNodes;
+    std::unordered_map<const IrValue*, std::uint32_t> laneFoldBoolIds;
     std::uint32_t bdaAnchorFunction = 0;
     std::uint32_t bdaStopValue = 0;
     std::uint32_t bdaPcOverride = 0;
@@ -404,9 +407,16 @@ struct SpirvDeferredPhiPatch {
     std::uint32_t half = 0;
 };
 
+struct SpirvDeferredLanePhiPatch {
+    SpirvDeferredPhi phi;
+    const IrValue* low = nullptr;
+    const IrValue* high = nullptr;
+};
+
 struct StructuredFunctionState {
     std::unordered_map<const IrBlock*, std::uint32_t> blockExitLabels;
     std::vector<SpirvDeferredPhiPatch> deferredPhis;
+    std::vector<SpirvDeferredLanePhiPatch> deferredLanePhis;
 };
 
 enum class SpirvFormatComponentType {
