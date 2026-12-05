@@ -290,11 +290,19 @@ void PageTable::EndGrow(std::span<const DirtyRange> runs) {
 void PageTable::OpenWhole(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     std::lock_guard lock(mutex);
-    for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
         auto* region = regionOf(page, false);
-        if (region == nullptr) continue;
         const auto slot = slotOf(page);
-        region->whole[slot / 64].fetch_or(std::uint64_t{1} << (slot % 64), std::memory_order_acq_rel);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        page += stop - slot;
+        if (region == nullptr) continue;
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            region->whole[at / 64].fetch_or(mask, std::memory_order_acq_rel);
+            at += span;
+        }
     }
 }
 
@@ -636,33 +644,70 @@ GpuTake PageTable::TakeForGpu(std::uint64_t address, std::uint64_t size, bool ta
     }
     std::lock_guard lock(mutex);
     append(take.open, address, firstWhole);
-    for (auto page = firstWhole / PageBytes; page < lastWhole / PageBytes; ++page) {
-        const auto at = page * PageBytes;
+    static_assert(sizeof(std::atomic<PageState>) == 1);
+    constexpr std::uint64_t allOwned = 0x0101010101010101ull * static_cast<std::uint8_t>(PageState::GpuOwned);
+    constexpr std::uint64_t allUntracked = 0x0101010101010101ull * static_cast<std::uint8_t>(PageState::Untracked);
+    const auto endP = lastWhole / PageBytes;
+    for (auto page = firstWhole / PageBytes; page < endP;) {
         auto* region = regionOf(page, false);
         const auto slot = slotOf(page);
-        if (region != nullptr) settle(*region, page, true);
-        const auto state = region == nullptr ? PageState::Untracked : region->states[slot].load(std::memory_order_acquire);
-        if (state == PageState::GpuOwned) {
-            append(take.owned, at, at + PageBytes);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(endP - page, RegionPages - slot));
+        const auto base = page - slot;
+        page = base + stop;
+        if (region == nullptr) {
+            append(take.open, (base + slot) * PageBytes, (base + stop) * PageBytes);
             continue;
         }
-        const bool followed = state == PageState::CpuClean || state == PageState::CpuDirty;
-        if (!followed || region->busyUntil[slot] != 0 || (!takeDirty && state == PageState::CpuDirty)) {
-            append(take.open, at, at + PageBytes);
-            continue;
+        const auto takeOne = [&](std::size_t idx, bool needsSettle) {
+            const auto curPage = base + idx;
+            const auto atBytes = curPage * PageBytes;
+            if (needsSettle) settle(*region, curPage, true);
+            const auto state = region->states[idx].load(std::memory_order_acquire);
+            if (state == PageState::GpuOwned) {
+                append(take.owned, atBytes, atBytes + PageBytes);
+                return;
+            }
+            const bool followed = state == PageState::CpuClean || state == PageState::CpuDirty;
+            if (!followed || region->busyUntil[idx] != 0 || (!takeDirty && state == PageState::CpuDirty)) {
+                append(take.open, atBytes, atBytes + PageBytes);
+                return;
+            }
+            unlist(curPage);
+            forget(*region, idx);
+            const bool dirty = setState(curPage, PageState::GpuOwned) == PageState::CpuDirty;
+            if (dirty && !takeDirty) {
+                setState(curPage, PageState::CpuDirty);
+                list(curPage);
+                append(take.open, atBytes, atBytes + PageBytes);
+                return;
+            }
+            if (dirty) append(take.dirty, atBytes, atBytes + PageBytes);
+            appendChange(take.changes, curPage, Protection::NoAccess);
+            append(take.owned, atBytes, atBytes + PageBytes);
+        };
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto wordEnd = at + span;
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            const bool quietWord = ((region->opening[at / 64].load(std::memory_order_acquire) | region->faulted[at / 64].load(std::memory_order_acquire)) & mask) == 0u;
+            if (!quietWord) {
+                for (auto idx = at; idx < wordEnd; ++idx) takeOne(idx, true);
+            } else {
+                auto idx = at;
+                for (; idx < wordEnd && idx % 8u != 0u; ++idx) takeOne(idx, false);
+                for (; idx + 8u <= wordEnd; idx += 8u) {
+                    std::uint64_t wide = 0;
+                    std::memcpy(&wide, &region->states[idx], sizeof(wide));
+                    if (wide == allOwned) append(take.owned, (base + idx) * PageBytes, (base + idx + 8u) * PageBytes);
+                    else if (wide == allUntracked) append(take.open, (base + idx) * PageBytes, (base + idx + 8u) * PageBytes);
+                    else {
+                        for (std::size_t j = 0; j < 8u; ++j) takeOne(idx + j, false);
+                    }
+                }
+                for (; idx < wordEnd; ++idx) takeOne(idx, false);
+            }
+            at = wordEnd;
         }
-        unlist(page);
-        forget(*region, slot);
-        const bool dirty = setState(page, PageState::GpuOwned) == PageState::CpuDirty;
-        if (dirty && !takeDirty) {
-            setState(page, PageState::CpuDirty);
-            list(page);
-            append(take.open, at, at + PageBytes);
-            continue;
-        }
-        if (dirty) append(take.dirty, at, at + PageBytes);
-        appendChange(take.changes, page, Protection::NoAccess);
-        append(take.owned, at, at + PageBytes);
     }
     append(take.open, lastWhole, end);
     return take;

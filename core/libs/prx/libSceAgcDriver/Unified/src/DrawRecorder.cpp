@@ -1483,6 +1483,7 @@ struct SampledHoist {
     std::uint64_t currentShared = 0;
     const Heap::VulkanHeapDevice* currentHeap = nullptr;
     std::uint64_t batchSerial = 0;
+    bool deferDrain = false;
 };
 
 constexpr std::size_t SampledMemosKept = 16384;
@@ -4975,6 +4976,7 @@ private:
             hoist.currentShared = sharedStamp;
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+            hoist.deferDrain = true;
         }
         auto& refusedImage = lastRefusedImage();
         bool memoryChanged = false;
@@ -4983,6 +4985,7 @@ private:
             if (!refusedImage.empty()) refusedImage.clear();
             const auto prevMemory = entry.memory[position];
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
+                if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
                 const auto storageMark = std::chrono::steady_clock::now();
                 auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
                 totals.rebindSub[3] += elapsed(storageMark);
@@ -5022,6 +5025,7 @@ private:
             }
             if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
         }
+        if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
         totals.tableSplit[2] += elapsed(tMark);
         tMark = std::chrono::steady_clock::now();
         if (fresh || rebased) {
@@ -7337,7 +7341,7 @@ private:
         std::fprintf(stderr, "[recode-newest] %s by %016llx asked 0x%llx %ux%u fmt %u: same-backing record %ux%u fmt %u tile %u (gpu %d stamp %llu) is older than overlapping 0x%llx %ux%u fmt %u tile %u (stamp %llu)\n", askOrigin, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), static_cast<unsigned long long>(key.address), key.width, key.height, key.format, a.width, a.height, a.format, a.tileMode, first->gpuNewer ? 1 : 0, static_cast<unsigned long long>(first->imageStamp), static_cast<unsigned long long>(b.address), b.width, b.height, b.format, b.tileMode, static_cast<unsigned long long>(newest->imageStamp));
     }
 
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr) {
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false) {
         const auto overlapping = table.Overlapping(key.address, key.bytes);
         static const bool checksNewest = std::getenv("APS5_RECODE_CHECK_NEWEST_RECORD") != nullptr;
         if (checksNewest) noteNewestRecord(overlapping, key);
@@ -7346,7 +7350,7 @@ private:
             table.Touch(*record);
             if (refreshesRecords() && table.RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
-                if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
+                if (context.recorder != nullptr && !deferDrain) drainSurfaces(context, *context.recorder);
             }
             return record;
         }
@@ -7811,7 +7815,7 @@ private:
                                 memoEntry->cleanStamp = currentShared;
                             } else if (table->RefreshIfChanged(record)) {
                                 totals.recordsRefreshed++;
-                                if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
+                                if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain)) drainSurfaces(context, *context.recorder);
                                 memoEntry->cleanStamp = Events::Shared().Serial();
                             } else {
                                 memoEntry->cleanStamp = currentShared;
@@ -7930,14 +7934,14 @@ private:
         std::uint32_t layer = 0;
         Absorbed absorbed;
         askOrigin = "sampled";
-        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed);
+        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain);
         if (record == nullptr && why.empty()) {
             layer = 0;
             record = table->Create(surface, deferred.request.words, why);
             poisonRecord(context, record.get());
             record = table->Seed(record);
             if (record != nullptr) {
-                if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
+                if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain || !absorbed.empty())) drainSurfaces(context, *context.recorder);
                 absorbLayers(context, *table, record, absorbed);
                 totals.sampledRecordsCreated++;
                 if (Downgrades::Active()) {
