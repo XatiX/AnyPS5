@@ -661,6 +661,114 @@ struct ColumnMemo {
 constexpr std::size_t ColumnMemoEntries = 16;
 constexpr std::size_t ColumnMemoWords = std::size_t{1} << 22u;
 
+bool sharedColumnMemoEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SHARED_COLUMN_MEMO") == nullptr;
+    return enabled;
+}
+
+std::uint64_t hashColumnKey(const ColumnKey& key) {
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    mix(key.base);
+    mix(key.size);
+    mix((static_cast<std::uint64_t>(key.records) << 32u) | key.keys);
+    mix((static_cast<std::uint64_t>(key.stride) << 32u) | key.addend);
+    mix((static_cast<std::uint64_t>(key.offset) << 32u) | key.dwordCount);
+    mix((static_cast<std::uint64_t>(key.maxKey) << 32u) | key.foldedAddend);
+    mix((static_cast<std::uint64_t>(key.foldedCarry) << 2u) | (key.address ? 1u : 0u) | (key.sampler ? 2u : 0u));
+    return hash;
+}
+
+struct SharedColumnMemoTable {
+    static constexpr std::size_t Stripes = 64;
+    static constexpr std::size_t Sets = 256;
+    static constexpr std::size_t Ways = 4;
+    static constexpr std::size_t MaxTotalWords = std::size_t{1} << 24u;
+
+    struct Slot {
+        std::uint64_t used = 0;
+        std::size_t footprint = 0;
+        std::shared_ptr<const ColumnMemo> memo;
+    };
+
+    std::array<std::mutex, Stripes> stripes;
+    std::array<std::array<Slot, Ways>, Sets> sets{};
+    std::atomic<std::uint64_t> clock{0};
+    std::atomic<std::size_t> totalWords{0};
+    std::atomic<std::size_t> evictCursor{0};
+
+    std::shared_ptr<const ColumnMemo> find(const ColumnKey& key) {
+        const auto set = static_cast<std::size_t>(hashColumnKey(key) & (Sets - 1u));
+        std::lock_guard lock(stripes[set & (Stripes - 1u)]);
+        for (auto& slot : sets[set]) {
+            if (slot.memo != nullptr && slot.memo->key == key) {
+                slot.used = clock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                return slot.memo;
+            }
+        }
+        return nullptr;
+    }
+
+    void evict(std::size_t targetWords) {
+        for (std::size_t step = 0; step < Stripes && totalWords.load(std::memory_order_relaxed) > targetWords; ++step) {
+            const auto stripe = evictCursor.fetch_add(1u, std::memory_order_relaxed) & (Stripes - 1u);
+            std::lock_guard lock(stripes[stripe]);
+            for (std::size_t set = stripe; set < Sets && totalWords.load(std::memory_order_relaxed) > targetWords; set += Stripes) {
+                Slot* victim = nullptr;
+                for (auto& slot : sets[set]) {
+                    if (slot.memo == nullptr) continue;
+                    if (victim == nullptr || slot.used < victim->used) victim = &slot;
+                }
+                if (victim != nullptr) {
+                    totalWords.fetch_sub(victim->footprint, std::memory_order_relaxed);
+                    victim->memo.reset();
+                    victim->footprint = 0;
+                    victim->used = 0;
+                }
+            }
+        }
+    }
+
+    void store(std::shared_ptr<const ColumnMemo> memo) {
+        if (memo == nullptr) return;
+        const auto fp = memo->Footprint();
+        if (fp > ColumnMemoWords) return;
+        if (totalWords.load(std::memory_order_relaxed) + fp > MaxTotalWords) {
+            evict((MaxTotalWords * 3u) / 4u);
+        }
+        const auto set = static_cast<std::size_t>(hashColumnKey(memo->key) & (Sets - 1u));
+        std::lock_guard lock(stripes[set & (Stripes - 1u)]);
+        Slot* target = nullptr;
+        for (auto& slot : sets[set]) {
+            if (slot.memo != nullptr && slot.memo->key == memo->key) {
+                target = &slot;
+                break;
+            }
+            if (slot.memo == nullptr && target == nullptr) target = &slot;
+        }
+        if (target == nullptr) {
+            target = &sets[set][0];
+            for (std::size_t i = 1; i < Ways; ++i) {
+                if (sets[set][i].used < target->used) target = &sets[set][i];
+            }
+        }
+        const auto oldFp = target->memo != nullptr ? target->footprint : 0u;
+        if (fp >= oldFp) totalWords.fetch_add(fp - oldFp, std::memory_order_relaxed);
+        else totalWords.fetch_sub(oldFp - fp, std::memory_order_relaxed);
+        target->used = clock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        target->footprint = fp;
+        target->memo = std::move(memo);
+    }
+};
+
+SharedColumnMemoTable& sharedColumnMemos() {
+    static auto* table = new SharedColumnMemoTable();
+    return *table;
+}
+
 std::vector<ColumnMemo>& ColumnMemos() {
     thread_local std::vector<ColumnMemo>* slot = nullptr;
     return ThreadOwned(slot);
@@ -1331,9 +1439,15 @@ private:
             const auto span = std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u);
             stamp = runtime.stampWrites(runtime.userContext, records.base, span);
         } else if (memoized && column.address && runtime.stampWrites != nullptr) {
-            const auto& memos = ColumnMemos();
-            const auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
-            if (found != memos.end() && found->read->low < found->read->high) stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
+            if (sharedColumnMemoEnabled()) {
+                if (const auto found = sharedColumnMemos().find(key); found != nullptr && found->read->low < found->read->high) {
+                    stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
+                }
+            } else {
+                const auto& memos = ColumnMemos();
+                const auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
+                if (found != memos.end() && found->read->low < found->read->high) stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
+            }
         }
         if (memoized && Reuse(key, column, records, true)) return;
         unread();
@@ -1496,7 +1610,7 @@ private:
         return runtime.supplyWords(runtime.userContext, memo.read);
     }
 
-    bool Compared(const TableColumn& column, const ColumnRecords& records, ColumnMemo& memo) {
+    bool Compared(const TableColumn& column, const ColumnRecords& records, const ColumnMemo& memo) {
         const auto end = records.base + records.size;
         for (const auto& [address, count] : memo.read->runs) {
             const auto past = address + static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
@@ -1523,6 +1637,24 @@ private:
     }
 
     bool Reuse(const ColumnKey& key, const TableColumn& column, ColumnRecords& records, bool compare) {
+        if (sharedColumnMemoEnabled()) {
+            const auto found = sharedColumnMemos().find(key);
+            if (found == nullptr) return false;
+            auto& counters = tableCounters();
+            auto& totals = tableReuseTotals();
+            if (!compare && Unwritten(*found)) {
+                counters.reusedUnwritten.fetch_add(1, std::memory_order_relaxed);
+                totals.unwritten.fetch_add(1, std::memory_order_relaxed);
+            } else if (compare && Compared(column, records, *found)) {
+                counters.reusedCompared.fetch_add(1, std::memory_order_relaxed);
+                totals.compared.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                return false;
+            }
+            Apply(column, records, *found);
+            totals.shared.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
         auto& memos = ColumnMemos();
         const auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
         if (found == memos.end()) return false;
@@ -1545,11 +1677,6 @@ private:
 
     void Remember(const ColumnKey& key, const ColumnRecords& records, std::vector<std::pair<std::uint64_t, std::uint32_t>>&& runs, std::vector<std::uint32_t>&& words, std::uint64_t low, std::uint64_t high) {
         if (records.contents.poisoned != records.contents.carried) return;
-        auto& memos = ColumnMemos();
-        auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
-        if (found == memos.end()) found = memos.emplace(memos.end());
-        auto& memo = *found;
-        memo.key = key;
         std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t past = 0;
         std::uint64_t total = 0;
@@ -1562,8 +1689,24 @@ private:
             total += count;
         }
         ordered = ordered && total == words.size();
-        memo.read = std::make_shared<const SrtGuestWords>(SrtGuestWords{std::move(runs), std::move(words), std::make_shared<SrtStampCell>(), first < past ? first : 0u, first < past ? past : 0u, ordered});
-        StoreStamp(*memo.read, stamp);
+        auto read = std::make_shared<const SrtGuestWords>(SrtGuestWords{std::move(runs), std::move(words), std::make_shared<SrtStampCell>(), first < past ? first : 0u, first < past ? past : 0u, ordered});
+        StoreStamp(*read, stamp);
+        if (sharedColumnMemoEnabled()) {
+            auto memo = std::make_shared<ColumnMemo>();
+            memo->key = key;
+            memo->read = std::move(read);
+            memo->contents = records.contents;
+            memo->low = low;
+            memo->high = high;
+            sharedColumnMemos().store(std::move(memo));
+            return;
+        }
+        auto& memos = ColumnMemos();
+        auto found = std::find_if(memos.begin(), memos.end(), [&](const ColumnMemo& entry) { return entry.key == key; });
+        if (found == memos.end()) found = memos.emplace(memos.end());
+        auto& memo = *found;
+        memo.key = key;
+        memo.read = std::move(read);
         memo.contents = records.contents;
         memo.low = low;
         memo.high = high;
