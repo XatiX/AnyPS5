@@ -511,6 +511,7 @@ struct TableImages {
     std::vector<Heap::Span> memory;
     std::vector<std::shared_ptr<const void>> owners;
     std::vector<std::shared_ptr<Images::Surface>> records;
+    std::vector<const Images::Surface*> indexedRecords;
     std::vector<std::size_t> storagePositions;
     std::vector<std::size_t> depthPositions;
     std::vector<std::size_t> retiredPositions;
@@ -2725,6 +2726,7 @@ public:
         cleanConsumeCache.fill({});
         staticSetCache.fill({});
         tableImages.clear();
+        recordTables.clear();
         tableImagesSweepAt = TableImagesBound;
         lastTableLineage = 0;
         lastTableEntry = nullptr;
@@ -4589,6 +4591,7 @@ private:
                 if (held.records[position] == nullptr || !held.records[position]->retired) continue;
                 held.records[position].reset();
                 if (position < held.owners.size()) held.owners[position].reset();
+                if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 released = true;
             }
             if (!released) return;
@@ -4602,12 +4605,11 @@ private:
             if (position < held.records.size() && held.records[position].get() == surface) {
                 held.records[position].reset();
                 if (position < held.owners.size()) held.owners[position].reset();
+                if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 if (!held.retiredScanAll) held.retiredPositions.push_back(position);
                 held.bound.reset();
                 totals.tableImageEntriesDropped++;
-                return;
             }
-            releaseRetired(held);
         };
         static const bool sweepsEveryChange = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr;
         static const bool sweepsAll = sweepsEveryChange || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
@@ -4772,6 +4774,7 @@ private:
             std::vector<Heap::Span> memory(count);
             std::vector<std::shared_ptr<const void>> owners(count);
             std::vector<std::shared_ptr<Images::Surface>> records(count);
+            std::vector<const Images::Surface*> indexedRecords(count, nullptr);
             entry.storagePositions.clear();
             for (std::size_t position = 0; position < count; ++position) {
                 const auto& element = base->deferred[position];
@@ -4782,6 +4785,13 @@ private:
                     memory[position] = entry.memory[found->second];
                     owners[position] = std::move(entry.owners[found->second]);
                     records[position] = std::move(entry.records[found->second]);
+                    if (found->second == position && found->second < entry.indexedRecords.size()) {
+                        indexedRecords[position] = entry.indexedRecords[found->second];
+                    } else if (!sweepsAll && records[position] != nullptr) {
+                        const auto* surface = records[position].get();
+                        indexedRecords[position] = surface;
+                        recordTables[surface].emplace_back(base->lineage, position);
+                    }
                     totals.tableImageRebasedKept++;
                     continue;
                 }
@@ -4793,6 +4803,7 @@ private:
             entry.memory = std::move(memory);
             entry.owners = std::move(owners);
             entry.records = std::move(records);
+            entry.indexedRecords = std::move(indexedRecords);
             entry.base = base;
             entry.basePtr = base.get();
             entry.retiredPositions.clear();
@@ -4874,12 +4885,13 @@ private:
             }
         }
         if (!sweepsAll) {
+            if (entry.indexedRecords.size() < entry.records.size()) entry.indexedRecords.resize(entry.records.size(), nullptr);
             for (const auto position : rebind) {
-                if (position >= entry.records.size() || entry.records[position] == nullptr) continue;
-                auto& entries = recordTables[entry.records[position].get()];
-                const std::pair<std::uint64_t, std::size_t> item{base->lineage, position};
-                if (!entries.empty() && entries.back() == item) continue;
-                if (std::ranges::find(entries, item) == entries.end()) entries.push_back(item);
+                if (position >= entry.records.size()) continue;
+                const auto* surface = entry.records[position].get();
+                if (surface == nullptr || entry.indexedRecords[position] == surface) continue;
+                entry.indexedRecords[position] = surface;
+                recordTables[surface].emplace_back(base->lineage, position);
             }
         }
         auto bound = std::make_shared<Tables::Mirror>();
