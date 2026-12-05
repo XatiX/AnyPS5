@@ -485,10 +485,14 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
 }
 
 constexpr std::uint64_t RingBytes = 64ull << 20u;
-constexpr std::uint64_t RingZeroBytes = 256;
+constexpr std::uint64_t RingZeroBytes = 65536u;
+constexpr std::uint64_t DynamicWordsRange = 65536u;
+constexpr std::uint32_t DynamicLayoutBit = 0x80000000u;
 constexpr std::uint64_t KnownReadableBytes = 32;
 constexpr std::uint32_t PoolSets = 2048;
 constexpr std::uint32_t PoolBuffers = 16384;
+constexpr std::uint32_t StaticPoolSets = 4096;
+constexpr std::uint32_t StaticPoolBuffers = 16384;
 constexpr std::uint64_t MapBudgetBytes = 128ull << 20u;
 constexpr std::uint64_t SpareMapBudgetBytes = 128ull << 20u;
 constexpr std::size_t TableImagesBound = 1024;
@@ -2231,8 +2235,10 @@ public:
         sets.main = setLayout(context, draw, 0);
         sets.split = draw.layout.split;
         if (sets.split) sets.fragment = setLayout(context, draw, 1);
-        sets.mainKey = draw.layout.keys[0];
-        sets.fragmentKey = draw.layout.keys[1];
+        const auto mainKey = layoutKeyFor(draw, 0);
+        const auto fragmentKey = layoutKeyFor(draw, 1);
+        sets.mainKey = mainKey;
+        sets.fragmentKey = fragmentKey;
         sets.heap = heap->Layout();
         const auto started = std::chrono::steady_clock::now();
         if (deferred) {
@@ -2816,6 +2822,8 @@ public:
         }
         pools.clear();
         spare.clear();
+        staticPools.clear();
+        mapRetireEpoch = 0;
         maps.clear();
         spareMaps.clear();
         lastMapId = 0;
@@ -3270,6 +3278,7 @@ private:
                 }
                 at = maps.erase(at);
                 totals.mapRetired++;
+                mapRetireEpoch++;
             }
         }
         const auto& words = mirror.source != nullptr ? mirror.source->map : mirror.map;
@@ -3304,9 +3313,30 @@ private:
         return offset;
     }
 
+    static bool dynamicWordsEnabled() {
+        static const bool enabled = std::getenv("APS5_RECODE_NO_DYNAMIC_WORDS") == nullptr;
+        return enabled;
+    }
+
+    static bool isDynamicWordsBinding(const Bindings::Binding& binding) {
+        return dynamicWordsEnabled() && binding.source == Bindings::Source::Words && binding.count == 1u;
+    }
+
+    static std::vector<std::uint32_t> layoutKeyFor(const Resolve::ResolvedDraw& draw, std::uint32_t set) {
+        auto key = draw.layout.keys[set];
+        if (!dynamicWordsEnabled()) return key;
+        std::size_t pos = 0;
+        for (const auto& binding : draw.layout.bindings) {
+            if (binding.set != set) continue;
+            if (isDynamicWordsBinding(binding) && pos + 2u < key.size()) key[pos + 2u] |= DynamicLayoutBit;
+            pos += 3u;
+        }
+        return key;
+    }
+
     VkDescriptorSetLayout setLayout(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set) {
         std::lock_guard layoutLock(layoutMutex);
-        const auto& key = draw.layout.keys[set];
+        const auto key = layoutKeyFor(draw, set);
         if (const auto found = layouts.find(key); found != layouts.end()) return found->second;
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for (const auto& binding : draw.layout.bindings) {
@@ -3315,7 +3345,8 @@ private:
             for (const auto& stage : draw.stages) {
                 if ((binding.stages & Bindings::StageBit(stage.program.stage)) != 0u) stages |= Graphics::VulkanStage(stage.program.stage);
             }
-            bindings.push_back({binding.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding.count, stages, nullptr});
+            const VkDescriptorType type = isDynamicWordsBinding(binding) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings.push_back({binding.binding, type, binding.count, stages, nullptr});
         }
         VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         info.bindingCount = static_cast<std::uint32_t>(bindings.size());
@@ -3326,16 +3357,36 @@ private:
         return layout;
     }
 
-    VkDescriptorPool createPool(const Context& context) {
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, PoolBuffers};
+    VkDescriptorPool createPool(const Context& context, std::uint32_t maxSets = PoolSets, std::uint32_t maxBuffers = PoolBuffers) {
+        const std::array<VkDescriptorPoolSize, 2> sizes{{
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxBuffers},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, maxSets * 4u},
+        }};
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        info.maxSets = PoolSets;
-        info.poolSizeCount = 1;
-        info.pPoolSizes = &size;
+        info.maxSets = maxSets;
+        info.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
+        info.pPoolSizes = sizes.data();
         VkDescriptorPool pool = VK_NULL_HANDLE;
         Graphics::Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &info, nullptr, &pool), "vkCreateDescriptorPool recode draw");
         totals.pools++;
         return pool;
+    }
+
+    VkDescriptorSet allocateStaticSet(const Context& context, VkDescriptorSetLayout layout) {
+        const auto allocateFn = allocateDescriptorSetsFn != nullptr ? allocateDescriptorSetsFn : context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets");
+        if (staticPools.empty()) staticPools.push_back(createPool(context, StaticPoolSets, StaticPoolBuffers));
+        VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        info.descriptorSetCount = 1;
+        info.pSetLayouts = &layout;
+        info.descriptorPool = staticPools.back();
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkResult result = allocateFn(context.device, &info, &set);
+        if (result != VK_SUCCESS) {
+            staticPools.push_back(createPool(context, StaticPoolSets, StaticPoolBuffers));
+            info.descriptorPool = staticPools.back();
+            Graphics::Check(allocateFn(context.device, &info, &set), "vkAllocateDescriptorSets recode static");
+        }
+        return set;
     }
 
     VkDescriptorPool poolFor(const Context& context, std::uint64_t serial, std::uint64_t completed, bool fresh) {
@@ -4075,22 +4126,53 @@ private:
     }
 
     struct StaticSetEntry {
-        std::uint64_t serial = 0;
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         std::uint32_t count = 0;
         std::array<VkBuffer, 4> buffers{};
+        std::uint64_t mapRetireEpoch = 0;
+        bool hasTableMap = false;
         VkDescriptorSet set = VK_NULL_HANDLE;
     };
+
+    bool writeWordsToRing(const Context& context, std::span<const Resolve::ResolvedStage> stages, const Bindings::Binding& binding, std::uint64_t serial, std::uint64_t completed, std::uint32_t& outOffset, std::string& reason) {
+        const auto& stage = stages[binding.stage];
+        const auto words = wordsOf(stageWords(binding.stage, stage), stage.program, binding.index);
+        const bool shaderData = shaderDataBinding(stage, binding.index) && stage.program.variant != nullptr;
+        const auto dataBytes = shaderData ? static_cast<std::size_t>(stage.program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
+        auto& bytes = writeSetBytes;
+        const auto totalBytes = std::max<std::size_t>({words.size_bytes(), dataBytes, 16u});
+        bytes.resize(totalBytes);
+        if (!words.empty()) std::memcpy(bytes.data(), words.data(), words.size_bytes());
+        if (totalBytes > words.size_bytes()) std::memset(bytes.data() + words.size_bytes(), 0, totalBytes - words.size_bytes());
+        if (shaderData) {
+            serveKnownBuffers(context, stage, serial, completed, [&](std::uint32_t dword, std::uint32_t value) {
+                const auto offset = static_cast<std::size_t>(dword) * sizeof(std::uint32_t);
+                if (offset + sizeof(value) <= bytes.size()) std::memcpy(bytes.data() + offset, &value, sizeof(value));
+            });
+        }
+        const auto offset = ringWrite(bytes, serial, completed);
+        if (!offset.has_value()) {
+            reason = "ring full";
+            return false;
+        }
+        outOffset = static_cast<std::uint32_t>(*offset);
+        return true;
+    }
 
     bool tryReuseStaticSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSetLayout layout, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkDescriptorSet& outSet, StaticSetEntry*& outSlot, StaticSetEntry& outKey) {
         outSlot = nullptr;
         std::uint32_t count = 0;
         std::array<VkBuffer, 4> buffers{};
+        bool hasTableMap = false;
         for (const auto& binding : draw.layout.bindings) {
             if (binding.set != set) continue;
             if (count >= buffers.size()) return false;
             VkBuffer buffer = VK_NULL_HANDLE;
             switch (binding.source) {
+                case Bindings::Source::Words:
+                    if (!isDynamicWordsBinding(binding)) return false;
+                    buffer = ring->Handle();
+                    break;
                 case Bindings::Source::PageTable:
                     if (pageTableHandle == VK_NULL_HANDLE) pageTableHandle = mirrorTableHandle();
                     if (pageTableHandle == VK_NULL_HANDLE) return false;
@@ -4103,6 +4185,7 @@ private:
                     const auto& mirror = stageTableMap(binding.stage, stages[binding.stage]);
                     if (mirror == nullptr) return false;
                     buffer = mapBuffer(context, *mirror, serial, completed);
+                    hasTableMap = true;
                     break;
                 }
                 default: return false;
@@ -4116,11 +4199,11 @@ private:
             hash *= 0x100000001b3ull;
         }
         auto& slot = staticSetCache[(hash ^ (hash >> 16u)) & (staticSetCache.size() - 1u)];
-        if (slot.serial == serial && slot.layout == layout && slot.count == count && slot.buffers == buffers && slot.set != VK_NULL_HANDLE) {
+        if (slot.layout == layout && slot.count == count && slot.buffers == buffers && slot.set != VK_NULL_HANDLE && (!hasTableMap || slot.mapRetireEpoch == mapRetireEpoch)) {
             outSet = slot.set;
             return true;
         }
-        outKey = {serial, layout, count, buffers, VK_NULL_HANDLE};
+        outKey = {layout, count, buffers, hasTableMap ? mapRetireEpoch : 0u, hasTableMap, VK_NULL_HANDLE};
         outSlot = &slot;
         return false;
     }
@@ -4136,29 +4219,17 @@ private:
         for (const auto& binding : draw.layout.bindings) {
             if (binding.set != set) continue;
             VkDescriptorBufferInfo info{};
+            VkDescriptorType type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             switch (binding.source) {
                 case Bindings::Source::Words: {
-                    const auto& stage = stages[binding.stage];
-                    const auto words = wordsOf(stageWords(binding.stage, stage), stage.program, binding.index);
-                    const bool shaderData = shaderDataBinding(stage, binding.index) && stage.program.variant != nullptr;
-                    const auto dataBytes = shaderData ? static_cast<std::size_t>(stage.program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
-                    auto& bytes = writeSetBytes;
-                    const auto totalBytes = std::max<std::size_t>({words.size_bytes(), dataBytes, 16u});
-                    bytes.resize(totalBytes);
-                    if (!words.empty()) std::memcpy(bytes.data(), words.data(), words.size_bytes());
-                    if (totalBytes > words.size_bytes()) std::memset(bytes.data() + words.size_bytes(), 0, totalBytes - words.size_bytes());
-                    if (shaderData) {
-                        serveKnownBuffers(context, stage, serial, completed, [&](std::uint32_t dword, std::uint32_t value) {
-                            const auto offset = static_cast<std::size_t>(dword) * sizeof(std::uint32_t);
-                            if (offset + sizeof(value) <= bytes.size()) std::memcpy(bytes.data() + offset, &value, sizeof(value));
-                        });
+                    if (isDynamicWordsBinding(binding)) {
+                        info = {ring->Handle(), 0, DynamicWordsRange};
+                        type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                    } else {
+                        std::uint32_t offset = 0;
+                        if (!writeWordsToRing(context, stages, binding, serial, completed, offset, reason)) return false;
+                        info = {ring->Handle(), offset, writeSetBytes.size()};
                     }
-                    const auto offset = ringWrite(bytes, serial, completed);
-                    if (!offset.has_value()) {
-                        reason = "ring full";
-                        return false;
-                    }
-                    info = {ring->Handle(), *offset, bytes.size()};
                     break;
                 }
                 case Bindings::Source::PageTable:
@@ -4202,7 +4273,7 @@ private:
             write.dstSet = target;
             write.dstBinding = binding.binding;
             write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.descriptorType = type;
             write.pBufferInfo = &infos.back();
             writes.push_back(write);
         }
@@ -4224,7 +4295,8 @@ private:
     static std::vector<std::uint64_t> pipelineKey(const Resolve::ResolvedDraw& dispatch) {
         const auto hash = dispatch.stages.front().program.result->spirv.ContentHash();
         std::vector<std::uint64_t> key{hash.low, hash.high};
-        key.insert(key.end(), dispatch.layout.keys[0].begin(), dispatch.layout.keys[0].end());
+        const auto layoutKey = layoutKeyFor(dispatch, 0);
+        key.insert(key.end(), layoutKey.begin(), layoutKey.end());
         return key;
     }
 
@@ -4421,8 +4493,10 @@ private:
         if (const auto found = layouts.find(key); found != layouts.end()) return found->second;
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for (std::size_t index = 0; index + 3u <= key.size(); index += 3u) {
+            const bool dynamic = (key[index + 2u] & DynamicLayoutBit) != 0u;
+            const VkDescriptorType type = dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             const VkShaderStageFlags stages = (key[index + 2u] & Bindings::StageBit(ShaderRecompiler::ShaderStage::Compute)) != 0u ? VK_SHADER_STAGE_COMPUTE_BIT : 0u;
-            bindings.push_back({key[index], VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, key[index + 1u], stages, nullptr});
+            bindings.push_back({key[index], type, key[index + 1u], stages, nullptr});
         }
         VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         info.bindingCount = static_cast<std::uint32_t>(bindings.size());
@@ -6043,10 +6117,26 @@ private:
         StaticSetEntry staticKey;
         const auto setsStart = std::chrono::steady_clock::now();
         const bool reusedSet = tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, set, staticSlot, staticKey);
-        if (!reusedSet) set = allocateSet(context, main, serial, completed);
+        if (!reusedSet) set = staticSlot != nullptr ? allocateStaticSet(context, main) : allocateSet(context, main, serial, completed);
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
         const auto& push = stageWords(0u, stage).pushConstants;
-        const bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
+        bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
+        std::array<std::uint32_t, 8> dynamicOffsets{};
+        std::uint32_t dynamicOffsetCount = 0;
+        if (setWritten && dynamicWordsEnabled()) {
+            for (const auto& binding : dispatch.layout.bindings) {
+                if (binding.set != 0u || !isDynamicWordsBinding(binding)) continue;
+                if (dynamicOffsetCount >= dynamicOffsets.size()) {
+                    reason = "too many dynamic word bindings";
+                    setWritten = false;
+                    break;
+                }
+                if (!writeWordsToRing(context, stages, binding, serial, completed, dynamicOffsets[dynamicOffsetCount++], reason)) {
+                    setWritten = false;
+                    break;
+                }
+            }
+        }
         totals.knownSplit[0] += elapsed(setsStart);
         if (!reusedSet && setWritten && staticSlot != nullptr) {
             staticKey.set = set;
@@ -6106,7 +6196,7 @@ private:
         context.BindComputePipeline(commands, pipeline->pipeline);
         Downgrades::NotePipeline(reinterpret_cast<std::uint64_t>(pipeline->pipeline), stage.program.codeAddress, stage.program.result != nullptr ? stage.program.result->spirv.ContentHash().low : 0u);
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
-        bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, 1, &set, 0, nullptr);
+        bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, 1, &set, dynamicOffsetCount, dynamicOffsetCount != 0u ? dynamicOffsets.data() : nullptr);
         const VkDescriptorSet heapSet = heap->Set();
         bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DirectHeapSet, 1, &heapSet, 0, nullptr);
         if (!push.empty()) {
@@ -6855,8 +6945,10 @@ private:
         sets.main = setLayoutFast(context, draw, 0);
         sets.split = draw.layout.split;
         if (sets.split) sets.fragment = setLayoutFast(context, draw, 1);
-        sets.mainKey = draw.layout.keys[0];
-        sets.fragmentKey = draw.layout.keys[1];
+        const auto mainKey = layoutKeyFor(draw, 0);
+        const auto fragmentKey = layoutKeyFor(draw, 1);
+        sets.mainKey = mainKey;
+        sets.fragmentKey = fragmentKey;
         sets.heap = heap->Layout();
         totals.targetNanoseconds += elapsed(phase);
         phase = std::chrono::steady_clock::now();
@@ -6893,6 +6985,8 @@ private:
             }
         }
         std::array<VkDescriptorSet, 2> descriptorSets{};
+        std::array<std::array<std::uint32_t, 8>, 2> setDynamicOffsets{};
+        std::array<std::uint32_t, 2> setDynamicCounts{};
         VkBuffer pageTableHandle = VK_NULL_HANDLE;
         const std::uint32_t setCount = sets.split ? 2u : 1u;
         bool anyWritten = false;
@@ -6900,13 +6994,24 @@ private:
             const auto layout = set == 0u ? sets.main : sets.fragment;
             StaticSetEntry* staticSlot = nullptr;
             StaticSetEntry staticKey;
-            if (tryReuseStaticSet(context, draw, stages, set, layout, serial, completed, pageTableHandle, descriptorSets[set], staticSlot, staticKey)) continue;
-            descriptorSets[set] = allocateSet(context, layout, serial, completed);
-            if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, !anyWritten, false)) return false;
-            anyWritten = true;
-            if (staticSlot != nullptr) {
-                staticKey.set = descriptorSets[set];
-                *staticSlot = staticKey;
+            if (!tryReuseStaticSet(context, draw, stages, set, layout, serial, completed, pageTableHandle, descriptorSets[set], staticSlot, staticKey)) {
+                descriptorSets[set] = staticSlot != nullptr ? allocateStaticSet(context, layout) : allocateSet(context, layout, serial, completed);
+                if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, !anyWritten, false)) return false;
+                anyWritten = true;
+                if (staticSlot != nullptr) {
+                    staticKey.set = descriptorSets[set];
+                    *staticSlot = staticKey;
+                }
+            }
+            if (dynamicWordsEnabled()) {
+                for (const auto& binding : draw.layout.bindings) {
+                    if (binding.set != set || !isDynamicWordsBinding(binding)) continue;
+                    if (setDynamicCounts[set] >= setDynamicOffsets[set].size()) {
+                        reason = "too many dynamic word bindings";
+                        return false;
+                    }
+                    if (!writeWordsToRing(context, stages, binding, serial, completed, setDynamicOffsets[set][setDynamicCounts[set]++], reason)) return false;
+                }
             }
         }
         if (anyWritten && !writeSetWrites.empty()) {
@@ -7274,8 +7379,8 @@ private:
         }
 
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
-        bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), ShaderRecompiler::RuntimeAbi::DescriptorSet, 1, &descriptorSets[0], 0, nullptr);
-        if (sets.split) bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &descriptorSets[1], 0, nullptr);
+        bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), ShaderRecompiler::RuntimeAbi::DescriptorSet, 1, &descriptorSets[0], setDynamicCounts[0], setDynamicCounts[0] != 0u ? setDynamicOffsets[0].data() : nullptr);
+        if (sets.split) bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &descriptorSets[1], setDynamicCounts[1], setDynamicCounts[1] != 0u ? setDynamicOffsets[1].data() : nullptr);
         const VkDescriptorSet heapSet = heap->Set();
         bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), ShaderRecompiler::RuntimeAbi::DirectHeapSet, 1, &heapSet, 0, nullptr);
         if (meshWindow) Graphics::BindMeshWindow(context, commands, pipeline->Layout());
@@ -8377,7 +8482,7 @@ private:
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
     std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
     std::array<MappedKnownEntry, 4096> mirrorSpanCache{};
-    std::array<StaticSetEntry, 256> staticSetCache{};
+    std::array<StaticSetEntry, 1024> staticSetCache{};
     PFN_vkAllocateDescriptorSets allocateDescriptorSetsFn = nullptr;
     std::uint64_t cachedSetSerial = 0;
     std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> cachedSets;
@@ -8418,7 +8523,7 @@ private:
     std::vector<std::shared_ptr<Graphics::StorageTexture>> residentsScratch;
     std::vector<std::shared_ptr<Images::Surface>> targetRecordsScratch;
     VkDescriptorSetLayout setLayoutFast(const Context& context, const Resolve::ResolvedDraw& draw, std::uint32_t set) {
-        const auto& key = draw.layout.keys[set];
+        const auto key = layoutKeyFor(draw, set);
         std::size_t hash = key.size();
         for (const auto word : key) hash = hash * 1315423911u + word;
         auto& entry = layoutFastCache[hash & (layoutFastCache.size() - 1u)];
@@ -8510,6 +8615,8 @@ private:
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
     std::deque<std::pair<VkDescriptorPool, std::uint64_t>> pools;
     std::vector<VkDescriptorPool> spare;
+    std::vector<VkDescriptorPool> staticPools;
+    std::uint64_t mapRetireEpoch = 0;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> outputs;
     std::unordered_map<std::uint64_t, MapBuffer> maps;
     std::unordered_map<std::size_t, std::vector<std::shared_ptr<Graphics::Buffer>>> spareMaps;
