@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -1079,7 +1080,7 @@ private:
                         for (const auto& [code, message] : entry.samplerDowngrades) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, code, message);
                     }
                     draw.uses.insert(draw.uses.end(), entry.bufferUses.begin(), entry.bufferUses.end());
-                    ResolvedStage resolved{std::move(stage), entry.slots, {}, std::move(lockedOwners), entry.deferredImages};
+                    ResolvedStage resolved{std::move(stage), entry.slots, {}, std::move(lockedOwners), entry.deferredImages, entry.knownBuffers};
                     if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) {
                         refuse(counts, reason);
                         noteSlots(counts, slotsStarted);
@@ -1115,7 +1116,8 @@ private:
             const auto beforeStamps = memo->Now();
             const auto beforeStorageVer = storageWrittenVersion.load(std::memory_order_relaxed);
             auto partStarted = std::chrono::steady_clock::now();
-            bufferUses(*stage.variant, stage.capture->snapshot, draw.uses);
+            std::vector<KnownBufferMemo> knownMemo;
+            bufferUses(*stage.variant, stage.capture->snapshot, draw.uses, &knownMemo);
             counts.bufferNanoseconds += elapsed(partStarted);
             partStarted = std::chrono::steady_clock::now();
             auto& requests = requestsScratch;
@@ -1185,6 +1187,7 @@ private:
             }
             partStarted = std::chrono::steady_clock::now();
             ResolvedStage resolved{std::move(stage), {}};
+            resolved.knownBuffers = std::move(knownMemo);
             if (!refill->Fill(requests, resolved.slots, reason, &imageUses, &resolved.owners, &resolved.deferredImages) ||!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) {
                 refuse(counts, reason);
                 noteSlots(counts, slotsStarted);
@@ -1268,6 +1271,7 @@ private:
                     entry.stamps = beforeStamps;
                     entry.storageWrittenVersion = beforeStorageVer;
                     entry.bufferUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(beforeStageUses), draw.uses.end());
+                    entry.knownBuffers = resolved.knownBuffers;
                     entry.slots = resolved.slots;
                     entry.owners.clear();
                     entry.owners.reserve(resolved.owners.size());
@@ -1458,7 +1462,12 @@ public:
     }
 
 private:
-    static void bufferUses(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses) {
+    static bool knownBufferMemoEnabled() {
+        static const bool enabled = std::getenv("APS5_RECODE_NO_KNOWN_MEMO") == nullptr;
+        return enabled;
+    }
+
+    static void bufferUses(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo = nullptr) {
         const auto& buffers = variant.info.info.buffers;
         for (std::size_t index = 0; index < buffers.size() && index < snapshot.buffers.size(); ++index) {
             const auto& value = snapshot.buffers[index];
@@ -1470,11 +1479,31 @@ private:
             uses.push_back({address, bytes, buffers[index].written || buffers[index].atomic});
         }
         const auto& known = variant.info.info.knownBuffers;
-        for (std::size_t index = 0; index < snapshot.knownBuffers.size(); ++index) {
+        const std::size_t memoCount = knownMemo != nullptr ? variant.info.bindings.knownBufferCount : 0u;
+        const std::size_t loopCount = std::max(snapshot.knownBuffers.size(), memoCount);
+        const bool memoActive = knownMemo != nullptr && knownBufferMemoEnabled();
+        const std::uint64_t removals = memoActive ? ResidencyService::Get().Removals() : 0u;
+        if (knownMemo != nullptr) {
+            knownMemo->clear();
+            knownMemo->reserve(memoCount);
+        }
+        for (std::size_t index = 0; index < loopCount; ++index) {
             const auto& info = index < known.size() ? known[index] : ShaderRecompiler::KnownBuffer{};
-            const auto [address, bytes] = KnownBufferSpan(info, snapshot.knownBuffers[index]);
-            if (address == 0u || bytes == 0u) continue;
-            uses.push_back({address, bytes, info.written});
+            const auto [address, bytes] = index < snapshot.knownBuffers.size() ? KnownBufferSpan(info, snapshot.knownBuffers[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
+            if (address != 0u && bytes != 0u && index < snapshot.knownBuffers.size()) {
+                uses.push_back({address, bytes, info.written});
+            }
+            if (index < memoCount) {
+                std::uint64_t mapped = 0u;
+                std::uint64_t itemRemovals = 0u;
+                if (memoActive && address != 0u && bytes != 0u && !info.written) {
+                    const auto reach = std::max<std::uint64_t>(bytes, 32u);
+                    mapped = ResidencyService::Get().TranslateMapped(address, reach);
+                    if (mapped == 0u && reach != bytes) mapped = ResidencyService::Get().TranslateMapped(address, bytes);
+                    if (mapped != 0u) itemRemovals = removals;
+                }
+                knownMemo->push_back({address, bytes, mapped, itemRemovals, info.written, info.Pointer()});
+            }
         }
     }
 
@@ -1729,6 +1758,7 @@ private:
         Heap::Stamps stamps{};
         std::uint64_t storageWrittenVersion = 0;
         std::vector<GuestUse> bufferUses;
+        std::vector<KnownBufferMemo> knownBuffers;
         std::vector<std::uint32_t> slots;
         std::vector<std::weak_ptr<const void>> owners;
         std::vector<Heap::DeferredImage> deferredImages;

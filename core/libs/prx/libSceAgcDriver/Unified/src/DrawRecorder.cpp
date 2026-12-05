@@ -3484,6 +3484,8 @@ private:
         const auto currentFrame = ResidencyService::Get().Frame();
         auto currentRemovals = ResidencyService::Get().Removals();
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
+        static const bool knownMemoEnabled = std::getenv("APS5_RECODE_NO_KNOWN_MEMO") == nullptr;
+        const bool hasMemo = knownMemoEnabled && stage.knownBuffers.size() == layout.knownBufferCount;
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             const auto write = [&](std::uint64_t device, std::uint64_t bytes) {
@@ -3491,8 +3493,10 @@ private:
                 put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
             };
-            const auto [address, bytes] = index < known.size() ? Resolve::KnownBufferSpan(index < infos.size() ? infos[index] : ShaderRecompiler::KnownBuffer{}, known[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-            if (index < infos.size() && infos[index].Pointer()) totals.knownPointers++;
+            const auto [address, bytes] = hasMemo ? std::pair<std::uint64_t, std::uint64_t>{stage.knownBuffers[index].address, stage.knownBuffers[index].bytes} : (index < known.size() ? Resolve::KnownBufferSpan(index < infos.size() ? infos[index] : ShaderRecompiler::KnownBuffer{}, known[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u});
+            const bool isPointer = hasMemo ? stage.knownBuffers[index].pointer : (index < infos.size() && infos[index].Pointer());
+            const bool isWritten = hasMemo ? stage.knownBuffers[index].written : (index < infos.size() && infos[index].written);
+            if (isPointer) totals.knownPointers++;
             const auto zero = ringAddress != 0u ? ringAddress + RingBytes : 0u;
             if (address == 0u || bytes == 0u) {
                 totals.knownSkipped++;
@@ -3505,7 +3509,7 @@ private:
                         char detail[160] = "not captured";
                         if (index < known.size()) {
                             const auto& value = known[index];
-                            std::snprintf(detail, sizeof(detail), "%s %u words, available mask %02x, words %08x %08x %08x %08x", index < infos.size() && infos[index].Pointer() ? "pointer" : "descriptor", value.dwordCount, static_cast<unsigned>(value.availableDwordMask), value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3]);
+                            std::snprintf(detail, sizeof(detail), "%s %u words, available mask %02x, words %08x %08x %08x %08x", isPointer ? "pointer" : "descriptor", value.dwordCount, static_cast<unsigned>(value.availableDwordMask), value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3]);
                         }
                         Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::KnownNull, index, detail);
                         noted = {stage.program.codeAddress, index};
@@ -3515,7 +3519,7 @@ private:
                 continue;
             }
             dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
-            if (index < infos.size() && infos[index].written && mirrorPart("writes")) {
+            if (isWritten && mirrorPart("writes")) {
                 const auto subMark = std::chrono::steady_clock::now();
                 auto served = bytes;
                 auto mapped = mirrorKnownWrite(address, bytes, serial);
@@ -3538,14 +3542,14 @@ private:
                 write(mapped, mapped != 0u ? served : 0u);
                 continue;
             }
-            if (index < infos.size() && infos[index].written) {
+            if (isWritten) {
                 noteKnownPath("write-refused", address, bytes);
                 totals.knownWriteLookups++;
                 noteKnown(stage, Downgrades::Kind::KnownWriteRefused, index, address, bytes, 0u);
                 write(0u, 0u);
                 continue;
             }
-            const bool preferOwned = preferOwnedReads && index < infos.size() && !infos[index].Pointer();
+            const bool preferOwned = preferOwnedReads && !isPointer;
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
             auto& pageState = MemoryCore::Get().Pages();
             const bool checkQuiet = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes;
@@ -3569,6 +3573,13 @@ private:
             const bool large = bytes >= LargeKnownBytes;
             const auto removals = currentRemovals;
             if (large) {
+                if (hasMemo && stage.knownBuffers[index].mapped != 0u && stage.knownBuffers[index].removals == removals) {
+                    totals.knownMapped++;
+                    noteKnownPath("mapped", address, bytes);
+                    tallyKnownPath(stage, "mapped");
+                    write(stage.knownBuffers[index].mapped, bytes);
+                    continue;
+                }
                 if (const auto found = largeKnown.find(address); found != largeKnown.end() && found->second.bytes == bytes && found->second.removals == removals) {
                     totals.knownMapped++;
                     noteKnownPath("mapped", address, bytes);
@@ -3633,22 +3644,26 @@ private:
             }
             if (preferOwned && copyReadOnly()) continue;
             const auto mappedMark = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
             std::uint64_t mapped = 0u;
-            if (mappedEntry.mapped != 0u && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
-                mapped = mappedEntry.mapped;
+            if (hasMemo && stage.knownBuffers[index].mapped != 0u && stage.knownBuffers[index].removals == currentRemovals) {
+                mapped = stage.knownBuffers[index].mapped;
             } else {
-                mapped = ResidencyService::Get().TranslateMapped(address, reach);
-                if (mapped == 0u && reach != bytes) mapped = ResidencyService::Get().TranslateMapped(address, bytes);
-                if (mapped == 0u && bytes <= KnownBufferLimitBytes && servesFaultPages()) {
-                    if (const auto pages = ResidencyService::Get().UnmappedPages(address, bytes); !pages.empty()) {
-                        RouteMemory::ServeFaultPages(pages);
-                        currentRemovals = ResidencyService::Get().Removals();
-                        mapped = ResidencyService::Get().TranslateMapped(address, bytes);
-                        if (mapped != 0u) totals.knownPaged++;
+                auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
+                if (mappedEntry.mapped != 0u && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
+                    mapped = mappedEntry.mapped;
+                } else {
+                    mapped = ResidencyService::Get().TranslateMapped(address, reach);
+                    if (mapped == 0u && reach != bytes) mapped = ResidencyService::Get().TranslateMapped(address, bytes);
+                    if (mapped == 0u && bytes <= KnownBufferLimitBytes && servesFaultPages()) {
+                        if (const auto pages = ResidencyService::Get().UnmappedPages(address, bytes); !pages.empty()) {
+                            RouteMemory::ServeFaultPages(pages);
+                            currentRemovals = ResidencyService::Get().Removals();
+                            mapped = ResidencyService::Get().TranslateMapped(address, bytes);
+                            if (mapped != 0u) totals.knownPaged++;
+                        }
                     }
+                    if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped};
                 }
-                if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped};
             }
             if (serveTimers) totals.serveSub[3] += elapsed(mappedMark);
             if (mapped != 0u) {

@@ -37,12 +37,22 @@ struct Surface;
 
 namespace AgcDriver::Unified::Resolve {
 
+struct KnownBufferMemo {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t mapped = 0;
+    std::uint64_t removals = 0;
+    bool written = false;
+    bool pointer = false;
+};
+
 struct ResolvedStage {
     StageProgram program;
     std::vector<std::uint32_t> slots;
     std::shared_ptr<const Tables::Mirror> tableMap;
     std::vector<std::shared_ptr<const void>> owners;
     std::vector<Heap::DeferredImage> deferredImages;
+    std::vector<KnownBufferMemo> knownBuffers;
 };
 
 struct ResolvedDraw {
