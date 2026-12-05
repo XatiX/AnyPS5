@@ -477,6 +477,7 @@ struct WatchedSpan {
 
 struct CaptureMemoEntry {
     bool occupied = false;
+    std::uint32_t hitCount = 0;
     std::uint64_t used = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t verifiedSerial = 0;
@@ -525,7 +526,7 @@ void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
         std::atomic<bool>& flag;
         ~ResetGuard() { flag.store(false, std::memory_order_release); }
     } reset{table.evicting};
-    for (int pass = 0; pass < 2 && table.totalWatchedBytes.load(std::memory_order_relaxed) > targetBytes; ++pass) {
+    for (int pass = 0; pass < 3 && table.totalWatchedBytes.load(std::memory_order_relaxed) > targetBytes; ++pass) {
         const auto nowClock = table.clock.load(std::memory_order_relaxed);
         for (std::size_t step = 0; step < CaptureMemoTable::Stripes && table.totalWatchedBytes.load(std::memory_order_relaxed) > targetBytes; ++step) {
             const auto stripe = table.evictCursor.fetch_add(1u, std::memory_order_relaxed) & (CaptureMemoTable::Stripes - 1u);
@@ -537,6 +538,14 @@ void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
                     auto& ways = table.sets[slot];
                     if (pass == 0) {
                         for (auto& way : ways) {
+                            if (way.occupied && way.hitCount == 0u && way.used + 8192u < nowClock) {
+                                freedBytes += way.watchedBytes;
+                                ++freedEntries;
+                                way = CaptureMemoEntry{};
+                            }
+                        }
+                    } else if (pass == 1) {
+                        for (auto& way : ways) {
                             if (way.occupied && way.used + 65536u < nowClock) {
                                 freedBytes += way.watchedBytes;
                                 ++freedEntries;
@@ -546,7 +555,10 @@ void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
                     } else {
                         CaptureMemoEntry* victim = nullptr;
                         for (auto& way : ways) {
-                            if (way.occupied && (victim == nullptr || way.used < victim->used)) victim = &way;
+                            if (!way.occupied) continue;
+                            if (victim == nullptr || ((way.hitCount == 0u) != (victim->hitCount == 0u) ? (way.hitCount == 0u) : (way.used < victim->used))) {
+                                victim = &way;
+                            }
                         }
                         if (victim != nullptr) {
                             freedBytes += victim->watchedBytes;
@@ -678,6 +690,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 }
             }
             if (matched) {
+                ++entry.hitCount;
                 entry.verifiedSerial = currentShared;
                 table.hits.fetch_add(1, std::memory_order_relaxed);
                 maybeReportCaptureMemo(table);
@@ -825,7 +838,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 if (target == nullptr) {
                     target = &ways[0];
                     for (std::size_t i = 1; i < CaptureMemoTable::Ways; ++i) {
-                        if (ways[i].used < target->used) target = &ways[i];
+                        if ((ways[i].hitCount == 0u) != (target->hitCount == 0u) ? (ways[i].hitCount == 0u) : (ways[i].used < target->used)) target = &ways[i];
                     }
                 }
                 const std::size_t oldBytes = target->occupied ? target->watchedBytes : 0u;
@@ -837,6 +850,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     else table.totalWatchedBytes.fetch_sub(oldBytes - totalBytes, std::memory_order_relaxed);
                     auto& slot = *target;
                     slot.occupied = true;
+                    slot.hitCount = 0u;
                     slot.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
                     slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
                     slot.verifiedSerial = Events::Shared().Serial();

@@ -2580,19 +2580,19 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             if (before.words[code] == after.words[code] || firstKey[code] == ~0u) continue;
             const auto offset = out->map.at(mapStart + firstKey[code]);
             const bool wasNull = offset == Abi::NullCode;
-            if (!wasNull && ((offset & Abi::PoisonFlag) != 0u || (out->map.at(offset + Abi::ImageRecordFlags) & Abi::PoisonFlag) != 0u)) {
-                refusal = "null or poisoned record";
-                return nullptr;
-            }
+            const bool wasPoison = !wasNull && ((offset & Abi::PoisonFlag) != 0u || (out->map.at(offset + Abi::ImageRecordFlags) & Abi::PoisonFlag) != 0u);
+            const bool hadNoRecord = wasNull || wasPoison;
             const auto words = gcnTableImageWords(after.words[code]);
             if ((words.availableDwordMask & (1u << 3u)) == 0u) {
                 refusal = "new value null or outside";
                 return nullptr;
             }
             if (nullImageDescriptor(image, words)) {
-                if (!wasNull) {
+                if (!hadNoRecord) {
                     const auto current = out->map.at(offset + Abi::ImageRecordElement);
                     if (usesCounted && current < elementUses.size() && elementUses[current] > 0u) elementUses[current]--;
+                }
+                if (!wasNull) {
                     for (std::uint32_t key = 0; key < after.keys; key++) {
                         if (after.codes[key] == code) out->map[mapStart + key] = Abi::NullCode;
                     }
@@ -2626,7 +2626,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
             const auto kind = DescriptorBindingForImage(mode);
             std::uint32_t current = 0u;
-            if (!wasNull) {
+            if (!hadNoRecord) {
                 current = out->map.at(offset + Abi::ImageRecordElement);
                 if (current >= out->elements.size()) {
                     refusal = "map shape";
@@ -2639,7 +2639,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             std::uint32_t targetSlot = 0u;
             if (existing != out->elements.end()) {
                 targetSlot = static_cast<std::uint32_t>(existing - out->elements.begin());
-                if (wasNull || targetSlot != current) {
+                if (hadNoRecord || targetSlot != current) {
                     if (!usesCounted) {
                         if (!countElementUses()) {
                             refusal = "shared table";
@@ -2648,7 +2648,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                         usesCounted = true;
                     }
                     out->elements[targetSlot].samplers |= directSamplers[resource];
-                    if (!wasNull && elementUses[current] > 0u) elementUses[current]--;
+                    if (!hadNoRecord && elementUses[current] > 0u) elementUses[current]--;
                     elementUses[targetSlot]++;
                 }
             } else {
@@ -2659,7 +2659,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                     }
                     usesCounted = true;
                 }
-                if (!wasNull && elementUses[current] == 1u) {
+                if (!hadNoRecord && elementUses[current] == 1u) {
                     targetSlot = current;
                     out->elements[current] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
                 } else {
@@ -2683,10 +2683,10 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                         refusal = "element shared";
                         return nullptr;
                     }
-                    if (!wasNull && elementUses[current] > 0u) elementUses[current]--;
+                    if (!hadNoRecord && elementUses[current] > 0u) elementUses[current]--;
                 }
             }
-            if (wasNull) {
+            if (hadNoRecord) {
                 if (out->map.size() + Abi::ImageRecordWords + out->elements.size() + out->samplers.size() / Abi::SamplerEntryElements > 1048576u) {
                     refusal = "map size";
                     return nullptr;
