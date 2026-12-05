@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/RelocationRuns.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -526,6 +527,8 @@ struct WatchedSpan {
     std::uint64_t address = 0;
     std::uint64_t size = 0;
     SpanDigest digest{};
+    std::int8_t baseWord = -1;
+    std::uint32_t baseValue = 0;
 };
 
 struct CaptureMemoEntry {
@@ -534,6 +537,7 @@ struct CaptureMemoEntry {
     std::uint64_t used = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t verifiedSerial = 0;
+    std::uint64_t relocatableMask = 0;
     std::size_t watchedBytes = 0;
     CaptureMemoKey key;
     std::vector<WatchedSpan> watched;
@@ -561,6 +565,7 @@ struct CaptureMemoTable {
     std::array<CaptureMemoKey, MaskSlots> lastArtifactKey{};
     std::atomic<std::uint64_t> clock{0};
     std::atomic<std::uint64_t> hits{0};
+    std::atomic<std::uint64_t> relocatedHits{0};
     std::atomic<std::uint64_t> misses{0};
     std::atomic<std::uint64_t> missFirstArtifact{0};
     std::atomic<std::uint64_t> missUserData{0};
@@ -657,11 +662,16 @@ void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
     }
 }
 
+bool captureMemoRelocationEnabled() {
+    static const bool enabled = std::getenv("APS5_RECODE_NO_CAPTURE_RELOCATE") == nullptr;
+    return enabled;
+}
+
 void maybeReportCaptureMemo(CaptureMemoTable& table) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "[recode-capture-memo] hits %llu misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)));
+    std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)));
 }
 
 template <typename Lap>
@@ -748,6 +758,17 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
         auto& ways = table.sets[memoSlot];
         bool foundKey = false;
+        bool lastAllocMatched = true;
+        const auto relocatedAddress = [&](const WatchedSpan& span, bool& relocated) -> std::optional<std::uint64_t> {
+            if (span.baseWord < 0) return span.address;
+            const auto wordIndex = static_cast<std::uint32_t>(span.baseWord);
+            if (wordIndex >= request.context.userData.size()) return std::nullopt;
+            const std::uint32_t newVal = request.context.userData[wordIndex];
+            if (newVal == 0u || (newVal & 3u) != (span.baseValue & 3u)) return std::nullopt;
+            if (newVal == span.baseValue) return span.address;
+            relocated = true;
+            return span.address - static_cast<std::uint64_t>(span.baseValue & ~std::uint32_t{3}) + static_cast<std::uint64_t>(newVal & ~std::uint32_t{3});
+        };
         for (auto& entry : ways) {
             if (!entry.occupied || !(entry.key == memoKey)) continue;
             foundKey = true;
@@ -756,6 +777,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                                       entry.allocationsGeneration == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
             bool matched = allocMatched;
             std::uint64_t currentShared = 0;
+            bool anyRelocated = false;
             if (matched) {
                 auto& core = MemoryCore::Get();
                 const auto& written = core.Written();
@@ -766,12 +788,17 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const bool noPendingFaults = currentShared != 0u && !pages.HasPendingFaults();
                 const bool sameSerial = noPendingFaults && entry.verifiedSerial == currentShared;
                 for (const auto& span : entry.watched) {
-                    if (anyWritten && written.Any(span.address, span.size)) {
+                    const auto liveAddress = relocatedAddress(span, anyRelocated);
+                    if (!liveAddress.has_value()) {
                         matched = false;
                         break;
                     }
-                    if (noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(span.address, span.size, entry.verifiedSerial))) && pages.QuietIn(span.address, span.size)) continue;
-                    const void* live = GuestMemory::OwnStoreTarget(span.address, span.size);
+                    if (anyWritten && written.Any(*liveAddress, span.size)) {
+                        matched = false;
+                        break;
+                    }
+                    if (*liveAddress == span.address && noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(*liveAddress, span.size, entry.verifiedSerial))) && pages.QuietIn(*liveAddress, span.size)) continue;
+                    const void* live = GuestMemory::OwnStoreTarget(*liveAddress, span.size);
                     if (live == nullptr || digestBytes(live, span.size) != span.digest) {
                         matched = false;
                         break;
@@ -780,8 +807,9 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             }
             if (matched) {
                 ++entry.hitCount;
-                entry.verifiedSerial = currentShared;
+                if (!anyRelocated) entry.verifiedSerial = currentShared;
                 table.hits.fetch_add(1, std::memory_order_relaxed);
+                if (anyRelocated) table.relocatedHits.fetch_add(1, std::memory_order_relaxed);
                 maybeReportCaptureMemo(table);
                 stage.capture = entry.capture;
                 stage.result = entry.result;
@@ -808,18 +836,25 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
                 stage.targetMerges = entry.targetMerges;
-                for (const auto& span : entry.watched) out.decodeReads.emplace_back(span.address, span.size);
+                for (const auto& span : entry.watched) {
+                    bool unusedRelocated = false;
+                    const auto liveAddress = relocatedAddress(span, unusedRelocated);
+                    out.decodeReads.emplace_back(liveAddress.value_or(span.address), span.size);
+                }
                 lap(PhasePrepare);
                 lap(PhaseCapture);
                 lap(PhaseMaterialize);
                 return true;
             }
-            table.invalidated.fetch_add(1, std::memory_order_relaxed);
-            if (!allocMatched) table.missAllocGen.fetch_add(1, std::memory_order_relaxed);
-            else table.missWatched.fetch_add(1, std::memory_order_relaxed);
+            lastAllocMatched = allocMatched;
+            if (entry.relocatableMask != 0u) continue;
             break;
         }
-        if (!foundKey) {
+        if (foundKey) {
+            table.invalidated.fetch_add(1, std::memory_order_relaxed);
+            if (!lastAllocMatched) table.missAllocGen.fetch_add(1, std::memory_order_relaxed);
+            else table.missWatched.fetch_add(1, std::memory_order_relaxed);
+        } else {
             table.misses.fetch_add(1, std::memory_order_relaxed);
             const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
             std::lock_guard whyLock(table.maskStripes[whySlot & (CaptureMemoTable::Stripes - 1u)]);
@@ -927,15 +962,49 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (recent.size() > 512u) {
             captureMemoTable().skipRegions.fetch_add(1, std::memory_order_relaxed);
         } else {
+            std::uint64_t relocatable = (captureMemoRelocationEnabled() && stage.shape != nullptr && stage.shape->refillable) ? ((capture->userDataUse.asBase & ~capture->userDataUse.asValue) & allUsedMask) : 0u;
+            std::vector<std::pair<std::uint64_t, std::int32_t>> reads;
+            if (relocatable != 0u) {
+                reads = capture->userDataUse.reads;
+                std::sort(reads.begin(), reads.end());
+                reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
+                const auto covered = [&](std::uint64_t address) {
+                    return std::any_of(recent.begin(), recent.end(), [&](const ShaderRecompiler::MemoryRegion& region) {
+                        return address >= region.guestAddress && address - region.guestAddress + sizeof(std::uint32_t) <= region.bytes.size();
+                    });
+                };
+                const auto drop = [&](std::int32_t origin) {
+                    if (origin >= 0) relocatable &= ~(std::uint64_t{1} << origin);
+                };
+                for (std::size_t i = 0; i < reads.size(); ++i) {
+                    if (i + 1 < reads.size() && reads[i].first == reads[i + 1].first) {
+                        drop(reads[i].second);
+                        drop(reads[i + 1].second);
+                    }
+                    const auto origin = reads[i].second;
+                    if (origin >= 0 && ((reads[i].first & 3u) != 0u || !covered(reads[i].first) || static_cast<std::uint32_t>(origin) >= usedUserData || request.context.userData[static_cast<std::uint32_t>(origin)] == 0u)) {
+                        drop(origin);
+                    }
+                }
+            }
             std::vector<WatchedSpan> watched;
             watched.reserve(recent.size());
             for (const auto& region : recent) {
                 if (region.bytes.empty()) continue;
-                watched.push_back(WatchedSpan{region.guestAddress, region.bytes.size(), digestBytes(region.bytes.data(), region.bytes.size())});
+                if (relocatable == 0u || (region.bytes.size() & 3u) != 0u) {
+                    watched.push_back(WatchedSpan{region.guestAddress, region.bytes.size(), digestBytes(region.bytes.data(), region.bytes.size()), -1, 0u});
+                    continue;
+                }
+                DriverDetail::ForEachRelocationRun(region.guestAddress, region.bytes.size() / sizeof(std::uint32_t), reads, relocatable, [&](std::size_t first, std::size_t last, std::int8_t origin) {
+                    const auto byteOffset = first * sizeof(std::uint32_t);
+                    const auto byteSize = (last - first) * sizeof(std::uint32_t);
+                    const auto baseVal = origin >= 0 ? request.context.userData[static_cast<std::uint32_t>(origin)] : 0u;
+                    watched.push_back(WatchedSpan{region.guestAddress + byteOffset, byteSize, digestBytes(region.bytes.data() + byteOffset, byteSize), origin, baseVal});
+                });
             }
             const std::size_t storedBytes = watched.size() * sizeof(WatchedSpan);
             auto& table = captureMemoTable();
-            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? ((capture->userDataUse.asBase | capture->userDataUse.asValue) & allUsedMask) : allUsedMask;
+            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? (((capture->userDataUse.asBase | capture->userDataUse.asValue) & ~relocatable) & allUsedMask) : allUsedMask;
             const std::uint64_t effectiveMask = updateArtifactMask(table, source->artifact.get(), entryMask) & allUsedMask;
             if (effectiveMask != memoKey.userDataMask) {
                 memoKey.userDataMask = effectiveMask;
@@ -949,9 +1018,16 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             }
             std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
             auto& ways = table.sets[memoSlot];
+            const auto sameWatchedStructure = [&](const CaptureMemoEntry& way) {
+                if (way.watched.size() != watched.size()) return false;
+                for (std::size_t i = 0; i < watched.size(); ++i) {
+                    if (way.watched[i].size != watched[i].size || way.watched[i].baseWord != watched[i].baseWord || way.watched[i].digest != watched[i].digest) return false;
+                }
+                return true;
+            };
             CaptureMemoEntry* target = nullptr;
             for (auto& way : ways) {
-                if (way.occupied && way.key == memoKey) {
+                if (way.occupied && way.key == memoKey && (relocatable == 0u || (way.relocatableMask == relocatable && sameWatchedStructure(way)))) {
                     target = &way;
                     break;
                 }
@@ -976,6 +1052,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 slot.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
                 slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
                 slot.verifiedSerial = Events::Shared().Serial();
+                slot.relocatableMask = relocatable;
                 slot.watchedBytes = storedBytes;
                 slot.key = memoKey;
                 slot.watched = std::move(watched);
