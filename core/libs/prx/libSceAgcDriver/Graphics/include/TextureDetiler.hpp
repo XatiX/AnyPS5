@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,13 @@ namespace AgcDriver::Graphics {
         std::uint32_t pipeBankXor = 0;
     };
 
+    struct SliceDispatch {
+        std::uint64_t sourceOffset = 0;
+        std::uint64_t destinationOffset = 0;
+        const TileMipLayout* layout = nullptr;
+        std::uint32_t slice = 0;
+    };
+
     class TextureDetiler {
     public:
         explicit TextureDetiler(const Context& context);
@@ -55,6 +63,7 @@ namespace AgcDriver::Graphics {
         // restricts the move to part of the mip (a partial upload or write-back, StorageTexture),
         // leaving the other elements of both buffers alone.
         void Dispatch(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, bool thick = false, const DetileWindow& window = {});
+        void DispatchSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, VkBuffer destination, std::span<const SliceDispatch> slices, bool retile = false, bool thick = false, const DetileWindow& window = {});
         void DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, const DetileWindow& window = {});
         void DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack = TextureRepack::Float10_11_11);
         static VkFormat ImageElementFormat(std::uint32_t elementBytes);

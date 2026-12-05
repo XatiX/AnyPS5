@@ -419,6 +419,97 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
 
+void TextureDetiler::DispatchSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, VkBuffer destination, std::span<const SliceDispatch> slices, bool retile, bool thick, const DetileWindow& window) {
+    if (slices.empty()) return;
+    if (slices.size() == 1u) {
+        Dispatch(commands, tileMode, elementBytes, source, slices[0].sourceOffset, destination, slices[0].destinationOffset, *slices[0].layout, retile, slices[0].slice, thick, window);
+        return;
+    }
+    Require(commands != VK_NULL_HANDLE, "texture detiling requires an active command buffer");
+    Require(window.rangeBegin < window.rangeEnd && window.tiledBase <= window.rangeBegin, "texture detiling window is empty");
+    Require(source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "texture detiling requires source and destination buffers");
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    std::uint64_t minSrc = ~std::uint64_t{0};
+    std::uint64_t maxSrcEnd = 0;
+    std::uint64_t minDst = ~std::uint64_t{0};
+    std::uint64_t maxDstEnd = 0;
+    for (const auto& item : slices) {
+        const auto& layout = *item.layout;
+        const std::uint64_t tiledBytes = window.rangeEnd == 0xffffffffu ? layout.tiledSize : std::min<std::uint64_t>(layout.tiledSize, window.rangeEnd) - window.tiledBase;
+        const std::uint64_t linearBytes = window.linearBytes != 0 ? window.linearBytes : layout.linearSize - std::min<std::uint64_t>(window.linearBase, layout.linearSize);
+        const auto srcLen = retile ? linearBytes : tiledBytes;
+        const auto dstLen = retile ? tiledBytes : linearBytes;
+        minSrc = std::min(minSrc, item.sourceOffset);
+        maxSrcEnd = std::max(maxSrcEnd, item.sourceOffset + srcLen);
+        minDst = std::min(minDst, item.destinationOffset);
+        maxDstEnd = std::max(maxDstEnd, item.destinationOffset + dstLen);
+    }
+    const auto srcDescOffset = minSrc - minSrc % alignment;
+    const auto dstDescOffset = minDst - minDst % alignment;
+    const auto srcSpanRange = (maxSrcEnd - srcDescOffset + 3u) / 4u * 4u;
+    const auto dstSpanRange = (maxDstEnd - dstDescOffset + 3u) / 4u * 4u;
+    const auto maxRange = std::min<std::uint64_t>(context.limits.maxStorageBufferRange, UINT32_MAX - 4u);
+    if (srcSpanRange > maxRange || dstSpanRange > maxRange || maxSrcEnd - srcDescOffset > UINT32_MAX || maxDstEnd - dstDescOffset > UINT32_MAX) {
+        for (const auto& item : slices) Dispatch(commands, tileMode, elementBytes, source, item.sourceOffset, destination, item.destinationOffset, *item.layout, retile, item.slice, thick, window);
+        return;
+    }
+    const auto set = allocateSet();
+    const VkDescriptorBufferInfo sourceInfo{source, srcDescOffset, srcSpanRange};
+    const VkDescriptorBufferInfo destinationInfo{destination, dstDescOffset, dstSpanRange};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = &sourceInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &destinationInfo;
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+    const auto cmdPush = context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants");
+    const auto cmdDisp = context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch");
+    VkPipeline boundTarget = VK_NULL_HANDLE;
+    for (const auto& item : slices) {
+        const auto& layout = *item.layout;
+        std::uint32_t columnEnd = 0, rowEnd = 0;
+        checkWindow(layout, window, columnEnd, rowEnd);
+        const auto target = pipeline(MipTileMode(tileMode, layout), elementBytes, retile, thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled));
+        if (target != boundTarget) {
+            context.BindComputePipeline(commands, target);
+            boundTarget = target;
+        }
+        Push push{};
+        push.srcBase = static_cast<std::uint32_t>(item.sourceOffset - srcDescOffset);
+        push.dstBase = static_cast<std::uint32_t>(item.destinationOffset - dstDescOffset);
+        push.width = layout.width;
+        push.height = layout.height;
+        push.pitchBytes = layout.pitchBytes;
+        push.blocksPerRow = layout.blocksPerRow;
+        push.tail = layout.tail ? 1u : 0u;
+        push.tailX = layout.tailX;
+        push.tailY = layout.tailY;
+        push.elementBytes = elementBytes;
+        push.slice = item.slice;
+        push.rangeBegin = window.rangeBegin;
+        push.rangeEnd = window.rangeEnd;
+        push.tiledBase = window.tiledBase;
+        push.linearBase = window.linearBase;
+        push.columnBegin = window.columnBegin;
+        push.rowBegin = window.rowBegin;
+        push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, item.slice);
+        push.splitStride = layout.gcnSplitStride;
+        cmdPush(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+        const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
+        const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
+        cmdDisp(commands, groupsX, groupsY, 1);
+    }
+}
+
 void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
     const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : 4u;
