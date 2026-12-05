@@ -2633,7 +2633,11 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             refusal = "table header";
             return nullptr;
         }
-        if (!(before.codes.Shares(after.codes) || std::ranges::equal(before.codes.Span(), after.codes.Span()))) {
+        static const bool patchesCodes = [] {
+            const char* value = std::getenv("APS5_RECODE_NO_CODES_PATCH");
+            return value == nullptr || std::strcmp(value, "0") == 0;
+        }();
+        if (!patchesCodes && !(before.codes.Shares(after.codes) || std::ranges::equal(before.codes.Span(), after.codes.Span()))) {
             refusal = "codes";
             return nullptr;
         }
@@ -2744,11 +2748,6 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                     }
                     usesCounted = true;
                 }
-                const auto oldOffset = out->map.at(mapStart + key);
-                if (oldOffset != Abi::NullCode && (oldOffset & Abi::PoisonFlag) == 0u && (out->map.at(oldOffset + Abi::ImageRecordFlags) & Abi::PoisonFlag) == 0u) {
-                    const auto oldElement = out->map.at(oldOffset + Abi::ImageRecordElement);
-                    if (oldElement < elementUses.size() && elementUses[oldElement] > 0u) elementUses[oldElement]--;
-                }
                 std::uint32_t newMapped = Abi::NullCode;
                 if ((newCode & Abi::PoisonFlag) != 0u) {
                     const auto pReason = static_cast<PoisonReason>(newCode & ~Abi::PoisonFlag);
@@ -2837,19 +2836,6 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                         }
                     }
                     codeOffsets[newCode] = newMapped;
-                }
-                if (newMapped != Abi::NullCode && (newMapped & Abi::PoisonFlag) == 0u && (out->map.at(newMapped + Abi::ImageRecordFlags) & Abi::PoisonFlag) == 0u && codeOffsets[newCode] == newMapped) {
-                    const auto mappedElement = out->map.at(newMapped + Abi::ImageRecordElement);
-                    if (key > 0u && mappedElement < elementUses.size()) {
-                        bool firstForCode = true;
-                        for (std::uint32_t prev = 0; prev < key; ++prev) {
-                            if (after.codes[prev] == newCode) {
-                                firstForCode = false;
-                                break;
-                            }
-                        }
-                        if (!firstForCode) elementUses[mappedElement]++;
-                    }
                 }
                 out->map[mapStart + key] = newMapped;
             }
