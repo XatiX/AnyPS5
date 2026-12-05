@@ -32,7 +32,7 @@ Table& table() {
     return shared;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 std::optional<std::uint32_t> coherentType(const Graphics::Context& context, std::uint32_t types) {
     constexpr VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (std::uint32_t index = 0; index < context.memory.memoryTypeCount; ++index) {
@@ -44,12 +44,22 @@ std::optional<std::uint32_t> coherentType(const Graphics::Context& context, std:
 Region import(const Graphics::Context& context, std::uint64_t base) {
     Region region;
     region.failed = true;
+#ifdef _WIN32
     bool boundsRefused = false;
     void* host = GuestArena::GuestArenaMapAliasForImport_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(RegionBytes), &boundsRefused);
+#else
+    void* host = GuestArena::GuestArenaViewAddress_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(RegionBytes));
+    if (host != nullptr && context.hostImportAlignment != 0u && reinterpret_cast<std::uintptr_t>(host) % context.hostImportAlignment != 0u) host = nullptr;
+#endif
     if (host == nullptr) return region;
+    const auto unmapHost = [&] {
+#ifdef _WIN32
+        GuestArena::GuestArenaUnmapAlias_nid_postfix(host);
+#endif
+    };
     VkMemoryHostPointerPropertiesEXT pointer{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (context.Function<PFN_vkGetMemoryHostPointerPropertiesEXT>("vkGetMemoryHostPointerPropertiesEXT")(context.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, &pointer) != VK_SUCCESS) {
-        GuestArena::GuestArenaUnmapAlias_nid_postfix(host);
+        unmapHost();
         return region;
     }
     const VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
@@ -58,13 +68,17 @@ Region import(const Graphics::Context& context, std::uint64_t base) {
     info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buffer = VK_NULL_HANDLE;
-    if (context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &buffer) != VK_SUCCESS) return region;
+    if (context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &buffer) != VK_SUCCESS) {
+        unmapHost();
+        return region;
+    }
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
     const auto type = coherentType(context, requirements.memoryTypeBits & pointer.memoryTypeBits);
     const auto destroy = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
     if (!type) {
         destroy(context.device, buffer, nullptr);
+        unmapHost();
         return region;
     }
     const VkImportMemoryHostPointerInfoEXT pointerInfo{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host};
@@ -74,11 +88,13 @@ Region import(const Graphics::Context& context, std::uint64_t base) {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     if (context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &memory) != VK_SUCCESS) {
         destroy(context.device, buffer, nullptr);
+        unmapHost();
         return region;
     }
     if (context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, buffer, memory, 0) != VK_SUCCESS) {
         destroy(context.device, buffer, nullptr);
         context.Function<PFN_vkFreeMemory>("vkFreeMemory")(context.device, memory, nullptr);
+        unmapHost();
         return region;
     }
     region.buffer = buffer;

@@ -90,8 +90,6 @@ void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
-void GuestArenaSetViewResolver_nid_no_patch(std::uint8_t* (*resolver)(std::uintptr_t address, std::size_t bytes));
-std::uint8_t* GuestArenaViewAddress_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
 void GuestArenaSetSharedBackingWriter_nid_no_patch(SharedBackingWriter writer);
@@ -105,6 +103,8 @@ bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size
 void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write));
 #endif
+void GuestArenaSetViewResolver_nid_no_patch(std::uint8_t* (*resolver)(std::uintptr_t address, std::size_t bytes));
+std::uint8_t* GuestArenaViewAddress_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmOwned_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint64_t* words, std::size_t count, unsigned flags);
 bool GuestArenaOwnedUnchanged_nid_no_patch(std::uintptr_t address, std::size_t bytes, const std::uint64_t* words, std::size_t count);
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes);

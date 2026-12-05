@@ -11,6 +11,13 @@
 #include <windows.h>
 #include <psapi.h>
 #else
+#include <cerrno>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <link.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -28,6 +35,88 @@ std::uint64_t pageUp(std::uint64_t address) {
     return (address + PageBytes - 1) & ~(PageBytes - 1);
 }
 
+#if defined(__linux__)
+struct LinuxVma {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    bool readable = false;
+    bool writable = false;
+    bool executable = false;
+    bool shared = false;
+    std::uint64_t inode = 0;
+};
+
+int linuxMapsFd() {
+    static const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    return fd;
+}
+
+bool linuxScanProcMaps(std::uint64_t queryAddr, bool coveringOrNext, LinuxVma& out) {
+    auto* file = std::fopen("/proc/self/maps", "r");
+    if (file == nullptr) return false;
+    char line[512];
+    bool found = false;
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        char* endPtr = nullptr;
+        const std::uint64_t start = std::strtoull(line, &endPtr, 16);
+        if (endPtr == line || *endPtr != '-') continue;
+        char* dashPtr = endPtr + 1;
+        const std::uint64_t stop = std::strtoull(dashPtr, &endPtr, 16);
+        if (endPtr == dashPtr || stop <= queryAddr) continue;
+        if (!coveringOrNext && start > queryAddr) break;
+        while (*endPtr == ' ') ++endPtr;
+        const char r = endPtr[0];
+        const char w = r != '\0' ? endPtr[1] : '\0';
+        const char x = w != '\0' ? endPtr[2] : '\0';
+        const char s = x != '\0' ? endPtr[3] : '\0';
+        if (r == '\0' || w == '\0' || x == '\0' || s == '\0') break;
+        endPtr += 4;
+        (void)std::strtoull(endPtr, &endPtr, 16);
+        while (*endPtr == ' ') ++endPtr;
+        while (*endPtr != '\0' && *endPtr != ' ') ++endPtr;
+        const std::uint64_t ino = std::strtoull(endPtr, &endPtr, 10);
+        out = {start, stop, r == 'r', w == 'w', x == 'x', s == 's', ino};
+        found = true;
+        break;
+    }
+    std::fclose(file);
+    return found;
+}
+
+bool linuxQueryVma(std::uint64_t queryAddr, bool coveringOrNext, LinuxVma& out) {
+#ifdef PROCMAP_QUERY
+    static std::atomic<int> ioctlMode{0};
+    const int mode = ioctlMode.load(std::memory_order_relaxed);
+    if (mode >= 0) {
+        const int fd = linuxMapsFd();
+        if (fd >= 0) {
+            procmap_query query{};
+            query.size = sizeof(query);
+            query.query_flags = coveringOrNext ? PROCMAP_QUERY_COVERING_OR_NEXT_VMA : 0u;
+            query.query_addr = queryAddr;
+            if (::ioctl(fd, PROCMAP_QUERY, &query) == 0) {
+                if (mode == 0) ioctlMode.store(1, std::memory_order_relaxed);
+                out.start = query.vma_start;
+                out.end = query.vma_end;
+                out.readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
+                out.writable = (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
+                out.executable = (query.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) != 0;
+                out.shared = (query.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+                out.inode = query.inode;
+                return true;
+            }
+            if (errno == ENOENT) {
+                if (mode == 0) ioctlMode.store(1, std::memory_order_relaxed);
+                return false;
+            }
+            if (errno == ENOTTY || errno == EINVAL || errno == EOPNOTSUPP) ioctlMode.store(-1, std::memory_order_relaxed);
+        }
+    }
+#endif
+    return linuxScanProcMaps(queryAddr, coveringOrNext, out);
+}
+#endif
+
 struct ImageRange {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
@@ -43,6 +132,26 @@ const ImageRange& gameImage() {
             found.begin = reinterpret_cast<std::uint64_t>(info.lpBaseOfDll);
             found.end = found.begin + info.SizeOfImage;
         }
+#elif defined(__linux__)
+        dl_iterate_phdr([](dl_phdr_info* info, std::size_t, void* data) -> int {
+            if (info->dlpi_name != nullptr && info->dlpi_name[0] != '\0') return 0;
+            auto* out = static_cast<ImageRange*>(data);
+            std::uint64_t low = ~std::uint64_t{0};
+            std::uint64_t high = 0;
+            for (std::uint32_t i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& phdr = info->dlpi_phdr[i];
+                if (phdr.p_type != PT_LOAD || phdr.p_memsz == 0) continue;
+                const std::uint64_t start = static_cast<std::uint64_t>(info->dlpi_addr) + phdr.p_vaddr;
+                const std::uint64_t stop = start + phdr.p_memsz;
+                low = std::min(low, pageDown(start));
+                high = std::max(high, pageUp(stop));
+            }
+            if (low < high) {
+                out->begin = low;
+                out->end = high;
+            }
+            return 1;
+        }, &found);
 #endif
         return found;
     }();
@@ -133,11 +242,21 @@ void Protector::QueryReadableBatch(std::span<const std::uint64_t> addresses, std
     constexpr std::size_t ChunkPages = 1024u;
     std::array<PSAPI_WORKING_SET_EX_INFORMATION, ChunkPages> info{};
     const auto process = GetCurrentProcess();
+    std::uint64_t vmaBegin = 0;
+    std::uint64_t vmaEnd = 0;
+    std::uint8_t vmaReadable = 0;
     for (std::size_t base = 0; base < addresses.size(); base += ChunkPages) {
         const auto count = std::min(ChunkPages, addresses.size() - base);
+        bool allCached = vmaBegin < vmaEnd;
         for (std::size_t k = 0; k < count; ++k) {
-            info[k].VirtualAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(pageDown(addresses[base + k])));
+            const auto aligned = pageDown(addresses[base + k]);
+            if (aligned < vmaBegin || aligned >= vmaEnd) allCached = false;
+            info[k].VirtualAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(aligned));
             info[k].VirtualAttributes.Flags = 0;
+        }
+        if (allCached) {
+            std::fill_n(readable.begin() + static_cast<std::ptrdiff_t>(base), count, vmaReadable);
+            continue;
         }
         const bool ok = K32QueryWorkingSetEx(process, info.data(), static_cast<DWORD>(count * sizeof(PSAPI_WORKING_SET_EX_INFORMATION))) != 0;
         for (std::size_t k = 0; k < count; ++k) {
@@ -146,9 +265,47 @@ void Protector::QueryReadableBatch(std::span<const std::uint64_t> addresses, std
                 const auto held = protection & 0xffu;
                 readable[base + k] = ((protection & PAGE_GUARD) == 0 && held != PAGE_NOACCESS && held != 0) ? 1u : 0u;
             } else {
-                readable[base + k] = Readable(addresses[base + k]) ? 1u : 0u;
+                const auto addr = pageDown(addresses[base + k]);
+                if (addr < vmaBegin || addr >= vmaEnd) {
+                    MEMORY_BASIC_INFORMATION memory{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(addr)), &memory, sizeof(memory)) == sizeof(memory)) {
+                        vmaBegin = reinterpret_cast<std::uint64_t>(memory.BaseAddress);
+                        vmaEnd = vmaBegin + memory.RegionSize;
+                        const auto access = memory.Protect & 0xffu;
+                        vmaReadable = (memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 && access != PAGE_NOACCESS && access != 0) ? 1u : 0u;
+                    } else {
+                        vmaBegin = addr;
+                        vmaEnd = addr + PageBytes;
+                        vmaReadable = 0u;
+                    }
+                }
+                readable[base + k] = vmaReadable;
             }
         }
+    }
+#elif defined(__linux__)
+    std::uint64_t vmaBegin = 0;
+    std::uint64_t vmaEnd = 0;
+    std::uint8_t vmaReadable = 0;
+    for (std::size_t i = 0; i < addresses.size(); ++i) {
+        const auto addr = pageDown(addresses[i]);
+        if (addr < vmaBegin || addr >= vmaEnd) {
+            LinuxVma vma{};
+            if (!linuxQueryVma(addr, true, vma)) {
+                vmaBegin = addr;
+                vmaEnd = ~std::uint64_t{0};
+                vmaReadable = 0u;
+            } else if (vma.start > addr) {
+                vmaBegin = addr;
+                vmaEnd = vma.start;
+                vmaReadable = 0u;
+            } else {
+                vmaBegin = vma.start;
+                vmaEnd = vma.end;
+                vmaReadable = vma.readable ? 1u : 0u;
+            }
+        }
+        readable[i] = vmaReadable;
     }
 #else
     for (std::size_t i = 0; i < addresses.size(); ++i) readable[i] = Readable(addresses[i]) ? 1u : 0u;
@@ -161,6 +318,13 @@ const char* Protector::RegionKind(std::uint64_t address) {
     if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) != sizeof(memory)) return "unknown";
     if (memory.State != MEM_COMMIT) return memory.State == MEM_RESERVE ? "reserved" : "free";
     return memory.Type == MEM_MAPPED ? "mapped" : memory.Type == MEM_PRIVATE ? "private" : memory.Type == MEM_IMAGE ? "image" : "other";
+#elif defined(__linux__)
+    LinuxVma vma{};
+    if (!linuxQueryVma(address, false, vma)) return "free";
+    if (!vma.readable && !vma.writable && !vma.executable) return "reserved";
+    if (vma.shared) return "mapped";
+    if (vma.inode != 0u) return "image";
+    return "private";
 #else
     static_cast<void>(address);
     return "unknown";
@@ -171,6 +335,9 @@ bool Protector::SectionBacked(std::uint64_t address) {
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION memory{};
     return VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) == sizeof(memory) && memory.State == MEM_COMMIT && memory.Type == MEM_MAPPED;
+#elif defined(__linux__)
+    LinuxVma vma{};
+    return linuxQueryVma(address, false, vma) && (vma.readable || vma.writable || vma.executable) && vma.shared;
 #else
     static_cast<void>(address);
     return false;
@@ -193,8 +360,29 @@ std::vector<DirtyRange> Protector::ReadableRanges(std::uint64_t address, std::ui
         }
         cursor = stop;
     }
+#elif defined(__linux__)
+    const auto end = address + size;
+    for (auto cursor = address; cursor < end;) {
+        LinuxVma vma{};
+        if (!linuxQueryVma(cursor, true, vma) || vma.start >= end) break;
+        const auto from = std::max(cursor, vma.start);
+        const auto stop = std::min(end, vma.end);
+        if (vma.readable && from < stop) {
+            if (!readable.empty() && readable.back().address + readable.back().size == from) readable.back().size += stop - from;
+            else readable.push_back({from, stop - from});
+        }
+        cursor = stop;
+    }
 #else
-    readable.push_back({address, size});
+    const auto end = address + size;
+    for (auto cursor = address; cursor < end;) {
+        const auto stop = std::min<std::uint64_t>(end, pageDown(cursor) + PageBytes);
+        if (Readable(cursor)) {
+            if (!readable.empty() && readable.back().address + readable.back().size == cursor) readable.back().size += stop - cursor;
+            else readable.push_back({cursor, stop - cursor});
+        }
+        cursor = stop;
+    }
 #endif
     return readable;
 }
@@ -207,6 +395,12 @@ bool Protector::ReadableSpan(std::uint64_t address, std::uint64_t& begin, std::u
     if ((memory.Protect & PAGE_GUARD) != 0 || access == PAGE_NOACCESS || access == 0) return false;
     begin = reinterpret_cast<std::uint64_t>(memory.BaseAddress);
     end = begin + memory.RegionSize;
+    return true;
+#elif defined(__linux__)
+    LinuxVma vma{};
+    if (!linuxQueryVma(pageDown(address), false, vma) || !vma.readable) return false;
+    begin = vma.start;
+    end = vma.end;
     return true;
 #else
     if (!Readable(address)) return false;
@@ -300,7 +494,44 @@ bool Protector::protect(std::uint64_t address, std::uint64_t size, Protection pr
     }
 #else
     const int flags = protection == Protection::ReadWrite ? PROT_READ | PROT_WRITE : protection == Protection::ReadOnly ? PROT_READ : PROT_NONE;
-    const bool done = mprotect(reinterpret_cast<void*>(address), static_cast<std::size_t>(size), flags) == 0;
+    bool done = mprotect(reinterpret_cast<void*>(address), static_cast<std::size_t>(size), flags) == 0;
+    if (!done && errno == ENOMEM) {
+        done = true;
+        bool any = false;
+        const auto end = address + size;
+#if defined(__linux__)
+        for (auto cursor = address; cursor < end;) {
+            LinuxVma vma{};
+            if (!linuxQueryVma(cursor, true, vma) || vma.start >= end) {
+                counts.skippedBytes += end - cursor;
+                break;
+            }
+            if (vma.start > cursor) {
+                counts.skippedBytes += vma.start - cursor;
+                cursor = vma.start;
+            }
+            const auto stop = std::min(end, vma.end);
+            ++counts.splitCalls;
+            any = true;
+            if (mprotect(reinterpret_cast<void*>(cursor), static_cast<std::size_t>(stop - cursor), flags) != 0) done = false;
+            cursor = stop;
+        }
+#else
+        for (auto cursor = address; cursor < end;) {
+            const auto stop = std::min<std::uint64_t>(end, pageDown(cursor) + PageBytes);
+            if (mprotect(reinterpret_cast<void*>(cursor), static_cast<std::size_t>(stop - cursor), flags) == 0) {
+                ++counts.splitCalls;
+                any = true;
+            } else if (errno == ENOMEM) {
+                counts.skippedBytes += stop - cursor;
+            } else {
+                done = false;
+            }
+            cursor = stop;
+        }
+#endif
+        done = done && any;
+    }
 #endif
     if (!done) ++counts.failures;
     return done;

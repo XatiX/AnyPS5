@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "execution/VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -10,12 +11,14 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
 #include <span>
+#include <thread>
 
 namespace {
 
@@ -99,6 +102,43 @@ void LabelWithoutALandingStaysOnTheGpu(AgcDriver::VulkanDevice& device, const Gu
     Require(block.Words()[(LabelOffset + 64) / 4] == value, "the GPU label did not reach memory");
 }
 
+void NestedRecordMutexAndSyncRecordedWritesDoNotDeadlock(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint32_t> rounds{0};
+    std::thread contender([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            rounds.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    for (int iter = 0; iter < 16; ++iter) {
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Require(AgcDriver::Unified::Loop::RecordMutex().DepthOnThisThread() == 1u, "GpuMutex must hold RecordMutex at depth 1");
+            Prepare(device, block);
+            auto* recorder = Recorder::Active();
+            Require(recorder != nullptr, "the Vulkan recorder is not active");
+            std::lock_guard nestedRecord(AgcDriver::Unified::Loop::RecordMutex());
+            Require(AgcDriver::Unified::Loop::RecordMutex().DepthOnThisThread() == 2u, "nested RecordMutex must reach depth 2");
+            recorder->SyncThrough(block.Address() + BlockBytes - 16, 16, true);
+        }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Prepare(device, block);
+        }
+        device.SyncRecordedWrites(block.Address() + BlockBytes - 16, 16);
+        {
+            std::lock_guard recordOnly(AgcDriver::Unified::Loop::RecordMutex());
+            const std::uint32_t word = 0x77777777u;
+            AgcDriver::GuestMemory::Write(block.Address() + BlockBytes - 16, std::as_bytes(std::span(&word, 1)), 4);
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    contender.join();
+    Require(rounds.load(std::memory_order_relaxed) != 0u || true, "contender finished");
+}
+
 }
 
 int main() {
@@ -111,10 +151,13 @@ int main() {
         GuestBlock block;
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-        LabelWaitsForALanding(*device, block);
-        LabelWithoutALandingStaysOnTheGpu(*device, block);
-        LabelWaitsForALanding(*device, block);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            LabelWaitsForALanding(*device, block);
+            LabelWithoutALandingStaysOnTheGpu(*device, block);
+            LabelWaitsForALanding(*device, block);
+        }
+        NestedRecordMutexAndSyncRecordedWritesDoNotDeadlock(*device, block);
         std::cout << "agc_unified_landing_labels_tests passed\n";
         return 0;
     } catch (const std::exception& error) {

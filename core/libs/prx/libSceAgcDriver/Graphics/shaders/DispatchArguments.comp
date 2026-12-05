@@ -13,7 +13,7 @@ layout(push_constant) uniform Parameters {
     uint groupX;
     uint groupY;
     uint groupZ;
-    uint unused;
+    uint maxTotal;
 } parameters;
 
 uint groups(uint threads, uint group) {
@@ -33,6 +33,9 @@ void main() {
         z = groups(z, parameters.groupZ);
     }
     bool valid = x <= parameters.maxX && y <= parameters.maxY && z <= parameters.maxZ;
+    if (valid && parameters.maxTotal != 0u && x != 0u && y != 0u && z != 0u) {
+        valid = x <= parameters.maxTotal / y && x * y <= parameters.maxTotal / z;
+    }
     parameters.arguments.words[0] = valid ? x : 0u;
     parameters.arguments.words[1] = valid ? y : 0u;
     parameters.arguments.words[2] = valid ? z : 0u;

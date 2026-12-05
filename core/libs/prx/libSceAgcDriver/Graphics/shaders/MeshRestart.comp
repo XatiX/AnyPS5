@@ -1,0 +1,51 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
+layout(push_constant) uniform Parameters {
+    Words indices;
+    Words arguments;
+    uint indexCount;
+    uint indexSize;
+    uint firstHalfword;
+    uint pad;
+} parameters;
+
+shared uint scan[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) {
+        parameters.arguments.words[5] = parameters.indexCount;
+    }
+    uint carry = 0u;
+    for (uint base = 0u; base < parameters.indexCount; base += 256u) {
+        uint pos = base + tid;
+        uint own = 0u;
+        if (pos < parameters.indexCount) {
+            if (parameters.indexSize == 2u) {
+                uint halfPos = parameters.firstHalfword + pos;
+                uint word = parameters.indices.words[halfPos >> 1u];
+                uint value = (halfPos & 1u) != 0u ? (word >> 16u) : (word & 0xffffu);
+                if (value == 0xffffu) own = pos + 1u;
+            } else {
+                if (parameters.indices.words[pos] == 0xffffffffu) own = pos + 1u;
+            }
+        }
+        scan[tid] = own;
+        barrier();
+        for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+            uint merged = tid >= stride ? max(scan[tid], scan[tid - stride]) : scan[tid];
+            barrier();
+            scan[tid] = merged;
+            barrier();
+        }
+        uint start = max(carry, scan[tid]);
+        if (pos < parameters.indexCount) {
+            parameters.arguments.words[6u + pos] = start;
+        }
+        carry = max(carry, scan[255]);
+        barrier();
+    }
+}

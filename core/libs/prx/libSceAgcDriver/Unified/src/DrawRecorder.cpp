@@ -1922,10 +1922,6 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
             reason = "mesh: indexed fast launch";
             return false;
         }
-        if (parameters.indexed && state.primitiveRestart && (mesh.inputPrimitive == 5u || mesh.inputPrimitive == 6u)) {
-            reason = "mesh: strip with primitive restart";
-            return false;
-        }
         if (std::ranges::any_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.program.result->barycentricEmulation.active; })) {
             reason = "mesh: emulated barycentrics";
             return false;
@@ -2122,6 +2118,7 @@ struct PipelineJob {
     VkDescriptorSetLayout main = VK_NULL_HANDLE;
     VkDescriptorSetLayout heap = VK_NULL_HANDLE;
     VkDescriptorSetLayout empty = VK_NULL_HANDLE;
+    VkDescriptorSetLayout workgroup = VK_NULL_HANDLE;
     VkPipelineCreateFlags flags = 0;
     VkPipelineShaderStageCreateFlags stageFlags = 0;
     std::uint32_t subgroupSize = 0;
@@ -2147,10 +2144,6 @@ bool dispatchPrecheck(const Resolve::ResolvedDraw& dispatch, std::string& reason
         return false;
     }
     const auto& result = *dispatch.stages.front().program.result;
-    if (result.workgroupMemoryDwords != 0u) {
-        reason = "workgroup memory buffer";
-        return false;
-    }
     if (result.scratchPoolSlotDwords != 0u) {
         reason = "scratch pool";
         return false;
@@ -2852,7 +2845,8 @@ public:
         return written;
     }
 
-    void Detach(VkDevice replaced) {
+    void Detach(const Context& context) {
+        const VkDevice replaced = context.device;
         listReplayStops.store(true, std::memory_order_release);
         while (listReplaying.load(std::memory_order_acquire)) std::this_thread::yield();
         listReplayStops.store(false, std::memory_order_release);
@@ -2865,6 +2859,9 @@ public:
         }
         std::lock_guard lock(mutex);
         if (device != replaced && device != VK_NULL_HANDLE) return;
+        const bool destroyHandles = device == replaced && device != VK_NULL_HANDLE;
+        const auto destroyLayout = destroyHandles ? context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout") : nullptr;
+        const auto destroyPool = destroyHandles ? context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool") : nullptr;
         device = VK_NULL_HANDLE;
         allocateDescriptorSetsFn = nullptr;
         updateDescriptorSetsFn = nullptr;
@@ -2875,6 +2872,7 @@ public:
         attachedDevice.store(VK_NULL_HANDLE, std::memory_order_release);
         listReplayStarted.store(false, std::memory_order_release);
         ring.reset();
+        workgroupMemory.reset();
         ringAddress = 0;
         prepatchedArguments.clear();
         prepatchedSerial = 0;
@@ -2896,6 +2894,13 @@ public:
         argumentReads.reset();
         {
             std::lock_guard layoutLock(layoutMutex);
+            if (destroyLayout != nullptr) {
+                for (const auto& [key, handle] : layouts) {
+                    if (handle != VK_NULL_HANDLE) destroyLayout(replaced, handle, nullptr);
+                }
+                if (emptyLayout != VK_NULL_HANDLE) destroyLayout(replaced, emptyLayout, nullptr);
+                if (workgroupLayout != VK_NULL_HANDLE) destroyLayout(replaced, workgroupLayout, nullptr);
+            }
             layouts.clear();
             for (auto& entry : layoutFastCache) {
                 entry.key.clear();
@@ -2903,6 +2908,18 @@ public:
                 entry.valid = false;
             }
             emptyLayout = VK_NULL_HANDLE;
+            workgroupLayout = VK_NULL_HANDLE;
+        }
+        if (destroyPool != nullptr) {
+            for (const auto& [pool, serial] : pools) {
+                if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
+            }
+            for (const auto pool : spare) {
+                if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
+            }
+            for (const auto pool : staticPools) {
+                if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
+            }
         }
         pools.clear();
         spare.clear();
@@ -3188,8 +3205,8 @@ private:
         std::vector<PendingUpload> pieces;
         {
             static const bool landingsLocked = std::getenv("APS5_RECODE_LANDINGS_LOCKED") != nullptr;
-            std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
-            if (!GuestMemory::GpuMutex().HeldByThisThread() && (landingsLocked || !ResidencyService::Get().ReadsOffGpuMutex())) gpu.lock();
+            std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
+            if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread() && (landingsLocked || !ResidencyService::Get().ReadsOffGpuMutex())) recordLock.lock();
             pieces = ResidencyService::Get().ReadBack(ranges);
         }
         auto& core = MemoryCore::Get();
@@ -4403,12 +4420,73 @@ private:
         return true;
     }
 
+    struct WorkgroupMemoryBuffer {
+        VkDevice device = VK_NULL_HANDLE;
+        PFN_vkDestroyDescriptorPool destroyPool = nullptr;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        std::unique_ptr<Graphics::DeviceBuffer> buffer;
+        ~WorkgroupMemoryBuffer() {
+            if (pool != VK_NULL_HANDLE && destroyPool != nullptr) destroyPool(device, pool, nullptr);
+        }
+    };
+
     VkDescriptorSetLayout emptySetLayout(const Context& context) {
         std::lock_guard layoutLock(layoutMutex);
         if (emptyLayout != VK_NULL_HANDLE) return emptyLayout;
         VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         Graphics::Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &info, nullptr, &emptyLayout), "vkCreateDescriptorSetLayout recode dispatch");
         return emptyLayout;
+    }
+
+    VkDescriptorSetLayout workgroupSetLayout(const Context& context) {
+        std::lock_guard layoutLock(layoutMutex);
+        if (workgroupLayout != VK_NULL_HANDLE) return workgroupLayout;
+        const VkDescriptorSetLayoutBinding binding{0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        info.bindingCount = 1u;
+        info.pBindings = &binding;
+        Graphics::Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &info, nullptr, &workgroupLayout), "vkCreateDescriptorSetLayout recode workgroup memory");
+        return workgroupLayout;
+    }
+
+    std::shared_ptr<WorkgroupMemoryBuffer> workgroupMemoryFor(const Context& context, std::uint64_t neededBytes, std::string& reason) {
+        const std::uint64_t maxRange = context.limits.maxStorageBufferRange;
+        if (neededBytes > maxRange) {
+            reason = "workgroup memory buffer exceeds device limit";
+            return nullptr;
+        }
+        const auto minimum = std::max<std::uint64_t>(neededBytes, 4u);
+        if (workgroupMemory != nullptr && workgroupMemory->buffer != nullptr && workgroupMemory->buffer->Size() >= minimum) return workgroupMemory;
+        constexpr std::uint64_t Granule = 1ull << 20u;
+        const auto size = std::min<std::uint64_t>((minimum + Granule - 1u) / Granule * Granule, maxRange);
+        const auto layout = workgroupSetLayout(context);
+        auto made = std::make_shared<WorkgroupMemoryBuffer>();
+        made->device = context.device;
+        made->destroyPool = context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool");
+        made->buffer = std::make_unique<Graphics::DeviceBuffer>(context, static_cast<std::size_t>(size), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u};
+        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        poolInfo.maxSets = 1u;
+        poolInfo.poolSizeCount = 1u;
+        poolInfo.pPoolSizes = &poolSize;
+        Graphics::Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &made->pool), "vkCreateDescriptorPool recode workgroup memory");
+        VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocation.descriptorPool = made->pool;
+        allocation.descriptorSetCount = 1u;
+        allocation.pSetLayouts = &layout;
+        Graphics::Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &made->set), "vkAllocateDescriptorSets recode workgroup memory");
+        const VkDescriptorBufferInfo described{made->buffer->Handle(), 0u, size};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = made->set;
+        write.dstBinding = 0u;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &described;
+        const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
+        updateFn(context.device, 1u, &write, 0u, nullptr);
+        workgroupMemory = made;
+        return made;
     }
 
     static std::vector<std::uint64_t> pipelineKey(const Resolve::ResolvedDraw& dispatch) {
@@ -4426,7 +4504,7 @@ private:
         made->device = context.device;
         made->destroyPipeline = context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline");
         made->destroyLayout = context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
-        const std::array<VkDescriptorSetLayout, ShaderRecompiler::RuntimeAbi::DirectHeapSet + 1u> setLayouts{job.main, job.empty, job.empty, job.empty, job.heap};
+        const std::array<VkDescriptorSetLayout, ShaderRecompiler::RuntimeAbi::DirectHeapSet + 1u> setLayouts{job.main, job.workgroup != VK_NULL_HANDLE ? job.workgroup : job.empty, job.empty, job.empty, job.heap};
         const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, Graphics::ComputePushConstantBytes};
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layoutInfo.setLayoutCount = static_cast<std::uint32_t>(setLayouts.size());
@@ -4652,7 +4730,8 @@ private:
                 const auto main = listedSetLayout(context, std::span(held->key).subspan(2));
                 std::lock_guard lock(pipelineMutex);
                 if (computePipelines.contains(held->key) || buildingPipelines.contains(held->key) || failedPipelines.contains(held->key)) continue;
-                PipelineJob job{held->key, context, result, main, heap->Layout(), emptySetLayout(context), owner.computePipelineFlags(), owner.computeStageFlags(*result), owner.computeSubgroupSize(*result), &owner, 0u};
+                const auto workgroup = result->workgroupMemoryDwords != 0u ? workgroupSetLayout(context) : VK_NULL_HANDLE;
+                PipelineJob job{held->key, context, result, main, heap->Layout(), emptySetLayout(context), workgroup, owner.computePipelineFlags(), owner.computeStageFlags(*result), owner.computeSubgroupSize(*result), &owner, 0u};
                 job.spirvBytes = result->spirv.size() * sizeof(std::uint32_t);
                 job.listed = true;
                 buildingPipelines.insert(job.key);
@@ -4707,7 +4786,8 @@ private:
             return false;
         }
         const auto& result = dispatch.stages.front().program.result;
-        PipelineJob job{key, context, result, setLayout(context, dispatch, 0), heap->Layout(), emptySetLayout(context), owner.computePipelineFlags(), 0u, owner.computeSubgroupSize(*result), &owner, dispatch.stages.front().program.codeAddress};
+        const auto workgroup = result->workgroupMemoryDwords != 0u ? workgroupSetLayout(context) : VK_NULL_HANDLE;
+        PipelineJob job{key, context, result, setLayout(context, dispatch, 0), heap->Layout(), emptySetLayout(context), workgroup, owner.computePipelineFlags(), 0u, owner.computeSubgroupSize(*result), &owner, dispatch.stages.front().program.codeAddress};
         try {
             job.stageFlags = owner.computeStageFlags(*result);
         } catch (const std::exception& error) {
@@ -6138,12 +6218,12 @@ private:
     }
 
 
-    bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset) {
+    bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u) {
         static const bool unchecked = std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") != nullptr;
         if (unchecked || ringAddress == 0u || source == 0u) return false;
         constexpr std::array<std::byte, 3u * sizeof(std::uint32_t)> cleared{};
         const auto placed = ringWrite(std::span<const std::byte>(cleared), serial, completed);
-        if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed)) return false;
+        if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal)) return false;
         buffer = ring->Handle();
         offset = *placed;
         return true;
@@ -6220,6 +6300,58 @@ private:
         }
         drainSurfaces(context, *recorder);
         const auto& stage = stages.front();
+        const auto workgroupDwords = stage.program.result != nullptr ? stage.program.result->workgroupMemoryDwords : 0u;
+        std::shared_ptr<WorkgroupMemoryBuffer> workgroupSlice;
+        std::uint32_t indirectMaxWorkgroups = 0u;
+        if (workgroupDwords != 0u) {
+            const std::uint64_t groupBytes = static_cast<std::uint64_t>(workgroupDwords) * sizeof(std::uint32_t);
+            const std::uint64_t maxRange = context.limits.maxStorageBufferRange;
+            if (groupBytes > maxRange) {
+                reason = "workgroup memory buffer exceeds device limit";
+                return false;
+            }
+            std::uint64_t neededBytes = groupBytes;
+            if (!indirect) {
+                std::uint64_t totalGroups = 1u;
+                for (const std::uint64_t count : groups) {
+                    if (count != 0u && totalGroups > maxRange / groupBytes / count) {
+                        reason = "workgroup memory buffer exceeds device limit";
+                        return false;
+                    }
+                    totalGroups *= count;
+                }
+                neededBytes = std::max<std::uint64_t>(totalGroups, 1u) * groupBytes;
+            } else {
+                const auto addr = dispatch.operation.dispatch.indirectAddress;
+                constexpr std::size_t ArgBytes = 3u * sizeof(std::uint32_t);
+                const auto* src = reinterpret_cast<const std::byte*>(addr);
+                if (!Graphics::Recorder::SnapshotWriteOverlaps(addr, ArgBytes) && recorder->PendingLeaseSerial(addr, ArgBytes) == 0u && !MemoryCore::Get().Pages().GpuWrittenIn(addr, ArgBytes) && !gpuPending(addr, ArgBytes) && MemoryCore::Get().Pages().GpuOwnedIn(addr, ArgBytes).empty() && GuestMemory::Accessible(src, ArgBytes, false)) {
+                    std::array<std::uint32_t, 3> cpuGroups{};
+                    std::memcpy(cpuGroups.data(), src, sizeof(cpuGroups));
+                    bool valid = true;
+                    for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+                        if (cpuGroups[axis] > context.limits.maxComputeWorkGroupCount[axis]) valid = false;
+                    }
+                    if (valid) {
+                        std::uint64_t totalGroups = 1u;
+                        for (const std::uint64_t count : cpuGroups) {
+                            if (count != 0u && totalGroups > maxRange / groupBytes / count) {
+                                reason = "workgroup memory buffer exceeds device limit";
+                                return false;
+                            }
+                            totalGroups *= count;
+                        }
+                        neededBytes = std::max<std::uint64_t>(totalGroups, 1u) * groupBytes;
+                    }
+                } else {
+                    constexpr std::uint64_t IndirectWorkgroupCap = 256ull << 20u;
+                    neededBytes = std::max<std::uint64_t>(groupBytes, std::min<std::uint64_t>(IndirectWorkgroupCap, maxRange));
+                    indirectMaxWorkgroups = static_cast<std::uint32_t>(std::min<std::uint64_t>(neededBytes / groupBytes, std::numeric_limits<std::uint32_t>::max()));
+                }
+            }
+            workgroupSlice = workgroupMemoryFor(context, neededBytes, reason);
+            if (workgroupSlice == nullptr) return false;
+        }
         const auto main = setLayoutFast(context, dispatch, 0);
         const auto pipeline = builtPipelineFast(dispatch);
         if (pipeline == nullptr) {
@@ -6310,12 +6442,15 @@ private:
         dMark = std::chrono::steady_clock::now();
         const auto commands = recorder->Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
-        if (indirect) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset));
+        if (indirect) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset, indirectMaxWorkgroups));
         markHang(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), groups[0] * groups[1] * groups[2], dispatch);
         context.BindComputePipeline(commands, pipeline->pipeline);
         Downgrades::NotePipeline(reinterpret_cast<std::uint64_t>(pipeline->pipeline), stage.program.codeAddress, stage.program.result != nullptr ? stage.program.result->spirv.ContentHash().low : 0u);
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
         bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, 1, &set, dynamicOffsetCount, dynamicOffsetCount != 0u ? dynamicOffsets.data() : nullptr);
+        if (workgroupSlice != nullptr) {
+            bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::WorkgroupMemoryDescriptorSet, 1, &workgroupSlice->set, 0, nullptr);
+        }
         const VkDescriptorSet heapSet = heap->Set();
         bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, ShaderRecompiler::RuntimeAbi::DirectHeapSet, 1, &heapSet, 0, nullptr);
         if (!push.empty()) {
@@ -6361,6 +6496,7 @@ private:
         dMark = std::chrono::steady_clock::now();
 
         recorder->Keep(pipeline);
+        if (workgroupSlice != nullptr) recorder->Keep(workgroupSlice);
         for (const auto& owned : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owned));
         if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
@@ -7177,6 +7313,70 @@ private:
         VkBuffer argumentBuffer = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         VkDeviceAddress meshArgDeviceAddress = 0;
+        std::shared_ptr<Graphics::Buffer> meshArgumentOwned;
+        const bool meshRestartWanted = isMesh && parameters.indexed && state.primitiveRestart && (state.stages.mesh->inputPrimitive == 5u || state.stages.mesh->inputPrimitive == 6u);
+        bool meshRestartActive = false;
+        struct MeshRestartDispatch {
+            VkDeviceAddress source = 0;
+            VkDeviceAddress destination = 0;
+            std::uint32_t indexCount = 0;
+            std::uint32_t indexSize = 0;
+        };
+        std::optional<MeshRestartDispatch> meshRestartPatch;
+        std::vector<std::uint32_t> cpuRestartTable;
+        VkDeviceAddress gpuRestartSource = 0;
+        std::uint32_t restartIndexCount = parameters.indexCount;
+        if (meshRestartWanted && parameters.indexCount != 0u && parameters.indexSize != 0u) {
+            if (!context.bufferDeviceAddress) {
+                reason = "mesh restart table requires buffer device address";
+                return false;
+            }
+            auto indexBytes = static_cast<std::size_t>(restartIndexCount) * parameters.indexSize;
+            static const bool clampsIndirectIndices = std::getenv("APS5_RECODE_NO_INDIRECT_INDEX_CLAMP") == nullptr;
+            if (parameters.indirect && clampsIndirectIndices && !GuestMemory::Accessible(reinterpret_cast<const std::byte*>(parameters.indexAddress), indexBytes, false)) {
+                const auto committed = GuestMemory::CommittedRanges(parameters.indexAddress, indexBytes);
+                if (!committed.empty() && committed.front().first == parameters.indexAddress) {
+                    const auto held = static_cast<std::size_t>(committed.front().second - committed.front().first) / parameters.indexSize * parameters.indexSize;
+                    if (held != 0u && held < indexBytes) {
+                        indexBytes = held;
+                        restartIndexCount = static_cast<std::uint32_t>(held / parameters.indexSize);
+                    }
+                }
+            }
+            const auto* indexPtr = reinterpret_cast<const std::byte*>(parameters.indexAddress);
+            if (!Graphics::Recorder::SnapshotWriteOverlaps(parameters.indexAddress, indexBytes) && recorder->PendingLeaseSerial(parameters.indexAddress, indexBytes) == 0u && !gpuPending(parameters.indexAddress, indexBytes) && MemoryCore::Get().Pages().GpuOwnedIn(parameters.indexAddress, indexBytes).empty() && !MemoryCore::Get().Pages().GpuWrittenIn(parameters.indexAddress, indexBytes) && GuestMemory::Accessible(indexPtr, indexBytes, false)) {
+                cpuRestartTable = Graphics::MeshRestartTable(std::span<const std::byte>(indexPtr, indexBytes), parameters.indexSize);
+            } else {
+                const auto mirrored = ResidencyService::Get().MirrorSpan(parameters.indexAddress, indexBytes);
+                if (!mirrored.has_value() || mirrored->address == 0u) {
+                    reason = "mesh strip indices not in the mirror";
+                    return false;
+                }
+                gpuRestartSource = mirrored->address;
+                recorder->NotePendingRead(parameters.indexAddress, indexBytes, Graphics::Recorder::ReadKind::DrawInput);
+            }
+        }
+        const auto allocateMeshArgumentBytes = [&](std::size_t totalBytes, std::byte*& hostBytesOut) -> bool {
+            if (ringAddress != 0u && totalBytes <= (RingBytes >> 3u)) {
+                if (const auto placed = space->Allocate(totalBytes, serial, completed); placed.has_value()) {
+                    argumentBuffer = ring->Handle();
+                    argumentOffset = *placed;
+                    meshArgDeviceAddress = ringAddress + *placed;
+                    hostBytesOut = ring->Bytes().data() + *placed;
+                    return true;
+                }
+            }
+            if (!context.bufferDeviceAddress) {
+                reason = "mesh arguments require buffer device address";
+                return false;
+            }
+            meshArgumentOwned = std::make_shared<Graphics::Buffer>(context, totalBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+            argumentBuffer = meshArgumentOwned->Handle();
+            argumentOffset = 0u;
+            meshArgDeviceAddress = meshArgumentOwned->DeviceAddress();
+            hostBytesOut = meshArgumentOwned->Bytes().data();
+            return true;
+        };
         std::optional<DrawInput> indirectCount;
         std::optional<ArgumentPatch> argumentPatch;
         struct MeshArgumentDispatch {
@@ -7207,21 +7407,17 @@ private:
             }
             if (prepatched) {
             } else if (meshIndirect) {
-                if (ringAddress == 0u) {
+                if (ringAddress == 0u && !context.bufferDeviceAddress) {
                     reason = "mesh indirect requires buffer device address";
                     return false;
                 }
+                const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? sizeof(std::uint32_t) * (cpuRestartTable.size() + 1u) : gpuRestartSource != 0u ? sizeof(std::uint32_t) * (static_cast<std::size_t>(restartIndexCount) + 1u) : 0u;
                 const auto rules = Graphics::MeshArgumentRulesFor(context, *state.stages.mesh, parameters);
+                std::byte* hostBytes = nullptr;
                 if (!Graphics::Recorder::SnapshotWriteOverlaps(args.arguments, bytes) && recorder->PendingLeaseSerial(args.arguments, bytes) == 0u && !gpuPending(args.arguments, bytes) && MemoryCore::Get().Pages().GpuOwnedIn(args.arguments, bytes).empty() && GuestMemory::Accessible(source, bytes, false)) {
                     const auto resolved = Graphics::ResolveMeshArguments(Pm4::ReadDrawArguments(args, 0), rules);
-                    const auto offset = ringWrite(std::span<const std::byte>(reinterpret_cast<const std::byte*>(&resolved), sizeof(resolved)), serial, completed);
-                    if (!offset.has_value()) {
-                        reason = "ring full";
-                        return false;
-                    }
-                    argumentBuffer = ring->Handle();
-                    argumentOffset = *offset;
-                    meshArgDeviceAddress = ringAddress + *offset;
+                    if (!allocateMeshArgumentBytes(sizeof(resolved) + extraRestartBytes, hostBytes)) return false;
+                    std::memcpy(hostBytes, &resolved, sizeof(resolved));
                     totals.snapshotArguments++;
                 } else {
                     const auto mirrored = ResidencyService::Get().MirrorSpan(args.arguments, bytes);
@@ -7230,17 +7426,19 @@ private:
                         reason = "mesh indirect arguments not in the mirror";
                         return false;
                     }
-                    const auto placed = space->Allocate(sizeof(Graphics::MeshArguments), serial, completed);
-                    if (!placed.has_value()) {
-                        reason = "ring full";
-                        return false;
-                    }
+                    if (!allocateMeshArgumentBytes(sizeof(Graphics::MeshArguments) + extraRestartBytes, hostBytes)) return false;
                     recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
-                    argumentBuffer = ring->Handle();
-                    argumentOffset = *placed;
-                    meshArgDeviceAddress = ringAddress + *placed;
                     meshArgumentPatch = MeshArgumentDispatch{sourceDevice, meshArgDeviceAddress, rules};
                     totals.mirrorArguments++;
+                }
+                if (!cpuRestartTable.empty()) {
+                    const auto length = static_cast<std::uint32_t>(cpuRestartTable.size());
+                    std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes, &length, sizeof(length));
+                    std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes + sizeof(length), cpuRestartTable.data(), cpuRestartTable.size() * sizeof(std::uint32_t));
+                    meshRestartActive = true;
+                } else if (gpuRestartSource != 0u) {
+                    meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize};
+                    meshRestartActive = true;
                 }
             } else if (!args.countIndirect && !Graphics::Recorder::SnapshotWriteOverlaps(args.arguments, bytes) && recorder->PendingLeaseSerial(args.arguments, bytes) == 0u && !gpuPending(args.arguments, bytes) && MemoryCore::Get().Pages().GpuOwnedIn(args.arguments, bytes).empty() && GuestMemory::Accessible(source, bytes, false)) {
                 std::vector<std::byte> copy(source, source + bytes);
@@ -7336,11 +7534,27 @@ private:
             }
             totals.indirect++;
         }
+        if (isMesh && !meshIndirect && (!cpuRestartTable.empty() || gpuRestartSource != 0u)) {
+            const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? sizeof(std::uint32_t) * (cpuRestartTable.size() + 1u) : sizeof(std::uint32_t) * (static_cast<std::size_t>(restartIndexCount) + 1u);
+            std::byte* hostBytes = nullptr;
+            if (!allocateMeshArgumentBytes(ShaderRecompiler::MeshArgumentBytes + extraRestartBytes, hostBytes)) return false;
+            const Graphics::MeshArguments resolved{0u, 0u, 0u, parameters.indexCount, 0u};
+            std::memcpy(hostBytes, &resolved, sizeof(resolved));
+            if (!cpuRestartTable.empty()) {
+                const auto length = static_cast<std::uint32_t>(cpuRestartTable.size());
+                std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes, &length, sizeof(length));
+                std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes + sizeof(length), cpuRestartTable.data(), cpuRestartTable.size() * sizeof(std::uint32_t));
+                meshRestartActive = true;
+            } else {
+                meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize};
+                meshRestartActive = true;
+            }
+        }
         if (isMesh) {
             const auto firstVertex = parameters.indirect ? parameters.indirect->vertexConstant : parameters.firstVertex;
             const auto firstInstance = parameters.indirect ? parameters.indirect->instanceConstant : parameters.firstInstance;
             const std::uint32_t layerStride = meshGrid ? meshGrid->layerStride : 0u;
-            const std::array<std::uint32_t, ShaderRecompiler::MeshDrawPushBytes / 4> words{parameters.indexCount, firstVertex, firstInstance, (parameters.indexed ? parameters.indexSize : 0u) | layerStride << ShaderRecompiler::MeshLayerStrideShift, static_cast<std::uint32_t>(meshArgDeviceAddress), static_cast<std::uint32_t>(meshArgDeviceAddress >> 32u)};
+            const std::array<std::uint32_t, ShaderRecompiler::MeshDrawPushBytes / 4> words{parameters.indexCount, firstVertex, firstInstance, (parameters.indexed ? parameters.indexSize | (meshRestartActive ? ShaderRecompiler::MeshIndexRestartTable : 0u) : 0u) | layerStride << ShaderRecompiler::MeshLayerStrideShift, static_cast<std::uint32_t>(meshArgDeviceAddress), static_cast<std::uint32_t>(meshArgDeviceAddress >> 32u)};
             std::memcpy(block.data() + ShaderRecompiler::MeshDrawPushOffsetBytes, words.data(), sizeof(words));
             pushStages |= VK_SHADER_STAGE_MESH_BIT_EXT;
         }
@@ -7451,11 +7665,11 @@ private:
         access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [](const Resolve::ResolvedStage& stage) { return Graphics::ShaderStoresThroughAddresses(stage.program.result->spirv); });
         const bool feedback = recorder->RenderPassOpen() && overlaps(passReads, passTargets);
         if (feedback) totals.passFeedback++;
-        const bool snapshotArguments = parameters.indirect && ring != nullptr && argumentBuffer == ring->Handle() && !argumentPatch.has_value() && !meshArgumentPatch.has_value();
+        const bool snapshotArguments = parameters.indirect && (meshArgumentOwned != nullptr || (ring != nullptr && argumentBuffer == ring->Handle())) && !argumentPatch.has_value() && !meshArgumentPatch.has_value() && !meshRestartPatch.has_value();
         const bool needsIndirectProbe = parameters.indirect && !snapshotArguments && !meshIndirect && willProbeDrawArguments(*parameters.indirect, stages.empty() ? 0u : stages.back().program.codeAddress);
         const bool forced = indirectPassContinueEnabled()
-            ? (!mergesPasses() || !draw.complete || feedback || storesImages || argumentPatch.has_value() || meshArgumentPatch.has_value() || needsIndirectProbe)
-            : (!mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value());
+            ? (!mergesPasses() || !draw.complete || feedback || storesImages || argumentPatch.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value() || needsIndirectProbe)
+            : (!mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value());
         const bool fenced = state.depth.has_value();
         split(6);
         if (hangMarking()) {
@@ -7519,8 +7733,14 @@ private:
                     return false;
                 }
             }
+            if (meshRestartPatch) {
+                if (!recorder->RecordMeshRestartTable(commands, meshRestartPatch->source, meshRestartPatch->destination, meshRestartPatch->indexCount, meshRestartPatch->indexSize)) {
+                    reason = "mesh restart table dispatch failed";
+                    return false;
+                }
+            }
             if (parameters.indirect && !snapshotArguments && !meshIndirect) probeDrawArguments(context, *recorder, commands, *parameters.indirect, parameters.indexed, argumentPatch ? "patched copy" : "read in place", argumentBuffer, argumentOffset, indirectCount, stages.empty() ? 0u : stages.back().program.codeAddress, argumentPatch ? argumentPatch->source : VK_NULL_HANDLE, argumentPatch ? argumentPatch->sourceOffset : 0u);
-            if (parameters.indirect) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, meshIndirect ? (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, meshIndirect ? (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+            if (parameters.indirect || meshRestartActive) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, (meshIndirect || meshRestartActive) ? (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, (meshIndirect || meshRestartActive) ? (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
             pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState);
         }
 
@@ -7583,6 +7803,7 @@ private:
         recorder->LeaveRenderPassOpen(key, 0, fenced, access);
         recorder->Keep(pipeline);
         recorder->Keep(framebuffer);
+        if (meshArgumentOwned != nullptr) recorder->Keep(meshArgumentOwned);
         for (std::size_t index = 0; index < stages.size(); ++index) {
             const auto& stage = stages[index];
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
@@ -8917,6 +9138,8 @@ private:
     std::condition_variable pipelinesDone;
     std::vector<std::thread> builders;
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout workgroupLayout = VK_NULL_HANDLE;
+    std::shared_ptr<WorkgroupMemoryBuffer> workgroupMemory;
     Totals totals;
 };
 
@@ -9313,7 +9536,12 @@ bool DumpSamplesToMirror(const Context& context, Graphics::Recorder& recorder, s
 }
 
 void DeviceReplaced(const Context& context, Graphics::Recorder& recorder) {
-    if (!RecordActive()) return;
+    if (!RecordActive()) {
+        shared().Detach(context);
+        Images::Depths().Clear();
+        ResidencyService::Get().Detach();
+        return;
+    }
     const auto written = shared().WriteBackAll(context, recorder);
     recorder.Sync();
     DrainHostCopies();
@@ -9323,7 +9551,7 @@ void DeviceReplaced(const Context& context, Graphics::Recorder& recorder) {
         core.FlushGpuWrites(piece.begin, piece.end - piece.begin);
         landed += piece.end - piece.begin;
     }
-    shared().Detach(context.device);
+    shared().Detach(context);
     Images::Depths().Clear();
     ResidencyService::Get().Detach();
     std::fprintf(stderr, "[recode-device] replaced: %llu records written back, %llu GPU-written bytes landed\n", static_cast<unsigned long long>(written), static_cast<unsigned long long>(landed));

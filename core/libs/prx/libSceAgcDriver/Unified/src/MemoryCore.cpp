@@ -274,13 +274,14 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     auto& batchOut = consumeBatchOutScratch;
     batchReadable.clear();
     std::size_t pageCursor = 0;
-    const auto prepare = [&](std::span<const std::uint64_t> dirtyPages) {
+    const auto prepare = [&](std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
         batchReadable.assign(dirtyPages.size(), 2u);
         batchAddrs.clear();
         batchIndices.clear();
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         const auto epoch = consumeEpoch.load(std::memory_order_acquire);
         for (std::size_t i = 0; i < dirtyPages.size(); ++i) {
+            if (i < checkMask.size() && checkMask[i] == 0u) continue;
             const auto page = dirtyPages[i];
             const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
             if (!rehashEveryDraw && page != 0u && fast.page == page && fast.epoch == epoch) continue;

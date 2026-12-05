@@ -33,6 +33,9 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#endif
 #ifdef _WIN32
 #include "prx/libc/include/GuestArena.hpp"
 #endif
@@ -6186,6 +6189,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
     auto& pending = Pending();
     if (pending.flushingCount.load(std::memory_order_acquire) == 0 || GuestMemory::GpuMutex().HeldByThisThread()) return false;
+#if ANYPS5_UNIFIED
+    if (Unified::Loop::RecordMutex().HeldByThisThread()) return false;
+#endif
     const auto* exempt = Refreshing::Get();
     for (bool waited = false;; waited = true) {
         {

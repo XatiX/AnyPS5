@@ -27,6 +27,9 @@
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -1110,7 +1113,12 @@ bool createSparseDmaBufImport(const Context& context, HostImport& entry, int fil
     if (runs.empty()) return false;
     const auto lead = runs[0].offset % SparseBlockBytes;
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
-    if (!context.sparseBinding || (runs.size() == 1 && entry.bytes <= ImportChunkBytes / 2) || (!ownQueue && !GuestMemory::GpuMutex().HeldByThisThread()) || udmabufDevice() < 0) return false;
+#if ANYPS5_UNIFIED
+    const bool queueLocked = GuestMemory::GpuMutex().HeldByThisThread() || Unified::Loop::RecordMutex().HeldByThisThread();
+#else
+    const bool queueLocked = GuestMemory::GpuMutex().HeldByThisThread();
+#endif
+    if (!context.sparseBinding || (runs.size() == 1 && entry.bytes <= ImportChunkBytes / 2) || (!ownQueue && !queueLocked) || udmabufDevice() < 0) return false;
     struct stat backing {};
     if (fstat(file, &backing) != 0) throwSparseImport(entry, "fstat of the shared backing", VK_ERROR_INVALID_EXTERNAL_HANDLE);
     const auto chunkTypes = dmaBufBufferRequirements(context, entry, 0, ChunkImportUsage, ImportChunkBytes, nullptr).memoryTypeBits;
@@ -4666,7 +4674,12 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         }
     }
     if (Recorder::InCompletion()) throw std::runtime_error("guest allocation mutation cannot wait for an active GPU completion");
-    if (GuestMemory::GpuMutex().HeldByThisThread()) {
+#if ANYPS5_UNIFIED
+    const bool alreadyLocked = GuestMemory::GpuMutex().HeldByThisThread() || Unified::Loop::RecordMutex().HeldByThisThread();
+#else
+    const bool alreadyLocked = GuestMemory::GpuMutex().HeldByThisThread();
+#endif
+    if (alreadyLocked) {
         auto* recorder = Recorder::Active();
         if (recorder != nullptr && !recorder->Idle()) {
             Recorder::CountSync(4);

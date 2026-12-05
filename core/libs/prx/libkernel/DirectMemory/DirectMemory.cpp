@@ -400,6 +400,21 @@ void Trace(const char* format, ...) {
 }
 
 #if defined(__linux__)
+bool LinuxGuestViewWanted() {
+    static const bool wanted = [] {
+        if (std::getenv("APS5_GUEST_VIEW") != nullptr) return true;
+        if (std::getenv("APS5_NO_GUEST_VIEW") != nullptr) return false;
+        if (std::getenv("APS5_RECODE_MEMORY") != nullptr) return true;
+#if ANYPS5_UNIFIED
+        const char* route = std::getenv("APS5_RECODE_ROUTE");
+        return route == nullptr || std::strcmp(route, "0") != 0;
+#else
+        return false;
+#endif
+    }();
+    return wanted;
+}
+
 int PhysicalFile() {
     static const int file = [] {
         const int created = memfd_create("direct memory", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -412,6 +427,15 @@ int PhysicalFile() {
         return created;
     }();
     return file;
+}
+
+std::uint8_t* LinuxDirectView() {
+    static std::uint8_t* const view = []() -> std::uint8_t* {
+        if (!LinuxGuestViewWanted()) return nullptr;
+        void* mapped = ::mmap(nullptr, DIRECT_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, PhysicalFile(), 0);
+        return mapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(mapped);
+    }();
+    return view;
 }
 
 std::vector<bool>& PhysicalUsed();
@@ -428,10 +452,14 @@ void ZeroReusedPhysical(std::uint64_t start, std::size_t bytes) {
         std::size_t run = 0;
         while (page + run < count && PhysicalUsed()[first + page + run]) ++run;
         const auto offset = (first + page) * PS5_PAGE_SIZE;
-        void* view = ::mmap(nullptr, run * PS5_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, PhysicalFile(), static_cast<off_t>(offset));
-        if (view == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map reused direct memory");
-        std::memset(view, 0, run * PS5_PAGE_SIZE);
-        ::munmap(view, run * PS5_PAGE_SIZE);
+        if (auto* directView = LinuxDirectView(); directView != nullptr) {
+            std::memset(directView + offset, 0, run * PS5_PAGE_SIZE);
+        } else {
+            void* view = ::mmap(nullptr, run * PS5_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, PhysicalFile(), static_cast<off_t>(offset));
+            if (view == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map reused direct memory");
+            std::memset(view, 0, run * PS5_PAGE_SIZE);
+            ::munmap(view, run * PS5_PAGE_SIZE);
+        }
         page += run;
     }
 }
@@ -640,7 +668,7 @@ auto& g_physBlocks = MemoryState().physBlocks;
 auto& g_physPages = MemoryState().physPages;
 auto& g_directMappings = MemoryState().directMappings;
 std::atomic<std::uint64_t> g_directMappingsGeneration{1};
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 struct DirectViewCacheSlot {
     std::atomic<std::uint64_t> seq{0};
     std::atomic<std::uintptr_t> start{0};
@@ -857,11 +885,21 @@ void WatchMapping(std::uintptr_t address, std::size_t len) {
 
 #if defined(__linux__)
 struct FlexibleDescriptor {
-    explicit FlexibleDescriptor(int file) : file(file) {}
+    FlexibleDescriptor(int file, std::size_t bytes) : file(file), bytes(bytes) {
+        if (LinuxGuestViewWanted() && bytes != 0) {
+            void* mapped = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+            if (mapped != MAP_FAILED) view = static_cast<std::uint8_t*>(mapped);
+        }
+    }
     FlexibleDescriptor(const FlexibleDescriptor&) = delete;
     FlexibleDescriptor& operator=(const FlexibleDescriptor&) = delete;
-    ~FlexibleDescriptor() { ::close(file); }
+    ~FlexibleDescriptor() {
+        if (view != nullptr) ::munmap(view, bytes);
+        ::close(file);
+    }
     int file;
+    std::size_t bytes = 0;
+    std::uint8_t* view = nullptr;
 };
 
 struct FlexibleFile {
@@ -872,13 +910,16 @@ struct FlexibleFile {
 
 std::mutex g_flexibleFilesLock;
 std::map<std::uintptr_t, FlexibleFile> g_flexibleFiles;
+std::atomic<std::uint64_t> g_flexibleFilesGeneration{1};
 thread_local bool t_mapFlexible = false;
 
 void ForgetFlexibleFiles(std::uintptr_t start, std::uintptr_t end) {
     std::lock_guard lock(g_flexibleFilesLock);
     auto it = g_flexibleFiles.upper_bound(start);
     if (it != g_flexibleFiles.begin() && std::prev(it)->second.end > start) --it;
+    bool changed = false;
     while (it != g_flexibleFiles.end() && it->first < end) {
+        changed = true;
         const auto rangeStart = it->first;
         const auto entry = it->second;
         it = g_flexibleFiles.erase(it);
@@ -892,6 +933,7 @@ void ForgetFlexibleFiles(std::uintptr_t start, std::uintptr_t end) {
             if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[memory] flexible memory 0x%llx+0x%llx keeps its backing pages until its file closes: fallocate failed (%s); %llu such releases\n", static_cast<unsigned long long>(cutStart), static_cast<unsigned long long>(cutEnd - cutStart), std::strerror(errno), static_cast<unsigned long long>(count));
         }
     }
+    if (changed) g_flexibleFilesGeneration.fetch_add(1, std::memory_order_release);
 }
 
 void RegisterSharedBacking();
@@ -927,7 +969,8 @@ void BackFlexibleMapping(void* mapped, size_t len, int prot) {
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapped, len);
     ForgetFlexibleFiles(start, start + len);
     std::lock_guard lock(g_flexibleFilesLock);
-    g_flexibleFiles[start] = FlexibleFile{start + len, lead, std::make_shared<FlexibleDescriptor>(file)};
+    g_flexibleFiles[start] = FlexibleFile{start + len, lead, std::make_shared<FlexibleDescriptor>(file, fileBytes)};
+    g_flexibleFilesGeneration.fetch_add(1, std::memory_order_release);
     Trace("flexible backing %p+0x%zx", mapped, len);
     RegisterSharedBacking();
 }
@@ -1057,6 +1100,7 @@ void RegisterSharedBacking() {
         GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(&SharedBackingRuns);
         GuestArena::GuestArenaSetSharedBackingWriter_nid_no_patch(&WriteSharedBacking);
         GuestArena::GuestArenaSetSharedBackingHostFallback_nid_no_patch(&FlexibleHostFallback);
+        if (LinuxGuestViewWanted()) GuestArena::GuestArenaSetViewResolver_nid_no_patch(&GuestViewAddress_nid_no_patch);
     });
 }
 #endif
@@ -1647,6 +1691,63 @@ std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t 
         slot.seq.store(curSeq + 2u, std::memory_order_release);
     }
     return result;
+#elif defined(__linux__)
+    if (!LinuxGuestViewWanted() || bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    const auto mapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
+    const auto viewGen = g_flexibleFilesGeneration.load(std::memory_order_acquire);
+    auto& slot = g_directViewCache[(address >> 20u) & 255u];
+    const auto s1 = slot.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) == 0u && s1 != 0u) {
+        const auto sStart = slot.start.load(std::memory_order_relaxed);
+        const auto sEnd = slot.end.load(std::memory_order_relaxed);
+        auto* sView = slot.viewBase.load(std::memory_order_relaxed);
+        const auto sMapGen = slot.mappingsGen.load(std::memory_order_relaxed);
+        const auto sViewGen = slot.viewGen.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == s1 && sMapGen == mapGen && sViewGen == viewGen && address >= sStart && address < sEnd && bytes <= sEnd - address) {
+            return sView + (address - sStart);
+        }
+    }
+    const auto storeCache = [&](std::uintptr_t cacheStart, std::uintptr_t cacheEnd, std::uint8_t* cacheView) {
+        const auto curMapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
+        const auto curViewGen = g_flexibleFilesGeneration.load(std::memory_order_acquire);
+        auto curSeq = slot.seq.load(std::memory_order_relaxed);
+        if ((curSeq & 1u) == 0u && slot.seq.compare_exchange_strong(curSeq, curSeq + 1u, std::memory_order_acq_rel)) {
+            std::atomic_thread_fence(std::memory_order_release);
+            slot.start.store(cacheStart, std::memory_order_relaxed);
+            slot.end.store(cacheEnd, std::memory_order_relaxed);
+            slot.viewBase.store(cacheView, std::memory_order_relaxed);
+            slot.mappingsGen.store(curMapGen, std::memory_order_relaxed);
+            slot.viewGen.store(curViewGen, std::memory_order_relaxed);
+            slot.seq.store(curSeq + 2u, std::memory_order_release);
+        }
+    };
+    if (std::unique_lock flexLock(g_flexibleFilesLock, std::try_to_lock); flexLock.owns_lock()) {
+        auto it = g_flexibleFiles.upper_bound(address);
+        if (it != g_flexibleFiles.begin()) {
+            --it;
+            if (address >= it->first && address < it->second.end && bytes <= it->second.end - address && it->second.descriptor != nullptr && it->second.descriptor->view != nullptr) {
+                auto* cacheView = it->second.descriptor->view + it->second.offset;
+                auto* result = cacheView + (address - it->first);
+                storeCache(it->first, it->second.end, cacheView);
+                return result;
+            }
+        }
+    }
+    std::unique_lock lock(g_directLock, std::try_to_lock);
+    if (!lock.owns_lock()) return nullptr;
+    auto* directView = LinuxDirectView();
+    if (directView == nullptr) return nullptr;
+    const auto next = g_directMappings.upper_bound(address);
+    if (next == g_directMappings.begin()) return nullptr;
+    const auto mapping = std::prev(next);
+    if (address < mapping->first || address >= mapping->second.end || bytes > mapping->second.end - address) return nullptr;
+    const auto physical = mapping->second.phys + (address - mapping->first);
+    if (physical >= DIRECT_MEMORY_SIZE || bytes > DIRECT_MEMORY_SIZE - physical) return nullptr;
+    auto* cacheView = directView + mapping->second.phys;
+    auto* result = directView + physical;
+    storeCache(mapping->first, mapping->second.end, cacheView);
+    return result;
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
@@ -1658,6 +1759,9 @@ std::uint8_t* GuestViewDirectAddress_nid_no_patch(std::uint64_t physical) {
 #ifdef _WIN32
     auto* view = SharedView();
     return view != nullptr && physical < DIRECT_MEMORY_SIZE ? view->DirectAddress(physical) : nullptr;
+#elif defined(__linux__)
+    auto* view = LinuxDirectView();
+    return view != nullptr && physical < DIRECT_MEMORY_SIZE ? view + physical : nullptr;
 #else
     static_cast<void>(physical);
     return nullptr;

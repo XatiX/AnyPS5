@@ -129,11 +129,11 @@ public:
     }
 
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
-        std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
-        if (!ResidencyService::Get().ReadsOffGpuMutex() && !GuestMemory::GpuMutex().HeldByThisThread()) {
+        std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
+        if (!ResidencyService::Get().ReadsOffGpuMutex() && !GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) {
             bool locked = false;
             for (int tries = 0; tries < LockTries && !locked; ++tries) {
-                locked = gpu.try_lock();
+                locked = recordLock.try_lock();
                 if (!locked) std::this_thread::sleep_for(std::chrono::microseconds(500));
             }
             if (!locked) {

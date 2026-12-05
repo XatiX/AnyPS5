@@ -174,6 +174,19 @@ add_custom_command(
         VERBATIM
 )
 
+set(agcMeshRestartShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/MeshRestart.comp)
+set(agcMeshRestartShaderSpv ${agcTextureDetileGeneratedDir}/MeshRestart.spv)
+set(agcMeshRestartShaderHeader ${agcTextureDetileGeneratedDir}/MeshRestart_spv.h)
+add_custom_command(
+        OUTPUT "${agcMeshRestartShaderHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcMeshRestartShaderSpv}" "${agcMeshRestartShaderSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcMeshRestartShaderSpv} -DOUTPUT=${agcMeshRestartShaderHeader}
+        -DSYMBOL=MESH_RESTART_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcMeshRestartShaderSource}" glslang-standalone
+        VERBATIM
+)
+
 set(agcPackedMergeShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/PackedMerge.comp)
 set(agcPackedMergeShaderSpv ${agcTextureDetileGeneratedDir}/PackedMerge.spv)
 set(agcPackedMergeShaderHeader ${agcTextureDetileGeneratedDir}/PackedMerge_spv.h)
@@ -570,6 +583,7 @@ set(agcDriverSources
         ${agcCmaskClearShaderHeader}
         ${agcPackedMergeShaderHeader}
         ${agcMeshArgumentsShaderHeader}
+        ${agcMeshRestartShaderHeader}
         ${agcStagingCopyBackShaderHeader}
         ${agcTextureDetileImageShaderHeader}
         ${agcTextureRepackShaderHeader}

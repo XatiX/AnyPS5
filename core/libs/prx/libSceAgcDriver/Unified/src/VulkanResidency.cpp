@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanResidency.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -144,9 +145,9 @@ bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> bind
     const auto start = std::chrono::steady_clock::now();
     {
         std::unique_lock<std::mutex> queueLock;
-        std::unique_lock<GuestMemory::GpuMutexType> gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+        std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
-        else if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+        else if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) recordLock.lock();
         submitted = [&] {
             std::shared_lock gate(GuestMemory::SubmitGate());
             return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
@@ -224,9 +225,9 @@ bool VulkanResidency::submit(std::span<const VkSparseBufferMemoryBindInfo> buffe
     bind.pNext = &signalInfo;
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     std::unique_lock<std::mutex> queueLock;
-    std::unique_lock<GuestMemory::GpuMutexType> gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+    std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
     if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
-    else if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+    else if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) recordLock.lock();
     std::shared_lock gate(GuestMemory::SubmitGate());
     return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, VK_NULL_HANDLE) == VK_SUCCESS;
 }

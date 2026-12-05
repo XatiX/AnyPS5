@@ -3496,7 +3496,7 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
 }
 
 void* OwnStoreTarget(std::uint64_t address, std::size_t bytes) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (auto* view = GuestArena::GuestArenaViewAddress_nid_no_patch(static_cast<std::uintptr_t>(address), bytes); view != nullptr) return view;
 #else
     static_cast<void>(bytes);
@@ -3507,6 +3507,13 @@ void* OwnStoreTarget(std::uint64_t address, std::size_t bytes) {
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
 #ifdef _WIN32
     std::memcpy(OwnStoreTarget(address, source.size()), source.data(), source.size());
+#elif defined(__linux__)
+    if (auto* view = GuestArena::GuestArenaViewAddress_nid_no_patch(static_cast<std::uintptr_t>(address), source.size()); view != nullptr) {
+        std::memcpy(view, source.data(), source.size());
+        return;
+    }
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
+    std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
 #else
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
     std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
@@ -4046,6 +4053,9 @@ std::uint32_t GpuMutexType::DepthOnThisThread() const {
 void AssertGpuLockHeld(const char* where) {
     static const bool enabled = std::getenv("APS5_ASSERT_GPU_LOCK") != nullptr;
     if (!enabled || GpuMutex().HeldByThisThread()) return;
+#if ANYPS5_UNIFIED
+    if (Unified::Loop::RecordMutex().HeldByThisThread()) return;
+#endif
     std::fprintf(stderr, "[lock] ASSERT: %s reached without GuestMemory::GpuMutex on thread tagged 0x%x\n", where, GpuLockThreadTag());
     std::abort();
 }
@@ -4941,6 +4951,10 @@ void RecordMutexType::unlock() {
 
 bool RecordMutexType::HeldByThisThread() const {
     return owner.load(std::memory_order_relaxed) == recordThreadToken();
+}
+
+std::uint32_t RecordMutexType::DepthOnThisThread() const {
+    return HeldByThisThread() ? depth : 0u;
 }
 
 std::uint32_t RecordMutexType::Waiters() const {

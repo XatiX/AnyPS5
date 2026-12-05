@@ -3481,9 +3481,6 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
 
 void VulkanDevice::SyncRecordedWrites(std::uint64_t address, std::size_t bytes) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
-#if ANYPS5_UNIFIED
-    std::lock_guard recordLock(Unified::Loop::RecordMutex());
-#endif
     if (state->recorder && state->recorder->PendingWriteOverlaps(address, bytes)) state->recorder->SyncThrough(address, bytes, true);
 }
 
@@ -4539,7 +4536,8 @@ FrameDumps& Dumps() {
 
 bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const DisplayBuffer* plane) {
 #if ANYPS5_UNIFIED
-    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+    std::unique_lock<Unified::Loop::RecordMutexType> recordLock(Unified::Loop::RecordMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) recordLock.lock();
 #endif
     state->presentingGuestFrame = true;
     struct ClearGuestFrame {
@@ -4726,7 +4724,8 @@ bool VulkanDevice::AcquireImage() {
 
 bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaque, std::span<const std::byte> pixels, const DisplayBuffer* display, const std::shared_ptr<Graphics::StorageTexture>& resident, VkFilter residentFilter, bool dumpFrame, bool residentConvert, const VkClearColorValue* uniform, std::uint32_t residentLayer, bool passthrough, const DisplayBuffer* plane, VkImage recordImage, std::shared_ptr<void> recordOwner) {
 #if ANYPS5_UNIFIED
-    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+    std::unique_lock<Unified::Loop::RecordMutexType> recordLock(Unified::Loop::RecordMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) recordLock.lock();
 #endif
     const bool sourced = resident != nullptr || recordImage != VK_NULL_HANDLE;
     const VkImage sourceImage = recordImage != VK_NULL_HANDLE ? recordImage : resident != nullptr ? resident->Image() : VK_NULL_HANDLE;

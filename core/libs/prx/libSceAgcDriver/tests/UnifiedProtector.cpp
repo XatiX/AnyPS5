@@ -10,6 +10,8 @@
 #endif
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
+#else
+#include <sys/mman.h>
 #endif
 
 using namespace AgcDriver::Unified;
@@ -51,6 +53,74 @@ void testTrackerTakesEveryChange() {
     Expect(protector.Counts().tracked == 3 && protector.Counts().held == 1, "tracked and held calls are counted");
     protector.Track(nullptr);
     trackedCalls.clear();
+}
+
+void testReadableRangesSkipsNoAccessPages() {
+#ifdef _WIN32
+    auto* mapped = VirtualAlloc(nullptr, 4 * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Expect(mapped != nullptr, "readable-ranges pages reserved");
+    if (mapped == nullptr) return;
+    const auto base = reinterpret_cast<std::uint64_t>(mapped);
+#else
+    void* mapped = ::mmap(nullptr, 4 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Expect(mapped != MAP_FAILED, "readable-ranges pages reserved");
+    if (mapped == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uint64_t>(mapped);
+#endif
+    Protector protector;
+    const std::vector<ProtectionChange> changes{
+        {base + PageBytes, PageBytes, Protection::NoAccess},
+        {base + 3 * PageBytes, PageBytes, Protection::NoAccess},
+    };
+    Expect(protector.Apply(changes) == 2, "two pages marked no-access");
+    const auto ranges = Protector::ReadableRanges(base, 4 * PageBytes);
+    Expect(ranges.size() == 2 && ranges[0].address == base && ranges[0].size == PageBytes && ranges[1].address == base + 2 * PageBytes && ranges[1].size == PageBytes, "ReadableRanges skips no-access pages");
+    const std::vector<ProtectionChange> reopen{{base, 4 * PageBytes, Protection::ReadWrite}};
+    protector.Apply(reopen);
+#ifdef _WIN32
+    VirtualFree(mapped, 0, MEM_RELEASE);
+#else
+    ::munmap(mapped, 4 * PageBytes);
+#endif
+}
+
+void testQueryReadableBatchAcrossLargeUnfaultedSpans() {
+    constexpr std::size_t TotalPages = 2500u;
+    constexpr std::size_t ReadablePages = 1500u;
+#ifdef _WIN32
+    auto* reserved = VirtualAlloc(nullptr, TotalPages * PageBytes, MEM_RESERVE, PAGE_NOACCESS);
+    Expect(reserved != nullptr, "batch span reserved");
+    if (reserved == nullptr) return;
+    const auto base = reinterpret_cast<std::uint64_t>(reserved);
+    Expect(VirtualAlloc(reserved, ReadablePages * PageBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr, "batch readable prefix committed");
+#else
+    void* reserved = ::mmap(nullptr, TotalPages * PageBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Expect(reserved != MAP_FAILED, "batch span reserved");
+    if (reserved == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uint64_t>(reserved);
+    Expect(::mprotect(reserved, ReadablePages * PageBytes, PROT_READ | PROT_WRITE) == 0, "batch readable prefix opened");
+#endif
+    *reinterpret_cast<volatile std::uint8_t*>(base) = 1u;
+    Protector protector;
+    const std::vector<ProtectionChange> blocked{{base + 10u * PageBytes, PageBytes, Protection::NoAccess}};
+    Expect(protector.Apply(blocked) == 1, "one page inside committed prefix marked no-access");
+    std::vector<std::uint64_t> addresses(TotalPages);
+    for (std::size_t i = 0; i < TotalPages; ++i) addresses[i] = base + i * PageBytes;
+    std::vector<std::uint8_t> out;
+    Protector::QueryReadableBatch(addresses, out);
+    bool exact = out.size() == TotalPages;
+    for (std::size_t i = 0; i < TotalPages && exact; ++i) {
+        const std::uint8_t expected = (i < ReadablePages && i != 10u) ? 1u : 0u;
+        if (out[i] != expected) exact = false;
+    }
+    Expect(exact, "QueryReadableBatch classifies resident, demand-zero, no-access, and reserved pages across chunks");
+    const std::vector<ProtectionChange> reopen{{base + 10u * PageBytes, PageBytes, Protection::ReadWrite}};
+    protector.Apply(reopen);
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    ::munmap(reserved, TotalPages * PageBytes);
+#endif
 }
 
 #ifdef _WIN32
@@ -161,6 +231,8 @@ void testWriteFaultOpensACleanPage() {
 
 int main() {
     testTrackerTakesEveryChange();
+    testReadableRangesSkipsNoAccessPages();
+    testQueryReadableBatchAcrossLargeUnfaultedSpans();
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();

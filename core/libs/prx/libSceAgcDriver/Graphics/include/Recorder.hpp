@@ -419,7 +419,7 @@ public:
         std::uint32_t instanceConstant = 0;
     };
     bool RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const DrawArgumentRules& rules);
-    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr);
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, std::uint32_t maxTotal = 0u);
     struct StorePageGather {
         VkDeviceAddress fault = 0;
         VkDeviceAddress pages = 0;
@@ -445,6 +445,7 @@ public:
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules);
+    bool RecordMeshRestartTable(VkCommandBuffer commands, VkDeviceAddress indices, VkDeviceAddress arguments, std::uint32_t indexCount, std::uint32_t indexSize);
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -1028,6 +1029,9 @@ private:
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;
+    int meshRestartState = 0;
+    VkPipelineLayout meshRestartLayout = VK_NULL_HANDLE;
+    VkPipeline meshRestartPipeline = VK_NULL_HANDLE;
     int changedCopyState = 0;
     VkPipelineLayout changedCopyLayout = VK_NULL_HANDLE;
     VkPipeline changedCopyPipeline = VK_NULL_HANDLE;

@@ -54,6 +54,7 @@ public:
     bool try_lock();
     void unlock();
     bool HeldByThisThread() const;
+    std::uint32_t DepthOnThisThread() const;
     std::uint32_t Waiters() const;
 
 private:

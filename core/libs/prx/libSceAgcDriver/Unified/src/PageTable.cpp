@@ -516,7 +516,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
     return ranges;
 }
 
-std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written, const std::function<void(std::span<const std::uint64_t>)>& prepare, std::size_t* pageCursor) {
+std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare, std::size_t* pageCursor) {
     std::lock_guard lock(mutex);
     auto& pages = consumePagesScratch;
     pages.clear();
@@ -566,7 +566,28 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
     const auto epoch = framePaced ? frameEpoch : consumeEpoch;
     std::uint64_t cachedRegionIdx = ~std::uint64_t{0};
     Region* cachedRegion = nullptr;
-    if (prepare && pages.size() > 1u) prepare(pages);
+    if (prepare && pages.size() > 1u) {
+        auto& checkMask = consumeCheckScratch;
+        checkMask.assign(pages.size(), 0u);
+        std::size_t checkCount = 0;
+        std::uint64_t prepRegionIdx = ~std::uint64_t{0};
+        Region* prepRegion = nullptr;
+        for (std::size_t idx = 0; idx < pages.size(); ++idx) {
+            const auto page = pages[idx];
+            const auto rIdx = page / RegionPages;
+            if (rIdx != prepRegionIdx) {
+                prepRegionIdx = rIdx;
+                prepRegion = regionOf(page, false);
+            }
+            if (prepRegion == nullptr) continue;
+            const auto slot = slotOf(page);
+            if (prepRegion->busyUntil[slot] != 0 || (framePaced && (prepRegion->streak[slot] != 0 || prepRegion->history[slot] != 0))) {
+                checkMask[idx] = 1u;
+                ++checkCount;
+            }
+        }
+        if (checkCount > 1u) prepare(pages, checkMask);
+    }
     for (std::size_t idx = 0; idx < pages.size(); ++idx) {
         if (pageCursor != nullptr) *pageCursor = idx;
         const auto page = pages[idx];

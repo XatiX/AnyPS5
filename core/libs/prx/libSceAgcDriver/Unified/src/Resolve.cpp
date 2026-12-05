@@ -502,7 +502,7 @@ private:
 class Resolver {
 public:
     void Attach(const std::shared_ptr<VulkanDevice>& device) {
-        if (device == nullptr || device.get() == attachedDevice.load(std::memory_order_acquire)) return;
+        if (device.get() == attachedDevice.load(std::memory_order_acquire)) return;
         drainAllQueues();
         std::lock_guard lock(mutex);
         if (device.get() == attached.get()) return;
@@ -516,11 +516,6 @@ public:
         attached = device;
         attachedShared.store(device, std::memory_order_release);
         attachedDevice.store(device.get(), std::memory_order_release);
-        context = std::make_unique<Graphics::Context>(device->graphicsContext());
-        target = HeapTarget(device->Target());
-        computeWave32 = HeapTarget(device->ComputeTarget(32u));
-        computeWave64 = HeapTarget(device->ComputeTarget(64u));
-        fixedSlots = device->GraphicsPipelineLibraries();
         published.store(nullptr, std::memory_order_release);
         mirror.reset();
         fastTables.fill({});
@@ -531,6 +526,15 @@ public:
         memo.reset();
         hasRefill.store(false, std::memory_order_release);
         refill.reset();
+        if (device == nullptr) {
+            context.reset();
+            return;
+        }
+        context = std::make_unique<Graphics::Context>(device->graphicsContext());
+        target = HeapTarget(device->Target());
+        computeWave32 = HeapTarget(device->ComputeTarget(32u));
+        computeWave64 = HeapTarget(device->ComputeTarget(64u));
+        fixedSlots = device->GraphicsPipelineLibraries();
         try {
             if (!Heap::VulkanHeapDevice::Supported(*context)) {
                 std::fprintf(stderr, "[recode-resolve] descriptor heap unsupported: indexing %d, runtime arrays %d, partially bound %d, sampled update after bind %d\n", context->descriptorIndexing, context->runtimeDescriptorArray, context->partiallyBound, context->sampledImageUpdateAfterBind);

@@ -12,6 +12,9 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImageWords_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileWords_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/Bc1Decode_spv.h"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -167,7 +170,13 @@ TextureDetiler::~TextureDetiler() {
 
 bool TextureDetiler::retireToRecorders() noexcept {
     try {
-        std::lock_guard gpu(GuestMemory::GpuMutex());
+#if ANYPS5_UNIFIED
+        const bool alreadyRecording = Unified::Loop::RecordMutex().HeldByThisThread();
+#else
+        const bool alreadyRecording = false;
+#endif
+        std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
+        if (!alreadyRecording) gpu.lock();
         std::vector<Recorder*> busy;
         for (const auto& [recorder, id] : recorders) {
             if (Recorder::Alive(id) && !recorder->Idle()) busy.push_back(recorder);
