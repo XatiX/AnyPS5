@@ -200,6 +200,8 @@ public:
         records.clear();
         byStencil.clear();
         arrays.clear();
+        earlyGpuHtileWrites.clear();
+        earlyGpuHtileNext = 0;
         extentsCurrent = false;
         generation.fetch_add(1, std::memory_order_release);
     }
@@ -218,8 +220,11 @@ private:
         std::shared_ptr<DepthRecord> record;
     };
 
+    static constexpr std::size_t EarlyGpuHtileWrites = 256;
+
     void indexExtents() const;
     void overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const;
+    void recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes);
 
     mutable std::mutex mutex;
     std::map<DepthKey, std::shared_ptr<DepthRecord>> records;
@@ -229,6 +234,8 @@ private:
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
     mutable bool extentsCurrent = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyGpuHtileWrites;
+    std::size_t earlyGpuHtileNext = 0;
     DepthCounts counts;
     std::atomic<std::uint64_t> generation{0};
 };

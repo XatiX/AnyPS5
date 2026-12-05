@@ -437,8 +437,21 @@ std::size_t DepthRecords::NoteHtileWrites(std::uint64_t address, std::uint64_t b
     return noted;
 }
 
+void DepthRecords::recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return;
+    const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
+    if (std::ranges::find(earlyGpuHtileWrites, range) != earlyGpuHtileWrites.end()) return;
+    if (earlyGpuHtileWrites.size() < EarlyGpuHtileWrites) {
+        earlyGpuHtileWrites.push_back(range);
+        return;
+    }
+    earlyGpuHtileWrites[earlyGpuHtileNext % EarlyGpuHtileWrites] = range;
+    earlyGpuHtileNext = (earlyGpuHtileNext + 1u) % EarlyGpuHtileWrites;
+}
+
 std::size_t DepthRecords::NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes) {
     std::lock_guard lock(mutex);
+    recordEarlyGpuHtileWrite(address, bytes);
     std::size_t noted = 0;
     for (const auto& [key, record] : records) {
         if (key.htileAddress == 0u) continue;
@@ -454,10 +467,10 @@ std::size_t DepthRecords::NoteGpuHtileWrites(std::uint64_t address, std::uint64_
 std::size_t DepthRecords::NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (ranges.empty()) return 0u;
     std::lock_guard lock(mutex);
-    if (records.empty()) return 0u;
     std::size_t notedTotal = 0;
     for (const auto& [address, bytes] : ranges) {
         if (bytes == 0u) continue;
+        recordEarlyGpuHtileWrite(address, bytes);
         std::size_t noted = 0;
         for (const auto& [key, record] : records) {
             if (key.htileAddress == 0u) continue;
@@ -715,6 +728,16 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     auto created = std::make_shared<DepthRecord>(context, key);
     created->SetPredecessors(std::move(superseded));
     created->SetTiling(target.depthSwizzle, target.pipeBankXor);
+    if (key.htileAddress != 0u && !earlyGpuHtileWrites.empty()) {
+        const auto htileBegin = key.htileAddress;
+        const auto htileEnd = htileBegin + created->HtileBytes();
+        if (std::ranges::any_of(earlyGpuHtileWrites, [&](const auto& write) { return write.first < htileEnd && htileBegin < write.second; })) {
+            created->NoteGpuHtileWrite();
+            counts.gpuHtileWrites++;
+        }
+        std::erase_if(earlyGpuHtileWrites, [&](const auto& write) { return write.first >= htileBegin && write.second <= htileEnd; });
+        earlyGpuHtileNext = std::min(earlyGpuHtileNext, earlyGpuHtileWrites.size());
+    }
     records.emplace(key, created);
     if (key.stencilAddress != 0u) byStencil[key.stencilAddress].insert(key);
     extentsCurrent = false;
