@@ -2065,11 +2065,15 @@ bool dispatchPrecheck(const Resolve::ResolvedDraw& dispatch, std::string& reason
     return true;
 }
 
-std::span<const std::uint32_t> wordsOf(const Resolve::ResolvedStage& stage, std::uint32_t index) {
-    for (const auto& [position, words] : stage.program.words.bindings) {
+std::span<const std::uint32_t> wordsOf(const decltype(Resolve::StageProgram::words)& stageWords, const Resolve::StageProgram& program, std::uint32_t index) {
+    for (const auto& [position, words] : stageWords.bindings) {
         if (position == index) return words;
     }
-    return stage.program.result->bindings.at(index).guestDescriptor;
+    return program.result->bindings.at(index).guestDescriptor;
+}
+
+std::span<const std::uint32_t> wordsOf(const Resolve::ResolvedStage& stage, std::uint32_t index) {
+    return wordsOf(stage.program.words, stage.program, index);
 }
 
 void noteStages(const Resolve::ResolvedDraw& draw, Downgrades::Kind kind, std::string_view detail) {
@@ -2721,6 +2725,7 @@ public:
         cleanConsumeCache.fill({});
         staticSetCache.fill({});
         tableImages.clear();
+        tableImagesSweepAt = TableImagesBound;
         lastTableLineage = 0;
         lastTableEntry = nullptr;
         depthPrimaryGeneration = ~std::uint64_t{0};
@@ -3880,7 +3885,7 @@ private:
                     buffer = faultFor(context, serial, completed);
                     break;
                 case Bindings::Source::TableMap: {
-                    const auto& mirror = stages[binding.stage].tableMap;
+                    const auto& mirror = stageTableMap(binding.stage, stages[binding.stage]);
                     if (mirror == nullptr) return false;
                     buffer = mapBuffer(context, *mirror, serial, completed);
                     break;
@@ -3919,7 +3924,7 @@ private:
             switch (binding.source) {
                 case Bindings::Source::Words: {
                     const auto& stage = stages[binding.stage];
-                    const auto words = wordsOf(stage, binding.index);
+                    const auto words = wordsOf(stageWords(binding.stage, stage), stage.program, binding.index);
                     const bool shaderData = shaderDataBinding(stage, binding.index) && stage.program.variant != nullptr;
                     const auto dataBytes = shaderData ? static_cast<std::size_t>(stage.program.variant->info.bindings.ShaderDataDwords()) * sizeof(std::uint32_t) : 0u;
                     auto& bytes = writeSetBytes;
@@ -3951,7 +3956,7 @@ private:
                     break;
                 case Bindings::Source::Fault: info = {faultFor(context, serial, completed), 0, VK_WHOLE_SIZE}; break;
                 case Bindings::Source::TableMap: {
-                    const auto& mirror = stages[binding.stage].tableMap;
+                    const auto& mirror = stageTableMap(binding.stage, stages[binding.stage]);
                     if (mirror == nullptr) {
                         reason = "table map without a mirror";
                         return false;
@@ -4438,6 +4443,13 @@ private:
         inputConsumes().fetch_add(1, std::memory_order_relaxed);
     }
 
+    struct StageOverride {
+        std::shared_ptr<const Tables::Mirror> tableMap;
+        bool hasWords = false;
+        decltype(Resolve::StageProgram::words) words;
+        std::vector<std::uint32_t> slots;
+    };
+
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
         recordingProgram = dispatch.stages.empty() ? 0u : dispatch.stages.back().program.codeAddress;
         drawTargets.clear();
@@ -4453,7 +4465,21 @@ private:
         totals.dispatchSplit[0] += elapsed(dMark);
         if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
         dMark = std::chrono::steady_clock::now();
-        boundStagesScratch = dispatch.stages;
+        if (stageOverridesScratch.size() < 1u) stageOverridesScratch.resize(1u);
+        stageOverridesScratch[0].tableMap.reset();
+        stageOverridesScratch[0].hasWords = false;
+        hasStageOverrides = true;
+        struct ClearStageOverrides {
+            bool& active;
+            std::vector<StageOverride>& overrides;
+            ~ClearStageOverrides() {
+                active = false;
+                if (!overrides.empty()) {
+                    overrides[0].tableMap.reset();
+                    overrides[0].hasWords = false;
+                }
+            }
+        } clearOverrides{hasStageOverrides, stageOverridesScratch};
         totals.hotSplit[4] += elapsed(dMark);
         auto& written = writtenTexturesScratch;
         written.clear();
@@ -4461,15 +4487,18 @@ private:
             std::vector<std::shared_ptr<Graphics::StorageTexture>>& written;
             ~ClearWrittenTextures() { written.clear(); }
         } clearWritten{written};
+        const auto& stage = dispatch.stages.front();
         auto hMark = std::chrono::steady_clock::now();
-        if (!bindTableImages(context, boundStagesScratch.front(), reason)) return false;
+        if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
         totals.hotSplit[5] += elapsed(hMark);
-        if (!boundStagesScratch.front().deferredImages.empty() && !bindDeferredImages(context, boundStagesScratch.front(), written, reason)) return false;
+        if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
         totals.dispatchSplit[1] += elapsed(dMark);
-        return recordBound(context, dispatch, boundStagesScratch, groups, written, reason);
+        return recordBound(context, dispatch, dispatch.stages, groups, written, reason);
     }
 
-    bool bindDeferredImages(const Context& context, Resolve::ResolvedStage& stage, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason) {
+    bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason) {
+        out.slots = stage.slots;
+        out.words = stage.program.words;
         written.reserve(written.size() + stage.deferredImages.size());
         auto& sampled = sampledDeferredScratch;
         sampled.clear();
@@ -4501,7 +4530,7 @@ private:
             const bool storageWritten = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
             if (record != nullptr && storageWritten && sourceTarget(record->key.address, record->key.bytes)) std::fprintf(stderr, "[recode-target] program %016llx storage -> record 0x%llx+0x%llx %ux%u mips %u dimension %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)), static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.dimension);
             if (record != nullptr) {
-                stage.slots[deferred.index] = slot;
+                out.slots[deferred.index] = slot;
                 if (context.recorder != nullptr && !storageKept) context.recorder->Keep(record);
                 if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(stage.program.codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), true);
                 if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), true);
@@ -4520,7 +4549,7 @@ private:
         auto& refusedImage = lastRefusedImage();
         for (const auto* deferred : sampled) {
             if (!refusedImage.empty()) refusedImage.clear();
-            if (ownsImages() && bindOwnedSampled(context, stage, *deferred, hasHoist ? &hoist : nullptr)) continue;
+            if (ownsImages() && bindOwnedSampled(context, stage, out.slots, *deferred, hasHoist ? &hoist : nullptr)) continue;
             if (Downgrades::Active()) noteStaleRecordRead(stage, *deferred);
             const auto why = "sampled image without a record (" + (refusedImage.empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : refusedImage) + ")";
             noteImage(stage, Downgrades::Kind::UpstreamSampled, deferred->index, deferred->request, why.c_str());
@@ -4528,23 +4557,28 @@ private:
             return false;
         }
         totals.hotSplit[7] += elapsed(hMark);
-        return Resolve::PatchSlots(*stage.program.result, stage.slots, stage.program.words, reason);
+        if (!Resolve::PatchSlots(*stage.program.result, out.slots, out.words, reason)) return false;
+        out.hasWords = true;
+        return true;
     }
 
     static bool tableImagesDeferred(const Resolve::ResolvedStage& stage) {
         return stage.tableMap != nullptr && !stage.tableMap->deferred.empty();
     }
 
-    bool bindTableImages(const Context& context, Resolve::ResolvedStage& stage, std::string& reason) {
+    bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason) {
         const auto base = stage.tableMap;
         if (base == nullptr || base->deferred.empty()) return true;
         const auto sharedStamp = Events::Shared().Serial();
         const auto imagesStamp = Events::Images().Serial();
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-        if (tableImages.size() >= TableImagesBound) {
-            lastTableLineage = 0;
-            lastTableEntry = nullptr;
-            std::erase_if(tableImages, [](const auto& held) { return held.second.base.expired(); });
+        if (tableImages.size() >= tableImagesSweepAt) {
+            const auto erased = std::erase_if(tableImages, [](const auto& held) { return held.second.base.expired(); });
+            if (erased != 0u) {
+                lastTableLineage = 0;
+                lastTableEntry = nullptr;
+            }
+            tableImagesSweepAt = std::max<std::size_t>(TableImagesBound, tableImages.size() + TableImagesBound / 2u);
         }
         const auto* surfaces = Resolve::Surfaces();
         const auto retirements = surfaces != nullptr ? surfaces->Retirements() : std::uint64_t{0};
@@ -4720,7 +4754,7 @@ private:
                     else if (pendingSampledDumps.size() < 64u) pendingSampledDumps.emplace_back(record, Downgrades::ProgramHash(stage.program.codeAddress));
                 }
             }
-            stage.tableMap = entry.bound;
+            outTableMap = entry.bound;
             noteTableStorage(context, entry);
             return true;
         }
@@ -4882,7 +4916,7 @@ private:
         }
         entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         entry.bound = bound;
-        stage.tableMap = std::move(bound);
+        outTableMap = std::move(bound);
         totals.tableImageBuilds++;
         totals.tableImageBinds += rebind.size();
         noteTableStorage(context, entry);
@@ -5621,7 +5655,7 @@ private:
         const bool reusedSet = tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, set, staticSlot, staticKey);
         if (!reusedSet) set = allocateSet(context, main, serial, completed);
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
-        const auto& push = stage.program.words.pushConstants;
+        const auto& push = stageWords(0u, stage).pushConstants;
         const bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
         if (!reusedSet && setWritten && staticSlot != nullptr) {
             staticKey.set = set;
@@ -5725,7 +5759,7 @@ private:
 
         recorder->Keep(pipeline);
         for (const auto& owned : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owned));
-        if (stage.tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(stage.tableMap));
+        if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
         noteStorageWrites(context, *recorder, written, Downgrades::ProgramHash(stage.program.codeAddress));
         if (nanCensus().draws != 0u && censusReads().empty()) {
@@ -6126,7 +6160,24 @@ private:
         totals.preSplit[1] += elapsed(preMark);
         if (std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.deferredImages.empty() && !tableImagesDeferred(stage); })) return recordWithSlots(context, draw, draw.stages, parameters, reason);
         preMark = std::chrono::steady_clock::now();
-        boundStagesScratch = draw.stages;
+        if (stageOverridesScratch.size() < draw.stages.size()) stageOverridesScratch.resize(draw.stages.size());
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            stageOverridesScratch[index].tableMap.reset();
+            stageOverridesScratch[index].hasWords = false;
+        }
+        hasStageOverrides = true;
+        struct ClearStageOverrides {
+            bool& active;
+            std::size_t count;
+            std::vector<StageOverride>& overrides;
+            ~ClearStageOverrides() {
+                active = false;
+                for (std::size_t index = 0; index < count; ++index) {
+                    overrides[index].tableMap.reset();
+                    overrides[index].hasWords = false;
+                }
+            }
+        } clearOverrides{hasStageOverrides, draw.stages.size(), stageOverridesScratch};
         auto& written = writtenTexturesScratch;
         written.clear();
         struct ClearWrittenTextures {
@@ -6136,10 +6187,11 @@ private:
         auto& writtenRanges = writtenRangesScratch;
         writtenRanges.clear();
         constexpr auto storageWrite = Heap::RequestFlag::Storage | Heap::RequestFlag::Written;
-        for (auto& stage : boundStagesScratch) {
-            if (!bindTableImages(context, stage, reason)) return false;
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            const auto& stage = draw.stages[index];
+            if (!bindTableImages(context, stage, stageOverridesScratch[index].tableMap, reason)) return false;
             if (stage.deferredImages.empty()) continue;
-            if (!bindDeferredImages(context, stage, written, reason)) return false;
+            if (!bindDeferredImages(context, stage, stageOverridesScratch[index], written, reason)) return false;
             for (const auto& deferred : stage.deferredImages) {
                 if ((deferred.request.flags & storageWrite) != storageWrite) continue;
                 try {
@@ -6151,7 +6203,7 @@ private:
         }
         totals.deferredReads++;
         totals.preSplit[2] += elapsed(preMark);
-        if (!recordWithSlots(context, draw, boundStagesScratch, parameters, reason)) return false;
+        if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
         if (!written.empty() || !writtenRecords.empty()) {
             noteStorageWrites(context, *context.recorder, written);
             totals.drawStorageWrites += written.size() + writtenRecords.size();
@@ -6471,7 +6523,7 @@ private:
 
         std::array<std::byte, Graphics::PipelinePushConstantBytes> block{};
         for (std::size_t index = 0; index < stages.size(); ++index) {
-            const auto& push = stages[index].program.words.pushConstants;
+            const auto& push = stageWords(index, stages[index]).pushConstants;
             if (push.empty()) continue;
             if (shaders[index].pushConstantOffset + push.size() > block.size()) {
                 reason = "push data outside the block";
@@ -6886,9 +6938,10 @@ private:
         recorder->LeaveRenderPassOpen(key, 0, fenced, access);
         recorder->Keep(pipeline);
         recorder->Keep(framebuffer);
-        for (const auto& stage : stages) {
+        for (std::size_t index = 0; index < stages.size(); ++index) {
+            const auto& stage = stages[index];
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
-            if (stage.tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(stage.tableMap));
+            if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
         }
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
         if (!targetRecords.empty()) {
@@ -7474,10 +7527,10 @@ private:
         }
     }
 
-    bool bindOwnedSampled(const Context& context, Resolve::ResolvedStage& stage, const Heap::DeferredImage& deferred, const SampledHoist* hoist = nullptr) {
+    bool bindOwnedSampled(const Context& context, const Resolve::ResolvedStage& stage, std::vector<std::uint32_t>& slots, const Heap::DeferredImage& deferred, const SampledHoist* hoist = nullptr) {
         std::uint32_t slot = 0;
         if (!ownedSampledSlot(context, stage.program, deferred, slot, nullptr, nullptr, hoist)) return false;
-        stage.slots[deferred.index] = slot;
+        slots[deferred.index] = slot;
         return true;
     }
 
@@ -7920,7 +7973,16 @@ private:
     std::vector<VkDescriptorBufferInfo> writeSetInfos;
     std::vector<VkWriteDescriptorSet> writeSetWrites;
     std::vector<std::byte> writeSetBytes;
-    std::vector<Resolve::ResolvedStage> boundStagesScratch;
+    [[nodiscard]] const std::shared_ptr<const Tables::Mirror>& stageTableMap(std::size_t index, const Resolve::ResolvedStage& stage) const {
+        return hasStageOverrides && index < stageOverridesScratch.size() && stageOverridesScratch[index].tableMap != nullptr ? stageOverridesScratch[index].tableMap : stage.tableMap;
+    }
+
+    [[nodiscard]] const decltype(Resolve::StageProgram::words)& stageWords(std::size_t index, const Resolve::ResolvedStage& stage) const {
+        return hasStageOverrides && index < stageOverridesScratch.size() && stageOverridesScratch[index].hasWords ? stageOverridesScratch[index].words : stage.program.words;
+    }
+
+    std::vector<StageOverride> stageOverridesScratch;
+    bool hasStageOverrides = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readerRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyDecodeReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passReadsScratch;
@@ -8038,6 +8100,7 @@ private:
     std::unordered_map<std::uint64_t, MapBuffer> maps;
     std::uint64_t mapBytes = 0;
     std::unordered_map<std::uint64_t, TableImages> tableImages;
+    std::size_t tableImagesSweepAt = TableImagesBound;
     std::uint64_t lastTableLineage = 0;
     TableImages* lastTableEntry = nullptr;
     std::uint64_t tableRetirements = 0;
