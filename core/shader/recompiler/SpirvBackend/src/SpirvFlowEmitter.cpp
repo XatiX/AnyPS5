@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
+#include "SpirvBackend/SpirvAnalysis.hpp"
 #include "PipelineSpecialization.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
@@ -1521,9 +1522,13 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
     if (state.program.Resources().stage != IrShaderStage::Compute || state.program.WaveSize() != 64u || state.hostSubgroupSize != 32u) return false;
     if (state.requirements.computeDerivatives || state.program.Metadata().splitState ||
         state.requirements.ldsLock || state.requirements.ldsBufferInt64Atomics ||
-        state.requirements.bufferAtomicLocks || state.requirements.imageAtomicLocks || state.requirements.subgroupShuffle) {
+        state.requirements.bufferAtomicLocks || state.requirements.imageAtomicLocks) {
         return false;
     }
+    const auto* workgroup = state.inputInfo.compute;
+    const std::uint32_t threads = workgroup != nullptr ? std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) : 0u;
+    const auto uniformValues = WaveUniformValues(state.program);
+    bool hasLdsWrite = false;
     state.independentLane = true;
     state.laneFoldReady = false;
     prepareLaneFold(state);
@@ -1531,13 +1536,20 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
     for (const IrBlock* block : state.program.BlockOrder()) {
         if (block == nullptr) continue;
         for (const IrValue* inst : block->Instructions()) {
-            if (SharedAccessOf(inst->Opcode()) != SharedAccess::None) {
-                ok = false;
-                break;
+            const auto sharedAccess = SharedAccessOf(inst->Opcode());
+            if (sharedAccess != SharedAccess::None && sharedAccess != SharedAccess::Read) {
+                hasLdsWrite = true;
+                if (threads == 0u || threads > state.program.WaveSize()) {
+                    ok = false;
+                    break;
+                }
             }
             switch (inst->Opcode()) {
-                case IrOpcode::Barrier:
-                case IrOpcode::ReadFirstLane:
+                case IrOpcode::ReadFirstLane: {
+                    const IrValue* src = inst->ArgumentCount() > 0u ? inst->Argument(0)->Resolve() : nullptr;
+                    if (src == nullptr || (!src->HasImmediate() && !uniformValues.contains(src))) ok = false;
+                    break;
+                }
                 case IrOpcode::ReadLane:
                 case IrOpcode::WriteLane:
                 case IrOpcode::DppMoveU32:
@@ -1546,6 +1558,8 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
                 case IrOpcode::BpermuteU32:
                 case IrOpcode::PermuteU32:
                 case IrOpcode::SwizzleU32:
+                case IrOpcode::HalfSwapU32:
+                case IrOpcode::WqmU64:
                 case IrOpcode::WindowLaneGuard:
                 case IrOpcode::GetExec:
                 case IrOpcode::SetExec:
@@ -1605,6 +1619,7 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
             const auto checkRegion = [&](const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge) {
                 for (const IrBlock* b : inside) {
                     for (const IrValue* inst : b->Instructions()) {
+                        if (inst->Opcode() == IrOpcode::Barrier || (hasLdsWrite && SharedAccessOf(inst->Opcode()) != SharedAccess::None)) return false;
                         for (const IrValue* user : inst->Uses()) {
                             if (!inside.contains(user->Parent()) && !isSafeLiveOut(inst, inside)) return false;
                         }
