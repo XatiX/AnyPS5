@@ -489,7 +489,7 @@ constexpr std::uint64_t KnownReadableBytes = 32;
 constexpr std::uint32_t PoolSets = 2048;
 constexpr std::uint32_t PoolBuffers = 16384;
 constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
-constexpr std::size_t TableImagesBound = 4096;
+constexpr std::size_t TableImagesBound = 1024;
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 struct MapBuffer {
@@ -518,6 +518,53 @@ struct TableImages {
     bool retiredScanAll = false;
     bool hasUnowned = false;
 };
+
+class TableReaper {
+public:
+    struct RetiredBatch {
+        std::vector<TableImages> tables;
+        std::vector<std::shared_ptr<const void>> owners;
+        std::vector<std::shared_ptr<Images::Surface>> records;
+        std::shared_ptr<const Tables::Mirror> bound;
+    };
+
+    void Enqueue(RetiredBatch&& batch) {
+        if (batch.tables.empty() && batch.owners.empty() && batch.records.empty() && batch.bound == nullptr) return;
+        std::lock_guard lock(mutex);
+        if (!started) {
+            started = true;
+            std::thread([this] { run(); }).detach();
+        }
+        pending.push_back(std::move(batch));
+        cv.notify_one();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::vector<RetiredBatch> local;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return !pending.empty(); });
+                local.reserve(pending.size());
+                while (!pending.empty()) {
+                    local.push_back(std::move(pending.front()));
+                    pending.pop_front();
+                }
+            }
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<RetiredBatch> pending;
+    bool started = false;
+};
+
+TableReaper& tableReaper() {
+    static auto* reaper = new TableReaper();
+    return *reaper;
+}
 
 struct FaultBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
@@ -4591,12 +4638,21 @@ private:
         const auto imagesStamp = Events::Images().Serial();
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         if (tableImages.size() >= tableImagesSweepAt) {
-            const auto erased = std::erase_if(tableImages, [](const auto& held) { return held.second.base.expired(); });
-            if (erased != 0u) {
+            TableReaper::RetiredBatch batch;
+            for (auto it = tableImages.begin(); it != tableImages.end();) {
+                if (it->second.base.expired()) {
+                    batch.tables.push_back(std::move(it->second));
+                    it = tableImages.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!batch.tables.empty()) {
                 lastTableLineage = 0;
                 lastTableEntry = nullptr;
+                tableReaper().Enqueue(std::move(batch));
             }
-            tableImagesSweepAt = std::max<std::size_t>(TableImagesBound, tableImages.size() + TableImagesBound / 2u);
+            tableImagesSweepAt = std::max<std::size_t>(TableImagesBound, tableImages.size() + 256u);
         }
         const auto* surfaces = Resolve::Surfaces();
         const auto retirements = surfaces != nullptr ? surfaces->Retirements() : std::uint64_t{0};
@@ -4843,6 +4899,12 @@ private:
             entry.elements = base->deferred;
             entry.slots = std::move(slots);
             entry.memory = std::move(memory);
+            if (!entry.owners.empty() || !entry.records.empty()) {
+                TableReaper::RetiredBatch batch;
+                batch.owners = std::move(entry.owners);
+                batch.records = std::move(entry.records);
+                tableReaper().Enqueue(std::move(batch));
+            }
             entry.owners = std::move(owners);
             entry.records = std::move(records);
             entry.indexedRecords = std::move(indexedRecords);
@@ -4971,6 +5033,11 @@ private:
             }
         }
         entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        if (entry.bound != nullptr) {
+            TableReaper::RetiredBatch batch;
+            batch.bound = std::move(entry.bound);
+            tableReaper().Enqueue(std::move(batch));
+        }
         entry.bound = bound;
         outTableMap = std::move(bound);
         totals.tableImageBuilds++;
