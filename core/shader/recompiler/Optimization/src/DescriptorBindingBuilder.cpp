@@ -774,7 +774,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Select(const DescriptorBindingPl
     return selected;
 }
 
-void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, const CompiledBindingLayout& compiled, const DescriptorBindingPlan& plan, std::uint32_t userDataBase, const ResourceSnapshot& snapshot, const std::array<std::uint32_t, 3>& partialThreads, const ResolvedImageTables* tables) const {
+void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, const CompiledBindingLayout& compiled, const DescriptorBindingPlan& plan, std::uint32_t userDataBase, const ResourceSnapshot& snapshot, const std::array<std::uint32_t, 3>& partialThreads, const ResolvedImageTables* tables, bool skipImageTables) const {
     const auto& layout = compiled.layout;
     const bool needsShaderData = layout.UsesPushData() || plan.storageData;
     auto shaderData = needsShaderData ? ShaderDataDwordsFor(layout, userDataBase, snapshot, partialThreads, plan.imageMetadata, plan.runtimeState) : std::vector<std::uint32_t>{};
@@ -818,6 +818,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             break;
         case DescriptorRole::ImageTable:
         case DescriptorRole::ImageStorageTable:
+            if (skipImageTables) break;
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate image table elements were not resolved");
             physical.guestDescriptor.reserve(tables->elements.size() * 8u);
             physical.imageShapes.reserve(physical.imageShapes.size() + tables->elements.size());
@@ -846,6 +847,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             physical.count = static_cast<std::uint32_t>(tables->elements.size());
             break;
         case DescriptorRole::SamplerTable:
+            if (skipImageTables) break;
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate sampler table elements were not resolved");
             physical.guestDescriptor.reserve(tables->samplers.size() * 4u);
             physical.samplerDepthCompare.reserve(physical.samplerDepthCompare.size() + tables->samplers.size());
@@ -858,6 +860,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             physical.count = static_cast<std::uint32_t>(tables->samplers.size());
             break;
         case DescriptorRole::ImageTableMap:
+            if (skipImageTables) break;
             if (tables == nullptr || tables->map.empty()) fail("DescriptorBindingBuilder::Populate image table map was not resolved");
             physical.guestDescriptor = tables->map;
             break;

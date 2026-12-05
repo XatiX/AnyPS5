@@ -1536,7 +1536,7 @@ bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
     return false;
 }
 
-RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, const std::vector<BufferSubstitute>* substituteSnapshot = nullptr) {
+RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, const std::vector<BufferSubstitute>* substituteSnapshot = nullptr, bool skipImageTables = false) {
     const auto localSubstitutes = substituteSnapshot == nullptr && bufferSubstitutesEnabled() && variant.substitutes != nullptr ? variant.substitutes->Slots() : std::vector<BufferSubstitute>{};
     const auto substitutes = substituteSnapshot != nullptr ? std::span<const BufferSubstitute>(*substituteSnapshot) : std::span<const BufferSubstitute>(localSubstitutes);
     ResourceSnapshot merged;
@@ -1710,10 +1710,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     } else {
         result.spirv = artifact.spirv;
     }
-    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId);
-    const auto& tables = *resolved;
+    const auto resolved = skipImageTables ? nullptr : ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId);
     BindingAllocationResult bindings;
-    DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
+    DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), resolved.get(), skipImageTables);
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
@@ -1772,7 +1771,8 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     result.shaderDataUserWords = std::move(bindings.shaderDataUserWords);
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
-    if (!tables.map.empty()) {
+    if (resolved != nullptr && !resolved->map.empty()) {
+        const auto& tables = *resolved;
         result.imageTablePoison.reserve(tables.poison.size());
         for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
         result.imageTableRanges = snapshot.tables.ranges;
@@ -2246,7 +2246,7 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, std::span<const BufferSubstitute> substitutes = {}, bool imageAddresses = true) {
+std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, std::span<const BufferSubstitute> substitutes = {}, bool imageAddresses = true, bool includeTables = true) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
@@ -2329,29 +2329,34 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     mix(snapshot.uniformFill.words);
     mix(snapshot.uniformFill.value);
     const auto& tables = snapshot.tables;
-    mix(tables.shader);
-    const auto mixTable = [&](const ImageTableColumnSnapshot& table) {
-        mix(table.base);
-        mix(table.size);
-        mix(table.records);
-        mix(table.keys);
-        mix(table.fault);
-        mix(table.outside ? 1u : 0u);
-        mix(table.nested ? 1u : 0u);
-        mix(table.pointerKeyed ? 1u : 0u);
-        mix(table.pointers.Hash());
-        mix(table.codes.Hash());
-        mix(table.words.Hash());
-        mix(table.readRanges.Hash());
-    };
-    mix(tables.tables.size());
-    for (const auto& table : tables.tables) mixTable(table);
-    mix(tables.nested.size());
-    for (const auto& table : tables.nested) mixTable(table);
-    mix(tables.ranges.size());
-    for (const auto& [base, size] : tables.ranges) {
-        mix(base);
-        mix(size);
+    if (includeTables) {
+        mix(tables.shader);
+        const auto mixTable = [&](const ImageTableColumnSnapshot& table) {
+            mix(table.base);
+            mix(table.size);
+            mix(table.records);
+            mix(table.keys);
+            mix(table.fault);
+            mix(table.outside ? 1u : 0u);
+            mix(table.nested ? 1u : 0u);
+            mix(table.pointerKeyed ? 1u : 0u);
+            mix(table.pointers.Hash());
+            mix(table.codes.Hash());
+            mix(table.words.Hash());
+            mix(table.readRanges.Hash());
+        };
+        mix(tables.tables.size());
+        for (const auto& table : tables.tables) mixTable(table);
+        mix(tables.nested.size());
+        for (const auto& table : tables.nested) mixTable(table);
+        mix(tables.ranges.size());
+        for (const auto& [base, size] : tables.ranges) {
+            mix(base);
+            mix(size);
+        }
+    } else {
+        mix(tables.tables.empty() ? 0u : 1u);
+        mix(tables.nested.empty() ? 0u : 1u);
     }
     for (const auto threads : partialThreads(request)) mix(threads);
     mix(request.layout.pushConstantOffsetBytes);
@@ -2801,7 +2806,7 @@ bool templatesKeepImageAddresses() {
 std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     const auto substitutes = bufferSubstitutesEnabled() && handle->artifact->substitutes != nullptr ? handle->artifact->substitutes->Slots() : std::vector<BufferSubstitute>{};
-    std::uint64_t key = snapshotHash(request, capture.snapshot, false, substitutes, templatesKeepImageAddresses());
+    std::uint64_t key = snapshotHash(request, capture.snapshot, false, substitutes, templatesKeepImageAddresses(), !request.target.directResources);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -2812,7 +2817,7 @@ std::uint64_t PreparedShaderInvocation::TemplateSnapshotKey(const ResourceCaptur
 std::uint64_t PreparedShaderInvocation::TemplateKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     const auto substitutes = bufferSubstitutesEnabled() && handle->artifact->substitutes != nullptr ? handle->artifact->substitutes->Slots() : std::vector<BufferSubstitute>{};
-    std::uint64_t key = snapshotHash(request, capture.snapshot, true, substitutes, templatesKeepImageAddresses());
+    std::uint64_t key = snapshotHash(request, capture.snapshot, true, substitutes, templatesKeepImageAddresses(), !request.target.directResources);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -2824,7 +2829,7 @@ std::shared_ptr<const ResultTemplate> PreparedShaderInvocation::BuildTemplate(co
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     const auto substitutes = bufferSubstitutesEnabled() && handle->artifact->substitutes != nullptr ? handle->artifact->substitutes->Slots() : std::vector<BufferSubstitute>{};
     MemoPatch patch;
-    auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot, false, &patch, &substitutes));
+    auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot, false, &patch, &substitutes, request.target.directResources));
     result->cacheHit = true;
     auto entry = std::make_shared<ResultTemplate>();
     entry->result = std::move(result);
@@ -2886,6 +2891,7 @@ const char* TemplateWordsDifference(const ResultTemplate& entry, const TemplateW
         const auto& right = full.bindings[index];
         if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
         if (left.role == DescriptorRole::GuestImages && !templatesKeepImageAddresses()) continue;
+        if (result.directHeap && (left.role == DescriptorRole::ImageTable || left.role == DescriptorRole::ImageStorageTable || left.role == DescriptorRole::SamplerTable || left.role == DescriptorRole::ImageTableMap)) continue;
         const auto refilled = std::ranges::find_if(words.bindings, [&](const auto& pair) { return pair.first == index; });
         const auto& leftWords = refilled != words.bindings.end() ? refilled->second : left.guestDescriptor;
         if (leftWords != right.guestDescriptor) return "binding words";
