@@ -2684,6 +2684,7 @@ public:
         copiedKnownCache.fill({});
         mappedKnownCache.fill({});
         cleanConsumeCache.fill({});
+        staticSetCache.fill({});
         tableImages.clear();
         lastTableLineage = 0;
         lastTableEntry = nullptr;
@@ -3296,8 +3297,15 @@ private:
                 continue;
             }
             const bool preferOwned = preferOwnedReads && index < infos.size() && !infos[index].Pointer();
+            static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
+            auto& pageState = MemoryCore::Get().Pages();
+            const bool checkQuiet = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes;
+            const bool quiet = checkQuiet ? pageState.QuietIn(address, bytes) : false;
+            const bool cpuDirty = checkQuiet && !quiet;
+            if (cpuDirty) totals.knownDirtyCopies++;
+            const int quietHint = checkQuiet ? (quiet ? 1 : 0) : -1;
             const auto copyReadOnly = [&] {
-                const auto copied = copyKnownBuffer(context, address, bytes, serial, completed);
+                const auto copied = copyKnownBuffer(context, address, bytes, serial, completed, quietHint);
                 if (copied == 0u) return false;
                 totals.knownCopied++;
                 noteKnownPath("copied", address, bytes);
@@ -3305,10 +3313,6 @@ private:
                 write(copied, bytes);
                 return true;
             };
-            static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
-            auto& pageState = MemoryCore::Get().Pages();
-            const bool cpuDirty = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes && !pageState.QuietIn(address, bytes);
-            if (cpuDirty) totals.knownDirtyCopies++;
             const bool pendingRead = knownPendingFromGuest() && bytes <= KnownCopyLimitBytes && gpuPending(address, bytes);
             if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
             const bool large = bytes >= LargeKnownBytes;
@@ -3705,29 +3709,30 @@ private:
         Downgrades::Note(stage.program.codeAddress, kind, index, text);
     }
 
-    std::optional<std::uint64_t> ringCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, bool skipPendingCheck = false) {
+    std::optional<std::uint64_t> ringCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, bool skipPendingCheck = false, bool skipOwnedCheck = false) {
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) return std::nullopt;
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false)) return std::nullopt;
-        if (!MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes) || (!skipPendingCheck && gpuPending(address, bytes))) return std::nullopt;
+        if ((!skipOwnedCheck && !MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes)) || (!skipPendingCheck && gpuPending(address, bytes))) return std::nullopt;
         return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
     }
 
-    std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
+    std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1) {
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
         static const bool overlays = std::getenv("APS5_RECODE_KNOWN_PENDING_OVERLAY") != nullptr || knownPendingFromGuest();
         const bool pending = gpuPending(address, bytes);
         const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (copiedKnownCache.size() - 1u);
         const auto currentShared = Events::Shared().Serial();
-        if (!pending) {
+        const bool isQuiet = !pending && (quietHint >= 0 ? (quietHint != 0) : MemoryCore::Get().Pages().QuietIn(address, bytes));
+        if (!pending && isQuiet) {
             auto& cached = copiedKnownCache[cacheSlot];
-            if (cached.serial == serial && cached.sharedStamp == currentShared && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u && MemoryCore::Get().Pages().QuietIn(address, bytes)) return cached.deviceAddress;
+            if (cached.serial == serial && cached.sharedStamp == currentShared && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u) return cached.deviceAddress;
         }
         const bool fromGuest = pending && knownPendingFromGuest();
         if ((!fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) || (pending && (!overlays || context.recorder == nullptr || ring == nullptr))) {
             totals.knownGpuWritten++;
             return 0u;
         }
-        const auto offset = pending ? ringCopyOverPending(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed, true);
+        const auto offset = pending ? ringCopyOverPending(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed, true, isQuiet);
         if (!offset.has_value()) {
             if (fromGuest) totals.knownPendingCopyRefused++;
             return 0u;
@@ -3740,7 +3745,7 @@ private:
                 return 0u;
             }
             totals.knownPendingOverlays++;
-        } else if (MemoryCore::Get().Pages().QuietIn(address, bytes)) {
+        } else if (isQuiet) {
             copiedKnownCache[cacheSlot] = {serial, currentShared, address, bytes, ringAddress + *offset};
         }
         return ringAddress + *offset;
@@ -3812,6 +3817,57 @@ private:
             const auto offset = static_cast<std::size_t>(dword) * sizeof(std::uint32_t);
             if (offset + sizeof(value) <= block.size()) std::memcpy(block.data() + offset, &value, sizeof(value));
         });
+    }
+
+    struct StaticSetEntry {
+        std::uint64_t serial = 0;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        std::uint32_t count = 0;
+        std::array<VkBuffer, 4> buffers{};
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+
+    bool tryReuseStaticSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSetLayout layout, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkDescriptorSet& outSet, StaticSetEntry*& outSlot, StaticSetEntry& outKey) {
+        outSlot = nullptr;
+        std::uint32_t count = 0;
+        std::array<VkBuffer, 4> buffers{};
+        for (const auto& binding : draw.layout.bindings) {
+            if (binding.set != set) continue;
+            if (count >= buffers.size()) return false;
+            VkBuffer buffer = VK_NULL_HANDLE;
+            switch (binding.source) {
+                case Bindings::Source::PageTable:
+                    if (pageTableHandle == VK_NULL_HANDLE) pageTableHandle = mirrorTableHandle();
+                    if (pageTableHandle == VK_NULL_HANDLE) return false;
+                    buffer = pageTableHandle;
+                    break;
+                case Bindings::Source::Fault:
+                    buffer = faultFor(context, serial, completed);
+                    break;
+                case Bindings::Source::TableMap: {
+                    const auto& mirror = stages[binding.stage].tableMap;
+                    if (mirror == nullptr) return false;
+                    buffer = mapBuffer(context, *mirror, serial, completed);
+                    break;
+                }
+                default: return false;
+            }
+            buffers[count++] = buffer;
+        }
+        if (count == 0u) return false;
+        std::uint64_t hash = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(layout));
+        for (std::uint32_t index = 0; index < count; ++index) {
+            hash ^= static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(buffers[index])) * 0x9e3779b97f4a7c15ull;
+            hash *= 0x100000001b3ull;
+        }
+        auto& slot = staticSetCache[(hash ^ (hash >> 16u)) & (staticSetCache.size() - 1u)];
+        if (slot.serial == serial && slot.layout == layout && slot.count == count && slot.buffers == buffers && slot.set != VK_NULL_HANDLE) {
+            outSet = slot.set;
+            return true;
+        }
+        outKey = {serial, layout, count, buffers, VK_NULL_HANDLE};
+        outSlot = &slot;
+        return false;
     }
 
     bool writeSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSet target, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, std::string& reason, bool clear = true, bool flush = true) {
@@ -5497,10 +5553,18 @@ private:
         const auto serial = recorder->OpenBatchSerial();
         const auto completed = recorder->CompletedThrough();
         VkBuffer pageTableHandle = VK_NULL_HANDLE;
-        const auto set = allocateSet(context, main, serial, completed);
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        StaticSetEntry* staticSlot = nullptr;
+        StaticSetEntry staticKey;
+        const bool reusedSet = tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, set, staticSlot, staticKey);
+        if (!reusedSet) set = allocateSet(context, main, serial, completed);
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
         const auto& push = stage.program.words.pushConstants;
-        const bool setWritten = writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
+        const bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
+        if (!reusedSet && setWritten && staticSlot != nullptr) {
+            staticKey.set = set;
+            *staticSlot = staticKey;
+        }
         if (setWritten) {
             if (!push.empty()) std::memcpy(block.data(), push.data(), push.size());
             servePushKnownBuffers(context, stage, block, serial, completed);
@@ -6321,9 +6385,23 @@ private:
         std::array<VkDescriptorSet, 2> descriptorSets{};
         VkBuffer pageTableHandle = VK_NULL_HANDLE;
         const std::uint32_t setCount = sets.split ? 2u : 1u;
+        bool anyWritten = false;
         for (std::uint32_t set = 0; set < setCount; ++set) {
-            descriptorSets[set] = allocateSet(context, set == 0u ? sets.main : sets.fragment, serial, completed);
-            if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, set == 0u, set + 1u == setCount)) return false;
+            const auto layout = set == 0u ? sets.main : sets.fragment;
+            StaticSetEntry* staticSlot = nullptr;
+            StaticSetEntry staticKey;
+            if (tryReuseStaticSet(context, draw, stages, set, layout, serial, completed, pageTableHandle, descriptorSets[set], staticSlot, staticKey)) continue;
+            descriptorSets[set] = allocateSet(context, layout, serial, completed);
+            if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, !anyWritten, false)) return false;
+            anyWritten = true;
+            if (staticSlot != nullptr) {
+                staticKey.set = descriptorSets[set];
+                *staticSlot = staticKey;
+            }
+        }
+        if (anyWritten && !writeSetWrites.empty()) {
+            const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
+            updateFn(context.device, static_cast<std::uint32_t>(writeSetWrites.size()), writeSetWrites.data(), 0u, nullptr);
         }
         split(3);
 
@@ -7710,6 +7788,7 @@ private:
     };
     std::array<CleanConsumeEntry, 2048> cleanConsumeCache{};
     std::array<MappedKnownEntry, 2048> mappedKnownCache{};
+    std::array<StaticSetEntry, 256> staticSetCache{};
     PFN_vkAllocateDescriptorSets allocateDescriptorSetsFn = nullptr;
     std::uint64_t cachedSetSerial = 0;
     std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> cachedSets;
