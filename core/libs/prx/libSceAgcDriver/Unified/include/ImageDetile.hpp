@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace AgcDriver::Graphics {
+class DeviceBuffer;
 class Recorder;
 class TextureDetiler;
 }
@@ -34,6 +35,13 @@ struct DetileCounts {
     std::uint64_t depthWriteBacks = 0;
     std::uint64_t depthWriteBackBytes = 0;
     std::uint64_t depthSeeds = 0;
+    std::uint64_t recordCalls = 0;
+    std::uint64_t serveNs = 0;
+    std::uint64_t uploadNs = 0;
+    std::uint64_t directNs = 0;
+    std::uint64_t throughBufNs = 0;
+    std::uint64_t scratchHits = 0;
+    std::uint64_t scratchMisses = 0;
 };
 
 class SurfaceDetiler {
@@ -68,11 +76,14 @@ private:
     void recordOne(Graphics::Recorder& recorder, VkCommandBuffer commands, SurfaceTable& table, Surface& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::uint64_t stamp, std::uint64_t imageStamp);
     bool recordThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer source, std::uint64_t base, std::uint32_t layers, std::string& reason);
     void writeBackThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers);
+    std::shared_ptr<Graphics::DeviceBuffer> acquireScratch(std::size_t bytes);
 
     const Graphics::Context context;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     std::uint64_t batch = 0;
     DetileCounts counts;
+    std::vector<std::shared_ptr<Graphics::DeviceBuffer>> scratchPool;
+    std::size_t scratchPoolBytes = 0;
 };
 
 }

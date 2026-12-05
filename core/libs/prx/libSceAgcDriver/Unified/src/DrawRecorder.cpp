@@ -2564,6 +2564,10 @@ public:
         std::fprintf(stderr, "[recode-hot-split] ms: unmapped %.1f, dirtyCheck %.1f, consumeIn %.1f, uploads %.1f; dispCopy %.1f, dispTable %.1f, storage %.1f, sampled %.1f\n", totals.hotSplit[0] / 1e6, totals.hotSplit[1] / 1e6, totals.hotSplit[2] / 1e6, totals.hotSplit[3] / 1e6, totals.hotSplit[4] / 1e6, totals.hotSplit[5] / 1e6, totals.hotSplit[6] / 1e6, totals.hotSplit[7] / 1e6);
         std::fprintf(stderr, "[recode-detail-split] ms: table(retire %.1f, changed %.1f, rebind %.1f, build %.1f); known(sets %.1f, serve %.1f, copy %.1f, args %.1f)\n", totals.tableSplit[0] / 1e6, totals.tableSplit[1] / 1e6, totals.tableSplit[2] / 1e6, totals.tableSplit[3] / 1e6, totals.knownSplit[0] / 1e6, totals.knownSplit[1] / 1e6, totals.knownSplit[2] / 1e6, totals.knownSplit[3] / 1e6);
         std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6);
+        if (surfaceDetiler != nullptr) {
+            const auto detile = surfaceDetiler->TakeCounts();
+            std::fprintf(stderr, "[recode-drain-split] calls %llu, surfaces %llu (%.1f MiB), disp %llu; ms: serve %.1f, upload %.1f, direct %.1f, throughBuf %.1f; scratch %llu hits / %llu misses\n", static_cast<unsigned long long>(detile.recordCalls), static_cast<unsigned long long>(detile.surfaces), static_cast<double>(detile.bytes) / 1048576.0, static_cast<unsigned long long>(detile.dispatches), static_cast<double>(detile.serveNs) / 1e6, static_cast<double>(detile.uploadNs) / 1e6, static_cast<double>(detile.directNs) / 1e6, static_cast<double>(detile.throughBufNs) / 1e6, static_cast<unsigned long long>(detile.scratchHits), static_cast<unsigned long long>(detile.scratchMisses));
+        }
         const auto pipelineCounts = takePipelineCounts();
         char text[768];
         const auto draws = totals.recorded + totals.refused;

@@ -10,6 +10,8 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include <cstdlib>
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <exception>
 #include <stdexcept>
 #include <vector>
@@ -48,11 +50,15 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         VulkanSurface* vulkan = nullptr;
         VkBuffer buffer = VK_NULL_HANDLE;
         std::uint64_t base = 0;
+        bool direct = false;
     };
+    counts.recordCalls++;
     const auto stamp = Events::Shared().Serial();
     const auto imageStamp = Events::GpuWrites().Serial();
+    const auto serveStart = std::chrono::steady_clock::now();
     std::vector<Served> served;
     served.reserve(surfaces.size());
+    std::size_t directCount = 0;
     for (const auto& surface : surfaces) {
         auto* vulkan = dynamic_cast<VulkanSurface*>(surface->device.get());
         if (vulkan == nullptr) {
@@ -67,11 +73,16 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
             refused("surface memory not resident");
             continue;
         }
-        served.push_back({&surface, vulkan, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), key.address - span.origin});
+        const auto& geometry = vulkan->Geometry();
+        const bool direct = !vulkan->Compressed() && !vulkan->Line() && !geometry.thick && geometry.imageDepth <= 1u;
+        if (direct) directCount++;
+        served.push_back({&surface, vulkan, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), key.address - span.origin, direct});
     }
+    counts.serveNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - serveStart).count());
     if (served.empty()) return;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     auto timing = Graphics::Recorder::NoTiming;
+    const auto uploadStart = std::chrono::steady_clock::now();
     try {
         const auto serial = recorder.OpenBatchSerial();
         if (serial != batch) {
@@ -88,21 +99,109 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         }
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     } catch (const std::exception& error) {
+        counts.uploadNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - uploadStart).count());
         recorder.EndGpuTiming(timing);
         counts.refused += served.size();
         refused(std::string("detile: ") + error.what());
         return;
     }
-    for (const auto& one : served) {
-        try {
-            recordOne(recorder, commands, table, **one.surface, *one.vulkan, one.buffer, one.base, stamp, imageStamp);
-            recorder.Keep(*one.surface);
-        } catch (const std::exception& error) {
-            counts.refused++;
-            refused(std::string("detile: ") + error.what());
+    counts.uploadNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - uploadStart).count());
+    if (directCount != 0u) {
+        const auto directStart = std::chrono::steady_clock::now();
+        std::vector<VkImageMemoryBarrier> preBarriers;
+        std::vector<VkImageMemoryBarrier> postBarriers;
+        preBarriers.reserve(directCount);
+        postBarriers.reserve(directCount);
+        for (const auto& one : served) {
+            if (!one.direct) continue;
+            VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            pre.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            pre.oldLayout = one.vulkan->Initialized() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            pre.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pre.image = one.vulkan->Image();
+            pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
+            preBarriers.push_back(pre);
+            VkImageMemoryBarrier post = pre;
+            post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            postBarriers.push_back(post);
         }
+        const auto barrierFn = context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+        barrierFn(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(preBarriers.size()), preBarriers.data());
+        for (const auto& one : served) {
+            if (!one.direct) continue;
+            try {
+                const auto& resource = one.vulkan->Resource();
+                const auto& geometry = one.vulkan->Geometry();
+                const auto elementBytes = Graphics::BytesPerElement(resource.format);
+                const auto layers = copyLayers(geometry);
+                Graphics::DetileWindow window;
+                window.pipeBankXor = resource.pipeBankXor;
+                for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
+                    const auto& mip = geometry.mips[level];
+                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                        if (!geometry.HasLayer(level, layer)) continue;
+                        detiler->DispatchImage(commands, resource.tileMode, elementBytes, one.buffer, one.base + geometry.GuestOffset(layer, mip), one.vulkan->StorageView(level, layer, elementBytes), mip, false, layer, window);
+                        counts.dispatches++;
+                    }
+                }
+                one.vulkan->SetInitialized();
+                table.MarkReady(**one.surface, stamp, imageStamp);
+                counts.surfaces++;
+                counts.bytes += (*one.surface)->key.bytes;
+                recorder.Keep(*one.surface);
+            } catch (const std::exception& error) {
+                counts.refused++;
+                refused(std::string("detile: ") + error.what());
+            }
+        }
+        barrierFn(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(postBarriers.size()), postBarriers.data());
+        counts.directNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - directStart).count());
+    }
+    if (directCount < served.size()) {
+        const auto bufStart = std::chrono::steady_clock::now();
+        for (const auto& one : served) {
+            if (one.direct) continue;
+            try {
+                recordOne(recorder, commands, table, **one.surface, *one.vulkan, one.buffer, one.base, stamp, imageStamp);
+                recorder.Keep(*one.surface);
+            } catch (const std::exception& error) {
+                counts.refused++;
+                refused(std::string("detile: ") + error.what());
+            }
+        }
+        counts.throughBufNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - bufStart).count());
     }
     recorder.EndGpuTiming(timing);
+}
+
+std::shared_ptr<Graphics::DeviceBuffer> SurfaceDetiler::acquireScratch(std::size_t bytes) {
+    std::shared_ptr<Graphics::DeviceBuffer> best;
+    for (const auto& entry : scratchPool) {
+        if (entry->Size() >= bytes && entry.use_count() == 1 && (best == nullptr || entry->Size() < best->Size())) best = entry;
+    }
+    if (best != nullptr) {
+        counts.scratchHits++;
+        return best;
+    }
+    counts.scratchMisses++;
+    const auto rounded = std::bit_ceil(std::max<std::size_t>(bytes, 65536u));
+    auto created = std::make_shared<Graphics::DeviceBuffer>(context, rounded, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (rounded <= 32u * 1024u * 1024u) {
+        scratchPool.push_back(created);
+        scratchPoolBytes += rounded;
+        while (scratchPool.size() > 32u || scratchPoolBytes > 128u * 1024u * 1024u) {
+            auto it = std::find_if(scratchPool.begin(), scratchPool.end(), [](const std::shared_ptr<Graphics::DeviceBuffer>& entry) { return entry.use_count() == 1; });
+            if (it == scratchPool.end()) break;
+            scratchPoolBytes -= (*it)->Size();
+            scratchPool.erase(it);
+        }
+    }
+    return created;
 }
 
 void SurfaceDetiler::recordOne(Graphics::Recorder& recorder, VkCommandBuffer commands, SurfaceTable& table, Surface& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::uint64_t stamp, std::uint64_t imageStamp) {
@@ -163,7 +262,7 @@ void SurfaceDetiler::writeBackThroughBuffer(Graphics::Recorder& recorder, VkComm
         }
     }
     if (regions.empty()) return;
-    auto scratch = std::make_shared<Graphics::DeviceBuffer>(context, static_cast<std::size_t>(layerBytes * layers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto scratch = acquireScratch(static_cast<std::size_t>(layerBytes * layers));
     imageBarrier(context, commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, scratch->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -206,7 +305,7 @@ bool SurfaceDetiler::recordThroughBuffer(Graphics::Recorder& recorder, VkCommand
             regions.push_back(region);
         }
     }
-    auto scratch = std::make_shared<Graphics::DeviceBuffer>(context, static_cast<std::size_t>(layerBytes * layers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    auto scratch = acquireScratch(static_cast<std::size_t>(layerBytes * layers));
     std::size_t index = 0;
     for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
         const auto& mip = geometry.mips[level];
@@ -378,7 +477,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     if (!depthPlanes(*record, planes, stagingBytes, reason)) return false;
     const auto commands = depthCommands(recorder);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
-    auto staging = std::make_shared<Graphics::DeviceBuffer>(context, static_cast<std::size_t>(stagingBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     try {
         for (const auto& plane : planes) {
@@ -432,7 +531,7 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
     if (!depthPlanes(*record, planes, stagingBytes, reason)) return false;
     const auto commands = depthCommands(recorder);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
-    auto staging = std::make_shared<Graphics::DeviceBuffer>(context, static_cast<std::size_t>(stagingBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
