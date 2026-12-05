@@ -45,7 +45,14 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> UnmappedPages(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<std::uint64_t> UnmappedPagesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::shared_ptr<Graphics::Buffer> MirrorTable() const;
+    struct AsyncReadBack {
+        std::uint32_t slot = ~std::uint32_t{0};
+        std::vector<PendingUpload> pieces;
+        std::size_t totalBytes = 0;
+    };
     std::vector<PendingUpload> ReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    std::optional<AsyncReadBack> SubmitReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    bool PollReadBack(AsyncReadBack& ticket, bool wait);
     [[nodiscard]] bool Pending() const;
     std::size_t Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
     void AdvanceFrame();
@@ -116,6 +123,17 @@ private:
     std::uint64_t stagingReused = 0;
     std::mutex readBackStagingMutex;
     std::vector<std::unique_ptr<Graphics::Buffer>> readBackStagingPool;
+    static constexpr std::size_t MaxAsyncReadBacks = 8;
+    struct AsyncReadBackSlot {
+        bool inUse = false;
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        std::unique_ptr<Graphics::Buffer> staging;
+    };
+    std::array<AsyncReadBackSlot, MaxAsyncReadBacks> asyncReadBackSlots{};
+    std::unique_ptr<Graphics::Buffer> acquireReadBackStaging(std::size_t total);
+    void releaseReadBackStaging(std::unique_ptr<Graphics::Buffer> buffer);
+    void ensureSettleFunctions(const Graphics::Context& c);
     VkFence settleFence = VK_NULL_HANDLE;
     bool settleFenceSignaled = false;
     PFN_vkAllocateCommandBuffers settleAllocateFn = nullptr;
@@ -127,6 +145,7 @@ private:
     PFN_vkResetFences settleResetFencesFn = nullptr;
     PFN_vkQueueSubmit settleQueueSubmitFn = nullptr;
     PFN_vkWaitForFences settleWaitForFencesFn = nullptr;
+    PFN_vkGetFenceStatus settleGetFenceStatusFn = nullptr;
     PFN_vkFreeCommandBuffers settleFreeCmdFn = nullptr;
     PFN_vkCmdCopyBuffer cmdCopyBufferFn = nullptr;
     std::vector<VkBufferCopy> copyRegionsScratch;

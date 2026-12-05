@@ -1145,10 +1145,7 @@ bool landsInCompletions() {
     return lands && Mirror::WritesEnabled() && ResidencyService::Get().ReadsOffGpuMutex();
 }
 
-void landInCompletion(const std::vector<KnownWrite>& writes) {
-    auto& landings = batchLandings();
-    auto& core = MemoryCore::Get();
-    const auto ahead = core.TakeLandAheadPages();
+std::vector<std::pair<std::uint64_t, std::uint64_t>> buildLandingRanges(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     ranges.reserve(writes.size() + ahead.size());
     for (const auto& written : writes) ranges.emplace_back(written.address, written.bytes);
@@ -1156,7 +1153,12 @@ void landInCompletion(const std::vector<KnownWrite>& writes) {
         if (!ranges.empty() && ranges.back().first + ranges.back().second == page) ranges.back().second += PageBytes;
         else ranges.emplace_back(page, PageBytes);
     }
-    const auto pieces = ResidencyService::Get().ReadBack(ranges);
+    return ranges;
+}
+
+void applyLandedPieces(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead, std::span<const PendingUpload> pieces) {
+    auto& landings = batchLandings();
+    auto& core = MemoryCore::Get();
     for (const auto& written : writes) {
         std::vector<std::byte> after(static_cast<std::size_t>(written.bytes));
         std::uint64_t covered = 0;
@@ -1183,6 +1185,17 @@ void landInCompletion(const std::vector<KnownWrite>& writes) {
         core.ApplyLandAhead(ahead, mirrorPieces);
     }
     landings.ran.fetch_add(1, std::memory_order_relaxed);
+}
+
+void landInCompletionWith(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    const auto pieces = ResidencyService::Get().ReadBack(ranges);
+    applyLandedPieces(writes, ahead, pieces);
+}
+
+void landInCompletion(const std::vector<KnownWrite>& writes) {
+    const auto ahead = MemoryCore::Get().TakeLandAheadPages();
+    const auto ranges = buildLandingRanges(writes, ahead);
+    landInCompletionWith(writes, ahead, ranges);
 }
 
 bool ownsImages() {
@@ -8855,16 +8868,56 @@ void hostCopyLoop() {
     StartHostCopySampler();
     auto& copies = hostCopies();
     std::deque<HostCopyItem> batch;
+    struct InFlightLanding {
+        ResidencyService::AsyncReadBack ticket;
+        std::vector<KnownWrite> writes;
+        std::vector<std::uint64_t> ahead;
+        std::size_t itemCount = 0;
+    };
+    std::deque<InFlightLanding> inFlight;
+    const auto drainInFlight = [&](bool waitAll, bool waitOne) {
+        while (!inFlight.empty()) {
+            const bool shouldWait = waitAll || waitOne;
+            if (!ResidencyService::Get().PollReadBack(inFlight.front().ticket, shouldWait)) break;
+            auto done = std::move(inFlight.front());
+            inFlight.pop_front();
+            try {
+                applyLandedPieces(done.writes, done.ahead, done.ticket.pieces);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+            }
+            if (done.itemCount > 1u) batchLandings().ran.fetch_add(done.itemCount - 1u, std::memory_order_relaxed);
+            batchLandings().pending.fetch_sub(done.itemCount, std::memory_order_acq_rel);
+            if (waitOne && !waitAll) break;
+        }
+    };
     static const bool coalesceWrites = std::getenv("APS5_RECODE_NO_COALESCE_LANDINGS") == nullptr;
+    static const bool asyncReadBack = std::getenv("APS5_RECODE_NO_ASYNC_READBACK") == nullptr;
     std::unique_lock lock(copies.mutex);
     for (;;) {
-        copies.wake.wait(lock, [&] { return !copies.queue.empty(); });
+        copies.wake.wait(lock, [&] { return !copies.queue.empty() || !inFlight.empty(); });
+        if (copies.queue.empty()) {
+            copies.running = true;
+            lock.unlock();
+            const auto started = std::chrono::steady_clock::now();
+            drainInFlight(true, false);
+            const auto finished = std::chrono::steady_clock::now();
+            const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
+            StageCosts::Note(StageCosts::Stage::HostCopy, spent);
+            lock.lock();
+            copies.busyNanoseconds += spent;
+            copies.running = !inFlight.empty();
+            if (copies.queue.empty() && inFlight.empty()) copies.drained.notify_all();
+            continue;
+        }
         batch.swap(copies.queue);
         copies.running = true;
         copies.deepest = std::max(copies.deepest, batch.size());
         lock.unlock();
         const auto started = std::chrono::steady_clock::now();
         const auto count = batch.size();
+        std::size_t retiredNow = 0;
+        drainInFlight(false, false);
         for (std::size_t i = 0; i < batch.size();) {
             if (batch[i].writes != nullptr) {
                 if (coalesceWrites) {
@@ -8877,12 +8930,42 @@ void hostCopyLoop() {
                         held->writes.clear();
                         ++j;
                     }
-                    try {
-                        landInCompletion(merged);
-                    } catch (const std::exception& error) {
-                        std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                    const auto groupCount = j - i;
+                    if (asyncReadBack && ResidencyService::Get().ReadsOffGpuMutex()) {
+                        if (inFlight.size() >= 6u) drainInFlight(false, true);
+                        auto ahead = MemoryCore::Get().TakeLandAheadPages();
+                        const auto ranges = buildLandingRanges(merged, ahead);
+                        if (auto ticket = ResidencyService::Get().SubmitReadBack(ranges)) {
+                            if (ticket->slot == ~std::uint32_t{0}) {
+                                try {
+                                    applyLandedPieces(merged, ahead, ticket->pieces);
+                                } catch (const std::exception& error) {
+                                    std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                                }
+                                if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
+                                retiredNow += groupCount;
+                            } else {
+                                inFlight.push_back({std::move(*ticket), std::move(merged), std::move(ahead), groupCount});
+                            }
+                        } else {
+                            drainInFlight(false, false);
+                            try {
+                                landInCompletionWith(merged, ahead, ranges);
+                            } catch (const std::exception& error) {
+                                std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                            }
+                            if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
+                            retiredNow += groupCount;
+                        }
+                    } else {
+                        try {
+                            landInCompletion(merged);
+                        } catch (const std::exception& error) {
+                            std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                        }
+                        if (groupCount > 1u) batchLandings().ran.fetch_add(groupCount - 1u, std::memory_order_relaxed);
+                        retiredNow += groupCount;
                     }
-                    if (j - i > 1u) batchLandings().ran.fetch_add(j - i - 1u, std::memory_order_relaxed);
                     i = j;
                 } else {
                     auto held = std::move(batch[i].writes);
@@ -8896,24 +8979,28 @@ void hostCopyLoop() {
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
                     }
+                    retiredNow += 1u;
                     ++i;
                 }
             } else {
+                drainInFlight(true, false);
                 try {
                     batch[i].action();
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
                 }
+                retiredNow += 1u;
                 ++i;
             }
         }
         batch.clear();
+        drainInFlight(false, false);
         const auto finished = std::chrono::steady_clock::now();
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
         StageCosts::Note(StageCosts::Stage::HostCopy, spent);
-        batchLandings().pending.fetch_sub(count, std::memory_order_acq_rel);
+        if (retiredNow != 0u) batchLandings().pending.fetch_sub(retiredNow, std::memory_order_acq_rel);
         lock.lock();
-        copies.running = false;
+        copies.running = !inFlight.empty();
         copies.landings += count;
         copies.busyNanoseconds += spent;
         if (finished - copies.reported >= std::chrono::seconds(10)) {
@@ -8923,7 +9010,7 @@ void hostCopyLoop() {
             copies.busyNanoseconds = 0;
             copies.deepest = 0;
         }
-        if (copies.queue.empty()) copies.drained.notify_all();
+        if (copies.queue.empty() && inFlight.empty()) copies.drained.notify_all();
     }
 }
 

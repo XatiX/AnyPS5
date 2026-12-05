@@ -123,6 +123,31 @@ void ResidencyService::Detach() {
         std::lock_guard poolLock(readBackStagingMutex);
         readBackStagingPool.clear();
     }
+    if (context.has_value()) {
+        auto cleanSlots = [&] {
+            for (auto& slot : asyncReadBackSlots) {
+                if (slot.inUse && slot.fence != VK_NULL_HANDLE && settleWaitForFencesFn != nullptr) {
+                    settleWaitForFencesFn(context->device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+                }
+                if (slot.commands != VK_NULL_HANDLE && settleFreeCmdFn != nullptr) {
+                    settleFreeCmdFn(context->device, context->settlePool, 1, &slot.commands);
+                }
+                if (slot.fence != VK_NULL_HANDLE && settleDestroyFenceFn != nullptr) {
+                    settleDestroyFenceFn(context->device, slot.fence, nullptr);
+                }
+                slot.inUse = false;
+                slot.fence = VK_NULL_HANDLE;
+                slot.commands = VK_NULL_HANDLE;
+                slot.staging.reset();
+            }
+        };
+        if (context->settleQueueMutex != nullptr) {
+            std::lock_guard queueLock(*context->settleQueueMutex);
+            cleanSlots();
+        } else {
+            cleanSlots();
+        }
+    }
     if (settleFence != VK_NULL_HANDLE && context.has_value() && settleDestroyFenceFn != nullptr) {
         if (context->settleQueueMutex != nullptr) {
             std::lock_guard queueLock(*context->settleQueueMutex);
@@ -144,6 +169,7 @@ void ResidencyService::Detach() {
     settleResetFencesFn = nullptr;
     settleQueueSubmitFn = nullptr;
     settleWaitForFencesFn = nullptr;
+    settleGetFenceStatusFn = nullptr;
     settleFreeCmdFn = nullptr;
     copyRegionsScratch.clear();
     takenUploadsScratch.clear();
@@ -354,6 +380,210 @@ std::shared_ptr<Graphics::Buffer> ResidencyService::MirrorTable() const {
     return mirrorTable;
 }
 
+std::unique_ptr<Graphics::Buffer> ResidencyService::acquireReadBackStaging(std::size_t total) {
+    static const bool poolEnabled = std::getenv("APS5_RECODE_NO_READBACK_POOL") == nullptr;
+    std::unique_ptr<Graphics::Buffer> staging;
+    if (poolEnabled) {
+        std::lock_guard poolLock(readBackStagingMutex);
+        std::size_t bestIndex = readBackStagingPool.size();
+        for (std::size_t i = 0; i < readBackStagingPool.size(); ++i) {
+            if (readBackStagingPool[i]->Size() >= total && (bestIndex == readBackStagingPool.size() || readBackStagingPool[i]->Size() < readBackStagingPool[bestIndex]->Size())) {
+                bestIndex = i;
+            }
+        }
+        if (bestIndex < readBackStagingPool.size()) {
+            staging = std::move(readBackStagingPool[bestIndex]);
+            readBackStagingPool[bestIndex] = std::move(readBackStagingPool.back());
+            readBackStagingPool.pop_back();
+        }
+    }
+    if (staging == nullptr) {
+        const auto allocBytes = poolEnabled ? std::bit_ceil(std::max<std::size_t>(total, std::size_t{65536})) : total;
+        staging = std::make_unique<Graphics::Buffer>(*context, allocBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+    return staging;
+}
+
+void ResidencyService::releaseReadBackStaging(std::unique_ptr<Graphics::Buffer> buffer) {
+    static const bool poolEnabled = std::getenv("APS5_RECODE_NO_READBACK_POOL") == nullptr;
+    if (poolEnabled && buffer != nullptr && buffer->Size() <= (std::size_t{16} << 20u) && attached.load(std::memory_order_acquire)) {
+        std::lock_guard poolLock(readBackStagingMutex);
+        if (readBackStagingPool.size() < 8u) readBackStagingPool.push_back(std::move(buffer));
+    }
+}
+
+void ResidencyService::ensureSettleFunctions(const Graphics::Context& c) {
+    if (settleAllocateFn != nullptr) return;
+    settleAllocateFn = c.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers");
+    settleBeginFn = c.Function<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
+    settleCopyFn = c.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    settleEndFn = c.Function<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
+    settleCreateFenceFn = c.Function<PFN_vkCreateFence>("vkCreateFence");
+    settleDestroyFenceFn = c.Function<PFN_vkDestroyFence>("vkDestroyFence");
+    settleResetFencesFn = c.Function<PFN_vkResetFences>("vkResetFences");
+    settleQueueSubmitFn = c.Function<PFN_vkQueueSubmit>("vkQueueSubmit");
+    settleWaitForFencesFn = c.Function<PFN_vkWaitForFences>("vkWaitForFences");
+    settleGetFenceStatusFn = c.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
+    settleFreeCmdFn = c.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers");
+}
+
+std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (!Attached() || ranges.empty() || !ReadsOffGpuMutex()) return std::nullopt;
+    std::unique_lock lock(mutex);
+    std::vector<PendingUpload> pieces;
+    std::size_t total = 0;
+    for (const auto& [address, bytes] : ranges) {
+        const auto end = address + bytes;
+        for (auto at = address; at < end;) {
+            const auto next = std::min(end, (at & ~(ChunkBytes - 1)) + ChunkBytes);
+            const auto span = ledger->Translate(at, next - at);
+            if (!span) {
+                readBackMissedBytes += next - at;
+            } else if (!pieces.empty() && pieces.back().handle == span->handle && pieces.back().offset + pieces.back().bytes.size() == span->offset && pieces.back().guest + pieces.back().bytes.size() == at) {
+                pieces.back().bytes.resize(pieces.back().bytes.size() + (next - at));
+                total += next - at;
+            } else {
+                pieces.push_back({span->handle, span->offset, at, std::vector<std::byte>(next - at)});
+                total += next - at;
+            }
+            at = next;
+        }
+    }
+    if (pieces.empty()) return AsyncReadBack{~std::uint32_t{0}, {}, 0};
+    lock.unlock();
+    auto staging = acquireReadBackStaging(total);
+    const auto& c = *context;
+    std::uint32_t slotIndex = MaxAsyncReadBacks;
+    bool ok = false;
+    {
+        std::lock_guard queueLock(*c.settleQueueMutex);
+        for (std::uint32_t i = 0; i < MaxAsyncReadBacks; ++i) {
+            if (!asyncReadBackSlots[i].inUse) {
+                slotIndex = i;
+                break;
+            }
+        }
+        if (slotIndex < MaxAsyncReadBacks) {
+            ensureSettleFunctions(c);
+            auto& slot = asyncReadBackSlots[slotIndex];
+            if (slot.fence == VK_NULL_HANDLE) {
+                const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                ok = settleCreateFenceFn(c.device, &fenceInfo, nullptr, &slot.fence) == VK_SUCCESS;
+                if (!ok) slot.fence = VK_NULL_HANDLE;
+            } else {
+                ok = settleResetFencesFn(c.device, 1, &slot.fence) == VK_SUCCESS;
+                if (!ok) {
+                    settleDestroyFenceFn(c.device, slot.fence, nullptr);
+                    slot.fence = VK_NULL_HANDLE;
+                }
+            }
+            if (ok) {
+                VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                allocate.commandPool = c.settlePool;
+                allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                allocate.commandBufferCount = 1;
+                ok = settleAllocateFn(c.device, &allocate, &slot.commands) == VK_SUCCESS;
+                if (!ok) slot.commands = VK_NULL_HANDLE;
+            }
+            if (ok) {
+                const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+                ok = settleBeginFn(slot.commands, &begin) == VK_SUCCESS;
+            }
+            if (ok) {
+                Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
+                std::size_t at = 0;
+                for (const auto& piece : pieces) {
+                    const VkBufferCopy region{piece.offset, at, piece.bytes.size()};
+                    settleCopyFn(slot.commands, bufferOf(piece.handle), staging->Handle(), 1, &region);
+                    at += piece.bytes.size();
+                }
+                Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+                ok = settleEndFn(slot.commands) == VK_SUCCESS;
+            }
+            if (ok) {
+                VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                submit.commandBufferCount = 1;
+                submit.pCommandBuffers = &slot.commands;
+                ok = [&] { std::shared_lock gate(GuestMemory::SubmitGate()); return settleQueueSubmitFn(c.settleQueue, 1, &submit, slot.fence); }() == VK_SUCCESS;
+            }
+            if (ok) {
+                slot.inUse = true;
+                slot.staging = std::move(staging);
+            } else {
+                if (slot.commands != VK_NULL_HANDLE) {
+                    settleFreeCmdFn(c.device, c.settlePool, 1, &slot.commands);
+                    slot.commands = VK_NULL_HANDLE;
+                }
+                if (slot.fence != VK_NULL_HANDLE) {
+                    settleDestroyFenceFn(c.device, slot.fence, nullptr);
+                    slot.fence = VK_NULL_HANDLE;
+                }
+            }
+        }
+    }
+    if (!ok) {
+        releaseReadBackStaging(std::move(staging));
+        if (slotIndex < MaxAsyncReadBacks) {
+            std::lock_guard guard(mutex);
+            ++readBackFailures;
+        }
+        return std::nullopt;
+    }
+    return AsyncReadBack{slotIndex, std::move(pieces), total};
+}
+
+bool ResidencyService::PollReadBack(AsyncReadBack& ticket, bool wait) {
+    if (ticket.slot >= MaxAsyncReadBacks || !Attached()) return true;
+    const auto& c = *context;
+    std::unique_ptr<Graphics::Buffer> staging;
+    {
+        std::lock_guard queueLock(*c.settleQueueMutex);
+        auto& slot = asyncReadBackSlots[ticket.slot];
+        if (!slot.inUse) {
+            ticket.slot = ~std::uint32_t{0};
+            return true;
+        }
+        const VkResult status = wait
+            ? settleWaitForFencesFn(c.device, 1, &slot.fence, VK_TRUE, UINT64_MAX)
+            : settleGetFenceStatusFn(c.device, slot.fence);
+        if (!wait && status == VK_NOT_READY) return false;
+        if (slot.commands != VK_NULL_HANDLE) {
+            settleFreeCmdFn(c.device, c.settlePool, 1, &slot.commands);
+            slot.commands = VK_NULL_HANDLE;
+        }
+        staging = std::move(slot.staging);
+        slot.inUse = false;
+        if (status != VK_SUCCESS) {
+            if (slot.fence != VK_NULL_HANDLE) {
+                settleDestroyFenceFn(c.device, slot.fence, nullptr);
+                slot.fence = VK_NULL_HANDLE;
+            }
+            releaseReadBackStaging(std::move(staging));
+            ticket.pieces.clear();
+            ticket.slot = ~std::uint32_t{0};
+            std::lock_guard guard(mutex);
+            ++readBackFailures;
+            return true;
+        }
+    }
+    staging->Invalidate();
+    const auto bytes = staging->Bytes();
+    std::size_t at = 0;
+    for (auto& piece : ticket.pieces) {
+        std::memcpy(piece.bytes.data(), bytes.data() + at, piece.bytes.size());
+        at += piece.bytes.size();
+    }
+    releaseReadBackStaging(std::move(staging));
+    {
+        std::lock_guard guard(mutex);
+        ++settleReadBacks;
+        ++readBacks;
+        readBackBytes += ticket.totalBytes;
+    }
+    ticket.slot = ~std::uint32_t{0};
+    return true;
+}
+
 std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     std::vector<PendingUpload> pieces;
     if (!Attached() || ranges.empty()) return pieces;
@@ -380,26 +610,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
     static const bool stagingLocked = std::getenv("APS5_RECODE_READBACK_STAGING_LOCKED") != nullptr;
     if (!stagingLocked && ReadsOffGpuMutex()) {
         lock.unlock();
-        static const bool poolEnabled = std::getenv("APS5_RECODE_NO_READBACK_POOL") == nullptr;
-        std::unique_ptr<Graphics::Buffer> staging;
-        if (poolEnabled) {
-            std::lock_guard poolLock(readBackStagingMutex);
-            std::size_t bestIndex = readBackStagingPool.size();
-            for (std::size_t i = 0; i < readBackStagingPool.size(); ++i) {
-                if (readBackStagingPool[i]->Size() >= total && (bestIndex == readBackStagingPool.size() || readBackStagingPool[i]->Size() < readBackStagingPool[bestIndex]->Size())) {
-                    bestIndex = i;
-                }
-            }
-            if (bestIndex < readBackStagingPool.size()) {
-                staging = std::move(readBackStagingPool[bestIndex]);
-                readBackStagingPool[bestIndex] = std::move(readBackStagingPool.back());
-                readBackStagingPool.pop_back();
-            }
-        }
-        if (staging == nullptr) {
-            const auto allocBytes = poolEnabled ? std::bit_ceil(std::max<std::size_t>(total, std::size_t{65536})) : total;
-            staging = std::make_unique<Graphics::Buffer>(*context, allocBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        }
+        auto staging = acquireReadBackStaging(total);
         bool read = readOnSettleQueue(pieces, staging->Handle());
         if (read) {
             staging->Invalidate();
@@ -410,11 +621,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
                 at += piece.bytes.size();
             }
         }
-        if (poolEnabled && staging->Size() <= (std::size_t{16} << 20u) && attached.load(std::memory_order_acquire)) {
-            std::lock_guard poolLock(readBackStagingMutex);
-            if (readBackStagingPool.size() < 4u) readBackStagingPool.push_back(std::move(staging));
-        }
-        staging.reset();
+        releaseReadBackStaging(std::move(staging));
         lock.lock();
         if (!read) {
             ++readBackFailures;
@@ -467,18 +674,7 @@ bool ResidencyService::ReadsOffGpuMutex() const {
 bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging) {
     const auto& c = *context;
     std::lock_guard queueLock(*c.settleQueueMutex);
-    if (settleAllocateFn == nullptr) {
-        settleAllocateFn = c.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers");
-        settleBeginFn = c.Function<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
-        settleCopyFn = c.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
-        settleEndFn = c.Function<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
-        settleCreateFenceFn = c.Function<PFN_vkCreateFence>("vkCreateFence");
-        settleDestroyFenceFn = c.Function<PFN_vkDestroyFence>("vkDestroyFence");
-        settleResetFencesFn = c.Function<PFN_vkResetFences>("vkResetFences");
-        settleQueueSubmitFn = c.Function<PFN_vkQueueSubmit>("vkQueueSubmit");
-        settleWaitForFencesFn = c.Function<PFN_vkWaitForFences>("vkWaitForFences");
-        settleFreeCmdFn = c.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers");
-    }
+    ensureSettleFunctions(c);
     VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     allocate.commandPool = c.settlePool;
     allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
