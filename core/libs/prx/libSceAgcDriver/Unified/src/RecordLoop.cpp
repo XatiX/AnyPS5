@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -477,6 +478,49 @@ WaitHistory& waitHistory() {
     return history;
 }
 
+class ItemReaper {
+public:
+    ItemReaper() {
+        std::thread([this] { run(); }).detach();
+    }
+
+    void RetireBatch(std::vector<Item>& batch) {
+        if (batch.empty()) return;
+        {
+            std::lock_guard lock(mutex);
+            if (pending.empty()) {
+                pending.swap(batch);
+            } else {
+                pending.insert(pending.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+                batch.clear();
+            }
+        }
+        wake.notify_one();
+    }
+
+private:
+    void run() {
+        std::vector<Item> local;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [&] { return !pending.empty(); });
+                local.swap(pending);
+            }
+            local.clear();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::vector<Item> pending;
+};
+
+ItemReaper& itemReaper() {
+    static auto* reaper = new ItemReaper();
+    return *reaper;
+}
+
 class Runner {
 public:
     explicit Runner(std::uint32_t queue) : queue(queue) {}
@@ -547,10 +591,17 @@ public:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
         }
         finish(item);
+        retireItem(std::move(item));
     }
 
     [[nodiscard]] bool Parked() const {
         return parked.has_value();
+    }
+
+    [[nodiscard]] bool AwaitsOwnWork() const {
+        if (!parked) return false;
+        if (parkedForPipeline || parked->operation.kind == OpKind::RenderingWait) return true;
+        return LabelsPending(parked->operation.address, static_cast<std::size_t>(parked->operation.size));
     }
 
     [[nodiscard]] std::uint32_t Queue() const {
@@ -617,6 +668,7 @@ public:
         parked.reset();
         stage("finishing an operation");
         finish(item);
+        retireItem(std::move(item));
         return true;
     }
 
@@ -636,12 +688,21 @@ public:
     }
 
     void Idle() {
+        if (!retiredItems.empty()) itemReaper().RetireBatch(retiredItems);
         stage("reaping while idle");
         settleIdle();
         stage("waiting for operations");
     }
 
 private:
+    std::vector<Item> retiredItems;
+
+    void retireItem(Item&& item) {
+        if (item.resolved == nullptr && item.submission == nullptr && item.words.empty() && item.guards.empty() && item.payload.empty()) return;
+        retiredItems.push_back(std::move(item));
+        if (retiredItems.size() >= 64u) itemReaper().RetireBatch(retiredItems);
+    }
+
     void finish(const Item& item) {
         auto& progress = *busy;
         progress.busySince.store(0, std::memory_order_release);
@@ -941,6 +1002,19 @@ private:
     }
 
     void draw(VulkanDevice& device, const Item& item) {
+        if (item.colorMetadataPass) {
+            stage("GPU mutex wait");
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+            stage("recording a metadata pass");
+            std::string reason;
+            if (Record::RecordColorMetadataPass(device.graphicsContext(), *item.colorMetadataPass, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
+            else {
+                Record::RefuseUnrecorded("metadata pass", 0, reason);
+                totals().refused.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
         if (item.resolved == nullptr || !item.parameters) {
             Record::RefuseUnrecorded("draw", codeOf(item), item.resolved == nullptr ? "" : "draw parameters not decoded");
             totals().refused.fetch_add(1, std::memory_order_relaxed);
@@ -1534,13 +1608,20 @@ void runSharedThread() {
         const auto wakeSeen = WakeSerial();
         bool ran = false;
         bool anyParked = false;
+        bool allParked = !held.empty();
+        bool anyAwaitsOwn = false;
         for (auto* runner : held) {
-            if (!runner->Parked()) continue;
+            if (!runner->Parked()) {
+                allParked = false;
+                continue;
+            }
             if (runner->Resume()) {
                 shared.resumes.fetch_add(1, std::memory_order_relaxed);
                 ran = true;
+                allParked = false;
             } else {
                 anyParked = true;
+                if (runner->AwaitsOwnWork()) anyAwaitsOwn = true;
             }
         }
         Runner* chosen = nullptr;
@@ -1591,7 +1672,7 @@ void runSharedThread() {
             std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()));
         }
         if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
-            if (ran || !anyParked || chosen != nullptr) {
+            if (ran || !allParked || anyAwaitsOwn || chosen != nullptr) {
                 stalledSince.reset();
                 if (std::exchange(stallReported, false)) hook(false);
             } else if (!stalledSince) {

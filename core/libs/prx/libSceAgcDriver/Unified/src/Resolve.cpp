@@ -626,6 +626,18 @@ public:
             }
             return;
         }
+        if (operation.resolved) {
+            if (const auto metadata = Graphics::DecodeColorMetadataPass(state.Live())) {
+                drainQueue(operation.queue);
+                if (Loop::OwnsLoop()) {
+                    auto item = loopItem(operation, nullptr, state);
+                    item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
+                    Loop::QueueFor(operation.queue).Push(std::move(item));
+                    notePushed(operation);
+                    return;
+                }
+            }
+        }
         if (operation.resolved && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
             if (hasPendingWriters(operation.queue)) {
                 drainQueue(operation.queue);

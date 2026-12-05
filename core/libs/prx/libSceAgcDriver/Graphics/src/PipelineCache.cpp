@@ -404,7 +404,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         settle(fileUnchanged ? *settledFile : disk.header);
         return;
     }
+#ifdef _WIN32
     if (mapped == nullptr && size >= 36u) {
+#else
+    if (size >= 36u) {
+#endif
         std::vector<std::byte> vkData(file.begin() + sizeof(FileHeader), file.begin() + sizeof(FileHeader) + size);
         if (StripNvidiaPipelineCacheDict(vkData)) {
             size = vkData.size();

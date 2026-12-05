@@ -19,6 +19,10 @@ namespace AgcDriver::DriverDetail {
 struct Submission;
 }
 
+namespace AgcDriver::Graphics {
+struct ColorMetadataPass;
+}
+
 namespace AgcDriver::Unified::Resolve {
 struct ResolvedDraw;
 }
@@ -35,6 +39,7 @@ struct Item {
     std::vector<OperationGuard> guards;
     std::uint32_t sampleDumpBlocks = 0;
     std::vector<std::byte> payload;
+    std::shared_ptr<const Graphics::ColorMetadataPass> colorMetadataPass;
 };
 
 struct QueueCounts {
