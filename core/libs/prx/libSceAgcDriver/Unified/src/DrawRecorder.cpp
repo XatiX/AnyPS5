@@ -3918,6 +3918,18 @@ private:
         });
     }
 
+    static bool indirectPassContinueEnabled() {
+        static const bool enabled = std::getenv("APS5_RECODE_NO_INDIRECT_PASS_CONTINUE") == nullptr;
+        return enabled;
+    }
+
+    bool willProbeDrawArguments(const Pm4::DrawParameters::IndirectDraw& args, std::uint64_t codeAddress) const {
+        if (!Downgrades::Active() || args.count == 0u || args.recordBytes > 24u) return false;
+        const auto found = argumentProbes.find(codeAddress);
+        const auto seen = (found != argumentProbes.end() ? found->second : 0u) + 1u;
+        return argumentCensusOn() || seen <= 2u || seen % 200u == 0u;
+    }
+
     void probeDrawArguments(const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Pm4::DrawParameters::IndirectDraw& args, bool indexed, const char* source, VkBuffer arguments, VkDeviceSize offset, const std::optional<DrawInput>& count, std::uint64_t codeAddress, VkBuffer original = VK_NULL_HANDLE, VkDeviceSize originalOffset = 0) {
         constexpr std::uint32_t Slots = 1024;
         constexpr VkDeviceSize SlotBytes = 64;
@@ -7186,7 +7198,9 @@ private:
                 else recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
                 argumentBuffer = argumentInput->buffer;
                 argumentOffset = argumentInput->offset;
-                const auto mirrored = !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args) ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
+                static const bool guardGpuCounts = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD") != nullptr;
+                const bool needsGpuCheck = (rewritten || minOneInstance() || guardGpuCounts) && !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+                const auto mirrored = needsGpuCheck ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
                 const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentBuffer) && mirrored->offset == argumentOffset ? mirrored->address : 0u;
                 if ((rewritten || sourceDevice != 0u) && bytes != 0u) {
                     const auto placed = space->Allocate(bytes, serial, completed);
@@ -7301,6 +7315,11 @@ private:
             else if (use.write) passWrites.push_back(range);
             else passReads.push_back(range);
         }
+        if (parameters.indirect.has_value()) {
+            const auto argBytes = parameters.indirect->RangeBytes();
+            if (parameters.indirect->arguments != 0u && argBytes != 0u) passReads.emplace_back(parameters.indirect->arguments, parameters.indirect->arguments + argBytes);
+            if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u) passReads.emplace_back(parameters.indirect->countAddress, parameters.indirect->countAddress + sizeof(std::uint32_t));
+        }
         if (!passWrites.empty()) RouteMemory::NoteGpuWrites(passWrites);
         auto& attachments = attachmentsScratch;
         attachments.clear();
@@ -7312,7 +7331,10 @@ private:
         const bool feedback = recorder->RenderPassOpen() && overlaps(passReads, passTargets);
         if (feedback) totals.passFeedback++;
         const bool snapshotArguments = parameters.indirect && ring != nullptr && argumentBuffer == ring->Handle() && !argumentPatch.has_value() && !meshArgumentPatch.has_value();
-        const bool forced = !mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value();
+        const bool needsIndirectProbe = parameters.indirect && !snapshotArguments && !meshIndirect && willProbeDrawArguments(*parameters.indirect, stages.empty() ? 0u : stages.back().program.codeAddress);
+        const bool forced = indirectPassContinueEnabled()
+            ? (!mergesPasses() || !draw.complete || feedback || storesImages || argumentPatch.has_value() || meshArgumentPatch.has_value() || needsIndirectProbe)
+            : (!mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value());
         const bool fenced = state.depth.has_value();
         split(6);
         if (hangMarking()) {
@@ -7347,6 +7369,9 @@ private:
         }
         const auto* maskedState = masked.has_value() ? &*masked : nullptr;
         if (start.continued) {
+            if (parameters.indirect && !snapshotArguments && !meshIndirect && Downgrades::Active() && parameters.indirect->count != 0u && parameters.indirect->recordBytes <= 24u) {
+                ++argumentProbes[stages.empty() ? 0u : stages.back().program.codeAddress];
+            }
             pipeline->Continue(recording, state, maskedState);
         } else {
             if (argumentPatch) {
