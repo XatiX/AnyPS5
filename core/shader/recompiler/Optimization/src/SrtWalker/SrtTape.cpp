@@ -212,9 +212,37 @@ private:
                 node.source = value;
                 if (IrValue* low = handle->Argument(0); low != nullptr) {
                     low = low->Resolve();
+                    std::uint32_t offset = 0;
+                    std::uint32_t mask = ~std::uint32_t{0};
+                    if (!low->HasImmediate() && low->Opcode() == IrOpcode::BitwiseAnd32 && low->ArgumentCount() >= 2 && low->Argument(0) != nullptr && low->Argument(1) != nullptr) {
+                        IrValue* lhs = low->Argument(0)->Resolve();
+                        IrValue* rhs = low->Argument(1)->Resolve();
+                        if (rhs->HasImmediate() && rhs->Type() == IrType::U32 && (rhs->ImmediateU32() & ~std::uint32_t{3}) == ~std::uint32_t{3}) {
+                            mask = rhs->ImmediateU32();
+                            low = lhs;
+                        } else if (lhs->HasImmediate() && lhs->Type() == IrType::U32 && (lhs->ImmediateU32() & ~std::uint32_t{3}) == ~std::uint32_t{3}) {
+                            mask = lhs->ImmediateU32();
+                            low = rhs;
+                        }
+                    }
+                    if (!low->HasImmediate() && low->Opcode() == IrOpcode::IAdd32 && low->ArgumentCount() >= 2 && low->Argument(0) != nullptr && low->Argument(1) != nullptr) {
+                        IrValue* lhs = low->Argument(0)->Resolve();
+                        IrValue* rhs = low->Argument(1)->Resolve();
+                        if (rhs->HasImmediate() && rhs->Type() == IrType::U32 && rhs->ImmediateU32() <= 0x10000u) {
+                            offset = rhs->ImmediateU32();
+                            low = lhs;
+                        } else if (lhs->HasImmediate() && lhs->Type() == IrType::U32 && lhs->ImmediateU32() <= 0x10000u) {
+                            offset = lhs->ImmediateU32();
+                            low = rhs;
+                        }
+                    }
                     if (!low->HasImmediate() && low->Opcode() == IrOpcode::GetUserData && low->ArgumentCount() >= 1 && low->Argument(0) != nullptr) {
                         const auto reg = RegIndex(static_cast<ScalarReg>(low->Argument(0)->Register().index));
-                        if (reg >= plan.userDataBase && reg - plan.userDataBase < SrtUserDataUse::TrackedWords) node.baseWord = static_cast<std::int32_t>(reg - plan.userDataBase);
+                        if (reg >= plan.userDataBase && reg - plan.userDataBase < SrtUserDataUse::TrackedWords) {
+                            node.baseWord = static_cast<std::int32_t>(reg - plan.userDataBase);
+                            node.baseOffset = offset;
+                            node.baseMask = mask;
+                        }
                     }
                 }
                 const auto immediate = static_cast<std::int64_t>(static_cast<std::int32_t>(memory.offset));
@@ -391,10 +419,14 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
     const bool addressCone = node.op == Op::Read || node.op == Op::ReadConstBuffer;
     for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
         if (index == 0 && node.baseWord >= 0 && frame.runtime.userDataUse != nullptr && static_cast<std::size_t>(node.baseWord) < frame.runtime.userData.size()) {
-            origin = node.baseWord;
-            operand[0] = frame.runtime.userData[static_cast<std::size_t>(origin)];
-            frame.runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
-            continue;
+            const std::uint32_t ud = frame.runtime.userData[static_cast<std::size_t>(node.baseWord)];
+            const std::uint64_t sum = static_cast<std::uint64_t>(ud) + node.baseOffset;
+            if (sum <= 0xffffffffull) {
+                origin = node.baseWord;
+                operand[0] = static_cast<std::uint32_t>(sum) & node.baseMask;
+                frame.runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
+                continue;
+            }
         }
         const bool nestedAddress = addressCone || (node.op == Op::Select && index == 0u);
         if (nestedAddress) ++frame.addressDepth;

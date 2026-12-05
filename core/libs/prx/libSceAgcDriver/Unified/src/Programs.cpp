@@ -773,7 +773,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             const auto wordIndex = static_cast<std::uint32_t>(span.baseWord);
             if (wordIndex >= request.context.userData.size()) return std::nullopt;
             const std::uint32_t newVal = request.context.userData[wordIndex];
-            if (newVal == 0u || (newVal & 3u) != (span.baseValue & 3u)) return std::nullopt;
+            if (newVal == 0u || newVal > 0xfffe0000u || (newVal & 3u) != (span.baseValue & 3u)) return std::nullopt;
             if (newVal == span.baseValue) return span.address;
             relocated = true;
             return span.address - static_cast<std::uint64_t>(span.baseValue & ~std::uint32_t{3}) + static_cast<std::uint64_t>(newVal & ~std::uint32_t{3});
@@ -1004,7 +1004,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                         drop(reads[i + 1].second);
                     }
                     const auto origin = reads[i].second;
-                    if (origin >= 0 && ((reads[i].first & 3u) != 0u || !covered(reads[i].first) || static_cast<std::uint32_t>(origin) >= usedUserData || request.context.userData[static_cast<std::uint32_t>(origin)] == 0u)) {
+                    if (origin >= 0 && ((reads[i].first & 3u) != 0u || !covered(reads[i].first) || static_cast<std::uint32_t>(origin) >= usedUserData || request.context.userData[static_cast<std::uint32_t>(origin)] == 0u || request.context.userData[static_cast<std::uint32_t>(origin)] > 0xfffe0000u)) {
                         drop(origin);
                     }
                 }

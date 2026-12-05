@@ -208,12 +208,40 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
     std::uint64_t offset = 0;
     std::int32_t origin = -1;
     const auto baseWord = [&] {
-        const TNode source = handle.Argument(0);
-        if (_runtime.userDataUse == nullptr || source.HasImmediate() || source.Opcode() != IrOpcode::GetUserData) return Arg(handle, 0, low);
+        if (_runtime.userDataUse == nullptr) return Arg(handle, 0, low);
+        TNode source = handle.Argument(0);
+        std::uint32_t offset = 0;
+        std::uint32_t mask = ~std::uint32_t{0};
+        if (!source.HasImmediate() && source.Opcode() == IrOpcode::BitwiseAnd32 && source.ArgumentCount() >= 2) {
+            const TNode lhs = source.Argument(0);
+            const TNode rhs = source.Argument(1);
+            if (rhs.HasImmediate() && rhs.Type() == IrType::U32 && (static_cast<std::uint32_t>(rhs.ImmediateBits()) & ~std::uint32_t{3}) == ~std::uint32_t{3}) {
+                mask = static_cast<std::uint32_t>(rhs.ImmediateBits());
+                source = lhs;
+            } else if (lhs.HasImmediate() && lhs.Type() == IrType::U32 && (static_cast<std::uint32_t>(lhs.ImmediateBits()) & ~std::uint32_t{3}) == ~std::uint32_t{3}) {
+                mask = static_cast<std::uint32_t>(lhs.ImmediateBits());
+                source = rhs;
+            }
+        }
+        if (!source.HasImmediate() && source.Opcode() == IrOpcode::IAdd32 && source.ArgumentCount() >= 2) {
+            const TNode lhs = source.Argument(0);
+            const TNode rhs = source.Argument(1);
+            if (rhs.HasImmediate() && rhs.Type() == IrType::U32 && static_cast<std::uint32_t>(rhs.ImmediateBits()) <= 0x10000u) {
+                offset = static_cast<std::uint32_t>(rhs.ImmediateBits());
+                source = lhs;
+            } else if (lhs.HasImmediate() && lhs.Type() == IrType::U32 && static_cast<std::uint32_t>(lhs.ImmediateBits()) <= 0x10000u) {
+                offset = static_cast<std::uint32_t>(lhs.ImmediateBits());
+                source = rhs;
+            }
+        }
+        if (source.HasImmediate() || source.Opcode() != IrOpcode::GetUserData) return Arg(handle, 0, low);
         const auto reg = RegIndex(static_cast<ScalarReg>(source.Argument(0).RegisterIndex()));
         if (reg < _program.userDataBase || reg - _program.userDataBase >= _runtime.userData.size() || reg - _program.userDataBase >= SrtUserDataUse::TrackedWords) return Arg(handle, 0, low);
+        const std::uint32_t ud = _runtime.userData[reg - _program.userDataBase];
+        const std::uint64_t sum = static_cast<std::uint64_t>(ud) + offset;
+        if (sum > 0xffffffffull) return Arg(handle, 0, low);
         origin = static_cast<std::int32_t>(reg - _program.userDataBase);
-        low = _runtime.userData[reg - _program.userDataBase];
+        low = static_cast<std::uint32_t>(sum) & mask;
         _runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
         return true;
     };

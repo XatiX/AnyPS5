@@ -14,7 +14,7 @@
 namespace AgcDriver::Unified::Tables {
 
 inline constexpr std::size_t ResolutionKeyEntries = 64;
-inline constexpr std::size_t ResolutionBytes = std::size_t{1536} << 20u;
+inline constexpr std::size_t ResolutionBytes = std::size_t{768} << 20u;
 
 struct ResolutionCounts {
     std::uint64_t hits = 0;
