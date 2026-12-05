@@ -2576,6 +2576,28 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             const auto code = after.codes[key];
             if ((code & Abi::PoisonFlag) == 0u && code < firstKey.size() && firstKey[code] == ~0u) firstKey[code] = key;
         }
+        const auto patchPoison = [&](std::uint32_t code, std::uint32_t offset, bool hadNoRecord, const DescriptorValue& descWords, PoisonReason poisonReason) {
+            if (!hadNoRecord) {
+                const auto current = out->map.at(offset + Abi::ImageRecordElement);
+                if (usesCounted && current < elementUses.size() && elementUses[current] > 0u) elementUses[current]--;
+            }
+            std::uint32_t poisonIndex = static_cast<std::uint32_t>(out->poison.size());
+            for (std::uint32_t idx = 0; idx < out->poison.size(); ++idx) {
+                const auto& record = out->poison[idx];
+                if (record.resource == resource && record.reason == poisonReason && record.words == descWords.dwords && record.dwordCount == descWords.dwordCount) {
+                    poisonIndex = idx;
+                    break;
+                }
+            }
+            if (poisonIndex == out->poison.size()) {
+                out->poison.push_back({descWords.dwords, descWords.dwordCount, resource, poisonReason});
+                out->map[Abi::HeaderPoisonCount] = static_cast<std::uint32_t>(out->poison.size());
+            }
+            const auto poisonCode = Abi::PoisonCode(poisonIndex);
+            for (std::uint32_t key = 0; key < after.keys; key++) {
+                if (after.codes[key] == code) out->map[mapStart + key] = poisonCode;
+            }
+        };
         for (std::uint32_t code = 0; code < after.words.size(); code++) {
             if (before.words[code] == after.words[code] || firstKey[code] == ~0u) continue;
             const auto offset = out->map.at(mapStart + firstKey[code]);
@@ -2601,13 +2623,17 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             }
             const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
             if ((decoded & DecodeFailed) != 0u) {
-                refusal = "new value poisoned";
-                return nullptr;
+                patchPoison(code, offset, hadNoRecord, words, static_cast<PoisonReason>(decoded & ~DecodeFailed));
+                continue;
             }
             const auto& mode = modes.at(decoded);
-            if (mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray || (requiresPointSampler(mode) && reducingSampler[resource])) {
-                refusal = "new value poisoned";
-                return nullptr;
+            if (mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray) {
+                patchPoison(code, offset, hadNoRecord, words, PoisonReason::Multisampled);
+                continue;
+            }
+            if (requiresPointSampler(mode) && reducingSampler[resource]) {
+                patchPoison(code, offset, hadNoRecord, words, PoisonReason::Reduction);
+                continue;
             }
             auto element = words.dwords;
             if (image.packed && image.resourceClass == ImageResourceClass::Storage) {
