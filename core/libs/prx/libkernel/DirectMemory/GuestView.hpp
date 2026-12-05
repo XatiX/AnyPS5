@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -34,6 +35,7 @@ public:
     void MarkUsed(std::uintptr_t guest, std::size_t bytes);
     bool Mapped(std::uintptr_t guest, std::size_t bytes) const;
     bool DirectMapped(std::uint64_t physical, std::size_t bytes) const;
+    std::uint64_t Generation() const { return generation.load(std::memory_order_acquire); }
     void Discard(std::uintptr_t guest, std::size_t bytes);
     void MapDirect(HANDLE section, std::uint64_t physical, std::size_t bytes);
     void UnmapDirect(HANDLE section, std::uint64_t physical, std::size_t bytes);
@@ -57,6 +59,7 @@ private:
     std::vector<HANDLE> chunks;
     std::vector<std::uint64_t> used;
     std::map<std::uintptr_t, DirectPiece> directPieces;
+    std::atomic<std::uint64_t> generation{1};
     mutable std::mutex lock;
 };
 

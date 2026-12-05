@@ -4,6 +4,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <iterator>
@@ -638,6 +639,18 @@ auto& g_directLock = MemoryState().directLock;
 auto& g_physBlocks = MemoryState().physBlocks;
 auto& g_physPages = MemoryState().physPages;
 auto& g_directMappings = MemoryState().directMappings;
+std::atomic<std::uint64_t> g_directMappingsGeneration{1};
+#ifdef _WIN32
+struct DirectViewCacheSlot {
+    std::atomic<std::uint64_t> seq{0};
+    std::atomic<std::uintptr_t> start{0};
+    std::atomic<std::uintptr_t> end{0};
+    std::atomic<std::uint8_t*> viewBase{nullptr};
+    std::atomic<std::uint64_t> mappingsGen{0};
+    std::atomic<std::uint64_t> viewGen{0};
+};
+std::array<DirectViewCacheSlot, 256> g_directViewCache{};
+#endif
 auto& g_releaseClaims = MemoryState().releaseClaims;
 auto& g_mapHolds = MemoryState().mapHolds;
 auto& g_physicalSpans = MemoryState().physicalSpans;
@@ -669,6 +682,7 @@ std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t b
         bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
         cursor = span->second.end;
     }
+    g_directMappingsGeneration.fetch_add(1, std::memory_order_release);
     return inserted;
 }
 
@@ -692,6 +706,7 @@ std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::ui
         }
         ++span;
     }
+    g_directMappingsGeneration.fetch_add(1, std::memory_order_release);
     return g_directMappings.erase(mapping);
 }
 
@@ -1584,7 +1599,22 @@ int DoMapZero(void** addr, size_t len, int prot, int flags) {
 std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
 #ifdef _WIN32
     auto* view = SharedView();
-    if (view == nullptr) return nullptr;
+    if (view == nullptr || bytes == 0) return nullptr;
+    const auto mapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
+    const auto viewGen = view->Generation();
+    auto& slot = g_directViewCache[(address >> 20u) & 255u];
+    const auto s1 = slot.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) == 0u && s1 != 0u) {
+        const auto sStart = slot.start.load(std::memory_order_relaxed);
+        const auto sEnd = slot.end.load(std::memory_order_relaxed);
+        auto* sView = slot.viewBase.load(std::memory_order_relaxed);
+        const auto sMapGen = slot.mappingsGen.load(std::memory_order_relaxed);
+        const auto sViewGen = slot.viewGen.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == s1 && sMapGen == mapGen && sViewGen == viewGen && address >= sStart && address < sEnd && bytes <= sEnd - address) {
+            return sView + (address - sStart);
+        }
+    }
     if (view->Mapped(address, bytes)) return view->Address(address);
     std::unique_lock lock(g_directLock, std::try_to_lock);
     if (!lock.owns_lock()) return nullptr;
@@ -1593,7 +1623,30 @@ std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t 
     const auto mapping = std::prev(next);
     if (address + bytes > mapping->second.end) return nullptr;
     const auto physical = mapping->second.phys + (address - mapping->first);
-    return view->DirectMapped(physical, bytes) ? view->DirectAddress(physical) : nullptr;
+    if (!view->DirectMapped(physical, bytes)) return nullptr;
+    auto* result = view->DirectAddress(physical);
+    auto cacheStart = address;
+    auto cacheEnd = address + bytes;
+    auto* cacheView = result;
+    const auto mappingBytes = mapping->second.end - mapping->first;
+    if (view->DirectMapped(mapping->second.phys, mappingBytes)) {
+        cacheStart = mapping->first;
+        cacheEnd = mapping->second.end;
+        cacheView = view->DirectAddress(mapping->second.phys);
+    }
+    const auto curMapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
+    const auto curViewGen = view->Generation();
+    auto curSeq = slot.seq.load(std::memory_order_relaxed);
+    if ((curSeq & 1u) == 0u && slot.seq.compare_exchange_strong(curSeq, curSeq + 1u, std::memory_order_acq_rel)) {
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.start.store(cacheStart, std::memory_order_relaxed);
+        slot.end.store(cacheEnd, std::memory_order_relaxed);
+        slot.viewBase.store(cacheView, std::memory_order_relaxed);
+        slot.mappingsGen.store(curMapGen, std::memory_order_relaxed);
+        slot.viewGen.store(curViewGen, std::memory_order_relaxed);
+        slot.seq.store(curSeq + 2u, std::memory_order_release);
+    }
+    return result;
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);

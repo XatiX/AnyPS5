@@ -112,6 +112,7 @@ void GuestView::MarkUsed(std::uintptr_t guest, std::size_t bytes) {
     const auto first = (guest - guestBase) / PageBytes;
     const auto last = (guest - guestBase + bytes + PageBytes - 1) / PageBytes;
     for (auto page = first; page < last; ++page) used[page / 64] |= std::uint64_t{1} << (page % 64);
+    generation.fetch_add(1, std::memory_order_release);
 }
 
 bool GuestView::Mapped(std::uintptr_t guest, std::size_t bytes) const {
@@ -119,8 +120,12 @@ bool GuestView::Mapped(std::uintptr_t guest, std::size_t bytes) const {
     std::lock_guard guard(lock);
     const auto first = (guest - guestBase) / PageBytes;
     const auto last = (guest - guestBase + bytes + PageBytes - 1) / PageBytes;
-    for (auto page = first; page < last; ++page) {
-        if ((used[page / 64] & (std::uint64_t{1} << (page % 64))) == 0) return false;
+    for (auto page = first; page < last;) {
+        const auto bit = page % 64;
+        const auto span = std::min<std::size_t>(last - page, 64 - bit);
+        const auto mask = (span == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1) << bit;
+        if ((used[page / 64] & mask) != mask) return false;
+        page += span;
     }
     return true;
 }
@@ -151,6 +156,7 @@ void GuestView::Discard(std::uintptr_t guest, std::size_t bytes) {
         std::memset(view + page * PageBytes, 0, PageBytes);
         word &= ~bit;
     }
+    generation.fetch_add(1, std::memory_order_release);
 }
 
 void GuestView::coalesceDirect(std::uintptr_t start, std::uintptr_t end) {
@@ -209,6 +215,7 @@ void GuestView::MapDirect(HANDLE section, std::uint64_t physical, std::size_t by
     if (replaced) coalesceDirect(spanStart, spanEnd);
     for (const auto& piece : kept) placeDirect(piece.start, piece.end, piece.section, piece.offset);
     placeDirect(start, end, section, 0);
+    generation.fetch_add(1, std::memory_order_release);
 }
 
 void GuestView::UnmapDirect(HANDLE section, std::uint64_t physical, std::size_t bytes) {
@@ -226,6 +233,7 @@ void GuestView::UnmapDirect(HANDLE section, std::uint64_t physical, std::size_t 
         piece = directPieces.erase(piece);
         coalesceDirect(pieceStart, pieceEnd);
     }
+    generation.fetch_add(1, std::memory_order_release);
 }
 
 std::size_t GuestView::DirectPieces() const {
