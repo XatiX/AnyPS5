@@ -1,9 +1,11 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RECORDLOOP_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RECORDLOOP_HPP
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 
@@ -45,6 +47,23 @@ bool WaitCaughtUp(std::chrono::milliseconds limit);
 void PrintRecentWaits();
 void RequestSubmit(std::uint64_t serial);
 [[nodiscard]] bool KeepsRecorder();
+
+class RecordMutexType {
+public:
+    void lock();
+    bool try_lock();
+    void unlock();
+    bool HeldByThisThread() const;
+    std::uint32_t Waiters() const;
+
+private:
+    std::mutex mutex;
+    std::atomic<const void*> owner{nullptr};
+    std::uint32_t depth = 0;
+    std::atomic<std::uint32_t> waiters{0};
+};
+
+RecordMutexType& RecordMutex();
 
 }
 

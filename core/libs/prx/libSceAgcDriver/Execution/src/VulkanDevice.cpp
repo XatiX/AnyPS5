@@ -131,6 +131,7 @@ void ResetCheckpointSnapshots() noexcept;
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #endif
@@ -3307,7 +3308,10 @@ void VulkanDevice::PrepareForReplacement() {
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
     WaitIdle();
 #if ANYPS5_UNIFIED
-    Unified::Record::DeviceReplaced(graphicsContext(), *state->recorder);
+    {
+        std::lock_guard recordLock(Unified::Loop::RecordMutex());
+        Unified::Record::DeviceReplaced(graphicsContext(), *state->recorder);
+    }
     WaitIdle();
 #endif
     Graphics::DestroyShadows(state->device);
@@ -3320,6 +3324,9 @@ void VulkanDevice::PrepareForReplacement() {
 
 void VulkanDevice::WaitIdle() {
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle begin");
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("wait idle"));
     RetirePresents(0);
     if (state->recorder) {
@@ -3379,6 +3386,9 @@ bool VulkanDevice::StoreIdleResults(bool reapFirst, const std::function<bool()>&
 }
 
 void VulkanDevice::SubmitRecorded(bool reapFirst) {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (!state->recorder) return;
     // Finished batches are retired first (a non-blocking fence status check on the front of the
     // in-flight list), so PendingWriteOverlaps/HasCompletions scans stay short and a label recorded
@@ -3398,6 +3408,9 @@ bool VulkanDevice::CanWaitUnlocked() const {
 }
 
 std::uint64_t VulkanDevice::SubmitAndEpoch() {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (!state->recorder) return 0;
     if (OpportunisticReap()) state->recorder->Reap();
     return state->recorder->SubmitAndEpoch();
@@ -3420,6 +3433,9 @@ bool VulkanDevice::WaitRecordedFor(std::uint64_t serial, std::uint64_t timeoutNa
 }
 
 void VulkanDevice::ReapRecorded(std::uint64_t serial) {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (!state->recorder) return;
     // The drain's site in the [recorder] table is this call's caller (Driver::execute's drain,
     // PrepareDispatch's presync), not this wrapper; FinishUpTo consumes the announcement.
@@ -3428,19 +3444,31 @@ void VulkanDevice::ReapRecorded(std::uint64_t serial) {
 }
 
 void VulkanDevice::ReapRecorded() {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (state->recorder) state->recorder->Reap();
 }
 
 std::optional<Graphics::Recorder::LabelHit> VulkanDevice::PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, Graphics::Recorder::LabelRefusal* refusal) const {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (!state->recorder) return std::nullopt;
     return state->recorder->PendingLabel(address, bytes, afterStamp, refusal);
 }
 
 bool VulkanDevice::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     return state->recorder && state->recorder->OpenWriteOverlaps(address, bytes);
 }
 
 void VulkanDevice::SealPassWriteOnly() {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (state->recorder) state->recorder->SealPassWriteOnly();
 }
 
@@ -3453,6 +3481,9 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
 
 void VulkanDevice::SyncRecordedWrites(std::uint64_t address, std::size_t bytes) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (state->recorder && state->recorder->PendingWriteOverlaps(address, bytes)) state->recorder->SyncThrough(address, bytes, true);
 }
 
@@ -3592,6 +3623,9 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
 }
 
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     if (!state->recorder) return false;
     if (reapFirst && OpportunisticReap()) state->recorder->Reap();
     return state->recorder->AfterRecordedWork(std::move(action));
@@ -4504,6 +4538,9 @@ FrameDumps& Dumps() {
 }
 
 bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const DisplayBuffer* plane) {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     state->presentingGuestFrame = true;
     struct ClearGuestFrame {
         bool& flag;
@@ -4688,6 +4725,9 @@ bool VulkanDevice::AcquireImage() {
 }
 
 bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaque, std::span<const std::byte> pixels, const DisplayBuffer* display, const std::shared_ptr<Graphics::StorageTexture>& resident, VkFilter residentFilter, bool dumpFrame, bool residentConvert, const VkClearColorValue* uniform, std::uint32_t residentLayer, bool passthrough, const DisplayBuffer* plane, VkImage recordImage, std::shared_ptr<void> recordOwner) {
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     const bool sourced = resident != nullptr || recordImage != VK_NULL_HANDLE;
     const VkImage sourceImage = recordImage != VK_NULL_HANDLE ? recordImage : resident != nullptr ? resident->Image() : VK_NULL_HANDLE;
     PerformanceTimer timing("Vulkan.Present");
@@ -5034,6 +5074,9 @@ bool VulkanDevice::PresentWaitsForSlots(const DisplayBuffer* buffer) const {
 
 void VulkanDevice::FlipBatches(std::uint64_t& submissions, std::uint64_t& unsignaled) const {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+#if ANYPS5_UNIFIED
+    std::lock_guard recordLock(Unified::Loop::RecordMutex());
+#endif
     submissions = state->recorder ? state->recorder->Submissions() : 0;
     unsignaled = profile && state->recorder ? state->recorder->UnsignaledBatches() : 0;
 }

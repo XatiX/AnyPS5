@@ -44,8 +44,7 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
         beginFlipReady(handle);
         bool queued = false;
         {
-            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
-            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            std::lock_guard recordLock(Unified::Loop::RecordMutex());
             const auto localDevice = device.Load();
             queued = localDevice != nullptr && localDevice->AfterRecordedWork([this, flip, frame, handle] {
                 Unified::Record::AfterLandings([this, flip, frame, handle] {

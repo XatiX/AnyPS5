@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -143,7 +144,7 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (Downgrades::Watching()) {
         for (const auto& range : ranges) Downgrades::WatchTouch("any range queued for upload", range.address, range.size);
     }
-    if (!GuestMemory::GpuMutex().HeldByThisThread()) {
+    if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) {
         for (const auto& range : ranges) {
             if (MemoryCore::Get().Pages().NoGpuOwnedIn(range.address, range.size)) continue;
             for (const auto& owned : MemoryCore::Get().Pages().GpuOwnedIn(range.address, range.size)) {

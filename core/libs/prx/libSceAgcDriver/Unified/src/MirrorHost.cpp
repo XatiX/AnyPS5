@@ -108,16 +108,18 @@ public:
             return reached;
         };
         auto& gpu = GuestMemory::GpuMutex();
-        if (Loop::OwnsLoop() && !gpu.HeldByThisThread()) {
+        if (Loop::OwnsLoop() && !Loop::RecordMutex().HeldByThisThread() && !gpu.HeldByThisThread()) {
             Loop::RequestSubmit(serial);
             while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(500));
             if (held->SubmittedEpoch() < serial) return finish(false);
             return finish(held->WaitRecordedFor(serial, waitNanoseconds));
         }
         while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) {
-            if (gpu.try_lock()) {
+            const bool locked = Loop::OwnsLoop() ? Loop::RecordMutex().try_lock() : gpu.try_lock();
+            if (locked) {
                 if (held->SubmittedEpoch() < serial) held->SubmitRecorded(false);
-                gpu.unlock();
+                if (Loop::OwnsLoop()) Loop::RecordMutex().unlock();
+                else gpu.unlock();
                 break;
             }
             std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -170,7 +172,7 @@ public:
     }
 
     bool Bypass() override {
-        return GuestMemory::GpuMutex().HeldByThisThread();
+        return GuestMemory::GpuMutex().HeldByThisThread() || Loop::RecordMutex().HeldByThisThread();
     }
 
     bool ImagePage(std::uint64_t page) override {

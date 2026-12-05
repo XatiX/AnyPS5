@@ -43,6 +43,9 @@
 #include <stdexcept>
 #include <span>
 #include <string>
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#endif
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -3933,18 +3936,29 @@ std::atomic<std::uint64_t> gpuHoldSerial{0};
 }
 
 void GpuMutexType::enter() {
-    if (HeldByThisThread() || mutex.try_lock()) return;
+    if (tryEnter()) return;
     block();
 }
 
 void GpuMutexType::block() {
     waiters.fetch_add(1, std::memory_order_relaxed);
     LockSpinning(mutex, HandoffSpinWindow());
+#if ANYPS5_UNIFIED
+    Unified::Loop::RecordMutex().lock();
+#endif
     waiters.fetch_sub(1, std::memory_order_relaxed);
 }
 
 bool GpuMutexType::tryEnter() {
-    return HeldByThisThread() || mutex.try_lock();
+    if (HeldByThisThread()) return true;
+    if (!mutex.try_lock()) return false;
+#if ANYPS5_UNIFIED
+    if (!Unified::Loop::RecordMutex().try_lock()) {
+        mutex.unlock();
+        return false;
+    }
+#endif
+    return true;
 }
 
 void GpuMutexType::acquired() {
@@ -4008,6 +4022,9 @@ void GpuMutexType::unlock() {
         owner.store(nullptr, std::memory_order_relaxed);
         // Still the holder here: the hold ends when the mutex is given up, not before.
         if (GpuHoldProfiled()) EndHold();
+#if ANYPS5_UNIFIED
+        Unified::Loop::RecordMutex().unlock();
+#endif
         mutex.unlock();
     }
     // After the release, so what the hook does (destroying a batch's kept objects) is neither part
@@ -4882,6 +4899,61 @@ void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t
 }
 
 }
+
+#if ANYPS5_UNIFIED
+namespace AgcDriver::Unified::Loop {
+
+namespace {
+
+const void* recordThreadToken() {
+    thread_local int token = 0;
+    return &token;
+}
+
+}
+
+void RecordMutexType::lock() {
+    if (HeldByThisThread() || mutex.try_lock()) {
+        owner.store(recordThreadToken(), std::memory_order_relaxed);
+        ++depth;
+        return;
+    }
+    waiters.fetch_add(1, std::memory_order_relaxed);
+    mutex.lock();
+    waiters.fetch_sub(1, std::memory_order_relaxed);
+    owner.store(recordThreadToken(), std::memory_order_relaxed);
+    ++depth;
+}
+
+bool RecordMutexType::try_lock() {
+    if (!HeldByThisThread() && !mutex.try_lock()) return false;
+    owner.store(recordThreadToken(), std::memory_order_relaxed);
+    ++depth;
+    return true;
+}
+
+void RecordMutexType::unlock() {
+    if (--depth == 0u) {
+        owner.store(nullptr, std::memory_order_relaxed);
+        mutex.unlock();
+    }
+}
+
+bool RecordMutexType::HeldByThisThread() const {
+    return owner.load(std::memory_order_relaxed) == recordThreadToken();
+}
+
+std::uint32_t RecordMutexType::Waiters() const {
+    return waiters.load(std::memory_order_relaxed);
+}
+
+RecordMutexType& RecordMutex() {
+    static auto& instance = *new RecordMutexType();
+    return instance;
+}
+
+}
+#endif
 
 extern "C" void AgcDriverCheckGuestMemory_nid_postfix(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable) {
     AgcDriver::GuestMemory::CheckRange(pointer, bytes, alignment, writable);

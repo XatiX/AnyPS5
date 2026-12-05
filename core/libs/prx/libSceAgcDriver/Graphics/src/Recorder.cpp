@@ -64,6 +64,7 @@
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #endif
 
@@ -3969,7 +3970,12 @@ void Recorder::KeepThroughHold(std::shared_ptr<void> object) {
 }
 
 void Recorder::dropStaleHoldKept() {
-    if (!holdKept.empty() && holdKeptSerial != GuestMemory::GpuHoldSerial() && GuestMemory::GpuMutex().HeldByThisThread()) holdKept.clear();
+#if ANYPS5_UNIFIED
+    const bool held = GuestMemory::GpuMutex().HeldByThisThread() || Unified::Loop::RecordMutex().HeldByThisThread();
+#else
+    const bool held = GuestMemory::GpuMutex().HeldByThisThread();
+#endif
+    if (!holdKept.empty() && holdKeptSerial != GuestMemory::GpuHoldSerial() && held) holdKept.clear();
 }
 
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
@@ -3979,7 +3985,11 @@ void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
 }
 
 void Recorder::BoundKeptBytes() {
+#if ANYPS5_UNIFIED
+    if (!GuestMemory::GpuMutex().HeldByThisThread() && !Unified::Loop::RecordMutex().HeldByThisThread()) return;
+#else
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
+#endif
     if (validationFailure != nullptr) DrainValidationFailure();
     if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
     if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(), false);

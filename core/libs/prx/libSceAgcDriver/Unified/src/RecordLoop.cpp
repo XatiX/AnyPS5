@@ -418,7 +418,7 @@ void reportGpuSections(GpuSections& sections) {
 }
 
 bool runGpuSectionOnLoop(void (*run)(void*), void* context) {
-    if (GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    if (GuestMemory::GpuMutex().HeldByThisThread() || RecordMutex().HeldByThisThread()) return false;
     auto& sections = gpuSections();
     GpuSection section{run, context};
     const auto began = std::chrono::steady_clock::now();
@@ -721,7 +721,7 @@ private:
             keepRecorderMoving();
             stage("finishing an operation");
         }
-        if (gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
+        if (!RecordMutex().HeldByThisThread() && gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
     }
 
     void reportIdle() {
@@ -747,8 +747,7 @@ private:
         if (requested == 0u) return;
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
-        std::lock_guard lock(GuestMemory::GpuMutex());
+        std::lock_guard lock(RecordMutex());
         auto* recorder = device->graphicsContext().recorder;
         if (recorder == nullptr) return;
         if (recorder->Submissions() < requested && !recorder->Idle()) recorder->Submit();
@@ -766,8 +765,7 @@ private:
         if (!labelDue && !capped && !reapDue) return;
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
-        GuestMemory::TagGpuLockSite(labelDue || capped ? GuestMemory::GpuLockSite::Flush : GuestMemory::GpuLockSite::Try);
-        std::unique_lock lock(GuestMemory::GpuMutex(), std::defer_lock);
+        std::unique_lock lock(RecordMutex(), std::defer_lock);
         if (labelDue || capped) lock.lock();
         else if (!lock.try_lock()) return;
         auto* recorder = device->graphicsContext().recorder;
@@ -786,11 +784,10 @@ private:
         reportIdle();
         honourSubmitRequest();
         keepRecorderMoving();
-        if (gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
+        if (!RecordMutex().HeldByThisThread() && gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
-        std::unique_lock lock(GuestMemory::GpuMutex(), std::try_to_lock);
+        std::unique_lock lock(RecordMutex(), std::try_to_lock);
         if (!lock.owns_lock()) return;
         auto* recorder = device->graphicsContext().recorder;
         if (recorder == nullptr || recorder->Idle()) return;
@@ -922,8 +919,7 @@ private:
             std::uint64_t submitted = 0;
             Graphics::Recorder* recorder = nullptr;
             {
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::lock_guard lock(RecordMutex());
                 recorder = device.graphicsContext().recorder;
                 if (recorder != nullptr && !recorder->Idle()) {
                     recorder->Submit();
@@ -1003,9 +999,7 @@ private:
 
     void draw(VulkanDevice& device, const Item& item) {
         if (item.colorMetadataPass) {
-            stage("GPU mutex wait");
-            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
-            std::lock_guard lock(GuestMemory::GpuMutex());
+            std::lock_guard lock(RecordMutex());
             stage("recording a metadata pass");
             std::string reason;
             if (Record::RecordColorMetadataPass(device.graphicsContext(), *item.colorMetadataPass, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
@@ -1039,9 +1033,7 @@ private:
         } else {
             Record::PrebuildDraw(device.graphicsContext(), *item.resolved);
         }
-        stage("GPU mutex wait");
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
-        std::lock_guard lock(GuestMemory::GpuMutex());
+        std::lock_guard lock(RecordMutex());
         stage("recording a draw");
         if (Record::RecordResolved(device.graphicsContext(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
         drawnSinceSeal = true;
@@ -1049,8 +1041,7 @@ private:
 
     void sealPassWrites(VulkanDevice& device) {
         if (queue != 0u || !std::exchange(drawnSinceSeal, false)) return;
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
-        std::lock_guard lock(GuestMemory::GpuMutex());
+        std::lock_guard lock(RecordMutex());
         device.SealPassWriteOnly();
         totals().seals.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1085,9 +1076,7 @@ private:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        stage("GPU mutex wait");
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
-        std::lock_guard lock(GuestMemory::GpuMutex());
+        std::lock_guard lock(RecordMutex());
         stage("recording a dispatch");
         if (Record::RecordDispatch(device.graphicsContext(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1225,8 +1214,7 @@ private:
             std::shared_ptr<Graphics::Buffer> landing;
             if (MemoryCore::Get().WithoutGpuWritten(source).empty()) {
                 static const bool ordersCopies = std::getenv("APS5_RECODE_NO_COPIES_IN_MIRROR") == nullptr;
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::lock_guard lock(RecordMutex());
                 auto* recorder = device.graphicsContext().recorder;
                 if (ordersCopies && recorder != nullptr && !recorder->Idle() && !LabelsPending(copy->destination, copy->bytes) && Record::CopyInMirror(device.graphicsContext(), *recorder, *copy)) {
                     totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
@@ -1273,8 +1261,7 @@ private:
     void store(VulkanDevice& device, const Item& item) {
         if (item.words.empty()) return;
         const auto opcode = (item.words[0] >> 8u) & 0xffu;
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
-        std::unique_lock lock(GuestMemory::GpuMutex());
+        std::unique_lock lock(RecordMutex());
         const auto context = device.graphicsContext();
         if (opcode == 0x37u || opcode == 0x49u) {
             if (const auto label = Pm4::DecodeLabelWrite(item.words)) {
@@ -1401,8 +1388,7 @@ private:
             totals().waitPolls.fetch_add(1, std::memory_order_relaxed);
             if (const auto now = std::chrono::steady_clock::now(); now - lastWaitSubmit >= WaitSubmitInterval) {
                 lastWaitSubmit = now;
-                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::lock_guard lock(RecordMutex());
                 auto* recorder = device.graphicsContext().recorder;
                 if (recorder != nullptr) {
                     recorder->Submit();
@@ -1585,7 +1571,7 @@ void runSharedThread() {
     StartLoopSampler(0);
     std::vector<Runner*> held;
     std::uint64_t seenRegistered = ~std::uint64_t{0};
-    std::unique_lock<GuestMemory::GpuMutexType> token(GuestMemory::GpuMutex(), std::defer_lock);
+    std::unique_lock<RecordMutexType> token(RecordMutex(), std::defer_lock);
     auto tokenSince = std::chrono::steady_clock::now();
     auto lastParkedSubmit = std::chrono::steady_clock::now();
     std::optional<std::chrono::steady_clock::time_point> stalledSince;
@@ -1637,7 +1623,6 @@ void runSharedThread() {
         if (chosen != nullptr) {
             if (auto item = QueueFor(chosen->Queue()).TryPop()) {
                 if (holdsToken() && !token.owns_lock()) {
-                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
                     token.lock();
                     tokenSince = std::chrono::steady_clock::now();
                 }
@@ -1650,21 +1635,22 @@ void runSharedThread() {
                 ran = true;
             }
         }
-        if (++opsSinceClock >= 16u || anyParked || !ran || (token.owns_lock() && GuestMemory::GpuMutex().Waiters() != 0u)) {
+        if (++opsSinceClock >= 16u || anyParked || !ran || (token.owns_lock() && (RecordMutex().Waiters() != 0u || gpuSections().waiting.load(std::memory_order_acquire)))) {
             opsSinceClock = 0;
             now = std::chrono::steady_clock::now();
         }
         if (anyParked && now - lastParkedSubmit >= WaitSubmitInterval) {
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContext().recorder; recorder != nullptr && !recorder->Idle()) {
                     recorder->Submit();
                     static_cast<void>(recorder->Reap());
                 }
             }
         }
-        if (token.owns_lock() && (GuestMemory::GpuMutex().Waiters() != 0u || now - tokenSince >= TokenHoldLimit)) releaseToken();
+        if (token.owns_lock() && (RecordMutex().Waiters() != 0u || gpuSections().waiting.load(std::memory_order_acquire) || now - tokenSince >= TokenHoldLimit)) releaseToken();
+        if (gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
         if (now - reported > std::chrono::seconds(10)) {
             reported = now;
             for (auto* runner : held) runner->Report();
