@@ -2773,6 +2773,7 @@ public:
         mapBytes = 0;
         copiedKnownCache.fill({});
         mappedKnownCache.fill({});
+        ownedKnownCache.fill({});
         cleanConsumeCache.fill({});
         staticSetCache.fill({});
         tableImages.clear();
@@ -3341,6 +3342,8 @@ private:
         struct TraceEnd {
             ~TraceEnd() { tracedKnownProgram = 0u; }
         } traceEnd;
+        const auto currentFrame = ResidencyService::Get().Frame();
+        auto currentRemovals = ResidencyService::Get().Removals();
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             const auto write = [&](std::uint64_t device, std::uint64_t bytes) {
@@ -3414,7 +3417,7 @@ private:
             const bool pendingRead = knownPendingFromGuest() && bytes <= KnownCopyLimitBytes && gpuPending(address, bytes);
             if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
             const bool large = bytes >= LargeKnownBytes;
-            const auto removals = large ? ResidencyService::Get().Removals() : 0u;
+            const auto removals = currentRemovals;
             if (large) {
                 if (const auto found = largeKnown.find(address); found != largeKnown.end() && found->second.bytes == bytes && found->second.removals == removals) {
                     totals.knownMapped++;
@@ -3426,18 +3429,17 @@ private:
             }
             const auto reach = std::max(bytes, KnownReadableBytes);
             if (preferOwned && bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach)) {
-                const auto mapRemovals = large ? removals : ResidencyService::Get().Removals();
-                auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (mappedKnownCache.size() - 1u)];
-                if (mappedEntry.mapped != 0u && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == mapRemovals) {
+                auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
+                if (ownedEntry.mapped != 0u && ownedEntry.address == address && ownedEntry.bytes == bytes && ownedEntry.removals == currentRemovals && ownedEntry.frame == currentFrame) {
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
-                    write(mappedEntry.mapped, bytes);
+                    write(ownedEntry.mapped, bytes);
                     continue;
                 }
                 RouteMemory::OwnedSpan span;
                 if (((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
-                    mappedEntry = {address, bytes, mapRemovals, span.address};
+                    ownedEntry = {address, bytes, currentRemovals, currentFrame, span.address};
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
@@ -3445,9 +3447,18 @@ private:
                     write(span.address, bytes);
                     continue;
                 }
-            } else {
+            } else if (bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach)) {
+                auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
+                if (ownedEntry.mapped != 0u && ownedEntry.address == address && ownedEntry.bytes == bytes && ownedEntry.removals == currentRemovals && ownedEntry.frame == currentFrame) {
+                    totals.knownServed++;
+                    noteKnownPath("owned", address, bytes);
+                    tallyKnownPath(stage, "owned");
+                    write(ownedEntry.mapped, bytes);
+                    continue;
+                }
                 RouteMemory::OwnedSpan span;
-                if (bytes <= KnownBufferLimitBytes && !MemoryCore::Get().Pages().GpuWrittenIn(address, reach) && ((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
+                if (((reach != bytes && RouteMemory::ServeOwned(context, address, reach, &span)) || RouteMemory::ServeOwned(context, address, bytes, &span)) && span.address != 0u) {
+                    ownedEntry = {address, bytes, currentRemovals, currentFrame, span.address};
                     totals.knownServed++;
                     noteKnownPath("owned", address, bytes);
                     tallyKnownPath(stage, "owned");
@@ -3457,10 +3468,9 @@ private:
                 }
             }
             if (preferOwned && copyReadOnly()) continue;
-            const auto mapRemovals = large ? removals : ResidencyService::Get().Removals();
-            auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (mappedKnownCache.size() - 1u)];
+            auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
             std::uint64_t mapped = 0u;
-            if (mappedEntry.mapped != 0u && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == mapRemovals) {
+            if (mappedEntry.mapped != 0u && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
                 mapped = mappedEntry.mapped;
             } else {
                 mapped = ResidencyService::Get().TranslateMapped(address, reach);
@@ -3468,11 +3478,12 @@ private:
                 if (mapped == 0u && bytes <= KnownBufferLimitBytes && servesFaultPages()) {
                     if (const auto pages = ResidencyService::Get().UnmappedPages(address, bytes); !pages.empty()) {
                         RouteMemory::ServeFaultPages(pages);
+                        currentRemovals = ResidencyService::Get().Removals();
                         mapped = ResidencyService::Get().TranslateMapped(address, bytes);
                         if (mapped != 0u) totals.knownPaged++;
                     }
                 }
-                if (mapped != 0u) mappedEntry = {address, bytes, mapRemovals, mapped};
+                if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped};
             }
             if (mapped != 0u) {
                 totals.knownMapped++;
@@ -7681,7 +7692,7 @@ private:
         const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
         const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
-        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 52u) & (sampledFastPtrs.size() - 1u);
+        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 50u) & (sampledFastPtrs.size() - 1u);
         if (memoizes) {
             SampledMemo* memoEntry = nullptr;
             if (sampledFastPtrs[fastSlot] != nullptr && sampledFastKeys[fastSlot] == memoKey) {
@@ -8047,6 +8058,13 @@ private:
         std::uint64_t removals = 0;
         std::uint64_t mapped = 0;
     };
+    struct OwnedKnownEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t removals = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t mapped = 0;
+    };
     void consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         const bool canCache = !rehashEveryDraw;
@@ -8091,7 +8109,8 @@ private:
         std::uint64_t epoch = 0;
     };
     std::array<CleanConsumeEntry, 2048> cleanConsumeCache{};
-    std::array<MappedKnownEntry, 2048> mappedKnownCache{};
+    std::array<MappedKnownEntry, 8192> mappedKnownCache{};
+    std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
     std::array<StaticSetEntry, 256> staticSetCache{};
     PFN_vkAllocateDescriptorSets allocateDescriptorSetsFn = nullptr;
     std::uint64_t cachedSetSerial = 0;
@@ -8195,8 +8214,8 @@ private:
     TargetMemo targetMemo;
     RecordTargetMemo recordTargetMemo;
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
-    std::array<SampledMemoKey, 4096> sampledFastKeys{};
-    std::array<SampledMemo*, 4096> sampledFastPtrs{};
+    std::array<SampledMemoKey, 16384> sampledFastKeys{};
+    std::array<SampledMemo*, 16384> sampledFastPtrs{};
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> storageMemos;
     std::array<SampledMemoKey, 2048> storageFastKeys{};
     std::array<SampledMemo*, 2048> storageFastPtrs{};
