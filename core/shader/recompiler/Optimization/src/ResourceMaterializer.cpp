@@ -2611,9 +2611,19 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                 return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
             });
             if (existing != out->elements.end()) {
-                if (static_cast<std::uint32_t>(existing - out->elements.begin()) != current) {
-                    refusal = "value already present";
-                    return nullptr;
+                const auto existingIndex = static_cast<std::uint32_t>(existing - out->elements.begin());
+                if (existingIndex != current) {
+                    if (!usesCounted) {
+                        if (!countElementUses()) {
+                            refusal = "shared table";
+                            return nullptr;
+                        }
+                        usesCounted = true;
+                    }
+                    out->map[offset + Abi::ImageRecordElement] = existingIndex;
+                    out->elements[existingIndex].samplers |= directSamplers[resource];
+                    if (elementUses[current] > 0u) elementUses[current]--;
+                    elementUses[existingIndex]++;
                 }
             } else {
                 if (!usesCounted) {
@@ -2623,11 +2633,31 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                     }
                     usesCounted = true;
                 }
-                if (elementUses[current] != 1u) {
-                    refusal = "element shared";
-                    return nullptr;
+                if (elementUses[current] == 1u) {
+                    out->elements[current] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
+                } else {
+                    std::uint32_t slot = ~0u;
+                    for (std::uint32_t i = 0; i < elementUses.size(); ++i) {
+                        if (elementUses[i] == 0u) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                    if (slot != ~0u) {
+                        out->elements[slot] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
+                        elementUses[slot] = 1u;
+                    } else if (out->elements.size() < 32768u) {
+                        slot = static_cast<std::uint32_t>(out->elements.size());
+                        out->elements.push_back({element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64});
+                        out->map[Abi::HeaderElementCount] = static_cast<std::uint32_t>(out->elements.size());
+                        elementUses.push_back(1u);
+                    } else {
+                        refusal = "element shared";
+                        return nullptr;
+                    }
+                    if (elementUses[current] > 0u) elementUses[current]--;
+                    out->map[offset + Abi::ImageRecordElement] = slot;
                 }
-                out->elements[current] = {element, mode.dimension, mode.depthCompare, kind, directSamplers[resource], image.atomic, image.atomic64};
             }
             out->map[offset + Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
             out->map[offset + Abi::ImageRecordDword3] = words.dwords[3];
