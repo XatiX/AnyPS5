@@ -442,6 +442,7 @@ struct CaptureMemoKey {
     std::uint32_t firstUserSgpr = 0;
     std::uint32_t waveSize = 0;
     std::uint32_t userDataCount = 0;
+    std::uint64_t userDataMask = 0;
     std::array<std::uint32_t, 40> userData{};
     std::uint64_t pixelHash = 0;
     std::uint64_t floatModeBits = 0;
@@ -462,6 +463,7 @@ std::uint64_t hashCaptureMemoKey(const CaptureMemoKey& key) {
     mix((static_cast<std::uint64_t>(key.stage) << 32u) | key.pushOffset);
     mix((static_cast<std::uint64_t>(key.pushBudget) << 32u) | key.firstUserSgpr);
     mix((static_cast<std::uint64_t>(key.waveSize) << 32u) | key.userDataCount);
+    mix(key.userDataMask);
     for (std::uint32_t i = 0; i < key.userDataCount; ++i) mix(key.userData[i]);
     mix(key.pixelHash);
     mix(key.floatModeBits);
@@ -495,9 +497,16 @@ struct CaptureMemoTable {
     static constexpr std::size_t Sets = 8192;
     static constexpr std::size_t Ways = 4;
     static constexpr std::size_t Stripes = 64;
+    static constexpr std::size_t MaskSlots = 8192;
     static constexpr std::size_t MaxTotalWatchedBytes = std::size_t{128} << 20u;
+    struct ArtifactMask {
+        const void* artifact = nullptr;
+        std::uint64_t mask = 0;
+    };
     std::array<std::mutex, Stripes> stripes;
+    std::array<std::mutex, Stripes> maskStripes;
     std::array<std::array<CaptureMemoEntry, Ways>, Sets> sets{};
+    std::array<ArtifactMask, MaskSlots> artifactMasks{};
     std::atomic<std::uint64_t> clock{0};
     std::atomic<std::uint64_t> hits{0};
     std::atomic<std::uint64_t> misses{0};
@@ -518,6 +527,22 @@ struct CaptureMemoTable {
 CaptureMemoTable& captureMemoTable() {
     static auto* table = new CaptureMemoTable();
     return *table;
+}
+
+std::uint64_t lookupArtifactMask(CaptureMemoTable& table, const void* artifact, std::uint64_t fallback) {
+    const auto maskSlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
+    std::lock_guard lock(table.maskStripes[maskSlot & (CaptureMemoTable::Stripes - 1u)]);
+    const auto& entry = table.artifactMasks[maskSlot];
+    return entry.artifact == artifact ? entry.mask : fallback;
+}
+
+std::uint64_t updateArtifactMask(CaptureMemoTable& table, const void* artifact, std::uint64_t mask) {
+    const auto maskSlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
+    std::lock_guard lock(table.maskStripes[maskSlot & (CaptureMemoTable::Stripes - 1u)]);
+    auto& entry = table.artifactMasks[maskSlot];
+    if (entry.artifact == artifact) entry.mask |= mask;
+    else entry = {artifact, mask};
+    return entry.mask;
 }
 
 void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
@@ -603,10 +628,14 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     static const char* const dumpRequestsFolder = std::getenv("APS5_RECODE_DUMP_REQUESTS");
     static const char* const untemplated = std::getenv("APS5_RECODE_NO_TEMPLATES");
     const bool templateRefused = untemplated != nullptr && *untemplated != '\0' && Downgrades::ListedHash(untemplated, Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t)));
-    const bool canMemo = captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && request.context.userData.size() <= 40u;
+    const std::uint32_t usedUserData = std::min<std::uint32_t>(static_cast<std::uint32_t>(request.context.userData.size()), source->artifact->info.userDataCount);
+    const std::uint64_t allUsedMask = usedUserData >= 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << usedUserData) - 1u);
+    const bool canMemo = captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 40u;
     CaptureMemoKey memoKey;
     std::size_t memoSlot = 0;
     if (canMemo) {
+        auto& table = captureMemoTable();
+        const std::uint64_t lookupMask = lookupArtifactMask(table, source->artifact.get(), allUsedMask) & allUsedMask;
         memoKey.artifact = source->artifact.get();
         memoKey.codeAddress = snapshot.codeAddress + codeOffset * sizeof(std::uint32_t);
         memoKey.stage = static_cast<std::uint32_t>(request.shader.stage);
@@ -614,8 +643,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         memoKey.pushBudget = request.layout.pushConstantSizeBytes;
         memoKey.firstUserSgpr = request.context.userDataBaseRegister;
         memoKey.waveSize = request.context.waveSize;
-        memoKey.userDataCount = static_cast<std::uint32_t>(request.context.userData.size());
-        std::copy_n(request.context.userData.data(), memoKey.userDataCount, memoKey.userData.begin());
+        memoKey.userDataCount = usedUserData;
+        memoKey.userDataMask = lookupMask;
+        for (std::uint32_t i = 0; i < usedUserData; ++i) {
+            memoKey.userData[i] = ((lookupMask >> i) & 1u) != 0u ? request.context.userData[i] : 0u;
+        }
         if (request.context.pixel.has_value()) {
             std::uint64_t pixelHash = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t value) {
@@ -655,7 +687,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             memoKey.computeHash = computeHash;
         }
         memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
-        auto& table = captureMemoTable();
         std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
         auto& ways = table.sets[memoSlot];
         bool foundKey = false;
@@ -699,6 +730,25 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 stage.variant = source->artifact;
                 stage.shape = entry.shape;
                 stage.words = entry.words;
+                if (entry.shape != nullptr && entry.shape->refillable && !entry.shape->userWords.empty()) {
+                    if (entry.shape->pushData) {
+                        for (std::size_t word = 0; word < entry.shape->userWords.size(); ++word) {
+                            const auto ud = entry.shape->userWords[word];
+                            if (ud < request.context.userData.size() && (word + 1u) * sizeof(std::uint32_t) <= stage.words.pushConstants.size()) {
+                                std::memcpy(stage.words.pushConstants.data() + word * sizeof(std::uint32_t), &request.context.userData[ud], sizeof(std::uint32_t));
+                            }
+                        }
+                    } else {
+                        for (auto& [position, words] : stage.words.bindings) {
+                            if (position != entry.shape->shaderData) continue;
+                            for (std::size_t word = 0; word < entry.shape->userWords.size(); ++word) {
+                                const auto ud = entry.shape->userWords[word];
+                                if (ud < request.context.userData.size() && word < words.size()) words[word] = request.context.userData[ud];
+                            }
+                            break;
+                        }
+                    }
+                }
                 stage.targetMerges = entry.targetMerges;
                 for (const auto& span : entry.watched) out.decodeReads.emplace_back(span.address, static_cast<std::uint64_t>(span.bytes.size()));
                 lap(PhasePrepare);
@@ -822,6 +872,15 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     watched.push_back(std::move(span));
                 }
                 auto& table = captureMemoTable();
+                const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? ((capture->userDataUse.asBase | capture->userDataUse.asValue) & allUsedMask) : allUsedMask;
+                const std::uint64_t effectiveMask = updateArtifactMask(table, source->artifact.get(), entryMask) & allUsedMask;
+                if (effectiveMask != memoKey.userDataMask) {
+                    memoKey.userDataMask = effectiveMask;
+                    for (std::uint32_t i = 0; i < usedUserData; ++i) {
+                        memoKey.userData[i] = ((effectiveMask >> i) & 1u) != 0u ? request.context.userData[i] : 0u;
+                    }
+                    memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
+                }
                 if (table.totalWatchedBytes.load(std::memory_order_relaxed) + totalBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
                     evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
                 }
