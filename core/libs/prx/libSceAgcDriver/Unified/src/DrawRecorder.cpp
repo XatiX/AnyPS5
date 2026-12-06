@@ -521,6 +521,7 @@ struct TableImages {
     std::vector<std::shared_ptr<Images::Surface>> records;
     std::vector<const Images::Surface*> indexedRecords;
     std::vector<std::size_t> storagePositions;
+    bool reportsStores = false;
     std::vector<std::size_t> depthPositions;
     std::vector<std::size_t> retiredPositions;
     bool retiredScanAll = false;
@@ -3302,6 +3303,24 @@ private:
         return spanAddress;
     }
 
+    static bool reportsTableStores() {
+        static const bool enabled = [] {
+            const char* text = std::getenv("APS5_RECODE_TABLE_STORE_REPORTS");
+            return text != nullptr && *text != '\0' && *text != '0';
+        }();
+        return enabled;
+    }
+
+    static bool tableStoresReported(const Tables::Mirror& mirror) {
+        namespace Abi = ShaderRecompiler::ImageTableAbi;
+        const auto& map = mirror.source != nullptr ? mirror.source->map : mirror.map;
+        return reportsTableStores() && map.size() > Abi::HeaderElementFaults && map[Abi::HeaderElementFaults] + map[Abi::HeaderElementCount] <= map.size();
+    }
+
+    static std::uint32_t rejectedStorageElement() {
+        return ShaderRecompiler::ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::DriverRejected));
+    }
+
     void readFaults(Graphics::Buffer& buffer, std::uint64_t serial) {
         namespace Abi = ShaderRecompiler::BdaAbi;
         auto bytes = buffer.Bytes();
@@ -3311,7 +3330,13 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
         if (Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t size) { written.emplace_back(begin, size); })) {
             totals.writtenRanges += written.size();
-            for (const auto& [begin, size] : written) landWritten(begin, size, serial);
+            for (const auto& [begin, size] : written) {
+                if (begin < ShaderRecompiler::ImageTableAbi::StoreNoteBase) {
+                    landWritten(begin, size, serial);
+                    continue;
+                }
+                for (std::uint64_t offset = 0; offset < size; offset += 1ull << ShaderRecompiler::ImageTableAbi::StoreNotePageShift) pendingTableStores.push_back(((begin - ShaderRecompiler::ImageTableAbi::StoreNoteBase + offset) >> ShaderRecompiler::ImageTableAbi::StoreNotePageShift) << ShaderRecompiler::ImageTableAbi::StoreNoteDescriptorShift);
+            }
         }
         Abi::Fault report{};
         std::memcpy(&report, bytes.data(), sizeof(report));
@@ -3325,7 +3350,14 @@ private:
                 std::snprintf(text, sizeof(text), "pc 0x%x stage %u at 0x%llx+%u", report.instruction, report.stage, static_cast<unsigned long long>(report.address), report.bytes);
                 Downgrades::NoteHashed(0u, Downgrades::Kind::PageFault, code, text);
             }
-            if (seenFaults.insert(code).second) std::fprintf(stderr, "[recode-record] first fault: reason %u at 0x%llx, %u bytes, stage %u, pc 0x%x\n", code, static_cast<unsigned long long>(report.address), report.bytes, report.stage, report.instruction);
+            if (seenFaults.insert(code).second) {
+                std::fprintf(stderr, "[recode-record] first fault: reason %u at 0x%llx, %u bytes, stage %u, pc 0x%x\n", code, static_cast<unsigned long long>(report.address), report.bytes, report.stage, report.instruction);
+                if (report.reason == Abi::FaultReason::ImageTable && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(report.address), 32u, false)) {
+                    std::uint32_t descriptor[8];
+                    std::memcpy(descriptor, reinterpret_cast<const void*>(report.address), sizeof(descriptor));
+                    std::fprintf(stderr, "[recode-record] image table fault selected the descriptor %08x %08x %08x %08x %08x %08x %08x %08x (poison record %u)\n", descriptor[0], descriptor[1], descriptor[2], descriptor[3], descriptor[4], descriptor[5], descriptor[6], descriptor[7], report.bytes);
+                }
+            }
             std::vector<std::uint64_t> pages;
             if (Abi::ForEachFaultPage(words, [&](std::uint64_t page) { pages.push_back(page); }) && !pages.empty()) {
                 totals.faultPages += pages.size();
@@ -3344,12 +3376,47 @@ private:
         std::memset(bytes.data(), 0, bytes.size());
     }
 
+    void landTableStores(Graphics::Recorder& recorder) {
+        auto* table = Resolve::Surfaces();
+        for (const auto descriptor : pendingTableStores) {
+            std::array<std::uint32_t, 8> words{};
+            std::uint64_t base = 0;
+            if (GuestMemory::Accessible(reinterpret_cast<const std::byte*>(descriptor), sizeof(words), false)) {
+                std::memcpy(words.data(), reinterpret_cast<const void*>(descriptor), sizeof(words));
+                try {
+                    base = Graphics::DecodeTextureResource(words).baseAddress;
+                } catch (const std::exception&) {
+                    base = 0;
+                }
+            }
+            std::uint32_t marked = 0;
+            if (table != nullptr && base != 0u) {
+                for (const auto& record : table->Overlapping(base, 1u)) {
+                    if (record->retired || record->key.address != base) continue;
+                    const auto owner = Images::OwnerOf(*record);
+                    static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
+                    static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
+                    markRecordWritten(recorder, *table, *record);
+                    totals.recordWrites++;
+                    marked++;
+                }
+            }
+            static std::uint32_t lines = 0;
+            if (Downgrades::Active() && lines < 40u) {
+                lines++;
+                std::fprintf(stderr, "[recode-table-store] descriptor 0x%llx (image 0x%llx, words %08x %08x %08x %08x): %u records marked written\n", static_cast<unsigned long long>(descriptor), static_cast<unsigned long long>(base), words[0], words[1], words[2], words[3], marked);
+            }
+        }
+        pendingTableStores.clear();
+    }
+
     VkBuffer faultFor(const Context& context, std::uint64_t serial, std::uint64_t completed) {
         while (!faults.empty() && faults.front().serial <= completed && faults.front().serial != serial) {
             readFaults(*faults.front().buffer, faults.front().serial);
             spareFaults.push_back(std::move(faults.front().buffer));
             faults.pop_front();
         }
+        if (!pendingTableStores.empty() && context.recorder != nullptr) landTableStores(*context.recorder);
         if (!faults.empty() && faults.back().serial == serial) return faults.back().buffer->Handle();
         std::shared_ptr<Graphics::Buffer> buffer;
         if (!spareFaults.empty()) {
@@ -5464,6 +5531,17 @@ private:
                 const auto storageMark = std::chrono::steady_clock::now();
                 auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
                 totals.rebindSub[3] += elapsed(storageMark);
+                if (record == nullptr && tableStoresReported(*base)) {
+                    const auto why = "table storage element without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + "): a store to it faults";
+                    noteImage(stage, Downgrades::Kind::TableStorageRejected, deferred.index, deferred.request, why.c_str());
+                    if (entry.memory[position].bytes != 0u) memoryChanged = true;
+                    entry.slots[position] = 0u;
+                    entry.memory[position] = {};
+                    retireOwnerBlockAt(position);
+                    entry.owners[position].reset();
+                    entry.records[position].reset();
+                    continue;
+                }
                 if (record == nullptr) {
                     entry.bound.reset();
                     const auto why = "table storage image without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + ")";
@@ -5532,6 +5610,7 @@ private:
                 recordTables[surface].emplace_back(base->lineage, position);
             }
         }
+        entry.reportsStores = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
         auto bound = std::make_shared<Tables::Mirror>();
         bound->id = nextTableImagesId++;
         bound->lineage = base->lineage;
@@ -5541,6 +5620,10 @@ private:
             bound->map = base->source != nullptr ? base->source->map : base->map;
             for (const auto& [position, slot] : base->overrides) bound->map[position] = slot;
             for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->map[base->slotBase + entry.elements[position].index] = entry.slots[position];
+            for (const auto position : entry.storagePositions) {
+                if (position < entry.records.size() && entry.records[position] == nullptr) bound->map[bound->map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults] + entry.elements[position].index] = rejectedStorageElement();
+            }
+            if (entry.reportsStores) bound->map[ShaderRecompiler::ImageTableAbi::HeaderVersion] |= ShaderRecompiler::ImageTableAbi::StoreNoteFlag;
             bound->owners = base->owners;
         } else {
             bound->source = base->source != nullptr ? base->source : base;
@@ -5550,6 +5633,10 @@ private:
             }
             bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
             for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.slots[position]);
+            for (const auto position : entry.storagePositions) {
+                if (position < entry.records.size() && entry.records[position] == nullptr) bound->overrides.emplace_back(bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults] + entry.elements[position].index, rejectedStorageElement());
+            }
+            if (entry.reportsStores) bound->overrides.emplace_back(ShaderRecompiler::ImageTableAbi::HeaderVersion, bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderVersion] | ShaderRecompiler::ImageTableAbi::StoreNoteFlag);
         }
         const auto blockCount = (entry.owners.size() + TableImages::OwnerBlockSize - 1u) / TableImages::OwnerBlockSize;
         if (entry.ownerBlocks.size() > blockCount) {
@@ -5601,6 +5688,7 @@ private:
     }
 
     void noteTableStorage(const Context& context, const TableImages& entry) {
+        const bool reported = entry.reportsStores;
         for (const auto position : entry.storagePositions) {
             if (position >= entry.elements.size() || position >= entry.records.size()) continue;
             const auto& request = entry.elements[position].request;
@@ -5609,7 +5697,7 @@ private:
             const bool written = (request.flags & Heap::RequestFlag::Written) != 0u;
             if (context.recorder != nullptr) context.recorder->Keep(record);
             if (const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get())) stageStorageImages.emplace_back(vulkan->Image(), written);
-            if (written) writtenRecords.push_back(record);
+            if (written && !reported) writtenRecords.push_back(record);
         }
     }
 
@@ -9189,6 +9277,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint32_t> writtenPages;
     std::array<std::uint64_t, 256> fullWrittenChunks{};
     std::vector<std::shared_ptr<Graphics::Buffer>> spareFaults;
+    std::vector<std::uint64_t> pendingTableStores;
     std::shared_ptr<Graphics::Buffer> groupReads;
     std::uint32_t nextGroupRead = 0;
     std::shared_ptr<Graphics::Buffer> argumentReads;

@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace AgcDriver::Unified::Tables {
 
@@ -104,6 +107,27 @@ bool sameResolution(const ShaderRecompiler::ResolvedImageTables& left, const Sha
         if (left.samplers[index].words != right.samplers[index].words || left.samplers[index].compare != right.samplers[index].compare || left.samplers[index].point != right.samplers[index].point) return false;
     }
     return true;
+}
+
+void reportPoison(const ShaderRecompiler::ResolvedImageTables& resolved, std::uint64_t memoKey) {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    static const bool enabled = std::getenv("APS5_RECODE_TABLE_POISON") != nullptr;
+    static std::size_t largest = 8;
+    static std::uint32_t lines = 0;
+    if (!enabled || resolved.poison.size() <= largest || lines >= 60u) return;
+    largest = resolved.poison.size();
+    lines++;
+    std::array<std::uint32_t, static_cast<std::size_t>(Abi::PoisonReason::Count)> reasons{};
+    for (const auto& record : resolved.poison) reasons[std::min(static_cast<std::size_t>(record.reason), reasons.size() - 1u)]++;
+    std::string text;
+    for (std::size_t reason = 0; reason < reasons.size(); ++reason) {
+        if (reasons[reason] != 0u) text += " " + std::string(Abi::PoisonReasonName(static_cast<Abi::PoisonReason>(reason))) + "=" + std::to_string(reasons[reason]);
+    }
+    std::fprintf(stderr, "[recode-table-poison] key %016llx: %zu poison records:%s\n", static_cast<unsigned long long>(memoKey), resolved.poison.size(), text.c_str());
+    for (std::size_t index = resolved.poison.size() - std::min<std::size_t>(resolved.poison.size(), 4u); index < resolved.poison.size(); ++index) {
+        const auto& record = resolved.poison[index];
+        std::fprintf(stderr, "[recode-table-poison]   %zu resource %u %s: %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", index, record.resource, std::string(Abi::PoisonReasonName(record.reason)).c_str(), record.dwordCount, record.words[0], record.words[1], record.words[2], record.words[3], record.words[4], record.words[5], record.words[6], record.words[7]);
+    }
 }
 
 enum class Change { Tables, Base, Size, Keys, Flags, Pointers, Codes, Views, Words, Identities };
@@ -250,6 +274,7 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
         resolved = resolve();
     }
     if (resolved == nullptr) return resolved;
+    reportPoison(*resolved, memoKey);
     if (samplersOnly) counts.samplersChanged++;
     else if (known) counts.changed++;
     else counts.fresh++;

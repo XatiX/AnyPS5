@@ -2715,6 +2715,8 @@ std::uint32_t ZeroResult(SpirvValueEmitContext& ctx, const IrValue& inst) {
 struct TableAccessResult {
     std::uint32_t valid = 0;
     std::uint32_t flags = 0;
+    std::uint32_t addressLow = 0;
+    std::uint32_t addressHigh = 0;
     bool unsupported = false;
 };
 
@@ -2756,6 +2758,8 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         EmitTableFault(ctx, inst, word, driverFault, both(exec, driverRejected));
         result.valid = both(checked, negate(driverRejected));
         result.flags = flags;
+        result.addressLow = word.addressLow;
+        result.addressHigh = word.addressHigh;
         live = selected;
         state.tableAccess.element = Binary(state, spv::OpIAdd, u32, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderElementBase)), element);
         if (state.program.Metadata().directResources) state.tableAccess.element = LoadTableMap(state, Select(state, u32, checked, state.tableAccess.element, ConstantU32(state, 0u)));
@@ -2911,6 +2915,17 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         if (access.unsupported) {
             state.tableAccess = {};
             return;
+        }
+        if (base.table != NoTable && (imageInfo.access == ImageAccess::Write || imageInfo.access == ImageAccess::Atomic) && state.bdaNoteWriteFunction != 0 && access.addressLow != 0) {
+            const auto boolean = TypeBool(state);
+            const auto u64 = TypeScalarU64(state);
+            const auto large = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, TypeU32(state), LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderVersion)), ConstantU32(state, ImageTableAbi::StoreNoteFlag)), ConstantU32(state, 0u));
+            const auto stored = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpLogicalAnd, boolean, ctx.Arg(inst, inst.ArgumentCount() - 1u), access.valid), large);
+            EmitIfCondition(state, stored, [&] {
+                const auto descriptor = Binary(state, spv::OpBitwiseOr, u64, Unary(state, spv::OpUConvert, u64, access.addressLow), Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, access.addressHigh), BdaConstant(state, 32u)));
+                const auto page = Binary(state, spv::OpShiftLeftLogical, u64, Binary(state, spv::OpShiftRightLogical, u64, descriptor, BdaConstant(state, ImageTableAbi::StoreNoteDescriptorShift)), BdaConstant(state, ImageTableAbi::StoreNotePageShift));
+                state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, Binary(state, spv::OpIAdd, u64, page, BdaConstant(state, ImageTableAbi::StoreNoteBase)));
+            });
         }
         if (base.table != NoTable) {
             const auto mode = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.flags, ConstantU32(state, ImageTableAbi::ModeShift)), ConstantU32(state, ImageTableAbi::ModeMask));

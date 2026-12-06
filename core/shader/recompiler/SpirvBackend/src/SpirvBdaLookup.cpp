@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include "PipelineSpecialization.hpp"
+#include <algorithm>
 #include <bit>
 #include <utility>
 #include <iterator>
@@ -401,6 +402,7 @@ void DefineBdaAnchorFunction(SpirvEmitterState& state) {
 
 void DefineGetBdaPointer(SpirvEmitterState& state) {
     if (state.faultBufferVariable != 0) DefineBdaFaultFunction(state);
+    if (state.faultBufferVariable != 0 && std::ranges::any_of(state.program.Info().images, [](const ImageResource& image) { return image.table != NoTable && image.written; })) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
     if (!state.program.Info().usesDma) return;
     if (state.program.Info().bdaWrites && state.faultBufferVariable != 0) {
         state.bdaStorePageFunction = DefineBdaStorePagePointer(state);
@@ -416,7 +418,7 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
         state.bdaWritePointerFunction = DefineBdaLookup(state, "get_bda_write_pointer", true, BdaAbi::Write);
         if (!BdaByteReadsForced()) state.bdaWriteProbeFunction = DefineBdaLookup(state, "probe_bda_write_pointer", false, BdaAbi::Write);
         state.bdaAtomicPointerFunction = DefineBdaLookup(state, "get_bda_atomic_pointer", true, BdaAbi::Read | BdaAbi::Write);
-        state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
+        if (state.bdaNoteWriteFunction == 0) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
         DefineBdaByteWriteFunctions(state);
     }
 }
