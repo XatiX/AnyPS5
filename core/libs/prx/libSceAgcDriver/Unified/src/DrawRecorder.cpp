@@ -635,6 +635,7 @@ struct Totals {
     std::uint64_t deferredReads = 0;
     std::uint64_t targetMemoHits = 0;
     std::uint64_t targetMemoMisses = 0;
+    std::array<std::uint64_t, 8> targetMemoRefusals{};
     std::uint64_t residencyLands = 0;
     std::uint64_t landingsJoined = 0;
     std::uint64_t quietDecodeReads = 0;
@@ -2710,7 +2711,7 @@ public:
         line += "; forced by incomplete " + std::to_string(totals.forcedIncomplete) + ", image stores " + std::to_string(totals.forcedStores) + ", indirect in place " + std::to_string(totals.forcedIndirect) + ", indirect count " + std::to_string(totals.forcedCount) + ")";
         line += "; storage images written by draws " + std::to_string(totals.drawStorageWrites);
         line += "; small known writes stored straight through their import " + std::to_string(totals.directWrites) + " (" + std::to_string(smallWrites.size()) + " addresses seen)";
-        line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses; " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
+        line += "; target memo " + std::to_string(totals.targetMemoHits) + " hits, " + std::to_string(totals.targetMemoMisses) + " misses (not remembered " + std::to_string(totals.targetMemoRefusals[0]) + ", another pass " + std::to_string(totals.targetMemoRefusals[1]) + ", diagnostics " + std::to_string(totals.targetMemoRefusals[2]) + ", metadata clears pending " + std::to_string(totals.targetMemoRefusals[3]) + ", a surface retired " + std::to_string(totals.targetMemoRefusals[4]) + ", other colours " + std::to_string(totals.targetMemoRefusals[5]) + ", other depth " + std::to_string(totals.targetMemoRefusals[6]) + ", record retired " + std::to_string(totals.targetMemoRefusals[7]) + "); " + std::to_string(totals.deferredReads) + " draws with reads bound at record";
         line += "; decode reads " + std::to_string(totals.quietDecodeReads) + " clean without the page table's lock, " + std::to_string(totals.lockedDecodeReads) + " checked under it";
         line += "; draw store flushes " + std::to_string(totals.storeFlushNanoseconds / 1000000u) + " ms, decode reads and uploads " + std::to_string(totals.decodeReadNanoseconds / 1000000u) + " ms, compare flushes " + std::to_string(totals.compareFlushNanoseconds / 1000000u) + " ms";
         line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
@@ -7209,6 +7210,7 @@ private:
         const bool memoUsable = std::exchange(targetMemo.valid, false) && !recordsTargets();
         const bool recordMemoUsable = std::exchange(recordTargetMemo.valid, false) && recordsTargets() && memoizesTargets();
         std::shared_ptr<Images::DepthRecord> depthRecord;
+        if (!recordMemoUsable) totals.targetMemoRefusals[0]++;
         if (recordMemoUsable && recordTargetsFromMemo(*recorder, state, views, owners, targetRecords, depthRecord)) {
             totals.targetMemoHits++;
             if (!targetRecords.empty()) totals.recordTargetDraws++;
@@ -8839,18 +8841,27 @@ private:
         memo.depthView = state.depth ? views.back() : VK_NULL_HANDLE;
     }
 
+    bool refusesTargetMemo(std::size_t why) {
+        totals.targetMemoRefusals[why]++;
+        return false;
+    }
+
     bool recordTargetsFromMemo(Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord) {
         const auto& memo = recordTargetMemo;
-        if (recorder.Id() != memo.recorder || !recorder.RenderPassOpen() || recorder.RenderPassGeneration() != memo.generation) return false;
-        if (targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords()) return false;
-        if (metadataClears != nullptr && metadataClears->AnyPending()) return false;
+        if (recorder.Id() != memo.recorder || !recorder.RenderPassOpen() || recorder.RenderPassGeneration() != memo.generation) return refusesTargetMemo(1);
+        if (targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords()) return refusesTargetMemo(2);
+        if (metadataClears != nullptr && metadataClears->AnyPending()) {
+            for (const auto& record : memo.targetRecords) {
+                if (record != nullptr && metadataClears->Pending(record->key.address, record->key.bytes)) return refusesTargetMemo(3);
+            }
+        }
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || table->Retirements() != memo.surfaceRetirements) return false;
-        if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return false;
-        if (state.depth.has_value() != memo.depth.has_value()) return false;
-        if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || memo.depthRecord == nullptr || (Images::DepthRecordsOn() && Images::Depths().Generation() != memo.depthGeneration) || memo.depthRecord->HasPendingUpdates())) return false;
+        if (table == nullptr || table->Retirements() != memo.surfaceRetirements) return refusesTargetMemo(4);
+        if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return refusesTargetMemo(5);
+        if (state.depth.has_value() != memo.depth.has_value()) return refusesTargetMemo(6);
+        if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || memo.depthRecord == nullptr || (Images::DepthRecordsOn() && Images::Depths().Generation() != memo.depthGeneration) || memo.depthRecord->HasPendingUpdates())) return refusesTargetMemo(6);
         for (const auto& record : memo.targetRecords) {
-            if (record == nullptr || record->retired) return false;
+            if (record == nullptr || record->retired) return refusesTargetMemo(7);
         }
         views = memo.views;
         targetRecords = memo.targetRecords;
