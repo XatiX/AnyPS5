@@ -13,7 +13,7 @@
 namespace AgcDriver::Unified {
 
 inline constexpr std::uint64_t ChunkBytes = 0x10000;
-inline constexpr std::uint64_t PoolBytes = 0x2000000;
+inline constexpr std::uint64_t PoolBytes = 0x800000;
 inline constexpr std::uint64_t MinimumBudgetBytes = 0x10000000;
 inline constexpr std::uint32_t PoolChunks = static_cast<std::uint32_t>(PoolBytes / ChunkBytes);
 inline constexpr unsigned MirrorSegmentBits = 36;
