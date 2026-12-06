@@ -1561,6 +1561,14 @@ bool refreshesRecords() {
     return refreshes;
 }
 
+bool refreshesLayerReads() {
+    static const bool refreshes = [] {
+        const char* value = std::getenv("APS5_RECODE_LAYER_READ_REFRESH");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return refreshes;
+}
+
 bool presentsRecords() {
     static const bool presents = [] {
         const char* value = std::getenv("APS5_RECODE_PRESENT_RECORDS");
@@ -5634,6 +5642,26 @@ private:
         if (!censusSizes().empty() && std::ranges::find(censusSizes(), std::pair<std::uint32_t, std::uint32_t>{record->key.width, record->key.height}) == censusSizes().end()) return;
         if (now - censusClock < std::chrono::seconds(census.seconds) || censusDraws >= census.draws) return;
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+        if (vulkan != nullptr && vulkan->Compressed() && read && censusDraws < census.draws) {
+            std::uint64_t nonzero = 0;
+            std::uint64_t sampled = 0;
+            std::array<std::uint64_t, 5> states{};
+            for (std::uint64_t at = 0; at < record->key.bytes; at += PageBytes) states[std::min<std::size_t>(static_cast<std::size_t>(MemoryCore::Get().Pages().StateOf(record->key.address + at)), 4u)]++;
+            if (const auto* view = static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(record->key.address, static_cast<std::size_t>(record->key.bytes))); view != nullptr && (view != reinterpret_cast<const std::byte*>(record->key.address) || GuestMemory::Accessible(view, static_cast<std::size_t>(record->key.bytes)))) {
+                for (std::uint64_t at = 0; at < record->key.bytes; at += 64u, ++sampled) nonzero += view[at] != std::byte{0} ? 1u : 0u;
+                if (const auto& dump = censusDump(); censusDraws % 40u == 0u && censusDraws / 40u < dump.count) {
+                    char name[160];
+                    std::snprintf(name, sizeof(name), "\\census%04u-guest-p%016llx-%llx-%ux%u-mips%u-format%u.raw", censusDraws, static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), record->key.width, record->key.height, record->key.mips, record->key.format);
+                    const auto file = dump.directory + name;
+                    if (auto* out = std::fopen(file.c_str(), "wb")) {
+                        std::fwrite(view, 1, static_cast<std::size_t>(record->key.bytes), out);
+                        std::fclose(out);
+                    }
+                }
+            }
+            std::fprintf(stderr, "[recode-nan-read] %u program %016llx reads compressed record 0x%llx+0x%llx %ux%u mips %u format %u: guest memory samples non-zero %llu of %llu, last written by %016llx%s, seeded %u mirror-stale %u, pages untracked %llu clean %llu dirty %llu gpu-owned %llu reserved %llu, changed coarse %d precise %d source %s stamp %llu serial %llu state %u\n", censusDraws++, static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.format, static_cast<unsigned long long>(nonzero), static_cast<unsigned long long>(sampled), static_cast<unsigned long long>(record->lastWriter), record->gpuNewer ? " (GPU-newer)" : "", record->seeded ? 1u : 0u, record->mirrorStale ? 1u : 0u, static_cast<unsigned long long>(states[0]), static_cast<unsigned long long>(states[1]), static_cast<unsigned long long>(states[2]), static_cast<unsigned long long>(states[3]), static_cast<unsigned long long>(states[4]), Events::Shared().ChangedSince(record->key.address, record->key.bytes, record->stamp, Images::OwnerOf(*record)) ? 1 : 0, Events::Shared().ChangedSincePrecise(record->key.address, record->key.bytes, record->stamp, Images::OwnerOf(*record)) ? 1 : 0, [&] { const char* source = Events::Shared().SourceWithoutOwner(record->key.address, record->key.bytes, record->stamp); return source != nullptr ? source : "none"; }(), static_cast<unsigned long long>(record->stamp), static_cast<unsigned long long>(Events::Shared().Serial()), static_cast<unsigned>(record->state));
+            return;
+        }
         if (vulkan == nullptr || vulkan->Compressed()) return;
         const auto format = vulkan->Format();
         if (format != VK_FORMAT_R16G16B16A16_SFLOAT && format != VK_FORMAT_R32G32B32A32_SFLOAT && format != VK_FORMAT_R32G32_SFLOAT && format != VK_FORMAT_R32_SFLOAT && format != VK_FORMAT_R16G16_SFLOAT && format != VK_FORMAT_R16_SFLOAT && format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && !read && censusDump().count == 0u) return;
@@ -8140,6 +8168,12 @@ private:
         if (layer != nullptr) {
             if (auto containing = layersOfRecord(overlapping, key, *layer)) {
                 table.Touch(*containing);
+                if (replaced == nullptr && refreshesRecords() && refreshesLayerReads()) {
+                    if (table.RefreshIfChanged(containing)) {
+                        totals.recordsRefreshed++;
+                        if (context.recorder != nullptr && !deferDrain) drainSurfaces(context, *context.recorder);
+                    }
+                }
                 totals.layerTargets++;
                 return containing;
             }

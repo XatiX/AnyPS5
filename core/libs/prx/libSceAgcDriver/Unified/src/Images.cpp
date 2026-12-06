@@ -404,6 +404,7 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeWork() {
 void SurfaceTable::MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_t imageStamp) {
     std::lock_guard lock(mutex);
     surface.state = State::Ready;
+    surface.refreshing = false;
     surface.stamp = stamp;
     surface.imageStamp = imageStamp;
     surface.lastWriter = 0;
@@ -565,6 +566,7 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
         watchLife("GPU write", surface);
     }
     surface.state = State::Ready;
+    surface.refreshing = false;
     surface.gpuNewer = true;
     surface.stamp = shared.Serial();
     surface.imageStamp = gpuWrites.Serial();
@@ -708,10 +710,18 @@ void SurfaceTable::Touch(Surface& surface) {
 bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
+    const auto serial = shared.Serial();
     if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
+    static const bool coarse = std::getenv("APS5_RECODE_REFRESH_COARSE") != nullptr;
+    if (!coarse && !shared.ChangedSincePrecise(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) {
+        surface->stamp = serial;
+        return false;
+    }
     if (watchesLife()) watchLife("refresh refills from memory", *surface, changeOf(*surface));
     surface->state = State::Pending;
+    surface->refreshing = true;
     work.push_back(surface);
+    hasWork.store(true, std::memory_order_release);
     counts.stale++;
     return true;
 }
@@ -887,6 +897,7 @@ std::string SurfaceTable::OwnersLine() const {
 
 void SurfaceTable::Requeue(const std::shared_ptr<Surface>& surface) {
     std::lock_guard lock(mutex);
+    surface->refreshing = false;
     work.push_back(surface);
     hasWork.store(true, std::memory_order_release);
 }

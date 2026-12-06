@@ -53,6 +53,7 @@ public:
     [[nodiscard]] const char* SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::uintptr_t* changedOwner = nullptr) const;
     [[nodiscard]] bool ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner = 0, bool* exempted = nullptr) const;
+    [[nodiscard]] bool ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
     [[nodiscard]] ChangeLogCounts Counts() const;
     [[nodiscard]] std::uintptr_t ChangedOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;

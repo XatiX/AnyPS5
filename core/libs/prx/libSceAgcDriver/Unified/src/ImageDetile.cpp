@@ -14,6 +14,8 @@
 #include <chrono>
 #include <exception>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Unified::Images {
@@ -36,6 +38,24 @@ void imageBarrier(const Graphics::Context& context, VkCommandBuffer commands, Vk
 std::uint32_t copyLayers(const Graphics::SurfaceGeometry& geometry) {
     if (geometry.imageDepth > 1u) return std::max(geometry.layers, geometry.imageDepth);
     return std::min(geometry.layers, std::max(geometry.imageLayers, 1u));
+}
+
+std::vector<std::uint8_t> changedLayers(const Surface& surface, const VulkanSurface& vulkan, std::uint32_t layers) {
+    static const bool partial = [] {
+        const char* value = std::getenv("APS5_RECODE_PARTIAL_REFRESH");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    const auto& geometry = vulkan.Geometry();
+    if (!partial || !surface.refreshing || !vulkan.Initialized() || surface.stamp == 0u || layers < 2u || geometry.thick || geometry.imageDepth > 1u || geometry.layerBytes == 0u) return {};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    if (!Events::Shared().ChangedRangesSince(surface.key.address, surface.key.bytes, surface.stamp, OwnerOf(surface), ranges)) return {};
+    std::vector<std::uint8_t> changed(layers, std::uint8_t{0});
+    for (const auto& [begin, end] : ranges) {
+        const auto first = (begin - surface.key.address) / geometry.layerBytes;
+        const auto last = std::min<std::uint64_t>((end - 1u - surface.key.address) / geometry.layerBytes, layers - 1u);
+        for (auto layer = first; layer <= last; ++layer) changed[static_cast<std::size_t>(layer)] = 1u;
+    }
+    return changed;
 }
 
 }
@@ -185,14 +205,24 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 for (const auto& mip : geometry.mips) total = std::max(total, mip.linearOffset + mip.linearSize);
                 const auto layerBytes = std::max<std::uint64_t>(geometry.sliceLinearBytes, total);
                 std::vector<VkBufferImageCopy> regions;
+                const auto changed = changedLayers(**one.surface, *one.vulkan, layers);
+                std::vector<std::uint32_t> scratchSlots(layers, 0u);
+                std::uint32_t usedLayers = 0;
+                for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                    if (changed.empty() || changed[layer] != 0u) scratchSlots[layer] = usedLayers++;
+                }
+                if (!changed.empty()) {
+                    counts.partialRefreshes++;
+                    counts.partialLayers += usedLayers;
+                }
                 for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                     const auto& mip = geometry.mips[level];
                     if (mip.pitchBytes == 0u || mip.pitchBytes % elementBytes != 0u) throw std::runtime_error("linear mip pitch");
                     const auto rowTexels = mip.pitchBytes / elementBytes * blockWidth;
                     for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                        if (!geometry.HasLayer(level, layer)) continue;
+                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
                         VkBufferImageCopy region{};
-                        region.bufferOffset = static_cast<std::uint64_t>(layer) * layerBytes + mip.linearOffset;
+                        region.bufferOffset = static_cast<std::uint64_t>(scratchSlots[layer]) * layerBytes + mip.linearOffset;
                         region.bufferRowLength = rowTexels;
                         region.bufferImageHeight = 0u;
                         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, geometry.CopyLayer(layer), 1u};
@@ -201,14 +231,18 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                         regions.push_back(region);
                     }
                 }
-                auto scratch = acquireScratch(static_cast<std::size_t>(layerBytes * layers));
+                if (regions.empty()) {
+                    table.MarkReady(**one.surface, stamp, imageStamp);
+                    continue;
+                }
+                auto scratch = acquireScratch(static_cast<std::size_t>(layerBytes * std::max(usedLayers, 1u)));
                 std::vector<Graphics::SliceDispatch> dispatches;
                 dispatches.reserve(regions.size());
                 std::size_t index = 0;
                 for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                     const auto& mip = geometry.mips[level];
                     for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                        if (!geometry.HasLayer(level, layer)) continue;
+                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
                         dispatches.push_back({one.base + geometry.GuestOffset(layer, mip), regions[index++].bufferOffset, &mip, layer});
                     }
                 }

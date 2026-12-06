@@ -66,6 +66,25 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
     return coarse();
 }
 
+bool ChangeLog::ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
+    if (!recent || bytes == 0u) return false;
+    const auto end = address + bytes;
+    std::lock_guard lock(recentMutex);
+    const auto count = std::min<std::uint64_t>(recentNext, RecentCount);
+    std::uint32_t older = 0;
+    for (std::uint64_t step = 1; step <= count; ++step) {
+        const auto& entry = recent[(recentNext - step) & (RecentCount - 1)];
+        if (entry.epoch <= stamp) {
+            if (++older == 64u) return true;
+            continue;
+        }
+        older = 0;
+        if (entry.begin >= end || entry.end <= address || (owner != 0u && entry.owner == owner)) continue;
+        ranges.emplace_back(std::max(entry.begin, address), std::min(entry.end, end));
+    }
+    return recentNext <= RecentCount;
+}
+
 const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
     if (!sources || bytes == 0) return nullptr;
     const auto first = address / BucketBytes;

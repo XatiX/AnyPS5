@@ -42,6 +42,8 @@ struct DetileCounts {
     std::uint64_t throughBufNs = 0;
     std::uint64_t scratchHits = 0;
     std::uint64_t scratchMisses = 0;
+    std::uint64_t partialRefreshes = 0;
+    std::uint64_t partialLayers = 0;
 };
 
 class SurfaceDetiler {

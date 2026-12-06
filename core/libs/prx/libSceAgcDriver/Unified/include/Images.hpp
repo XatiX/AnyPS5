@@ -94,6 +94,7 @@ struct Surface {
     bool gpuNewer = false;
     bool seeded = false;
     bool mirrorStale = false;
+    bool refreshing = false;
 };
 
 [[nodiscard]] bool MetadataRecords();
