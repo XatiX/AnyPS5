@@ -362,7 +362,7 @@ void waitCapturedWriters(std::uint32_t queue) {
 }
 
 bool parallelResolveEnabled() {
-    static const bool on = std::getenv("APS5_RECODE_NO_PARALLEL_RESOLVE") == nullptr;
+    static const bool on = std::getenv("APS5_RECODE_PARALLEL_RESOLVE") != nullptr;
     return on;
 }
 

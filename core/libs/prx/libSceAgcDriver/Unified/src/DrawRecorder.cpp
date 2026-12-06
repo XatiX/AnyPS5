@@ -1484,6 +1484,34 @@ bool censusReadsOf(std::uint64_t program) {
     return !censusReads().empty() && (censusReads() == "all" || Downgrades::ListedHash(censusReads(), program));
 }
 
+const std::string& censusWriters() {
+    static const std::string list = [] {
+        const char* value = std::getenv("APS5_RECODE_NAN_CENSUS_WRITERS");
+        return std::string(value == nullptr ? "" : value);
+    }();
+    return list;
+}
+
+void traceQueue(const char* kind, std::uint64_t codeAddress, std::uint32_t queue, std::uint64_t submission) {
+    static const bool on = std::getenv("APS5_RECODE_TRACE_QUEUES") != nullptr;
+    if (!on || codeAddress == 0u) return;
+    static std::mutex mutex;
+    static std::vector<std::pair<std::uint64_t, std::uint32_t>> seen;
+    const auto hash = Downgrades::ProgramHash(codeAddress);
+    std::lock_guard lock(mutex);
+    if (std::ranges::find(seen, std::pair{hash, queue}) != seen.end()) return;
+    seen.emplace_back(hash, queue);
+    std::fprintf(stderr, "[recode-queue] %s %016llx on queue %u (submission %llu)%c", kind, static_cast<unsigned long long>(hash), queue, static_cast<unsigned long long>(submission), 10);
+}
+
+std::uint32_t censusCrop() {
+    static const std::uint32_t crop = [] {
+        const char* value = std::getenv("APS5_RECODE_NAN_CENSUS_CROP");
+        return value == nullptr ? 0u : static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+    }();
+    return crop;
+}
+
 const NanCensus& nanCensus() {
     static const NanCensus census = [] {
         NanCensus parsed;
@@ -5022,6 +5050,7 @@ private:
 
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
         recordingProgram = dispatch.stages.empty() ? 0u : dispatch.stages.back().program.codeAddress;
+        traceQueue("dispatch", recordingProgram, static_cast<std::uint32_t>(dispatch.operation.queue), dispatch.operation.submission);
         drawTargets.clear();
         dumpImageReads(context, dispatch);
         writtenRecords.clear();
@@ -5729,6 +5758,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         if (!censusSizes().empty() && std::ranges::find(censusSizes(), std::pair<std::uint32_t, std::uint32_t>{record->key.width, record->key.height}) == censusSizes().end()) return;
         if (now - censusClock < std::chrono::seconds(census.seconds) || censusDraws >= census.draws) return;
+        if (!read && !censusWriters().empty() && !Downgrades::ListedHash(censusWriters(), program)) return;
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan != nullptr && vulkan->Compressed() && read && censusDraws < census.draws) {
             std::uint64_t nonzero = 0;
@@ -5752,25 +5782,30 @@ private:
         }
         if (vulkan == nullptr || vulkan->Compressed()) return;
         const auto format = vulkan->Format();
-        if (format != VK_FORMAT_R16G16B16A16_SFLOAT && format != VK_FORMAT_R32G32B32A32_SFLOAT && format != VK_FORMAT_R32G32_SFLOAT && format != VK_FORMAT_R32_SFLOAT && format != VK_FORMAT_R16G16_SFLOAT && format != VK_FORMAT_R16_SFLOAT && format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && !read && censusDump().count == 0u) return;
+        if (format != VK_FORMAT_R16G16B16A16_SFLOAT && format != VK_FORMAT_R32G32B32A32_SFLOAT && format != VK_FORMAT_R32G32_SFLOAT && format != VK_FORMAT_R32_SFLOAT && format != VK_FORMAT_R16G16_SFLOAT && format != VK_FORMAT_R16_SFLOAT && format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && !read && censusDump().count == 0u && censusCrop() == 0u) return;
         const auto sequence = censusDraws++;
         const auto width = record->key.width;
         const auto height = record->key.height;
+        const bool cropped = !read && censusCrop() != 0u && censusDump().count == 0u;
+        const auto copyWidth = cropped ? std::min(width, censusCrop()) : width;
+        const auto copyHeight = cropped ? std::min(height, censusCrop()) : height;
         const auto elementBytes = Graphics::BytesPerElement(vulkan->Resource().format);
         const bool volume = read && vulkan->Volume();
         const std::uint32_t layers = volume ? std::max(vulkan->Slices(0u), 1u) : read ? std::max(vulkan->Geometry().imageLayers, 1u) : 1u;
-        const std::size_t layerBytes = static_cast<std::size_t>(width) * height * elementBytes;
+        const std::size_t layerBytes = static_cast<std::size_t>(copyWidth) * copyHeight * elementBytes;
         auto buffer = std::make_shared<Graphics::Buffer>(context, layerBytes * layers, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder.Commands();
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, volume ? 1u : layers};
-        region.imageExtent = {width, height, volume ? layers : 1u};
+        region.imageOffset = {static_cast<std::int32_t>((width - copyWidth) / 2u), static_cast<std::int32_t>((height - copyHeight) / 2u), 0};
+        region.imageExtent = {copyWidth, copyHeight, volume ? layers : 1u};
         context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         const auto address = record->key.address;
         const auto mips = record->key.mips;
+        const double censusSeconds = std::chrono::duration<double>(now - censusClock).count();
         std::uint64_t guestNonzero = 0;
         if (read) {
             if (const auto* view = static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, static_cast<std::size_t>(record->key.bytes))); view != nullptr && view != reinterpret_cast<const std::byte*>(address)) {
@@ -5802,7 +5837,7 @@ private:
             neighbours = own + (neighbours.empty() ? std::string(" none") : neighbours);
         }
         const auto recordBytes = record->key.bytes;
-        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat, neighbours, recordBytes] {
+        recorder.OnComplete([buffer, sequence, program, address, width, height, mips, format, read, layers, layerBytes, guestNonzero, lastWriter, gpuNewer, recordFormat, neighbours, recordBytes, censusSeconds] {
             buffer->Invalidate();
             const auto bytes = buffer->Bytes();
             if (const auto& dump = censusDump(); sequence < dump.count) {
@@ -5875,10 +5910,11 @@ private:
             if (read && (bad != 0u || huge != 0u)) std::fputs(neighbours.c_str(), stderr);
             if (read && bad != 0u && lastWriter == 0u) watchCensusRange(address, recordBytes);
             if (read && bad != 0u) Images::PrintLifeOver(address, recordBytes, 60u);
+            if (read) std::fprintf(stderr, ", at %.3f s", censusSeconds);
             if (read) std::fputc(10, stderr);
             else if (!censusSizes().empty()) {
                 std::fprintf(stderr, "[recode-nan] %u program %016llx record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768, mean %.4f", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge), mean);
-                std::fprintf(stderr, ", content %s, record format %u", filledLayers != 0u ? "yes" : "none", recordFormat);
+                std::fprintf(stderr, ", content %s, record format %u, at %.3f s", filledLayers != 0u ? "yes" : "none", recordFormat, censusSeconds);
                 std::fputc(10, stderr);
             } else if (bad != 0u || huge != 0u) std::fprintf(stderr, read ? "[recode-nan-read] %u program %016llx reads record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768\n" : "[recode-nan] %u program %016llx record 0x%llx %ux%u mips %u vk%u: %llu non-finite values, %llu at or above 32768\n", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, mips, static_cast<unsigned>(format), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(huge));
         });
@@ -6160,6 +6196,42 @@ private:
         }
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         std::fprintf(stderr, "[recode-dump] record 0x%llx %ux%u %u levels format %u written at %lld s\n", static_cast<unsigned long long>(record->key.address), record->key.width, record->key.height, levels, record->key.format, static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - dumpClock).count()));
+    }
+
+    void censusDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, std::uint64_t program) {
+        const auto& census = nanCensus();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - censusClock < std::chrono::seconds(census.seconds) || censusDraws >= census.draws || !Downgrades::ListedHash(censusWriters(), program)) return;
+        const auto& key = record->Key();
+        const auto sequence = censusDraws++;
+        const auto side = std::min({key.width, key.height, std::max(censusCrop(), 1u)});
+        const auto commands = recorder.Commands();
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(side) * side * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+        region.imageOffset = {static_cast<std::int32_t>((key.width - side) / 2u), static_cast<std::int32_t>((key.height - side) / 2u), 0};
+        region.imageExtent = {side, side, 1u};
+        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, record->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        recorder.Keep(buffer);
+        const double seconds = std::chrono::duration<double>(now - censusClock).count();
+        recorder.OnComplete([buffer, sequence, program, address = key.address, width = key.width, height = key.height, initialized = record->Initialized(), seconds] {
+            buffer->Invalidate();
+            const auto bytes = buffer->Bytes();
+            double sum = 0.0;
+            float low = 0.0f;
+            float high = 0.0f;
+            std::uint64_t counted = 0;
+            for (std::size_t at = 0; at + 4u <= bytes.size(); at += 4u, ++counted) {
+                float value = 0.0f;
+                std::memcpy(&value, bytes.data() + at, 4u);
+                sum += value;
+                low = counted == 0u ? value : std::min(low, value);
+                high = counted == 0u ? value : std::max(high, value);
+            }
+            std::fprintf(stderr, "[recode-nan-depth] %u program %016llx depth record 0x%llx %ux%u initialized %d: mean %.6f min %.6f max %.6f, at %.3f s\n", sequence, static_cast<unsigned long long>(program), static_cast<unsigned long long>(address), width, height, initialized ? 1 : 0, counted == 0u ? 0.0 : sum / static_cast<double>(counted), static_cast<double>(low), static_cast<double>(high), seconds);
+        });
     }
 
     void maybeDumpDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, std::uint64_t program) {
@@ -6625,7 +6697,7 @@ private:
         if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
         noteStorageWrites(context, *recorder, written, Downgrades::ProgramHash(stage.program.codeAddress));
-        if (nanCensus().draws != 0u && censusReads().empty()) {
+        if (nanCensus().draws != 0u && (censusReads().empty() || !censusWriters().empty())) {
             for (const auto& record : writtenRecords) censusRecord(context, *recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
         }
         if (frameCapture().ops != 0u) {
@@ -7325,6 +7397,7 @@ private:
         } clearDrawOwners{owners, residents, targetRecords};
         phase = std::chrono::steady_clock::now();
         recordingProgram = stages.empty() ? 0u : stages.back().program.codeAddress;
+        traceQueue("draw", recordingProgram, static_cast<std::uint32_t>(draw.operation.queue), draw.operation.submission);
         const bool memoUsable = std::exchange(targetMemo.valid, false) && !recordsTargets();
         const bool recordMemoUsable = std::exchange(recordTargetMemo.valid, false) && recordsTargets() && memoizesTargets();
         std::shared_ptr<Images::DepthRecord> depthRecord;
@@ -7402,6 +7475,7 @@ private:
             }
             totals.targetDepthNanoseconds += elapsed(depthStarted);
         }
+        if (depthRecord != nullptr && nanCensus().draws != 0u && !censusWriters().empty()) censusDepth(context, *recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
         if (!targetRecords.empty() || depthRecord != nullptr) {
             const auto drainStarted = std::chrono::steady_clock::now();
             drawingDepth = state.depth ? state.depth->address : 0u;
@@ -8034,7 +8108,7 @@ private:
                 static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
                 static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
                 if (surfaceTable != nullptr) markRecordWritten(*recorder, *surfaceTable, *record);
-                if (nanCensus().draws != 0u && censusReads().empty()) censusRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress));
+                if (nanCensus().draws != 0u && (censusReads().empty() || !censusWriters().empty())) censusRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress));
                 if (frameCapture().ops != 0u) captureRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), false);
                 if (dumpsRecords()) maybeDumpRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), index < state.colors.size() ? state.colors[index].mip : 0u);
                 recorder->Keep(record);

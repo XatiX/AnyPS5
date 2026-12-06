@@ -480,6 +480,8 @@ struct WatchState {
     std::vector<Watched> ranges;
     std::uint64_t offset = 0;
     std::uint64_t lines = 0;
+    std::uint64_t maxLines = WatchLines;
+    std::vector<std::string> skipped;
     long long afterMs = 0;
     bool reads = true;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -502,6 +504,15 @@ WatchState& watchState() {
         created->afterMs = after != nullptr ? std::strtoll(after, nullptr, 10) * 1000 : 0;
         const char* reads = std::getenv("APS5_RECODE_WATCH_READS");
         created->reads = reads == nullptr || std::strcmp(reads, "0") != 0;
+        if (const char* lines = std::getenv("APS5_RECODE_WATCH_LINES"); lines != nullptr) created->maxLines = std::strtoull(lines, nullptr, 10);
+        if (const char* skip = std::getenv("APS5_RECODE_WATCH_SKIP"); skip != nullptr) {
+            std::string text = skip;
+            for (std::size_t begin = 0; begin <= text.size();) {
+                const auto end = std::min(text.find(',', begin), text.size());
+                if (end > begin) created->skipped.push_back(text.substr(begin, end - begin));
+                begin = end + 1u;
+            }
+        }
         const auto& list = watchList();
         for (auto at = list.find('@'); at != std::string::npos; at = list.find('@', at + 1u)) {
             char* end = nullptr;
@@ -586,10 +597,11 @@ void WatchTouch(const char* what, std::uint64_t address, std::uint64_t bytes) {
     if (!Watching() || bytes == 0u) return;
     auto& state = watchState();
     if (watchMs(state) < state.afterMs) return;
+    if (std::ranges::any_of(state.skipped, [&](const std::string& part) { return std::strstr(what, part.c_str()) != nullptr; })) return;
     std::lock_guard lock(state.mutex);
     for (const auto& range : state.ranges) {
         if (address >= range.end || range.begin >= address + bytes) continue;
-        if (state.lines++ >= WatchLines) return;
+        if (state.lines++ >= state.maxLines) return;
         const auto sampled = range.begin + state.offset;
         const bool covers = address <= sampled && sampled < address + bytes;
         std::fprintf(stderr, "[recode-watch] %lld ms: %s 0x%llx+0x%llx inside 0x%llx+0x%llx%s\n", watchMs(state), what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(range.begin), static_cast<unsigned long long>(range.end - range.begin), covers ? " (covers the sampled bytes)" : "");
@@ -604,7 +616,7 @@ void WatchWords(const char* what, std::uint64_t address, std::span<const std::by
     std::lock_guard lock(state.mutex);
     for (const auto& range : state.ranges) {
         if (address >= range.end || range.begin >= address + bytes.size()) continue;
-        if (state.lines++ >= WatchLines) return;
+        if (state.lines++ >= state.maxLines) return;
         std::string words;
         char text[16];
         for (std::size_t at = WatchWordsOffset; at < WatchWordsOffset + WatchWordsBytes; at += 4u) {
@@ -630,7 +642,7 @@ void WatchPoll() {
         std::array<std::byte, WatchSampleBytes> now{};
         std::memcpy(now.data(), view, WatchSampleBytes);
         if (range.sampled && now == range.sample) continue;
-        if (state.lines++ < WatchLines) std::fprintf(stderr, "[recode-watch] %lld ms: bytes at 0x%llx %s -> %s\n", watchMs(state), static_cast<unsigned long long>(sampled), range.sampled ? hexOf(range.sample).c_str() : "(first)", hexOf(now).c_str());
+        if (state.lines++ < state.maxLines) std::fprintf(stderr, "[recode-watch] %lld ms: bytes at 0x%llx %s -> %s\n", watchMs(state), static_cast<unsigned long long>(sampled), range.sampled ? hexOf(range.sample).c_str() : "(first)", hexOf(now).c_str());
         range.sample = now;
         range.sampled = true;
     }
