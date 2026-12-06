@@ -733,9 +733,8 @@ bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface
         cursor = latest;
         return false;
     }
-    for (const auto& [serial, surface] : retiredLog) {
-        if (serial > cursor) out.push_back(surface);
-    }
+    const auto from = std::partition_point(retiredLog.begin(), retiredLog.end(), [&](const auto& entry) { return entry.first <= cursor; });
+    for (auto entry = from; entry != retiredLog.end(); ++entry) out.push_back(entry->second);
     cursor = latest;
     return true;
 }

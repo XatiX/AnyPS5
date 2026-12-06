@@ -337,9 +337,11 @@ std::vector<ProtectionChange> PageTable::Register(std::uint64_t address, std::ui
 
 void PageTable::Reserve(std::uint64_t address, std::uint64_t size) {
     std::lock_guard lock(mutex);
-    for (auto page = firstPage(address); page < endPage(address, size); ++page) {
-        auto* region = regionOf(page, true);
-        if (region->states[slotOf(page)] == PageState::Untracked) setState(page, PageState::Reserved);
+    Region* region = nullptr;
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end; ++page) {
+        if (region == nullptr || slotOf(page) == 0) region = regionOf(page, true);
+        if (region->states[slotOf(page)].load(std::memory_order_relaxed) == PageState::Untracked) setState(page, PageState::Reserved);
     }
 }
 
