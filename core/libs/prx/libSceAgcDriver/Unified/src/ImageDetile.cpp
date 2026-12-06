@@ -68,7 +68,7 @@ namespace {
 std::uint64_t mirrorQuietFrames() {
     static const std::uint64_t frames = [] {
         const char* value = std::getenv("APS5_RECODE_MIRROR_RELEASE_FRAMES");
-        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{120};
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{30};
     }();
     return frames;
 }
