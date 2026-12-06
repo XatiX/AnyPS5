@@ -717,6 +717,7 @@ struct Totals {
     std::uint64_t readShapesKept = 0;
     std::uint64_t readShapesRetiredOnWrite = 0;
     std::uint64_t readSizesKeptOverWrites = 0;
+    std::uint64_t readOffsetsKeptOverWrites = 0;
     std::uint64_t sameBackingSeveral = 0;
     std::uint64_t newerOverlapping = 0;
     std::uint64_t wideWritesKept = 0;
@@ -2747,7 +2748,7 @@ public:
             for (const auto& [kind, count] : totals.foreignOverlaps) line += " " + kind + " " + std::to_string(count) + ",";
             line.pop_back();
         }
-        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
+        line += "; read shapes kept beside another shape " + std::to_string(totals.readShapesKept) + " (" + std::to_string(totals.readShapesRetiredOnWrite) + " retired at another shape's first GPU write, " + std::to_string(totals.readSizesKeptOverWrites) + " GPU-written records kept beside a read of another size, " + std::to_string(totals.readOffsetsKeptOverWrites) + " beside a read at another base address)" + "; widebuffer writes that kept their images " + std::to_string(totals.wideWritesKept) + "; float records zeroed instead of filled from memory " + std::to_string(totals.floatsZeroed) + "; record lookups with several same-backing records " + std::to_string(totals.sameBackingSeveral) + ", returning a record older than an overlapping GPU write " + std::to_string(totals.newerOverlapping);
         line += "; records handed to another shape " + std::to_string(totals.shapesHandedOver) + " (" + std::to_string(totals.writeBacks) + " written back into the mirror, " + std::to_string(totals.writeBackBytes >> 20u) + " MiB, " + writeBacksByAskText() + ", " + std::to_string(totals.writeBackRefusals) + " refused, " + std::to_string(totals.staleShapes) + " not written back: memory changed since their GPU write, " + std::to_string(totals.writeBacksUnserved) + " retired unwritten: the write-back was refused); draws with a recode depth record " + std::to_string(totals.depthRecordDraws) + " (" + std::to_string(Images::Depths().Size()) + " records, " + std::to_string(Images::Depths().Counts().cleared) + " started from their clear value, " + std::to_string(Images::Depths().Counts().refused) + " refused, " + std::to_string(Images::Depths().Counts().superseded) + " superseded by a record over their memory, " + std::to_string(Images::Depths().Counts().retired) + " retired by colour or storage writes, " + std::to_string(Images::ReusedDepthImages()) + " built on a reused image, " + std::to_string(Images::Depths().Counts().htileWrites) + " driver writes over HTILE, " + std::to_string(totals.depthRecordsSampled) + " sampled reads of them (" + std::to_string(totals.depthArraysSampled) + " as layer arrays, " + std::to_string(totals.depthArrayGathers) + " array gathers, " + std::to_string(totals.depthLayersSampled) + " of a later layer), " + std::to_string(totals.depthBufferReads) + " buffer reads of their memory, " + std::to_string(totals.depthWriteBacks) + " depth write-backs into the mirror for them, " + std::to_string(totals.depthWriteBackRefusals) + " refused; " + std::to_string(totals.depthSeeds) + " started from memory (" + std::to_string(totals.depthSeedRefusals) + " refused), HTILE writes re-cleared " + std::to_string(totals.depthHtileClears) + ", HTILE writes without a clear " + std::to_string(totals.depthHtileOther) + "; CPU writes over their planes " + std::to_string(Images::Depths().Counts().cpuPlaneWrites) + ", seeded again from memory " + std::to_string(totals.depthReseeds) + ", seeded from a superseded record " + std::to_string(totals.depthSupersedeSeeds) + "; GPU writes over HTILE " + std::to_string(Images::Depths().Counts().gpuHtileWrites) +", checked for a clear on the GPU " + std::to_string(totals.depthGpuHtileClears) + " (" + std::to_string(totals.depthGpuHtileRefusals) + " refused), HTILE set to expanded after a clear " + std::to_string(totals.depthHtileExpanded) + " (" + std::to_string(totals.depthHtileExpandRefusals) + " refused)); targets and sampled views served as layers of a containing record " + std::to_string(totals.layerTargets) + ", records copied in as layers of a new record " + std::to_string(totals.layersAbsorbed) + " (" + std::to_string(totals.layersAbsorbedOverChanges) + " over a change note); CPU-content records detiled again after their memory changed " + std::to_string(totals.recordsRefreshed);
         line += "; flips from a GPU-written record " + std::to_string(flipsFromNewRecords.load(std::memory_order_relaxed)) + ", over a record not GPU-written " + std::to_string(flipsFromOldRecords.load(std::memory_order_relaxed)) + ", with no record " + std::to_string(flipsWithoutRecords.load(std::memory_order_relaxed)) + ", presented straight from the record " + std::to_string(flipsPresentedFromRecords.load(std::memory_order_relaxed)) + " (" + std::to_string(presentCatchUpTimeouts.load(std::memory_order_relaxed)) + " before the record loop caught up)";
         {
@@ -8171,6 +8172,10 @@ private:
                 totals.readSizesKeptOverWrites++;
                 continue;
             }
+            if (replaced == nullptr && keepsWrittenOffsetsForReads() && record->gpuNewer && unrelatedPlacement(record->key, key)) {
+                totals.readOffsetsKeptOverWrites++;
+                continue;
+            }
             if (replaced == nullptr && record->gpuNewer && overlapsDrawTargets(*record)) {
                 totals.targetsKeptForReads++;
                 continue;
@@ -8233,6 +8238,22 @@ private:
             return value == nullptr || std::strcmp(value, "0") != 0;
         }();
         return keeps;
+    }
+
+    static bool keepsWrittenOffsetsForReads() {
+        static const bool keeps = [] {
+            const char* value = std::getenv("APS5_RECODE_READS_KEEP_WRITTEN_OFFSETS");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
+        return keeps;
+    }
+
+    static bool unrelatedPlacement(const Images::SurfaceKey& held, const Images::SurfaceKey& asked) {
+        if (held.address == asked.address) return false;
+        if (held.width == asked.width && held.height == asked.height && held.mips == asked.mips) return true;
+        const auto heldEnd = held.address + held.bytes;
+        const auto askedEnd = asked.address + asked.bytes;
+        return (held.address < asked.address && heldEnd < askedEnd) || (held.address > asked.address && heldEnd > askedEnd);
     }
 
     static bool keepsReadShapes() {
