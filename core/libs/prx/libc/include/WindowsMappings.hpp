@@ -350,7 +350,14 @@ public:
         protectSubpages(base, written, view.protection, "resume shared memory write", view.viewBytes);
         view.armed &= static_cast<std::uint8_t>(~written);
         const auto cap = coreCaps.find(address & ~(subpageBytes - 1));
-        return cap == coreCaps.end() || writable(capped(view.protection, cap->second));
+        if (cap == coreCaps.end() || writable(capped(view.protection, cap->second))) return true;
+        thread_local std::uintptr_t cappedAgain = 0;
+        thread_local std::uint32_t cappedRetries = 0;
+        if (cappedAgain != address) {
+            cappedAgain = address;
+            cappedRetries = 0;
+        }
+        return ++cappedRetries <= 16u;
     }
 
     bool HandleRead(std::uintptr_t address) {
