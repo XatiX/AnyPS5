@@ -432,7 +432,7 @@ std::size_t parkedRecordLimit() {
 std::uint64_t parkedByteLimit() {
     static const std::uint64_t limit = [] {
         const char* text = std::getenv("APS5_RECODE_PARKED_MIB");
-        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 2048ull) << 20u;
+        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 1024ull) << 20u;
     }();
     return limit;
 }
