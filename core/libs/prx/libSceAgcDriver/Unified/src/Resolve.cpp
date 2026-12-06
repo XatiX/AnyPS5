@@ -408,15 +408,29 @@ bool resolvesAfterRecord(std::uint32_t queue) {
     return std::ranges::any_of(queues, [&](std::uint32_t listed) { return listed == ~0u || listed == queue; });
 }
 
+bool resolvesAfterWaits(std::uint32_t queue) {
+    static const int mode = [] {
+        const char* text = std::getenv("APS5_RECODE_RESOLVE_AFTER_WAITS");
+        if (!Loop::OwnsLoop() || (text != nullptr && std::strcmp(text, "0") == 0)) return 0;
+        return text != nullptr && std::strcmp(text, "all") == 0 ? 2 : 1;
+    }();
+    return mode == 2 || (mode == 1 && queue != 0u);
+}
+
+bool orderingWait(const Operation& operation) {
+    if (operation.kind != OpKind::Wait || operation.address == 0u || operation.function == 0u) return false;
+    return operation.function != 5u || operation.value != 0u;
+}
+
 void notePushed(const Operation& operation) {
-    if (!resolvesAfterRecord(operation.queue)) return;
+    if (!resolvesAfterRecord(operation.queue) && !(resolvesAfterWaits(operation.queue) && orderingWait(operation))) return;
     auto& state = catchUp();
     std::lock_guard lock(state.mutex);
     state.lastPushed[operation.queue] = {operation.submission, operation.packetOffset};
 }
 
 void awaitOwnRecord(std::uint32_t queue) {
-    if (!resolvesAfterRecord(queue)) return;
+    if (!resolvesAfterRecord(queue) && !resolvesAfterWaits(queue)) return;
     auto& state = catchUp();
     std::pair<std::uint64_t, std::uint32_t> last;
     {
@@ -427,7 +441,11 @@ void awaitOwnRecord(std::uint32_t queue) {
     }
     if (Loop::Passed(queue, last.first, last.second)) return;
     state.waits.fetch_add(1, std::memory_order_relaxed);
-    if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
+    if (!resolvesAfterRecord(queue)) {
+        for (std::uint32_t round = 0; round < 10u; ++round) {
+            if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
+        }
+    } else if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
     if (state.timeouts.fetch_add(1, std::memory_order_relaxed) < 20u) std::fprintf(stderr, "[recode-resolve-after-record] queue 0x%x waited 2 s for submission %llu offset %u to be recorded\n", queue, static_cast<unsigned long long>(last.first), last.second);
 }
 
