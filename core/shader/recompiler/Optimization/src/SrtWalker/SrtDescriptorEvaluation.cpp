@@ -424,7 +424,19 @@ void verifyTape(const IrResourcePlan& program, const SrtRuntime& runtime, std::v
             trace->otherReads.insert(trace->otherReads.end(), expectedTrace.otherReads.begin(), expectedTrace.otherReads.end());
         }
     }
-    if (difference.empty() && runtime.userDataUse != nullptr && !sameUserDataUse(*runtime.userDataUse, expectedUse)) difference = "user-data use";
+    if (difference.empty() && runtime.userDataUse != nullptr && !sameUserDataUse(*runtime.userDataUse, expectedUse)) {
+        const auto& tapeUse = *runtime.userDataUse;
+        auto tapeReads = tapeUse.reads;
+        auto expectedReads = expectedUse.reads;
+        for (auto* reads : {&tapeReads, &expectedReads}) {
+            std::sort(reads->begin(), reads->end());
+            reads->erase(std::unique(reads->begin(), reads->end()), reads->end());
+        }
+        const bool covers = (tapeUse.asBase & expectedUse.asBase) == expectedUse.asBase && (tapeUse.asValue & expectedUse.asValue) == expectedUse.asValue && std::includes(tapeReads.begin(), tapeReads.end(), expectedReads.begin(), expectedReads.end());
+        char detail[200];
+        std::snprintf(detail, sizeof(detail), "user-data use (tape base %llx value %llx reads %zu, Evaluator base %llx value %llx reads %zu, tape %s)", static_cast<unsigned long long>(tapeUse.asBase), static_cast<unsigned long long>(tapeUse.asValue), tapeReads.size(), static_cast<unsigned long long>(expectedUse.asBase), static_cast<unsigned long long>(expectedUse.asValue), expectedReads.size(), covers ? "covers" : "misses some");
+        difference = detail;
+    }
     static std::atomic<std::uint64_t> walks {0};
     static std::atomic<std::uint64_t> differences {0};
     const auto walked = walks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -470,7 +482,8 @@ bool ApplySourceBlockGuards(const IrResourcePlan& program, std::span<const std::
 }
 
 bool EvaluateRuntimeSourcesImpl(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, bool evaluateFlat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison, std::uint32_t* nullRootReads) {
-    const bool planInputs = !SrtAllBranches() && evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
+    static const bool tapeAllBranches = std::getenv("APS5_NO_SRT_TAPE_ALL_BRANCHES") == nullptr;
+    const bool planInputs = (tapeAllBranches || !SrtAllBranches()) && evaluateFlat && sources.data() == program.materializationSources.data() && sources.size() == program.materializationSources.size() && cleanFlatSlots.data() == program.cleanFlatSlots.data() && cleanFlatSlots.size() == program.cleanFlatSlots.size();
     if (planInputs) {
         if (const auto* tape = SrtTape::For(program); tape != nullptr) {
             const auto leavesBefore = runtime.readTrace != nullptr ? runtime.readTrace->leaves.size() : 0;

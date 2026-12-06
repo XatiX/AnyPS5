@@ -3644,6 +3644,20 @@ void verifySrtTape() {
         require(tape.asBase != 0u && tape.asValue != 0u && !tape.userDataReads.empty(), "SRT tape: the guarded program's walk reported no user-data use");
     }
 
+    SetSrtAllBranches(true);
+    for (const auto& [image, mode] : std::array<std::pair<const std::array<std::uint32_t, 8>*, std::uint32_t>, 4>{{{&invalid, 0u}, {&invalid, 1u}, {&valid, 0u}, {&valid, 1u}}}) {
+        srt.fill(0u);
+        std::copy(image->begin(), image->end(), srt.begin());
+        std::copy(outputV.begin(), outputV.end(), srt.begin() + 16);
+        srt[20] = mode;
+        const auto runtime = runtimeFor(userData);
+        require(answers(*guardedPlan, runtime), "SRT tape: the tape refused the guarded program's walk with every branch evaluated");
+        const auto tape = walk(*guardedPlan, runtime, true);
+        require(tape == walk(*guardedPlan, runtime, false), "SRT tape: the tape's walk differs from the Evaluator's with every branch evaluated");
+        require(tape.ok && tape.active.size() == imageActivity + 1u && tape.active[imageActivity] == 1u, "SRT tape: the image behind the branch is not active with every branch evaluated");
+    }
+    SetSrtAllBranches(false);
+
     const auto nullRuntime = runtimeFor(nullUserData);
     require(!answers(*guardedPlan, nullRuntime), "SRT tape: the tape answered a walk through a null user-data root");
     const auto nullWalk = walk(*guardedPlan, nullRuntime, true);

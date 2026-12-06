@@ -3,6 +3,7 @@
 #include "Optimization/SrtWalker/SrtAddressArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
+#include "Recompiler.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
 #include <algorithm>
@@ -672,6 +673,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         visited.assign(plan.controlFlow.size(), 0u);
         auto& pending = scratch.pending;
         pending.assign(1, 0u);
+        std::uint32_t conditionNullRoots = 0;
+        if (frame.nullRoots != nullptr) frame.nullRoots = &conditionNullRoots;
         while (!pending.empty()) {
             const auto index = pending.back();
             pending.pop_back();
@@ -684,11 +687,13 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             for (const auto slot : block.flatSlots) activeFlat[slot] = 1u;
             std::uint64_t condition = 0;
             bool cleanEvaluable = false;
+            const auto nullRootsBefore = conditionNullRoots;
             {
                 const SrtBranchScope branch;
                 cleanEvaluable = block.condition != nullptr && runtime.readSpecializationMemory != nullptr && conditionRoots[index] != NoNode && evaluate(frame, conditionRoots[index], condition);
             }
             if (frame.nullRoot) return refuse();
+            if (conditionNullRoots != nullRootsBefore) cleanEvaluable = false;
             if (cleanEvaluable) {
                 if (block.successors.size() < 2) return refuse();
                 pending.push_back(block.successors[static_cast<std::uint32_t>(condition) != 0u ? 0u : 1u]);
@@ -696,8 +701,15 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
                 pending.insert(pending.end(), block.successors.begin(), block.successors.end());
             }
         }
+        if (frame.nullRoots != nullptr) frame.nullRoots = &localNullRoots;
     }
     if (!plan.controlFlow.empty() && !ApplySourceBlockGuards(plan, scratch.visited, active)) return refuse();
+    if (!plan.controlFlow.empty() && SrtAllBranches()) {
+        for (const auto& block : plan.controlFlow) {
+            for (const auto source : block.sources) active[source] = 1u;
+            for (const auto image : block.images) active[imageBase + image] = 1u;
+        }
+    }
     auto& evaluated = scratch.evaluated;
     evaluated.clear();
     evaluated.reserve(plan.materializationSources.size());
