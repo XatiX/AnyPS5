@@ -355,6 +355,7 @@ struct SrtTape::Frame {
     bool nullRoot = false;
     std::uint32_t addressDepth = 0;
     std::size_t descriptorBytes = 0;
+    std::uint32_t* nullRoots = nullptr;
 };
 
 bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const {
@@ -468,6 +469,15 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
                 if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) return false;
             }
             if (base == 0u && !node.loaded) {
+                static const bool handlesNullRoot = [] {
+                    const char* value = std::getenv("APS5_NO_SRT_TAPE_NULL_ROOT");
+                    return value == nullptr || std::strcmp(value, "0") == 0;
+                }();
+                if (frame.nullRoots != nullptr && handlesNullRoot) {
+                    ++(*frame.nullRoots);
+                    result = 0;
+                    return true;
+                }
                 frame.nullRoot = true;
                 return false;
             }
@@ -579,7 +589,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
     return false;
 }
 
-bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const {
+bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources, std::uint32_t* nullRootReads) const {
     if (!plan.srtPlanComplete) return false;
     if (std::any_of(plan.cleanFlatSlots.begin(), plan.cleanFlatSlots.end(), [](std::uint8_t clean) { return clean != 0u; }) && runtime.readSpecializationMemory == nullptr) return false;
     auto* trace = runtime.readTrace;
@@ -628,7 +638,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     } else {
         std::fill_n(states, nodes.size(), std::uint8_t {0});
     }
-    Frame frame {runtime, values, states};
+    std::uint32_t localNullRoots = 0;
+    Frame frame {runtime, values, states, false, 0, 0, nullRootReads != nullptr ? &localNullRoots : nullptr};
 
     struct AttemptScope {
         std::uint32_t& depth;
@@ -726,8 +737,9 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     }
     if (runtime.descriptorScope != nullptr && runtime.descriptorScope(runtime.userContext, 0u) != invalidationsBefore) {
         refuse();
-        return attempt + 1u < 3u && Run(plan, runtime, results, flat, activeSources);
+        return attempt + 1u < 3u && Run(plan, runtime, results, flat, activeSources, nullRootReads);
     }
+    if (nullRootReads != nullptr) *nullRootReads = localNullRoots;
     results.swap(evaluated);
     activeSources.swap(active);
     flat.assign(flattened.begin(), flattened.end());

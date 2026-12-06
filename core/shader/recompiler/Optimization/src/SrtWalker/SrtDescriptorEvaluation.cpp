@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,6 +19,28 @@ namespace ShaderRecompiler {
 namespace {
 
 std::atomic<bool> srtAllBranches{false};
+
+struct SrtTapeStats {
+    std::atomic<std::uint64_t> hits{0};
+    std::atomic<std::uint64_t> nullRoots{0};
+    std::atomic<std::uint64_t> noTape{0};
+    std::atomic<std::uint64_t> refused{0};
+    std::atomic<std::uint64_t> notPlan{0};
+    std::atomic<std::chrono::steady_clock::rep> nextReport{0};
+};
+
+SrtTapeStats& srtTapeStats() {
+    static auto* stats = new SrtTapeStats();
+    return *stats;
+}
+
+void maybeReportSrtTape() {
+    auto& stats = srtTapeStats();
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto due = stats.nextReport.load(std::memory_order_relaxed);
+    if (now < due || !stats.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
+    std::fprintf(stderr, "[srt-tape] hits %llu (nullRoots %llu) noTape %llu refused %llu notPlan %llu\n", static_cast<unsigned long long>(stats.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.nullRoots.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.noTape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.refused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.notPlan.load(std::memory_order_relaxed)));
+}
 
 }
 
@@ -454,14 +477,22 @@ bool EvaluateRuntimeSourcesImpl(const IrResourcePlan& program, std::span<const s
             const auto readsBefore = runtime.readTrace != nullptr ? runtime.readTrace->otherReads.size() : 0;
             std::optional<SrtUserDataUse> useBefore;
             if (SrtTape::Verified() && runtime.userDataUse != nullptr) useBefore = *runtime.userDataUse;
-            if (tape->Run(program, runtime, results, flat, activeSources)) {
+            if (tape->Run(program, runtime, results, flat, activeSources, nullRootReads)) {
                 if (poison != nullptr) poison->clear();
-                if (nullRootReads != nullptr) *nullRootReads = 0;
+                srtTapeStats().hits.fetch_add(1, std::memory_order_relaxed);
+                if (nullRootReads != nullptr && *nullRootReads != 0u) srtTapeStats().nullRoots.fetch_add(*nullRootReads, std::memory_order_relaxed);
+                maybeReportSrtTape();
                 if (SrtTape::Verified()) verifyTape(program, runtime, results, flat, activeSources, poison, nullRootReads, leavesBefore, readsBefore, useBefore ? &*useBefore : nullptr);
                 return true;
             }
+            srtTapeStats().refused.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            srtTapeStats().noTape.fetch_add(1, std::memory_order_relaxed);
         }
+    } else {
+        srtTapeStats().notPlan.fetch_add(1, std::memory_order_relaxed);
     }
+    maybeReportSrtTape();
     return interpretRuntimeSources(program, sources, runtime, results, flat, evaluateFlat, cleanFlatSlots, activeSources, poison, nullRootReads);
 }
 

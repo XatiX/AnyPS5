@@ -17,7 +17,7 @@ public:
     static bool Enabled();
     static bool Verified();
 
-    bool Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const;
+    bool Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources, std::uint32_t* nullRootReads = nullptr) const;
 
     std::size_t Nodes() const { return nodes.size(); }
 
