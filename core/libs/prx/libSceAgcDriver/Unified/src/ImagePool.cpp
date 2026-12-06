@@ -7,7 +7,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <deque>
+#include <map>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -101,6 +104,17 @@ void ImagePool::reportMemory() {
     properties.pNext = &reported;
     accountingContext->memoryProperties2(accountingContext->physical, &properties);
     Graphics::MemoryAccounting::Report(*accountingContext, reported, Graphics::StorageTextureBudgetSnapshot{});
+    std::map<std::tuple<std::uint32_t, std::string, VkDeviceSize>, std::pair<std::uint64_t, VkDeviceSize>> sizes;
+    for (const auto& allocation : Graphics::MemoryAccounting::Read(accountingContext->device).allocations) {
+        auto& entry = sizes[{allocation.heap, allocation.category, allocation.bytes}];
+        entry.first++;
+        entry.second += allocation.retained;
+    }
+    for (const auto& [key, entry] : sizes) {
+        const auto total = std::get<2>(key) * entry.first;
+        if (total < (VkDeviceSize{32} << 20u) || std::get<1>(key).starts_with("recode ") || std::get<1>(key).starts_with("guest memory")) continue;
+        std::fprintf(stderr, "[gpu-memory] heap=%u category=\"%s\" %llu allocations of %llu KiB, %llu MiB, retained %llu MiB\n", std::get<0>(key), std::get<1>(key).c_str(), static_cast<unsigned long long>(entry.first), static_cast<unsigned long long>(std::get<2>(key) >> 10u), static_cast<unsigned long long>(total >> 20u), static_cast<unsigned long long>(entry.second >> 20u));
+    }
 }
 
 void ImagePool::relieve(std::uint32_t memoryType) {
