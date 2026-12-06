@@ -174,6 +174,7 @@ public:
     [[nodiscard]] std::uint64_t UseClock() const;
     [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t since) const;
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> Spans(bool written) const;
+    [[nodiscard]] std::string Kinds() const;
     struct MirrorSpans {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> quiet;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> busy;

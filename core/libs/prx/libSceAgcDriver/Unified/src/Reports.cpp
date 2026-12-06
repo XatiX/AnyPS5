@@ -157,6 +157,7 @@ std::string footprintLine() {
             text += " " + std::to_string(ResidencyService::Get().BoundWithin(ResidencyService::Get().UseSpans(0, true)) >> 20);
             text += " MiB\n";
         }
+        if (surfaces != nullptr && !text.empty()) text += surfaces->Kinds();
         marks.emplace_back(surfaces != nullptr ? surfaces->UseClock() + 1 : 0, ResidencyService::Get().Frame());
         if (marks.size() > 6) marks.pop_front();
     }

@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <exception>
 #include <mutex>
+#include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -936,6 +938,50 @@ std::uint64_t SurfaceTable::IdleBytes(std::uint64_t since) const {
         if (surface->used < since) bytes += surface->key.bytes;
     }
     return bytes;
+}
+
+std::string SurfaceTable::Kinds() const {
+    struct Group {
+        std::uint64_t count = 0;
+        std::uint64_t bytes = 0;
+    };
+    std::map<std::tuple<bool, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, Group> groups;
+    Group totals[2];
+    std::uint64_t covered[2]{};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans[2];
+    {
+        std::lock_guard lock(mutex);
+        for (const auto& [key, surface] : surfaces) {
+            const bool written = surface->lastWriter != 0u || surface->gpuNewer;
+            auto& group = groups[{written, key.width, key.height, key.depth, key.format, key.mips}];
+            group.count++;
+            group.bytes += key.bytes;
+            totals[written ? 1 : 0].count++;
+            totals[written ? 1 : 0].bytes += key.bytes;
+            spans[written ? 1 : 0].emplace_back(key.address, key.address + key.bytes);
+        }
+    }
+    for (std::size_t kind = 0; kind < 2u; ++kind) {
+        std::sort(spans[kind].begin(), spans[kind].end());
+        std::uint64_t end = 0;
+        for (const auto& [from, to] : spans[kind]) {
+            if (to <= end) continue;
+            covered[kind] += to - std::max(from, end);
+            end = to;
+        }
+    }
+    std::vector<std::pair<std::uint64_t, std::string>> rows;
+    for (const auto& [key, group] : groups) {
+        char text[128];
+        std::snprintf(text, sizeof(text), "%s %ux%ux%u format %u mips %u x%llu %llu MiB", std::get<0>(key) ? "written" : "memory", std::get<1>(key), std::get<2>(key), std::get<3>(key), std::get<4>(key), std::get<5>(key), static_cast<unsigned long long>(group.count), static_cast<unsigned long long>(group.bytes >> 20u));
+        rows.emplace_back(group.bytes, text);
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+    char head[256];
+    std::snprintf(head, sizeof(head), "[recode-image-kinds] by guest bytes: made from memory %llu records %llu MiB over %llu MiB of memory; GPU-written %llu records %llu MiB over %llu MiB of memory; largest:", static_cast<unsigned long long>(totals[0].count), static_cast<unsigned long long>(totals[0].bytes >> 20u), static_cast<unsigned long long>(covered[0] >> 20u), static_cast<unsigned long long>(totals[1].count), static_cast<unsigned long long>(totals[1].bytes >> 20u), static_cast<unsigned long long>(covered[1] >> 20u));
+    std::string line = head;
+    for (std::size_t index = 0; index < rows.size() && index < 24u; ++index) line += (index == 0u ? " " : "; ") + rows[index].second;
+    return line + "\n";
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> SurfaceTable::Spans(bool written) const {
