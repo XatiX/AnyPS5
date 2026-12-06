@@ -924,6 +924,43 @@ std::uint64_t SurfaceTable::ParkedMemory() const {
     return parkedBytes;
 }
 
+std::uint64_t SurfaceTable::UseClock() const {
+    std::lock_guard lock(mutex);
+    return clock;
+}
+
+std::uint64_t SurfaceTable::IdleBytes(std::uint64_t since) const {
+    std::lock_guard lock(mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [key, surface] : surfaces) {
+        if (surface->used < since) bytes += surface->key.bytes;
+    }
+    return bytes;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> SurfaceTable::Spans(bool written) const {
+    std::lock_guard lock(mutex);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    for (const auto& [key, surface] : surfaces) {
+        if ((surface->lastWriter != 0u) == written) spans.emplace_back(key.address, key.bytes);
+    }
+    return spans;
+}
+
+SurfaceTable::MirrorSpans SurfaceTable::SpansForMirror(std::uint64_t quietBefore) const {
+    std::lock_guard lock(mutex);
+    MirrorSpans spans;
+    for (const auto& [key, surface] : surfaces) {
+        if (surface->lastWriter != 0u || surface->gpuNewer || surface->mirrorStale) {
+            spans.written.emplace_back(key.address, key.bytes);
+            continue;
+        }
+        const bool quiet = surface->state == State::Ready && !surface->refreshing && !surface->retired && surface->mirrorUse != 0u && surface->mirrorUse < quietBefore;
+        (quiet ? spans.quiet : spans.busy).emplace_back(key.address, key.bytes);
+    }
+    return spans;
+}
+
 std::pair<std::uint64_t, std::uint64_t> SurfaceTable::RetiredAlive() const {
     std::lock_guard lock(mutex);
     std::erase_if(retiredSurfaces, [](const std::weak_ptr<Surface>& surface) { return surface.expired(); });

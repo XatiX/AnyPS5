@@ -251,7 +251,7 @@ std::uint64_t VulkanResidency::BudgetBytes() const {
     const auto spare = report.usage < report.budget ? report.budget - report.usage : 0;
     const auto room = owned + spare;
     const auto headroom = headroomBytes();
-    return room > headroom ? room - headroom : PoolBytes;
+    return std::max(room > headroom ? room - headroom : MinimumBudgetBytes, MinimumBudgetBytes);
 }
 
 }

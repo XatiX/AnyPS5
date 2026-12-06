@@ -92,6 +92,7 @@ public:
     void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
     [[nodiscard]] bool Pending() const;
     std::vector<GuestSpan> Evict(std::uint64_t frame);
+    std::vector<GuestSpan> Release(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] UploadCounts Counts() const;
 
 private:

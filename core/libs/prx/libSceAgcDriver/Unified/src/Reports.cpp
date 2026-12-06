@@ -12,6 +12,8 @@
 #include "prx/libSceAgcDriver/Unified/include/ProofVerdict.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/MallocManagedSize.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordVerify.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
@@ -28,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <map>
 #include <set>
@@ -116,6 +119,36 @@ std::string footprintLine() {
         static_cast<unsigned long long>(pool.spareBlocks), static_cast<unsigned long long>(pool.blocksAllocated), static_cast<unsigned long long>(pool.dedicatedAllocated),
         static_cast<unsigned long long>(surfaces != nullptr ? surfaces->ParkedMemory() >> 20 : 0u));
     std::string text = line;
+    MallocManagedSize heap{};
+    heap.size = sizeof(MallocManagedSize);
+    heap.version = 1;
+    if (!text.empty() && text.back() == '\n' && GuestHeap::GuestHeapStatsFast_nid_postfix(&heap) == 0) {
+        text.pop_back();
+        text += "; the game's malloc holds " + std::to_string(heap.currentInuseSize >> 20) + " MiB in use of " + std::to_string(heap.currentSystemSize >> 20) + " MiB taken from the host heap (peak " + std::to_string(heap.maxSystemSize >> 20) + " MiB)\n";
+    }
+    static std::mutex marksMutex;
+    static std::deque<std::pair<std::uint64_t, std::uint64_t>> marks;
+    {
+        std::lock_guard lock(marksMutex);
+        if (!text.empty() && text.back() == '\n' && !marks.empty()) {
+            text.pop_back();
+            text += "; not used for 1, 3 and 6 reports: image records";
+            for (const std::size_t back : {std::size_t{1}, std::size_t{3}, std::size_t{6}}) text += " " + (marks.size() >= back && surfaces != nullptr ? std::to_string(surfaces->IdleBytes(marks[marks.size() - back].first) >> 20) : std::string("-"));
+            text += " MiB; mirror bound under image records made from memory and under GPU-written ones:";
+            for (const bool written : {false, true}) {
+                std::vector<GuestSpan> spans;
+                if (surfaces != nullptr) {
+                    for (const auto& [address, bytes] : surfaces->Spans(written)) spans.push_back({address, bytes});
+                }
+                text += " " + std::to_string(ResidencyService::Get().BoundWithin(std::move(spans)) >> 20);
+            }
+            text += " MiB; mirror not used for 1, 3 and 6 reports:";
+            for (const std::size_t back : {std::size_t{1}, std::size_t{3}, std::size_t{6}}) text += " " + (marks.size() >= back ? std::to_string(ResidencyService::Get().IdleBytes(marks[marks.size() - back].second) >> 20) : std::string("-"));
+            text += " MiB\n";
+        }
+        marks.emplace_back(surfaces != nullptr ? surfaces->UseClock() + 1 : 0, ResidencyService::Get().Frame());
+        if (marks.size() > 6) marks.pop_front();
+    }
     if (pool.bufferBytesReclaimed != 0u && !text.empty() && text.back() == '\n') {
         text.pop_back();
         text += "; idle buffers reclaimed for images " + std::to_string(pool.bufferBytesReclaimed >> 20) + " MiB (" + std::to_string(pool.pressureReliefs) + " times above 92 % of the heap budget)\n";

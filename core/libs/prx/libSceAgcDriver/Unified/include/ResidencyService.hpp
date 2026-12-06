@@ -65,6 +65,9 @@ public:
     [[nodiscard]] std::uint64_t Removals() const;
     [[nodiscard]] std::uint64_t ReadBackBytes() const;
     [[nodiscard]] std::uint64_t BoundBytes() const;
+    [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t since) const;
+    [[nodiscard]] std::uint64_t BoundWithin(std::vector<GuestSpan> spans) const;
+    std::uint64_t ReleaseUnderImages(std::vector<GuestSpan> quiet, std::vector<GuestSpan> excluded);
     [[nodiscard]] std::string Line() const;
 
 private:
@@ -102,7 +105,10 @@ private:
     std::uint64_t readBackMissedBytes = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> queued;
     std::map<std::uint64_t, std::uint64_t> served;
+    std::map<std::uint64_t, std::uint64_t> imageServed;
     std::uint64_t touchedFrame = 0;
+    std::uint64_t imageReleases = 0;
+    std::uint64_t imageReleasedBytes = 0;
     std::deque<std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>> importSpaces;
     std::uint64_t importSerial = 0;
     std::uint64_t importMaps = 0;

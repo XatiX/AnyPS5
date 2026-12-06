@@ -184,12 +184,31 @@ bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
     return it != ranges.end() && size <= it->second.end - address;
 }
 
-std::optional<Chunk> Residency::take() {
+thread_local std::uint32_t imageBindDepth = 0;
+thread_local std::uint64_t imageBindFirst = 0;
+thread_local std::uint64_t imageBindEnd = 0;
+
+Residency::ImageBinds::ImageBinds(std::uint64_t address, std::uint64_t bytes) {
+    ++imageBindDepth;
+    imageBindFirst = address;
+    imageBindEnd = address + bytes;
+}
+
+Residency::ImageBinds::~ImageBinds() {
+    --imageBindDepth;
+}
+
+bool Residency::ImageBinds::Active() {
+    return imageBindDepth != 0u;
+}
+
+std::optional<Chunk> Residency::take(std::uint64_t address) {
     std::optional<std::uint32_t> pick;
     std::size_t fewest = std::numeric_limits<std::size_t>::max();
+    const std::uint8_t images = imageBindDepth != 0u && address >= imageBindFirst && address + ChunkBytes <= imageBindEnd ? 1u : 0u;
     for (std::uint32_t pool = 0; pool < poolFree.size(); ++pool) {
         const auto available = poolFree[pool].size();
-        if (available != 0u && available < fewest) {
+        if (available != 0u && available < fewest && poolImages[pool] == images) {
             fewest = available;
             pick = pool;
         }
@@ -201,6 +220,8 @@ std::optional<Chunk> Residency::take() {
         if (reuses) retiredPools.pop_back();
         else ++pools;
         if (poolFree.size() <= pool) poolFree.resize(pool + 1u);
+        if (poolImages.size() < poolFree.size()) poolImages.resize(poolFree.size(), 0u);
+        poolImages[pool] = images;
         poolFree[pool].reserve(PoolChunks);
         for (auto index = PoolChunks; index-- > 0;) poolFree[pool].push_back(index);
         ++livePools;
@@ -214,6 +235,7 @@ std::optional<Chunk> Residency::take() {
 
 void Residency::put(Chunk chunk) {
     if (poolFree.size() <= chunk.pool) poolFree.resize(chunk.pool + 1u);
+    if (poolImages.size() < poolFree.size()) poolImages.resize(poolFree.size(), 0u);
     poolFree[chunk.pool].push_back(chunk.index);
 }
 
@@ -286,7 +308,7 @@ std::vector<GuestSpan> Residency::MakeResident(std::uint64_t address, std::uint6
             joined.push_back(index);
             continue;
         }
-        const auto taken = take();
+        const auto taken = take(chunk);
         if (!taken) {
             ++refusedCount;
             break;
@@ -475,6 +497,72 @@ std::vector<GuestSpan> Residency::Evict(std::uint64_t frame) {
         evicted.push_back({oldest->first, oldest->second.end - oldest->first});
     }
     return evicted;
+}
+
+std::uint64_t Residency::IdleBytes(std::uint64_t frame) const {
+    std::lock_guard lock(mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [origin, range] : ranges) {
+        if (range.lastUse < frame) bytes += range.heldChunks * ChunkBytes;
+    }
+    return bytes;
+}
+
+std::uint64_t Residency::BoundWithin(const std::vector<GuestSpan>& merged) const {
+    std::lock_guard lock(mutex);
+    std::uint64_t bytes = 0;
+    for (const auto& [chunk, held] : bound) {
+        const auto after = std::upper_bound(merged.begin(), merged.end(), chunk, [](std::uint64_t address, const GuestSpan& span) { return address < span.address; });
+        if (after != merged.begin() && chunk - std::prev(after)->address < std::prev(after)->size) bytes += ChunkBytes;
+    }
+    return bytes;
+}
+
+std::vector<GuestSpan> Residency::ReleaseChunks(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded) {
+    std::vector<GuestSpan> released;
+    std::lock_guard lock(mutex);
+    const auto kept = [&](std::uint64_t chunk) {
+        const auto after = std::upper_bound(excluded.begin(), excluded.end(), chunk, [](std::uint64_t address, const GuestSpan& span) { return address < span.address; });
+        if (after != excluded.end() && after->address < chunk + ChunkBytes) return true;
+        return after != excluded.begin() && chunk - std::prev(after)->address < std::prev(after)->size;
+    };
+    for (const auto& span : spans) {
+        if (span.size < ChunkBytes || span.address > std::numeric_limits<std::uint64_t>::max() - span.size) continue;
+        const auto end = span.address + span.size;
+        auto it = ranges.upper_bound(span.address);
+        if (it != ranges.begin() && std::prev(it)->second.end > span.address) --it;
+        for (; it != ranges.end() && it->first < end; ++it) {
+            auto& range = it->second;
+            const auto from = std::max(span.address, it->first);
+            const auto to = std::min(end, range.end);
+            if (range.heldChunks == 0 || to <= from) continue;
+            const auto first = static_cast<std::size_t>((from - range.origin + ChunkBytes - 1) / ChunkBytes);
+            const auto last = std::min(static_cast<std::size_t>((to - range.origin) / ChunkBytes), range.held.size());
+            std::vector<ChunkBind> binds;
+            for (auto index = first; index < last; ++index) {
+                if (!range.held[index]) continue;
+                const auto chunk = range.origin + index * ChunkBytes;
+                if (kept(chunk)) continue;
+                const auto found = bound.find(chunk);
+                if (found == bound.end() || found->second.holders != 1u) continue;
+                range.held[index] = false;
+                --range.heldChunks;
+                binds.push_back({chunk - segmentBase(chunk), found->second.chunk, false});
+                put(found->second.chunk);
+                bound.erase(found);
+                if (!released.empty() && released.back().address + released.back().size == chunk) released.back().size += ChunkBytes;
+                else released.push_back({chunk, ChunkBytes});
+            }
+            if (binds.empty()) continue;
+            if (const auto* segment = segmentOf(range.origin)) device.Bind(segment->handle, binds);
+            boundBytes -= binds.size() * ChunkBytes;
+        }
+    }
+    if (!released.empty()) {
+        trimPools();
+        unbinds.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return released;
 }
 
 void Residency::SetBudget(std::uint64_t bytes) {

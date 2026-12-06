@@ -117,6 +117,7 @@ void ResidencyService::Detach() {
     refreshPendingLocked();
     mirrorTable.reset();
     served.clear();
+    imageServed.clear();
     importSpaces.clear();
     cmdCopyBufferFn = nullptr;
     stagingPool.clear();
@@ -245,6 +246,9 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
         }
     }
     if (auto [at, added] = served.try_emplace(address, end); !added) at->second = std::max(at->second, end);
+    if (Residency::ImageBinds::Active()) {
+        if (auto [at, added] = imageServed.try_emplace(address, end); !added) at->second = std::max(at->second, end);
+    }
     const auto now = frame.load(std::memory_order_relaxed);
     ledger->Touch(address, now);
     for (const auto& [from, to] : committed) {
@@ -952,6 +956,69 @@ std::uint64_t ResidencyService::BoundBytes() const {
     return ledger->Counts().boundBytes;
 }
 
+std::uint64_t ResidencyService::IdleBytes(std::uint64_t since) const {
+    if (!Attached()) return 0;
+    std::lock_guard lock(mutex);
+    return ledger->IdleBytes(since);
+}
+
+std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet, std::vector<GuestSpan> excluded) {
+    if (!Attached() || quiet.empty()) return 0;
+    const auto hull = [](GuestSpan span) {
+        const auto first = span.address & ~(ChunkBytes - 1);
+        return GuestSpan{first, ((span.address + span.size + ChunkBytes - 1) & ~(ChunkBytes - 1)) - first};
+    };
+    const auto merge = [](std::vector<GuestSpan>& spans) {
+        std::sort(spans.begin(), spans.end(), [](const GuestSpan& left, const GuestSpan& right) { return left.address < right.address; });
+        std::vector<GuestSpan> merged;
+        for (const auto& span : spans) {
+            if (!merged.empty() && span.address <= merged.back().address + merged.back().size) merged.back().size = std::max(merged.back().size, span.address + span.size - merged.back().address);
+            else merged.push_back(span);
+        }
+        spans = std::move(merged);
+    };
+    const auto within = [](const std::vector<GuestSpan>& merged, std::uint64_t address, std::uint64_t end) {
+        const auto after = std::upper_bound(merged.begin(), merged.end(), address, [](std::uint64_t value, const GuestSpan& span) { return value < span.address; });
+        return after != merged.begin() && end - std::prev(after)->address <= std::prev(after)->size;
+    };
+    merge(quiet);
+    std::vector<GuestSpan> hulls;
+    hulls.reserve(quiet.size());
+    for (const auto& span : quiet) hulls.push_back(hull(span));
+    merge(hulls);
+    std::lock_guard lock(mutex);
+    const auto forImages = [&](std::uint64_t address, std::uint64_t end) {
+        const auto found = imageServed.find(address);
+        return found != imageServed.end() && end <= found->second;
+    };
+    for (const auto& [address, end] : served) {
+        if (!forImages(address, end)) excluded.push_back({address, end - address});
+    }
+    merge(excluded);
+    const auto released = uploads->Release(quiet, excluded);
+    if (released.empty()) return 0;
+    std::erase_if(served, [&](const auto& entry) { return forImages(entry.first, entry.second) && within(hulls, entry.first, entry.second); });
+    std::erase_if(imageServed, [&](const auto& entry) { return !served.contains(entry.first); });
+    std::uint64_t bytes = 0;
+    for (const auto& span : released) bytes += span.size;
+    ++imageReleases;
+    imageReleasedBytes += bytes;
+    refreshPendingLocked();
+    return bytes;
+}
+
+std::uint64_t ResidencyService::BoundWithin(std::vector<GuestSpan> spans) const {
+    if (!Attached() || spans.empty()) return 0;
+    std::sort(spans.begin(), spans.end(), [](const GuestSpan& left, const GuestSpan& right) { return left.address < right.address; });
+    std::vector<GuestSpan> merged;
+    for (const auto& span : spans) {
+        if (!merged.empty() && span.address <= merged.back().address + merged.back().size) merged.back().size = std::max(merged.back().size, span.address + span.size - merged.back().address);
+        else merged.push_back(span);
+    }
+    std::lock_guard lock(mutex);
+    return ledger->BoundWithin(merged);
+}
+
 std::string ResidencyService::Line() const {
     if (!Attached()) return {};
     std::lock_guard lock(mutex);
@@ -984,6 +1051,11 @@ std::string ResidencyService::Line() const {
     {
         char text[192];
         std::snprintf(text, sizeof(text), "[recode-mirror-spaces] served %llu, refused %llu, %llu MiB\n", static_cast<unsigned long long>(spacesServed), static_cast<unsigned long long>(spacesRefused), static_cast<unsigned long long>(spaceBytes >> 20));
+        spaces += text;
+    }
+    if (imageReleases != 0) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "[recode-mirror-release] %llu MiB released under decoded image records in %llu sweeps\n", static_cast<unsigned long long>(imageReleasedBytes >> 20), static_cast<unsigned long long>(imageReleases));
         spaces += text;
     }
     return std::string(line) + table + spaces;

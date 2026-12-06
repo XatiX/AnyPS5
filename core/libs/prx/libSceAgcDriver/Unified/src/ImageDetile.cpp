@@ -6,6 +6,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include <cstdlib>
@@ -60,6 +62,39 @@ std::vector<std::uint8_t> changedLayers(const Surface& surface, const VulkanSurf
 
 }
 
+namespace {
+
+std::uint64_t mirrorQuietFrames() {
+    static const std::uint64_t frames = [] {
+        const char* value = std::getenv("APS5_RECODE_MIRROR_RELEASE_FRAMES");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{120};
+    }();
+    return frames;
+}
+
+void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
+    static std::uint64_t swept = 0;
+    const auto quietFrames = mirrorQuietFrames();
+    if (quietFrames == 0u || frame < swept + quietFrames) return;
+    swept = frame;
+    const auto spans = table.SpansForMirror(frame - quietFrames);
+    if (spans.quiet.empty()) return;
+    std::vector<GuestSpan> quiet;
+    quiet.reserve(spans.quiet.size());
+    const auto& pages = MemoryCore::Get().Pages();
+    std::vector<GuestSpan> excluded;
+    excluded.reserve(spans.written.size() + spans.busy.size());
+    for (const auto& [address, bytes] : spans.quiet) {
+        if (pages.GpuWrittenIn(address, bytes) || !Depths().Overlapping(address, bytes).empty()) excluded.push_back({address, bytes});
+        else quiet.push_back({address, bytes});
+    }
+    for (const auto& [address, bytes] : spans.written) excluded.push_back({address, bytes});
+    for (const auto& [address, bytes] : spans.busy) excluded.push_back({address, bytes});
+    static_cast<void>(ResidencyService::Get().ReleaseUnderImages(std::move(quiet), std::move(excluded)));
+}
+
+}
+
 SurfaceDetiler::SurfaceDetiler(const Graphics::Context& context) : context(context), detiler(std::make_unique<Graphics::TextureDetiler>(context)) {}
 
 SurfaceDetiler::~SurfaceDetiler() = default;
@@ -79,6 +114,9 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
     std::vector<Served> served;
     served.reserve(surfaces.size());
     std::size_t directCount = 0;
+    const auto mirrorFrame = ResidencyService::Get().Frame();
+    for (const auto& surface : surfaces) surface->mirrorUse = mirrorFrame;
+    releaseQuietMirror(table, mirrorFrame);
     for (const auto& surface : surfaces) {
         auto* vulkan = dynamic_cast<VulkanSurface*>(surface->device.get());
         if (vulkan == nullptr) {
@@ -88,7 +126,11 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         }
         const auto& key = surface->key;
         RouteMemory::OwnedSpan span;
-        if (!RouteMemory::ServeOwned(context, key.address, key.bytes, &span) || span.handle == 0u || key.address < span.origin) {
+        const bool resident = [&] {
+            const Residency::ImageBinds imageBinds(key.address, key.bytes);
+            return RouteMemory::ServeOwned(context, key.address, key.bytes, &span);
+        }();
+        if (!resident || span.handle == 0u || key.address < span.origin) {
             counts.refused++;
             refused("surface memory not resident");
             continue;
