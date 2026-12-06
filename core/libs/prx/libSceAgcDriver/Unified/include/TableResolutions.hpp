@@ -15,6 +15,8 @@ namespace AgcDriver::Unified::Tables {
 
 inline constexpr std::size_t ResolutionKeyEntries = 64;
 inline constexpr std::size_t ResolutionBytes = std::size_t{768} << 20u;
+inline constexpr std::uint64_t ResolutionIdleFinds = 16384;
+inline constexpr std::uint64_t ResolutionIdleChecks = 4;
 
 struct ResolutionCounts {
     std::uint64_t hits = 0;
@@ -53,7 +55,7 @@ class TableResolutions {
 public:
     using Resolve = std::function<std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>()>;
 
-    explicit TableResolutions(std::size_t budget = ResolutionBytes, bool comparesContent = true) : budget(budget), comparesContent(comparesContent) {}
+    explicit TableResolutions(std::size_t budget = ResolutionBytes, bool comparesContent = true, std::uint64_t idleFinds = 0) : budget(budget), comparesContent(comparesContent), idleFinds(idleFinds) {}
 
     [[nodiscard]] std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve);
     [[nodiscard]] ResolutionCounts Counts() const;
@@ -67,14 +69,19 @@ private:
         std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
         std::size_t bytes = 0;
         std::uint64_t used = 0;
+        std::uint64_t found = 0;
     };
     using Order = std::list<Entry>;
 
     void insert(Entry entry);
     void evictOldest();
+    void evictIdle();
 
     std::size_t budget;
     bool comparesContent;
+    std::uint64_t idleFinds;
+    std::uint64_t finds = 0;
+    std::uint64_t idleCheck = 0;
     Order order;
     std::unordered_map<std::uint64_t, std::vector<Order::iterator>> byKey;
     std::size_t bytes = 0;

@@ -193,6 +193,7 @@ std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecomp
 }
 
 std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve) {
+    if (idleFinds != 0u && ++finds >= idleCheck) evictIdle();
     fillDirectSamplers(info, snapshot, samplersScratch);
     bool known = false;
     bool samplersOnly = false;
@@ -206,6 +207,7 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
             if (columns) {
                 if (entry != order.begin()) order.splice(order.begin(), order, entry);
                 entry->used = ++clock;
+                entry->found = finds;
                 if (usedContent) {
                     entry->tables = snapshot.tables.tables;
                     entry->nested = snapshot.tables.nested;
@@ -287,7 +289,7 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
     if (samplersOnly) counts.samplersChanged++;
     else if (known) counts.changed++;
     else counts.fresh++;
-    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, samplersScratch, resolved, 0u, ++clock};
+    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, samplersScratch, resolved, 0u, ++clock, finds};
     entry.bytes = sizeof(Entry) + columnBytes(entry.tables) + columnBytes(entry.nested) + resolvedBytes(*resolved);
     if (entry.bytes <= budget) insert(std::move(entry));
     return resolved;
@@ -316,6 +318,13 @@ void TableResolutions::evictOldest() {
     bytes -= last->bytes;
     order.erase(last);
     counts.evicted++;
+}
+
+void TableResolutions::evictIdle() {
+    idleCheck = finds + std::max<std::uint64_t>(idleFinds / ResolutionIdleChecks, 1u);
+    while (order.size() > 1u && finds - std::prev(order.end())->found > idleFinds) {
+        evictOldest();
+    }
 }
 
 ResolutionCounts TableResolutions::Counts() const {
