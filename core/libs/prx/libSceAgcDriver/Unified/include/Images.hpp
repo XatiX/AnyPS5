@@ -133,6 +133,7 @@ struct TableCounts {
 
 [[nodiscard]] bool WatchesRecords();
 void WatchRecord(const char* event, const Surface& surface, const std::string& detail);
+void PrintLifeOver(std::uint64_t address, std::uint64_t bytes, std::size_t limit);
 
 class SurfaceTable {
 public:

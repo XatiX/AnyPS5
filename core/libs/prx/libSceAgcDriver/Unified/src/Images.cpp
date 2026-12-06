@@ -62,7 +62,49 @@ LifeWatch& lifeWatch() {
     return watch;
 }
 
+struct LifeEntry {
+    double milliseconds = 0.0;
+    const char* event = "";
+    SurfaceKey key{};
+    bool gpuNewer = false;
+    std::uint64_t writer = 0;
+    std::string detail;
+};
+
+struct LifeRing {
+    std::mutex mutex;
+    std::vector<LifeEntry> entries;
+    std::size_t next = 0;
+};
+
+constexpr std::size_t LifeRingEntries = 262144;
+
+bool ringsLife() {
+    static const bool rings = std::getenv("APS5_RECODE_LIFE_RING") != nullptr;
+    return rings;
+}
+
+LifeRing& lifeRing() {
+    static LifeRing ring;
+    return ring;
+}
+
+void ringLife(const char* event, const Surface& surface, const std::string& detail) {
+    static const auto start = std::chrono::steady_clock::now();
+    auto& ring = lifeRing();
+    std::lock_guard lock(ring.mutex);
+    if (ring.entries.empty()) ring.entries.resize(LifeRingEntries);
+    auto& entry = ring.entries[ring.next++ % LifeRingEntries];
+    entry.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    entry.event = event;
+    entry.key = surface.key;
+    entry.gpuNewer = surface.gpuNewer;
+    entry.writer = surface.lastWriter;
+    entry.detail = detail.substr(0, std::min<std::size_t>(detail.size(), 200u));
+}
+
 void watchLife(const char* event, const Surface& surface, const std::string& detail = {}) {
+    if (ringsLife()) ringLife(event, surface, detail);
     auto& watch = lifeWatch();
     if (watch.ranges.empty()) return;
     const auto& key = surface.key;
@@ -76,7 +118,7 @@ void watchLife(const char* event, const Surface& surface, const std::string& det
 }
 
 bool watchesLife() {
-    return !lifeWatch().ranges.empty();
+    return ringsLife() || !lifeWatch().ranges.empty();
 }
 
 }
@@ -87,6 +129,23 @@ bool WatchesRecords() {
 
 void WatchRecord(const char* event, const Surface& surface, const std::string& detail) {
     watchLife(event, surface, detail);
+}
+
+void PrintLifeOver(std::uint64_t address, std::uint64_t bytes, std::size_t limit) {
+    if (!ringsLife()) return;
+    auto& ring = lifeRing();
+    std::lock_guard lock(ring.mutex);
+    if (ring.entries.empty()) return;
+    std::vector<const LifeEntry*> found;
+    const auto held = std::min(ring.next, LifeRingEntries);
+    for (std::size_t back = 1; back <= held && found.size() < limit; ++back) {
+        const auto& entry = ring.entries[(ring.next - back) % LifeRingEntries];
+        if (entry.key.address < address + bytes && address < entry.key.address + entry.key.bytes) found.push_back(&entry);
+    }
+    for (auto at = found.rbegin(); at != found.rend(); ++at) {
+        const auto& entry = **at;
+        std::fprintf(stderr, "[recode-life-ring] over 0x%llx: %.3f ms %s 0x%llx+0x%llx %ux%u mips %u format %u tile %u gpu-newer %u writer %016llx%s%s\n", static_cast<unsigned long long>(address), entry.milliseconds, entry.event, static_cast<unsigned long long>(entry.key.address), static_cast<unsigned long long>(entry.key.bytes), entry.key.width, entry.key.height, entry.key.mips, entry.key.format, entry.key.tileMode, entry.gpuNewer ? 1u : 0u, static_cast<unsigned long long>(entry.writer), entry.detail.empty() ? "" : ": ", entry.detail.c_str());
+    }
 }
 
 std::optional<ImageKey> KeyOf(std::span<const std::uint32_t, 8> words, std::string& reason) {
