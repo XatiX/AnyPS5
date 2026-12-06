@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 
@@ -24,12 +25,26 @@ bool hasDepth(VkFormat format) {
     return format != VK_FORMAT_S8_UINT;
 }
 
-std::uint64_t planeBytes(const DepthKey& key) {
+std::uint64_t alignUp(std::uint64_t value, std::uint64_t alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+std::uint64_t planeBytes(const DepthKey& key, std::uint32_t swizzle = Graphics::XorSwizzleMode(Graphics::TextureTileMode::kZ64KBX)) {
+    if (key.width == 0u || key.height == 0u) return 0u;
     const std::uint64_t texel = key.format == VK_FORMAT_D16_UNORM || key.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
+    if (swizzle == Graphics::XorSwizzleMode(Graphics::TextureTileMode::kZ64KBX)) {
+        const std::uint64_t tileWidth = texel == 2u ? 256u : 128u;
+        const std::uint64_t tileHeight = 128u;
+        return alignUp(key.width, tileWidth) * alignUp(key.height, tileHeight) * texel;
+    }
     return static_cast<std::uint64_t>(key.width) * key.height * texel;
 }
 
-std::uint64_t stencilBytes(const DepthKey& key) {
+std::uint64_t stencilBytes(const DepthKey& key, std::uint32_t swizzle = Graphics::XorSwizzleMode(Graphics::TextureTileMode::kZ64KBX)) {
+    if (key.width == 0u || key.height == 0u) return 0u;
+    if (swizzle == Graphics::XorSwizzleMode(Graphics::TextureTileMode::kZ64KBX)) {
+        return alignUp(key.width, 256u) * alignUp(key.height, 256u);
+    }
     return static_cast<std::uint64_t>(key.width) * key.height;
 }
 
@@ -151,6 +166,7 @@ DepthRecord::DepthRecord(const Graphics::Context& context, const DepthKey& key) 
         allocatedBytes = spare->bytes;
         pool = spare->pool;
         pooled = spare->pooled;
+        reusedImage = true;
         liveDepthBytes.fetch_add(allocatedBytes, std::memory_order_relaxed);
         return;
     }
@@ -212,8 +228,9 @@ DepthRecord::~DepthRecord() {
 }
 
 void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::uint8_t clearStencil) {
+    const bool priorUse = initialized || reusedImage;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = 0u;
+    barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -221,16 +238,26 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {aspects, 0u, 1u, 0u, 1u};
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    pipelineBarrier(commands, priorUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     const VkClearDepthStencilValue value{clearDepth, clearStencil};
     const VkImageSubresourceRange range{aspects, 0u, 1u, 0u, 1u};
     clearImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     initialized = true;
+    reusedImage = false;
+    writtenAspects.store(0u, std::memory_order_release);
     drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+std::uint64_t DepthRecord::PlaneBytes() const {
+    return planeBytes(key, swizzle);
+}
+
+std::uint64_t DepthRecord::StencilBytes() const {
+    return stencilBytes(key, swizzle);
 }
 
 VkImageView DepthRecord::SampledArrayView() {
@@ -263,6 +290,7 @@ DepthArray::DepthArray(const Graphics::Context& context, VkFormat format, std::u
     freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     pipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     copyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
+    clearImage = context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage");
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
@@ -301,12 +329,19 @@ DepthArray::~DepthArray() {
     if (memory != VK_NULL_HANDLE) freeMemory(device, memory, nullptr);
 }
 
-bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources) {
-    bool current = initialized && gatheredFrom.size() == sources.size();
-    for (std::size_t index = 0; current && index < sources.size(); ++index) {
-        current = gatheredFrom[index] == sources[index].get() && (sources[index] == nullptr || gatheredSerials[index] == sources[index]->DrawSerial());
+bool DepthArray::NeedsGather(const std::vector<std::shared_ptr<DepthRecord>>& sources) const {
+    if (!initialized || gatheredFrom.size() != sources.size()) return true;
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        if (gatheredFrom[index] != sources[index].get()) return true;
+        if (sources[index] != nullptr && gatheredSerials[index] != sources[index]->DrawSerial()) return true;
     }
-    if (current) return false;
+    return false;
+}
+
+bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources) {
+    if (!NeedsGather(sources)) return false;
+    const auto previousFrom = gatheredFrom;
+    const bool wasInitialized = initialized;
     gatheredFrom.clear();
     gatheredSerials.clear();
     for (const auto& source : sources) {
@@ -341,14 +376,19 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
     target.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, layers};
     barriers.push_back(target);
     pipelineBarrier(commands, depthStages | shaderStages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
-    std::vector<VkImageCopy> copies;
-    for (std::uint32_t layer = 0; layer < sources.size() && layer < layers; ++layer) {
-        if (sources[layer] == nullptr) continue;
-        VkImageCopy copy{};
-        copy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
-        copy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, layer, 1u};
-        copy.extent = {std::max(width, 1u), std::max(height, 1u), 1u};
-        copyImage(commands, sources[layer]->Image(), VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    const VkClearDepthStencilValue clearValue{1.0f, 0u};
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const auto* source = layer < sources.size() ? sources[layer].get() : nullptr;
+        if (source != nullptr) {
+            VkImageCopy copy{};
+            copy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+            copy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, layer, 1u};
+            copy.extent = {std::max(width, 1u), std::max(height, 1u), 1u};
+            copyImage(commands, source->Image(), VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        } else if (!wasInitialized || (layer < previousFrom.size() && previousFrom[layer] != nullptr)) {
+            const VkImageSubresourceRange layerRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, layer, 1u};
+            clearImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &layerRange);
+        }
     }
     for (auto& barrier : barriers) {
         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -372,8 +412,10 @@ void DepthRecords::indexExtents() const {
     for (const auto& [key, record] : records) {
         const auto order = ordered.size();
         ordered.push_back(record);
-        if (planeBytes(key) != 0u) extents.push_back({key.address, key.address + planeBytes(key), 0u, order, record});
-        if (key.stencilAddress != 0u && stencilBytes(key) != 0u) extents.push_back({key.stencilAddress, key.stencilAddress + stencilBytes(key), 0u, order, record});
+        const auto depthSize = record->PlaneBytes();
+        const auto stencilSize = record->StencilBytes();
+        if (depthSize != 0u) extents.push_back({key.address, key.address + depthSize, 0u, order, VK_IMAGE_ASPECT_DEPTH_BIT, record});
+        if (key.stencilAddress != 0u && stencilSize != 0u) extents.push_back({key.stencilAddress, key.stencilAddress + stencilSize, 0u, order, VK_IMAGE_ASPECT_STENCIL_BIT, record});
     }
     std::sort(extents.begin(), extents.end(), [](const Extent& left, const Extent& right) { return left.begin < right.begin; });
     std::uint64_t reach = 0;
@@ -488,12 +530,28 @@ std::size_t DepthRecords::NoteGpuHtileWritesIn(std::span<const std::pair<std::ui
 }
 
 std::size_t DepthRecords::NoteCpuWrites(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return 0u;
     std::lock_guard lock(mutex);
-    std::vector<std::size_t> orders;
-    overlapping(address, bytes, orders);
-    for (const auto order : orders) ordered[order]->NotePlaneWrite();
-    const auto noted = orders.size();
-    if (noted != 0u) counts.cpuPlaneWrites++;
+    indexExtents();
+    const auto end = address + bytes;
+    std::vector<std::pair<std::size_t, VkImageAspectFlags>> hit;
+    auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
+    while (at != extents.begin()) {
+        --at;
+        if (at->reach <= address) break;
+        if (at->end > address) hit.emplace_back(at->order, at->aspect);
+    }
+    if (hit.empty()) return 0u;
+    std::sort(hit.begin(), hit.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    std::size_t noted = 0;
+    for (std::size_t index = 0; index < hit.size();) {
+        const auto order = hit[index].first;
+        VkImageAspectFlags mask = 0;
+        while (index < hit.size() && hit[index].first == order) mask |= hit[index++].second;
+        ordered[order]->NotePlaneWrites(mask);
+        ++noted;
+    }
+    counts.cpuPlaneWrites++;
     return noted;
 }
 
@@ -526,6 +584,34 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::OverlappingIn(std::span<
     return found;
 }
 
+std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> DepthRecords::OverlappingAspectsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> found;
+    if (ranges.empty()) return found;
+    std::lock_guard lock(mutex);
+    indexExtents();
+    if (extents.empty()) return found;
+    std::vector<std::pair<std::size_t, VkImageAspectFlags>> hit;
+    for (const auto& [address, bytes] : ranges) {
+        if (bytes == 0u) continue;
+        const auto end = address + bytes;
+        auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
+        while (at != extents.begin()) {
+            --at;
+            if (at->reach <= address) break;
+            if (at->end > address) hit.emplace_back(at->order, at->aspect);
+        }
+    }
+    if (hit.empty()) return found;
+    std::sort(hit.begin(), hit.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    for (std::size_t index = 0; index < hit.size();) {
+        const auto order = hit[index].first;
+        VkImageAspectFlags mask = 0;
+        while (index < hit.size() && hit[index].first == order) mask |= hit[index++].second;
+        found.emplace_back(ordered[order], mask);
+    }
+    return found;
+}
+
 std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return 0;
     std::lock_guard lock(mutex);
@@ -533,8 +619,9 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
     std::size_t removed = 0;
     for (auto at = records.begin(); at != records.end();) {
         const auto& key = at->first;
-        const bool hitsDepth = key.address < end && address < key.address + planeBytes(key);
-        const bool hitsStencil = key.stencilAddress != 0u && key.stencilAddress < end && address < key.stencilAddress + stencilBytes(key);
+        const auto& record = at->second;
+        const bool hitsDepth = key.address < end && address < key.address + record->PlaneBytes();
+        const bool hitsStencil = key.stencilAddress != 0u && key.stencilAddress < end && address < key.stencilAddress + record->StencilBytes();
         if (hitsDepth || hitsStencil) {
             if (key.stencilAddress != 0u) {
                 if (const auto stencil = byStencil.find(key.stencilAddress); stencil != byStencil.end()) {
@@ -607,34 +694,53 @@ void DepthRecords::SnapshotPrimary(std::vector<PrimaryEntry>& out) const {
 std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources) {
     sources.clear();
     if (layers < 2u) return nullptr;
-    std::lock_guard lock(mutex);
-    const DepthRecord* first = nullptr;
-    for (std::uint32_t layer = 0; layer < layers; ++layer) {
-        std::shared_ptr<DepthRecord> match;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint64_t layerBytes = 0;
+    {
+        std::lock_guard lock(mutex);
         for (const auto& [key, record] : records) {
-            if (first == nullptr) {
-                if (key.slice != 0u) continue;
-                if (key.address != address) continue;
-            } else {
-                const auto& head = first->Key();
-                if (key.format != head.format || key.width != head.width || key.height != head.height || key.address != head.address + planeBytes(head) * layer) continue;
+            if (key.slice == 0u && key.address == address && record->Aspects() == VK_IMAGE_ASPECT_DEPTH_BIT) {
+                width = key.width;
+                height = key.height;
+                layerBytes = record->PlaneBytes();
+                break;
             }
-            match = record;
+        }
+    }
+    if (layerBytes == 0u) return nullptr;
+    return ArrayAt(context, address, layers, width, height, layerBytes, sources);
+}
+
+std::shared_ptr<DepthArray> DepthRecords::ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::uint32_t width, std::uint32_t height, std::uint64_t layerBytes, std::vector<std::shared_ptr<DepthRecord>>& sources) {
+    sources.clear();
+    if (layers < 2u || width == 0u || height == 0u || layerBytes == 0u) return nullptr;
+    std::lock_guard lock(mutex);
+    VkFormat foundFormat = VK_FORMAT_UNDEFINED;
+    sources.assign(layers, nullptr);
+    bool anyInitialized = false;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const auto wanted = address + layerBytes * layer;
+        for (const auto& [key, record] : records) {
+            if (key.address != wanted || key.width != width || key.height != height || record->Aspects() != VK_IMAGE_ASPECT_DEPTH_BIT || record->PlaneBytes() != layerBytes) continue;
+            if (foundFormat != VK_FORMAT_UNDEFINED && key.format != foundFormat) continue;
+            foundFormat = key.format;
+            if (record->Initialized()) {
+                sources[layer] = record;
+                anyInitialized = true;
+            }
             break;
         }
-        if (match == nullptr || match->Aspects() != VK_IMAGE_ASPECT_DEPTH_BIT) {
-            sources.clear();
-            return nullptr;
-        }
-        if (first == nullptr) first = match.get();
-        sources.push_back(std::move(match));
     }
-    const auto& head = first->Key();
-    auto& made = arrays[{address, layers, head.format, head.width, head.height}];
+    if (!anyInitialized || foundFormat == VK_FORMAT_UNDEFINED) {
+        sources.clear();
+        return nullptr;
+    }
+    auto& made = arrays[{address, layers, foundFormat, width, height}];
     hasArrays.store(true, std::memory_order_release);
     if (made == nullptr) {
-        made = std::make_shared<DepthArray>(context, head.format, head.width, head.height, layers);
-        std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, head.width, head.height, static_cast<int>(head.format));
+        made = std::make_shared<DepthArray>(context, foundFormat, width, height, layers);
+        std::fprintf(stderr, "[recode-depth] array 0x%llx %u layers %ux%u format %d gathered from its layer records\n", static_cast<unsigned long long>(address), layers, width, height, static_cast<int>(foundFormat));
     }
     return made;
 }
@@ -690,6 +796,8 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         return nullptr;
     }
     const DepthKey key{target.address, target.stencilAddress, target.htileAddress, target.extent.width, target.extent.height, target.format, target.firstSlice};
+    const auto newDepthBytes = planeBytes(key, target.depthSwizzle);
+    const auto newStencilBytes = key.stencilAddress != 0u ? stencilBytes(key, target.depthSwizzle) : 0u;
     std::lock_guard lock(mutex);
     if (const auto found = records.find(key); found != records.end()) {
         counts.found++;
@@ -699,7 +807,11 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     bool erased = false;
     for (auto at = records.begin(); at != records.end();) {
         const auto& held = at->first;
-        if (held.address < key.address + planeBytes(key) && key.address < held.address + planeBytes(held)) {
+        const auto heldDepthBytes = at->second->PlaneBytes();
+        const auto heldStencilBytes = held.stencilAddress != 0u ? at->second->StencilBytes() : 0u;
+        const bool depthOverlap = held.address < key.address + newDepthBytes && key.address < held.address + heldDepthBytes;
+        const bool stencilOverlap = (newStencilBytes != 0u && held.address < key.stencilAddress + newStencilBytes && key.stencilAddress < held.address + heldDepthBytes) || (heldStencilBytes != 0u && held.stencilAddress < key.address + newDepthBytes && key.address < held.stencilAddress + heldStencilBytes) || (newStencilBytes != 0u && heldStencilBytes != 0u && held.stencilAddress < key.stencilAddress + newStencilBytes && key.stencilAddress < held.stencilAddress + heldStencilBytes);
+        if (depthOverlap || stencilOverlap) {
             counts.superseded++;
             if (at->second->Initialized() && held.address == key.address && held.width == key.width && held.height == key.height && held.format == key.format) superseded.push_back(at->second);
             if (held.stencilAddress != 0u) {
@@ -716,7 +828,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         ++at;
     }
     if (erased) {
-        const auto end = key.address + planeBytes(key);
+        const auto end = key.address + newDepthBytes;
         for (auto at = arrays.begin(); at != arrays.end();) {
             const auto& [arrAddr, layers, format, width, height] = at->first;
             const DepthKey head{arrAddr, 0u, 0u, width, height, format, 0u};

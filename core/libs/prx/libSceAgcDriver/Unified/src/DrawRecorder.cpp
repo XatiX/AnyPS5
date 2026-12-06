@@ -478,7 +478,7 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
         std::snprintf(entry->desc, sizeof(entry->desc), "recode %s %08x/%08x c=%u i=%u", kind, static_cast<std::uint32_t>(hashes[0]), static_cast<std::uint32_t>(hashes[1]), count, instances);
         recorder.NoteFaultToken(token);
         std::atomic_ref<FaultToken>(entry->token).store(token, std::memory_order_release);
-        Graphics::WriteCheckpointMarker(context, commands, token, queue);
+        if (!recorder.RenderPassOpen()) Graphics::WriteCheckpointMarker(context, commands, token, queue);
         Graphics::WriteNvCheckpointToken(context, commands, token, queue);
     } catch (...) {
     }
@@ -844,10 +844,14 @@ struct RecordTargetMemo {
     std::uint64_t recorder = 0;
     std::uint64_t generation = 0;
     std::uint64_t surfaceRetirements = 0;
+    std::uint64_t depthGeneration = 0;
     std::vector<Graphics::ColorTarget> colors;
     std::vector<std::shared_ptr<Images::Surface>> targetRecords;
     std::vector<VkImageView> views;
     std::optional<Graphics::DepthTarget> depth;
+    bool depthWrite = false;
+    bool stencilTest = false;
+    bool stencilWritten = false;
     std::shared_ptr<Images::DepthRecord> depthRecord;
     VkImageView depthView = VK_NULL_HANDLE;
 };
@@ -2264,8 +2268,8 @@ public:
         if (args.countIndirect || args.RangeBytes() == 0u || !PatchableArguments(args)) return false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-        static const bool guardGpuCounts = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD") != nullptr;
-        if (!(rewritten || minOneInstance() || guardGpuCounts)) return false;
+        static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
+        if (!(rewritten || minOneInstance() || !drawsAnyCount)) return false;
         std::lock_guard lock(mutex);
         const auto serial = context.recorder->OpenBatchSerial();
         const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
@@ -2288,7 +2292,6 @@ public:
         }
         bool anyPatched = false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
-        static const bool guardGpuCounts = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD") != nullptr;
         static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
         for (const auto& item : items) {
             if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr || item.draw->state->stages.mesh.has_value()) continue;
@@ -2296,13 +2299,13 @@ public:
             const auto bytes = static_cast<std::size_t>(args.RangeBytes());
             if (bytes == 0u || args.countIndirect || !PatchableArguments(args)) continue;
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-            if (!(rewritten || minOneInstance() || guardGpuCounts)) continue;
+            if (!(rewritten || minOneInstance() || !drawsAnyCount)) continue;
             const PrepatchedArgumentKey key{item.draw->operation.queue, item.draw->operation.submission, item.draw->operation.packetOffset};
             if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) continue;
             if (!mirrorPart("args")) continue;
             const auto argumentInput = mirrorInput(args.arguments, bytes);
             if (!argumentInput) continue;
-            const bool needsGpuCheck = (rewritten || minOneInstance() || guardGpuCounts) && !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+            const bool needsGpuCheck = !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
             const auto mirrored = needsGpuCheck ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
             const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentInput->buffer) && mirrored->offset == argumentInput->offset ? mirrored->address : 0u;
             if (!(rewritten || sourceDevice != 0u)) continue;
@@ -3038,6 +3041,7 @@ private:
             for (const auto& [record, program] : std::exchange(pendingSampledDumps, {})) maybeDumpSampled(context, recorder, record, program);
         }
         for (auto& pending : Images::Depths().Gathers(drawingDepth)) {
+            if (!pending.array->NeedsGather(pending.sources)) continue;
             if (!pending.array->Gather(recorder.Commands(), pending.sources)) continue;
             totals.depthArrayGathers++;
             maybeDumpDepthArray(context, recorder, pending.array);
@@ -6651,11 +6655,73 @@ private:
         return false;
     }
 
+    void writeBackStaleForDepth(const Context& context, const Images::DepthRecord& record, VkImageAspectFlags aspectMask) {
+        auto* table = Resolve::Surfaces();
+        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> planeRanges;
+        if ((aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && record.PlaneBytes() != 0u) {
+            planeRanges.emplace_back(record.Key().address, record.PlaneBytes());
+        }
+        if ((aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && record.Key().stencilAddress != 0u && record.StencilBytes() != 0u) {
+            planeRanges.emplace_back(record.Key().stencilAddress, record.StencilBytes());
+        }
+        if (planeRanges.empty()) return;
+        for (const auto& surface : table->StaleOverlappingIn(planeRanges)) {
+            if (surface->retired) continue;
+            if (table->ChangedSinceWrite(*surface)) {
+                table->MarkWrittenBack(*surface);
+                totals.readerStale++;
+                continue;
+            }
+            applyMetadataClear(context, surface, 0u);
+            writeBackOlderFirst(context, *table, surface);
+            if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+            std::string reason;
+            if (!surfaceDetiler->WriteBack(*context.recorder, surface, reason)) {
+                totals.readerWriteBackRefusals++;
+                continue;
+            }
+            const auto writtenAt = surface->stamp;
+            noteWrittenBack(*context.recorder, surface->key.address, surface->key.bytes, false, "depth seed write-backs");
+            restampAfterWriteBack(*table, surface, writtenAt, true);
+            table->MarkWrittenBack(*surface);
+            totals.readerWriteBacks++;
+            totals.readerWriteBackBytes += surface->key.bytes;
+        }
+    }
+
+    void retireSurfacesUnderDepthWrite(const Context& context, const Images::DepthRecord& record, VkImageAspectFlags aspectMask) {
+        auto* table = Resolve::Surfaces();
+        if (table == nullptr || !ownsImages()) return;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> planeRanges;
+        if ((aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && record.PlaneBytes() != 0u) {
+            planeRanges.emplace_back(record.Key().address, record.PlaneBytes());
+        }
+        if ((aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && record.Key().stencilAddress != 0u && record.StencilBytes() != 0u) {
+            planeRanges.emplace_back(record.Key().stencilAddress, record.StencilBytes());
+        }
+        for (const auto& [begin, bytes] : planeRanges) {
+            static_cast<void>(Events::GpuWrites().Note(begin, bytes, 0u));
+            static_cast<void>(Events::Shared().Note(begin, bytes, 0u, "depth target write"));
+            for (const auto& other : table->Overlapping(begin, bytes)) {
+                if (other == nullptr || other->retired) continue;
+                const bool covered = begin <= other->key.address && other->key.address + other->key.bytes <= begin + bytes;
+                if (other->mirrorStale && !covered) {
+                    std::string why;
+                    static_cast<void>(handOverShape(context, *table, other, why));
+                } else {
+                    table->Retire(other, "depth target write");
+                }
+            }
+        }
+    }
+
     void startDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, const Graphics::DepthTarget& target, std::uint64_t program) {
         const bool fresh = !record->Initialized();
         if (fresh && seedFromPredecessors(context, recorder, record)) return;
         const bool htileWritten = record->TakeHtileWrite();
-        const bool planeWritten = record->TakePlaneWrite();
+        const VkImageAspectFlags writtenAspects = record->TakePlaneWrites();
+        const bool planeWritten = writtenAspects != 0u;
         if (!fresh && !htileWritten && !planeWritten) return;
         const bool stencil = (record->Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
         const auto htile = target.htileAddress != 0u ? Images::ReadHtile(target.htileAddress, record->HtileBytes(), target.htileDepthOnly, stencil, target.clearDepth) : Images::HtileState::Written;
@@ -6664,16 +6730,19 @@ private:
                 record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
                 record->SetHtileSaysCleared(true);
                 Images::Depths().NoteCleared();
+                retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
                 totals.depthHtileClears++;
             } else {
                 totals.depthHtileOther++;
             }
         }
         if (!fresh) {
-            if (!planeWritten || !seedsDepth() || (htileWritten && htile == Images::HtileState::Cleared)) return;
+            const VkImageAspectFlags reseedAspects = (htileWritten && htile == Images::HtileState::Cleared) ? 0u : writtenAspects;
+            if (reseedAspects == 0u || !seedsDepth()) return;
+            writeBackStaleForDepth(context, *record, reseedAspects);
             if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
             std::string refusal;
-            if (surfaceDetiler->SeedDepth(recorder, record, refusal)) {
+            if (surfaceDetiler->SeedDepth(recorder, record, refusal, reseedAspects)) {
                 if (totals.depthReseeds++ == 0u && seen.insert("depth reseed").second) std::fprintf(stderr, "[recode-depth] first record seeded again after a CPU write into its planes: 0x%llx %ux%u format %d\n", static_cast<unsigned long long>(record->Key().address), record->Key().width, record->Key().height, static_cast<int>(record->Key().format));
                 return;
             }
@@ -6690,8 +6759,10 @@ private:
             record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
             record->SetHtileSaysCleared(htile == Images::HtileState::Cleared);
             Images::Depths().NoteCleared();
+            retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
             return;
         }
+        writeBackStaleForDepth(context, *record, record->Aspects());
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         std::string reason;
         if (surfaceDetiler->SeedDepth(recorder, record, reason)) {
@@ -6707,6 +6778,7 @@ private:
         }
         record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
         Images::Depths().NoteCleared();
+        retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
     }
 
     void writeBackDepthRecords(const Context& context, const std::vector<std::shared_ptr<Images::DepthRecord>>& records, std::uint64_t address, std::uint64_t bytes) {
@@ -6863,11 +6935,27 @@ private:
         }
         if (writerRanges.empty()) return;
         if (Images::DepthRecordsOn() && depthHandOverForWriters()) {
-            const auto depthRecords = Images::Depths().OverlappingIn(writerRanges);
+            const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
             if (!depthRecords.empty()) {
-                const auto before = totals.depthWriteBacks;
-                writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
-                totals.depthWriterHandOvers += totals.depthWriteBacks - before;
+                for (const auto& [record, aspectMask] : depthRecords) {
+                    if (writesBackDepth() && record->Initialized() && record->Drawn()) {
+                        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+                        std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+                        std::string reason;
+                        if (surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason, aspectMask)) {
+                            if ((aspectMask & record->Aspects()) == record->Aspects()) static_cast<void>(record->TakeDrawn());
+                            totals.depthWriteBacks++;
+                            totals.depthWriterHandOvers++;
+                            for (const auto& [begin, size] : written) {
+                                noteWrittenBack(*context.recorder, begin, size, false, "depth write-backs for writers");
+                                keepColourOver(begin, size);
+                            }
+                        } else {
+                            totals.depthWriteBackRefusals++;
+                        }
+                    }
+                    record->NotePlaneWrites(aspectMask);
+                }
             }
         }
         for (const auto& record : table->GpuNewerOverlappingIn(writerRanges)) {
@@ -7189,7 +7277,7 @@ private:
             }
             totals.targetDepthNanoseconds += elapsed(depthStarted);
         }
-        if (!targetRecords.empty()) {
+        if (!targetRecords.empty() || depthRecord != nullptr) {
             const auto drainStarted = std::chrono::steady_clock::now();
             drawingDepth = state.depth ? state.depth->address : 0u;
             drainSurfaces(context, *recorder);
@@ -7517,8 +7605,7 @@ private:
                 else recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
                 argumentBuffer = argumentInput->buffer;
                 argumentOffset = argumentInput->offset;
-                static const bool guardGpuCounts = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD") != nullptr;
-                const bool needsGpuCheck = (rewritten || minOneInstance() || guardGpuCounts) && !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+                const bool needsGpuCheck = !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
                 const auto mirrored = needsGpuCheck ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
                 const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentBuffer) && mirrored->offset == argumentOffset ? mirrored->address : 0u;
                 if ((rewritten || sourceDevice != 0u) && bytes != 0u) {
@@ -7668,8 +7755,8 @@ private:
         const bool snapshotArguments = parameters.indirect && (meshArgumentOwned != nullptr || (ring != nullptr && argumentBuffer == ring->Handle())) && !argumentPatch.has_value() && !meshArgumentPatch.has_value() && !meshRestartPatch.has_value();
         const bool needsIndirectProbe = parameters.indirect && !snapshotArguments && !meshIndirect && willProbeDrawArguments(*parameters.indirect, stages.empty() ? 0u : stages.back().program.codeAddress);
         const bool forced = indirectPassContinueEnabled()
-            ? (!mergesPasses() || !draw.complete || feedback || storesImages || argumentPatch.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value() || needsIndirectProbe)
-            : (!mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value());
+            ? (!mergesPasses() || !draw.complete || feedback || storesImages || argumentPatch.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value() || meshRestartActive || needsIndirectProbe)
+            : (!mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value() || meshRestartActive);
         const bool fenced = state.depth.has_value();
         split(6);
         if (hangMarking()) {
@@ -7810,6 +7897,10 @@ private:
             if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
         }
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
+        if (depthRecord != nullptr && state.depth) {
+            const VkImageAspectFlags writtenDepthAspects = (state.depthWrite ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | ((state.stencilTest && writesStencil(state)) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+            if (writtenDepthAspects != 0u) retireSurfacesUnderDepthWrite(context, *depthRecord, writtenDepthAspects);
+        }
         if (!targetRecords.empty()) {
             auto* surfaceTable = Resolve::Surfaces();
             for (std::size_t index = 0; index < targetRecords.size(); ++index) {
@@ -8473,15 +8564,9 @@ private:
                     const auto memoView = memoEntry->view;
                     bool depthOk = memoEntry->depths == depthGeneration;
                     if (!depthOk && record != nullptr) {
-                        if (!isPrimaryDepthAddress(record->key.address, depthGeneration)) {
+                        if (!Images::Depths().Overlaps(record->key.address, record->key.bytes)) {
                             memoEntry->depths = depthGeneration;
                             depthOk = true;
-                        } else {
-                            bool stencilPlane = false;
-                            if (Images::Depths().At(record->key.address, stencilPlane) == nullptr) {
-                                memoEntry->depths = depthGeneration;
-                                depthOk = true;
-                            }
                         }
                     }
                     if (record != nullptr && record->seeded && !record->retired && record->device != nullptr && depthOk) {
@@ -8556,9 +8641,24 @@ private:
         const auto& surface = key->surface;
         if (!Resolve::SampledRecordsAll() && !table->Holds(surface.address, surface.bytes)) return false;
         if (Images::DepthRecordsOn()) {
+            const auto layers = key->view.lastArray + 1u;
+            if (gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u && surface.bytes != 0u && surface.bytes % layers == 0u && surface.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kZ64KBX) && (surface.format == 7u || surface.format == 20u || surface.format == 22u)) {
+                std::vector<std::shared_ptr<Images::DepthRecord>> sources;
+                if (auto array = Images::Depths().ArrayAt(context, surface.address, layers, surface.width, surface.height, surface.bytes / layers, sources)) {
+                    std::uint32_t arraySlot = 0;
+                    if (Resolve::BindViewSlot(deferred.request, reinterpret_cast<std::uint64_t>(array->View()), VK_IMAGE_LAYOUT_GENERAL, array, arraySlot)) {
+                        boundSlot = arraySlot;
+                        if (bound != nullptr) *bound = array;
+                        if (boundRecord != nullptr) boundRecord->reset();
+                        if (context.recorder != nullptr) context.recorder->Keep(array);
+                        totals.depthRecordsSampled++;
+                        totals.depthArraysSampled++;
+                        return true;
+                    }
+                }
+            }
             bool stencilPlane = false;
             if (auto depth = Images::Depths().At(surface.address, stencilPlane); depth != nullptr && depthSampleCompatible(depth->Key(), surface, stencilPlane)) {
-                const auto layers = key->view.lastArray + 1u;
                 if (depthSampledLines < 64u && seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray) + "-" + std::to_string(layers) + " by " + std::to_string(Downgrades::ProgramHash(codeAddress))).second && ++depthSampledLines != 0u) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
                 const bool arrayKind = deferred.request.kind >= ShaderRecompiler::RuntimeAbi::FirstImageBinding && (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u == 3u;
                 if (!stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
@@ -8720,11 +8820,12 @@ private:
         const auto& memo = recordTargetMemo;
         if (recorder.Id() != memo.recorder || !recorder.RenderPassOpen() || recorder.RenderPassGeneration() != memo.generation) return false;
         if (targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords()) return false;
+        if (metadataClears != nullptr && metadataClears->AnyPending()) return false;
         auto* table = Resolve::Surfaces();
         if (table == nullptr || table->Retirements() != memo.surfaceRetirements) return false;
         if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return false;
         if (state.depth.has_value() != memo.depth.has_value()) return false;
-        if (state.depth && (!(*state.depth == *memo.depth) || memo.depthRecord == nullptr)) return false;
+        if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || memo.depthRecord == nullptr || (Images::DepthRecordsOn() && Images::Depths().Generation() != memo.depthGeneration) || memo.depthRecord->HasPendingUpdates())) return false;
         for (const auto& record : memo.targetRecords) {
             if (record == nullptr || record->retired) return false;
         }
@@ -8753,10 +8854,14 @@ private:
         memo.recorder = recorder.Id();
         memo.generation = recorder.RenderPassGeneration();
         memo.surfaceRetirements = table->Retirements();
+        memo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         memo.colors.assign(state.colors.begin(), state.colors.end());
         memo.targetRecords = targetRecords;
         memo.views.assign(views.begin(), views.begin() + static_cast<std::ptrdiff_t>(targetRecords.size()));
         memo.depth = state.depth;
+        memo.depthWrite = state.depthWrite;
+        memo.stencilTest = state.stencilTest;
+        memo.stencilWritten = state.depth ? writesStencil(state) : false;
         memo.depthRecord = depthRecord;
         memo.depthView = state.depth ? views.back() : VK_NULL_HANDLE;
     }

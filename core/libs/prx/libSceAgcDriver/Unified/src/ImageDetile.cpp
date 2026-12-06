@@ -487,7 +487,7 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
     return true;
 }
 
-bool SurfaceDetiler::depthPlanes(const DepthRecord& record, std::vector<DepthPlane>& planes, std::uint64_t& stagingBytes, std::string& reason) {
+bool SurfaceDetiler::depthPlanes(const DepthRecord& record, VkImageAspectFlags aspectMask, std::vector<DepthPlane>& planes, std::uint64_t& stagingBytes, std::string& reason) {
     const auto& key = record.Key();
     const bool d32 = key.format == VK_FORMAT_D32_SFLOAT || key.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool d16 = key.format == VK_FORMAT_D16_UNORM || key.format == VK_FORMAT_D16_UNORM_S8_UINT;
@@ -501,8 +501,12 @@ bool SurfaceDetiler::depthPlanes(const DepthRecord& record, std::vector<DepthPla
         reason = "depth plane outside the Z 64 KiB swizzle";
         return false;
     }
-    planes.push_back({key.address, d16 ? 7u : d24 ? 20u : 22u, d16 ? 2u : 4u, VK_IMAGE_ASPECT_DEPTH_BIT});
-    if (key.stencilAddress != 0u && (record.Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) planes.push_back({key.stencilAddress, 5u, 1u, VK_IMAGE_ASPECT_STENCIL_BIT});
+    if ((aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) planes.push_back({key.address, d16 ? 7u : d24 ? 20u : 22u, d16 ? 2u : 4u, VK_IMAGE_ASPECT_DEPTH_BIT});
+    if ((aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && key.stencilAddress != 0u && (record.Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) planes.push_back({key.stencilAddress, 5u, 1u, VK_IMAGE_ASPECT_STENCIL_BIT});
+    if (planes.empty()) {
+        reason = "no matching depth or stencil plane";
+        return false;
+    }
     stagingBytes = 0;
     for (auto& plane : planes) {
         Graphics::GuestTextureResource resource{};
@@ -558,11 +562,12 @@ VkCommandBuffer SurfaceDetiler::depthCommands(Graphics::Recorder& recorder) {
     return commands;
 }
 
-bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::string& reason) {
+bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::string& reason, VkImageAspectFlags aspectMask) {
     const auto& key = record->Key();
+    const VkImageAspectFlags activeMask = record->Initialized() ? (record->Aspects() & aspectMask) : record->Aspects();
     std::vector<DepthPlane> planes;
     std::uint64_t stagingBytes = 0;
-    if (!depthPlanes(*record, planes, stagingBytes, reason)) return false;
+    if (!depthPlanes(*record, activeMask, planes, stagingBytes, reason)) return false;
     const auto commands = depthCommands(recorder);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
@@ -581,16 +586,17 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
         return false;
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const bool priorUse = record->Initialized() || record->ReusedImage();
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.oldLayout = record->Initialized() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = record->Image();
-    barrier.subresourceRange = {record->Aspects(), 0u, 1u, 0u, 1u};
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    barrier.subresourceRange = {record->Initialized() ? activeMask : record->Aspects(), 0u, 1u, 0u, 1u};
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, priorUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     for (const auto& plane : planes) {
         const auto& mip = plane.geometry.mips.front();
         VkBufferImageCopy copy{};
@@ -612,11 +618,12 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     return true;
 }
 
-bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, std::string& reason) {
+bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, std::string& reason, VkImageAspectFlags aspectMask) {
     const auto& key = record->Key();
+    const VkImageAspectFlags activeMask = record->Aspects() & aspectMask;
     std::vector<DepthPlane> planes;
     std::uint64_t stagingBytes = 0;
-    if (!depthPlanes(*record, planes, stagingBytes, reason)) return false;
+    if (!depthPlanes(*record, activeMask, planes, stagingBytes, reason)) return false;
     const auto commands = depthCommands(recorder);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
@@ -628,7 +635,7 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = record->Image();
-    barrier.subresourceRange = {record->Aspects(), 0u, 1u, 0u, 1u};
+    barrier.subresourceRange = {activeMask, 0u, 1u, 0u, 1u};
     context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     for (const auto& plane : planes) {
         const auto& mip = plane.geometry.mips.front();

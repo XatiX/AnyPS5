@@ -214,6 +214,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     };
     auto ranges = hashBusy ? pages.ConsumeDirty(changes, written) : pages.ConsumeDirty(changes);
     protector.Apply(changes);
+    reopenRacedDirty(changes);
     okBegin = okEnd = 0;
     for (const auto& [page, hash] : pages.TakeRearmedUnproven()) {
         if (pages.StateOf(page * PageBytes) != PageState::CpuClean || PageHash(page) == hash) continue;
@@ -247,11 +248,21 @@ void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
     }
 }
 
+void MemoryCore::reopenRacedDirty(std::span<const ProtectionChange> changes) {
+    for (const auto& change : changes) {
+        if (change.protection != Protection::ReadOnly) continue;
+        for (auto at = change.address; at < change.address + change.size; at += PageBytes) {
+            if (pages.StateOf(at) == PageState::CpuDirty) protector.Open(at, PageBytes);
+        }
+    }
+}
+
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     std::lock_guard lock(mutex);
     std::vector<ProtectionChange> changes;
     auto ranges = pages.ConsumeDirty(changes);
     protector.Apply(changes);
+    reopenRacedDirty(changes);
     for (const auto& range : ranges) Events::Shared().Note(range.address, range.size, 0, "CPU dirty ranges");
     return narrowShared(std::move(ranges));
 }
@@ -300,6 +311,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     auto ranges = pages.ConsumeDirtyIn(spans, changes, written, prepare, &pageCursor);
     if (changes.empty() && ranges.empty()) return {};
     protector.Apply(changes);
+    reopenRacedDirty(changes);
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
         Events::Shared().Note(range.address, range.size, 0, "CPU dirty ranges");
@@ -539,6 +551,9 @@ bool MemoryCore::OpenCleanForImport(std::uint64_t address, std::uint64_t size) {
 void MemoryCore::LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view) {
     if (bytes.empty()) return;
     Downgrades::WatchTouch("a GPU write landed from residency", address, bytes.size());
+    if (view == nullptr) {
+        if (auto* current = host.load(std::memory_order_acquire); current != nullptr) view = current->PatientView(address, bytes.size());
+    }
     if (view != nullptr && view != reinterpret_cast<void*>(address)) {
         std::memcpy(view, bytes.data(), bytes.size());
         landedBytes.fetch_add(bytes.size(), std::memory_order_relaxed);
@@ -550,9 +565,11 @@ void MemoryCore::LandGpuWrite(std::uint64_t address, std::span<const std::byte> 
     const auto end = address + bytes.size();
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
         const auto state = pages.StateOf(page);
-        if (state != PageState::CpuClean && state != PageState::GpuOwned) continue;
+        if (state == PageState::Untracked || state == PageState::Reserved) continue;
         open.push_back({page, PageBytes, Protection::ReadWrite});
-        close.push_back({page, PageBytes, state == PageState::CpuClean ? Protection::ReadOnly : Protection::NoAccess});
+        if (state == PageState::CpuClean || state == PageState::GpuOwned) {
+            close.push_back({page, PageBytes, state == PageState::CpuClean ? Protection::ReadOnly : Protection::NoAccess});
+        }
     }
     protector.Apply(open);
     landing = true;

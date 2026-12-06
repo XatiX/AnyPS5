@@ -349,7 +349,8 @@ public:
         invalidate(*view.page, written);
         protectSubpages(base, written, view.protection, "resume shared memory write", view.viewBytes);
         view.armed &= static_cast<std::uint8_t>(~written);
-        return true;
+        const auto cap = coreCaps.find(address & ~(subpageBytes - 1));
+        return cap == coreCaps.end() || writable(capped(view.protection, cap->second));
     }
 
     bool HandleRead(std::uintptr_t address) {

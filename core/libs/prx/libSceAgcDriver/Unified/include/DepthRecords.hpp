@@ -62,16 +62,25 @@ public:
         drawn.store(true, std::memory_order_relaxed);
         drawSerial.fetch_add(1u, std::memory_order_acq_rel);
     }
+    [[nodiscard]] bool Drawn() const { return drawn.load(std::memory_order_relaxed); }
     [[nodiscard]] bool TakeDrawn() { return drawn.exchange(false, std::memory_order_relaxed); }
+    [[nodiscard]] bool ReusedImage() const { return reusedImage; }
     void SetInitialized() { initialized = true; }
     void NoteHtileWrite() { htileWritten.store(true, std::memory_order_release); }
     [[nodiscard]] bool TakeHtileWrite() { return htileWritten.exchange(false, std::memory_order_acq_rel); }
     void NoteGpuHtileWrite() { htileGpuWritten.store(true, std::memory_order_release); }
     [[nodiscard]] bool TakeGpuHtileWrite() { return htileGpuWritten.exchange(false, std::memory_order_acq_rel); }
-    void NotePlaneWrite() { planeWritten.store(true, std::memory_order_release); }
-    [[nodiscard]] bool TakePlaneWrite() { return planeWritten.exchange(false, std::memory_order_acq_rel); }
+    void NotePlaneWrites(VkImageAspectFlags mask) { writtenAspects.fetch_or(mask & aspects, std::memory_order_release); }
+    void NotePlaneWrite() { NotePlaneWrites(aspects); }
+    [[nodiscard]] VkImageAspectFlags TakePlaneWrites() { return writtenAspects.exchange(0u, std::memory_order_acq_rel); }
+    [[nodiscard]] bool TakePlaneWrite() { return TakePlaneWrites() != 0u; }
+    [[nodiscard]] bool HasPendingUpdates() const {
+        return !initialized || htileWritten.load(std::memory_order_acquire) || htileGpuWritten.load(std::memory_order_acquire) || writtenAspects.load(std::memory_order_acquire) != 0u || htileSaysCleared;
+    }
     void SetHtileSaysCleared(bool cleared) { htileSaysCleared = cleared; }
     [[nodiscard]] bool HtileSaysCleared() const { return htileSaysCleared; }
+    [[nodiscard]] std::uint64_t PlaneBytes() const;
+    [[nodiscard]] std::uint64_t StencilBytes() const;
     [[nodiscard]] std::uint64_t HtileBytes() const { return HtileBlockBytes(key.width, key.height); }
     void SetPredecessors(std::vector<std::shared_ptr<DepthRecord>> records) { predecessors = std::move(records); }
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> TakePredecessors() { return std::exchange(predecessors, {}); }
@@ -97,13 +106,14 @@ private:
     VkImageView arrayView = VK_NULL_HANDLE;
     VkImageAspectFlags aspects = 0;
     bool initialized = false;
+    bool reusedImage = false;
     std::atomic<std::uint64_t> drawSerial{0};
     std::uint32_t swizzle = 0;
     std::uint32_t pipeBankXor = 0;
     std::atomic<bool> drawn{false};
     std::atomic<bool> htileWritten{false};
     std::atomic<bool> htileGpuWritten{false};
-    std::atomic<bool> planeWritten{false};
+    std::atomic<VkImageAspectFlags> writtenAspects{0};
     bool htileSaysCleared = false;
 };
 
@@ -120,6 +130,7 @@ public:
     [[nodiscard]] std::uint32_t Width() const { return width; }
     [[nodiscard]] std::uint32_t Height() const { return height; }
     [[nodiscard]] std::uint32_t Layers() const { return layers; }
+    [[nodiscard]] bool NeedsGather(const std::vector<std::shared_ptr<DepthRecord>>& sources) const;
     bool Gather(VkCommandBuffer commands, const std::vector<std::shared_ptr<DepthRecord>>& sources);
 
 private:
@@ -129,6 +140,7 @@ private:
     PFN_vkFreeMemory freeMemory = nullptr;
     PFN_vkCmdPipelineBarrier pipelineBarrier = nullptr;
     PFN_vkCmdCopyImage copyImage = nullptr;
+    PFN_vkCmdClearDepthStencilImage clearImage = nullptr;
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
@@ -177,11 +189,13 @@ public:
     };
     void SnapshotPrimary(std::vector<PrimaryEntry>& out) const;
     [[nodiscard]] std::shared_ptr<DepthArray> ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::vector<std::shared_ptr<DepthRecord>>& sources);
+    [[nodiscard]] std::shared_ptr<DepthArray> ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::uint32_t width, std::uint32_t height, std::uint64_t layerBytes, std::vector<std::shared_ptr<DepthRecord>>& sources);
     [[nodiscard]] std::shared_ptr<DepthRecord> LayerAt(std::uint64_t address, std::uint32_t layer);
     [[nodiscard]] std::vector<PendingGather> Gathers(std::uint64_t drawingDepth);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    [[nodiscard]] std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> OverlappingAspectsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     std::size_t RetireOverlapping(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes);
@@ -217,6 +231,7 @@ private:
         std::uint64_t end = 0;
         std::uint64_t reach = 0;
         std::size_t order = 0;
+        VkImageAspectFlags aspect = 0;
         std::shared_ptr<DepthRecord> record;
     };
 

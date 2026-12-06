@@ -183,6 +183,7 @@ private:
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
     bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
     void storeHashes(std::span<const ProtectionChange> changes);
+    void reopenRacedDirty(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
     bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
