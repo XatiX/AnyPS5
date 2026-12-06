@@ -114,6 +114,15 @@ void reportPoison(const ShaderRecompiler::ResolvedImageTables& resolved, std::ui
     static const bool enabled = std::getenv("APS5_RECODE_TABLE_POISON") != nullptr;
     static std::size_t largest = 8;
     static std::uint32_t lines = 0;
+    static const std::uint32_t wanted = enabled ? static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_TABLE_POISON"), nullptr, 16)) : 0u;
+    static std::uint32_t matches = 0;
+    if (wanted > 1u && matches < 12u) {
+        for (const auto& record : resolved.poison) {
+            if ((record.words[0] != wanted && (wanted >= 0x200u || ((record.words[1] >> 20u) & 0x1ffu) != wanted)) || matches >= 12u) continue;
+            matches++;
+            std::fprintf(stderr, "[recode-table-poison] key %016llx resource %u %s: %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<unsigned long long>(memoKey), record.resource, std::string(Abi::PoisonReasonName(record.reason)).c_str(), record.dwordCount, record.words[0], record.words[1], record.words[2], record.words[3], record.words[4], record.words[5], record.words[6], record.words[7]);
+        }
+    }
     if (!enabled || resolved.poison.size() <= largest || lines >= 60u) return;
     largest = resolved.poison.size();
     lines++;
