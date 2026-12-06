@@ -185,6 +185,8 @@ bool memoizesTables() {
     return enabled;
 }
 
+constexpr std::uint64_t FastSweepMisses = 4096;
+
 bool fastStagesEnabled() {
     static const bool on = std::getenv("APS5_RECODE_NO_FAST_STAGE") == nullptr;
     return on;
@@ -1237,6 +1239,14 @@ private:
                 if (useFastTable && fastTable.tables != nullptr && fastTable.capturePtr == stageCapturePtr && fastTable.variantPtr == stageVariantPtr && fastTable.memoKey == memoKey && !fastTable.capture.expired()) {
                     tables = fastTable.tables;
                 } else {
+                    if (++fastMisses % FastSweepMisses == 0u) {
+                        for (auto& entry : fastTables) {
+                            if (entry.tables != nullptr && entry.capture.expired()) entry = {};
+                        }
+                        for (auto& entry : fastStages) {
+                            if (entry.tables != nullptr && (entry.capture.expired() || entry.variant.expired() || entry.result.expired())) entry = {};
+                        }
+                    }
                     try {
                         const auto& info = resolved.program.variant->info.info;
                         const auto& snapshot = resolved.program.capture->snapshot;
@@ -1418,7 +1428,7 @@ public:
         }
         if (mirror != nullptr) {
             const auto mirrors = mirror->Counts();
-            std::snprintf(text, sizeof(text), "; tables %llu stages, mirrors %llu built, %llu reused, %llu unchanged, %llu refilled in place, %llu inherited, %zu held, %llu dropped, %llu elements filled, %llu kept, %llu placeholders, %llu reads, %llu target holds", static_cast<unsigned long long>(totals.tableStages), static_cast<unsigned long long>(mirrors.built), static_cast<unsigned long long>(mirrors.reused), static_cast<unsigned long long>(mirrors.unchanged), static_cast<unsigned long long>(mirrors.inPlace), static_cast<unsigned long long>(mirrors.inherited), mirror->Size(), static_cast<unsigned long long>(mirrors.dropped),static_cast<unsigned long long>(mirrors.elements), static_cast<unsigned long long>(mirrors.kept), static_cast<unsigned long long>(totals.tablePlaceholders), static_cast<unsigned long long>(totals.tableUses), static_cast<unsigned long long>(totals.tableTargetHolds));
+            std::snprintf(text, sizeof(text), "; tables %llu stages, mirrors %llu built, %llu reused, %llu unchanged, %llu refilled in place, %llu inherited, %zu held (%zu of released tables, %zu named as predecessors), %llu dropped, %llu elements filled, %llu kept, %llu placeholders, %llu reads, %llu target holds", static_cast<unsigned long long>(totals.tableStages), static_cast<unsigned long long>(mirrors.built), static_cast<unsigned long long>(mirrors.reused), static_cast<unsigned long long>(mirrors.unchanged), static_cast<unsigned long long>(mirrors.inPlace), static_cast<unsigned long long>(mirrors.inherited), mirror->Size(), mirror->Expired(), mirror->Named(), static_cast<unsigned long long>(mirrors.dropped),static_cast<unsigned long long>(mirrors.elements), static_cast<unsigned long long>(mirrors.kept), static_cast<unsigned long long>(totals.tablePlaceholders), static_cast<unsigned long long>(totals.tableUses), static_cast<unsigned long long>(totals.tableTargetHolds));
             line += text;
             if (surfaces != nullptr) {
                 const auto surfaceCounts = surfaces->TakeCounts();
@@ -1760,6 +1770,7 @@ private:
         std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
     };
     std::array<FastTableEntry, 256> fastTables{};
+    std::uint64_t fastMisses = 0;
     struct FastLayoutEntry {
         std::uint32_t count = 0;
         std::array<decltype(StageProgram::stage), 4> stages{};

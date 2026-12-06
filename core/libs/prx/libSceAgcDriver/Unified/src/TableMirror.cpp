@@ -606,15 +606,23 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
     return true;
 }
 
+std::size_t TableMirror::Expired() const {
+    return static_cast<std::size_t>(std::ranges::count_if(cache, [](const auto& entry) { return entry.second.tables.expired(); }));
+}
+
 void TableMirror::prune() {
     std::unordered_set<const void*> named;
-    named.reserve(predecessors.size() + shapePredecessors.size());
-    for (const auto& [key, tables] : predecessors) named.insert(tables);
+    named.reserve(shapePredecessors.size());
     for (const auto& [shape, tables] : shapePredecessors) named.insert(tables);
+    std::erase_if(predecessors, [&](const auto& entry) {
+        if (named.contains(entry.second)) return false;
+        const auto found = cache.find(entry.second);
+        return found == cache.end() || found->second.tables.expired();
+    });
     const auto before = cache.size();
     std::erase_if(cache, [&](const auto& entry) { return entry.second.tables.expired() && !named.contains(entry.first); });
     counts.dropped += before - cache.size();
-    pruneAt = std::max(MirrorPruneFloor, cache.size() * 2u);
+    pruneAt = cache.size() + MirrorPruneFloor;
 }
 
 }

@@ -73,6 +73,8 @@ public:
     [[nodiscard]] std::shared_ptr<const Mirror> Build(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::string& reason, std::vector<Heap::ImageUse>* uses = nullptr);
     [[nodiscard]] MirrorCounts Counts() const { return counts; }
     [[nodiscard]] std::size_t Size() const { return cache.size(); }
+    [[nodiscard]] std::size_t Expired() const;
+    [[nodiscard]] std::size_t Named() const { return predecessors.size() + shapePredecessors.size(); }
 
 private:
     struct Cached {

@@ -323,6 +323,12 @@ void TableResolutions::evictOldest() {
 void TableResolutions::evictIdle() {
     idleCheck = finds + std::max<std::uint64_t>(idleFinds / ResolutionIdleChecks, 1u);
     while (order.size() > 1u && finds - std::prev(order.end())->found > idleFinds) {
+        const auto last = std::prev(order.end());
+        if (last->resolved.use_count() > 1) {
+            last->found = finds;
+            order.splice(order.begin(), order, last);
+            continue;
+        }
         evictOldest();
     }
 }

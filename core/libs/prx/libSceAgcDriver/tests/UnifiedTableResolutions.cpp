@@ -124,6 +124,10 @@ void testIdleResolutionsAreDropped() {
     Expect(counter.calls == calls, "a resolution in use survives the idle check");
     static_cast<void>(memo.Find(info, Snapshot(1u), 1u, counter.Resolve()));
     Expect(counter.calls == calls + 1, "a dropped resolution is resolved again");
+    const auto held = memo.Find(info, Snapshot(1u), 3u, counter.Resolve());
+    for (int round = 0; round < 32; ++round) static_cast<void>(memo.Find(info, Snapshot(1u), 2u, counter.Resolve()));
+    const auto afterHeld = counter.calls;
+    Expect(memo.Find(info, Snapshot(1u), 3u, counter.Resolve()) == held && counter.calls == afterHeld, "a resolution held elsewhere survives the idle span");
 }
 
 }
