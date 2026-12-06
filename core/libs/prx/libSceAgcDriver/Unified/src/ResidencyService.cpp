@@ -119,6 +119,7 @@ void ResidencyService::Detach() {
     served.clear();
     importSpaces.clear();
     cmdCopyBufferFn = nullptr;
+    stagingPool.clear();
     {
         std::lock_guard poolLock(readBackStagingMutex);
         readBackStagingPool.clear();
