@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string_view>
 #include <type_traits>
+#include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 namespace AgcDriver::Unified {
@@ -26,6 +27,35 @@ std::atomic<std::uint64_t> faultTableNanoseconds{0};
 std::atomic<std::uint64_t> faultProtectNanoseconds{0};
 
 std::atomic<std::uint64_t> lockFreeWrites{0};
+
+struct DeclinedFault {
+    std::atomic<std::uint64_t> address{0};
+    std::atomic<const char*> reason{nullptr};
+    std::atomic<std::uint32_t> state{0};
+    std::atomic<bool> write{false};
+};
+
+std::array<DeclinedFault, 8> declinedFaults;
+std::atomic<std::uint64_t> declinedCount{0};
+
+bool declined(std::uint64_t address, bool write, PageState state, const char* reason) {
+    auto& entry = declinedFaults[declinedCount.fetch_add(1, std::memory_order_relaxed) % declinedFaults.size()];
+    entry.address.store(address, std::memory_order_relaxed);
+    entry.state.store(static_cast<std::uint32_t>(state), std::memory_order_relaxed);
+    entry.write.store(write, std::memory_order_relaxed);
+    entry.reason.store(reason, std::memory_order_release);
+    return false;
+}
+
+void reportDeclinedFaults() noexcept {
+    const auto count = declinedCount.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[recode-memory] faults the memory core declined: %llu; the last ones, in no order:\n", static_cast<unsigned long long>(count));
+    for (const auto& entry : declinedFaults) {
+        const char* reason = entry.reason.load(std::memory_order_acquire);
+        if (reason == nullptr) continue;
+        std::fprintf(stderr, "[recode-memory]   %s of 0x%llx, page state %u: %s\n", entry.write.load(std::memory_order_relaxed) ? "write" : "read", static_cast<unsigned long long>(entry.address.load(std::memory_order_relaxed)), entry.state.load(std::memory_order_relaxed), reason);
+    }
+}
 
 bool lockFreeFaults() {
     static const bool on = [] {
@@ -48,7 +78,7 @@ std::uint64_t since(std::chrono::steady_clock::time_point start) {
 }
 
 bool handleGuestFault(std::uintptr_t address, bool write) {
-    if (landing) return false;
+    if (landing) return declined(address, write, PageState::Untracked, "inside the core's own landing copy (state not read)");
     const auto start = std::chrono::steady_clock::now();
     const bool handled = MemoryCore::Get().HandleFault(address, write);
     if (FaultSites::Enabled() && handled && write) FaultSites::Note();
@@ -72,6 +102,7 @@ bool MemoryCore::Install() {
     pages.SetHasher(&MemoryCore::readableHash);
     pages.SetWindowed(std::getenv("APS5_RECODE_NO_BUSY_WINDOW") == nullptr);
     FaultSites::Install();
+    LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);
 #ifdef _WIN32
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(prepareGuestHostWrite);
@@ -458,14 +489,14 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
         faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);
         writesOpened.fetch_add(1, std::memory_order_relaxed);
         lockFreeWrites.fetch_add(1, std::memory_order_relaxed);
-        return !held;
+        return !held || declined(address, write, PageState::CpuClean, "opened without the lock, but a mapped view holds the page read-only");
     }
     std::unique_lock lock(mutex);
     faultLockNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);
     const auto state = pages.StateOf(address);
     if (state == PageState::Untracked || state == PageState::Reserved) {
         foreignFaults.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return declined(address, write, state, "the page is not tracked");
     }
     if (state == PageState::GpuOwned) {
         gpuOwnedFaults.fetch_add(1, std::memory_order_relaxed);
@@ -473,7 +504,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
         return resolveOwnedFault(address, write);
     }
     if (!write) {
-        if (host.load(std::memory_order_acquire) == nullptr || !Protector::Readable(address)) return false;
+        if (host.load(std::memory_order_acquire) == nullptr || !Protector::Readable(address)) return declined(address, write, state, "a read of a page that is not readable");
         staleFaults.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -482,11 +513,12 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
         Events::Shared().Note(address & ~(PageBytes - 1), PageBytes, 0, "write faults");
         const ProtectionChange reopen{address & ~(PageBytes - 1), PageBytes, Protection::ReadWrite};
         bool held = false;
-        return protector.Apply(std::span(&reopen, 1), &held) == 1 && !held;
+        const bool applied = protector.Apply(std::span(&reopen, 1), &held) == 1;
+        return (applied && !held) || declined(address, write, state, applied ? "reopened, but a mapped view holds the page read-only" : "the protection call to reopen the page failed");
     }
     std::vector<ProtectionChange> changes;
     const auto tableStart = std::chrono::steady_clock::now();
-    if (!pages.HandleWrite(address, changes)) return false;
+    if (!pages.HandleWrite(address, changes)) return declined(address, write, state, "the page table refused the write");
     Downgrades::WatchTouch("a CPU write fault", address & ~(PageBytes - 1), PageBytes);
     Events::Shared().Note(address & ~(PageBytes - 1), PageBytes, 0, "write faults");
     faultTableNanoseconds.fetch_add(since(tableStart), std::memory_order_relaxed);
@@ -500,7 +532,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     protector.Apply(changes, &held);
     faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);
     writesOpened.fetch_add(1, std::memory_order_relaxed);
-    return !held;
+    return !held || declined(address, write, state, "opened, but a mapped view holds the page read-only");
 }
 
 void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
