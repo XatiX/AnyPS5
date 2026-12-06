@@ -5909,7 +5909,7 @@ private:
             if (read) std::fprintf(stderr, ", layers with content %u of %u, guest memory samples non-zero %llu, record format %u, last written by %s%016llx%s", filledLayers, layers, static_cast<unsigned long long>(guestNonzero), recordFormat, lastWriter == 0u ? "memory " : "", static_cast<unsigned long long>(lastWriter), gpuNewer ? " (GPU-newer)" : "");
             if (read && (bad != 0u || huge != 0u)) std::fputs(neighbours.c_str(), stderr);
             if (read && bad != 0u && lastWriter == 0u) watchCensusRange(address, recordBytes);
-            if (read && bad != 0u) Images::PrintLifeOver(address, recordBytes, 60u);
+            if (read && (bad != 0u || (filledLayers == 0u && gpuNewer))) Images::PrintLifeOver(address, recordBytes, 60u);
             if (read) std::fprintf(stderr, ", at %.3f s", censusSeconds);
             if (read) std::fputc(10, stderr);
             else if (!censusSizes().empty()) {
@@ -8671,9 +8671,11 @@ private:
         bool replaced = false;
         askOrigin = "storage";
         auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
+        bool created = false;
         if (record == nullptr && why.empty()) {
             layer = 0;
             record = table->Create(surface, request.words, why);
+            created = record != nullptr;
             poisonRecord(context, record.get());
             if ((replaced || ((request.flags & Heap::RequestFlag::Written) != 0u && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u))) && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
             record = table->Seed(record);
@@ -8686,6 +8688,7 @@ private:
             }
         }
         applyMetadataClear(context, record, program);
+        if (created && (request.flags & Heap::RequestFlag::Written) != 0u && metadataClears != nullptr) metadataClears->Forget(surface.address);
         const std::weak_ptr<Images::Surface> asked = record;
         if (record != nullptr) record = Resolve::BindRecordSlot(request, std::move(record), slot, layer);
         if (record == nullptr) {
