@@ -891,7 +891,10 @@ bool firstShapePair(const Images::SurfaceKey& asked, const Images::SurfaceKey& h
     return shapeNotePairs.insert(pair).second;
 }
 
-constexpr std::uint64_t OutputProbeLimitBytes = 4ull << 20u;
+const std::uint64_t OutputProbeLimitBytes = [] {
+    const char* value = std::getenv("APS5_RECODE_PROBE_LIMIT_MIB");
+    return (value != nullptr && *value != '\0' ? std::max<std::uint64_t>(std::strtoull(value, nullptr, 10), 1u) : 4ull) << 20u;
+}();
 constexpr std::uint32_t OutputProbePrints = 6;
 
 bool probesOutput(std::uint64_t codeAddress) {
@@ -987,9 +990,13 @@ void printOutput(std::uint64_t codeAddress, const char* route, std::uint64_t add
     }();
     if (static const char* folder = std::getenv("APS5_RECODE_PROBE_DUMP"); folder != nullptr && *folder != '\0' && (dumpBytes == 0u || bytes.size() == dumpBytes)) {
         static std::atomic<std::uint32_t> dumps{0};
-        if (const auto number = dumps.fetch_add(1, std::memory_order_relaxed); number < 60u) {
+        static const std::uint32_t dumpCount = [] {
+            const char* value = std::getenv("APS5_RECODE_PROBE_DUMP_COUNT");
+            return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : 60u;
+        }();
+        if (const auto number = dumps.fetch_add(1, std::memory_order_relaxed); number < dumpCount) {
             char name[512];
-            std::snprintf(name, sizeof(name), "%s/%03u-%016llx-%s-%llx.bin", folder, number, static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), route, static_cast<unsigned long long>(address));
+            std::snprintf(name, sizeof(name), "%s/%04u-%016llx-%s-%llx.bin", folder, number, static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), route, static_cast<unsigned long long>(address));
             if (auto* file = std::fopen(name, "wb"); file != nullptr) {
                 std::fwrite(bytes.data(), 1, bytes.size(), file);
                 std::fclose(file);
@@ -2527,6 +2534,19 @@ public:
             const auto& use = dispatch.uses[index];
             if (use.write == inputs || use.size == 0u || use.size > OutputProbeLimitBytes) continue;
             if (inputs && written(use)) continue;
+            static const bool windows = std::getenv("APS5_RECODE_PROBE_WINDOW") != nullptr;
+            for (std::uint64_t base = use.address - 32u; windows && inputs && use.size <= 8u && base <= use.address; base += 32u) {
+                const auto span = residency.Translate(base, 32u);
+                if (!span || span->handle == 0u) continue;
+                auto window = std::make_shared<Graphics::Buffer>(context, 32u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                const VkBufferCopy windowRegion{span->offset, 0, 32u};
+                copy(commands, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span->handle)), window->Handle(), 1, &windowRegion);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT);
+                recorder.Keep(window);
+                recorder.OnComplete([window, codeAddress, base] { printOutput(codeAddress, "window-mirror", base, window->Bytes()); });
+                if (GuestMemory::Accessible(reinterpret_cast<const std::byte*>(base), 32u, false)) printOutput(codeAddress, "window-guest", base, std::span(reinterpret_cast<const std::byte*>(base), 32u));
+            }
             VkBuffer source = VK_NULL_HANDLE;
             VkDeviceSize offset = 0;
             const char* where = inputs ? "residency-input" : "residency";
@@ -3982,6 +4002,18 @@ private:
                 std::memcpy(&before, watch.last.data() + at, 4u);
                 std::memcpy(&after, now + at, 4u);
                 std::fprintf(stderr, "[recode-gpu-watch] queue 0x%x submission %llu program %016llx changed %llu bytes, first at 0x%llx: %08x -> %08x, last at 0x%llx\n", queue, static_cast<unsigned long long>(submission), static_cast<unsigned long long>(program), static_cast<unsigned long long>(changed), static_cast<unsigned long long>(base + first), before, after, static_cast<unsigned long long>(base + lastChanged));
+                static const bool dumps = std::getenv("APS5_RECODE_GPU_WATCH_DUMP") != nullptr;
+                if (dumps) {
+                    std::string text;
+                    for (std::uint64_t offset = 0; offset + 4u <= bytes && offset < 256u; offset += 4u) {
+                        std::uint32_t word = 0;
+                        std::memcpy(&word, now + offset, 4u);
+                        char part[16];
+                        std::snprintf(part, sizeof(part), " %08x", word);
+                        text += part;
+                    }
+                    std::fprintf(stderr, "[recode-gpu-watch] words from 0x%llx:%s\n", static_cast<unsigned long long>(base), text.c_str());
+                }
             }
             watch.last.assign(now, now + bytes);
         });
@@ -7918,7 +7950,19 @@ private:
         const auto comparesStarted = std::chrono::steady_clock::now();
         flushCompares(context, *recorder);
         totals.compareFlushNanoseconds += elapsed(comparesStarted);
-        if (!stages.empty() && watchesReadsOf(stages.front().program.codeAddress)) watchOnGpu(context, *recorder, recorder->Commands(), Downgrades::ProgramHash(stages.front().program.codeAddress), draw.operation.queue, draw.operation.submission, true);
+        if (const auto watched = std::ranges::find_if(stages, [](const Resolve::ResolvedStage& stage) { return watchesReadsOf(stage.program.codeAddress); }); watched != stages.end()) {
+            static std::set<std::uint64_t> listedStages;
+            if (listedStages.insert(watched->program.codeAddress).second) {
+                std::string text;
+                for (const auto& stage : stages) {
+                    char part[24];
+                    std::snprintf(part, sizeof(part), " %016llx", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)));
+                    text += part;
+                }
+                std::fprintf(stderr, "[recode-gpu-watch] stages of a watched draw:%s\n", text.c_str());
+            }
+            watchOnGpu(context, *recorder, recorder->Commands(), Downgrades::ProgramHash(watched->program.codeAddress), draw.operation.queue, draw.operation.submission, true);
+        }
         split(5);
         const auto key = Graphics::DrawRenderPassKey(context, state, views);
         auto& passReads = passReadsScratch;
