@@ -315,6 +315,35 @@ bool ServesOwned() {
     return hooked;
 }
 
+namespace {
+
+struct OwnedServe {
+    std::uint64_t to = 0;
+    std::uint64_t frame = 0;
+    std::uint64_t removals = 0;
+    std::uint64_t generation = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
+    OwnedSpan span;
+};
+
+std::mutex ownedServesMutex;
+
+std::map<std::uint64_t, OwnedServe>& ownedServes() {
+    static auto& value = *new std::map<std::uint64_t, OwnedServe>();
+    return value;
+}
+
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnedServedSince(std::uint64_t frame) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    std::lock_guard lock(ownedServesMutex);
+    for (const auto& [from, kept] : ownedServes()) {
+        if (kept.frame >= frame) spans.emplace_back(from, kept.to - from);
+    }
+    return spans;
+}
+
 bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     if (size == 0 || !ServesOwned()) return false;
     auto& service = ResidencyService::Get();
@@ -323,17 +352,9 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     const auto last = (address + size + PageBytes - 1) & ~(PageBytes - 1);
     auto& totals = Counts();
     totals.ownedServes.fetch_add(1, std::memory_order_relaxed);
-    struct Served {
-        std::uint64_t to = 0;
-        std::uint64_t frame = 0;
-        std::uint64_t removals = 0;
-        std::uint64_t generation = 0;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
-        OwnedSpan span;
-    };
     static const bool keepsAcrossFrames = std::getenv("APS5_RECODE_OWNED_SERVE_EVERY_FRAME") == nullptr;
-    static std::mutex servedMutex;
-    static auto& served = *new std::map<std::uint64_t, Served>();
+    auto& servedMutex = ownedServesMutex;
+    auto& served = ownedServes();
     const auto frame = service.Frame();
     const auto removals = service.Removals();
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -349,6 +370,7 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
                 current = true;
             }
             if (current) {
+                service.NoteUse(found->first, kept.to - found->first);
                 *span = kept.span;
                 span->address += address - found->first;
                 return true;

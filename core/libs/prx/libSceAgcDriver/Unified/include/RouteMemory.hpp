@@ -67,6 +67,7 @@ void RegisterAccess(GuestRanges reads, GuestRanges writes, bool unknown);
 bool RegisterProofRanges(GuestRanges ranges);
 bool ServesOwned();
 bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::uint64_t size, OwnedSpan* span);
+[[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnedServedSince(std::uint64_t frame);
 void ServeFaultPages(std::span<const std::uint64_t> pages);
 void LandGpuWrites(GuestRanges ranges);
 bool ResidentDrawInputs();

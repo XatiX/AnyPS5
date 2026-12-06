@@ -73,12 +73,23 @@ std::uint64_t mirrorQuietFrames() {
     return frames;
 }
 
+std::uint64_t mirrorIdleFrames() {
+    static const std::uint64_t frames = [] {
+        const char* value = std::getenv("APS5_RECODE_MIRROR_IDLE_FRAMES");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{300};
+    }();
+    return frames;
+}
+
 void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
     static std::uint64_t swept = 0;
     const auto quietFrames = mirrorQuietFrames();
     if (quietFrames == 0u || frame < swept + quietFrames) return;
     swept = frame;
     const auto spans = table.SpansForMirror(frame - quietFrames);
+    if (const auto idleFrames = mirrorIdleFrames(); idleFrames != 0u) {
+        static_cast<void>(ResidencyService::Get().ReleaseIdle(idleFrames, {}, [](std::uint64_t address, std::uint64_t bytes) { return MemoryCore::Get().Pages().GpuWrittenIn(address, bytes) || !Depths().Overlapping(address, bytes).empty(); }));
+    }
     if (spans.quiet.empty()) return;
     std::vector<GuestSpan> quiet;
     quiet.reserve(spans.quiet.size());

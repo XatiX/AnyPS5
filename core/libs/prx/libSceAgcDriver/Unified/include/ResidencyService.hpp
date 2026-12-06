@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <map>
 #include <span>
 #include <memory>
@@ -68,6 +69,9 @@ public:
     [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t since) const;
     [[nodiscard]] std::uint64_t BoundWithin(std::vector<GuestSpan> spans) const;
     std::uint64_t ReleaseUnderImages(std::vector<GuestSpan> quiet, std::vector<GuestSpan> excluded);
+    void NoteUse(std::uint64_t address, std::uint64_t size) const;
+    std::uint64_t ReleaseIdle(std::uint64_t idleFrames, std::vector<GuestSpan> excluded, const std::function<bool(std::uint64_t, std::uint64_t)>& keeps);
+    [[nodiscard]] std::vector<GuestSpan> UseSpans(std::uint64_t idleFrames, bool never) const;
     [[nodiscard]] std::string Line() const;
 
 private:
@@ -108,9 +112,15 @@ private:
     std::map<std::uint64_t, std::uint64_t> imageServed;
     std::uint64_t touchedFrame = 0;
     std::uint64_t imageReleases = 0;
+    std::uint64_t idleReleases = 0;
+    std::uint64_t idleReleasedBytes = 0;
     std::uint64_t imageReleasedBytes = 0;
     std::deque<std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>> importSpaces;
     std::uint64_t importSerial = 0;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 8> importStamps{};
+    std::size_t importStampNext = 0;
+    std::unique_ptr<std::atomic<std::uint32_t>[]> useStamps;
+    std::size_t useGranules = 0;
     std::uint64_t importMaps = 0;
     std::uint64_t faultPagesMapped = 0;
     std::uint64_t serveRefusals = 0;

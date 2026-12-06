@@ -29,6 +29,7 @@ VkBuffer bufferOf(std::uint64_t handle) {
 namespace Abi = ShaderRecompiler::BdaAbi;
 
 constexpr std::size_t ImportSpacesKept = 8;
+constexpr unsigned UseGranuleShift = 21;
 constexpr std::size_t StagingMinBytes = std::size_t{1} << 20u;
 constexpr std::size_t StagingIdleBytes = std::size_t{64} << 20u;
 
@@ -78,6 +79,11 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     ledger = std::make_unique<Residency>(*device, 0);
     ledger->SetKeep(keep);
     uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges);
+    if (useStamps == nullptr) {
+        const auto granules = static_cast<std::size_t>(MirrorWindow() >> UseGranuleShift);
+        useStamps = std::make_unique<std::atomic<std::uint32_t>[]>(granules);
+        useGranules = granules;
+    }
     uploads->SetAccessible(GuestMemory::Accessible);
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
     uploads->SetReader([](std::uint64_t address, std::span<std::byte> destination) { GuestMemory::ReadCommittedUnsynced(address, destination); });
@@ -234,6 +240,7 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
     } sync{*this};
     const MemoryCore::OpensOwnedReads opens;
     const auto end = address + size;
+    NoteUse(address, size);
     if (!ledger->Owns(address, size)) {
         if (ownerSize != 0 && owner <= address && end - owner <= ownerSize) {
             ledger->RemoveUnboundInside(owner, ownerSize);
@@ -275,6 +282,7 @@ bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocati
     } sync{*this};
     const MemoryCore::OpensOwnedReads opens;
     const auto end = page + ChunkBytes;
+    NoteUse(page, ChunkBytes);
     if (ledger->Translate(page, ChunkBytes)) {
         ++faultPagesMapped;
         return true;
@@ -313,6 +321,11 @@ void ResidencyService::MapImports(std::uint64_t serial, std::shared_ptr<const st
         if (range.end > range.begin) commits.push_back({range.begin, range.end - range.begin, GuestMemory::CommittedRanges(range.begin, static_cast<std::size_t>(range.end - range.begin))});
     }
     std::lock_guard lock(mutex);
+    const auto now = frame.load(std::memory_order_relaxed);
+    if (std::find(importStamps.begin(), importStamps.end(), std::pair(serial, now)) == importStamps.end()) {
+        importStamps[importStampNext++ % importStamps.size()] = {serial, now};
+        for (const auto& commit : commits) NoteUse(commit.address, commit.size);
+    }
     if (serial == importSerial) return;
     serveSpaces(commits);
     importSerial = serial;
@@ -745,8 +758,71 @@ bool ResidencyService::Prepare(std::uint64_t address, std::uint64_t size) {
     return ready;
 }
 
+void ResidencyService::NoteUse(std::uint64_t address, std::uint64_t size) const {
+    const auto start = MirrorGuestBase();
+    if (useGranules == 0u || size == 0u || address < start) return;
+    const auto now = static_cast<std::uint32_t>(frame.load(std::memory_order_relaxed));
+    const auto last = std::min<std::uint64_t>((address + size - 1u - start) >> UseGranuleShift, useGranules - 1u);
+    for (auto granule = (address - start) >> UseGranuleShift; granule <= last; ++granule) {
+        if (useStamps[granule].load(std::memory_order_relaxed) != now) useStamps[granule].store(now, std::memory_order_relaxed);
+    }
+}
+
+std::vector<GuestSpan> ResidencyService::UseSpans(std::uint64_t idleFrames, bool never) const {
+    std::vector<GuestSpan> spans;
+    const auto start = MirrorGuestBase();
+    const auto now = frame.load(std::memory_order_relaxed);
+    const auto bytes = std::uint64_t{1} << UseGranuleShift;
+    for (std::size_t granule = 0; granule < useGranules; ++granule) {
+        const std::uint64_t stamp = useStamps[granule].load(std::memory_order_relaxed);
+        if (never ? stamp != 0u : stamp == 0u || stamp + idleFrames >= now) continue;
+        const auto address = start + (static_cast<std::uint64_t>(granule) << UseGranuleShift);
+        if (!spans.empty() && spans.back().address + spans.back().size == address) spans.back().size += bytes;
+        else spans.push_back({address, bytes});
+    }
+    return spans;
+}
+
+std::uint64_t ResidencyService::ReleaseIdle(std::uint64_t idleFrames, std::vector<GuestSpan> excluded, const std::function<bool(std::uint64_t, std::uint64_t)>& keeps) {
+    if (!Attached() || idleFrames == 0u || useGranules == 0u) return 0;
+    const auto start = MirrorGuestBase();
+    const auto bytes = std::uint64_t{1} << UseGranuleShift;
+    std::sort(excluded.begin(), excluded.end(), [](const GuestSpan& left, const GuestSpan& right) { return left.address < right.address; });
+    std::vector<GuestSpan> merged;
+    for (const auto& span : excluded) {
+        if (!merged.empty() && span.address <= merged.back().address + merged.back().size) merged.back().size = std::max(merged.back().size, span.address + span.size - merged.back().address);
+        else merged.push_back(span);
+    }
+    const auto now = frame.load(std::memory_order_relaxed);
+    std::vector<std::pair<std::size_t, std::uint32_t>> found;
+    for (std::size_t granule = 0; granule < useGranules; ++granule) {
+        const auto stamp = useStamps[granule].load(std::memory_order_relaxed);
+        if (stamp == 0u || stamp + idleFrames >= now) continue;
+        if (!keeps(start + (static_cast<std::uint64_t>(granule) << UseGranuleShift), bytes)) found.emplace_back(granule, stamp);
+    }
+    if (found.empty()) return 0;
+    std::lock_guard lock(mutex);
+    std::vector<GuestSpan> idle;
+    for (auto [granule, stamp] : found) {
+        if (!useStamps[granule].compare_exchange_strong(stamp, 0u, std::memory_order_relaxed)) continue;
+        const auto address = start + (static_cast<std::uint64_t>(granule) << UseGranuleShift);
+        if (!idle.empty() && idle.back().address + idle.back().size == address) idle.back().size += bytes;
+        else idle.push_back({address, bytes});
+    }
+    if (idle.empty()) return 0;
+    const auto released = uploads->Release(idle, merged);
+    if (released.empty()) return 0;
+    std::uint64_t total = 0;
+    for (const auto& span : released) total += span.size;
+    ++idleReleases;
+    idleReleasedBytes += total;
+    refreshPendingLocked();
+    return total;
+}
+
 std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std::uint64_t size) const {
     if (!Attached()) return std::nullopt;
+    NoteUse(address, size);
     std::lock_guard lock(mutex);
     return ledger->Translate(address, size);
 }
@@ -760,6 +836,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     if (!Attached() || size == 0) return {0u, 0u};
     std::lock_guard lock(mutex);
     if (address < MirrorGuestBase() || address + size > MirrorWindowEnd()) return {0u, 0u};
+    NoteUse(address, size);
     const auto held = ledger->HeldPrefix(address, size);
     if (held == 0u) return {0u, 0u};
     return {ledger->MirrorAddress(address), held};
@@ -1057,6 +1134,11 @@ std::string ResidencyService::Line() const {
         const auto use = ledger->Pools();
         char text[320];
         std::snprintf(text, sizeof(text), "[recode-mirror-pools] image pools %llu with %llu MiB free (by quarter filled %llu %llu %llu %llu), other pools %llu with %llu MiB free (%llu %llu %llu %llu)\n", static_cast<unsigned long long>(use.pools[1]), static_cast<unsigned long long>(use.freeChunks[1] * ChunkBytes >> 20), static_cast<unsigned long long>(use.byFill[1][0]), static_cast<unsigned long long>(use.byFill[1][1]), static_cast<unsigned long long>(use.byFill[1][2]), static_cast<unsigned long long>(use.byFill[1][3]), static_cast<unsigned long long>(use.pools[0]), static_cast<unsigned long long>(use.freeChunks[0] * ChunkBytes >> 20), static_cast<unsigned long long>(use.byFill[0][0]), static_cast<unsigned long long>(use.byFill[0][1]), static_cast<unsigned long long>(use.byFill[0][2]), static_cast<unsigned long long>(use.byFill[0][3]));
+        spaces += text;
+    }
+    if (idleReleases != 0) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "[recode-mirror-idle] %llu MiB released in pieces not used for the idle span, %llu sweeps\n", static_cast<unsigned long long>(idleReleasedBytes >> 20), static_cast<unsigned long long>(idleReleases));
         spaces += text;
     }
     if (imageReleases != 0) {

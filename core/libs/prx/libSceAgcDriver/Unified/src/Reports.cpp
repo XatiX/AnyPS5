@@ -145,6 +145,16 @@ std::string footprintLine() {
             }
             text += " MiB; mirror not used for 1, 3 and 6 reports:";
             for (const std::size_t back : {std::size_t{1}, std::size_t{3}, std::size_t{6}}) text += " " + (marks.size() >= back ? std::to_string(ResidencyService::Get().IdleBytes(marks[marks.size() - back].second) >> 20) : std::string("-"));
+            text += " MiB; mirror bound under spans served within 30, 300 and any number of frames:";
+            const auto frame = ResidencyService::Get().Frame();
+            for (const std::uint64_t back : {std::uint64_t{30}, std::uint64_t{300}, frame}) {
+                std::vector<GuestSpan> spans;
+                for (const auto& [address, bytes] : RouteMemory::OwnedServedSince(frame - std::min(frame, back))) spans.push_back({address, bytes});
+                text += " " + std::to_string(ResidencyService::Get().BoundWithin(std::move(spans)) >> 20);
+            }
+            text += " MiB; mirror bound in 2 MiB pieces not used for 30 and 300 frames and never marked:";
+            for (const std::uint64_t back : {std::uint64_t{30}, std::uint64_t{300}}) text += " " + std::to_string(ResidencyService::Get().BoundWithin(ResidencyService::Get().UseSpans(back, false)) >> 20);
+            text += " " + std::to_string(ResidencyService::Get().BoundWithin(ResidencyService::Get().UseSpans(0, true)) >> 20);
             text += " MiB\n";
         }
         marks.emplace_back(surfaces != nullptr ? surfaces->UseClock() + 1 : 0, ResidencyService::Get().Frame());
