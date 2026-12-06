@@ -1053,6 +1053,12 @@ std::string ResidencyService::Line() const {
         std::snprintf(text, sizeof(text), "[recode-mirror-spaces] served %llu, refused %llu, %llu MiB\n", static_cast<unsigned long long>(spacesServed), static_cast<unsigned long long>(spacesRefused), static_cast<unsigned long long>(spaceBytes >> 20));
         spaces += text;
     }
+    if (ledger != nullptr) {
+        const auto use = ledger->Pools();
+        char text[320];
+        std::snprintf(text, sizeof(text), "[recode-mirror-pools] image pools %llu with %llu MiB free (by quarter filled %llu %llu %llu %llu), other pools %llu with %llu MiB free (%llu %llu %llu %llu)\n", static_cast<unsigned long long>(use.pools[1]), static_cast<unsigned long long>(use.freeChunks[1] * ChunkBytes >> 20), static_cast<unsigned long long>(use.byFill[1][0]), static_cast<unsigned long long>(use.byFill[1][1]), static_cast<unsigned long long>(use.byFill[1][2]), static_cast<unsigned long long>(use.byFill[1][3]), static_cast<unsigned long long>(use.pools[0]), static_cast<unsigned long long>(use.freeChunks[0] * ChunkBytes >> 20), static_cast<unsigned long long>(use.byFill[0][0]), static_cast<unsigned long long>(use.byFill[0][1]), static_cast<unsigned long long>(use.byFill[0][2]), static_cast<unsigned long long>(use.byFill[0][3]));
+        spaces += text;
+    }
     if (imageReleases != 0) {
         char text[160];
         std::snprintf(text, sizeof(text), "[recode-mirror-release] %llu MiB released under decoded image records in %llu sweeps\n", static_cast<unsigned long long>(imageReleasedBytes >> 20), static_cast<unsigned long long>(imageReleases));

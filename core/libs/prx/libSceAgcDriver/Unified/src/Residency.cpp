@@ -499,6 +499,20 @@ std::vector<GuestSpan> Residency::Evict(std::uint64_t frame) {
     return evicted;
 }
 
+Residency::PoolUse Residency::Pools() const {
+    std::lock_guard lock(mutex);
+    PoolUse use;
+    for (std::uint32_t pool = 0; pool < poolFree.size(); ++pool) {
+        if (poolFree[pool].capacity() == 0u) continue;
+        const auto kind = pool < poolImages.size() && poolImages[pool] != 0u ? 1u : 0u;
+        const auto available = poolFree[pool].size();
+        use.pools[kind]++;
+        use.freeChunks[kind] += available;
+        use.byFill[kind][std::min<std::size_t>((PoolChunks - available) * 4u / PoolChunks, 3u)]++;
+    }
+    return use;
+}
+
 std::uint64_t Residency::IdleBytes(std::uint64_t frame) const {
     std::lock_guard lock(mutex);
     std::uint64_t bytes = 0;

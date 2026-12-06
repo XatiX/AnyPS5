@@ -84,7 +84,13 @@ private:
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     std::uint64_t batch = 0;
     DetileCounts counts;
-    std::vector<std::shared_ptr<Graphics::DeviceBuffer>> scratchPool;
+    struct Scratch {
+        std::shared_ptr<Graphics::DeviceBuffer> buffer;
+        std::uint64_t used = 0;
+    };
+    std::vector<Scratch> scratchPool;
+    std::uint64_t scratchClock = 0;
+    std::uint64_t scratchSweep = 0;
     std::size_t scratchPoolBytes = 0;
 };
 

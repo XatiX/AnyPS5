@@ -130,6 +130,12 @@ public:
     std::size_t RemoveUnboundInside(std::uint64_t address, std::uint64_t size);
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t frame) const;
+    struct PoolUse {
+        std::uint64_t pools[2]{};
+        std::uint64_t freeChunks[2]{};
+        std::uint64_t byFill[2][4]{};
+    };
+    [[nodiscard]] PoolUse Pools() const;
     [[nodiscard]] std::uint64_t BoundWithin(const std::vector<GuestSpan>& merged) const;
     std::vector<GuestSpan> ReleaseChunks(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] std::uint64_t Removals() const;

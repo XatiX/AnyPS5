@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ImageDetile.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -339,27 +340,34 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
     recorder.EndGpuTiming(timing);
 }
 
+constexpr std::uint64_t ScratchIdleUses = 2048;
+
 std::shared_ptr<Graphics::DeviceBuffer> SurfaceDetiler::acquireScratch(std::size_t bytes) {
-    std::shared_ptr<Graphics::DeviceBuffer> best;
-    for (const auto& entry : scratchPool) {
-        if (entry->Size() >= bytes && entry.use_count() == 1 && (best == nullptr || entry->Size() < best->Size())) best = entry;
+    const auto now = ++scratchClock;
+    if (now >= scratchSweep) {
+        scratchSweep = now + ScratchIdleUses / 4u;
+        std::erase_if(scratchPool, [&](const Scratch& entry) {
+            if (entry.buffer.use_count() != 1 || now - entry.used <= ScratchIdleUses) return false;
+            scratchPoolBytes -= entry.buffer->Size();
+            return true;
+        });
+        if (context.bufferPool != nullptr) static_cast<void>(context.bufferPool->ReclaimIdleDevice(~VkDeviceSize{0}, std::chrono::steady_clock::now()));
+    }
+    Scratch* best = nullptr;
+    for (auto& entry : scratchPool) {
+        if (entry.buffer->Size() >= bytes && entry.buffer.use_count() == 1 && (best == nullptr || entry.buffer->Size() < best->buffer->Size())) best = &entry;
     }
     if (best != nullptr) {
         counts.scratchHits++;
-        return best;
+        best->used = now;
+        return best->buffer;
     }
     counts.scratchMisses++;
     const auto rounded = std::bit_ceil(std::max<std::size_t>(bytes, 65536u));
     auto created = std::make_shared<Graphics::DeviceBuffer>(context, rounded, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (rounded <= 32u * 1024u * 1024u) {
-        scratchPool.push_back(created);
+        scratchPool.push_back({created, now});
         scratchPoolBytes += rounded;
-        while (scratchPool.size() > 64u || scratchPoolBytes > 192u * 1024u * 1024u) {
-            auto it = std::find_if(scratchPool.begin(), scratchPool.end(), [](const std::shared_ptr<Graphics::DeviceBuffer>& entry) { return entry.use_count() == 1; });
-            if (it == scratchPool.end()) break;
-            scratchPoolBytes -= (*it)->Size();
-            scratchPool.erase(it);
-        }
     }
     return created;
 }
