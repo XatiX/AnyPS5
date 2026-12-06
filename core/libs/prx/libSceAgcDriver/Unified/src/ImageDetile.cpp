@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <stdexcept>
 #include <string_view>
@@ -81,13 +82,36 @@ std::uint64_t mirrorIdleFrames() {
     return frames;
 }
 
+std::chrono::milliseconds mirrorQuietTime() {
+    static const std::chrono::milliseconds time = [] {
+        const char* value = std::getenv("APS5_RECODE_MIRROR_RELEASE_MS");
+        return std::chrono::milliseconds(value != nullptr ? std::strtoull(value, nullptr, 10) : 2500u);
+    }();
+    return time;
+}
+
+constexpr std::uint64_t MirrorSweepFloorFrames = 8;
+
 void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
+    using Clock = std::chrono::steady_clock;
     static std::uint64_t swept = 0;
+    static Clock::time_point sweptAt{};
+    static std::deque<std::pair<Clock::time_point, std::uint64_t>> sweeps;
     const auto quietFrames = mirrorQuietFrames();
-    if (quietFrames == 0u || frame < swept + quietFrames) return;
+    if (quietFrames == 0u || frame < swept + std::min(quietFrames, MirrorSweepFloorFrames)) return;
+    const auto quietTime = mirrorQuietTime();
+    const auto span = frame - swept;
+    if (span < quietFrames && quietTime.count() == 0) return;
+    const auto now = Clock::now();
+    if (span < quietFrames && now - sweptAt < quietTime) return;
     swept = frame;
-    const auto spans = table.SpansForMirror(frame - quietFrames);
-    if (const auto idleFrames = mirrorIdleFrames(); idleFrames != 0u) {
+    sweptAt = now;
+    const auto spans = table.SpansForMirror(frame - std::min(span, quietFrames));
+    if (auto idleFrames = mirrorIdleFrames(); idleFrames != 0u) {
+        const auto idleTime = quietTime * static_cast<std::int64_t>(std::max<std::uint64_t>(idleFrames / quietFrames, 1u));
+        sweeps.emplace_back(now, frame);
+        while (sweeps.size() > 1u && now - sweeps[1].first >= idleTime) sweeps.pop_front();
+        if (idleTime.count() != 0 && now - sweeps.front().first >= idleTime) idleFrames = std::clamp(frame - sweeps.front().second, std::min(quietFrames, idleFrames), idleFrames);
         static_cast<void>(ResidencyService::Get().ReleaseIdle(idleFrames, {}, [](std::uint64_t address, std::uint64_t bytes) { return MemoryCore::Get().Pages().GpuWrittenIn(address, bytes) || !Depths().Overlapping(address, bytes).empty(); }));
     }
     if (spans.quiet.empty()) return;
