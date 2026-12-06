@@ -338,7 +338,7 @@ std::optional<DeviceSpan> Residency::Translate(std::uint64_t address, std::uint6
         const auto stop = std::min(end, range.end);
         const auto first = static_cast<std::size_t>((cursor - range.origin) / ChunkBytes);
         const auto last = static_cast<std::size_t>((stop - 1 - range.origin) / ChunkBytes);
-        for (auto index = first; index <= last; ++index) {
+        for (auto index = first; range.heldChunks != range.held.size() && index <= last; ++index) {
             if (!range.held[index]) return std::nullopt;
         }
         if (stop == end) break;
@@ -364,9 +364,14 @@ std::uint64_t Residency::HeldPrefix(std::uint64_t address, std::uint64_t size) c
             if (segmentOf(cursor) == nullptr) break;
             segment = segmentBase(cursor);
         }
-        const auto index = static_cast<std::size_t>((cursor - range.origin) / ChunkBytes);
-        if (!range.held[index]) break;
-        cursor = std::min({end, range.end, range.origin + (index + 1) * ChunkBytes});
+        const auto stop = std::min(end, range.end);
+        if (range.heldChunks == range.held.size() && segmentBase(stop - 1) == segment) {
+            cursor = stop;
+        } else {
+            const auto index = static_cast<std::size_t>((cursor - range.origin) / ChunkBytes);
+            if (!range.held[index]) break;
+            cursor = std::min({end, range.end, range.origin + (index + 1) * ChunkBytes});
+        }
         if (cursor < range.end) continue;
         const auto next = std::next(it);
         it = next != ranges.end() && next->first == range.end ? next : ranges.end();
