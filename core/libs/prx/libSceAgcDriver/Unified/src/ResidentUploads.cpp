@@ -149,6 +149,19 @@ std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     return evicted;
 }
 
+std::vector<GuestSpan> ResidentUploads::Release(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded) {
+    std::lock_guard lock(mutex);
+    auto released = residency.ReleaseChunks(spans, excluded);
+    if (!released.empty() && !pending.empty()) {
+        std::erase_if(pending, [&](const FlatUpload& upload) {
+            const auto after = std::upper_bound(released.begin(), released.end(), upload.guest, [](std::uint64_t address, const GuestSpan& span) { return address < span.address; });
+            return after != released.begin() && upload.guest - std::prev(after)->address < std::prev(after)->size;
+        });
+        if (pending.empty()) pendingBytes.Clear();
+    }
+    return released;
+}
+
 UploadCounts ResidentUploads::Counts() const {
     std::lock_guard lock(mutex);
     return counts;

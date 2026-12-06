@@ -25,6 +25,7 @@ enum class Kind : std::uint32_t {
     PageFault,
     UpstreamSampled,
     UpstreamStorage,
+    TableStorageRejected,
     UpstreamTarget,
     TemplateMismatch,
     KnownShort,

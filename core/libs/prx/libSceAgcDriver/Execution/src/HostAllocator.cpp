@@ -236,9 +236,15 @@ void* TryAllocate(std::size_t bytes) noexcept {
     return std::malloc(bytes);
 }
 
+std::atomic<void (*)(void*, std::size_t)> allocatedHook{nullptr};
+std::atomic<void (*)(void*)> releasedHook{nullptr};
+
 void* Allocate(std::size_t bytes) {
     for (;;) {
-        if (void* block = TryAllocate(bytes)) return block;
+        if (void* block = TryAllocate(bytes)) {
+            if (const auto hook = allocatedHook.load(std::memory_order_relaxed)) hook(block, bytes);
+            return block;
+        }
         const auto handler = std::get_new_handler();
         if (handler == nullptr) throw std::bad_alloc();
         handler();
@@ -247,6 +253,7 @@ void* Allocate(std::size_t bytes) {
 
 void Release(void* block, std::size_t bytes = 0) noexcept {
     if (block == nullptr) return;
+    if (const auto hook = releasedHook.load(std::memory_order_relaxed)) hook(block);
     if ((reinterpret_cast<std::uintptr_t>(block) & HeldBits) == 0) {
         if (auto* cache = CurrentCache()) {
             const auto held = bytes >= SmallestKept ? bytes : _msize(block);
@@ -273,6 +280,11 @@ std::size_t HostAllocatorDepotBytes(std::size_t blockBytes) noexcept {
     const auto bytes = depot.count * ListBytes(sizeClass);
     ReleaseSRWLockExclusive(&depot.lock);
     return bytes;
+}
+
+void HostAllocatorSetHooks(void (*onAllocate)(void*, std::size_t), void (*onRelease)(void*)) noexcept {
+    releasedHook.store(onRelease, std::memory_order_release);
+    allocatedHook.store(onAllocate, std::memory_order_release);
 }
 
 void* operator new(std::size_t bytes) { return Allocate(bytes); }

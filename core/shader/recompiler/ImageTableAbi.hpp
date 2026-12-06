@@ -57,6 +57,10 @@ inline constexpr std::uint64_t UncapturedPointer = 0xffffffffffffffffull;
 inline constexpr std::uint32_t MaxModes = 256;
 inline constexpr std::uint32_t ImageElementBudget = 65536;
 inline constexpr std::uint32_t SamplerElementBudget = 1024;
+inline constexpr std::uint32_t StoreNoteFlag = 0x80000000u;
+inline constexpr std::uint32_t StoreNoteDescriptorShift = 5;
+inline constexpr std::uint32_t StoreNotePageShift = 12;
+inline constexpr std::uint64_t StoreNoteBase = 1ull << 48u;
 
 enum class PoisonReason : std::uint32_t {
     OutsideSnapshot,

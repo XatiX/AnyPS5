@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace AgcDriver::Unified::Tables {
 
@@ -106,6 +109,36 @@ bool sameResolution(const ShaderRecompiler::ResolvedImageTables& left, const Sha
     return true;
 }
 
+void reportPoison(const ShaderRecompiler::ResolvedImageTables& resolved, std::uint64_t memoKey) {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    static const bool enabled = std::getenv("APS5_RECODE_TABLE_POISON") != nullptr;
+    static std::size_t largest = 8;
+    static std::uint32_t lines = 0;
+    static const std::uint32_t wanted = enabled ? static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_TABLE_POISON"), nullptr, 16)) : 0u;
+    static std::uint32_t matches = 0;
+    if (wanted > 1u && matches < 12u) {
+        for (const auto& record : resolved.poison) {
+            if ((record.words[0] != wanted && (wanted >= 0x200u || ((record.words[1] >> 20u) & 0x1ffu) != wanted)) || matches >= 12u) continue;
+            matches++;
+            std::fprintf(stderr, "[recode-table-poison] key %016llx resource %u %s: %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<unsigned long long>(memoKey), record.resource, std::string(Abi::PoisonReasonName(record.reason)).c_str(), record.dwordCount, record.words[0], record.words[1], record.words[2], record.words[3], record.words[4], record.words[5], record.words[6], record.words[7]);
+        }
+    }
+    if (!enabled || resolved.poison.size() <= largest || lines >= 60u) return;
+    largest = resolved.poison.size();
+    lines++;
+    std::array<std::uint32_t, static_cast<std::size_t>(Abi::PoisonReason::Count)> reasons{};
+    for (const auto& record : resolved.poison) reasons[std::min(static_cast<std::size_t>(record.reason), reasons.size() - 1u)]++;
+    std::string text;
+    for (std::size_t reason = 0; reason < reasons.size(); ++reason) {
+        if (reasons[reason] != 0u) text += " " + std::string(Abi::PoisonReasonName(static_cast<Abi::PoisonReason>(reason))) + "=" + std::to_string(reasons[reason]);
+    }
+    std::fprintf(stderr, "[recode-table-poison] key %016llx: %zu poison records:%s\n", static_cast<unsigned long long>(memoKey), resolved.poison.size(), text.c_str());
+    for (std::size_t index = resolved.poison.size() - std::min<std::size_t>(resolved.poison.size(), 4u); index < resolved.poison.size(); ++index) {
+        const auto& record = resolved.poison[index];
+        std::fprintf(stderr, "[recode-table-poison]   %zu resource %u %s: %u words %08x %08x %08x %08x %08x %08x %08x %08x\n", index, record.resource, std::string(Abi::PoisonReasonName(record.reason)).c_str(), record.dwordCount, record.words[0], record.words[1], record.words[2], record.words[3], record.words[4], record.words[5], record.words[6], record.words[7]);
+    }
+}
+
 enum class Change { Tables, Base, Size, Keys, Flags, Pointers, Codes, Views, Words, Identities };
 
 Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& before, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& after, bool& moved) {
@@ -160,6 +193,7 @@ std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecomp
 }
 
 std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve) {
+    if (idleFinds != 0u && ++finds >= idleCheck) evictIdle();
     fillDirectSamplers(info, snapshot, samplersScratch);
     bool known = false;
     bool samplersOnly = false;
@@ -173,6 +207,7 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
             if (columns) {
                 if (entry != order.begin()) order.splice(order.begin(), order, entry);
                 entry->used = ++clock;
+                entry->found = finds;
                 if (usedContent) {
                     entry->tables = snapshot.tables.tables;
                     entry->nested = snapshot.tables.nested;
@@ -250,10 +285,11 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
         resolved = resolve();
     }
     if (resolved == nullptr) return resolved;
+    reportPoison(*resolved, memoKey);
     if (samplersOnly) counts.samplersChanged++;
     else if (known) counts.changed++;
     else counts.fresh++;
-    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, samplersScratch, resolved, 0u, ++clock};
+    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, samplersScratch, resolved, 0u, ++clock, finds};
     entry.bytes = sizeof(Entry) + columnBytes(entry.tables) + columnBytes(entry.nested) + resolvedBytes(*resolved);
     if (entry.bytes <= budget) insert(std::move(entry));
     return resolved;
@@ -282,6 +318,13 @@ void TableResolutions::evictOldest() {
     bytes -= last->bytes;
     order.erase(last);
     counts.evicted++;
+}
+
+void TableResolutions::evictIdle() {
+    idleCheck = finds + std::max<std::uint64_t>(idleFinds / ResolutionIdleChecks, 1u);
+    while (order.size() > 1u && finds - std::prev(order.end())->found > idleFinds) {
+        evictOldest();
+    }
 }
 
 ResolutionCounts TableResolutions::Counts() const {

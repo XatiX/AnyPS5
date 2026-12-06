@@ -359,7 +359,50 @@ void testHeldPrefixStopsAtTheFirstUnboundChunk() {
     Expect(residency.HeldPrefix(base + 9 * ChunkBytes, 4 * ChunkBytes) == ChunkBytes && residency.HeldPrefix(base + 12 * ChunkBytes, ChunkBytes) == 0u && residency.HeldPrefix(base, 0) == 0u, "the prefix stops at an unbound chunk, past the ranges and for an empty span");
 }
 
+void testReleasedChunksAreUploadedAgainWhenNeeded() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    for (std::uint64_t at = 0; at < 4 * ChunkBytes; ++at) *guest.At(at) = static_cast<std::byte>(at * 5);
+    residency.Add(guest.base, 4 * ChunkBytes);
+    Expect(uploads.Prepare(guest.base, 4 * ChunkBytes, 1), "the range is made resident");
+    uploads.Take();
+    const auto unbindsBefore = Residency::Unbinds();
+    const std::vector<DirtyRange> dirty{{guest.base + ChunkBytes, 0x1000}, {guest.base + 3 * ChunkBytes, 0x1000}};
+    uploads.NoteDirty(dirty);
+    const std::vector<GuestSpan> spans{{guest.base + 0x8000, 2 * ChunkBytes + 0x8000}};
+    const auto released = uploads.Release(spans, {});
+    Expect(released.size() == 1 && released[0].address == guest.base + ChunkBytes && released[0].size == 2 * ChunkBytes, "only the chunks wholly inside the span are released");
+    Expect(residency.Counts().boundBytes == 2 * ChunkBytes && device.bound.size() == 2, "the released chunks are unbound");
+    Expect(Residency::Unbinds() == unbindsBefore + 1, "a release is counted as one unbind");
+    Expect(residency.Translate(guest.base, 0x100).has_value() && !residency.Translate(guest.base + ChunkBytes, 0x100).has_value() && residency.Translate(guest.base + 3 * ChunkBytes, 0x100).has_value(), "the chunks around the release stay resident");
+    auto taken = uploads.Take();
+    Expect(taken.size() == 1 && taken[0].guest == guest.base + 3 * ChunkBytes, "a pending upload into a released chunk is dropped, the others stay");
+    Expect(uploads.Prepare(guest.base + ChunkBytes, 2 * ChunkBytes, 2), "the released span is made resident again");
+    taken = uploads.Take();
+    Expect(taken.size() == 1 && taken[0].offset == guest.Mirror(ChunkBytes) && taken[0].bytes.size() == 2 * ChunkBytes && std::memcmp(taken[0].bytes.data(), guest.At(ChunkBytes), 2 * ChunkBytes) == 0, "chunks bound again are uploaded in full");
+    Expect(uploads.Release(std::vector<GuestSpan>{{guest.base, ChunkBytes - 1}}, {}).empty() && Residency::Unbinds() == unbindsBefore + 1, "a span smaller than a chunk releases nothing");
+}
+
+void testReleaseKeepsExcludedAndSharedChunks() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    residency.Add(guest.base, 2 * ChunkBytes + 0x8000);
+    residency.Add(guest.base + 2 * ChunkBytes + 0x8000, ChunkBytes + 0x8000);
+    Expect(uploads.Prepare(guest.base, 2 * ChunkBytes + 0x8000, 1) && uploads.Prepare(guest.base + 2 * ChunkBytes + 0x8000, ChunkBytes + 0x8000, 1), "both ranges are made resident");
+    uploads.Take();
+    const std::vector<GuestSpan> excluded{{guest.base + ChunkBytes + 0x100, 0x10}};
+    const auto released = uploads.Release(std::vector<GuestSpan>{{guest.base, 4 * ChunkBytes}}, excluded);
+    Expect(released.size() == 2 && released[0].address == guest.base && released[0].size == ChunkBytes && released[1].address == guest.base + 3 * ChunkBytes, "a chunk that overlaps an excluded span and a chunk two ranges share stay bound");
+    Expect(residency.Translate(guest.base + ChunkBytes, 0x8000 + ChunkBytes).has_value() && residency.Translate(guest.base + 2 * ChunkBytes + 0x8000, 0x8000).has_value(), "the kept chunks still translate");
+}
+
 int main() {
+    testReleasedChunksAreUploadedAgainWhenNeeded();
+    testReleaseKeepsExcludedAndSharedChunks();
     testHeldPrefixStopsAtTheFirstUnboundChunk();
     testServedRangeReplacesUnboundRanges();
     testFullUploadsReadCommittedPagesOnly();

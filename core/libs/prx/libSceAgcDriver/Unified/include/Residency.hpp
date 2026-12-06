@@ -13,7 +13,8 @@
 namespace AgcDriver::Unified {
 
 inline constexpr std::uint64_t ChunkBytes = 0x10000;
-inline constexpr std::uint64_t PoolBytes = 0x10000000;
+inline constexpr std::uint64_t PoolBytes = 0x2000000;
+inline constexpr std::uint64_t MinimumBudgetBytes = 0x10000000;
 inline constexpr std::uint32_t PoolChunks = static_cast<std::uint32_t>(PoolBytes / ChunkBytes);
 inline constexpr unsigned MirrorSegmentBits = 36;
 inline constexpr std::uint64_t MirrorSegmentBytes = std::uint64_t{1} << MirrorSegmentBits;
@@ -128,8 +129,19 @@ public:
     void TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame);
     std::size_t RemoveUnboundInside(std::uint64_t address, std::uint64_t size);
     std::vector<GuestSpan> Evict(std::uint64_t frame);
+    [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t frame) const;
+    [[nodiscard]] std::uint64_t BoundWithin(const std::vector<GuestSpan>& merged) const;
+    std::vector<GuestSpan> ReleaseChunks(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] std::uint64_t Removals() const;
     [[nodiscard]] static std::uint64_t Unbinds();
+    class ImageBinds {
+    public:
+        ImageBinds(std::uint64_t address, std::uint64_t bytes);
+        ~ImageBinds();
+        ImageBinds(const ImageBinds&) = delete;
+        ImageBinds& operator=(const ImageBinds&) = delete;
+        [[nodiscard]] static bool Active();
+    };
     [[nodiscard]] std::uint64_t HeldPrefix(std::uint64_t address, std::uint64_t size) const;
     void SetBudget(std::uint64_t bytes);
     void SetKeep(Keep next);
@@ -155,7 +167,7 @@ private:
     bool add(std::uint64_t address, std::uint64_t size);
     const DeviceBuffer* segmentOf(std::uint64_t address) const;
     const DeviceBuffer* segmentFor(std::uint64_t address);
-    std::optional<Chunk> take();
+    std::optional<Chunk> take(std::uint64_t address);
     void put(Chunk chunk);
     void trimPools();
     std::uint64_t release(Range& range);
@@ -168,6 +180,7 @@ private:
     std::map<std::uint64_t, DeviceBuffer> segments;
     std::unordered_map<std::uint64_t, Held> bound;
     std::vector<std::vector<std::uint32_t>> poolFree;
+    std::vector<std::uint8_t> poolImages;
     std::vector<std::uint32_t> retiredPools;
     std::uint32_t pools = 0;
     std::uint32_t livePools = 0;

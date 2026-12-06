@@ -102,9 +102,66 @@ MetadataClears::~MetadataClears() {
     if (setLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, setLayout, nullptr);
 }
 
-void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
-    if (color.dccAddress == 0u && (color.cmaskAddress == 0u || !color.cmaskFastClear)) return;
+namespace {
+
+bool dropsStaleTargets() {
+    static const bool on = std::getenv("APS5_RECODE_METADATA_KEEP_STALE_TARGETS") == nullptr;
+    return on;
+}
+
+}
+
+void MetadataClears::Forget(std::uint64_t target) {
+    if (!dropsStaleTargets()) return;
     std::lock_guard lock(mutex);
+    forgetLocked(target);
+}
+
+void MetadataClears::forgetLocked(std::uint64_t address) {
+    const auto found = targets.find(address);
+    if (found == targets.end()) return;
+    auto& target = found->second;
+    if (target.dcc != 0u) spans.erase({target.dcc, address * 2u});
+    if (target.cmask != 0u) spans.erase({target.cmask, address * 2u + 1u});
+    setPending(address, target, false, false);
+    targets.erase(found);
+}
+
+void MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes) {
+    if (begin == 0u || bytes == 0u) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stale;
+    const auto from = begin > longestSpan ? begin - longestSpan : 0u;
+    for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < begin + bytes; ++span) {
+        if (span->second > begin && span->first.second / 2u != owner) stale.push_back(span->first);
+    }
+    for (const auto& key : stale) {
+        spans.erase(key);
+        const auto found = targets.find(key.second / 2u);
+        if (found == targets.end()) continue;
+        auto& other = found->second;
+        if ((key.second & 1u) != 0u) {
+            other.cmask = 0u;
+            other.cmaskBytes = 0u;
+            setPending(found->first, other, other.dccPending, false);
+        } else {
+            other.dcc = 0u;
+            other.dccKeys = 0u;
+            setPending(found->first, other, false, other.cmaskPending);
+        }
+        if (other.dcc == 0u && other.cmask == 0u) targets.erase(found);
+    }
+}
+
+void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
+    if (color.dccAddress == 0u && (color.cmaskAddress == 0u || !color.cmaskFastClear)) {
+        Forget(color.address);
+        return;
+    }
+    std::lock_guard lock(mutex);
+    if (dropsStaleTargets()) {
+        detachOthersLocked(color.address, color.dccAddress, color.dccAddress != 0u ? Graphics::DccKeyBytes(color.bytes) : 0u);
+        if (color.cmaskFastClear) detachOthersLocked(color.address, color.cmaskAddress, color.cmaskBytes);
+    }
     auto& target = targets[color.address];
     if (target.dcc != 0u) spans.erase({target.dcc, color.address * 2u});
     if (target.cmask != 0u) spans.erase({target.cmask, color.address * 2u + 1u});

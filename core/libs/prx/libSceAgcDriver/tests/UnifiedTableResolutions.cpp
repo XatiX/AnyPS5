@@ -112,9 +112,24 @@ void testByteBudgetEvictsOldest() {
     Expect(counter.calls == calls + 1, "the oldest resolution is evicted by the budget");
 }
 
+void testIdleResolutionsAreDropped() {
+    Tables::TableResolutions memo(Tables::ResolutionBytes, true, 8u);
+    Counter counter;
+    const ShaderInfo info;
+    static_cast<void>(memo.Find(info, Snapshot(1u), 1u, counter.Resolve()));
+    for (int round = 0; round < 32; ++round) static_cast<void>(memo.Find(info, Snapshot(1u), 2u, counter.Resolve()));
+    Expect(memo.Counts().held == 1u && memo.Counts().evicted == 1u, "a resolution not returned for the idle span is dropped");
+    const auto calls = counter.calls;
+    static_cast<void>(memo.Find(info, Snapshot(1u), 2u, counter.Resolve()));
+    Expect(counter.calls == calls, "a resolution in use survives the idle check");
+    static_cast<void>(memo.Find(info, Snapshot(1u), 1u, counter.Resolve()));
+    Expect(counter.calls == calls + 1, "a dropped resolution is resolved again");
+}
+
 }
 
 int main() {
+    testIdleResolutionsAreDropped();
     testSameColumnsHit();
     testContentMatchesNewStorage();
     testChangedWordsResolveAgain();

@@ -94,6 +94,7 @@ struct Surface {
     bool gpuNewer = false;
     bool seeded = false;
     bool mirrorStale = false;
+    std::uint64_t mirrorUse = 0;
     bool refreshing = false;
 };
 
@@ -170,6 +171,15 @@ public:
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::uint64_t HeldBytes() const;
     [[nodiscard]] std::uint64_t ParkedMemory() const;
+    [[nodiscard]] std::uint64_t UseClock() const;
+    [[nodiscard]] std::uint64_t IdleBytes(std::uint64_t since) const;
+    [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> Spans(bool written) const;
+    struct MirrorSpans {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> quiet;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> busy;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    };
+    [[nodiscard]] MirrorSpans SpansForMirror(std::uint64_t quietBefore) const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> RetiredAlive() const;
     [[nodiscard]] std::uint64_t Retirements() const { return retirements.load(std::memory_order_acquire); }
     bool RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const;

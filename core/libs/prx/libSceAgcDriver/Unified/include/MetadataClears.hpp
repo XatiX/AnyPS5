@@ -41,6 +41,7 @@ public:
     MetadataClears& operator=(const MetadataClears&) = delete;
 
     void NoteTarget(const Graphics::ColorTarget& color);
+    void Forget(std::uint64_t target);
     void NoteWrite(std::uint64_t address, std::uint64_t size);
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     [[nodiscard]] bool AnyPending() const noexcept { return pendingMask.load(std::memory_order_acquire) != 0u; }
@@ -66,6 +67,8 @@ private:
 
     static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 58u); }
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
+    void forgetLocked(std::uint64_t address);
+    void detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
     void noteWriteLocked(std::uint64_t address, std::uint64_t size);
     bool applyDcc(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     bool applyCmask(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);

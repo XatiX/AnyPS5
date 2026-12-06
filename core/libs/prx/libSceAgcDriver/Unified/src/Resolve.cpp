@@ -362,7 +362,7 @@ void waitCapturedWriters(std::uint32_t queue) {
 }
 
 bool parallelResolveEnabled() {
-    static const bool on = std::getenv("APS5_RECODE_NO_PARALLEL_RESOLVE") == nullptr;
+    static const bool on = std::getenv("APS5_RECODE_PARALLEL_RESOLVE") != nullptr;
     return on;
 }
 
@@ -1751,7 +1751,7 @@ private:
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
     ProgramBuilderPool builderPool;
     std::unique_ptr<Tables::TableMirror> mirror;
-    Tables::TableResolutions resolutions{Tables::ResolutionBytes, std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr};
+    Tables::TableResolutions resolutions{Tables::ResolutionBytes, std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr, std::getenv("APS5_RECODE_TABLE_MEMO_IDLE") != nullptr ? std::strtoull(std::getenv("APS5_RECODE_TABLE_MEMO_IDLE"), nullptr, 10) : Tables::ResolutionIdleFinds};
     struct FastTableEntry {
         std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
         const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;
