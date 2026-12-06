@@ -811,7 +811,7 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
     }
     const auto now = frame.load(std::memory_order_relaxed);
     if (touchedFrame != now) {
-        for (const auto& [address, end] : served) ledger->Touch(address, now);
+        ledger->TouchAll(served, now);
         touchedFrame = now;
     }
     uploads->TakeFlat(takenUploadsScratch, takenBytesScratch);

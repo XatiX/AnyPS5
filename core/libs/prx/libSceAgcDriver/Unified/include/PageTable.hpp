@@ -156,6 +156,8 @@ private:
         std::atomic<std::uint32_t> dirtyPages{0};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
+        std::uint32_t untrackedPages = RegionPages;
+        std::uint32_t reservedPages = 0;
         std::uint32_t unreportedPages = 0;
         std::atomic<std::uint32_t> gpuWrittenPages{0};
         std::atomic<std::uint32_t> gpuOwnedPages{0};

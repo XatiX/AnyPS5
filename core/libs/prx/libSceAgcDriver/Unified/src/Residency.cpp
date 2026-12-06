@@ -431,6 +431,16 @@ void Residency::Touch(std::uint64_t address, std::uint64_t frame) {
     if (it != ranges.end()) it->second.lastUse = std::max(it->second.lastUse, frame);
 }
 
+void Residency::TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame) {
+    std::lock_guard lock(mutex);
+    auto it = ranges.begin();
+    for (const auto& [address, end] : starts) {
+        while (it != ranges.end() && it->second.end <= address) ++it;
+        if (it == ranges.end()) break;
+        if (it->first <= address) it->second.lastUse = std::max(it->second.lastUse, frame);
+    }
+}
+
 std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t size) {
     std::lock_guard lock(mutex);
     const auto end = size > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + size;

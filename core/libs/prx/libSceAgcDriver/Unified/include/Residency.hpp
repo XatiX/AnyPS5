@@ -125,6 +125,7 @@ public:
     [[nodiscard]] std::optional<DeviceSpan> Base(std::uint64_t address) const;
     [[nodiscard]] std::uint64_t MirrorAddress(std::uint64_t address) const;
     void Touch(std::uint64_t address, std::uint64_t frame);
+    void TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame);
     std::size_t RemoveUnboundInside(std::uint64_t address, std::uint64_t size);
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     [[nodiscard]] std::uint64_t Removals() const;

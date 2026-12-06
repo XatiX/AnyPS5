@@ -19,10 +19,8 @@ namespace AgcDriver::Unified::Images {
 
 namespace {
 
-constexpr std::size_t ParkedRecords = 64;
 constexpr std::size_t ParkedHeldRecords = 1024;
 constexpr std::size_t RetiredLogEntries = 65536;
-constexpr std::uint64_t ParkedBytes = std::uint64_t{256} << 20u;
 
 bool parksShapes() {
     static const bool parks = std::getenv("APS5_RECODE_NO_SHAPE_PARKING") == nullptr;
@@ -359,6 +357,22 @@ namespace {
 bool revivesFromWords() {
     static const bool revives = std::getenv("APS5_RECODE_PARKED_RESOURCES_ONLY") == nullptr;
     return revives;
+}
+
+std::size_t parkedRecordLimit() {
+    static const std::size_t limit = [] {
+        const char* text = std::getenv("APS5_RECODE_PARKED_RECORDS");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{512};
+    }();
+    return limit;
+}
+
+std::uint64_t parkedByteLimit() {
+    static const std::uint64_t limit = [] {
+        const char* text = std::getenv("APS5_RECODE_PARKED_MIB");
+        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 2048ull) << 20u;
+    }();
+    return limit;
 }
 
 bool revivesAcrossAddresses() {
@@ -756,11 +770,11 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
         parkedBytes += surface->key.bytes;
         static const bool countsHeld = std::getenv("APS5_RECODE_PARKED_COUNT_HELD") != nullptr;
         if (countsHeld) {
-            while (!parked.empty() && (parked.size() > ParkedRecords || parkedBytes > ParkedBytes)) {
+            while (!parked.empty() && (parked.size() > parkedRecordLimit() || parkedBytes > parkedByteLimit())) {
                 parkedBytes -= parked.front().first.bytes;
                 parked.pop_front();
             }
-        } else if (parked.size() > ParkedRecords || parkedBytes > ParkedBytes) {
+        } else if (parked.size() > parkedRecordLimit() || parkedBytes > parkedByteLimit()) {
             std::uint64_t freeBytes = 0;
             std::size_t freeRecords = 0;
             for (const auto& [key, device] : parked) {
@@ -768,7 +782,7 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
                 freeBytes += key.bytes;
                 ++freeRecords;
             }
-            for (auto it = parked.begin(); it != parked.end() && (freeRecords > ParkedRecords || freeBytes > ParkedBytes || parked.size() > ParkedHeldRecords);) {
+            for (auto it = parked.begin(); it != parked.end() && (freeRecords > parkedRecordLimit() || freeBytes > parkedByteLimit() || parked.size() > ParkedHeldRecords);) {
                 const bool free = it->second.use_count() == 1;
                 if (!free && parked.size() <= ParkedHeldRecords) {
                     ++it;

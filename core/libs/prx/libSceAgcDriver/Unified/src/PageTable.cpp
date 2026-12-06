@@ -138,6 +138,8 @@ void PageTable::unlist(std::uint64_t page) {
 }
 
 void PageTable::account(Region& region, std::size_t slot, PageState state, PageState next) {
+    if ((state == PageState::Untracked) != (next == PageState::Untracked)) next == PageState::Untracked ? ++region.untrackedPages : --region.untrackedPages;
+    if ((state == PageState::Reserved) != (next == PageState::Reserved)) next == PageState::Reserved ? ++region.reservedPages : --region.reservedPages;
     if (state == PageState::GpuOwned && next != PageState::GpuOwned) {
         --counts.gpuOwnedPages;
         gpuOwnedCount.fetch_sub(1, std::memory_order_release);
@@ -341,6 +343,10 @@ void PageTable::Reserve(std::uint64_t address, std::uint64_t size) {
     const auto end = endPage(address, size);
     for (auto page = firstPage(address); page < end; ++page) {
         if (region == nullptr || slotOf(page) == 0) region = regionOf(page, true);
+        if (region->untrackedPages == 0u) {
+            page |= RegionPages - 1;
+            continue;
+        }
         if (region->states[slotOf(page)].load(std::memory_order_relaxed) == PageState::Untracked) setState(page, PageState::Reserved);
     }
 }
@@ -349,7 +355,11 @@ std::vector<ProtectionChange> PageTable::MakeResident(std::uint64_t address, std
     std::lock_guard lock(mutex);
     for (auto page = firstPage(address); page < endPage(address, size); ++page) {
         auto* region = regionOf(page, false);
-        if (region == nullptr || region->states[slotOf(page)] != PageState::Reserved) continue;
+        if (region == nullptr || region->reservedPages == 0u) {
+            page |= RegionPages - 1;
+            continue;
+        }
+        if (region->states[slotOf(page)] != PageState::Reserved) continue;
         setState(page, PageState::CpuDirty);
         region->busyUntil[slotOf(page)] = 0;
         forget(*region, slotOf(page));
