@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +62,7 @@ private:
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
+    static std::chrono::seconds SaveInterval();
     void run();
 
     Context context;
@@ -83,6 +85,9 @@ private:
 };
 
 struct PipelineCacheTestAccess {
+    static std::chrono::seconds SaveInterval() {
+        return PipelineCache::SaveInterval();
+    }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
     }
