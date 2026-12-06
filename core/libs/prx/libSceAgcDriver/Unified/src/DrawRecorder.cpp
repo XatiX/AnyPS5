@@ -8192,7 +8192,10 @@ private:
                 std::snprintf(asked, sizeof(asked), "%s 0x%llx+0x%llx %ux%u mips %u format %u tile %u by %016llx", askOrigin, static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.mips, key.format, key.tileMode, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)));
                 handOverAsk = asked;
             }
-            if (!handOverShape(context, table, record, why)) return nullptr;
+            askKey = &key;
+            const bool handed = handOverShape(context, table, record, why);
+            askKey = nullptr;
+            if (!handed) return nullptr;
         }
         return nullptr;
     }
@@ -8202,7 +8205,7 @@ private:
         for (const auto& [ask, tally] : totals.writeBacksByAsk) top.emplace_back(tally.second, ask + " x" + std::to_string(tally.first) + " " + std::to_string(tally.second >> 20u) + " MiB");
         std::ranges::sort(top, std::greater<>());
         std::string text = "largest by ask:";
-        for (std::size_t index = 0; index < top.size() && index < 12u; ++index) text += " [" + top[index].second + "]";
+        for (std::size_t index = 0; index < top.size() && index < 40u; ++index) text += " [" + top[index].second + "]";
         return text;
     }
 
@@ -8274,7 +8277,7 @@ private:
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
                 if (Downgrades::Active()) {
-                    auto& tally = totals.writeBacksByAsk[std::string(askOrigin) + (askWrites ? " write" : " read") + " of " + std::to_string(record->key.width) + "x" + std::to_string(record->key.height) + " format " + std::to_string(record->key.format)];
+                    auto& tally = totals.writeBacksByAsk[std::string(askOrigin) + (askWrites ? " write" : " read") + " of " + std::to_string(record->key.width) + "x" + std::to_string(record->key.height) + " mips " + std::to_string(record->key.mips) + " format " + std::to_string(record->key.format) + (askKey == nullptr ? std::string() : " asked " + std::to_string(askKey->width) + "x" + std::to_string(askKey->height) + " mips " + std::to_string(askKey->mips) + " format " + std::to_string(askKey->format) + " at +" + std::to_string(static_cast<long long>(askKey->address) - static_cast<long long>(record->key.address)) + " bytes " + std::to_string(askKey->bytes) + "/" + std::to_string(record->key.bytes))];
                     tally.first++;
                     tally.second += record->key.bytes;
                 }
@@ -9182,6 +9185,7 @@ private:
     const char* askOrigin = "other";
     bool askWrites = false;
     std::string handOverAsk;
+    const Images::SurfaceKey* askKey = nullptr;
     std::unordered_map<const Images::Surface*, std::vector<std::pair<std::uint64_t, std::size_t>>> recordTables;
     std::chrono::steady_clock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
