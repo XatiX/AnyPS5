@@ -16,6 +16,7 @@ namespace AgcDriver::Graphics {
 bool LoopGuardTripped();
 
 struct BdaFaultChunk;
+class TextureService;
 
 class BdaResources {
 public:
@@ -95,6 +96,7 @@ private:
     VkDeviceSize faultOffset = 0;
     bool reportOnly = false;
     bool pageTable = false;
+    const TextureService* textureService = nullptr;
     std::uint64_t lastUse = 0;
     bool privateSlot = false;
     mutable std::unique_ptr<Buffer> pages;

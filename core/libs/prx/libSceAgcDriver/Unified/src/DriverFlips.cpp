@@ -39,7 +39,7 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
         const auto now = FrameTiming::Clock::now();
         frame->IncludeSubmission(serial, now, now, now, true);
         frame->SetFlip(serial, cursor, now, now);
-        const auto workSerial = submitFlipWork(queueId);
+        const auto workSerial = submitFlipWork(queueId, SubmitCause::EndOfSubmission);
         if (working) finishFlipWork(work, workSerial);
         beginFlipReady(handle);
         bool queued = false;

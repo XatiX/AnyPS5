@@ -23,7 +23,7 @@ struct RedZoneFramingResult {
     std::size_t SplitFunctions = 0;
 };
 
-RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message, std::optional<Codegen::Amd64OnlyTarget> intel = std::nullopt);
+RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message, std::optional<Codegen::Amd64OnlyTarget> intel = std::nullopt, const std::vector<Domain::CodeRange>& data = {});
 
 }
 

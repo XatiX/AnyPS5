@@ -10,7 +10,7 @@
 
 namespace Relinker {
 
-RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message, const std::optional<Codegen::Amd64OnlyTarget> intel) {
+RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message, const std::optional<Codegen::Amd64OnlyTarget> intel, const std::vector<Domain::CodeRange>& data) {
     RedZoneFramingResult result;
     result.FirstSite = trampolines.size();
     std::vector<Domain::ProgramHeader> codeSegments;
@@ -37,7 +37,7 @@ RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const s
     }
     Codegen::RedZoneFrameReport report;
     const auto lowering = intel ? Codegen::MakeAmd64OnlyInstructionMatcher(*intel) : nullptr;
-    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, result.Displacements, loadSegments, relativeAddends, lowering.get());
+    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, result.Displacements, loadSegments, relativeAddends, lowering.get(), data);
     for (const auto& moved : result.Displacements) {
         if (moved.Offset > bytes.size() || moved.Bytes.size() > bytes.size() - moved.Offset)
             throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
