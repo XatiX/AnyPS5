@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -211,6 +212,10 @@ private:
     mutable std::mutex mutex;
     std::unordered_map<SurfaceKey, std::shared_ptr<Surface>, KeyHash> surfaces;
     std::unordered_map<SurfaceKey, std::weak_ptr<DeviceSurface>, KeyHash> recentlyRetired;
+    std::unordered_map<SurfaceKey, std::string, KeyHash> recentlyRetiredWhy;
+    static bool talliesRecreations();
+    std::unordered_map<std::string, std::uint64_t> recreatedWhy;
+    std::chrono::steady_clock::time_point recreatedReported = std::chrono::steady_clock::now();
     std::multimap<std::uint64_t, std::shared_ptr<Surface>> byAddress;
     std::vector<std::shared_ptr<Surface>> large;
     std::uint64_t widest = 0;

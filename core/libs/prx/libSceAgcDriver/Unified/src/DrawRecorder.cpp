@@ -8562,7 +8562,7 @@ private:
         const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (censusWatched().any.load(std::memory_order_acquire)) watchRecordEvent(changed && !writesBackAnyway ? "dropped at hand-over" : record->gpuNewer ? "written back at hand-over" : "retired at hand-over", *record, Downgrades::ProgramHash(recordingProgram), changed ? table.ChangeOf(*record) : std::string());
-        std::string outcome = "handed over to another shape";
+        std::string outcome = std::string("handed over to another shape for a ") + askOrigin + (askWrites ? " write" : " read");
         if (changed && !writesBackAnyway) {
             if (Images::WatchesRecords()) outcome += ", dropped (" + table.ChangeOf(*record) + ")";
             if (Downgrades::Active() && totals.staleShapes < 16u) {

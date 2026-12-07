@@ -202,6 +202,8 @@ private:
     std::atomic<std::uint64_t> adjacentFaults{0};
     std::atomic<std::uint64_t> chunkFirstFaults{0};
     std::vector<std::uint64_t> dirty;
+    std::vector<std::uint64_t> parkedBusy;
+    static bool parksBusy();
     std::uint32_t consumeEpoch = 0;
     std::uint32_t frameEpoch = 0;
     std::uint32_t busyHashedEpoch = 0;

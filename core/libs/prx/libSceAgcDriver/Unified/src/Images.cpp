@@ -475,12 +475,36 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
     return nullptr;
 }
 
+bool SurfaceTable::talliesRecreations() {
+    static const bool enabled = std::getenv("APS5_RECODE_RECREATE_REASONS") != nullptr;
+    return enabled;
+}
+
 void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<DeviceSurface>& created) {
     const auto retiredBefore = recentlyRetired.find(key);
     if (retiredBefore == recentlyRetired.end()) return;
     counts.recreatedSameKey++;
-    if (const auto previous = retiredBefore->second.lock(); previous != nullptr && previous == created) counts.recreatedSameDevice++;
+    const bool sameDevice = [&] {
+        const auto previous = retiredBefore->second.lock();
+        return previous != nullptr && previous == created;
+    }();
+    if (sameDevice) counts.recreatedSameDevice++;
     recentlyRetired.erase(retiredBefore);
+    if (!talliesRecreations()) return;
+    if (const auto why = recentlyRetiredWhy.find(key); why != recentlyRetiredWhy.end()) {
+        recreatedWhy[why->second + (sameDevice ? " (same device)" : "") + " " + std::to_string(key.width) + "x" + std::to_string(key.height) + " format " + std::to_string(key.format)]++;
+        recentlyRetiredWhy.erase(why);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - recreatedReported < std::chrono::seconds(10)) return;
+    recreatedReported = now;
+    std::vector<std::pair<std::uint64_t, std::string>> top;
+    for (const auto& [why, count] : recreatedWhy) top.emplace_back(count, why);
+    std::ranges::sort(top, std::greater<>());
+    std::string line = "[recode-recreated] records made again at a recently retired key, by why it was retired:";
+    for (std::size_t index = 0; index < top.size() && index < 16u; ++index) line += " [" + std::to_string(top[index].first) + "x " + top[index].second + "]";
+    std::fprintf(stderr, "%s\n", line.c_str());
+    recreatedWhy.clear();
 }
 
 std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
@@ -830,8 +854,12 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
     watchLife("retired", *surface, why);
     surface->retired = true;
     surface->gpuNewer = false;
-    if (recentlyRetired.size() >= 8192u) recentlyRetired.clear();
+    if (recentlyRetired.size() >= 8192u) {
+        recentlyRetired.clear();
+        recentlyRetiredWhy.clear();
+    }
     recentlyRetired[surface->key] = surface->device;
+    if (talliesRecreations()) recentlyRetiredWhy[surface->key] = why != nullptr ? why : "unnamed";
     retiredSurfaces.push_back(surface);
     const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
     retiredLog.emplace_back(serial, surface.get());

@@ -381,11 +381,13 @@ bool PageTable::OwnedBy(std::uint64_t address, std::uint64_t size) const {
 std::vector<std::uint64_t> PageTable::BusyPages() const {
     std::lock_guard lock(mutex);
     std::vector<std::uint64_t> busy;
-    for (const auto page : dirty) {
-        const auto* region = regionOf(page);
-        if (region == nullptr) continue;
-        const auto slot = slotOf(page);
-        if (region->busyUntil[slot] != 0 && region->states[slot] == PageState::CpuDirty) busy.push_back(page);
+    for (const auto* list : {&dirty, &parkedBusy}) {
+        for (const auto page : *list) {
+            const auto* region = regionOf(page);
+            if (region == nullptr) continue;
+            const auto slot = slotOf(page);
+            if (region->busyUntil[slot] != 0 && region->states[slot] == PageState::CpuDirty) busy.push_back(page);
+        }
     }
     std::sort(busy.begin(), busy.end());
     busy.erase(std::unique(busy.begin(), busy.end()), busy.end());
@@ -441,15 +443,31 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
     ++counts.consumes;
     std::vector<std::uint64_t> pages;
     pages.swap(dirty);
-    std::sort(pages.begin(), pages.end());
-    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     std::vector<DirtyRange> ranges;
     std::vector<std::uint64_t> keep;
+    std::vector<std::uint64_t> parked;
     const bool leavesBusy = written && hashesBusyOncePerFrame() && framePaced && busyHashedOnce && busyHashedEpoch == frameEpoch;
     if (written) {
         busyHashedOnce = true;
         busyHashedEpoch = frameEpoch;
     }
+    if (!leavesBusy) {
+        pages.insert(pages.end(), parkedBusy.begin(), parkedBusy.end());
+        parkedBusy.clear();
+    } else if (!parkedBusy.empty()) {
+        std::erase_if(parkedBusy, [&](std::uint64_t page) {
+            const auto* region = regionOf(page, false);
+            if (region == nullptr) return true;
+            const auto slot = slotOf(page);
+            const auto bit = std::uint64_t{1} << (slot % 64);
+            if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) return true;
+            if ((region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
+            pages.push_back(page);
+            return true;
+        });
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (const auto page : pages) {
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
@@ -459,7 +477,8 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         if (region->states[slot] != PageState::CpuDirty) continue;
         if (leavesBusy && region->busyUntil[slot] > frameEpoch && (region->unproven[slot / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (slot % 64))) == 0) {
             ++counts.busyLeftForFrame;
-            keep.push_back(page);
+            if (parksBusy()) parked.push_back(page);
+            else keep.push_back(page);
             continue;
         }
         if (const auto bit = std::uint64_t{1} << (slot % 64); (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0) {
@@ -525,7 +544,23 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         appendChange(changes, page, Protection::ReadOnly);
     }
     for (const auto page : keep) list(page);
+    for (const auto page : parked) {
+        auto* region = regionOf(page, true);
+        const auto slot = slotOf(page);
+        auto& word = region->listed[slot / 64];
+        const auto bit = std::uint64_t{1} << (slot % 64);
+        const auto prev = word.load(std::memory_order_relaxed);
+        if ((prev & bit) != 0) continue;
+        word.store(prev | bit, std::memory_order_release);
+        region->dirtyPages.fetch_add(1, std::memory_order_release);
+        parkedBusy.push_back(page);
+    }
     return ranges;
+}
+
+bool PageTable::parksBusy() {
+    static const bool enabled = std::getenv("APS5_RECODE_NO_PARKED_BUSY") == nullptr;
+    return enabled;
 }
 
 std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare, std::size_t* pageCursor) {
