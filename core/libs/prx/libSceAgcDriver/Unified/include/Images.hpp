@@ -165,6 +165,7 @@ public:
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     void Requeue(const std::shared_ptr<Surface>& surface);
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool HoldsSeededBacking(const SurfaceKey& key) const;
     void NoteRefused(std::string_view reason);
     void Retire(const std::shared_ptr<Surface>& surface, const char* why = "unnamed");
     [[nodiscard]] std::shared_ptr<Surface> Seed(const std::shared_ptr<Surface>& surface);

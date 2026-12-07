@@ -567,7 +567,7 @@ public:
             std::thread([this] { run(); }).detach();
         }
         pending.push_back(std::move(batch));
-        cv.notify_one();
+        if (pending.size() >= 256u) cv.notify_one();
     }
 
 private:
@@ -576,7 +576,7 @@ private:
             std::vector<RetiredBatch> local;
             {
                 std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return !pending.empty(); });
+                while (pending.empty()) cv.wait_for(lock, std::chrono::milliseconds(4));
                 local.reserve(pending.size());
                 while (!pending.empty()) {
                     local.push_back(std::move(pending.front()));
@@ -2462,7 +2462,7 @@ public:
         try {
             lastHangDrawWork = parameters.indirect ? 0u : static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u);
             recorded = record(context, draw, parameters, reason);
-            if (recorded && context.recorder != nullptr && !draw.stages.empty()) noteBatchWork(*context.recorder, openSerial, "draw", Downgrades::ProgramHash(draw.stages.back().program.codeAddress), lastHangDrawWork, nullptr, nullptr, draw.operation.queue, draw.operation.submission);
+            if (recorded && context.recorder != nullptr && !draw.stages.empty() && watchesBatchPrograms()) noteBatchWork(*context.recorder, openSerial, "draw", Downgrades::ProgramHash(draw.stages.back().program.codeAddress), lastHangDrawWork, nullptr, nullptr, draw.operation.queue, draw.operation.submission);
             const auto landStarted = TickClock::now();
             totals.drawBodyNanoseconds += elapsed(started) - elapsed(landStarted);
             landWrites();
@@ -2568,7 +2568,7 @@ public:
         lastHangArguments = nullptr;
         try {
             recorded = recordDispatch(context, dispatch, groups, reason);
-            if (recorded && context.recorder != nullptr && !dispatch.stages.empty()) {
+            if (recorded && context.recorder != nullptr && !dispatch.stages.empty() && watchesBatchPrograms()) {
                 char kind[160];
                 if (dispatch.operation.dispatch.indirect) std::snprintf(kind, sizeof(kind), "indirect@%llx[record %08x %08x %08x %08x %08x %08x %08x %08x%s]", static_cast<unsigned long long>(lastArgumentsAddress), lastArgumentsCpu[0], lastArgumentsCpu[1], lastArgumentsCpu[2], lastArgumentsCpu[3], lastArgumentsCpu[4], lastArgumentsCpu[5], lastArgumentsCpu[6], lastArgumentsCpu[7], lastArgumentsGpu ? " gpu" : "");
                 else std::snprintf(kind, sizeof(kind), "dispatch");
@@ -8448,8 +8448,7 @@ private:
             flag = 0u;
             return false;
         }
-        for (const auto& record : table->Overlapping(key->surface.address, key->surface.bytes)) {
-            if (!record->seeded || record->retired || !Images::SameBacking(record->key, key->surface)) continue;
+        if (table->HoldsSeededBacking(key->surface)) {
             flag = 0u;
             totals.tableOverwrittenRevived++;
             return false;

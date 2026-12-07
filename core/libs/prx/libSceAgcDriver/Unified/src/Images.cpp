@@ -828,6 +828,11 @@ bool SurfaceTable::Holds(std::uint64_t address, std::uint64_t bytes) const {
     return visitOverlapping(address, bytes, [](const std::shared_ptr<Surface>&) { return true; });
 }
 
+bool SurfaceTable::HoldsSeededBacking(const SurfaceKey& key) const {
+    std::lock_guard lock(mutex);
+    return visitOverlapping(key.address, key.bytes, [&](const std::shared_ptr<Surface>& surface) { return surface->seeded && !surface->retired && SameBacking(surface->key, key); });
+}
+
 void SurfaceTable::NoteRefused(std::string_view reason) {
     std::lock_guard lock(mutex);
     refusedImages++;
