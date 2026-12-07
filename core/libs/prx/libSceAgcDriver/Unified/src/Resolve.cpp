@@ -550,6 +550,82 @@ bool parallelResolveEnabled() {
     return on;
 }
 
+bool tracksQueueLoad() {
+    static const bool on = std::getenv("APS5_RECODE_RESOLVE_QUEUES") != nullptr;
+    return on;
+}
+
+struct QueueLoad {
+    static constexpr std::size_t Slots = 8;
+    struct Slot {
+        std::atomic<std::uint32_t> queue{0};
+        std::atomic<std::uint64_t> operations{0};
+        std::atomic<std::uint64_t> dispatches{0};
+        std::atomic<std::uint64_t> waitNanoseconds{0};
+        std::atomic<std::uint64_t> heldNanoseconds{0};
+    };
+    std::array<Slot, Slots> slots;
+    std::atomic<std::int64_t> reported{0};
+};
+
+QueueLoad& queueLoad() {
+    static auto& held = *new QueueLoad();
+    return held;
+}
+
+void reportQueueLoad(std::chrono::steady_clock::time_point now) {
+    auto& load = queueLoad();
+    const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    auto last = load.reported.load(std::memory_order_relaxed);
+    if (last == 0) {
+        load.reported.compare_exchange_strong(last, ticks, std::memory_order_relaxed);
+        return;
+    }
+    if (ticks - last < 10000 || !load.reported.compare_exchange_strong(last, ticks, std::memory_order_relaxed)) return;
+    std::string line = "[recode-resolve-queues] (10 s) per queue: operations (dispatches), resolver lock wait and held ms:";
+    for (auto& slot : load.slots) {
+        const auto operations = slot.operations.exchange(0, std::memory_order_relaxed);
+        const auto dispatches = slot.dispatches.exchange(0, std::memory_order_relaxed);
+        const auto wait = slot.waitNanoseconds.exchange(0, std::memory_order_relaxed);
+        const auto held = slot.heldNanoseconds.exchange(0, std::memory_order_relaxed);
+        if (operations == 0u) continue;
+        char text[160];
+        std::snprintf(text, sizeof(text), " 0x%x %llu (%llu), wait %.0f, held %.0f;", slot.queue.load(std::memory_order_relaxed), static_cast<unsigned long long>(operations), static_cast<unsigned long long>(dispatches), static_cast<double>(wait) / 1e6, static_cast<double>(held) / 1e6);
+        line += text;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+
+class QueueLoadScope {
+public:
+    QueueLoadScope(std::uint32_t queue, bool dispatch, std::chrono::steady_clock::time_point waitStarted) : queue(queue), dispatch(dispatch), waitStarted(waitStarted) {
+        if (waitStarted != std::chrono::steady_clock::time_point{}) acquired = std::chrono::steady_clock::now();
+    }
+    ~QueueLoadScope() {
+        if (waitStarted == std::chrono::steady_clock::time_point{}) return;
+        const auto now = std::chrono::steady_clock::now();
+        auto& slot = queueLoad().slots[(queue >> 3u) & (QueueLoad::Slots - 1u)];
+        slot.queue.store(queue, std::memory_order_relaxed);
+        slot.operations.fetch_add(1, std::memory_order_relaxed);
+        if (dispatch) slot.dispatches.fetch_add(1, std::memory_order_relaxed);
+        slot.waitNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(acquired - waitStarted).count()), std::memory_order_relaxed);
+        slot.heldNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - acquired).count()), std::memory_order_relaxed);
+        reportQueueLoad(now);
+    }
+    QueueLoadScope(const QueueLoadScope&) = delete;
+    QueueLoadScope& operator=(const QueueLoadScope&) = delete;
+
+private:
+    std::uint32_t queue;
+    bool dispatch;
+    std::chrono::steady_clock::time_point waitStarted;
+    std::chrono::steady_clock::time_point acquired{};
+};
+
+std::chrono::steady_clock::time_point queueLoadStart() {
+    return tracksQueueLoad() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+}
+
 bool hasPendingWriters(std::uint32_t queue) {
     if (!tracksWriters()) return false;
     auto& all = pendingWriters();
@@ -818,7 +894,9 @@ public:
             awaitOwnRecord(operation.queue);
             waitCapturedWriters(operation.queue);
             {
+                const auto loadStarted = queueLoadStart();
                 std::lock_guard lock(mutex);
+                const QueueLoadScope loadScope(operation.queue, true, loadStarted);
                 resolvingQueue = operation.queue;
                 const auto costStarted = Downgrades::CostStart();
                 dispatch = resolveDispatch(operation, state);
@@ -887,7 +965,9 @@ public:
         if (operation.resolved) {
             awaitOwnRecord(operation.queue);
             waitCapturedWriters(operation.queue);
+            const auto loadStarted = queueLoadStart();
             std::lock_guard lock(mutex);
+            const QueueLoadScope loadScope(operation.queue, false, loadStarted);
             resolvingQueue = operation.queue;
             const auto costStarted = Downgrades::CostStart();
             draw = resolve(operation, state);
