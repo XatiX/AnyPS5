@@ -693,10 +693,36 @@ void maybeReportCaptureMemo(CaptureMemoTable& table) {
     std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
 }
 
+struct PreparedMemoEntry {
+    DriverDetail::SharedCode code;
+    std::size_t codeOffset = 0;
+    std::uint64_t codeAddress = 0;
+    ShaderRecompiler::BindingLayout layout;
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+};
+
+std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, bool probed) {
+    static const bool enabled = std::getenv("APS5_RECODE_NO_PREPARE_MEMO") == nullptr;
+    if (!enabled || probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) return ShaderRecompiler::PrepareShader(request);
+    constexpr std::size_t Slots = 1024;
+    thread_local std::vector<PreparedMemoEntry> entries(Slots);
+    thread_local std::vector<std::uint64_t> key;
+    ShaderRecompiler::BuildPreparedShaderKey(request, key);
+    std::uint64_t hash = 0xcbf29ce484222325ull ^ reinterpret_cast<std::uintptr_t>(request.shader.code.data());
+    for (const auto word : key) hash = (hash ^ word) * 0x100000001b3ull;
+    hash = (hash ^ request.layout.pushConstantOffsetBytes ^ (static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes) << 32u)) * 0x100000001b3ull;
+    auto& entry = entries[(hash ^ (hash >> 29u)) % Slots];
+    const auto& layout = request.layout;
+    if (entry.handle != nullptr && entry.code.SharesWith(snapshot.code) && entry.codeOffset == codeOffset && entry.codeAddress == request.shader.codeAddress && entry.layout.descriptorSet == layout.descriptorSet && entry.layout.firstBinding == layout.firstBinding && entry.layout.pushConstantOffsetBytes == layout.pushConstantOffsetBytes && entry.layout.pushConstantSizeBytes == layout.pushConstantSizeBytes && entry.handle->staticKey == key) return entry.handle;
+    auto handle = ShaderRecompiler::PrepareShader(request);
+    if (handle != nullptr && handle->artifact != nullptr && handle->staticKey == key) entry = {snapshot.code, codeOffset, request.shader.codeAddress, layout, handle};
+    return handle;
+}
+
 template <typename Lap>
 bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, std::uint32_t budget, ShaderMemory& shaderMemory, ProgramSet& out, const Lap& lap, StageProgram& stage, std::string& reason) {
     const ProbeScope probe(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
-    const auto source = ShaderRecompiler::PrepareShader(request);
+    const auto source = prepareShader(request, snapshot, codeOffset, probe.Active());
     lap(PhaseVariant);
     if (source == nullptr || source->artifact == nullptr) {
         reason = "compiled variant not reachable";
