@@ -37,6 +37,11 @@ struct MemoryCoreCounts {
     std::uint64_t faultsOpenedStale = 0;
     std::uint64_t readAheadPages = 0;
     std::uint64_t ownedLandedBytes = 0;
+    std::uint64_t parkNanoseconds = 0;
+    std::uint64_t resolveWaits = 0;
+    std::uint64_t resolveWaitNanoseconds = 0;
+    std::uint64_t resolveReadNanoseconds = 0;
+    std::uint64_t resolveReadPages = 0;
     std::uint64_t diffLandedBytes = 0;
     std::uint64_t diffUnchangedBytes = 0;
     std::uint64_t flushes = 0;
@@ -264,6 +269,11 @@ private:
     std::atomic<std::uint64_t> faultsOpenedStale{0};
     std::atomic<std::uint64_t> readAheadPages{0};
     std::atomic<std::uint64_t> ownedLandedBytes{0};
+    std::atomic<std::uint64_t> parkNanoseconds{0};
+    std::atomic<std::uint64_t> resolveWaits{0};
+    std::atomic<std::uint64_t> resolveWaitNanoseconds{0};
+    std::atomic<std::uint64_t> resolveReadNanoseconds{0};
+    std::atomic<std::uint64_t> resolveReadPages{0};
     std::atomic<std::uint64_t> diffLandedBytes{0};
     std::atomic<std::uint64_t> diffUnchangedBytes{0};
     std::atomic<std::uint64_t> flushes{0};

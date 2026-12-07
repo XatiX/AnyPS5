@@ -1612,6 +1612,10 @@ public:
             const auto slotCounts = table->Counts();
             std::snprintf(text, sizeof(text), "; memo %llu hits, %llu lookups, %llu placeholders, %llu deferred to record; heap %llu writes, %llu recycled, %llu full", static_cast<unsigned long long>(refills.memoHits), static_cast<unsigned long long>(refills.lookups), static_cast<unsigned long long>(refills.placeholders), static_cast<unsigned long long>(refills.deferred), static_cast<unsigned long long>(slotCounts.writes), static_cast<unsigned long long>(slotCounts.recycled), static_cast<unsigned long long>(slotCounts.full));
             line += text;
+            if (memo != nullptr) {
+                const auto memoCounts = memo->Counts();
+                line += " (descriptor memo " + std::to_string(memo->Size()) + " held, " + std::to_string(memoCounts.stale) + " stale, " + std::to_string(memoCounts.expired) + " expired, " + std::to_string(memoCounts.stores) + " stored, " + std::to_string(memoCounts.clears) + " cleared when full)";
+            }
         }
         if (mirror != nullptr) {
             const auto mirrors = mirror->Counts();

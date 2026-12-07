@@ -427,12 +427,22 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
             }
             serial = written.Pending(page, PageBytes);
         }
-        if (serial > current->Completed() && !current->WaitFor(serial)) {
-            why = "the wait for the write's batch failed";
-            break;
+        if (serial > current->Completed()) {
+            const auto waitStarted = std::chrono::steady_clock::now();
+            const bool waited = current->WaitFor(serial);
+            resolveWaits.fetch_add(1, std::memory_order_relaxed);
+            resolveWaitNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStarted).count()), std::memory_order_relaxed);
+            if (!waited) {
+                why = "the wait for the write's batch failed";
+                break;
+            }
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
-        if (!current->ReadMirror(first, mirror)) {
+        const auto readStarted = std::chrono::steady_clock::now();
+        const bool read = current->ReadMirror(first, mirror);
+        resolveReadNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count()), std::memory_order_relaxed);
+        resolveReadPages.fetch_add(count, std::memory_order_relaxed);
+        if (!read) {
             why = "the mirror read failed";
             break;
         }
@@ -499,9 +509,11 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
     faultsParked.fetch_add(1, std::memory_order_relaxed);
     parkSignal.notify_all();
     const auto site = FaultSites::PendingSite();
+    const auto parkStarted = std::chrono::steady_clock::now();
     for (int waited = 0; !parkSignal.wait_for(lock, std::chrono::seconds(2), [&] { return request.done; }); waited += 2) {
         if (waited == 0) std::fprintf(stderr, "[recode-park] %s fault on page 0x%llx from %s has waited 2 s for the fault resolver; %zu faults parked\n", write ? "write" : "read", static_cast<unsigned long long>(page), FaultSites::Describe(site).c_str(), parked.size());
     }
+    parkNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkStarted).count()), std::memory_order_relaxed);
     return true;
 }
 

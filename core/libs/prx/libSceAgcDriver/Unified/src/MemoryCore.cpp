@@ -667,6 +667,11 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.faultsOpenedStale = faultsOpenedStale.load(std::memory_order_relaxed);
     counts.readAheadPages = readAheadPages.load(std::memory_order_relaxed);
     counts.ownedLandedBytes = ownedLandedBytes.load(std::memory_order_relaxed);
+    counts.parkNanoseconds = parkNanoseconds.load(std::memory_order_relaxed);
+    counts.resolveWaits = resolveWaits.load(std::memory_order_relaxed);
+    counts.resolveWaitNanoseconds = resolveWaitNanoseconds.load(std::memory_order_relaxed);
+    counts.resolveReadNanoseconds = resolveReadNanoseconds.load(std::memory_order_relaxed);
+    counts.resolveReadPages = resolveReadPages.load(std::memory_order_relaxed);
     counts.diffLandedBytes = diffLandedBytes.load(std::memory_order_relaxed);
     counts.diffUnchangedBytes = diffUnchangedBytes.load(std::memory_order_relaxed);
     counts.flushes = flushes.load(std::memory_order_relaxed);
