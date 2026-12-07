@@ -750,6 +750,7 @@ struct Totals {
     std::uint64_t recordSampled = 0;
     std::uint64_t sampledMemoHits = 0;
     std::uint64_t storageMemoHits = 0;
+    std::array<std::uint64_t, 9> storageMemoMisses{};
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -2848,7 +2849,7 @@ public:
         for (const auto& [why, count] : recordTargetReasons) line += " [" + why + " " + std::to_string(count) + "]";
         line += ")";
         if (ownsImages()) {
-            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits);
+            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits) + " (misses: no entry " + std::to_string(totals.storageMemoMisses[0]) + ", record gone " + std::to_string(totals.storageMemoMisses[1]) + ", retired " + std::to_string(totals.storageMemoMisses[2]) + ", unseeded " + std::to_string(totals.storageMemoMisses[3]) + ", no device " + std::to_string(totals.storageMemoMisses[4]) + ", retired after a metadata clear " + std::to_string(totals.storageMemoMisses[5]) + ", slot refused " + std::to_string(totals.storageMemoMisses[6]) + "; not stored " + std::to_string(totals.storageMemoMisses[7]) + ", memo cleared when full " + std::to_string(totals.storageMemoMisses[8]) + ")";
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
         line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times, draw pipeline checks that found a build pending " + std::to_string(drawPipelinesParked.load(std::memory_order_relaxed)) + "; indirect index ranges clamped to committed memory " + std::to_string(totals.indexRangesClamped);
@@ -5767,7 +5768,8 @@ private:
         if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty()) {
             tableReaper().Enqueue(std::move(ownerBlockRetired));
         }
-        if (needsIndexBuild || memoryChanged) entry.index.Build(entry.memory);
+        if (needsIndexBuild) entry.index.Build(entry.memory);
+        else if (memoryChanged) entry.index.Update(entry.memory, rebind);
         entry.hasUnowned = false;
         const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
         for (std::size_t position = 0; position < ownCount; ++position) {
@@ -8686,9 +8688,14 @@ private:
                 storageFastKeys[fastSlot] = memoKey;
                 storageFastPtrs[fastSlot] = memoEntry;
             }
+            if (memoEntry == nullptr) totals.storageMemoMisses[0]++;
             if (memoEntry != nullptr) {
                 auto held = memoEntry->record.lock();
                 const auto heldLayer = memoEntry->layer;
+                if (held == nullptr) totals.storageMemoMisses[1]++;
+                else if (held->retired) totals.storageMemoMisses[2]++;
+                else if (!held->seeded) totals.storageMemoMisses[3]++;
+                else if (held->device == nullptr) totals.storageMemoMisses[4]++;
                 if (held != nullptr && held->seeded && !held->retired && held->device != nullptr) {
                     const auto currentFrame = hoist != nullptr ? hoist->currentFrame : ResidencyService::Get().Frame();
                     if (memoEntry->touchedFrame != currentFrame) {
@@ -8739,6 +8746,9 @@ private:
                             setOutputs();
                             return bound;
                         }
+                        totals.storageMemoMisses[6]++;
+                    } else {
+                        totals.storageMemoMisses[5]++;
                     }
                 }
                 storageFastPtrs[fastSlot] = nullptr;
@@ -8789,8 +8799,10 @@ private:
             noteRefusedImage("storage: " + (why.empty() ? std::string("no view") : why));
             return nullptr;
         }
+        if (memoizes && !(record == asked.lock() && record->seeded && !record->retired)) totals.storageMemoMisses[7]++;
         if (memoizes && record == asked.lock() && record->seeded && !record->retired) {
             if (storageMemos.size() >= SampledMemosKept) {
+                totals.storageMemoMisses[8]++;
                 storageMemos.clear();
                 storageFastPtrs.fill(nullptr);
             }
