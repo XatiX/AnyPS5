@@ -6997,7 +6997,7 @@ private:
         const bool planeWritten = writtenAspects != 0u;
         if (!fresh && !htileWritten && !planeWritten) return;
         const bool stencil = (record->Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
-        const auto htile = target.htileAddress != 0u ? Images::ReadHtile(target.htileAddress, record->HtileBytes(), target.htileDepthOnly, stencil, target.clearDepth) : Images::HtileState::Written;
+        const auto htile = htileWritten && target.htileAddress != 0u ? Images::ReadHtile(target.htileAddress, record->HtileBytes(), target.htileDepthOnly, stencil, target.clearDepth) : Images::HtileState::Written;
         if (htileWritten) {
             if (htile == Images::HtileState::Cleared) {
                 record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
