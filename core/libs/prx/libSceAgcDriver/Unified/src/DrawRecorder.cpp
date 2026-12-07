@@ -2721,6 +2721,14 @@ public:
         std::fprintf(stderr, "%s\n", line.c_str());
     }
 
+    const std::array<std::uint64_t, 9>& RecordSplits() const {
+        return totals.recordSplit;
+    }
+
+    std::pair<std::uint64_t, std::uint64_t> PassCounts() const {
+        return {totals.passesBegun, totals.passFeedback};
+    }
+
     std::string Line() {
         std::lock_guard lock(mutex);
         printArgumentCensus();
@@ -10512,8 +10520,24 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 
 bool RecordResolved(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
     const auto costStarted = Downgrades::CostStart();
+    std::array<std::uint64_t, 12> parts{};
+    if (costStarted != 0) std::copy(shared().RecordSplits().begin(), shared().RecordSplits().end(), parts.begin());
+    const auto passesBefore = costStarted != 0 ? shared().PassCounts() : std::pair<std::uint64_t, std::uint64_t>{};
     const bool recorded = shared().Record(context, draw, parameters, reason);
-    if (costStarted != 0 && !draw.stages.empty()) Downgrades::NoteCost(draw.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted);
+    if (costStarted != 0 && !draw.stages.empty()) {
+        std::uint64_t inside = 0;
+        for (std::size_t part = 0; part < 9; ++part) {
+            const auto now = shared().RecordSplits()[part];
+            parts[part] = now >= parts[part] ? now - parts[part] : 0;
+            inside += parts[part];
+        }
+        const auto whole = Downgrades::CostStart() - costStarted;
+        parts[9] = whole > inside ? whole - inside : 0;
+        const auto passesAfter = shared().PassCounts();
+        parts[10] = passesAfter.first >= passesBefore.first ? passesAfter.first - passesBefore.first : 0;
+        parts[11] = passesAfter.second >= passesBefore.second ? passesAfter.second - passesBefore.second : 0;
+        Downgrades::NoteCost(draw.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted, parts.data(), parts.size());
+    }
     return recorded;
 }
 
