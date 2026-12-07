@@ -758,6 +758,8 @@ struct Totals {
     std::array<std::uint64_t, 4> sampledCreatedBy{};
     std::uint64_t tableOverwrittenKept = 0;
     std::uint64_t tableOverwrittenRevived = 0;
+    std::uint64_t tableOverwrittenSkipped = 0;
+    std::uint64_t tableOverwrittenWoken = 0;
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -2824,7 +2826,7 @@ public:
         line += text;
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
-        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
+        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
             const auto metadata = metadataClears->TakeCounts();
             line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites);
@@ -5334,6 +5336,34 @@ private:
                 if (held.retirements != retirements) releaseRetired(held);
             }
         }
+        if (keepsOverwrittenTableImages() && surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) {
+            createdScratch.clear();
+            const auto wake = [&](TableImages& held) {
+                if (held.bound != nullptr) retiredBatch.bounds.push_back(std::move(held.bound));
+            };
+            if (!surfaces->CreatedSince(createdCursor, createdScratch)) {
+                for (auto& [lineage, held] : tableImages) {
+                    if (held.overwritten.empty()) continue;
+                    held.retiredScanAll = true;
+                    held.retiredPositions.clear();
+                    wake(held);
+                }
+                overwrittenWaiting.clear();
+            } else {
+                for (const auto address : createdScratch) {
+                    const auto found = overwrittenWaiting.find(address);
+                    if (found == overwrittenWaiting.end()) continue;
+                    for (const auto& [lineage, position] : found->second) {
+                        const auto held = tableImages.find(lineage);
+                        if (held == tableImages.end() || position >= held->second.overwritten.size() || held->second.overwritten[position] == 0u) continue;
+                        if (!held->second.retiredScanAll) held->second.retiredPositions.push_back(position);
+                        wake(held->second);
+                        totals.tableOverwrittenWoken++;
+                    }
+                    overwrittenWaiting.erase(found);
+                }
+            }
+        }
         TableImages* entryPtr = (base->lineage != 0u && base->lineage == lastTableLineage) ? lastTableEntry : nullptr;
         if (entryPtr == nullptr) {
             entryPtr = &tableImages[base->lineage];
@@ -5429,6 +5459,10 @@ private:
                 const auto& record = entry.records[position];
                 if (record == nullptr && entry.owners[position] != nullptr) {
                     totals.tableImageDepthKept++;
+                    continue;
+                }
+                if (record == nullptr && position < entry.overwritten.size() && entry.overwritten[position] != 0u) {
+                    totals.tableOverwrittenSkipped++;
                     continue;
                 }
                 if (record != nullptr && !record->retired && table != nullptr) {
@@ -5676,8 +5710,11 @@ private:
             const auto slotMark = std::chrono::steady_clock::now();
             const auto hitsBefore = totals.sampledMemoHits;
             retireOwnerBlockAt(position);
-            const bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position]);
+            std::uint64_t keptAddress = 0;
+            const bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
             if (kept) {
+                if (overwrittenWaiting.size() >= 262144u) overwrittenWaiting.clear();
+                overwrittenWaiting[keptAddress].emplace_back(base->lineage, static_cast<std::uint32_t>(position));
                 entry.slots[position] = 0u;
                 if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
                 if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
@@ -8351,7 +8388,7 @@ private:
         held.overwritten[position] = 1u;
     }
 
-    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint8_t& flag) {
+    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint8_t& flag, std::uint64_t& address) {
         if (table == nullptr) return false;
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
@@ -8365,6 +8402,7 @@ private:
             totals.tableOverwrittenRevived++;
             return false;
         }
+        address = key->surface.address;
         return true;
     }
 
@@ -9679,6 +9717,9 @@ private:
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
+    std::uint64_t createdCursor = 0;
+    std::vector<std::uint64_t> createdScratch;
+    std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint32_t>>> overwrittenWaiting;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;
     static constexpr std::uint32_t RebaseEmptyKey = ~std::uint32_t{0};

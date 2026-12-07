@@ -186,6 +186,8 @@ public:
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> RetiredAlive() const;
     [[nodiscard]] std::uint64_t Retirements() const { return retirements.load(std::memory_order_acquire); }
     bool RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const;
+    [[nodiscard]] std::uint64_t Creations() const { return creations.load(std::memory_order_acquire); }
+    bool CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const;
 
 private:
     struct KeyHash {
@@ -228,6 +230,8 @@ private:
     std::uint64_t parkedBytes = 0;
     std::atomic<std::uint64_t> retirements{0};
     std::deque<std::pair<std::uint64_t, const Surface*>> retiredLog;
+    std::atomic<std::uint64_t> creations{0};
+    std::deque<std::pair<std::uint64_t, std::uint64_t>> createdLog;
     std::vector<std::pair<std::string, std::uint64_t>> refusals;
     std::uint64_t refusedImages = 0;
     mutable std::mutex staleMutex;

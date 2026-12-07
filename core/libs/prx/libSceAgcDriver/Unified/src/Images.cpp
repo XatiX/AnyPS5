@@ -580,6 +580,8 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     heldBytes += key.bytes;
     watchLife("created", *surface);
     counts.created++;
+    createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, key.address);
+    if (createdLog.size() > RetiredLogEntries) createdLog.pop_front();
     if (budget != 0u && heldBytes > budget) evict();
     if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return surface;
@@ -844,6 +846,20 @@ bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface
     }
     const auto from = std::partition_point(retiredLog.begin(), retiredLog.end(), [&](const auto& entry) { return entry.first <= cursor; });
     for (auto entry = from; entry != retiredLog.end(); ++entry) out.push_back(entry->second);
+    cursor = latest;
+    return true;
+}
+
+bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const {
+    std::lock_guard lock(mutex);
+    const auto latest = creations.load(std::memory_order_acquire);
+    if (cursor >= latest) return true;
+    if (createdLog.empty() || createdLog.front().first > cursor + 1u) {
+        cursor = latest;
+        return false;
+    }
+    const auto from = std::partition_point(createdLog.begin(), createdLog.end(), [&](const auto& entry) { return entry.first <= cursor; });
+    for (auto entry = from; entry != createdLog.end(); ++entry) addresses.push_back(entry->second);
     cursor = latest;
     return true;
 }
