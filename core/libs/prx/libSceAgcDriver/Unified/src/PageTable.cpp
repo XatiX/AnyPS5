@@ -138,8 +138,8 @@ void PageTable::unlist(std::uint64_t page) {
 }
 
 void PageTable::account(Region& region, std::size_t slot, PageState state, PageState next) {
-    if ((state == PageState::Untracked) != (next == PageState::Untracked)) next == PageState::Untracked ? ++region.untrackedPages : --region.untrackedPages;
-    if ((state == PageState::Reserved) != (next == PageState::Reserved)) next == PageState::Reserved ? ++region.reservedPages : --region.reservedPages;
+    if ((state == PageState::Untracked) != (next == PageState::Untracked)) next == PageState::Untracked ? region.untrackedPages.fetch_add(1, std::memory_order_release) : region.untrackedPages.fetch_sub(1, std::memory_order_release);
+    if ((state == PageState::Reserved) != (next == PageState::Reserved)) next == PageState::Reserved ? region.reservedPages.fetch_add(1, std::memory_order_release) : region.reservedPages.fetch_sub(1, std::memory_order_release);
     if (state == PageState::GpuOwned && next != PageState::GpuOwned) {
         --counts.gpuOwnedPages;
         gpuOwnedCount.fetch_sub(1, std::memory_order_release);
@@ -343,7 +343,7 @@ void PageTable::Reserve(std::uint64_t address, std::uint64_t size) {
     const auto end = endPage(address, size);
     for (auto page = firstPage(address); page < end; ++page) {
         if (region == nullptr || slotOf(page) == 0) region = regionOf(page, true);
-        if (region->untrackedPages == 0u) {
+        if (region->untrackedPages.load(std::memory_order_relaxed) == 0u) {
             page |= RegionPages - 1;
             continue;
         }
@@ -351,11 +351,31 @@ void PageTable::Reserve(std::uint64_t address, std::uint64_t size) {
     }
 }
 
+bool PageTable::NeedsReserve(std::uint64_t address, std::uint64_t size) const {
+    const auto end = endPage(address, size);
+    if (end == 0u || (end - 1u) / RegionPages >= LeafCount * LeafRegions) return true;
+    for (auto page = firstPage(address); page < end; page = (page | (RegionPages - 1)) + 1u) {
+        const auto* region = tracked(page);
+        if (region == nullptr || region->untrackedPages.load(std::memory_order_acquire) != 0u) return true;
+    }
+    return false;
+}
+
+bool PageTable::HasReserved(std::uint64_t address, std::uint64_t size) const {
+    const auto end = endPage(address, size);
+    if (end == 0u || (end - 1u) / RegionPages >= LeafCount * LeafRegions) return true;
+    for (auto page = firstPage(address); page < end; page = (page | (RegionPages - 1)) + 1u) {
+        const auto* region = tracked(page);
+        if (region != nullptr && region->reservedPages.load(std::memory_order_acquire) != 0u) return true;
+    }
+    return false;
+}
+
 std::vector<ProtectionChange> PageTable::MakeResident(std::uint64_t address, std::uint64_t size) {
     std::lock_guard lock(mutex);
     for (auto page = firstPage(address); page < endPage(address, size); ++page) {
         auto* region = regionOf(page, false);
-        if (region == nullptr || region->reservedPages == 0u) {
+        if (region == nullptr || region->reservedPages.load(std::memory_order_relaxed) == 0u) {
             page |= RegionPages - 1;
             continue;
         }

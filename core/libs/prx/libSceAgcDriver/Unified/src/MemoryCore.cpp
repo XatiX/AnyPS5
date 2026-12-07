@@ -128,11 +128,18 @@ void MemoryCore::Register(std::uint64_t address, std::uint64_t size) {
     protector.Apply(pages.Register(address, size));
 }
 
+bool MemoryCore::checksResidentFirst() {
+    static const bool checks = std::getenv("APS5_RECODE_LOCKED_RESIDENT") == nullptr;
+    return checks;
+}
+
 void MemoryCore::Reserve(std::uint64_t address, std::uint64_t size) {
+    if (checksResidentFirst() && !pages.NeedsReserve(address, size)) return;
     pages.Reserve(address, size);
 }
 
 void MemoryCore::MakeResident(std::uint64_t address, std::uint64_t size) {
+    if (checksResidentFirst() && !pages.HasReserved(address, size)) return;
     std::lock_guard lock(mutex);
     protector.Apply(pages.MakeResident(address, size));
 }

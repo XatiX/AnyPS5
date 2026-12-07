@@ -187,6 +187,7 @@ private:
 
     static std::uint64_t PageHash(std::uint64_t page);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
+    static bool checksResidentFirst();
     bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);

@@ -86,6 +86,8 @@ public:
     std::vector<ProtectionChange> Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);
     std::vector<ProtectionChange> MakeResident(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool NeedsReserve(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool HasReserved(std::uint64_t address, std::uint64_t size) const;
     std::vector<ProtectionChange> Unregister(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<std::uint64_t> BusyPages() const;
@@ -156,8 +158,8 @@ private:
         std::atomic<std::uint32_t> dirtyPages{0};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
-        std::uint32_t untrackedPages = RegionPages;
-        std::uint32_t reservedPages = 0;
+        std::atomic<std::uint32_t> untrackedPages{RegionPages};
+        std::atomic<std::uint32_t> reservedPages{0};
         std::uint32_t unreportedPages = 0;
         std::atomic<std::uint32_t> gpuWrittenPages{0};
         std::atomic<std::uint32_t> gpuOwnedPages{0};
