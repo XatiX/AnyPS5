@@ -228,6 +228,7 @@ struct Totals {
     std::uint64_t templateMismatches = 0;
     std::uint64_t fastStageHits = 0;
     std::uint64_t fastStageMisses = 0;
+    std::array<std::uint64_t, 8> fastStageWhy{};
     const char* templateMismatch = nullptr;
     Bindings::SourceCounts sources;
     std::map<std::string, std::uint64_t> reasons;
@@ -1485,9 +1486,15 @@ private:
             const auto* variantPtr = stage.variant.get();
             const auto* resultPtr = stage.result.get();
             const std::size_t fastStageSlot = ((reinterpret_cast<std::uintptr_t>(capturePtr) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(variantPtr) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(resultPtr) >> 6u)) & (fastStages.size() - 1u);
+            if (!canFastStage) counts.fastStageWhy[0]++;
             if (canFastStage) {
                 auto& entry = fastStages[fastStageSlot];
                 bool fastHit = entry.capturePtr == capturePtr && entry.variantPtr == variantPtr && entry.resultPtr == resultPtr && entry.allowStorage == allowStorage && !entry.capture.expired() && !entry.variant.expired() && !entry.result.expired();
+                if (entry.capturePtr == nullptr) counts.fastStageWhy[1]++;
+                else if (entry.capturePtr != capturePtr && entry.variantPtr == variantPtr && entry.resultPtr == resultPtr) counts.fastStageWhy[2]++;
+                else if (entry.capturePtr != capturePtr) counts.fastStageWhy[3]++;
+                else if (!fastHit) counts.fastStageWhy[4]++;
+                const bool pointersMatched = fastHit;
                 if (fastHit && !entry.nonDeferredImageSpans.empty()) {
                     if (entry.storageWrittenVersion != storageWrittenVersion.load(std::memory_order_relaxed)) {
                         fastHit = false;
@@ -1515,6 +1522,7 @@ private:
                         lockedOwners.push_back(std::move(locked));
                     }
                 }
+                if (pointersMatched && !fastHit) counts.fastStageWhy[4]++;
                 if (fastHit) {
                     counts.fastStageHits++;
                     if (Downgrades::Active()) {
@@ -1699,6 +1707,7 @@ private:
                 counts.tableStages++;
             }
             counts.fastStageMisses++;
+            if (canFastStage && refill->Counts().placeholders != stagePlaceholdersBefore) counts.fastStageWhy[6]++;
             if (canFastStage && refill->Counts().placeholders == stagePlaceholdersBefore) {
                 bool hasWrittenStorage = false;
                 for (const auto& request : requests) {
@@ -1707,6 +1716,7 @@ private:
                         break;
                     }
                 }
+                if (hasWrittenStorage) counts.fastStageWhy[5]++;
                 if (!hasWrittenStorage) {
                     auto& entry = fastStages[fastStageSlot];
                     entry.capture = resolved.program.capture;
@@ -1897,6 +1907,14 @@ public:
         const auto shapes = templates.TakeCounts();
         std::snprintf(text, sizeof(text), "; templates %llu hits, %llu builds (%llu stale), %llu evicted, %zu held, %.1f MiB; fast stages %llu hits, %llu misses", static_cast<unsigned long long>(shapes.hits), static_cast<unsigned long long>(shapes.builds), static_cast<unsigned long long>(shapes.rebuilds), static_cast<unsigned long long>(shapes.evictions), templates.Size(), static_cast<double>(templates.HeldBytes()) / 1048576.0, static_cast<unsigned long long>(totals.fastStageHits), static_cast<unsigned long long>(totals.fastStageMisses));
         line += text;
+        {
+            const auto why = [](const auto& counts) {
+                char part[200];
+                std::snprintf(part, sizeof(part), "cannot %llu, empty %llu, same program other capture %llu, other program %llu, invalidated %llu; not stored: storage written %llu, placeholders %llu", static_cast<unsigned long long>(counts.fastStageWhy[0]), static_cast<unsigned long long>(counts.fastStageWhy[1]), static_cast<unsigned long long>(counts.fastStageWhy[2]), static_cast<unsigned long long>(counts.fastStageWhy[3]), static_cast<unsigned long long>(counts.fastStageWhy[4]), static_cast<unsigned long long>(counts.fastStageWhy[5]), static_cast<unsigned long long>(counts.fastStageWhy[6]));
+                return std::string(part);
+            };
+            line += std::string(" (draws: ") + why(totals) + "; dispatches: " + why(dispatchTotals) + ")";
+        }
         if (verifyTemplates()) line += "; template mismatches " + std::to_string(totals.templateMismatches) + (totals.templateMismatch != nullptr ? std::string(" (") + totals.templateMismatch + ")" : std::string());
         for (const auto& [reason, count] : totals.reasons) line += "; " + reason + " " + std::to_string(count);
         if (dispatchesRouted()) {

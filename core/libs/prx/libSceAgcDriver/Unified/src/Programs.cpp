@@ -1003,19 +1003,19 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 stage.variant = source->artifact;
                 stage.shape = repatched ? patchedShape : entry.shape;
                 stage.words = repatched ? std::move(patchedWords) : entry.words;
-                if (entry.shape != nullptr && entry.shape->refillable && !entry.shape->userWords.empty()) {
-                    if (entry.shape->pushData) {
-                        for (std::size_t word = 0; word < entry.shape->userWords.size(); ++word) {
-                            const auto ud = entry.shape->userWords[word];
+                if (stage.shape != nullptr && stage.shape->refillable && !stage.shape->userWords.empty()) {
+                    if (stage.shape->pushData) {
+                        for (std::size_t word = 0; word < stage.shape->userWords.size(); ++word) {
+                            const auto ud = stage.shape->userWords[word];
                             if (ud < request.context.userData.size() && (word + 1u) * sizeof(std::uint32_t) <= stage.words.pushConstants.size()) {
                                 std::memcpy(stage.words.pushConstants.data() + word * sizeof(std::uint32_t), &request.context.userData[ud], sizeof(std::uint32_t));
                             }
                         }
                     } else {
                         for (auto& [position, words] : stage.words.bindings) {
-                            if (position != entry.shape->shaderData) continue;
-                            for (std::size_t word = 0; word < entry.shape->userWords.size(); ++word) {
-                                const auto ud = entry.shape->userWords[word];
+                            if (position != stage.shape->shaderData) continue;
+                            for (std::size_t word = 0; word < stage.shape->userWords.size(); ++word) {
+                                const auto ud = stage.shape->userWords[word];
                                 if (ud < request.context.userData.size() && word < words.size()) words[word] = request.context.userData[ud];
                             }
                             break;
@@ -1075,6 +1075,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     }
     auto invocation = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
     lap(PhasePrepare);
+    const auto capturedSerial = Events::Shared().Serial();
     const auto capture = DriverDetail::CaptureInvocation(shaderMemory, snapshot, codeOffset, request, invocation);
     lap(PhaseCapture);
     out.memory = shaderMemory.Regions();
@@ -1109,9 +1110,10 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture);
         if (shape == nullptr || stale) {
             noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot, invocation.Request());
-            shape = invocation.BuildTemplate(*capture);
+            const auto built = invocation.BuildTemplate(*capture);
             inputs.templates->CountBuild(stale);
-            inputs.templates->Store(key, shape);
+            shape = inputs.templates->Store(key, built, stale);
+            if (shape != built && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture)) shape = built;
             reportLargeTemplate(*shape);
             reportModuleFork(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), *shape, capture->snapshot);
         }
@@ -1273,7 +1275,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 slot.hitCount = 0u;
                 slot.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
                 slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-                slot.verifiedSerial = Events::Shared().Serial();
+                slot.verifiedSerial = capturedSerial;
                 slot.relocatableMask = relocatable;
                 slot.patchWords = relocatable & plain;
                 slot.templateKey = templateKey;
