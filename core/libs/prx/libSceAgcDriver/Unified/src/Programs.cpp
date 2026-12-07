@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace AgcDriver::Unified::Resolve {
@@ -686,10 +687,103 @@ bool captureMemoPatchEnabled() {
     return enabled;
 }
 
+struct MemoWatchRow {
+    std::uint64_t count = 0;
+    std::uint64_t kinds[5] = {};
+    std::uint64_t seenBefore = 0;
+    std::uint64_t address = 0;
+    std::uint64_t size = 0;
+    std::uint64_t spans = 0;
+};
+
+std::unordered_map<std::uint64_t, MemoWatchRow>& memoWatchRows() {
+    static std::unordered_map<std::uint64_t, MemoWatchRow> rows;
+    return rows;
+}
+
+struct MemoWhyRow {
+    std::uint64_t count = 0;
+    std::uint64_t changed = 0;
+    std::uint64_t asBase = 0;
+    std::uint64_t asValue = 0;
+    std::uint32_t word = 0;
+    std::uint32_t before = 0;
+    std::uint32_t after = 0;
+    std::uint32_t used = 0;
+};
+
+bool memoWhyOn() {
+    static const bool on = std::getenv("APS5_RECODE_CAPTURE_MEMO_WHY") != nullptr;
+    return on;
+}
+
+std::mutex& memoWhyMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::uint64_t, MemoWhyRow>& memoWhyRows() {
+    static std::unordered_map<std::uint64_t, MemoWhyRow> rows;
+    return rows;
+}
+
+void noteMemoWhy(std::uint64_t codeAddress, std::uint64_t changed, std::uint64_t asBase, std::uint64_t asValue, std::uint32_t word, std::uint32_t before, std::uint32_t after, std::uint32_t used) {
+    const auto hash = Downgrades::ProgramHash(codeAddress);
+    std::lock_guard lock(memoWhyMutex());
+    auto& row = memoWhyRows()[hash];
+    row.count++;
+    row.changed |= changed;
+    row.asBase = asBase;
+    row.asValue = asValue;
+    row.word = word;
+    row.before = before;
+    row.after = after;
+    row.used = used;
+}
+
+void noteMemoWatch(std::uint64_t codeAddress, std::uint32_t kind, std::uint64_t address, std::uint64_t size, std::uint64_t spans, std::uint64_t content) {
+    static std::unordered_set<std::uint64_t> contents;
+    const auto hash = Downgrades::ProgramHash(codeAddress);
+    std::lock_guard lock(memoWhyMutex());
+    auto& row = memoWatchRows()[hash];
+    row.count++;
+    if (kind == 3u && !contents.insert(content).second) row.seenBefore++;
+    row.kinds[kind < 5u ? kind : 0u]++;
+    row.address = address;
+    row.size = size;
+    row.spans = spans;
+}
+
+void reportMemoWhy() {
+    std::vector<std::pair<std::uint64_t, MemoWhyRow>> sorted;
+    std::vector<std::pair<std::uint64_t, MemoWatchRow>> watch;
+    {
+        std::lock_guard lock(memoWhyMutex());
+        sorted.assign(memoWhyRows().begin(), memoWhyRows().end());
+        memoWhyRows().clear();
+        watch.assign(memoWatchRows().begin(), memoWatchRows().end());
+        memoWatchRows().clear();
+    }
+    std::sort(watch.begin(), watch.end(), [](const auto& left, const auto& right) { return left.second.count > right.second.count; });
+    for (std::size_t at = 0; at < watch.size() && at < 16; ++at) {
+        const auto& row = watch[at].second;
+        std::fprintf(stderr, "[recode-capture-memo-why] %016llx invalidated %llu in 10 s: other %llu, base word unusable %llu, GPU write pending %llu, bytes changed %llu (%llu to bytes seen before under the same key), unreadable %llu; last span 0x%llx+0x%llx of %llu watched\n",
+                     static_cast<unsigned long long>(watch[at].first), static_cast<unsigned long long>(row.count), static_cast<unsigned long long>(row.kinds[0]), static_cast<unsigned long long>(row.kinds[1]), static_cast<unsigned long long>(row.kinds[2]),
+                     static_cast<unsigned long long>(row.kinds[3]), static_cast<unsigned long long>(row.seenBefore), static_cast<unsigned long long>(row.kinds[4]), static_cast<unsigned long long>(row.address), static_cast<unsigned long long>(row.size), static_cast<unsigned long long>(row.spans));
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second.count > right.second.count; });
+    for (std::size_t at = 0; at < sorted.size() && at < 16; ++at) {
+        const auto& row = sorted[at].second;
+        std::fprintf(stderr, "[recode-capture-memo-why] %016llx user-data misses %llu in 10 s: %u words used, changed %llx, base %llx, value %llx; last change word %u %08x to %08x\n", static_cast<unsigned long long>(sorted[at].first),
+                     static_cast<unsigned long long>(row.count), row.used, static_cast<unsigned long long>(row.changed), static_cast<unsigned long long>(row.asBase), static_cast<unsigned long long>(row.asValue), row.word, row.before, row.after);
+    }
+}
+
 void maybeReportCaptureMemo(CaptureMemoTable& table) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
+    if (memoWhyOn()) reportMemoWhy();
     std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
 }
 
@@ -804,6 +898,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         auto& ways = table.sets[memoSlot];
         bool foundKey = false;
         bool lastAllocMatched = true;
+        std::uint32_t failKind = 0;
+        std::uint64_t failAddress = 0;
+        std::uint64_t failSize = 0;
+        std::uint64_t failSpans = 0;
+        std::uint64_t failContent = 0;
         const auto relocatedAddress = [&](const WatchedSpan& span, bool& relocated) -> std::optional<std::uint64_t> {
             if (span.baseWord < 0) return span.address;
             const auto wordIndex = static_cast<std::uint32_t>(span.baseWord);
@@ -834,17 +933,24 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const bool sameSerial = noPendingFaults && entry.verifiedSerial == currentShared;
                 for (const auto& span : entry.watched) {
                     const auto liveAddress = relocatedAddress(span, anyRelocated);
+                    failAddress = liveAddress.value_or(span.address);
+                    failSize = span.size;
+                    failSpans = entry.watched.size();
                     if (!liveAddress.has_value()) {
+                        failKind = 1;
                         matched = false;
                         break;
                     }
                     if (anyWritten && written.Any(*liveAddress, span.size)) {
+                        failKind = 2;
                         matched = false;
                         break;
                     }
                     if (*liveAddress == span.address && noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(*liveAddress, span.size, entry.verifiedSerial))) && pages.QuietIn(*liveAddress, span.size)) continue;
                     const void* live = GuestMemory::OwnStoreTarget(*liveAddress, span.size);
                     if (live == nullptr || digestBytes(live, span.size) != span.digest) {
+                        failKind = live == nullptr ? 4 : 3;
+                        if (live != nullptr && memoWhyOn()) failContent = ((digestBytes(live, span.size).lo + digestBytes(live, span.size).hi) ^ (static_cast<std::uint64_t>(memoSlot) << 40u) ^ reinterpret_cast<std::uintptr_t>(memoKey.artifact)) * 0x9e3779b97f4a7c15ull + (&span - entry.watched.data());
                         matched = false;
                         break;
                     }
@@ -933,6 +1039,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         }
         if (foundKey) {
             table.invalidated.fetch_add(1, std::memory_order_relaxed);
+            if (memoWhyOn()) noteMemoWatch(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), failKind, failAddress, failSize, failSpans, failContent);
             if (!lastAllocMatched) table.missAllocGen.fetch_add(1, std::memory_order_relaxed);
             else table.missWatched.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -953,6 +1060,10 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 if ((diffMask & b & ~v) != 0u) table.udChgBaseOnly.fetch_add(1, std::memory_order_relaxed);
                 if ((diffMask & b & v) != 0u) table.udChgBaseVal.fetch_add(1, std::memory_order_relaxed);
                 if ((diffMask & ~b & v) != 0u) table.udChgValOnly.fetch_add(1, std::memory_order_relaxed);
+                if (memoWhyOn() && diffMask != 0u) {
+                    const auto word = static_cast<std::uint32_t>(std::countr_zero(diffMask));
+                    noteMemoWhy(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), diffMask, b, v, word, prev.userData[word], memoKey.userData[word], usedUserData);
+                }
             }
             else if (prev.pixelHash != memoKey.pixelHash) table.missPixelHash.fetch_add(1, std::memory_order_relaxed);
             else if (prev.vertexHash != memoKey.vertexHash) table.missVertexHash.fetch_add(1, std::memory_order_relaxed);

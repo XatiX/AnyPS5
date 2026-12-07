@@ -637,7 +637,9 @@ public:
             {
                 std::lock_guard lock(mutex);
                 resolvingQueue = operation.queue;
+                const auto costStarted = Downgrades::CostStart();
                 dispatch = resolveDispatch(operation, state);
+                if (costStarted != 0 && dispatch != nullptr && !dispatch->stages.empty()) Downgrades::NoteCost(dispatch->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
                 resolvingQueue = ~0u;
                 device = attached;
                 bound = context.get();
@@ -704,7 +706,9 @@ public:
             waitCapturedWriters(operation.queue);
             std::lock_guard lock(mutex);
             resolvingQueue = operation.queue;
+            const auto costStarted = Downgrades::CostStart();
             draw = resolve(operation, state);
+            if (costStarted != 0 && draw != nullptr && !draw->stages.empty()) Downgrades::NoteCost(draw->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
             resolvingQueue = ~0u;
         }
         noteWriters(operation, draw.get());

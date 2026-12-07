@@ -10511,7 +10511,10 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 }
 
 bool RecordResolved(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
-    return shared().Record(context, draw, parameters, reason);
+    const auto costStarted = Downgrades::CostStart();
+    const bool recorded = shared().Record(context, draw, parameters, reason);
+    if (costStarted != 0 && !draw.stages.empty()) Downgrades::NoteCost(draw.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted);
+    return recorded;
 }
 
 bool RecordColorMetadataPass(const Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason) {
@@ -10538,7 +10541,9 @@ bool RecordDispatchPipelinePending(const Context& context, VulkanDevice& owner, 
 
 bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
     const auto started = std::chrono::steady_clock::now();
+    const auto costStarted = Downgrades::CostStart();
     const bool recorded = shared().RecordDispatch(context, dispatch, groups, reason);
+    if (costStarted != 0 && !dispatch.stages.empty()) Downgrades::NoteCost(dispatch.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted);
     StageCosts::Note(StageCosts::Stage::Record, elapsed(started));
     return recorded;
 }
