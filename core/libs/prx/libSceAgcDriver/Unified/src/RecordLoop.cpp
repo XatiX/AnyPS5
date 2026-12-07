@@ -26,10 +26,13 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -94,6 +97,60 @@ struct Totals {
 Totals& totals() {
     static Totals held;
     return held;
+}
+
+bool tracksLabelLatency() {
+    static const bool enabled = std::getenv("APS5_RECODE_LABEL_LATENCY") != nullptr;
+    return enabled;
+}
+
+struct LabelLatency {
+    struct Row {
+        std::uint64_t count = 0;
+        std::uint64_t steps = 0;
+        std::uint64_t lastValue = 0;
+        std::uint64_t sumMicroseconds = 0;
+        std::uint64_t maxMicroseconds = 0;
+        std::uint32_t bytes = 0;
+    };
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, Row> rows;
+    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+};
+
+LabelLatency& labelLatency() {
+    static auto& held = *new LabelLatency();
+    return held;
+}
+
+void noteLabelLanded(std::uint64_t address, std::span<const std::byte> bytes, std::chrono::steady_clock::time_point stored) {
+    if (stored == std::chrono::steady_clock::time_point{}) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto microseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - stored).count());
+    std::uint64_t value = 0;
+    std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+    auto& shared = labelLatency();
+    std::lock_guard lock(shared.mutex);
+    auto& row = shared.rows[address];
+    if (row.count != 0u && value == row.lastValue + 1u) row.steps++;
+    row.count++;
+    row.lastValue = value;
+    row.bytes = static_cast<std::uint32_t>(bytes.size());
+    row.sumMicroseconds += microseconds;
+    row.maxMicroseconds = std::max(row.maxMicroseconds, microseconds);
+    if (now - shared.reported < std::chrono::seconds(10)) return;
+    shared.reported = now;
+    std::vector<std::pair<std::uint64_t, LabelLatency::Row>> sorted(shared.rows.begin(), shared.rows.end());
+    std::ranges::sort(sorted, [](const auto& left, const auto& right) { return left.second.steps > right.second.steps || (left.second.steps == right.second.steps && left.second.count > right.second.count); });
+    std::string line = "[recode-label-latency] (10 s) stores from record to guest memory, by address, most +1 steps first:";
+    for (std::size_t index = 0; index < sorted.size() && index < 8u; ++index) {
+        const auto& [at, entry] = sorted[index];
+        char text[192];
+        std::snprintf(text, sizeof(text), " 0x%llx %u bytes: %llu stores (%llu +1 steps, last 0x%llx), mean %.2f ms, max %.2f ms;", static_cast<unsigned long long>(at), entry.bytes, static_cast<unsigned long long>(entry.count), static_cast<unsigned long long>(entry.steps), static_cast<unsigned long long>(entry.lastValue), static_cast<double>(entry.sumMicroseconds) / 1000.0 / static_cast<double>(std::max<std::uint64_t>(entry.count, 1u)), static_cast<double>(entry.maxMicroseconds) / 1000.0);
+        line += text;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    shared.rows.clear();
 }
 
 std::uint64_t longFrameNanoseconds() {
@@ -1148,15 +1205,16 @@ private:
             std::array<std::byte, 8> inlineBytes{};
             const auto len = static_cast<std::uint8_t>(bytes.size());
             if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
+            const auto stored = tracksLabelLatency() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto serial = context.recorder->OpenBatchSerial();
             const auto recorderId = context.recorder->Id();
             if (openLabelBatch != nullptr && openLabelRecorder == recorderId && openLabelSerial == serial && serial != 0u) {
                 std::lock_guard lock(openLabelBatch->mutex);
-                openLabelBatch->entries.push_back({address, inlineBytes, len});
+                openLabelBatch->entries.push_back({address, inlineBytes, len, stored});
                 return;
             }
             auto held = std::make_shared<LabelLandingBatch>();
-            held->entries.push_back({address, inlineBytes, len});
+            held->entries.push_back({address, inlineBytes, len, stored});
             if (context.recorder->AfterRecordedWork([held] {
                     Record::AfterLandings([held] {
                         std::vector<LabelLandingEntry> entries;
@@ -1167,6 +1225,7 @@ private:
                         for (const auto& entry : entries) {
                             GuestMemory::Write(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), 1);
                             dropPendingLabel(entry.address, entry.length);
+                            noteLabelLanded(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.stored);
                         }
                     });
                 })) {
@@ -1176,9 +1235,10 @@ private:
                 return;
             }
             openLabelBatch.reset();
-            Record::AfterLandings([address, inlineBytes, len] {
+            Record::AfterLandings([address, inlineBytes, len, stored] {
                 GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
                 dropPendingLabel(address, len);
+                noteLabelLanded(address, std::span<const std::byte>(inlineBytes.data(), len), stored);
             });
             return;
         }
@@ -1543,6 +1603,7 @@ private:
         std::uint64_t address = 0;
         std::array<std::byte, 8> bytes{};
         std::uint8_t length = 0;
+        std::chrono::steady_clock::time_point stored{};
     };
     struct LabelLandingBatch {
         std::mutex mutex;
