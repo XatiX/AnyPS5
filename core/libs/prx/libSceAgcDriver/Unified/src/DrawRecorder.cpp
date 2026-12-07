@@ -532,6 +532,7 @@ struct TableImages {
     std::vector<std::size_t> retiredPositions;
     bool retiredScanAll = false;
     bool hasUnowned = false;
+    std::vector<std::uint8_t> overwritten;
 };
 
 class TableReaper {
@@ -754,6 +755,9 @@ struct Totals {
     std::array<std::uint64_t, 5> storageSplit{};
     std::array<std::uint64_t, 6> ownedSplit{};
     std::array<std::uint64_t, 6> ownedCounts{};
+    std::array<std::uint64_t, 4> sampledCreatedBy{};
+    std::uint64_t tableOverwrittenKept = 0;
+    std::uint64_t tableOverwrittenRevived = 0;
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -2820,7 +2824,7 @@ public:
         line += text;
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
-        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
+        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
             const auto metadata = metadataClears->TakeCounts();
             line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites);
@@ -5276,6 +5280,7 @@ private:
             bool released = false;
             for (std::size_t position = 0; position < held.records.size(); ++position) {
                 if (held.records[position] == nullptr || !held.records[position]->retired) continue;
+                if (keepsOverwrittenTableImages() && held.records[position]->handedToWrite) markOverwritten(held, position);
                 retiredBatch.records.push_back(std::move(held.records[position]));
                 if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 const auto block = position / TableImages::OwnerBlockSize;
@@ -5292,6 +5297,7 @@ private:
         const auto releaseRetiredAt = [&](TableImages& held, const Images::Surface* surface, std::size_t position) {
             held.retirements = retirements;
             if (position < held.records.size() && held.records[position].get() == surface) {
+                if (keepsOverwrittenTableImages() && surface->handedToWrite) markOverwritten(held, position);
                 retiredBatch.records.push_back(std::move(held.records[position]));
                 if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 const auto block = position / TableImages::OwnerBlockSize;
@@ -5484,6 +5490,7 @@ private:
             const auto count = base->deferred.size();
             const auto common = std::min(oldCount, count);
             if (count != oldCount) needsIndexBuild = true;
+            if (!entry.overwritten.empty()) entry.overwritten.resize(count, 0u);
             if (count < oldCount) {
                 for (std::size_t position = count; position < oldCount; ++position) {
                     if (position < entry.owners.size() && entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
@@ -5517,6 +5524,7 @@ private:
                 if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
                 retireOwnerBlockAt(position);
                 entry.indexedRecords[position] = nullptr;
+                if (position < entry.overwritten.size()) entry.overwritten[position] = 0u;
                 totals.tableImageRebasedChanged++;
                 rebind.push_back(position);
             }
@@ -5590,6 +5598,7 @@ private:
             entry.elements = base->deferred;
             entry.slots = std::move(slots);
             entry.memory = std::move(memory);
+            entry.overwritten.clear();
             if (!entry.owners.empty() || !entry.records.empty() || !entry.ownerBlocks.empty()) {
                 TableReaper::RetiredBatch batch;
                 batch.owners = std::move(entry.owners);
@@ -5667,7 +5676,16 @@ private:
             const auto slotMark = std::chrono::steady_clock::now();
             const auto hitsBefore = totals.sampledMemoHits;
             retireOwnerBlockAt(position);
-            const bool slotOk = ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
+            const bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position]);
+            if (kept) {
+                entry.slots[position] = 0u;
+                if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
+                if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
+                entry.owners[position].reset();
+                entry.records[position].reset();
+                totals.tableOverwrittenKept++;
+            }
+            const bool slotOk = kept || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
             totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
                 entry.bound.reset();
@@ -8323,6 +8341,33 @@ private:
 
     using Absorbed = std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint32_t>>;
 
+    static bool keepsOverwrittenTableImages() {
+        static const bool keeps = std::getenv("APS5_RECODE_TABLE_OVERWRITTEN_REBIND") == nullptr;
+        return keeps;
+    }
+
+    static void markOverwritten(TableImages& held, std::size_t position) {
+        if (held.overwritten.size() < held.records.size()) held.overwritten.resize(held.records.size(), 0u);
+        held.overwritten[position] = 1u;
+    }
+
+    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint8_t& flag) {
+        if (table == nullptr) return false;
+        std::string why;
+        const auto key = Images::KeyOf(request.words, why);
+        if (!key.has_value() || key->surface.bytes == 0u) {
+            flag = 0u;
+            return false;
+        }
+        for (const auto& record : table->Overlapping(key->surface.address, key->surface.bytes)) {
+            if (!record->seeded || record->retired || !Images::SameBacking(record->key, key->surface)) continue;
+            flag = 0u;
+            totals.tableOverwrittenRevived++;
+            return false;
+        }
+        return true;
+    }
+
     static bool layerRunIn(const Images::Surface& record, const Images::SurfaceKey& key, std::uint32_t& first) {
         const auto& held = record.key;
         if (!layered(key.dimension) || !layered(held.dimension) || held.format != key.format || held.tileMode != key.tileMode || held.width != key.width || held.height != key.height || held.mips != key.mips || held.pitch != key.pitch) return false;
@@ -8453,6 +8498,7 @@ private:
         if (replaced != nullptr && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
             for (const auto& record : overlapping) {
                 if (!record->seeded || record->retired) continue;
+                record->handedToWrite = true;
                 table.Retire(record, "replaced by another shape");
                 totals.shapesReplaced++;
             }
@@ -8621,6 +8667,7 @@ private:
             outcome += ", asked " + handOverAsk;
             handOverAsk.clear();
         }
+        if (askWrites) record->handedToWrite = true;
         table.Retire(record, outcome.c_str());
         totals.shapesHandedOver++;
         return true;
@@ -9106,6 +9153,9 @@ private:
                 if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain || !absorbed.empty())) drainSurfaces(context, *context.recorder);
                 absorbLayers(context, *table, record, absorbed);
                 totals.sampledRecordsCreated++;
+                const bool fromTable = hoist != nullptr && hoist->deferDrain;
+                const bool overGpu = Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u);
+                totals.sampledCreatedBy[(fromTable ? 2u : 0u) + (overGpu ? 1u : 0u)]++;
                 if (Downgrades::Active()) {
                     char shape[200];
                     std::snprintf(shape, sizeof(shape), "0x%llx+0x%llx %ux%u depth %u mips %u format %u dimension %u tile %u pitch %u xor %u by %016llx", static_cast<unsigned long long>(surface.address), static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.mips, surface.format, surface.dimension, surface.tileMode, surface.pitch, surface.pipeBankXor, static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)));

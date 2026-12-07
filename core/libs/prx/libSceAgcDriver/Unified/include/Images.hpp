@@ -95,6 +95,7 @@ struct Surface {
     bool gpuNewer = false;
     bool seeded = false;
     bool mirrorStale = false;
+    bool handedToWrite = false;
     std::uint64_t mirrorUse = 0;
     bool refreshing = false;
 };
