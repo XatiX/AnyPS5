@@ -281,6 +281,7 @@ function(add_shader_recompiler target runtimeTarget)
             ResourceMaterializer::TableReuse
             SetSrtAllBranches
             RefillTemplate
+            RepatchUserWords
             TemplateWordsDifference
             ResultTemplateBytes
             DescriptorRole

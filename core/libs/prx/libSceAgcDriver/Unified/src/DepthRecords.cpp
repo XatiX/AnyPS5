@@ -449,8 +449,11 @@ bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
 
 HtileState ReadHtile(std::uint64_t address, std::uint64_t bytes, bool depthOnly, bool stencil, float clearDepth) {
     if (address == 0u || bytes < 4u) return HtileState::Unknown;
-    for (auto page = address & ~(PageBytes - 1u); page < address + bytes; page += PageBytes) {
-        if (!Protector::Readable(page)) return HtileState::Unknown;
+    for (auto page = address & ~(PageBytes - 1u); page < address + bytes;) {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        if (!Protector::ReadableSpan(page, begin, end) || end <= page) return HtileState::Unknown;
+        page = end;
     }
     const auto* words = reinterpret_cast<const std::uint32_t*>(address);
     const auto count = bytes / 4u;

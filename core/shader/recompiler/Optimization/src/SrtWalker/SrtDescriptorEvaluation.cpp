@@ -376,7 +376,7 @@ bool interpretRuntimeSources(const IrResourcePlan& program, std::span<const std:
 }
 
 bool sameUserDataUse(const SrtUserDataUse& tape, const SrtUserDataUse& interpreted) {
-    if (tape.asBase != interpreted.asBase || tape.asValue != interpreted.asValue) return false;
+    if (tape.asBase != interpreted.asBase || (tape.asValue | tape.asPlain) != interpreted.asValue) return false;
     auto tapeReads = tape.reads;
     auto interpretedReads = interpreted.reads;
     for (auto* reads : {&tapeReads, &interpretedReads}) {
@@ -432,7 +432,7 @@ void verifyTape(const IrResourcePlan& program, const SrtRuntime& runtime, std::v
             std::sort(reads->begin(), reads->end());
             reads->erase(std::unique(reads->begin(), reads->end()), reads->end());
         }
-        const bool covers = (tapeUse.asBase & expectedUse.asBase) == expectedUse.asBase && (tapeUse.asValue & expectedUse.asValue) == expectedUse.asValue && std::includes(tapeReads.begin(), tapeReads.end(), expectedReads.begin(), expectedReads.end());
+        const bool covers = (tapeUse.asBase & expectedUse.asBase) == expectedUse.asBase && ((tapeUse.asValue | tapeUse.asPlain) & expectedUse.asValue) == expectedUse.asValue && std::includes(tapeReads.begin(), tapeReads.end(), expectedReads.begin(), expectedReads.end());
         char detail[200];
         std::snprintf(detail, sizeof(detail), "user-data use (tape base %llx value %llx reads %zu, Evaluator base %llx value %llx reads %zu, tape %s)", static_cast<unsigned long long>(tapeUse.asBase), static_cast<unsigned long long>(tapeUse.asValue), tapeReads.size(), static_cast<unsigned long long>(expectedUse.asBase), static_cast<unsigned long long>(expectedUse.asValue), expectedReads.size(), covers ? "covers" : "misses some");
         difference = detail;

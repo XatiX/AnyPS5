@@ -39,7 +39,14 @@ namespace {
 
 constexpr std::size_t GpuStoreLimit = 65536;
 constexpr auto WaitReport = std::chrono::seconds(5);
-constexpr auto WaitSubmitInterval = std::chrono::microseconds(500);
+std::chrono::microseconds waitSubmitInterval() {
+    static const auto interval = [] {
+        const char* value = std::getenv("APS5_RECODE_WAIT_SUBMIT_US");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
+        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
+    }();
+    return interval;
+}
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
 constexpr auto RecorderLabelDeadline = std::chrono::microseconds(1000);
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
@@ -1208,7 +1215,7 @@ private:
 
     void submitSoon(Graphics::Recorder& recorder) {
         const auto now = std::chrono::steady_clock::now();
-        if (now - lastSubmit < std::chrono::microseconds(500)) {
+        if (now - lastSubmit < waitSubmitInterval()) {
             totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1420,7 +1427,7 @@ private:
             const auto seen = labelChanges().serial.load();
             if (probeWait(operation, started)) return;
             totals().waitPolls.fetch_add(1, std::memory_order_relaxed);
-            if (const auto now = std::chrono::steady_clock::now(); now - lastWaitSubmit >= WaitSubmitInterval) {
+            if (const auto now = std::chrono::steady_clock::now(); now - lastWaitSubmit >= waitSubmitInterval()) {
                 lastWaitSubmit = now;
                 std::lock_guard lock(RecordMutex());
                 auto* recorder = device.graphicsContext().recorder;
@@ -1673,7 +1680,7 @@ void runSharedThread() {
             opsSinceClock = 0;
             now = std::chrono::steady_clock::now();
         }
-        if (anyParked && now - lastParkedSubmit >= WaitSubmitInterval) {
+        if (anyParked && now - lastParkedSubmit >= waitSubmitInterval()) {
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
