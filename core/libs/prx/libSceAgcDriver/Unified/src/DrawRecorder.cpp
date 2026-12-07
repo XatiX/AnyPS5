@@ -908,6 +908,36 @@ bool overlapsDispatches() {
 }
 
 constexpr std::uint32_t DispatchRunKey = 1u;
+constexpr std::size_t RunAccessLimit = 16u;
+
+void mergeRunAccesses(std::vector<Graphics::Recorder::RunAccess>& accesses) {
+    std::sort(accesses.begin(), accesses.end(), [](const auto& left, const auto& right) { return left[2] != right[2] ? left[2] < right[2] : left[0] < right[0]; });
+    std::size_t out = 0;
+    for (std::size_t index = 0; index < accesses.size(); ++index) {
+        const auto& access = accesses[index];
+        if (out != 0u && accesses[out - 1u][2] == access[2] && access[0] <= accesses[out - 1u][1]) {
+            accesses[out - 1u][1] = std::max(accesses[out - 1u][1], access[1]);
+            continue;
+        }
+        accesses[out++] = access;
+    }
+    accesses.resize(out);
+    std::size_t begin = 0;
+    out = 0;
+    while (begin < accesses.size()) {
+        auto end = begin + 1u;
+        while (end < accesses.size() && accesses[end][2] == accesses[begin][2]) ++end;
+        if (end - begin > RunAccessLimit) {
+            auto box = accesses[begin];
+            for (auto index = begin + 1u; index < end; ++index) box[1] = std::max(box[1], accesses[index][1]);
+            accesses[out++] = box;
+        } else {
+            for (auto index = begin; index < end; ++index) accesses[out++] = accesses[index];
+        }
+        begin = end;
+    }
+    accesses.resize(out);
+}
 
 bool servesKnownPrefixes() {
     static const bool serves = std::getenv("APS5_RECODE_NO_KNOWN_PREFIX") == nullptr;
@@ -6797,6 +6827,7 @@ private:
             }
             if (indirect) runAccessScratch.push_back({dispatch.operation.dispatch.indirectAddress, dispatch.operation.dispatch.indirectAddress + 3u * sizeof(std::uint32_t), Graphics::Recorder::RunAccessBuffer});
             if (!written.empty()) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+            mergeRunAccesses(runAccessScratch);
         }
         const bool runWasOpen = runs && recorder->RunOpen();
         const auto commands = runs ? recorder->OverlapCommands(DispatchRunKey, {}, runAccessScratch, nullptr, joined) : recorder->Commands();
