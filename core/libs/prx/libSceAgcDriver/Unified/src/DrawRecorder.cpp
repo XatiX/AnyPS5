@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -263,7 +264,7 @@ struct BatchWork {
 };
 
 struct OpenBatch {
-    std::chrono::steady_clock::time_point opened;
+    TickClock::time_point opened;
     std::vector<BatchWork> work;
     bool shown = false;
 };
@@ -301,7 +302,7 @@ void watchOpenBatches() {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         auto& programs = batchPrograms();
         std::lock_guard lock(programs.mutex);
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = TickClock::now();
         for (auto& [serial, batch] : programs.open) {
             if (batch.shown || now - batch.opened < std::chrono::seconds(showAfter)) continue;
             batch.shown = true;
@@ -347,7 +348,7 @@ void noteBatchWork(Graphics::Recorder& recorder, std::uint64_t serial, const cha
         programs.recorder = &recorder;
         auto [found, inserted] = programs.open.try_emplace(serial);
         if (inserted) {
-            found->second.opened = std::chrono::steady_clock::now();
+            found->second.opened = TickClock::now();
             first = true;
         }
         if (found->second.work.size() < 512u) {
@@ -850,8 +851,8 @@ struct Totals {
     std::uint64_t foreignOverlapLines = 0;
 };
 
-std::uint64_t elapsed(std::chrono::steady_clock::time_point from) {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+std::uint64_t elapsed(TickClock::time_point from) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(TickClock::now() - from).count());
 }
 
 bool mergesPasses() {
@@ -991,12 +992,12 @@ bool probesInputs() {
 bool outputProbeDue(std::uint64_t codeAddress) {
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint32_t>> seen;
-    static const auto started = std::chrono::steady_clock::now();
+    static const auto started = TickClock::now();
     static const std::uint64_t after = [] {
         const char* value = std::getenv("APS5_RECODE_PROBE_AFTER");
         return value != nullptr ? static_cast<std::uint64_t>(std::max(std::atoi(value), 0)) : std::uint64_t{80};
     }();
-    if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count()) < after) return false;
+    if (static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(TickClock::now() - started).count()) < after) return false;
     static const std::uint32_t prints = [] {
         const char* value = std::getenv("APS5_RECODE_PROBE_PRINTS");
         return value != nullptr ? static_cast<std::uint32_t>(std::max(std::atoi(value), 1)) : OutputProbePrints;
@@ -1209,7 +1210,7 @@ void noteFlipTracePresent(const void* record, std::uint64_t address) {
     std::lock_guard lock(trace.mutex);
     trace.displays.insert(address);
     auto& [last, programs] = trace.drawn[address];
-    static const auto started = std::chrono::steady_clock::now();
+    static const auto started = TickClock::now();
     if (trace.lines++ < 3000u) std::fprintf(stderr, "[recode-flip-trace] %.3f s 0x%llx record %p%s drew:%s\n", static_cast<double>(elapsed(started)) / 1e9, static_cast<unsigned long long>(address), record, last != nullptr && last != record ? " (other record than the draws)" : "", programs.empty() ? " nothing" : programs.c_str());
     programs.clear();
     last = record;
@@ -1373,8 +1374,8 @@ struct RecordDumpRequest {
     std::uint32_t every = 1;
 };
 
-std::chrono::steady_clock::time_point processStart() {
-    static const auto start = std::chrono::steady_clock::now();
+TickClock::time_point processStart() {
+    static const auto start = TickClock::now();
     return start;
 }
 
@@ -2370,7 +2371,7 @@ public:
         sets.mainKey = mainKey;
         sets.fragmentKey = fragmentKey;
         sets.heap = heap->Layout();
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = TickClock::now();
         if (deferred) {
             const bool pending = queueDrawPipelineBuild(context, draw, vertexInput, sets, shaders);
             drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
@@ -2451,9 +2452,9 @@ public:
     }
 
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
-        const auto waitStarted = std::chrono::steady_clock::now();
+        const auto waitStarted = TickClock::now();
         std::lock_guard lock(mutex);
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = TickClock::now();
         totals.drawLockNanoseconds += elapsed(waitStarted) - elapsed(started);
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 4u);
         bool recorded = false;
@@ -2462,7 +2463,7 @@ public:
             lastHangDrawWork = parameters.indirect ? 0u : static_cast<std::uint64_t>(parameters.indexCount) * std::max(parameters.instanceCount, 1u);
             recorded = record(context, draw, parameters, reason);
             if (recorded && context.recorder != nullptr && !draw.stages.empty()) noteBatchWork(*context.recorder, openSerial, "draw", Downgrades::ProgramHash(draw.stages.back().program.codeAddress), lastHangDrawWork, nullptr, nullptr, draw.operation.queue, draw.operation.submission);
-            const auto landStarted = std::chrono::steady_clock::now();
+            const auto landStarted = TickClock::now();
             totals.drawBodyNanoseconds += elapsed(started) - elapsed(landStarted);
             landWrites();
             scheduleLandings(context);
@@ -2560,7 +2561,7 @@ public:
 
     bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
         std::lock_guard lock(mutex);
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = TickClock::now();
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 4u);
         bool recorded = false;
         const auto openSerial = context.recorder != nullptr ? context.recorder->OpenSerial() : 0u;
@@ -3159,7 +3160,7 @@ private:
         }();
         static const char* const directory = std::getenv("APS5_RECODE_DUMP_DIR");
         if (seconds < 0 || directory == nullptr || depthArrayDumps >= 3u) return;
-        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(seconds)) return;
+        if (TickClock::now() - dumpClock < std::chrono::seconds(seconds)) return;
         if (array->Format() != VK_FORMAT_D16_UNORM && array->Format() != VK_FORMAT_D32_SFLOAT) return;
         const auto texel = array->Format() == VK_FORMAT_D16_UNORM ? 2u : 4u;
         const auto commands = recorder.Commands();
@@ -3777,10 +3778,10 @@ private:
     template<typename TPut>
     void serveKnownBuffers(const Context& context, const Resolve::ResolvedStage& stage, std::uint64_t serial, std::uint64_t completed, TPut&& put) {
         if (stage.program.variant == nullptr) return;
-        const auto serveStart = std::chrono::steady_clock::now();
+        const auto serveStart = TickClock::now();
         struct ServeTimer {
             std::uint64_t& out;
-            std::chrono::steady_clock::time_point start;
+            TickClock::time_point start;
             ~ServeTimer() { out += elapsed(start); }
         } serveTimer{totals.knownSplit[1], serveStart};
         static const std::vector<ShaderRecompiler::DescriptorValue> none;
@@ -3842,7 +3843,7 @@ private:
             }
             dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
             if (isWritten && mirrorPart("writes")) {
-                const auto subMark = std::chrono::steady_clock::now();
+                const auto subMark = TickClock::now();
                 auto served = bytes;
                 const auto [noteAddress, noteBytes] = index < known.size() && index < infos.size() ? Resolve::KnownWriteSpan(infos[index], known[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
                 auto mapped = mirrorKnownWrite(address, bytes, serial, noteAddress, noteBytes);
@@ -3876,7 +3877,7 @@ private:
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
             auto& pageState = MemoryCore::Get().Pages();
             const bool checkQuiet = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes;
-            const auto quietMark = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto quietMark = serveTimers ? TickClock::now() : TickClock::time_point{};
             const bool quiet = checkQuiet ? pageState.QuietIn(address, bytes) : false;
             if (serveTimers && checkQuiet) totals.serveSub[1] += elapsed(quietMark);
             const bool cpuDirty = checkQuiet && !quiet;
@@ -3914,12 +3915,12 @@ private:
             const auto reach = std::max(bytes, KnownReadableBytes);
             bool gpuWritten = false;
             if (bytes <= KnownBufferLimitBytes) {
-                const auto gpuMark = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto gpuMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 gpuWritten = pageState.GpuWrittenIn(address, reach);
                 if (serveTimers) totals.serveSub[1] += elapsed(gpuMark);
             }
             if (preferOwned && bytes <= KnownBufferLimitBytes && !gpuWritten) {
-                const auto ownedMark = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto ownedMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped != 0u && ownedEntry.address == address && ownedEntry.bytes == bytes && ownedEntry.removals == currentRemovals && ownedEntry.frame == currentFrame) {
                     if (serveTimers) totals.serveSub[2] += elapsed(ownedMark);
@@ -3942,7 +3943,7 @@ private:
                 }
                 if (serveTimers) totals.serveSub[2] += elapsed(ownedMark);
             } else if (bytes <= KnownBufferLimitBytes && !gpuWritten) {
-                const auto ownedMark = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto ownedMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped != 0u && ownedEntry.address == address && ownedEntry.bytes == bytes && ownedEntry.removals == currentRemovals && ownedEntry.frame == currentFrame) {
                     if (serveTimers) totals.serveSub[2] += elapsed(ownedMark);
@@ -3966,7 +3967,7 @@ private:
                 if (serveTimers) totals.serveSub[2] += elapsed(ownedMark);
             }
             if (preferOwned && copyReadOnly()) continue;
-            const auto mappedMark = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto mappedMark = serveTimers ? TickClock::now() : TickClock::time_point{};
             std::uint64_t mapped = 0u;
             if (hasMemo && stage.knownBuffers[index].mapped != 0u && stage.knownBuffers[index].removals == currentRemovals) {
                 mapped = stage.knownBuffers[index].mapped;
@@ -4168,7 +4169,7 @@ private:
         if (listed == nullptr || directory == nullptr) return;
         const auto wanted = Downgrades::ProgramHash(stage.program.codeAddress);
         if (!Downgrades::ListedHash(listed, wanted)) return;
-        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(recordDumpRequest().seconds)) return;
+        if (TickClock::now() - dumpClock < std::chrono::seconds(recordDumpRequest().seconds)) return;
         static const std::uint32_t repeats = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") != nullptr ? std::getenv("APS5_RECODE_DUMP_KNOWN_REPEAT") : "1", nullptr, 10)), 1u);
         if (knownDumps[{wanted, index}] >= repeats || bytes == 0u || bytes > (std::uint64_t{1} << 20u)) return;
         if (!GuestMemory::Accessible(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(bytes), false)) return;
@@ -4379,10 +4380,10 @@ private:
     std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1) {
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
-        const auto copyStart = serveTimers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto copyStart = serveTimers ? TickClock::now() : TickClock::time_point{};
         struct CopyTimer {
             std::uint64_t& out;
-            std::chrono::steady_clock::time_point start;
+            TickClock::time_point start;
             bool active;
             ~CopyTimer() { if (active) out += elapsed(start); }
         } copyTimer{totals.knownSplit[2], copyStart, serveTimers};
@@ -4781,7 +4782,7 @@ private:
         feedback.pPipelineStageCreationFeedbacks = &stage;
         if (Downgrades::Active()) info.pNext = &feedback;
         VkResult created = VK_SUCCESS;
-        const auto lockStarted = std::chrono::steady_clock::now();
+        const auto lockStarted = TickClock::now();
         const auto cacheDir = job.owner != nullptr ? job.owner->ComputePipelineCacheDirectory() : std::filesystem::path{};
         if (!cacheDir.empty()) {
             std::uint64_t variantHash = 14695981039346656037ULL;
@@ -4876,7 +4877,7 @@ private:
             std::rotate(pipelineJobs.begin(), queued, std::next(queued));
             if (Downgrades::Active()) std::fprintf(stderr, "[recode-pipeline-priority] requested compute pipeline moved ahead of %lld queued builds\n", static_cast<long long>(ahead));
         }
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = TickClock::now();
         lock.unlock();
         ++framesWaiting;
         jobsReady.notify_all();
@@ -4952,7 +4953,7 @@ private:
     }
 
     void replayList(const Context& context, VulkanDevice& owner) {
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = TickClock::now();
         const auto files = PipelineList::Newest(pipelineListDirectory());
         std::uint32_t queued = 0;
         const char* stopped = "";
@@ -5064,7 +5065,7 @@ private:
                 runningBuilds.memoryBytes += BuildBudget::MemoryBytes(job->spirvBytes);
                 mostBuildsAtOnce = std::max(mostBuildsAtOnce, runningBuilds.builds);
             }
-            const auto started = std::chrono::steady_clock::now();
+            const auto started = TickClock::now();
             std::shared_ptr<ComputePipeline> made;
             std::string failure;
             try {
@@ -5111,14 +5112,14 @@ private:
             const char* value = std::getenv("APS5_RECODE_TRACE_SOURCES_AFTER");
             return value == nullptr ? 0ll : std::strtoll(value, nullptr, 10);
         }();
-        if (std::chrono::steady_clock::now() - processStart() < std::chrono::seconds(after)) return;
+        if (TickClock::now() - processStart() < std::chrono::seconds(after)) return;
         const auto program = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
         for (std::size_t index = 0; index < work.uses.size(); ++index) {
             const auto& use = work.uses[index];
             static std::atomic<std::uint32_t> lines{0};
             if (!use.write || !sourceTarget(use.address, use.size) || lines.fetch_add(1, std::memory_order_relaxed) >= 3000u) continue;
             const char* kind = index >= work.imageBegin ? "image" : index >= work.targetBegin && index < work.targetEnd ? "target" : "memory";
-            std::fprintf(stderr, "[recode-source-write] %lld s: program %016llx writes %s 0x%llx+0x%llx\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - processStart()).count()), static_cast<unsigned long long>(program), kind, static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size));
+            std::fprintf(stderr, "[recode-source-write] %lld s: program %016llx writes %s 0x%llx+0x%llx\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(TickClock::now() - processStart()).count()), static_cast<unsigned long long>(program), kind, static_cast<unsigned long long>(use.address), static_cast<unsigned long long>(use.size));
         }
     }
 
@@ -5192,7 +5193,7 @@ private:
         dumpImageReads(context, dispatch);
         writtenRecords.clear();
         stageStorageImages.clear();
-        auto dMark = std::chrono::steady_clock::now();
+        auto dMark = TickClock::now();
         consumeForUses(dispatch);
         writeBackForReaders(context, dispatch);
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
@@ -5200,7 +5201,7 @@ private:
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
         totals.dispatchSplit[0] += elapsed(dMark);
         if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
-        dMark = std::chrono::steady_clock::now();
+        dMark = TickClock::now();
         if (stageOverridesScratch.size() < 1u) stageOverridesScratch.resize(1u);
         stageOverridesScratch[0].tableMap.reset();
         stageOverridesScratch[0].hasWords = false;
@@ -5224,7 +5225,7 @@ private:
             ~ClearWrittenTextures() { written.clear(); }
         } clearWritten{written};
         const auto& stage = dispatch.stages.front();
-        auto hMark = std::chrono::steady_clock::now();
+        auto hMark = TickClock::now();
         if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
         totals.hotSplit[5] += elapsed(hMark);
         if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
@@ -5252,7 +5253,7 @@ private:
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
         }
-        auto hMark = std::chrono::steady_clock::now();
+        auto hMark = TickClock::now();
         for (const auto& deferred : stage.deferredImages) {
             std::uint32_t slot = 0;
             if ((deferred.request.flags & Heap::RequestFlag::Storage) == 0u) {
@@ -5280,7 +5281,7 @@ private:
             return false;
         }
         totals.hotSplit[6] += elapsed(hMark);
-        hMark = std::chrono::steady_clock::now();
+        hMark = TickClock::now();
         const Downgrades::ProgramScope programScope(stage.program.codeAddress);
         auto& refusedImage = lastRefusedImage();
         for (const auto* deferred : sampled) {
@@ -5305,7 +5306,7 @@ private:
     bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason) {
         const auto base = stage.tableMap;
         if (base == nullptr || base->deferred.empty()) return true;
-        auto tMark = std::chrono::steady_clock::now();
+        auto tMark = TickClock::now();
         const auto sharedStamp = Events::Shared().Serial();
         const auto imagesStamp = Events::Images().Serial();
         const auto depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
@@ -5381,7 +5382,7 @@ private:
                     }
                 }
             }
-        } else if (const auto now = std::chrono::steady_clock::now(); retirements != tableRetirements && (sweepsEveryChange || now - tableRetirementSweep >= TableRetirementSweepInterval)) {
+        } else if (const auto now = TickClock::now(); retirements != tableRetirements && (sweepsEveryChange || now - tableRetirementSweep >= TableRetirementSweepInterval)) {
             tableRetirements = retirements;
             tableRetirementSweep = now;
             for (auto& [lineage, held] : tableImages) {
@@ -5427,7 +5428,7 @@ private:
         else if (entry.retirements != retirements) releaseRetired(entry);
         tableReaper().Enqueue(std::move(retiredBatch));
         totals.tableSplit[0] += elapsed(tMark);
-        tMark = std::chrono::steady_clock::now();
+        tMark = TickClock::now();
         static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;
         const bool emptyEntry = entry.bound == nullptr && entry.elements.empty();
         const bool depthsMoved = entry.depths != depthGeneration;
@@ -5548,7 +5549,7 @@ private:
             return true;
         }
         totals.tableSplit[1] += elapsed(tMark);
-        tMark = std::chrono::steady_clock::now();
+        tMark = TickClock::now();
         auto& rebind = rebindScratch;
         rebind.clear();
         bool inPlaceRebase = false;
@@ -5731,7 +5732,7 @@ private:
             const auto prevMemory = entry.memory[position];
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
                 if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
-                const auto storageMark = std::chrono::steady_clock::now();
+                const auto storageMark = TickClock::now();
                 auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
                 totals.rebindSub[3] += elapsed(storageMark);
                 if (record == nullptr && tableStoresReported(*base)) {
@@ -5759,7 +5760,7 @@ private:
                 entry.records[position] = std::move(record);
                 continue;
             }
-            const auto slotMark = std::chrono::steady_clock::now();
+            const auto slotMark = TickClock::now();
             const auto hitsBefore = totals.sampledMemoHits;
             retireOwnerBlockAt(position);
             std::uint64_t keptAddress = 0;
@@ -5797,7 +5798,7 @@ private:
         }
         if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
         totals.tableSplit[2] += elapsed(tMark);
-        tMark = std::chrono::steady_clock::now();
+        tMark = TickClock::now();
         if (fresh || (rebased && !inPlaceRebase)) {
             entry.depthPositions.clear();
             const auto depthCount = std::min(entry.records.size(), entry.owners.size());
@@ -5942,7 +5943,7 @@ private:
 
     void censusRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, bool read = false) {
         const auto& census = nanCensus();
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = TickClock::now();
         if (!censusSizes().empty() && std::ranges::find(censusSizes(), std::pair<std::uint32_t, std::uint32_t>{record->key.width, record->key.height}) == censusSizes().end()) return;
         if (now - censusClock < std::chrono::seconds(census.seconds) || censusDraws >= census.draws) return;
         if (!read && !censusWriters().empty() && !Downgrades::ListedHash(censusWriters(), program)) return;
@@ -6111,7 +6112,7 @@ private:
         const auto& capture = frameCapture();
         if (capture.ops == 0u || captureOp >= capture.ops || captureBytes >= capture.bytes) return false;
         if (!captureArmed && !capture.from.empty()) return false;
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = TickClock::now();
         if (now - censusClock < std::chrono::seconds(capture.seconds)) return false;
         if (captureManifest == nullptr) {
             captureStart = now;
@@ -6257,13 +6258,13 @@ private:
         captureDrawDepth.reset();
         const auto events = takeCaptureEvents();
         const auto& capture = frameCapture();
-        if (!captureArmed && !capture.from.empty() && std::chrono::steady_clock::now() - censusClock >= std::chrono::seconds(capture.seconds) && Downgrades::ListedHash(capture.from, program)) {
+        if (!captureArmed && !capture.from.empty() && TickClock::now() - censusClock >= std::chrono::seconds(capture.seconds) && Downgrades::ListedHash(capture.from, program)) {
             captureArmed = true;
             return;
         }
         if (!capturing()) return;
         captureDepthRun(context, recorder, depth);
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - captureStart).count();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(TickClock::now() - captureStart).count();
         for (const auto& event : events) std::fprintf(captureManifest, "loop before op %u %s\n", captureOp, event.c_str());
         std::fprintf(captureManifest, "op %u %s program %016llx stages %zu queue %u submission %llu at %.3f ms groups %ux%ux%u depth 0x%llx uses %zu:", captureOp, kind, static_cast<unsigned long long>(program), draw.stages.size(), static_cast<unsigned>(draw.operation.queue), static_cast<unsigned long long>(draw.operation.submission), static_cast<double>(elapsed) / 1000.0, groups[0], groups[1], groups[2], depth != nullptr ? static_cast<unsigned long long>(depth->Key().address) : 0ull, draw.uses.size());
         for (std::size_t index = 0; index < draw.uses.size() && index < 48u; ++index) std::fprintf(captureManifest, " %s0x%llx+0x%llx", draw.uses[index].write ? "w" : "r", static_cast<unsigned long long>(draw.uses[index].address), static_cast<unsigned long long>(draw.uses[index].size));
@@ -6326,7 +6327,7 @@ private:
         const auto& request = recordDumpRequest();
         static const bool single = std::getenv("APS5_RECODE_DUMP_SINGLE") != nullptr;
         if (record->key.width < request.width || (record->key.mips <= 1u && !single) || (request.trace && record->key.width != request.width)) return;
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = TickClock::now();
         if (now - dumpClock < std::chrono::seconds(request.seconds)) return;
         std::string prefix;
         if (request.trace) {
@@ -6387,7 +6388,7 @@ private:
 
     void censusDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, std::uint64_t program) {
         const auto& census = nanCensus();
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = TickClock::now();
         if (now - censusClock < std::chrono::seconds(census.seconds) || censusDraws >= census.draws || !Downgrades::ListedHash(censusWriters(), program)) return;
         const auto& key = record->Key();
         const auto sequence = censusDraws++;
@@ -6428,7 +6429,7 @@ private:
         }();
         const auto& request = recordDumpRequest();
         if (wanted == 0 || program != wanted || request.directory.empty() || !record->Initialized()) return;
-        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
+        if (TickClock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
         if (depthDumps >= 6u || depthSeen++ % std::max<std::uint32_t>(request.every, 1u) != 0u) return;
         const auto& key = record->Key();
         const auto commands = recorder.Commands();
@@ -6463,7 +6464,7 @@ private:
             return value == nullptr ? 0u : static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
         }();
         if (wanted == 0 || program != wanted || request.directory.empty() || record->key.width < minimumWidth) return;
-        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
+        if (TickClock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
         static const std::size_t maximumDumps = [] {
             const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_MAX");
             return value == nullptr ? std::size_t{16} : static_cast<std::size_t>(std::strtoul(value, nullptr, 10));
@@ -6544,7 +6545,7 @@ private:
         const auto& request = recordDumpRequest();
         const auto& descriptor = resident->Descriptor();
         if (!request.trace || descriptor.width != request.width || descriptor.mipCount <= 1u || level >= descriptor.mipCount) return;
-        if (std::chrono::steady_clock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
+        if (TickClock::now() - dumpClock < std::chrono::seconds(request.seconds)) return;
         if (traceAddress == 0u) traceAddress = descriptor.baseAddress;
         if (descriptor.baseAddress != traceAddress || traceDumps >= 40u) return;
         if (!request.program.empty()) {
@@ -6677,7 +6678,7 @@ private:
             return false;
         }
         if (!attach(context, reason) || !dispatchPrecheck(dispatch, reason)) return false;
-        auto dMark = std::chrono::steady_clock::now();
+        auto dMark = TickClock::now();
         const bool indirect = dispatch.operation.dispatch.indirect;
         for (std::uint32_t axis = 0; axis < 3 && !indirect; ++axis) {
             if (groups[axis] > context.limits.maxComputeWorkGroupCount[axis]) {
@@ -6753,7 +6754,7 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;
         StaticSetEntry* staticSlot = nullptr;
         StaticSetEntry staticKey;
-        const auto setsStart = std::chrono::steady_clock::now();
+        const auto setsStart = TickClock::now();
         const bool reusedSet = tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, set, staticSlot, staticKey);
         if (!reusedSet) set = staticSlot != nullptr ? allocateStaticSet(context, main) : allocateSet(context, main, serial, completed);
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
@@ -6789,44 +6790,44 @@ private:
         VkBuffer argumentBuffer = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         VkDeviceAddress argumentDevice = 0u;
-        const auto argsStart = std::chrono::steady_clock::now();
+        const auto argsStart = TickClock::now();
         const bool argsOk = !indirect || placeDispatchArguments(context, *recorder, dispatch.operation.dispatch.indirectAddress, serial, completed, argumentBuffer, argumentOffset, argumentDevice, reason);
         totals.knownSplit[3] += elapsed(argsStart);
         if (!argsOk) {
             return false;
         }
         totals.dispatchSplit[2] += elapsed(dMark);
-        dMark = std::chrono::steady_clock::now();
+        dMark = TickClock::now();
 
         markHangPhase(context, *recorder, 1u);
         if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
         if (recorder->HasQueuedStores()) recorder->FlushStores();
         markHangPhase(context, *recorder, 2u);
         if (pageTableHandle != VK_NULL_HANDLE && !dispatch.decodeReads.empty()) {
-            auto hMark = std::chrono::steady_clock::now();
+            auto hMark = TickClock::now();
             if (servesFaultPages()) {
                 if (const auto pages = ResidencyService::Get().UnmappedPagesIn(dispatch.decodeReads); !pages.empty()) RouteMemory::ServeFaultPages(pages);
             }
             totals.hotSplit[0] += elapsed(hMark);
-            hMark = std::chrono::steady_clock::now();
+            hMark = TickClock::now();
             static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
             MemoryCore::Get().Pages().DirtyRangesIn(dispatch.decodeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
             totals.hotSplit[1] += elapsed(hMark);
             if (!dirtyDecodeReadsScratch.empty()) {
-                hMark = std::chrono::steady_clock::now();
+                hMark = TickClock::now();
                 consumeDirtyReads(dirtyDecodeReadsScratch);
                 totals.hotSplit[2] += elapsed(hMark);
             }
         }
         if (RouteMemory::UploadsPending()) {
-            const auto hMark = std::chrono::steady_clock::now();
+            const auto hMark = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
             if (RouteMemory::RecordUploads(recorder->Commands(), kept) != 0u) totals.residencyLands++;
             for (auto& object : kept) recorder->Keep(std::move(object));
             totals.hotSplit[3] += elapsed(hMark);
         }
         totals.dispatchSplit[3] += elapsed(dMark);
-        dMark = std::chrono::steady_clock::now();
+        dMark = TickClock::now();
         const bool runs = overlapsDispatches();
         bool joined = false;
         if (runs) {
@@ -6902,7 +6903,7 @@ private:
         }
         if (probed) probeOutputs(context, *recorder, commands, dispatch, stage.program.codeAddress);
         totals.dispatchSplit[4] += elapsed(dMark);
-        dMark = std::chrono::steady_clock::now();
+        dMark = TickClock::now();
 
         recorder->Keep(pipeline);
         if (workgroupSlice != nullptr) recorder->Keep(workgroupSlice);
@@ -7366,16 +7367,16 @@ private:
         writtenRecords.clear();
         stageStorageImages.clear();
         consumeForUses(draw);
-        auto preMark = std::chrono::steady_clock::now();
+        auto preMark = TickClock::now();
         writeBackForReaders(context, draw);
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
         totals.preSplit[0] += elapsed(preMark);
-        preMark = std::chrono::steady_clock::now();
+        preMark = TickClock::now();
         handOverForWriters(context, draw);
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
         totals.preSplit[1] += elapsed(preMark);
         if (std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.deferredImages.empty() && !tableImagesDeferred(stage); })) return recordWithSlots(context, draw, draw.stages, parameters, reason);
-        preMark = std::chrono::steady_clock::now();
+        preMark = TickClock::now();
         if (stageOverridesScratch.size() < draw.stages.size()) stageOverridesScratch.resize(draw.stages.size());
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
             stageOverridesScratch[index].tableMap.reset();
@@ -7498,7 +7499,7 @@ private:
             }
             std::fprintf(stderr, "[recode-layered] program %016llx render layers %u layer exports 0x%x depth %d:%s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)), state.renderLayers, state.layerExports, state.depth ? 1 : 0, targets.c_str());
         }
-        auto phase = std::chrono::steady_clock::now();
+        auto phase = TickClock::now();
         drawingDepth = state.depth ? state.depth->address : 0u;
         drainSurfaces(context, *recorder);
         drawingDepth = 0u;
@@ -7506,9 +7507,9 @@ private:
         auto& shaders = shadersScratch;
         shaders.clear();
         for (const auto& stage : stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
-        auto splitMark = std::chrono::steady_clock::now();
+        auto splitMark = TickClock::now();
         const auto split = [&](std::size_t index) {
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = TickClock::now();
             totals.recordSplit[index] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - splitMark).count());
             splitMark = now;
         };
@@ -7588,7 +7589,7 @@ private:
                 targetRecords.clear();
             }
         } clearDrawOwners{owners, residents, targetRecords};
-        phase = std::chrono::steady_clock::now();
+        phase = TickClock::now();
         recordingProgram = stages.empty() ? 0u : stages.back().program.codeAddress;
         traceQueue("draw", recordingProgram, static_cast<std::uint32_t>(draw.operation.queue), draw.operation.submission);
         const bool memoUsable = std::exchange(targetMemo.valid, false) && !recordsTargets();
@@ -7648,7 +7649,7 @@ private:
                 return false;
             }
             totals.targetColorNanoseconds += elapsed(phase);
-            const auto depthStarted = std::chrono::steady_clock::now();
+            const auto depthStarted = TickClock::now();
             if (state.depth && Images::DepthRecordsOn()) {
                 std::string why;
                 depthRecord = Images::Depths().Find(context, *state.depth, why);
@@ -7670,7 +7671,7 @@ private:
         }
         if (depthRecord != nullptr && nanCensus().draws != 0u && !censusWriters().empty()) censusDepth(context, *recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
         if (!targetRecords.empty() || depthRecord != nullptr) {
-            const auto drainStarted = std::chrono::steady_clock::now();
+            const auto drainStarted = TickClock::now();
             drawingDepth = state.depth ? state.depth->address : 0u;
             drainSurfaces(context, *recorder);
             drawingDepth = 0u;
@@ -7686,7 +7687,7 @@ private:
         sets.fragmentKey = fragmentKey;
         sets.heap = heap->Layout();
         totals.targetNanoseconds += elapsed(phase);
-        phase = std::chrono::steady_clock::now();
+        phase = TickClock::now();
         auto pipeline = Graphics::CachedPipeline(context, state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL);
         const auto pipelineSpent = elapsed(phase);
         totals.graphicsPipelineNanoseconds += pipelineSpent;
@@ -8072,30 +8073,30 @@ private:
         split(4);
 
         markHangPhase(context, *recorder, 1u);
-        const auto storesStarted = std::chrono::steady_clock::now();
+        const auto storesStarted = TickClock::now();
         if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
         if (recorder->HasQueuedStores()) recorder->FlushStores();
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
-        const auto readsStarted = std::chrono::steady_clock::now();
+        const auto readsStarted = TickClock::now();
         if (pageTableHandle != VK_NULL_HANDLE && !draw.decodeReads.empty()) {
-            auto hMark = std::chrono::steady_clock::now();
+            auto hMark = TickClock::now();
             if (servesFaultPages()) {
                 if (const auto pages = ResidencyService::Get().UnmappedPagesIn(draw.decodeReads); !pages.empty()) RouteMemory::ServeFaultPages(pages);
             }
             totals.hotSplit[0] += elapsed(hMark);
-            hMark = std::chrono::steady_clock::now();
+            hMark = TickClock::now();
             static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
             MemoryCore::Get().Pages().DirtyRangesIn(draw.decodeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
             totals.hotSplit[1] += elapsed(hMark);
             if (!dirtyDecodeReadsScratch.empty()) {
-                hMark = std::chrono::steady_clock::now();
+                hMark = TickClock::now();
                 consumeDirtyReads(dirtyDecodeReadsScratch);
                 totals.hotSplit[2] += elapsed(hMark);
             }
         }
         if (RouteMemory::UploadsPending()) {
-            phase = std::chrono::steady_clock::now();
+            phase = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
             const auto uploadCommands = recorder->Commands();
             const auto uploadTiming = recorder->BeginGpuTiming(UploadTimingKey);
@@ -8108,7 +8109,7 @@ private:
             StageCosts::Note(StageCosts::Stage::HostCopy, uploadSpent);
         }
         totals.decodeReadNanoseconds += elapsed(readsStarted);
-        const auto comparesStarted = std::chrono::steady_clock::now();
+        const auto comparesStarted = TickClock::now();
         flushCompares(context, *recorder);
         totals.compareFlushNanoseconds += elapsed(comparesStarted);
         if (const auto watched = std::ranges::find_if(stages, [](const Resolve::ResolvedStage& stage) { return watchesReadsOf(stage.program.codeAddress); }); watched != stages.end()) {
@@ -8547,11 +8548,11 @@ private:
     }
 
     std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false) {
-        auto ownedMark = std::chrono::steady_clock::now();
+        auto ownedMark = TickClock::now();
         const auto overlapping = table.Overlapping(key.address, key.bytes);
         totals.ownedSplit[0] += elapsed(ownedMark);
         totals.ownedCounts[0] += overlapping.size();
-        ownedMark = std::chrono::steady_clock::now();
+        ownedMark = TickClock::now();
         const auto noteOwned = [&](std::size_t part) {
             totals.ownedSplit[part] += elapsed(ownedMark);
             totals.ownedCounts[part]++;
@@ -8909,7 +8910,7 @@ private:
                 storageMemos.erase(memoKey);
             }
         }
-        auto missMark = std::chrono::steady_clock::now();
+        auto missMark = TickClock::now();
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
         if (!key.has_value()) {
@@ -8930,10 +8931,10 @@ private:
         bool replaced = false;
         askOrigin = "storage";
         totals.storageSplit[0] += elapsed(missMark);
-        missMark = std::chrono::steady_clock::now();
+        missMark = TickClock::now();
         auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
         totals.storageSplit[1] += elapsed(missMark);
-        missMark = std::chrono::steady_clock::now();
+        missMark = TickClock::now();
         bool created = false;
         if (record == nullptr && why.empty()) {
             layer = 0;
@@ -8954,10 +8955,10 @@ private:
         if (created && (request.flags & Heap::RequestFlag::Written) != 0u && metadataClears != nullptr) metadataClears->Forget(surface.address);
         const std::weak_ptr<Images::Surface> asked = record;
         totals.storageSplit[2] += elapsed(missMark);
-        missMark = std::chrono::steady_clock::now();
+        missMark = TickClock::now();
         if (record != nullptr) record = Resolve::BindRecordSlot(request, std::move(record), slot, layer);
         totals.storageSplit[3] += elapsed(missMark);
-        missMark = std::chrono::steady_clock::now();
+        missMark = TickClock::now();
         if (record == nullptr) {
             noteRefusedImage("storage: " + (why.empty() ? std::string("no view") : why));
             return nullptr;
@@ -9811,7 +9812,7 @@ private:
     std::string handOverAsk;
     const Images::SurfaceKey* askKey = nullptr;
     std::unordered_map<const Images::Surface*, std::vector<std::pair<std::uint64_t, std::size_t>>> recordTables;
-    std::chrono::steady_clock::time_point tableRetirementSweep{};
+    TickClock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;
     std::shared_ptr<Graphics::Buffer> inputCompares;
@@ -9828,7 +9829,7 @@ private:
     std::uint64_t nextTableImagesId = std::uint64_t{1} << 62u;
     std::set<std::string> seen;
     std::uint32_t depthSampledLines = 0;
-    std::chrono::steady_clock::time_point dumpClock = processStart();
+    TickClock::time_point dumpClock = processStart();
     std::set<std::uint64_t> dumpedRecords;
     std::set<std::uint64_t> sampledDumps;
     std::uint32_t depthDumps = 0;
@@ -9836,12 +9837,12 @@ private:
     std::uint64_t traceAddress = 0;
     std::uint32_t traceDumps = 0;
     std::uint32_t traceSeen = 0;
-    std::chrono::steady_clock::time_point censusClock = std::chrono::steady_clock::now();
+    TickClock::time_point censusClock = TickClock::now();
     std::uint32_t censusDraws = 0;
     std::uint32_t captureOp = 0;
     std::uint64_t captureBytes = 0;
     std::FILE* captureManifest = nullptr;
-    std::chrono::steady_clock::time_point captureStart{};
+    TickClock::time_point captureStart{};
     std::unordered_map<const Images::Surface*, std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::string>> capturedRecords;
     struct CaptureRun {
         std::shared_ptr<Images::Surface> record;
@@ -9930,7 +9931,7 @@ bool LandingsPending() {
 namespace {
 
 void runLanding(const std::function<void()>& landing) {
-    const auto started = std::chrono::steady_clock::now();
+    const auto started = TickClock::now();
     try {
         landing();
     } catch (const std::exception& error) {
@@ -9955,7 +9956,7 @@ struct HostCopies {
     std::uint64_t landings = 0;
     std::uint64_t busyNanoseconds = 0;
     std::size_t deepest = 0;
-    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+    TickClock::time_point reported = TickClock::now();
 };
 
 HostCopies& hostCopies() {
@@ -10006,9 +10007,9 @@ void hostCopyLoop() {
         if (copies.queue.empty()) {
             copies.running = true;
             lock.unlock();
-            const auto started = std::chrono::steady_clock::now();
+            const auto started = TickClock::now();
             drainInFlight(true, false);
-            const auto finished = std::chrono::steady_clock::now();
+            const auto finished = TickClock::now();
             const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
             StageCosts::Note(StageCosts::Stage::HostCopy, spent);
             lock.lock();
@@ -10021,7 +10022,7 @@ void hostCopyLoop() {
         copies.running = true;
         copies.deepest = std::max(copies.deepest, batch.size());
         lock.unlock();
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = TickClock::now();
         const auto count = batch.size();
         std::size_t retiredNow = 0;
         drainInFlight(false, false);
@@ -10102,7 +10103,7 @@ void hostCopyLoop() {
         }
         batch.clear();
         drainInFlight(false, false);
-        const auto finished = std::chrono::steady_clock::now();
+        const auto finished = TickClock::now();
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
         StageCosts::Note(StageCosts::Stage::HostCopy, spent);
         if (retiredNow != 0u) batchLandings().pending.fetch_sub(retiredNow, std::memory_order_acq_rel);
@@ -10394,7 +10395,7 @@ int StoreToMirror(const Context& context, Graphics::Recorder& recorder, std::uin
     }
     Events::NoteRanges(written, 0, "packet stores");
     recorder.NoteLabel(address, bytes, stamp, queue);
-    LandAfterBatch(recorder, [address, sequence, recorded = std::chrono::steady_clock::now(), stored = std::vector<std::byte>(bytes.begin(), bytes.end())] {
+    LandAfterBatch(recorder, [address, sequence, recorded = TickClock::now(), stored = std::vector<std::byte>(bytes.begin(), bytes.end())] {
         auto& core = MemoryCore::Get();
         core.LandGpuWrite(address, stored);
         core.ReleaseLandedWrite(address, stored.size(), sequence);
@@ -10903,7 +10904,7 @@ bool RecordDispatchPipelinePending(const Context& context, VulkanDevice& owner, 
 }
 
 bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
-    const auto started = std::chrono::steady_clock::now();
+    const auto started = TickClock::now();
     const auto costStarted = Downgrades::CostStart();
     const bool recorded = shared().RecordDispatch(context, dispatch, groups, reason);
     if (costStarted != 0 && !dispatch.stages.empty()) Downgrades::NoteCost(dispatch.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted);
