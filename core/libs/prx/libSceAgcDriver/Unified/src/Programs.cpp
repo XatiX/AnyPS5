@@ -1661,4 +1661,67 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
     return false;
 }
 
+
+std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right) {
+    if (left.stages.size() != right.stages.size()) return "stage count";
+    std::string out;
+    const auto add = [&](std::size_t stage, const char* what) {
+        out += "stage ";
+        out += std::to_string(stage);
+        out += ' ';
+        out += what;
+        out += "; ";
+    };
+    for (std::size_t index = 0; index < left.stages.size(); ++index) {
+        const auto& a = left.stages[index];
+        const auto& b = right.stages[index];
+        if (a.codeAddress != b.codeAddress) {
+            add(index, "code");
+            continue;
+        }
+        if ((a.capture == nullptr) != (b.capture == nullptr)) {
+            add(index, "capture presence");
+        } else if (a.capture != nullptr && a.capture != b.capture) {
+            const auto partsA = missParts(a.capture->snapshot);
+            const auto partsB = missParts(b.capture->snapshot);
+            for (std::size_t part = 0; part < partsA.size(); ++part) {
+                if (partsA[part] != partsB[part]) add(index, MissPartNames[part]);
+            }
+            if (a.capture->snapshot.userData != b.capture->snapshot.userData) add(index, "captured user data");
+        }
+        if (a.words.pushConstants != b.words.pushConstants) add(index, "push constants");
+        if (a.words.bindings.size() != b.words.bindings.size()) {
+            add(index, "binding count");
+        } else {
+            for (std::size_t binding = 0; binding < a.words.bindings.size(); ++binding) {
+                const auto& [positionA, wordsA] = a.words.bindings[binding];
+                const auto& [positionB, wordsB] = b.words.bindings[binding];
+                if (positionA != positionB || wordsA.size() != wordsB.size()) {
+                    add(index, "binding shape");
+                    break;
+                }
+                for (std::size_t word = 0; word < wordsA.size(); ++word) {
+                    if (wordsA[word] == wordsB[word]) continue;
+                    char text[96];
+                    std::snprintf(text, sizeof(text), "binding %u word %zu 0x%08x/0x%08x", positionA, word, wordsA[word], wordsB[word]);
+                    add(index, text);
+                    break;
+                }
+            }
+        }
+        if (a.result != nullptr && b.result != nullptr && a.result != b.result && !(a.result->spirv.ContentHash() == b.result->spirv.ContentHash())) add(index, "module");
+    }
+    if (left.decodeReads != right.decodeReads) {
+        std::size_t first = 0;
+        while (first < left.decodeReads.size() && first < right.decodeReads.size() && left.decodeReads[first] == right.decodeReads[first]) ++first;
+        char text[224];
+        const auto at = [](const std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::size_t index) { return index < reads.size() ? reads[index] : std::pair<std::uint64_t, std::uint64_t>{0u, 0u}; };
+        const auto a = at(left.decodeReads, first);
+        const auto b = at(right.decodeReads, first);
+        std::snprintf(text, sizeof(text), "decode reads %zu/%zu, first differing #%zu 0x%llx+0x%llx/0x%llx+0x%llx; ", left.decodeReads.size(), right.decodeReads.size(), first, static_cast<unsigned long long>(a.first), static_cast<unsigned long long>(a.second), static_cast<unsigned long long>(b.first), static_cast<unsigned long long>(b.second));
+        out += text;
+    }
+    return out;
+}
+
 }

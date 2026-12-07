@@ -550,6 +550,25 @@ bool parallelResolveEnabled() {
     return on;
 }
 
+bool poolsDispatches() {
+    static const bool on = std::getenv("APS5_RECODE_POOL_DISPATCHES") != nullptr;
+    return on;
+}
+
+std::size_t poolWorkers() {
+    static const std::size_t workers = [] {
+        const char* value = std::getenv("APS5_RECODE_POOL_WORKERS");
+        const auto parsed = value == nullptr || *value == '\0' ? 4ull : std::strtoull(value, nullptr, 10);
+        return static_cast<std::size_t>(std::clamp<unsigned long long>(parsed, 1ull, 16ull));
+    }();
+    return workers;
+}
+
+bool checksParallelBuilds() {
+    static const bool on = std::getenv("APS5_RECODE_PARALLEL_CHECK") != nullptr;
+    return on;
+}
+
 bool tracksQueueLoad() {
     static const bool on = std::getenv("APS5_RECODE_RESOLVE_QUEUES") != nullptr;
     return on;
@@ -719,6 +738,9 @@ struct BuiltDrawJob {
     bool fixedSlots = false;
     TemplateTable* templates = nullptr;
     bool verify = false;
+    bool dispatch = false;
+    ShaderRecompiler::SpirvTarget wave32;
+    ShaderRecompiler::SpirvTarget wave64;
     ProgramSet programs;
     std::string reason;
     bool built = false;
@@ -730,13 +752,12 @@ struct BuiltDrawJob {
 
 class ProgramBuilderPool {
 public:
-    static constexpr std::size_t Workers = 4;
 
     void Submit(std::shared_ptr<BuiltDrawJob> job) {
         std::lock_guard lock(mutex);
         if (!started) {
             started = true;
-            for (std::size_t i = 0; i < Workers; ++i) std::thread([this] { worker(); }).detach();
+            for (std::size_t i = 0; i < poolWorkers(); ++i) std::thread([this] { worker(); }).detach();
         }
         queue.push_back(std::move(job));
         cv.notify_one();
@@ -755,8 +776,14 @@ private:
             const auto startedAt = std::chrono::steady_clock::now();
             resolvingQueue = job->operation.queue;
             try {
-                const ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
-                job->built = BuildPrograms(inputs, job->operation.draw, job->programs, job->reason);
+                ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
+                if (job->dispatch) {
+                    inputs.computeWave32 = &job->wave32;
+                    inputs.computeWave64 = &job->wave64;
+                    job->built = BuildComputeProgram(inputs, job->operation.dispatch, job->programs, job->reason);
+                } else {
+                    job->built = BuildPrograms(inputs, job->operation.draw, job->programs, job->reason);
+                }
             } catch (const std::exception& error) {
                 job->built = false;
                 job->reason = error.what();
@@ -887,6 +914,34 @@ public:
         if (operation.kind == OpKind::Flip) noteRepeatFrame();
         if (IsDispatch(operation.kind)) {
             if (!routesQueue(operation.queue)) return;
+            if (poolsDispatches() && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
+                if (hasPendingWriters(operation.queue)) {
+                    drainQueue(operation.queue);
+                    waitCapturedWriters(operation.queue);
+                }
+                awaitOwnRecord(operation.queue);
+                auto job = std::make_shared<BuiltDrawJob>();
+                job->operation = operation;
+                job->queueState = state.Live();
+                job->submission = state.CurrentSubmission();
+                job->item = loopItem(operation, nullptr, state);
+                job->context = context.get();
+                job->target = target;
+                job->fixedSlots = fixedSlots;
+                job->templates = &templates;
+                job->verify = verifyTemplates();
+                job->dispatch = true;
+                job->wave32 = computeWave32;
+                job->wave64 = computeWave64;
+                {
+                    std::lock_guard pendingLock(pendingMutex);
+                    pendingBuilds[operation.queue].push_back(job);
+                }
+                builderPool.Submit(job);
+                drainQueue(operation.queue, 8u, false);
+                drainQueue(operation.queue, 0u, true);
+                return;
+            }
             drainQueue(operation.queue);
             std::shared_ptr<const ResolvedDraw> dispatch;
             std::shared_ptr<VulkanDevice> device;
@@ -1130,6 +1185,94 @@ private:
     std::uint64_t storageRecordRefusals = 0;
     std::map<std::string, std::uint64_t> recordRefusalReasons;
 
+    std::uint64_t parallelChecks = 0;
+    std::uint64_t parallelMismatches = 0;
+    std::uint64_t parallelMismatchesReported = 0;
+    std::map<std::string, std::uint64_t> parallelMismatchKinds;
+    std::chrono::steady_clock::time_point parallelReported = std::chrono::steady_clock::now();
+
+    void checkBuiltDraw(BuiltDrawJob& job) {
+        ProgramSet serial;
+        std::string reason;
+        const ProgramInputs inputs{job.queueState, *job.submission->shaders, *job.context, job.target, job.fixedSlots, job.templates, job.verify};
+        bool built = false;
+        try {
+            if (job.dispatch) {
+                ProgramInputs computeInputs = inputs;
+                computeInputs.computeWave32 = &job.wave32;
+                computeInputs.computeWave64 = &job.wave64;
+                built = BuildComputeProgram(computeInputs, job.operation.dispatch, serial, reason);
+            } else {
+                built = BuildPrograms(inputs, job.operation.draw, serial, reason);
+            }
+        } catch (const std::exception& error) {
+            built = false;
+            reason = error.what();
+        }
+        parallelChecks++;
+        std::string difference;
+        if (built != job.built) difference = built ? "only the serial build succeeded" : "only the pool's build succeeded";
+        else if (built) difference = ProgramSetDifference(job.programs, serial);
+        if (!difference.empty()) {
+            parallelMismatches++;
+            const auto program = job.programs.stages.empty() ? (serial.stages.empty() ? 0u : serial.stages.back().codeAddress) : job.programs.stages.back().codeAddress;
+            auto kind = difference;
+            if (const auto word = kind.find(" word "); word != std::string::npos) kind = kind.substr(0, word);
+            if (const auto reads = kind.find("decode reads "); reads != std::string::npos) kind = kind.substr(0, reads + 12u);
+            parallelMismatchKinds[kind.substr(0, 120)]++;
+            if (parallelMismatchesReported < 60u) {
+                parallelMismatchesReported++;
+                std::fprintf(stderr, "[recode-parallel-check] queue 0x%x submission %llu offset %u program %016llx: %s\n", job.operation.queue, static_cast<unsigned long long>(job.operation.submission), job.operation.packetOffset, static_cast<unsigned long long>(Downgrades::ProgramHash(program)), difference.c_str());
+            }
+        }
+        job.programs = std::move(serial);
+        job.built = built;
+        job.reason = std::move(reason);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - parallelReported < std::chrono::seconds(10)) return;
+        parallelReported = now;
+        std::string kinds;
+        for (const auto& [name, count] : parallelMismatchKinds) kinds += " [" + name + "] " + std::to_string(count) + ";";
+        std::fprintf(stderr, "[recode-parallel-check] %llu pool builds rebuilt serially, %llu differed:%s\n", static_cast<unsigned long long>(parallelChecks), static_cast<unsigned long long>(parallelMismatches), kinds.c_str());
+    }
+
+    std::shared_ptr<const ResolvedDraw> finishBuiltDispatch(BuiltDrawJob& job) {
+        dispatchTotals.draws++;
+        if (refill == nullptr) {
+            dispatchTotals.noDevice++;
+            noteRefusal("no device");
+            return nullptr;
+        }
+        for (std::size_t phase = 0; phase < PhaseCount; ++phase) dispatchTotals.phases[phase] += job.programs.nanoseconds[phase];
+        dispatchTotals.programNanoseconds += job.buildNanoseconds;
+        if (!job.built) {
+            refuse(dispatchTotals, job.reason);
+            return nullptr;
+        }
+        const auto slotsStarted = std::chrono::steady_clock::now();
+        ResolvedDraw dispatch{job.operation, {}, {}, true};
+        const auto& facts = job.operation.dispatch;
+        if (facts.indirect) {
+            dispatchTotals.indirect++;
+            if (facts.indirectAddress != 0u) dispatch.uses.push_back({facts.indirectAddress, 3u * sizeof(std::uint32_t), false});
+            else dispatch.complete = false;
+        }
+        dispatch.decodeReads = job.programs.decodeReads;
+        for (const auto& [address, size] : dispatch.decodeReads) {
+            if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
+        }
+        const auto beforeTargets = dispatch.uses.size();
+        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.programs, beforeTargets, slotsStarted);
+        if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
+            resolved->readHashes.clear();
+            for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
+                const auto& use = resolved->uses[index];
+                resolved->readHashes.push_back(use.write || index >= resolved->imageBegin || use.size > (1ull << 20u) ? 0u : HashGuestRange(use.address, use.size));
+            }
+        }
+        return resolved;
+    }
+
     std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job) {
         totals.draws++;
         if (refill == nullptr) {
@@ -1196,11 +1339,18 @@ private:
             }
             StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 1u);
             std::shared_ptr<const ResolvedDraw> draw;
+            std::shared_ptr<VulkanDevice> device;
+            const Graphics::Context* bound = nullptr;
+            if (checksParallelBuilds()) waitCapturedWriters(queue);
             {
                 std::lock_guard lock(mutex);
-                draw = finishBuiltDraw(*job);
+                if (checksParallelBuilds()) checkBuiltDraw(*job);
+                draw = job->dispatch ? finishBuiltDispatch(*job) : finishBuiltDraw(*job);
+                device = attached;
+                bound = context.get();
             }
             noteWriters(job->operation, draw.get());
+            if (job->dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
             job->item.resolved = std::move(draw);
             Loop::QueueFor(queue).Push(std::move(job->item));
             notePushed(job->operation);

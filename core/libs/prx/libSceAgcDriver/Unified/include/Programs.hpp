@@ -64,6 +64,7 @@ struct ProgramSet {
 [[nodiscard]] bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decode, std::string& reason);
 [[nodiscard]] bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramSet& out, std::string& reason);
 [[nodiscard]] bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts, ProgramSet& out, std::string& reason);
+[[nodiscard]] std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right);
 
 }
 
