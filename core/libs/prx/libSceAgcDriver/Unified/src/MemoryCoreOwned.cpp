@@ -399,17 +399,32 @@ void MemoryCore::noteHot(std::uint64_t page) {
     *std::ranges::min_element(hot, {}, &Hot::life) = {page, HotLifetime};
 }
 
+namespace {
+
+std::uint64_t ownedReadAround() {
+    static const std::uint64_t pages = std::getenv("APS5_RECODE_NO_OWNED_READ_AROUND") != nullptr ? MemoryCore::ReadAheadPages : MemoryCore::ReadAroundPages;
+    return pages;
+}
+
+}
+
 bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
     auto* current = host.load(std::memory_order_acquire);
     const char* why = current == nullptr ? "no mirror host" : "a newer write was pending after every attempt";
     for (int attempt = 0; current != nullptr && attempt < ResolveAttempts; ++attempt) {
         std::uint64_t count = 0;
         std::uint64_t serial = 0;
+        std::uint64_t first = page;
         {
             std::lock_guard lock(mutex);
             if (pages.StateOf(page) != PageState::GpuOwned) return true;
+            const auto limit = ownedReadAround();
             count = 1;
-            while (count < ReadAheadPages && pages.StateOf(page + count * PageBytes) == PageState::GpuOwned) ++count;
+            while (count < limit && pages.StateOf(page + count * PageBytes) == PageState::GpuOwned) ++count;
+            while (limit > ReadAheadPages && count < limit && first >= PageBytes && pages.StateOf(first - PageBytes) == PageState::GpuOwned) {
+                first -= PageBytes;
+                ++count;
+            }
             serial = written.Pending(page, PageBytes);
         }
         if (serial > current->Completed() && !current->WaitFor(serial)) {
@@ -417,7 +432,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
             break;
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
-        if (!current->ReadMirror(page, mirror)) {
+        if (!current->ReadMirror(first, mirror)) {
             why = "the mirror read failed";
             break;
         }
@@ -425,17 +440,17 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
         const auto completed = current->Completed();
         std::vector<ProtectionChange> changes;
         for (std::uint64_t index = 0; index < count; ++index) {
-            const auto at = page + index * PageBytes;
+            const auto at = first + index * PageBytes;
             if (pages.StateOf(at) != PageState::GpuOwned || written.Pending(at, PageBytes) > completed) continue;
             auto* view = current->View(at, PageBytes);
             if (view == nullptr) continue;
             Downgrades::WatchTouch("a GPU-owned page landing on a fault", at, PageBytes);
             std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
             written.Take(at, PageBytes, completed);
-            const auto reclaimed = pages.Reclaim(at, PageBytes, index == 0 && write);
+            const auto reclaimed = pages.Reclaim(at, PageBytes, at == page && write);
             changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
             ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
-            if (index != 0) readAheadPages.fetch_add(1, std::memory_order_relaxed);
+            if (at != page) readAheadPages.fetch_add(1, std::memory_order_relaxed);
         }
         protector.Apply(changes);
         if (pages.StateOf(page) != PageState::GpuOwned) {
@@ -563,6 +578,15 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
             continue;
         }
         landable.push_back(page);
+    }
+    if (!landable.empty() && landable.size() < ownedReadAround() && ownedReadAround() > ReadAheadPages) {
+        const auto completed = current->Completed();
+        std::lock_guard lock(mutex);
+        const auto lands = [&](std::uint64_t page) { return pages.StateOf(page) == PageState::GpuOwned && written.Any(page, PageBytes) && written.Pending(page, PageBytes) <= completed; };
+        while (landable.size() < ownedReadAround() && lands(landable.back() + PageBytes)) landable.push_back(landable.back() + PageBytes);
+        std::vector<std::uint64_t> before;
+        for (auto page = landable.front(); landable.size() + before.size() < ownedReadAround() && page >= PageBytes && lands(page - PageBytes); page -= PageBytes) before.push_back(page - PageBytes);
+        landable.insert(landable.begin(), before.rbegin(), before.rend());
     }
     std::vector<std::byte> mirror;
     for (std::size_t first = 0; first < landable.size();) {

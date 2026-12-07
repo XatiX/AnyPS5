@@ -21,6 +21,14 @@ public:
 
     std::size_t Nodes() const { return nodes.size(); }
 
+    struct UserWordSlot {
+        bool known = false;
+        std::uint32_t index = 0;
+        std::uint32_t dword = 0;
+        std::uint32_t word = 0;
+    };
+    const std::vector<UserWordSlot>& UserWordSlots() const { return userWordSlots; }
+
 private:
     friend class SrtTapeCompiler;
     static std::shared_ptr<const SrtTape> Compile(const IrResourcePlan& plan);
@@ -54,6 +62,9 @@ private:
     std::vector<std::array<std::uint32_t, 8>> sourceDwords;
     std::vector<std::uint32_t> flatRoots;
     std::vector<std::uint32_t> conditionRoots;
+    std::vector<std::uint8_t> plainPositions;
+    std::vector<UserWordSlot> userWordSlots;
+    std::uint64_t nestedUserWords = 0;
 };
 
 }

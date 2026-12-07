@@ -3,6 +3,7 @@
 #include "Optimization/SrtWalker/SrtAddressArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Recompiler.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
@@ -55,7 +56,47 @@ public:
         for (std::size_t block = 0; block < plan.controlFlow.size(); ++block) {
             if (plan.controlFlow[block].condition != nullptr) tape.conditionRoots[block] = compile(plan.controlFlow[block].condition, CleanContext, 0);
         }
+        if (!malformed) notePlainUserWords();
         return !malformed;
+    }
+
+    void notePlainUserWords() {
+        const auto bit = [](std::uint64_t word) { return word < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << word : ~std::uint64_t {0}; };
+        const auto userWord = [&](std::uint32_t node) { return node != SrtTape::NoNode && node < tape.nodes.size() && tape.nodes[node].op == SrtTape::Op::UserData; };
+        for (const auto& node : tape.nodes) {
+            for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
+                if (userWord(node.arguments[index])) tape.nestedUserWords |= bit(tape.nodes[node.arguments[index]].immediate);
+            }
+        }
+        for (const auto node : tape.flatRoots) {
+            if (userWord(node)) tape.nestedUserWords |= bit(tape.nodes[node].immediate);
+        }
+        for (const auto node : tape.conditionRoots) {
+            if (userWord(node)) tape.nestedUserWords |= bit(tape.nodes[node].immediate);
+        }
+        const auto buffers = plan.info.buffers.size();
+        const auto images = static_cast<std::size_t>(std::count_if(plan.info.images.begin(), plan.info.images.end(), [](const auto& image) { return image.table == NoTable; }));
+        const auto samplers = static_cast<std::size_t>(std::count_if(plan.info.samplers.begin(), plan.info.samplers.end(), [](const auto& sampler) { return sampler.table == NoTable; }));
+        const auto knownFirst = buffers + images + samplers;
+        const bool patchable = !GcnGuestShaders();
+        tape.plainPositions.assign(plan.materializationSources.size(), 0u);
+        for (std::size_t position = 0; position < plan.materializationSources.size(); ++position) {
+            const auto sourceIndex = plan.materializationSources[position];
+            const auto& source = plan.descriptorSources[sourceIndex];
+            const bool buffer = position < buffers;
+            const bool known = position >= knownFirst && position - knownFirst < plan.info.knownBuffers.size();
+            for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
+                const auto node = tape.sourceDwords[sourceIndex][dword];
+                if (!userWord(node)) continue;
+                const auto word = tape.nodes[node].immediate;
+                if (!patchable || (!buffer && !known) || word >= SrtUserDataUse::TrackedWords) {
+                    tape.nestedUserWords |= bit(word);
+                    continue;
+                }
+                tape.plainPositions[position] = 1u;
+                tape.userWordSlots.push_back({known, static_cast<std::uint32_t>(buffer ? position : position - knownFirst), dword, static_cast<std::uint32_t>(word)});
+            }
+        }
     }
 
 private:
@@ -357,6 +398,7 @@ struct SrtTape::Frame {
     std::uint32_t addressDepth = 0;
     std::size_t descriptorBytes = 0;
     std::uint32_t* nullRoots = nullptr;
+    bool plainRoot = false;
 };
 
 bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const {
@@ -445,7 +487,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::Const: result = node.immediate; return true;
         case Op::UserData:
             if (node.immediate >= frame.runtime.userData.size()) return false;
-            if (frame.runtime.userDataUse != nullptr) frame.runtime.userDataUse->asValue |= node.immediate < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << node.immediate : ~std::uint64_t {0};
+            if (frame.runtime.userDataUse != nullptr) (frame.plainRoot && frame.addressDepth == 0u ? frame.runtime.userDataUse->asPlain : frame.runtime.userDataUse->asValue) |= node.immediate < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << node.immediate : ~std::uint64_t {0};
             result = frame.runtime.userData[static_cast<std::size_t>(node.immediate)];
             return true;
         case Op::ShaderBase: result = frame.runtime.shaderBase; return true;
@@ -599,6 +641,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     auto* use = runtime.userDataUse;
     const auto baseBefore = use != nullptr ? use->asBase : 0;
     const auto valueBefore = use != nullptr ? use->asValue : 0;
+    const auto plainBefore = use != nullptr ? use->asPlain : 0;
     const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
     const auto refuse = [&] {
         if (trace != nullptr) {
@@ -609,6 +652,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         if (use != nullptr) {
             use->asBase = baseBefore;
             use->asValue = valueBefore;
+            use->asPlain = plainBefore;
             use->reads.resize(useReadsBefore);
         }
         return false;
@@ -713,7 +757,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     auto& evaluated = scratch.evaluated;
     evaluated.clear();
     evaluated.reserve(plan.materializationSources.size());
-    for (const auto sourceIndex : plan.materializationSources) {
+    for (std::size_t position = 0; position < plan.materializationSources.size(); ++position) {
+        const auto sourceIndex = plan.materializationSources[position];
         if (sourceIndex >= plan.descriptorSources.size()) return refuse();
         const auto& source = plan.descriptorSources[sourceIndex];
         DescriptorValue value;
@@ -722,7 +767,9 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
                 std::uint64_t word = 0;
                 frame.descriptorBytes = source.dwordCount > 1u ? static_cast<std::size_t>(source.dwordCount - dword) * sizeof(std::uint32_t) : 0u;
+                frame.plainRoot = position < plainPositions.size() && plainPositions[position] != 0u && nodes[sourceDwords[sourceIndex][dword]].op == Op::UserData;
                 const bool ok = evaluate(frame, sourceDwords[sourceIndex][dword], word);
+                frame.plainRoot = false;
                 frame.descriptorBytes = 0u;
                 if (!ok) return refuse();
                 value.dwords[dword] = static_cast<std::uint32_t>(word);
@@ -752,6 +799,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         return attempt + 1u < 3u && Run(plan, runtime, results, flat, activeSources, nullRootReads);
     }
     if (nullRootReads != nullptr) *nullRootReads = localNullRoots;
+    if (use != nullptr) use->asValue |= use->asPlain & nestedUserWords;
     results.swap(evaluated);
     activeSources.swap(active);
     flat.assign(flattened.begin(), flattened.end());

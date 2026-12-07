@@ -33,6 +33,7 @@
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "IntermediateRepresentation/include/IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/include/Optimization/BindingAllocator.hpp"
+#include "Optimization/include/Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/include/Optimization/ConstantFolder.hpp"
 #include "Optimization/include/Optimization/DeadCodeEliminator.hpp"
 #include "Optimization/include/Optimization/DenormalFlushEliminator.hpp"
@@ -2702,6 +2703,24 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime) {
 }
 
 static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime);
+
+bool RepatchUserWords(const ResourceCapture& from, std::span<const std::uint32_t> userData, std::uint64_t words, ResourceCapture& out) {
+    if (from.plan == nullptr || userData.size() < from.snapshot.userData.size()) return false;
+    const auto* tape = Detail::SrtTape::For(*from.plan);
+    if (tape == nullptr) return false;
+    out = from;
+    auto& snapshot = out.snapshot;
+    for (const auto& slot : tape->UserWordSlots()) {
+        if (((words >> slot.word) & 1u) == 0u || slot.word >= snapshot.userData.size()) continue;
+        auto& values = slot.known ? snapshot.knownBuffers : snapshot.buffers;
+        if (slot.index >= values.size()) return false;
+        auto& value = values[slot.index];
+        if (slot.dword >= value.dwordCount || value.dwords[slot.dword] != from.snapshot.userData[slot.word]) continue;
+        value.dwords[slot.dword] = userData[slot.word];
+    }
+    std::copy_n(userData.begin(), snapshot.userData.size(), snapshot.userData.begin());
+    return true;
+}
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime) {
     return withNanSpeculationFallback(request, [&] { return captureResources(request, runtime); });

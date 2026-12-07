@@ -538,6 +538,8 @@ struct CaptureMemoEntry {
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t verifiedSerial = 0;
     std::uint64_t relocatableMask = 0;
+    std::uint64_t patchWords = 0;
+    std::uint64_t templateKey = 0;
     std::size_t watchedBytes = 0;
     CaptureMemoKey key;
     std::vector<WatchedSpan> watched;
@@ -568,6 +570,9 @@ struct CaptureMemoTable {
     std::atomic<std::uint64_t> clock{0};
     std::atomic<std::uint64_t> hits{0};
     std::atomic<std::uint64_t> relocatedHits{0};
+    std::atomic<std::uint64_t> patchedHits{0};
+    std::atomic<std::uint64_t> patchRefused{0};
+    std::atomic<std::uint64_t> patchOtherShape{0};
     std::atomic<std::uint64_t> misses{0};
     std::atomic<std::uint64_t> missFirstArtifact{0};
     std::atomic<std::uint64_t> missUserData{0};
@@ -676,11 +681,16 @@ bool captureMemoRelocationEnabled() {
     return enabled;
 }
 
+bool captureMemoPatchEnabled() {
+    static const bool enabled = std::getenv("APS5_RECODE_NO_CAPTURE_PATCH") == nullptr;
+    return enabled;
+}
+
 void maybeReportCaptureMemo(CaptureMemoTable& table) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
+    std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
 }
 
 template <typename Lap>
@@ -814,17 +824,53 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
             }
+            std::shared_ptr<ShaderRecompiler::ResourceCapture> patched;
+            std::shared_ptr<const ShaderRecompiler::ResultTemplate> patchedShape;
+            ShaderRecompiler::TemplateWords patchedWords;
+            if (matched && entry.patchWords != 0u) {
+                bool differs = false;
+                const auto& stored = entry.capture->snapshot.userData;
+                for (std::uint32_t word = 0; word < usedUserData && word < stored.size(); ++word) {
+                    if (((entry.patchWords >> word) & 1u) != 0u && stored[word] != request.context.userData[word]) differs = true;
+                }
+                if (differs) {
+                    bool usable = false;
+                    try {
+                        patched = std::make_shared<ShaderRecompiler::ResourceCapture>();
+                        if (ShaderRecompiler::RepatchUserWords(*entry.capture, std::span<const std::uint32_t>(request.context.userData.data(), request.context.userData.size()), entry.patchWords, *patched)) {
+                            const auto invocation = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
+                            const auto key = invocation.TemplateKey(*patched);
+                            patchedShape = key == entry.templateKey ? entry.shape : inputs.templates->Find(key);
+                            if (patchedShape != nullptr && patchedShape->refillable) {
+                                ShaderRecompiler::RefillTemplate(*patchedShape, patched->snapshot, patchedWords);
+                                usable = true;
+                                if (key != entry.templateKey) table.patchOtherShape.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        usable = false;
+                    }
+                    if (!usable) {
+                        patched.reset();
+                        patchedShape.reset();
+                        matched = false;
+                        table.patchRefused.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
             if (matched) {
                 ++entry.hitCount;
                 if (!anyRelocated) entry.verifiedSerial = currentShared;
                 table.hits.fetch_add(1, std::memory_order_relaxed);
                 if (anyRelocated) table.relocatedHits.fetch_add(1, std::memory_order_relaxed);
+                if (patched != nullptr) table.patchedHits.fetch_add(1, std::memory_order_relaxed);
                 maybeReportCaptureMemo(table);
-                stage.capture = entry.capture;
-                stage.result = entry.result;
+                const bool repatched = patched != nullptr;
+                stage.capture = repatched ? std::shared_ptr<const ShaderRecompiler::ResourceCapture>(std::move(patched)) : entry.capture;
+                stage.result = repatched ? patchedShape->result : entry.result;
                 stage.variant = source->artifact;
-                stage.shape = entry.shape;
-                stage.words = entry.words;
+                stage.shape = repatched ? patchedShape : entry.shape;
+                stage.words = repatched ? std::move(patchedWords) : entry.words;
                 if (entry.shape != nullptr && entry.shape->refillable && !entry.shape->userWords.empty()) {
                     if (entry.shape->pushData) {
                         for (std::size_t word = 0; word < entry.shape->userWords.size(); ++word) {
@@ -918,8 +964,10 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
     ShaderRecompiler::TemplateWords words;
+    std::uint64_t templateKey = 0;
     if (inputs.templates != nullptr && !probe.Active() && !templateRefused) {
         const auto key = invocation.TemplateKey(*capture);
+        templateKey = key;
         shape = inputs.templates->Find(key);
         const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture);
         if (shape == nullptr || stale) {
@@ -983,7 +1031,9 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         if (recent.size() > 512u) {
             captureMemoTable().skipRegions.fetch_add(1, std::memory_order_relaxed);
         } else {
-            const std::uint64_t rawReloc = (capture->userDataUse.asBase & ~capture->userDataUse.asValue) & allUsedMask;
+            const std::uint64_t plain = captureMemoPatchEnabled() ? (capture->userDataUse.asPlain & ~capture->userDataUse.asValue & allUsedMask) : 0u;
+            const std::uint64_t asValue = capture->userDataUse.asValue | (captureMemoPatchEnabled() ? 0u : capture->userDataUse.asPlain);
+            const std::uint64_t rawReloc = ((capture->userDataUse.asBase | plain) & ~asValue) & allUsedMask;
             std::uint64_t relocatable = (captureMemoRelocationEnabled() && stage.shape != nullptr && stage.shape->refillable) ? rawReloc : 0u;
             std::vector<std::pair<std::uint64_t, std::int32_t>> reads;
             if (relocatable != 0u) {
@@ -1029,11 +1079,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             if (stage.shape == nullptr || !stage.shape->refillable) {
                 table.udNonRefillable.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if ((capture->userDataUse.asValue & ~capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsValueOnly.fetch_add(1, std::memory_order_relaxed);
-                if ((capture->userDataUse.asValue & capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsBaseAndValue.fetch_add(1, std::memory_order_relaxed);
+                if (((capture->userDataUse.asValue | capture->userDataUse.asPlain) & ~capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsValueOnly.fetch_add(1, std::memory_order_relaxed);
+                if (((capture->userDataUse.asValue | capture->userDataUse.asPlain) & capture->userDataUse.asBase & allUsedMask) != 0u) table.udAsBaseAndValue.fetch_add(1, std::memory_order_relaxed);
                 if ((rawReloc & ~relocatable) != 0u) table.udRelocDropped.fetch_add(1, std::memory_order_relaxed);
             }
-            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? (((capture->userDataUse.asBase | capture->userDataUse.asValue) & ~relocatable) & allUsedMask) : allUsedMask;
+            const std::uint64_t entryMask = (stage.shape != nullptr && stage.shape->refillable) ? (((capture->userDataUse.asBase | capture->userDataUse.asValue | capture->userDataUse.asPlain) & ~relocatable) & allUsedMask) : allUsedMask;
             const std::uint64_t effectiveMask = updateArtifactMask(table, source->artifact.get(), entryMask) & allUsedMask;
             {
                 const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(source->artifact.get()) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
@@ -1088,6 +1138,8 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
                 slot.verifiedSerial = Events::Shared().Serial();
                 slot.relocatableMask = relocatable;
+                slot.patchWords = relocatable & plain;
+                slot.templateKey = templateKey;
                 slot.watchedBytes = storedBytes;
                 slot.key = memoKey;
                 slot.watched = std::move(watched);
