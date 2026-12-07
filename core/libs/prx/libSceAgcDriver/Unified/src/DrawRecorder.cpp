@@ -751,6 +751,9 @@ struct Totals {
     std::uint64_t sampledMemoHits = 0;
     std::uint64_t storageMemoHits = 0;
     std::array<std::uint64_t, 9> storageMemoMisses{};
+    std::array<std::uint64_t, 5> storageSplit{};
+    std::array<std::uint64_t, 6> ownedSplit{};
+    std::array<std::uint64_t, 6> ownedCounts{};
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -2849,7 +2852,7 @@ public:
         for (const auto& [why, count] : recordTargetReasons) line += " [" + why + " " + std::to_string(count) + "]";
         line += ")";
         if (ownsImages()) {
-            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits) + " (misses: no entry " + std::to_string(totals.storageMemoMisses[0]) + ", record gone " + std::to_string(totals.storageMemoMisses[1]) + ", retired " + std::to_string(totals.storageMemoMisses[2]) + ", unseeded " + std::to_string(totals.storageMemoMisses[3]) + ", no device " + std::to_string(totals.storageMemoMisses[4]) + ", retired after a metadata clear " + std::to_string(totals.storageMemoMisses[5]) + ", slot refused " + std::to_string(totals.storageMemoMisses[6]) + "; not stored " + std::to_string(totals.storageMemoMisses[7]) + ", memo cleared when full " + std::to_string(totals.storageMemoMisses[8]) + ")";
+            if (auto* ownerTable = Resolve::Surfaces()) line += "; " + ownerTable->OwnersLine() + "; sampled reads served by recode records " + std::to_string(totals.recordSampled) + " (" + std::to_string(totals.sampledMemoHits) + " from the sampled memo), storage binds from the storage memo " + std::to_string(totals.storageMemoHits) + " (misses: no entry " + std::to_string(totals.storageMemoMisses[0]) + ", record gone " + std::to_string(totals.storageMemoMisses[1]) + ", retired " + std::to_string(totals.storageMemoMisses[2]) + ", unseeded " + std::to_string(totals.storageMemoMisses[3]) + ", no device " + std::to_string(totals.storageMemoMisses[4]) + ", retired after a metadata clear " + std::to_string(totals.storageMemoMisses[5]) + ", slot refused " + std::to_string(totals.storageMemoMisses[6]) + "; not stored " + std::to_string(totals.storageMemoMisses[7]) + ", memo cleared when full " + std::to_string(totals.storageMemoMisses[8]) + ")" + " (miss path ms: key " + std::to_string(totals.storageSplit[0] / 1000000u) + ", owned record " + std::to_string(totals.storageSplit[1] / 1000000u) + ", create and seed " + std::to_string(totals.storageSplit[2] / 1000000u) + ", slot " + std::to_string(totals.storageSplit[3] / 1000000u) + ", memo " + std::to_string(totals.storageSplit[4] / 1000000u) + "; owned record ms/calls: overlap lookup " + std::to_string(totals.ownedSplit[0] / 1000000u) + " for " + std::to_string(totals.ownedCounts[0]) + " overlaps, same record " + std::to_string(totals.ownedSplit[1] / 1000000u) + "/" + std::to_string(totals.ownedCounts[1]) + ", layer " + std::to_string(totals.ownedSplit[2] / 1000000u) + "/" + std::to_string(totals.ownedCounts[2]) + ", replaced " + std::to_string(totals.ownedSplit[3] / 1000000u) + "/" + std::to_string(totals.ownedCounts[3]) + ", hand-over refused " + std::to_string(totals.ownedSplit[4] / 1000000u) + "/" + std::to_string(totals.ownedCounts[4]) + ", none or handed over " + std::to_string(totals.ownedSplit[5] / 1000000u) + "/" + std::to_string(totals.ownedCounts[5]) + ")";
         }
         line += "; fill and copy kernels recorded " + std::to_string(recordedFills.load(std::memory_order_relaxed)) + " and " + std::to_string(recordedCopies.load(std::memory_order_relaxed));
         line += "; GDS bound " + std::to_string(totals.gdsBindings) + " times;dispatches waited for their pipeline " + std::to_string(totals.pipelineWaits) + " times (" + std::to_string(totals.pipelineWaitNanoseconds / 1000000u) + " ms), parked on the shared record thread until built " + std::to_string(totals.pipelinesParked) + " times, draw pipeline checks that found a build pending " + std::to_string(drawPipelinesParked.load(std::memory_order_relaxed)) + "; indirect index ranges clamped to committed memory " + std::to_string(totals.indexRangesClamped);
@@ -8410,7 +8413,15 @@ private:
     }
 
     std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false) {
+        auto ownedMark = std::chrono::steady_clock::now();
         const auto overlapping = table.Overlapping(key.address, key.bytes);
+        totals.ownedSplit[0] += elapsed(ownedMark);
+        totals.ownedCounts[0] += overlapping.size();
+        ownedMark = std::chrono::steady_clock::now();
+        const auto noteOwned = [&](std::size_t part) {
+            totals.ownedSplit[part] += elapsed(ownedMark);
+            totals.ownedCounts[part]++;
+        };
         askWrites = replaced != nullptr;
         static const bool checksNewest = std::getenv("APS5_RECODE_CHECK_NEWEST_RECORD") != nullptr;
         if (checksNewest) noteNewestRecord(overlapping, key);
@@ -8421,6 +8432,7 @@ private:
                 totals.recordsRefreshed++;
                 if (context.recorder != nullptr && !deferDrain) drainSurfaces(context, *context.recorder);
             }
+            noteOwned(1);
             return record;
         }
         if (layer != nullptr) {
@@ -8433,6 +8445,7 @@ private:
                     }
                 }
                 totals.layerTargets++;
+                noteOwned(2);
                 return containing;
             }
         }
@@ -8444,6 +8457,7 @@ private:
                 totals.shapesReplaced++;
             }
             *replaced = true;
+            noteOwned(3);
             return nullptr;
         }
         for (const auto& record : overlapping) {
@@ -8495,8 +8509,12 @@ private:
             askKey = &key;
             const bool handed = handOverShape(context, table, record, why);
             askKey = nullptr;
-            if (!handed) return nullptr;
+            if (!handed) {
+                noteOwned(4);
+                return nullptr;
+            }
         }
+        noteOwned(5);
         return nullptr;
     }
 
@@ -8755,6 +8773,7 @@ private:
                 storageMemos.erase(memoKey);
             }
         }
+        auto missMark = std::chrono::steady_clock::now();
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
         if (!key.has_value()) {
@@ -8774,7 +8793,11 @@ private:
         Absorbed absorbed;
         bool replaced = false;
         askOrigin = "storage";
+        totals.storageSplit[0] += elapsed(missMark);
+        missMark = std::chrono::steady_clock::now();
         auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
+        totals.storageSplit[1] += elapsed(missMark);
+        missMark = std::chrono::steady_clock::now();
         bool created = false;
         if (record == nullptr && why.empty()) {
             layer = 0;
@@ -8794,7 +8817,11 @@ private:
         applyMetadataClear(context, record, program);
         if (created && (request.flags & Heap::RequestFlag::Written) != 0u && metadataClears != nullptr) metadataClears->Forget(surface.address);
         const std::weak_ptr<Images::Surface> asked = record;
+        totals.storageSplit[2] += elapsed(missMark);
+        missMark = std::chrono::steady_clock::now();
         if (record != nullptr) record = Resolve::BindRecordSlot(request, std::move(record), slot, layer);
+        totals.storageSplit[3] += elapsed(missMark);
+        missMark = std::chrono::steady_clock::now();
         if (record == nullptr) {
             noteRefusedImage("storage: " + (why.empty() ? std::string("no view") : why));
             return nullptr;
@@ -8816,6 +8843,7 @@ private:
             storageFastPtrs[fastSlot] = &inserted->second;
             if (imageOut != nullptr) *imageOut = cachedImage;
         }
+        totals.storageSplit[4] += elapsed(missMark);
         return record;
     }
 
