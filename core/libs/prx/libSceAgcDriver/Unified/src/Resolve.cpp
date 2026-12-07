@@ -1686,6 +1686,31 @@ private:
         return enabled;
     }
 
+    static bool cachesTranslations() {
+        static const bool enabled = std::getenv("APS5_RECODE_NO_TRANSLATION_CACHE") == nullptr;
+        return enabled;
+    }
+
+    static std::uint64_t translateKnownRead(std::uint64_t address, std::uint64_t bytes, std::uint64_t removals) {
+        struct Entry {
+            std::uint64_t address = 0;
+            std::uint64_t bytes = 0;
+            std::uint64_t removals = 0;
+            std::uint64_t frame = 0;
+            std::uint64_t mapped = 0;
+        };
+        thread_local std::array<Entry, 4096> cache{};
+        auto& residency = ResidencyService::Get();
+        const auto frame = residency.Frame();
+        auto& entry = cache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u)];
+        if (cachesTranslations() && entry.mapped != 0u && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame) return entry.mapped;
+        const auto reach = std::max<std::uint64_t>(bytes, 32u);
+        auto mapped = residency.TranslateMapped(address, reach);
+        if (mapped == 0u && reach != bytes) mapped = residency.TranslateMapped(address, bytes);
+        if (mapped != 0u) entry = {address, bytes, removals, frame, mapped};
+        return mapped;
+    }
+
     static void bufferUses(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo = nullptr) {
         const auto& buffers = variant.info.info.buffers;
         for (std::size_t index = 0; index < buffers.size() && index < snapshot.buffers.size(); ++index) {
@@ -1717,9 +1742,7 @@ private:
                 std::uint64_t mapped = 0u;
                 std::uint64_t itemRemovals = 0u;
                 if (memoActive && address != 0u && bytes != 0u && !info.written) {
-                    const auto reach = std::max<std::uint64_t>(bytes, 32u);
-                    mapped = ResidencyService::Get().TranslateMapped(address, reach);
-                    if (mapped == 0u && reach != bytes) mapped = ResidencyService::Get().TranslateMapped(address, bytes);
+                    mapped = translateKnownRead(address, bytes, removals);
                     if (mapped != 0u) itemRemovals = removals;
                 }
                 knownMemo->push_back({address, bytes, mapped, itemRemovals, info.written, info.Pointer()});
