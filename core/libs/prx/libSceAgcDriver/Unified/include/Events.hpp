@@ -21,6 +21,19 @@ inline constexpr std::uint64_t RegionBytes = 0x400000;
 inline constexpr std::size_t RegionCount = std::size_t{1} << 12u;
 inline constexpr std::size_t WriterStripes = 256;
 
+class StripeLock {
+public:
+    void lock() noexcept {
+        while (held.exchange(true, std::memory_order_acquire)) {
+            while (held.load(std::memory_order_relaxed)) __builtin_ia32_pause();
+        }
+    }
+    void unlock() noexcept { held.store(false, std::memory_order_release); }
+
+private:
+    std::atomic<bool> held{false};
+};
+
 class StripedCount {
 public:
     static constexpr std::size_t Stripes = 16;
@@ -87,17 +100,25 @@ private:
     std::unique_ptr<std::atomic<std::uint64_t>[]> regions;
     std::unique_ptr<std::atomic<const char*>[]> sources;
     struct Recent {
+        std::atomic<std::uint64_t> sequence{0};
+        std::atomic<std::uint64_t> begin{0};
+        std::atomic<std::uint64_t> end{0};
+        std::atomic<std::uint64_t> epoch{0};
+        std::atomic<std::uintptr_t> owner{0};
+    };
+    struct RecentEntry {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
         std::uint64_t epoch = 0;
         std::uintptr_t owner = 0;
     };
+    enum class RecentRead { Read, Busy, Overwritten };
+    RecentRead readRecent(std::uint64_t index, RecentEntry& out) const;
     static constexpr std::size_t RecentCount = std::size_t{1} << 18u;
     std::unique_ptr<Recent[]> recent;
-    std::uint64_t recentNext = 0;
-    mutable std::mutex recentMutex;
-    std::array<std::mutex, WriterStripes> stripes;
-    std::array<std::mutex, WriterStripes> blockStripes;
+    std::atomic<std::uint64_t> recentNext{0};
+    std::array<StripeLock, WriterStripes> stripes;
+    std::array<StripeLock, WriterStripes> blockStripes;
     mutable StripedCount notes;
     mutable StripedCount queries;
     mutable StripedCount regionSkips;
