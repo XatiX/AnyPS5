@@ -106,7 +106,21 @@ thread_local std::string knownPaths;
 thread_local std::uint64_t tracedKnownProgram = 0;
 thread_local std::uint64_t tracedKnownSerial = 0;
 
+const char* tracedDrawState() {
+    static const char* const traced = [] {
+        const char* value = std::getenv("APS5_RECODE_TRACE_DRAW_STATE");
+        return value != nullptr && *value != '\0' ? value : nullptr;
+    }();
+    return traced;
+}
+
+bool marksHangs() {
+    static const bool marking = std::getenv("APS5_RECODE_HANG_MARKS") != nullptr;
+    return marking;
+}
+
 void noteKnownPath(const char* path, std::uint64_t address, std::uint64_t bytes) {
+    if (tracedDrawState() == nullptr && !marksHangs()) return;
     if (tracedKnownProgram != 0u) {
         static std::atomic<std::uint32_t> lines{0};
         if (lines.fetch_add(1, std::memory_order_relaxed) < 1500u) {
@@ -119,8 +133,7 @@ void noteKnownPath(const char* path, std::uint64_t address, std::uint64_t bytes)
             std::fprintf(stderr, "[recode-draw-known] serial %llu program %016llx %s 0x%llx+0x%llx%s\n", static_cast<unsigned long long>(tracedKnownSerial), static_cast<unsigned long long>(tracedKnownProgram), path, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), words);
         }
     }
-    static const bool marking = std::getenv("APS5_RECODE_HANG_MARKS") != nullptr;
-    if (!marking || knownPaths.size() > 200u) return;
+    if (!marksHangs() || knownPaths.size() > 200u) return;
     char text[64];
     std::snprintf(text, sizeof(text), " %s 0x%llx+0x%llx", path, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
     knownPaths += text;
@@ -3785,12 +3798,17 @@ private:
             RouteMemory::ServesOwned() && stage.program.result != nullptr &&
             std::ranges::any_of(stage.program.result->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
         landKnownWrites(completed);
-        static const char* const traced = std::getenv("APS5_RECODE_TRACE_DRAW_STATE");
-        tracedKnownProgram = traced != nullptr && *traced != '\0' && Downgrades::ListedHash(traced, Downgrades::ProgramHash(stage.program.codeAddress)) ? Downgrades::ProgramHash(stage.program.codeAddress) : 0u;
-        tracedKnownSerial = serial;
+        const char* const traced = tracedDrawState();
+        if (traced != nullptr) {
+            tracedKnownProgram = Downgrades::ListedHash(traced, Downgrades::ProgramHash(stage.program.codeAddress)) ? Downgrades::ProgramHash(stage.program.codeAddress) : 0u;
+            tracedKnownSerial = serial;
+        }
         struct TraceEnd {
-            ~TraceEnd() { tracedKnownProgram = 0u; }
-        } traceEnd;
+            bool traced = false;
+            ~TraceEnd() {
+                if (traced) tracedKnownProgram = 0u;
+            }
+        } traceEnd{traced != nullptr};
         const auto currentFrame = ResidencyService::Get().Frame();
         auto currentRemovals = ResidencyService::Get().Removals();
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;

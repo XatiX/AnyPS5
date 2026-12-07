@@ -18,9 +18,8 @@ std::uint64_t ThreadNotes() {
 }
 
 std::size_t StripedCount::Stripe() noexcept {
-    static std::atomic<std::size_t> next{0};
-    thread_local const std::size_t stripe = next.fetch_add(1, std::memory_order_relaxed) % Stripes;
-    return stripe;
+    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    return static_cast<std::size_t>(((frame >> 20u) * 0x9e3779b97f4a7c15ull) >> 40u) % Stripes;
 }
 
 std::uint64_t StripedCount::Sum() const noexcept {
