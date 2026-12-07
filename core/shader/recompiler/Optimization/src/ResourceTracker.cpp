@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -180,6 +181,7 @@ public:
     Tracker(IrProgram& program, bool bindlessHandles) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles) {
         m_info.buffers.clear();
         m_info.knownBuffers.clear();
+        m_unboundedKnownWrites.clear();
         m_info.images.clear();
         m_info.samplers.clear();
         m_info.sampledPairs.clear();
@@ -2773,11 +2775,62 @@ private:
         static const bool knownWrites = std::getenv("APS5_RECODE_NO_KNOWN_WRITES") == nullptr;
         const bool known = access == BufferAccess::Read || (knownWrites && (access == BufferAccess::Write || access == BufferAccess::Atomic));
         const bool valid = knownBuffers && m_program.Metadata().directResources && ValidateSource(descriptor, badDword);
-        if (valid && known) memory.knownBuffer = AddKnownBuffer(InternSource(descriptor), 0u, access != BufferAccess::Read);
+        if (valid && known) {
+            memory.knownBuffer = AddKnownBuffer(InternSource(descriptor), 0u, access != BufferAccess::Read);
+            if (access != BufferAccess::Read) NoteKnownWriteExtent(memory.knownBuffer, inst, memory);
+        }
         if (valid && access != BufferAccess::Read) m_writtenSources.insert(InternSource(descriptor));
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
         return true;
+    }
+
+    static std::optional<std::uint32_t> ImmediateArgument(const IrValue& inst, std::size_t index) {
+        if (inst.ArgumentCount() <= index) return std::nullopt;
+        const IrValue* value = inst.Argument(index)->Resolve();
+        if (!value->HasImmediate() || value->Type() != IrType::U32) return std::nullopt;
+        return value->ImmediateU32();
+    }
+
+    static std::optional<std::pair<std::uint32_t, std::uint32_t>> ConstantStoreExtent(const IrValue& inst, const MemoryInfo& memory) {
+        switch (inst.Opcode()) {
+        case IrOpcode::StoreBufferU8:
+        case IrOpcode::StoreBufferU16:
+        case IrOpcode::StoreBufferU32:
+        case IrOpcode::StoreBufferU32x2:
+        case IrOpcode::StoreBufferU32x3:
+        case IrOpcode::StoreBufferU32x4:
+            break;
+        default:
+            return std::nullopt;
+        }
+        const auto index = ImmediateArgument(inst, 1u);
+        const auto offset = ImmediateArgument(inst, 2u);
+        const auto soffset = ImmediateArgument(inst, 3u);
+        if (!index || !offset || !soffset || *index != 0u) return std::nullopt;
+        const auto bytes = static_cast<std::uint64_t>(memory.dataBits / 8u) * std::max<std::uint32_t>(memory.dataDwords, 1u);
+        const auto begin = static_cast<std::uint64_t>(*offset) + memory.offset + *soffset;
+        if (bytes == 0u || begin + bytes > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
+        return std::pair<std::uint32_t, std::uint32_t>{static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(begin + bytes)};
+    }
+
+    void NoteKnownWriteExtent(std::uint32_t knownIndex, const IrValue& inst, const MemoryInfo& memory) {
+        if (knownIndex >= m_info.knownBuffers.size()) return;
+        auto& known = m_info.knownBuffers[knownIndex];
+        const auto extent = ConstantStoreExtent(inst, memory);
+        if (!extent || m_unboundedKnownWrites.contains(knownIndex)) {
+            m_unboundedKnownWrites.insert(knownIndex);
+            known.writeBegin = 0u;
+            known.writeEnd = 0u;
+            return;
+        }
+        if (!known.WriteBounded()) {
+            known.writeBegin = extent->first;
+            known.writeEnd = extent->second;
+            return;
+        }
+        known.writeBegin = std::min(known.writeBegin, extent->first);
+        known.writeEnd = std::max(known.writeEnd, extent->second);
     }
 
     void DropKnownReadsOfWrittenSources() {
@@ -3173,6 +3226,7 @@ private:
     std::map<IrValue*, std::vector<IrValue*>> m_directSamplerWords;
     std::vector<DescriptorSource> m_sources;
     std::unordered_set<std::uint32_t> m_writtenSources;
+    std::unordered_set<std::uint32_t> m_unboundedKnownWrites;
     std::unordered_map<const IrValue*, const IrBlock*> m_readOrigins;
     std::vector<std::vector<std::uint32_t>> m_blockSources;
     std::vector<std::vector<std::uint32_t>> m_blockImages;

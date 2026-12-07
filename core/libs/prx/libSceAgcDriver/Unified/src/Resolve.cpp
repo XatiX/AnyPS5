@@ -27,6 +27,7 @@
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -323,7 +324,188 @@ void pruneQueueWrites(QueueWrites& writes) {
     while (!writes.large.empty() && passed(writes.large.front())) writes.large.pop_front();
 }
 
+bool censusesRepeats() {
+    static const bool on = std::getenv("APS5_RECODE_REPEAT_CENSUS") != nullptr;
+    return on;
+}
+
+struct RepeatCensus {
+    static constexpr std::size_t Levels = 7;
+    static constexpr std::size_t Depth = 4;
+    std::mutex mutex;
+    std::size_t framesHeld = 0;
+    std::array<std::unordered_map<std::uint64_t, std::uint32_t>, Levels> now;
+    std::array<std::array<std::unordered_map<std::uint64_t, std::uint32_t>, Levels>, Depth> before;
+    std::array<std::array<std::uint64_t, Levels>, 2> last{};
+    std::array<std::array<std::uint64_t, Levels>, 2> recent{};
+    std::array<std::uint64_t, 2> counted{};
+    std::uint64_t frames = 0;
+    std::uint64_t sizes = 0;
+    std::uint64_t tracedProgram = 0;
+    bool tracedThisFrame = false;
+    std::deque<std::vector<std::uint64_t>> traced;
+    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+};
+
+RepeatCensus& repeatCensus() {
+    static auto& census = *new RepeatCensus();
+    return census;
+}
+
+std::uint64_t mixRepeat(std::uint64_t hash, std::uint64_t value) {
+    hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+    return hash * 0xbf58476d1ce4e5b9ull;
+}
+
+void noteRepeatFrame() {
+    if (!censusesRepeats()) return;
+    auto& census = repeatCensus();
+    std::lock_guard lock(census.mutex);
+    if (census.now[0].empty()) return;
+    for (std::size_t depth = RepeatCensus::Depth - 1u; depth > 0u; --depth) census.before[depth] = std::move(census.before[depth - 1u]);
+    census.before[0] = std::move(census.now);
+    for (auto& level : census.now) level.clear();
+    census.framesHeld = std::min(census.framesHeld + 1u, RepeatCensus::Depth);
+    census.frames++;
+    census.tracedThisFrame = false;
+}
+
+void noteRepeat(const Operation& operation, const ResolvedDraw* resolved) {
+    if (resolved == nullptr || !censusesRepeats()) return;
+    const auto kind = IsDispatch(operation.kind) ? 1u : 0u;
+    std::array<std::uint64_t, RepeatCensus::Levels> hashes{};
+    std::uint64_t hash = kind + 1u;
+    for (const auto& stage : resolved->stages) {
+        hash = mixRepeat(hash, stage.program.codeAddress);
+        hash = mixRepeat(hash, reinterpret_cast<std::uintptr_t>(stage.program.variant.get()));
+    }
+    hashes[0] = hash;
+    for (const auto& stage : resolved->stages) {
+        for (const auto& image : stage.deferredImages) {
+            hash = mixRepeat(hash, image.index);
+            hash = mixRepeat(hash, image.request.flags);
+            for (const auto word : image.request.words) hash = mixRepeat(hash, word);
+        }
+    }
+    hashes[1] = hash;
+    std::uint64_t sizes = hash;
+    std::uint64_t layout = hash;
+    std::uint64_t first = 0;
+    bool haveFirst = false;
+    for (const auto& stage : resolved->stages) {
+        for (const auto& known : stage.knownBuffers) {
+            sizes = mixRepeat(sizes, known.bytes);
+            if (!haveFirst) {
+                first = known.address;
+                haveFirst = true;
+            }
+            layout = mixRepeat(layout, known.address - first);
+            layout = mixRepeat(layout, known.bytes);
+        }
+    }
+    hashes[2] = sizes;
+    hashes[3] = layout;
+    for (const auto& stage : resolved->stages) {
+        for (const auto& known : stage.knownBuffers) {
+            hash = mixRepeat(hash, known.address);
+            hash = mixRepeat(hash, known.bytes);
+        }
+    }
+    hashes[4] = hash;
+    for (const auto& use : resolved->uses) {
+        hash = mixRepeat(hash, use.address);
+        hash = mixRepeat(hash, use.size * 2u + (use.write ? 1u : 0u));
+    }
+    hashes[5] = hash;
+    std::uint64_t bytes = 0;
+    for (const auto& stage : resolved->stages) {
+        for (const auto slot : stage.slots) hash = mixRepeat(hash, slot);
+        const auto& push = stage.program.words.pushConstants;
+        bytes += push.size();
+        for (std::size_t at = 0; at < push.size(); at += 8u) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, push.data() + at, std::min<std::size_t>(8u, push.size() - at));
+            hash = mixRepeat(hash, value);
+        }
+        for (const auto& [binding, words] : stage.program.words.bindings) {
+            hash = mixRepeat(hash, binding);
+            bytes += words.size() * sizeof(std::uint32_t);
+            for (const auto word : words) hash = mixRepeat(hash, word);
+        }
+    }
+    hashes[6] = hash;
+    auto& census = repeatCensus();
+    std::lock_guard lock(census.mutex);
+    for (std::size_t level = 0; level < RepeatCensus::Levels; ++level) census.now[level][hashes[level]]++;
+    if (!resolved->stages.empty() && !census.tracedThisFrame) {
+        const auto& stage = resolved->stages.back();
+        if (census.tracedProgram == 0u && stage.knownBuffers.size() >= 2u) census.tracedProgram = stage.program.codeAddress;
+        if (stage.program.codeAddress == census.tracedProgram) {
+            std::vector<std::uint64_t> addresses;
+            for (const auto& known : stage.knownBuffers) {
+                if (addresses.size() < 4u) addresses.push_back(known.address);
+            }
+            census.traced.push_back(std::move(addresses));
+            if (census.traced.size() > 6u) census.traced.pop_front();
+            census.tracedThisFrame = true;
+        }
+    }
+    if (census.framesHeld != 0u) {
+        census.counted[kind]++;
+        census.sizes += bytes;
+        for (std::size_t level = 0; level < RepeatCensus::Levels; ++level) {
+            auto& previous = census.before[0][level];
+            if (const auto found = previous.find(hashes[level]); found != previous.end()) {
+                census.last[kind][level]++;
+                if (--found->second == 0u) previous.erase(found);
+                census.recent[kind][level]++;
+                continue;
+            }
+            for (std::size_t depth = 1; depth < census.framesHeld; ++depth) {
+                if (census.before[depth][level].contains(hashes[level])) {
+                    census.recent[kind][level]++;
+                    break;
+                }
+            }
+        }
+    }
+    const auto clock = std::chrono::steady_clock::now();
+    if (clock - census.reported < std::chrono::seconds(10)) return;
+    census.reported = clock;
+    const auto share = [](std::uint64_t part, std::uint64_t whole) { return whole != 0u ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0; };
+    static const char* const names[] = {"programs", "+ images", "+ known buffer sizes", "+ known buffer layout", "+ known buffer addresses", "+ uses", "+ slots and constants"};
+    std::string line;
+    for (std::size_t kindIndex = 0; kindIndex < 2u; ++kindIndex) {
+        char part[128];
+        std::snprintf(part, sizeof(part), "%s%s %llu:", kindIndex == 0u ? "" : "; ", kindIndex == 0u ? "draws" : "dispatches", static_cast<unsigned long long>(census.counted[kindIndex]));
+        line += part;
+        for (std::size_t level = 0; level < RepeatCensus::Levels; ++level) {
+            std::snprintf(part, sizeof(part), "%s %s %.1f/%.1f %%", level == 0u ? "" : ",", names[level], share(census.last[kindIndex][level], census.counted[kindIndex]), share(census.recent[kindIndex][level], census.counted[kindIndex]));
+            line += part;
+        }
+    }
+    std::fprintf(stderr, "[recode-repeat] (10 s, %llu frames; equal to an operation of the frame before / of one of the last %zu frames) %s; constant bytes %.0f an operation\n", static_cast<unsigned long long>(census.frames), RepeatCensus::Depth, line.c_str(),
+                 census.counted[0] + census.counted[1] != 0u ? static_cast<double>(census.sizes) / static_cast<double>(census.counted[0] + census.counted[1]) : 0.0);
+    std::string trace;
+    for (const auto& addresses : census.traced) {
+        trace += " [";
+        for (const auto address : addresses) {
+            char word[24];
+            std::snprintf(word, sizeof(word), " 0x%llx", static_cast<unsigned long long>(address));
+            trace += word;
+        }
+        trace += " ]";
+    }
+    std::fprintf(stderr, "[recode-repeat] first known buffers of program %016llx's first operation in each of the last frames:%s\n", static_cast<unsigned long long>(Downgrades::ProgramHash(census.tracedProgram)), trace.c_str());
+    census.counted = {};
+    census.last = {};
+    census.recent = {};
+    census.frames = 0;
+    census.sizes = 0;
+}
+
 void noteWriters(const Operation& operation, const ResolvedDraw* resolved) {
+    noteRepeat(operation, resolved);
     if (resolved == nullptr || !tracksWriters()) return;
     auto& all = pendingWriters();
     std::lock_guard lock(all.mutex);
@@ -626,6 +808,7 @@ public:
     }
 
     void Consume(const Operation& operation, const ResolveInput& state) {
+        if (operation.kind == OpKind::Flip) noteRepeatFrame();
         if (IsDispatch(operation.kind)) {
             if (!routesQueue(operation.queue)) return;
             drainQueue(operation.queue);
@@ -1527,7 +1710,8 @@ private:
             const auto& info = index < known.size() ? known[index] : ShaderRecompiler::KnownBuffer{};
             const auto [address, bytes] = index < snapshot.knownBuffers.size() ? KnownBufferSpan(info, snapshot.knownBuffers[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
             if (address != 0u && bytes != 0u && index < snapshot.knownBuffers.size()) {
-                uses.push_back({address, bytes, info.written});
+                const auto [useAddress, useBytes] = info.written ? KnownWriteSpan(info, snapshot.knownBuffers[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
+                uses.push_back({useAddress, useBytes, info.written});
             }
             if (index < memoCount) {
                 std::uint64_t mapped = 0u;

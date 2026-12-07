@@ -1308,6 +1308,15 @@ std::pair<std::uint64_t, std::uint64_t> KnownBufferSpan(const ShaderRecompiler::
     return {descriptor.Base48(), descriptor.GetSize()};
 }
 
+std::pair<std::uint64_t, std::uint64_t> KnownWriteSpan(const ShaderRecompiler::KnownBuffer& known, const ShaderRecompiler::DescriptorValue& value, std::uint64_t address, std::uint64_t bytes) {
+    static const bool extents = std::getenv("APS5_RECODE_NO_WRITE_EXTENTS") == nullptr;
+    if (!extents || !known.written || known.Pointer() || !known.WriteBounded() || value.dwordCount < 4u || address == 0u) return {address, bytes};
+    const bool swizzled = (value.dwords[1] >> 31u) != 0u && ((value.dwords[1] >> 16u) & 0x3fffu) != 0u;
+    const bool addsThread = ((value.dwords[3] >> 23u) & 1u) != 0u;
+    if (swizzled || addsThread || known.writeBegin >= bytes) return {address, bytes};
+    return {address + known.writeBegin, std::min<std::uint64_t>(known.writeEnd, bytes) - known.writeBegin};
+}
+
 ShaderRecompiler::SpirvTarget HeapTarget(const ShaderRecompiler::SpirvTarget& device) {
     auto target = device;
     target.directResources = true;

@@ -84,6 +84,12 @@ namespace AgcDriver::Unified::Record {
 
 namespace {
 
+std::string HexHash(std::uint64_t hash) {
+    char text[20];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+    return text;
+}
+
 using Graphics::Context;
 
 constexpr std::uint64_t UploadTimingKey = 0x7ec0de02;
@@ -668,6 +674,15 @@ struct Totals {
     std::array<std::uint64_t, 4> rebindSub{};
     std::map<std::string, std::uint64_t> sampledCreations;
     std::map<std::string, std::uint64_t> shapeHandOvers;
+    std::uint64_t shadowsMade = 0;
+    std::uint64_t shadowRecordBytes = 0;
+    std::uint64_t shadowOverlapBytes = 0;
+    std::uint64_t shadowsWhole = 0;
+    std::uint64_t shadowsClobbered = 0;
+    std::uint64_t shadowClobberedBytes = 0;
+    std::array<std::uint64_t, 3> shadowFlushes{};
+    std::array<std::uint64_t, 3> shadowFlushRecordBytes{};
+    std::array<std::uint64_t, 3> shadowFlushLiveBytes{};
     std::uint64_t meshDraws = 0;
     std::uint64_t tessellationDraws = 0;
     std::uint64_t meshEmpty = 0;
@@ -2748,6 +2763,15 @@ public:
             for (const auto& [pair, count] : totals.shapeHandOvers) top.emplace_back(count, pair);
             std::ranges::sort(top, std::greater<>());
             std::string line = "[recode-shape-handovers] records retired for another shape, most repeated:";
+            if (shadowsGhosts()) {
+                const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
+                std::fprintf(stderr, "[recode-ghost-shadow] partial buffer-write hand-overs %llu (%.0f MiB of records, %.0f MiB under the writers, %llu wholly covered); later wholly overwritten %llu (%.0f MiB); flushed by a buffer read %llu (%.0f MiB of records, %.0f MiB live), by a record seeded from memory %llu (%.0f, %.0f live), by age %llu (%.0f, %.0f live); held %zu, peak %zu (%.0f MiB)\n",
+                             static_cast<unsigned long long>(totals.shadowsMade), mib(totals.shadowRecordBytes), mib(totals.shadowOverlapBytes), static_cast<unsigned long long>(totals.shadowsWhole), static_cast<unsigned long long>(totals.shadowsClobbered), mib(totals.shadowClobberedBytes),
+                             static_cast<unsigned long long>(totals.shadowFlushes[0]), mib(totals.shadowFlushRecordBytes[0]), mib(totals.shadowFlushLiveBytes[0]), static_cast<unsigned long long>(totals.shadowFlushes[1]), mib(totals.shadowFlushRecordBytes[1]), mib(totals.shadowFlushLiveBytes[1]),
+                             static_cast<unsigned long long>(totals.shadowFlushes[2]), mib(totals.shadowFlushRecordBytes[2]), mib(totals.shadowFlushLiveBytes[2]), shadowGhosts.size(), shadowPeak, mib(shadowPeakBytes));
+                shadowPeak = shadowGhosts.size();
+                shadowPeakBytes = 0;
+            }
             for (std::size_t index = 0; index < top.size() && index < 8u; ++index) line += " [" + std::to_string(top[index].first) + "x asked " + top[index].second + "]";
             std::fprintf(stderr, "%s\n", line.c_str());
             totals.shapeHandOvers.clear();
@@ -3122,6 +3146,12 @@ private:
         if (table == nullptr || !table->HasWork()) return;
         auto work = table->TakeWork();
         if (work.empty()) return;
+        if (shadowsGhosts() && !shadowGhosts.empty()) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> seeded;
+            seeded.reserve(work.size());
+            for (const auto& surface : work) seeded.emplace_back(surface->key.address, surface->key.bytes);
+            triggerShadows(seeded, 1u);
+        }
         static const bool zeroesFloats = std::getenv("APS5_RECODE_ZERO_FLOAT_FROM_MEMORY") != nullptr;
         if (zeroesFloats) {
             std::erase_if(work, [&](const std::shared_ptr<Images::Surface>& surface) {
@@ -3302,8 +3332,12 @@ private:
         }
     }
 
-    std::uint64_t mirrorKnownWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial) {
+    std::uint64_t mirrorKnownWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t noteAddress, std::uint64_t noteBytes) {
         if (bytes > KnownBufferLimitBytes) return 0u;
+        if (noteAddress < address || noteAddress + noteBytes > address + bytes || noteBytes == 0u) {
+            noteAddress = address;
+            noteBytes = bytes;
+        }
         auto& residency = ResidencyService::Get();
         const auto removals = residency.Removals();
         auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
@@ -3317,24 +3351,24 @@ private:
             spanEntry = {address, bytes, removals, spanAddress};
         }
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
-        const bool pageAligned = (address & (PageBytes - 1u)) == 0u && (bytes & (PageBytes - 1u)) == 0u;
-        auto& entry = notedWriteCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
-        if (!notesEvery && entry.address == address && entry.bytes == bytes) {
+        const bool pageAligned = (noteAddress & (PageBytes - 1u)) == 0u && (noteBytes & (PageBytes - 1u)) == 0u;
+        auto& entry = notedWriteCache[static_cast<std::size_t>(((noteAddress * 11400714819323198485ull) ^ (noteBytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
+        if (!notesEvery && entry.address == noteAddress && entry.bytes == noteBytes) {
             const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && pageAligned && MemoryCore::Get().Pages().GpuOwnedQuiet(address, bytes);
+            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && pageAligned && MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes);
             if (stillGpuOnly || stillOwned) {
                 totals.knownWriteNotesSkipped++;
-                totals.mirrorWriteBytes += bytes;
+                totals.mirrorWriteBytes += noteBytes;
                 return spanAddress;
             }
         }
-        UploadClash::NoteTracked(address, bytes);
-        const auto mark = MemoryCore::Get().NoteGpuWrite(address, bytes, serial);
+        UploadClash::NoteTracked(noteAddress, noteBytes);
+        const auto mark = MemoryCore::Get().NoteGpuWrite(noteAddress, noteBytes, serial);
         if (!notesEvery) {
             if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
-                entry = {address, bytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
+                entry = {noteAddress, noteBytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
             } else if (pageAligned) {
-                entry = {address, bytes, serial, 0u, false};
+                entry = {noteAddress, noteBytes, serial, 0u, false};
             }
         }
         if (Downgrades::Watching()) {
@@ -3355,7 +3389,7 @@ private:
             }
             knownWrites.push_back({serial, range.address, range.size, std::move(before)});
         }
-        totals.mirrorWriteBytes += bytes;
+        totals.mirrorWriteBytes += noteBytes;
         return spanAddress;
     }
 
@@ -3748,12 +3782,13 @@ private:
             if (isWritten && mirrorPart("writes")) {
                 const auto subMark = std::chrono::steady_clock::now();
                 auto served = bytes;
-                auto mapped = mirrorKnownWrite(address, bytes, serial);
+                const auto [noteAddress, noteBytes] = index < known.size() && index < infos.size() ? Resolve::KnownWriteSpan(infos[index], known[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
+                auto mapped = mirrorKnownWrite(address, bytes, serial, noteAddress, noteBytes);
                 if (mapped == 0u) {
                     const auto committed = GuestMemory::CommittedRanges(address, static_cast<std::size_t>(bytes));
                     if (!committed.empty() && committed.front().first == address && committed.front().second > address && committed.front().second - address < bytes) {
                         served = committed.front().second - address;
-                        mapped = mirrorKnownWrite(address, served, serial);
+                        mapped = mirrorKnownWrite(address, served, serial, noteAddress, noteBytes);
                     }
                 }
                 noteKnownPath(mapped != 0u ? "write-mirror" : "write-refused", address, served);
@@ -6435,6 +6470,10 @@ private:
         if (retiresDepth && Images::DepthRecordsOn()) static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes));
         const bool wasStale = record.mirrorStale;
         const bool wasNewer = record.gpuNewer;
+        if (shadowsGhosts()) {
+            const std::pair<std::uint64_t, std::uint64_t> written{record.key.address, record.key.bytes};
+            clobberShadows(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&written, 1u));
+        }
         table.MarkGpuWritten(record);
         record.lastWriter = Downgrades::ProgramHash(recordingProgram);
         watchRecordEvent("written", record, record.lastWriter);
@@ -7116,6 +7155,7 @@ private:
             const auto depthRecords = Images::Depths().OverlappingIn(readerRanges);
             if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
         }
+        triggerShadows(readerRanges, 0u);
         for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
             if (record->retired) continue;
             if (table->ChangedSinceWrite(*record)) {
@@ -7168,6 +7208,7 @@ private:
             writerRanges.emplace_back(use.address, use.size);
         }
         if (writerRanges.empty()) return;
+        clobberShadows(writerRanges);
         if (Images::DepthRecordsOn() && depthHandOverForWriters()) {
             const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
             if (!depthRecords.empty()) {
@@ -7202,6 +7243,7 @@ private:
             if (Images::WatchesRecords()) handOverAsk = "buffer write by " + std::to_string(Downgrades::ProgramHash(recordingProgram));
             askOrigin = "buffer write";
             askWrites = true;
+            if (shadowsGhosts() && record->mirrorStale && record->gpuNewer) makeShadow(*record, writerRanges);
             if (record->mirrorStale) static_cast<void>(handOverShape(context, *table, record, why));
             else table->Retire(record, "buffer write over it");
             totals.writerHandOvers++;
@@ -8549,7 +8591,7 @@ private:
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
                 if (Downgrades::Active()) {
-                    auto& tally = totals.writeBacksByAsk[std::string(askOrigin) + (askWrites ? " write" : " read") + " of " + std::to_string(record->key.width) + "x" + std::to_string(record->key.height) + " mips " + std::to_string(record->key.mips) + " format " + std::to_string(record->key.format) + (askKey == nullptr ? std::string() : " asked " + std::to_string(askKey->width) + "x" + std::to_string(askKey->height) + " mips " + std::to_string(askKey->mips) + " format " + std::to_string(askKey->format) + " at +" + std::to_string(static_cast<long long>(askKey->address) - static_cast<long long>(record->key.address)) + " bytes " + std::to_string(askKey->bytes) + "/" + std::to_string(record->key.bytes))];
+                    auto& tally = totals.writeBacksByAsk[std::string(askOrigin) + (askWrites ? " write" : " read") + " of " + std::to_string(record->key.width) + "x" + std::to_string(record->key.height) + " mips " + std::to_string(record->key.mips) + " format " + std::to_string(record->key.format) + (askKey == nullptr ? std::string() : " asked " + std::to_string(askKey->width) + "x" + std::to_string(askKey->height) + " mips " + std::to_string(askKey->mips) + " format " + std::to_string(askKey->format) + " at +" + std::to_string(static_cast<long long>(askKey->address) - static_cast<long long>(record->key.address)) + " bytes " + std::to_string(askKey->bytes) + "/" + std::to_string(record->key.bytes)) + " by " + HexHash(Downgrades::ProgramHash(recordingProgram))];
                     tally.first++;
                     tally.second += record->key.bytes;
                 }
@@ -9289,6 +9331,122 @@ private:
     std::vector<Graphics::PassAttachment> attachmentsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writerRangesScratch;
+
+    struct ShadowGhost {
+        std::uint64_t begin = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t frame = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> live;
+    };
+    std::vector<ShadowGhost> shadowGhosts;
+    std::uint64_t shadowFrame = 0;
+    std::size_t shadowPeak = 0;
+    std::uint64_t shadowPeakBytes = 0;
+
+    static bool shadowsGhosts() {
+        static const bool enabled = std::getenv("APS5_RECODE_GHOST_SHADOW") != nullptr;
+        return enabled;
+    }
+
+    static void subtractRange(std::vector<std::pair<std::uint64_t, std::uint64_t>>& live, std::uint64_t begin, std::uint64_t end) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+        kept.reserve(live.size() + 1u);
+        for (const auto& [liveBegin, liveEnd] : live) {
+            if (liveEnd <= begin || liveBegin >= end) {
+                kept.emplace_back(liveBegin, liveEnd);
+                continue;
+            }
+            if (liveBegin < begin) kept.emplace_back(liveBegin, begin);
+            if (liveEnd > end) kept.emplace_back(end, liveEnd);
+        }
+        live = std::move(kept);
+    }
+
+    static std::uint64_t liveBytesOf(const ShadowGhost& ghost) {
+        std::uint64_t bytes = 0;
+        for (const auto& [begin, end] : ghost.live) bytes += end - begin;
+        return bytes;
+    }
+
+    void flushShadow(std::size_t index, std::size_t kind) {
+        totals.shadowFlushes[kind]++;
+        totals.shadowFlushRecordBytes[kind] += shadowGhosts[index].bytes;
+        totals.shadowFlushLiveBytes[kind] += liveBytesOf(shadowGhosts[index]);
+        shadowGhosts[index] = std::move(shadowGhosts.back());
+        shadowGhosts.pop_back();
+    }
+
+    void ageShadows() {
+        const auto frame = ResidencyService::Get().Frame();
+        if (frame == shadowFrame) return;
+        shadowFrame = frame;
+        for (std::size_t index = 0; index < shadowGhosts.size();) {
+            if (shadowGhosts[index].frame + 2u < frame) {
+                flushShadow(index, 2u);
+                continue;
+            }
+            ++index;
+        }
+    }
+
+    void clobberShadows(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        if (!shadowsGhosts() || shadowGhosts.empty()) return;
+        ageShadows();
+        for (std::size_t index = 0; index < shadowGhosts.size();) {
+            auto& ghost = shadowGhosts[index];
+            for (const auto& [address, size] : ranges) {
+                if (address < ghost.begin + ghost.bytes && ghost.begin < address + size) subtractRange(ghost.live, address, address + size);
+            }
+            if (ghost.live.empty()) {
+                totals.shadowsClobbered++;
+                totals.shadowClobberedBytes += ghost.bytes;
+                shadowGhosts[index] = std::move(shadowGhosts.back());
+                shadowGhosts.pop_back();
+                continue;
+            }
+            ++index;
+        }
+    }
+
+    void triggerShadows(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::size_t kind) {
+        if (!shadowsGhosts() || shadowGhosts.empty()) return;
+        ageShadows();
+        for (std::size_t index = 0; index < shadowGhosts.size();) {
+            bool hit = false;
+            for (const auto& [liveBegin, liveEnd] : shadowGhosts[index].live) {
+                for (const auto& [address, size] : ranges) {
+                    if (address < liveEnd && liveBegin < address + size) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) break;
+            }
+            if (hit) {
+                flushShadow(index, kind);
+                continue;
+            }
+            ++index;
+        }
+    }
+
+    void makeShadow(const Images::Surface& record, std::span<const std::pair<std::uint64_t, std::uint64_t>> writers) {
+        ShadowGhost ghost{record.key.address, record.key.bytes, ResidencyService::Get().Frame(), {{record.key.address, record.key.address + record.key.bytes}}};
+        for (const auto& [address, size] : writers) subtractRange(ghost.live, address, address + size);
+        const auto live = liveBytesOf(ghost);
+        totals.shadowsMade++;
+        totals.shadowRecordBytes += ghost.bytes;
+        totals.shadowOverlapBytes += ghost.bytes - live;
+        if (ghost.live.empty()) {
+            totals.shadowsWhole++;
+            return;
+        }
+        shadowGhosts.push_back(std::move(ghost));
+        shadowPeak = std::max(shadowPeak, shadowGhosts.size());
+        std::uint64_t held = 0;
+        for (const auto& each : shadowGhosts) held += each.bytes;
+        shadowPeakBytes = std::max(shadowPeakBytes, held);
+    }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> metadataWritesScratch;
     std::vector<Graphics::CompiledShader> shadersScratch;
     std::vector<VkBuffer> vertexBuffersScratch;
