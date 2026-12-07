@@ -1310,11 +1310,6 @@ bool recordsTargets() {
     return records;
 }
 
-bool keepsGpuWrittenPages() {
-    static const bool keeps = std::getenv("APS5_RECODE_REFRESH_GPU_WRITTEN") == nullptr;
-    return keeps;
-}
-
 bool bindsGds() {
     static const bool binds = std::getenv("APS5_RECODE_NO_GDS") == nullptr;
     return binds;
@@ -3345,7 +3340,6 @@ private:
             landing.emplace_back(at, next - at);
             landingSerials.push_back(serial);
             totals.writtenLate++;
-            for (auto page = (at - chunk) / PageBytes; page <= (next - 1u - chunk) / PageBytes; ++page) writtenPages[chunk] |= 1u << page;
             at = next;
         }
     }
@@ -6951,31 +6945,8 @@ private:
                 MemoryCore::Get().Pages().NoteGpuWritten(begin, end - begin);
             }
         }
-        if (keepsGpuWrittenPages()) {
-            for (const auto& [begin, end] : writtenRanges) {
-                markResidencyNewer(begin, end);
-            }
-        }
         totals.dispatchSplit[5] += elapsed(dMark);
         return true;
-    }
-
-    void markResidencyNewer(std::uint64_t begin, std::uint64_t end) {
-        constexpr std::uint32_t FullChunkMask = (1u << (ChunkBytes / PageBytes)) - 1u;
-        for (auto at = begin; at < end;) {
-            const auto chunk = at & ~(ChunkBytes - 1u);
-            const auto next = std::min(end, chunk + ChunkBytes);
-            const auto slot = (chunk / ChunkBytes) & (fullWrittenChunks.size() - 1u);
-            if (fullWrittenChunks[slot] != (chunk | 1u)) {
-                const auto first = static_cast<std::uint32_t>((at - chunk) / PageBytes);
-                const auto count = static_cast<std::uint32_t>((next - 1u - chunk) / PageBytes) - first + 1u;
-                const auto bits = (count >= 32u ? ~0u : ((1u << count) - 1u)) << first;
-                auto& mask = writtenPages[chunk];
-                mask |= bits;
-                if ((mask & FullChunkMask) == FullChunkMask) fullWrittenChunks[slot] = chunk | 1u;
-            }
-            at = next;
-        }
     }
 
     std::uint32_t fragmentOutputs(std::span<const Graphics::CompiledShader> shaders) {
@@ -9769,8 +9740,6 @@ private:
     std::set<std::uint64_t> usesNoted;
     std::map<std::string, std::uint64_t> recordTargetReasons;
     std::unordered_map<std::uint64_t, std::uint32_t> smallWrites;
-    std::unordered_map<std::uint64_t, std::uint32_t> writtenPages;
-    std::array<std::uint64_t, 256> fullWrittenChunks{};
     std::vector<std::shared_ptr<Graphics::Buffer>> spareFaults;
     std::vector<std::uint64_t> pendingTableStores;
     std::shared_ptr<Graphics::Buffer> groupReads;
