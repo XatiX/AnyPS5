@@ -12496,7 +12496,9 @@ void commandBufferReleaseTests(const Device& device, Recorder& previous) {
             Require(recorder.Commands() != VK_NULL_HANDLE, "command buffer release: no batch opened");
             recorder.Submit();
             recorder.Sync();
-            Require(recorder.Idle() && probe.Allocated() == batch && probe.Freed() == batch, "command buffer release: after " + std::to_string(batch) + " completed batches " + std::to_string(probe.Allocated()) + " command buffers were allocated and " + std::to_string(probe.Freed()) + " freed (a completed batch kept its command buffer)");
+            const bool recycles = std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr;
+            const bool released = recycles ? probe.Allocated() == 1u && probe.Freed() == 0u : probe.Allocated() == batch && probe.Freed() == batch;
+            Require(recorder.Idle() && released, "command buffer release: after " + std::to_string(batch) + " completed batches " + std::to_string(probe.Allocated()) + " command buffers were allocated and " + std::to_string(probe.Freed()) + " freed (a completed batch neither kept nor recycled its command buffer)");
         }
     }
     previous.Activate();
@@ -15205,7 +15207,7 @@ void graphicsStateTests(const Device& device) {
             drawn(recorder, first);
             const auto commands = recorder.Commands();
             Require(recorder.GraphicsState().Commands() == commands, "the recorder's graphics state records into another command buffer");
-            if (round != 0) Require(commands == previous && reuse.Reused() == round, "the reopened batch did not reuse its command buffer handle");
+            if (round != 0) Require(commands == previous && (std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr || reuse.Reused() == round), "the reopened batch did not reuse its command buffer handle");
             previous = commands;
             expectStateLog(full, "the first draw of batch " + std::to_string(round));
             drawn(recorder, first);
@@ -15230,7 +15232,7 @@ void graphicsStateTests(const Device& device) {
         recorder.FailNextSubmitsForTest(0);
         Require(failed, "the injected submit failure did not surface");
         drawn(recorder, first);
-        Require(recorder.Commands() == abandoned && reuse.Reused() == 1, "the batch opened after the failed submit did not recycle the abandoned command buffer handle");
+        Require(recorder.Commands() == abandoned && (std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr || reuse.Reused() == 1), "the batch opened after the failed submit did not recycle the abandoned command buffer handle");
         expectStateLog(full, "the first draw after a failed submit on a recycled command buffer handle");
         recorder.Submit();
         recorder.Sync();
