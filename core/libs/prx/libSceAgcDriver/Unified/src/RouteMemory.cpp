@@ -364,7 +364,10 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
         auto& kept = found->second;
         if (last <= kept.to && kept.removals == removals) {
             bool current = kept.frame == frame;
-            if (!current && keepsAcrossFrames && kept.generation == generation && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed) {
+            static const bool requeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY") != nullptr;
+            static const bool countsRequeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY_COUNT") != nullptr;
+            if (!current && keepsAcrossFrames && kept.generation == generation && countsRequeries && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) != kept.committed) totals.ownedRequeryMisses.fetch_add(1, std::memory_order_relaxed);
+            if (!current && keepsAcrossFrames && kept.generation == generation && (!requeries || GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed)) {
                 kept.frame = frame;
                 totals.ownedKept.fetch_add(1, std::memory_order_relaxed);
                 current = true;
