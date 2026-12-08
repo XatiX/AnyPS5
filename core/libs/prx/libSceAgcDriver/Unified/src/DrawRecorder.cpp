@@ -775,6 +775,8 @@ struct Totals {
     std::uint64_t tableOverwrittenRevived = 0;
     std::uint64_t tableOverwrittenSkipped = 0;
     std::uint64_t tableOverwrittenWoken = 0;
+    std::uint64_t overwrittenShapesKept = 0;
+    std::uint64_t overwrittenShapesDropped = 0;
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
@@ -2876,7 +2878,7 @@ public:
         line += text;
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
-        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
+        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
             const auto metadata = metadataClears->TakeCounts();
             line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites);
@@ -5765,7 +5767,12 @@ private:
             const auto hitsBefore = totals.sampledMemoHits;
             retireOwnerBlockAt(position);
             std::uint64_t keptAddress = 0;
-            const bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
+            bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
+            if (!kept && overwrittenShapeKept(deferred.request, hoist.table, keptAddress)) {
+                kept = true;
+                if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
+                if (position < entry.overwritten.size()) entry.overwritten[position] = 1u;
+            }
             if (kept) {
                 if (overwrittenWaiting.size() >= 262144u) overwrittenWaiting.clear();
                 overwrittenWaiting[keptAddress].emplace_back(base->lineage, static_cast<std::uint32_t>(position));
@@ -8436,6 +8443,41 @@ private:
         return keeps;
     }
 
+    static bool keepsOverwrittenAcrossTables() {
+        static const bool keeps = std::getenv("APS5_RECODE_TABLE_OVERWRITTEN_PER_TABLE") == nullptr;
+        return keeps && keepsOverwrittenTableImages();
+    }
+
+    static std::uint64_t shapeHash(const Images::SurfaceKey& key) {
+        std::uint64_t hash = key.address * 0x9e3779b97f4a7c15ull;
+        const std::uint64_t parts[] = {key.bytes, std::uint64_t{key.width} | (std::uint64_t{key.height} << 20u) | (std::uint64_t{key.depth} << 40u), std::uint64_t{key.format} | (std::uint64_t{key.mips} << 16u) | (std::uint64_t{key.tileMode} << 32u) | (std::uint64_t{key.dimension} << 48u), std::uint64_t{key.pitch} | (std::uint64_t{key.pipeBankXor} << 32u)};
+        for (const auto part : parts) hash = (hash ^ part) * 0x100000001b3ull;
+        return hash;
+    }
+
+    void noteOverwrittenShape(const Images::SurfaceKey& key) {
+        if (!keepsOverwrittenAcrossTables()) return;
+        if (overwrittenShapes.size() >= 65536u) overwrittenShapes.clear();
+        overwrittenShapes[shapeHash(key)] = Events::Shared().Serial();
+    }
+
+    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address) {
+        if (overwrittenShapes.empty() || table == nullptr) return false;
+        std::string why;
+        const auto key = Images::KeyOf(request.words, why);
+        if (!key.has_value() || key->surface.bytes == 0u) return false;
+        const auto found = overwrittenShapes.find(shapeHash(key->surface));
+        if (found == overwrittenShapes.end()) return false;
+        if (table->HoldsSeededBacking(key->surface) || Events::Shared().ChangedWithoutOwnerSince(key->surface.address, key->surface.bytes, found->second)) {
+            overwrittenShapes.erase(found);
+            totals.overwrittenShapesDropped++;
+            return false;
+        }
+        address = key->surface.address;
+        totals.overwrittenShapesKept++;
+        return true;
+    }
+
     static void markOverwritten(TableImages& held, std::size_t position) {
         if (held.overwritten.size() < held.records.size()) held.overwritten.resize(held.records.size(), 0u);
         held.overwritten[position] = 1u;
@@ -8757,7 +8799,10 @@ private:
             outcome += ", asked " + handOverAsk;
             handOverAsk.clear();
         }
-        if (askWrites) record->handedToWrite = true;
+        if (askWrites) {
+            record->handedToWrite = true;
+            noteOverwrittenShape(record->key);
+        }
         table.Retire(record, outcome.c_str());
         totals.shapesHandedOver++;
         return true;
@@ -9771,6 +9816,7 @@ private:
     std::vector<Graphics::Recorder::RunAccess> runAccessScratch;
     std::vector<std::uint64_t> createdScratch;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint32_t>>> overwrittenWaiting;
+    std::unordered_map<std::uint64_t, std::uint64_t> overwrittenShapes;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;
     static constexpr std::uint32_t RebaseEmptyKey = ~std::uint32_t{0};
