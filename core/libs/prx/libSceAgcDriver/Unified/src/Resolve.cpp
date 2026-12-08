@@ -2167,16 +2167,18 @@ private:
             std::uint64_t removals = 0;
             std::uint64_t frame = 0;
             std::uint64_t mapped = 0;
+            bool known = false;
         };
         thread_local std::array<Entry, 4096> cache{};
+        static const bool cachesMisses = std::getenv("APS5_RECODE_KNOWN_READ_RETRY_MISSES") == nullptr;
         auto& residency = ResidencyService::Get();
         const auto frame = residency.Frame();
         auto& entry = cache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u)];
-        if (cachesTranslations() && entry.mapped != 0u && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame) return entry.mapped;
+        if (cachesTranslations() && entry.known && (entry.mapped != 0u || cachesMisses) && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame) return entry.mapped;
         const auto reach = std::max<std::uint64_t>(bytes, 32u);
         auto mapped = residency.TranslateMapped(address, reach);
         if (mapped == 0u && reach != bytes) mapped = residency.TranslateMapped(address, bytes);
-        if (mapped != 0u) entry = {address, bytes, removals, frame, mapped};
+        if (mapped != 0u || cachesMisses) entry = {address, bytes, removals, frame, mapped, true};
         return mapped;
     }
 
