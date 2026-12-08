@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <cstring>
@@ -536,8 +537,8 @@ struct LaneWatch {
     std::atomic<std::uint32_t> kind{0};
     std::atomic<std::uint32_t> queue{~0u};
     std::atomic<std::int64_t> since{0};
-    std::array<std::atomic<const char*>, 8> stageNames{};
-    std::array<std::atomic<std::uint64_t>, 8> stageNanoseconds{};
+    std::array<std::atomic<const char*>, 16> stageNames{};
+    std::array<std::atomic<std::uint64_t>, 16> stageNanoseconds{};
 };
 
 bool timesLaneStages() {
@@ -639,6 +640,20 @@ void copyBuildState(QueueState& into, const QueueState& live) {
 bool poolsDispatches() {
     static const bool on = std::getenv("APS5_RECODE_POOL_DISPATCHES") != nullptr;
     return on;
+}
+
+bool workerCommits() {
+    static const bool on = std::getenv("APS5_RECODE_NO_WORKER_COMMIT") == nullptr;
+    return on;
+}
+
+std::size_t pendingLimit() {
+    static const std::size_t limit = [] {
+        const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{8};
+    }();
+    return limit;
 }
 
 std::size_t poolWorkers() {
@@ -826,6 +841,7 @@ struct BuiltDrawJob {
     TemplateTable* templates = nullptr;
     bool verify = false;
     bool dispatch = false;
+    bool passthrough = false;
     ShaderRecompiler::SpirvTarget wave32;
     ShaderRecompiler::SpirvTarget wave64;
     ProgramSet programs;
@@ -840,9 +856,10 @@ struct BuiltDrawJob {
 class ProgramBuilderPool {
 public:
 
-    void Submit(std::shared_ptr<BuiltDrawJob> job) {
+    void Submit(std::shared_ptr<BuiltDrawJob> job, const std::function<void(std::uint32_t)>& onDone) {
         std::lock_guard lock(mutex);
         if (!started) {
+            committed = onDone;
             started = true;
             for (std::size_t i = 0; i < poolWorkers(); ++i) std::thread([this, i] {
                 if (i == 0u) StartBuilderSampler();
@@ -885,12 +902,14 @@ private:
                 job->done.store(true, std::memory_order_release);
             }
             job->doneCv.notify_all();
+            if (committed && workerCommits()) committed(job->operation.queue);
         }
     }
 
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<std::shared_ptr<BuiltDrawJob>> queue;
+    std::function<void(std::uint32_t)> committed;
     bool started = false;
 };
 
@@ -1011,7 +1030,7 @@ public:
             if (!routesQueue(operation.queue)) return;
             if (poolsDispatches() && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
                 if (hasPendingWriters(operation.queue)) {
-                    drainQueue(operation.queue);
+                    drainQueue(operation.queue, 0u, false, "awaiting builds: pending writers before a pooled dispatch");
                     waitCapturedWriters(operation.queue);
                 }
                 awaitOwnRecord(operation.queue);
@@ -1032,12 +1051,12 @@ public:
                     std::lock_guard pendingLock(pendingMutex);
                     pendingBuilds[operation.queue].push_back(job);
                 }
-                builderPool.Submit(job);
-                drainQueue(operation.queue, 8u, false);
+                builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); });
+                drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a dispatch");
                 drainQueue(operation.queue, 0u, true);
                 return;
             }
-            drainQueue(operation.queue);
+            drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial dispatch");
             std::shared_ptr<const ResolvedDraw> dispatch;
             std::shared_ptr<VulkanDevice> device;
             const Graphics::Context* bound = nullptr;
@@ -1066,7 +1085,8 @@ public:
             return;
         }
         if (!IsDraw(operation.kind)) {
-            drainQueue(operation.queue);
+            if (workerCommits() && Loop::OwnsLoop() && (!orderingWait(operation) || (!resolvesAfterRecord(operation.queue) && !resolvesAfterWaits(operation.queue))) && deferBehindBuilds(operation, state)) return;
+            drainQueue(operation.queue, 0u, false, "awaiting builds: before a non-draw");
             if (Loop::OwnsLoop()) {
                 Loop::QueueFor(operation.queue).Push(loopItem(operation, nullptr, state));
                 notePushed(operation);
@@ -1075,7 +1095,7 @@ public:
         }
         if (operation.resolved) {
             if (const auto metadata = Graphics::DecodeColorMetadataPass(state.Live())) {
-                drainQueue(operation.queue);
+                drainQueue(operation.queue, 0u, false, "awaiting builds: before a color metadata pass");
                 if (Loop::OwnsLoop()) {
                     auto item = loopItem(operation, nullptr, state);
                     item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
@@ -1087,7 +1107,7 @@ public:
         }
         if (operation.resolved && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
             if (hasPendingWriters(operation.queue)) {
-                drainQueue(operation.queue);
+                drainQueue(operation.queue, 0u, false, "awaiting builds: pending writers before a pooled draw");
                 waitCapturedWriters(operation.queue);
             }
             awaitOwnRecord(operation.queue);
@@ -1105,12 +1125,12 @@ public:
                 std::lock_guard pendingLock(pendingMutex);
                 pendingBuilds[operation.queue].push_back(job);
             }
-            builderPool.Submit(job);
-            drainQueue(operation.queue, 8u, false);
+            builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); });
+            drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a draw");
             drainQueue(operation.queue, 0u, true);
             return;
         }
-        drainQueue(operation.queue);
+        drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial draw");
         std::shared_ptr<const ResolvedDraw> draw;
         if (operation.resolved) {
             awaitOwnRecord(operation.queue);
@@ -1421,40 +1441,135 @@ private:
         return resolveStages(totals, std::move(draw), job.programs, beforeTargets, slotsStarted);
     }
 
-    void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false) {
+    bool deferBehindBuilds(const Operation& operation, const ResolveInput& state) {
+        auto job = std::make_shared<BuiltDrawJob>();
+        job->operation = operation;
+        job->passthrough = true;
+        job->done.store(true, std::memory_order_release);
+        {
+            std::lock_guard pendingLock(pendingMutex);
+            auto found = pendingBuilds.find(operation.queue);
+            if (found == pendingBuilds.end() || found->second.empty()) return false;
+        }
+        job->item = loopItem(operation, nullptr, state);
+        {
+            std::lock_guard pendingLock(pendingMutex);
+            pendingBuilds[operation.queue].push_back(job);
+        }
+        askCommit(operation.queue);
+        return true;
+    }
+
+    void askCommit(std::uint32_t queue) {
+        {
+            std::lock_guard lock(commitThreadMutex);
+            commitAsked.insert(queue);
+            if (!commitThreadStarted) {
+                commitThreadStarted = true;
+                std::thread([this] { commitLoop(); }).detach();
+            }
+        }
+        commitThreadCv.notify_one();
+    }
+
+    void commitLoop() {
         for (;;) {
-            std::shared_ptr<BuiltDrawJob> job;
+            std::set<std::uint32_t> queues;
             {
-                std::lock_guard pendingLock(pendingMutex);
-                auto found = pendingBuilds.find(queue);
-                if (found == pendingBuilds.end() || found->second.size() <= keepLimit) break;
-                if (onlyReady && !found->second.front()->done.load(std::memory_order_acquire)) break;
-                job = std::move(found->second.front());
-                found->second.pop_front();
+                std::unique_lock lock(commitThreadMutex);
+                commitThreadCv.wait(lock, [&] { return !commitAsked.empty(); });
+                queues.swap(commitAsked);
             }
+            for (const auto queue : queues) commitReady(queue);
+        }
+    }
+
+    std::mutex& commitMutexFor(std::uint32_t queue) {
+        std::lock_guard pendingLock(pendingMutex);
+        auto& slot = commitMutexes[queue];
+        if (slot == nullptr) slot = std::make_unique<std::mutex>();
+        return *slot;
+    }
+
+    std::shared_ptr<BuiltDrawJob> takeReady(std::uint32_t queue, std::size_t keepLimit, std::shared_ptr<BuiltDrawJob>& waitFor) {
+        std::lock_guard pendingLock(pendingMutex);
+        auto found = pendingBuilds.find(queue);
+        if (found == pendingBuilds.end() || found->second.size() <= keepLimit) return nullptr;
+        if (!found->second.front()->done.load(std::memory_order_acquire)) {
+            waitFor = found->second.front();
+            return nullptr;
+        }
+        auto job = std::move(found->second.front());
+        found->second.pop_front();
+        return job;
+    }
+
+    void commitJob(std::uint32_t queue, BuiltDrawJob& job) {
+        if (job.passthrough) {
+            Loop::QueueFor(queue).Push(std::move(job.item));
+            notePushed(job.operation);
+            return;
+        }
+        StageCosts::Note(StageCosts::Stage::Resolve, 0u, 1u);
+        std::shared_ptr<const ResolvedDraw> draw;
+        std::shared_ptr<VulkanDevice> device;
+        const Graphics::Context* bound = nullptr;
+        if (checksParallelBuilds()) waitCapturedWriters(queue);
+        {
+            std::lock_guard lock(mutex);
+            if (checksParallelBuilds()) checkBuiltDraw(job);
+            draw = job.dispatch ? finishBuiltDispatch(job) : finishBuiltDraw(job);
+            device = attached;
+            bound = context.get();
+        }
+        noteWriters(job.operation, draw.get());
+        if (job.dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
+        job.item.resolved = std::move(draw);
+        Loop::QueueFor(queue).Push(std::move(job.item));
+        notePushed(job.operation);
+    }
+
+    void commitReady(std::uint32_t queue) {
+        auto& commitMutex = commitMutexFor(queue);
+        std::lock_guard commitLock(commitMutex);
+        const auto previous = resolvingQueue;
+        resolvingQueue = queue;
+        for (;;) {
+            std::shared_ptr<BuiltDrawJob> waitFor;
+            auto job = takeReady(queue, 0u, waitFor);
+            if (job == nullptr) break;
+            try {
+                commitJob(queue, *job);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[recode-resolve] commit on a builder threw: %s\n", error.what());
+                job->item.resolved = nullptr;
+                Loop::QueueFor(queue).Push(std::move(job->item));
+                notePushed(job->operation);
+            }
+        }
+        resolvingQueue = previous;
+    }
+
+    void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false, const char* why = nullptr) {
+        auto& commitMutex = commitMutexFor(queue);
+        for (;;) {
+            std::shared_ptr<BuiltDrawJob> waitFor;
+            {
+                std::lock_guard commitLock(commitMutex);
+                for (;;) {
+                    auto job = takeReady(queue, keepLimit, waitFor);
+                    if (job == nullptr) break;
+                    commitJob(queue, *job);
+                }
+            }
+            if (waitFor == nullptr || onlyReady) return;
             const auto wallStarted = std::chrono::steady_clock::now();
-            if (!job->done.load(std::memory_order_acquire)) {
-                const LaneStage watched(queue, job->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
-                std::unique_lock doneLock(job->doneMutex);
-                job->doneCv.wait(doneLock, [&] { return job->done.load(std::memory_order_acquire); });
-            }
-            StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 1u);
-            std::shared_ptr<const ResolvedDraw> draw;
-            std::shared_ptr<VulkanDevice> device;
-            const Graphics::Context* bound = nullptr;
-            if (checksParallelBuilds()) waitCapturedWriters(queue);
             {
-                std::lock_guard lock(mutex);
-                if (checksParallelBuilds()) checkBuiltDraw(*job);
-                draw = job->dispatch ? finishBuiltDispatch(*job) : finishBuiltDraw(*job);
-                device = attached;
-                bound = context.get();
+                const LaneStage watched(queue, why != nullptr ? why : waitFor->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
+                std::unique_lock doneLock(waitFor->doneMutex);
+                waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
             }
-            noteWriters(job->operation, draw.get());
-            if (job->dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
-            job->item.resolved = std::move(draw);
-            Loop::QueueFor(queue).Push(std::move(job->item));
-            notePushed(job->operation);
+            StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 0u);
         }
     }
 
@@ -2324,6 +2439,11 @@ private:
     std::atomic<bool> hasRefill{false};
     std::mutex pendingMutex;
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
+    std::map<std::uint32_t, std::unique_ptr<std::mutex>> commitMutexes;
+    std::mutex commitThreadMutex;
+    std::condition_variable commitThreadCv;
+    std::set<std::uint32_t> commitAsked;
+    bool commitThreadStarted = false;
     ProgramBuilderPool builderPool;
     std::unique_ptr<Tables::TableMirror> mirror;
     Tables::TableResolutions resolutions{Tables::ResolutionBytes, std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr, std::getenv("APS5_RECODE_TABLE_MEMO_IDLE") != nullptr ? std::strtoull(std::getenv("APS5_RECODE_TABLE_MEMO_IDLE"), nullptr, 10) : Tables::ResolutionIdleFinds};
