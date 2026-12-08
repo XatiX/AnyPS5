@@ -850,6 +850,7 @@ struct Totals {
     std::uint64_t inputsMerged = 0;
     std::map<std::string, std::uint64_t> reasons;
     std::map<std::string, std::uint64_t> dropSources;
+    std::map<std::string, std::uint64_t> overwrittenDropSources;
     std::map<std::string, std::uint64_t> foreignOverlaps;
     std::uint64_t foreignOverlapLines = 0;
 };
@@ -2892,6 +2893,11 @@ public:
         if (!totals.dropSources.empty()) {
             line += "; dropped hand-overs by ownerless change source:";
             for (const auto& [source, count] : totals.dropSources) line += " " + source + " " + std::to_string(count) + ",";
+            line.pop_back();
+        }
+        if (!totals.overwrittenDropSources.empty()) {
+            line += "; overwritten table shapes forgotten by:";
+            for (const auto& [source, count] : totals.overwrittenDropSources) line += " " + source + " " + std::to_string(count) + ",";
             line.pop_back();
         }
         if (!totals.foreignOverlaps.empty()) {
@@ -8468,7 +8474,10 @@ private:
         if (!key.has_value() || key->surface.bytes == 0u) return false;
         const auto found = overwrittenShapes.find(shapeHash(key->surface));
         if (found == overwrittenShapes.end()) return false;
-        if (table->HoldsSeededBacking(key->surface) || Events::Shared().ChangedWithoutOwnerSince(key->surface.address, key->surface.bytes, found->second)) {
+        const bool seeded = table->HoldsSeededBacking(key->surface);
+        if (seeded || Events::Shared().ChangedByCpuSince(key->surface.address, key->surface.bytes, found->second)) {
+            const auto* source = seeded ? "a record of the shape" : Events::Shared().SourceWithoutOwner(key->surface.address, key->surface.bytes, found->second);
+            totals.overwrittenDropSources[source != nullptr ? source : "untracked"]++;
             overwrittenShapes.erase(found);
             totals.overwrittenShapesDropped++;
             return false;

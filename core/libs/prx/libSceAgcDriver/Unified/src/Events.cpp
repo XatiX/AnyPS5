@@ -258,6 +258,36 @@ bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t by
     return false;
 }
 
+std::uint64_t ChangeLog::NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source) {
+    const auto epoch = Note(address, bytes, 0, source);
+    if (bytes == 0) return epoch;
+    const auto first = address / BucketBytes;
+    const auto last = (address + bytes - 1) / BucketBytes;
+    const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
+    for (auto index = first; index < end;) {
+        if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
+            blocks[blockOf(index)].epochCpu.store(epoch, std::memory_order_release);
+            index += BucketsPerBlock;
+            continue;
+        }
+        buckets[bucketOf(index * BucketBytes)].epochCpu.store(epoch, std::memory_order_release);
+        ++index;
+    }
+    return epoch;
+}
+
+bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
+    if (bytes == 0) return false;
+    const auto first = address / BucketBytes;
+    const auto last = (address + bytes - 1) / BucketBytes;
+    if (last - first + 1 >= BucketCount) return true;
+    for (auto index = first; index <= last; ++index) {
+        if (blocks[blockOf(index)].epochCpu.load(std::memory_order_acquire) > stamp) return true;
+        if (buckets[bucketOf(index * BucketBytes)].epochCpu.load(std::memory_order_acquire) > stamp) return true;
+    }
+    return false;
+}
+
 bool ChangeLog::RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const {
     return std::ranges::any_of(regionIndices, [&](std::uint32_t region) { return regions[region].load(std::memory_order_acquire) > stamp; });
 }

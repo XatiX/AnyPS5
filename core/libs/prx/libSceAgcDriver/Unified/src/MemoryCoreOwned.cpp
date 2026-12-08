@@ -370,7 +370,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
     written.Take(address, bytes, serial);
     diffLandedBytes.fetch_add(changed, std::memory_order_relaxed);
     diffUnchangedBytes.fetch_add(bytes - changed, std::memory_order_relaxed);
-    if (changed != 0) Events::Shared().Note(address, bytes, 0, "landed diffs");
+    if (changed != 0) Events::Shared().NoteCpu(address, bytes, "landed diffs");
     const bool stale = std::memcmp(view, after.data(), bytes) != 0;
     const auto uploads = stale ? withoutUnlandedWrites({DirtyRange{address, bytes}}) : std::vector<DirtyRange>{};
     lock.unlock();
@@ -436,7 +436,7 @@ std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t compl
         smallReads.fetch_add(1, std::memory_order_relaxed);
         smallReadBytes.fetch_add(span, std::memory_order_relaxed);
     }
-    if (changed != 0) Events::Shared().Note(begin, span, 0, "landed pieces");
+    if (changed != 0) Events::Shared().NoteCpu(begin, span, "landed pieces");
     lock.unlock();
     current->Upload(begin, span);
     return changed;
