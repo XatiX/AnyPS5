@@ -529,6 +529,47 @@ void noteWriters(const Operation& operation, const ResolvedDraw* resolved) {
     }
 }
 
+struct LaneWatch {
+    std::atomic<const char*> stage{"idle"};
+    std::atomic<std::uint64_t> submission{0};
+    std::atomic<std::uint32_t> offset{0};
+    std::atomic<std::uint32_t> kind{0};
+    std::atomic<std::uint32_t> queue{~0u};
+    std::atomic<std::int64_t> since{0};
+};
+
+std::array<LaneWatch, 8>& laneWatches() {
+    static std::array<LaneWatch, 8> watches;
+    return watches;
+}
+
+std::int64_t watchNow() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+LaneWatch& laneWatch(std::uint32_t queue) {
+    return laneWatches()[(queue >> 3u) & 7u];
+}
+
+const char* swapLaneStage(std::uint32_t queue, const char* stage) {
+    auto& watch = laneWatch(queue);
+    watch.queue.store(queue, std::memory_order_relaxed);
+    watch.since.store(watchNow(), std::memory_order_relaxed);
+    return watch.stage.exchange(stage, std::memory_order_relaxed);
+}
+
+class LaneStage {
+public:
+    LaneStage(std::uint32_t queue, const char* stage) : queue(queue), previous(swapLaneStage(queue, stage)) {}
+    ~LaneStage() { swapLaneStage(queue, previous); }
+    LaneStage(const LaneStage&) = delete;
+    LaneStage& operator=(const LaneStage&) = delete;
+
+private:
+    std::uint32_t queue;
+    const char* previous;
+};
+
 void waitCapturedWriters(std::uint32_t queue) {
     if (!tracksWriters()) return;
     auto& all = pendingWriters();
@@ -538,6 +579,7 @@ void waitCapturedWriters(std::uint32_t queue) {
         std::erase_if(all.writers, [](const PendingWriter& writer) { return Loop::Passed(writer.queue, writer.submission, writer.packetOffset); });
         std::ranges::copy_if(all.writers, std::back_inserter(due), [&](const PendingWriter& writer) { return writer.queue == queue; });
     }
+    const LaneStage watched(queue, "awaiting captured writers");
     for (const auto& writer : due) {
         all.waits.fetch_add(1, std::memory_order_relaxed);
         if (Loop::WaitPassed(writer.queue, writer.submission, writer.packetOffset, std::chrono::milliseconds(2000))) continue;
@@ -743,6 +785,7 @@ void awaitOwnRecord(std::uint32_t queue) {
     }
     if (Loop::Passed(queue, last.first, last.second)) return;
     state.waits.fetch_add(1, std::memory_order_relaxed);
+    const LaneStage watched(queue, "awaiting its own record"); 
     if (!resolvesAfterRecord(queue)) {
         for (std::uint32_t round = 0; round < 10u; ++round) {
             if (Loop::WaitPassed(queue, last.first, last.second, std::chrono::milliseconds(2000))) return;
@@ -937,6 +980,11 @@ public:
     }
 
     void Consume(const Operation& operation, const ResolveInput& state) {
+        auto& watch = laneWatch(operation.queue);
+        watch.submission.store(operation.submission, std::memory_order_relaxed);
+        watch.offset.store(operation.packetOffset, std::memory_order_relaxed);
+        watch.kind.store(static_cast<std::uint32_t>(operation.kind), std::memory_order_relaxed);
+        const LaneStage watched(operation.queue, "resolving");
         if (operation.kind == OpKind::Flip) noteRepeatFrame();
         if (IsDispatch(operation.kind)) {
             if (!routesQueue(operation.queue)) return;
@@ -1214,6 +1262,7 @@ private:
     std::uint64_t parallelChecks = 0;
     std::uint64_t parallelMismatches = 0;
     std::uint64_t parallelMismatchesReported = 0;
+    std::uint64_t dispatchMismatchesReported = 0;
     std::map<std::string, std::uint64_t> parallelMismatchKinds;
     std::chrono::steady_clock::time_point parallelReported = std::chrono::steady_clock::now();
 
@@ -1245,9 +1294,13 @@ private:
             auto kind = difference;
             if (const auto word = kind.find(" word "); word != std::string::npos) kind = kind.substr(0, word);
             if (const auto reads = kind.find("decode reads "); reads != std::string::npos) kind = kind.substr(0, reads + 12u);
+            if (job.dispatch) kind = "dispatch " + kind;
             parallelMismatchKinds[kind.substr(0, 120)]++;
-            if (parallelMismatchesReported < 60u) {
-                parallelMismatchesReported++;
+            const bool readsOnly = difference.rfind("decode reads", 0) == 0;
+            const bool reported = job.dispatch ? !readsOnly && dispatchMismatchesReported < 40u : parallelMismatchesReported < 60u;
+            if (reported) {
+                if (job.dispatch) dispatchMismatchesReported++;
+                else parallelMismatchesReported++;
                 std::fprintf(stderr, "[recode-parallel-check] queue 0x%x submission %llu offset %u program %016llx: %s\n", job.operation.queue, static_cast<unsigned long long>(job.operation.submission), job.operation.packetOffset, static_cast<unsigned long long>(Downgrades::ProgramHash(program)), difference.c_str());
             }
         }
@@ -1360,6 +1413,7 @@ private:
             }
             const auto wallStarted = std::chrono::steady_clock::now();
             if (!job->done.load(std::memory_order_acquire)) {
+                const LaneStage watched(queue, job->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
                 std::unique_lock doneLock(job->doneMutex);
                 job->doneCv.wait(doneLock, [&] { return job->done.load(std::memory_order_acquire); });
             }
@@ -2454,6 +2508,19 @@ void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes) {
 std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits() {
     auto& all = pendingWriters();
     return {all.waits.load(std::memory_order_relaxed), all.timeouts.load(std::memory_order_relaxed)};
+}
+
+std::string LaneLine() {
+    std::string line;
+    const auto now = watchNow();
+    for (const auto& watch : laneWatches()) {
+        const auto queue = watch.queue.load(std::memory_order_relaxed);
+        if (queue == ~0u) continue;
+        char text[256];
+        std::snprintf(text, sizeof(text), "%sq0x%x %s for %.1f s (submission %llu offset %u kind %u)", line.empty() ? "" : "; ", queue, watch.stage.load(std::memory_order_relaxed), static_cast<double>(now - watch.since.load(std::memory_order_relaxed)) / 1e9, static_cast<unsigned long long>(watch.submission.load(std::memory_order_relaxed)), watch.offset.load(std::memory_order_relaxed), watch.kind.load(std::memory_order_relaxed));
+        line += text;
+    }
+    return line;
 }
 
 std::string Line() {

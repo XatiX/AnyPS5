@@ -80,6 +80,7 @@ void Consume(const Operation& operation, const DecodeState& state);
 void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits();
 [[nodiscard]] std::string Line();
+[[nodiscard]] std::string LaneLine();
 [[nodiscard]] std::string TakeRefusal();
 [[nodiscard]] std::chrono::milliseconds HandoffWait();
 [[nodiscard]] PacketTable<ResolvedDraw>& ResolvedDraws();

@@ -893,7 +893,7 @@ private:
         }
         const auto device = Resolve::AttachedDevice();
         const auto* recorder = device != nullptr ? device->graphicsContext().recorder : nullptr;
-        std::fprintf(stderr, "[recode-loop] queue 0x%x idle %.1f s, recorder %s; last label stores:%s\n%s\n", queue, std::chrono::duration<double>(now - lastWork).count(), recorder == nullptr ? "none" : recorder->Idle() ? "idle" : "busy", line.c_str(), Releases::Line().c_str());
+        std::fprintf(stderr, "[recode-loop] queue 0x%x idle %.1f s, recorder %s; last label stores:%s\n%s\n[recode-lanes] %s\n", queue, std::chrono::duration<double>(now - lastWork).count(), recorder == nullptr ? "none" : recorder->Idle() ? "idle" : "busy", line.c_str(), Releases::Line().c_str(), Resolve::LaneLine().c_str());
     }
 
     void honourSubmitRequest() {
