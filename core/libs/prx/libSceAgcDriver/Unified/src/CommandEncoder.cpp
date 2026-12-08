@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 
 #include <array>
@@ -19,7 +20,7 @@ namespace AgcDriver::Unified::CommandEncoder {
 namespace {
 
 const char* modeValue() {
-    static const char* const value = std::getenv("APS5_RECODE_ENCODER");
+    static const char* const value = RouteValue("APS5_RECODE_ENCODER");
     return value;
 }
 
