@@ -164,6 +164,7 @@ bool onOwner() {
     LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) LOCKED(vkEndCommandBuffer) LOCKED(vkResetCommandBuffer) \
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
     LOCKED(vkFreeDescriptorSets) \
+    UNLOCKED(vkResetDescriptorPool) UNLOCKED(vkAllocateMemory) UNLOCKED(vkQueueBindSparse) \
     UNLOCKED(vkQueueSubmit) UNLOCKED(vkQueueSubmit2) UNLOCKED(vkQueueSubmit2KHR) UNLOCKED(vkQueueWaitIdle) UNLOCKED(vkDeviceWaitIdle) UNLOCKED(vkDestroyDevice) \
     DESTROY(vkDestroyImageView) DESTROY(vkDestroyBuffer) DESTROY(vkDestroyPipeline) DESTROY(vkDestroyPipelineLayout) DESTROY(vkDestroyDescriptorSetLayout) \
     DESTROY(vkDestroyImage) DESTROY(vkFreeMemory) DESTROY(vkDestroyDescriptorPool) DESTROY(vkDestroyRenderPass) DESTROY(vkDestroyFramebuffer) \
