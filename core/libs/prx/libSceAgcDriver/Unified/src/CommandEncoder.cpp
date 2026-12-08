@@ -39,7 +39,13 @@ bool syncMode() {
     return on;
 }
 
+bool deferSubmits() {
+    static const bool on = enabledMode() && !syncMode() && !batchMode() && std::getenv("APS5_RECODE_ENCODER_SUBMIT") != nullptr;
+    return on;
+}
+
 constexpr std::size_t RingBytes = std::size_t{16} << 20;
+constexpr std::uint32_t DeferredSubmitLimit = 8u;
 constexpr std::uint32_t WrapKind = 0xffffffffu;
 
 constexpr std::size_t align16(std::size_t value) {
@@ -99,6 +105,7 @@ struct Stats {
     std::atomic<std::uint64_t> bytes{0};
     std::atomic<std::uint64_t> foreignBegins{0};
     std::atomic<std::uint64_t> destroys{0};
+    std::atomic<std::uint64_t> submitsDeferred{0};
 };
 
 Stats& stats() {
@@ -162,11 +169,12 @@ bool onOwner() {
     CUSTOM(vkCmdBeginRendering) CUSTOM(vkCmdBeginRenderingKHR) CUSTOM(vkAllocateCommandBuffers) CUSTOM(vkFreeCommandBuffers) CUSTOM(vkBeginCommandBuffer) \
     LOCKED(vkCmdPipelineBarrier2) LOCKED(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
     LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) LOCKED(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
-    LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) LOCKED(vkEndCommandBuffer) LOCKED(vkResetCommandBuffer) \
+    CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) \
+    LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) LOCKED(vkResetCommandBuffer) \
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
     LOCKED(vkFreeDescriptorSets) \
     UNLOCKED(vkResetDescriptorPool) UNLOCKED(vkAllocateMemory) UNLOCKED(vkQueueBindSparse) \
-    UNLOCKED(vkQueueSubmit) UNLOCKED(vkQueueSubmit2) UNLOCKED(vkQueueSubmit2KHR) UNLOCKED(vkQueueWaitIdle) UNLOCKED(vkDeviceWaitIdle) UNLOCKED(vkDestroyDevice) \
+    UNLOCKED(vkQueueSubmit2) UNLOCKED(vkQueueSubmit2KHR) UNLOCKED(vkQueueWaitIdle) UNLOCKED(vkDeviceWaitIdle) UNLOCKED(vkDestroyDevice) \
     DESTROY(vkDestroyImageView) DESTROY(vkDestroyBuffer) DESTROY(vkDestroyPipeline) DESTROY(vkDestroyPipelineLayout) DESTROY(vkDestroyDescriptorSetLayout) \
     DESTROY(vkDestroyImage) DESTROY(vkFreeMemory) DESTROY(vkDestroyDescriptorPool) DESTROY(vkDestroyRenderPass) DESTROY(vkDestroyFramebuffer) \
     DESTROY(vkDestroyQueryPool) DESTROY(vkDestroySampler)
@@ -327,12 +335,11 @@ struct DrainedCall<R (VKAPI_PTR*)(A...)> {
         if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
         else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
         Drain();
-        if constexpr (Locked) {
+        if (Locked || deferSubmits()) {
             std::lock_guard lock(poolMutex());
             return real<Pfn>(Kind)(args...);
-        } else {
-            return real<Pfn>(Kind)(args...);
         }
+        return real<Pfn>(Kind)(args...);
     }
 };
 
@@ -345,14 +352,168 @@ void direct(A... args) {
     real<Pfn>(Kind)(args...);
 }
 
+void failDeferred(const char* call, VkResult result) {
+    std::fprintf(stderr, "[recode-encoder] deferred %s failed: %d\n", call, static_cast<int>(result));
+    std::fflush(stderr);
+    std::abort();
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info) {
     const bool own = onOwner();
+    if (own && deferSubmits() && info != nullptr && info->pNext == nullptr && info->pInheritanceInfo == nullptr) {
+        Out out{reserve(32u, K_vkBeginCommandBuffer)};
+        out.value(commands);
+        out.value(info->flags);
+        commit();
+        return VK_SUCCESS;
+    }
     if (own) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
     else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
     Drain();
     std::lock_guard lock(poolMutex());
     if (own && !syncMode() && privateBuffers != nullptr && privateBuffers->find(commands) == privateBuffers->end()) stats().foreignBegins.fetch_add(1, std::memory_order_relaxed);
     return real<PFN_vkBeginCommandBuffer>(K_vkBeginCommandBuffer)(commands, info);
+}
+
+void replayBeginCommandBuffer(const std::byte* at) {
+    In in{at};
+    const auto commands = in.value<VkCommandBuffer>();
+    VkCommandBufferBeginInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    info.flags = in.value<VkCommandBufferUsageFlags>();
+    const auto result = real<PFN_vkBeginCommandBuffer>(K_vkBeginCommandBuffer)(commands, &info);
+    if (result != VK_SUCCESS) failDeferred("vkBeginCommandBuffer", result);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
+    if (!deferSubmits() || !onOwner()) {
+        if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
+        else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        Drain();
+        std::lock_guard lock(poolMutex());
+        return real<PFN_vkEndCommandBuffer>(K_vkEndCommandBuffer)(commands);
+    }
+    Out out{reserve(16u, K_vkEndCommandBuffer)};
+    out.value(commands);
+    commit();
+    return VK_SUCCESS;
+}
+
+void replayEndCommandBuffer(const std::byte* at) {
+    In in{at};
+    const auto commands = in.value<VkCommandBuffer>();
+    const auto result = real<PFN_vkEndCommandBuffer>(K_vkEndCommandBuffer)(commands);
+    if (result != VK_SUCCESS) failDeferred("vkEndCommandBuffer", result);
+}
+
+bool deferrableSubmits(std::uint32_t count, const VkSubmitInfo* submits) {
+    if (count > DeferredSubmitLimit || (count != 0u && submits == nullptr)) return false;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto* next = static_cast<const VkBaseInStructure*>(submits[index].pNext);
+        if (next == nullptr) continue;
+        if (next->sType != VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO || next->pNext != nullptr) return false;
+    }
+    return true;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    if (!deferSubmits() || !onOwner() || !deferrableSubmits(count, submits)) {
+        if (onOwner()) stats().ownerDirect.fetch_add(1, std::memory_order_relaxed);
+        else stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        Drain();
+        if (deferSubmits()) {
+            std::lock_guard lock(poolMutex());
+            return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
+        }
+        return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
+    }
+    std::size_t bytes = 16u * 3u;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto& submit = submits[index];
+        const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit.pNext);
+        bytes += 16u * 6u + arrayBytes<VkSemaphore>(submit.waitSemaphoreCount) + arrayBytes<VkPipelineStageFlags>(submit.waitSemaphoreCount) + arrayBytes<VkCommandBuffer>(submit.commandBufferCount) + arrayBytes<VkSemaphore>(submit.signalSemaphoreCount);
+        if (timeline != nullptr) bytes += arrayBytes<std::uint64_t>(timeline->waitSemaphoreValueCount) + arrayBytes<std::uint64_t>(timeline->signalSemaphoreValueCount);
+    }
+    Out out{reserve(bytes, K_vkQueueSubmit)};
+    out.value(queue);
+    out.value(fence);
+    out.value(count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto& submit = submits[index];
+        const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit.pNext);
+        const std::uint32_t hasTimeline = timeline != nullptr ? 1u : 0u;
+        const std::uint32_t waitValues = timeline != nullptr ? timeline->waitSemaphoreValueCount : 0u;
+        const std::uint32_t signalValues = timeline != nullptr ? timeline->signalSemaphoreValueCount : 0u;
+        out.value(submit.waitSemaphoreCount);
+        out.value(submit.commandBufferCount);
+        out.value(submit.signalSemaphoreCount);
+        out.value(hasTimeline);
+        out.value(waitValues);
+        out.value(signalValues);
+        out.array(submit.pWaitSemaphores, submit.waitSemaphoreCount);
+        out.array(submit.pWaitDstStageMask, submit.waitSemaphoreCount);
+        out.array(submit.pCommandBuffers, submit.commandBufferCount);
+        out.array(submit.pSignalSemaphores, submit.signalSemaphoreCount);
+        out.array(timeline != nullptr ? timeline->pWaitSemaphoreValues : nullptr, waitValues);
+        out.array(timeline != nullptr ? timeline->pSignalSemaphoreValues : nullptr, signalValues);
+    }
+    stats().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
+    commit();
+    return VK_SUCCESS;
+}
+
+void replayQueueSubmit(const std::byte* at) {
+    In in{at};
+    const auto queue = in.value<VkQueue>();
+    const auto fence = in.value<VkFence>();
+    const auto count = in.value<std::uint32_t>();
+    std::array<VkSubmitInfo, DeferredSubmitLimit> submits{};
+    std::array<VkTimelineSemaphoreSubmitInfo, DeferredSubmitLimit> timelines{};
+    for (std::uint32_t index = 0; index < count; ++index) {
+        auto& submit = submits[index];
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.waitSemaphoreCount = in.value<std::uint32_t>();
+        submit.commandBufferCount = in.value<std::uint32_t>();
+        submit.signalSemaphoreCount = in.value<std::uint32_t>();
+        const auto hasTimeline = in.value<std::uint32_t>();
+        const auto waitValues = in.value<std::uint32_t>();
+        const auto signalValues = in.value<std::uint32_t>();
+        submit.pWaitSemaphores = in.array<VkSemaphore>(submit.waitSemaphoreCount);
+        submit.pWaitDstStageMask = in.array<VkPipelineStageFlags>(submit.waitSemaphoreCount);
+        submit.pCommandBuffers = in.array<VkCommandBuffer>(submit.commandBufferCount);
+        submit.pSignalSemaphores = in.array<VkSemaphore>(submit.signalSemaphoreCount);
+        const auto* waitData = in.array<std::uint64_t>(waitValues);
+        const auto* signalData = in.array<std::uint64_t>(signalValues);
+        if (hasTimeline != 0u) {
+            auto& timeline = timelines[index];
+            timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+            timeline.waitSemaphoreValueCount = waitValues;
+            timeline.pWaitSemaphoreValues = waitData;
+            timeline.signalSemaphoreValueCount = signalValues;
+            timeline.pSignalSemaphoreValues = signalData;
+            submit.pNext = &timeline;
+        }
+    }
+    const auto result = real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits.data(), fence);
+    if (result != VK_SUCCESS) failDeferred("vkQueueSubmit", result);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
+    if (!deferSubmits()) return real<PFN_vkQueuePresentKHR>(K_vkQueuePresentKHR)(queue, info);
+    Drain();
+    std::lock_guard lock(poolMutex());
+    return real<PFN_vkQueuePresentKHR>(K_vkQueuePresentKHR)(queue, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL waitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
+    if (deferSubmits()) Drain();
+    return real<PFN_vkWaitForFences>(K_vkWaitForFences)(device, count, fences, all, timeout);
+}
+
+template<std::uint32_t Kind>
+VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
+    if (deferSubmits()) Drain();
+    return real<PFN_vkWaitSemaphores>(Kind)(device, info, timeout);
 }
 
 VKAPI_ATTR void VKAPI_CALL bindDescriptorSets(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout, std::uint32_t first, std::uint32_t count, const VkDescriptorSet* sets, std::uint32_t dynamicCount, const std::uint32_t* dynamicOffsets) {
@@ -834,6 +995,11 @@ struct DestroyCall<void (VKAPI_PTR*)(A...)> {
         if (!onOwner()) {
             stats().otherThread.fetch_add(1, std::memory_order_relaxed);
             Drain();
+            if (deferSubmits()) {
+                std::lock_guard lock(poolMutex());
+                real<Pfn>(Kind)(args...);
+                return;
+            }
             real<Pfn>(Kind)(args...);
             return;
         }
@@ -890,7 +1056,13 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkCmdBeginRenderingKHR: replays[kind] = &BeginRendering<K_vkCmdBeginRenderingKHR>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&BeginRendering<K_vkCmdBeginRenderingKHR>::thunk);
     case K_vkAllocateCommandBuffers: return reinterpret_cast<PFN_vkVoidFunction>(&allocateCommandBuffers);
     case K_vkFreeCommandBuffers: return reinterpret_cast<PFN_vkVoidFunction>(&freeCommandBuffers);
-    case K_vkBeginCommandBuffer: return reinterpret_cast<PFN_vkVoidFunction>(&beginCommandBuffer);
+    case K_vkBeginCommandBuffer: replays[kind] = &replayBeginCommandBuffer; return reinterpret_cast<PFN_vkVoidFunction>(&beginCommandBuffer);
+    case K_vkEndCommandBuffer: replays[kind] = &replayEndCommandBuffer; return reinterpret_cast<PFN_vkVoidFunction>(&endCommandBuffer);
+    case K_vkQueueSubmit: replays[kind] = &replayQueueSubmit; return reinterpret_cast<PFN_vkVoidFunction>(&queueSubmit);
+    case K_vkQueuePresentKHR: return reinterpret_cast<PFN_vkVoidFunction>(&queuePresent);
+    case K_vkWaitForFences: return reinterpret_cast<PFN_vkVoidFunction>(&waitForFences);
+    case K_vkWaitSemaphores: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphores>);
+    case K_vkWaitSemaphoresKHR: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphoresKHR>);
     default: return nullptr;
     }
 }
@@ -999,12 +1171,12 @@ void Drain() {
 
 std::string Line() {
     auto& value = stats();
-    char text[400];
-    std::snprintf(text, sizeof(text), "[recode-encoder] deferred %llu (%.1f MiB), direct on the record thread %llu, from other threads %llu, drains %llu (%llu waits, %.1f ms), replay %.1f ms, begins on shared-pool buffers %llu, destroys queued %llu",
+    char text[512];
+    std::snprintf(text, sizeof(text), "[recode-encoder] deferred %llu (%.1f MiB), direct on the record thread %llu, from other threads %llu, drains %llu (%llu waits, %.1f ms), replay %.1f ms, begins on shared-pool buffers %llu, destroys queued %llu, submits queued %llu",
         static_cast<unsigned long long>(value.deferred.exchange(0)), static_cast<double>(value.bytes.exchange(0)) / 1048576.0,
         static_cast<unsigned long long>(value.ownerDirect.exchange(0)), static_cast<unsigned long long>(value.otherThread.exchange(0)),
         static_cast<unsigned long long>(value.drains.exchange(0)), static_cast<unsigned long long>(value.drainWaits.exchange(0)),
-        static_cast<double>(value.drainNanoseconds.exchange(0)) / 1e6, static_cast<double>(value.replayNanoseconds.exchange(0)) / 1e6, static_cast<unsigned long long>(value.foreignBegins.exchange(0)), static_cast<unsigned long long>(value.destroys.exchange(0)));
+        static_cast<double>(value.drainNanoseconds.exchange(0)) / 1e6, static_cast<double>(value.replayNanoseconds.exchange(0)) / 1e6, static_cast<unsigned long long>(value.foreignBegins.exchange(0)), static_cast<unsigned long long>(value.destroys.exchange(0)), static_cast<unsigned long long>(value.submitsDeferred.exchange(0)));
     return text;
 }
 
