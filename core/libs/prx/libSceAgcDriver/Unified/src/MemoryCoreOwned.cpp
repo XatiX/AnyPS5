@@ -7,10 +7,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string_view>
 #include <utility>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace AgcDriver::Unified {
 
@@ -18,6 +27,53 @@ namespace {
 
 constexpr std::uint64_t pageOf(std::uint64_t address) {
     return address & ~(PageBytes - 1);
+}
+
+void noteOwnedSite(std::uintptr_t site, std::uint64_t nanoseconds, bool pending) {
+    static const bool on = std::getenv("APS5_RECODE_OWNED_SITES") != nullptr;
+    if (!on) return;
+    struct Tally {
+        std::uint64_t faults = 0;
+        std::uint64_t nanoseconds = 0;
+        std::uint64_t pending = 0;
+        std::string name;
+    };
+    static std::mutex tallyMutex;
+    static std::map<std::pair<std::uintptr_t, std::uint64_t>, Tally> tallies;
+    static auto since = std::chrono::steady_clock::now();
+    std::lock_guard lock(tallyMutex);
+#ifdef _WIN32
+    const std::uint64_t thread = GetCurrentThreadId();
+#else
+    const std::uint64_t thread = 0;
+#endif
+    auto& tally = tallies[{site, thread}];
+    ++tally.faults;
+    tally.nanoseconds += nanoseconds;
+    if (pending) ++tally.pending;
+#ifdef _WIN32
+    if (tally.name.empty()) {
+        PWSTR description = nullptr;
+        if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description)) && description != nullptr) {
+            for (const wchar_t* c = description; *c != 0 && tally.name.size() < 40u; ++c) tally.name.push_back(*c < 128 ? static_cast<char>(*c) : '?');
+            LocalFree(description);
+        }
+        if (tally.name.empty()) tally.name = "-";
+    }
+#endif
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds(10)) return;
+    since = now;
+    std::vector<std::pair<std::pair<std::uintptr_t, std::uint64_t>, Tally>> sorted(tallies.begin(), tallies.end());
+    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.nanoseconds > b.second.nanoseconds; });
+    std::string line = "[recode-owned-sites] 10 s:";
+    for (std::size_t index = 0; index < sorted.size() && index < 8u; ++index) {
+        char text[160];
+        std::snprintf(text, sizeof(text), " thread %llu %s %llu faults (%llu pending at park) %.1f ms;", static_cast<unsigned long long>(sorted[index].first.second), sorted[index].second.name.c_str(), static_cast<unsigned long long>(sorted[index].second.faults), static_cast<unsigned long long>(sorted[index].second.pending), static_cast<double>(sorted[index].second.nanoseconds) / 1e6);
+        line += " " + FaultSites::Describe(sorted[index].first.first) + text;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    tallies.clear();
 }
 
 bool chainsLandings() {
@@ -499,6 +555,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         faultsBypassed.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    const bool pendingAtPark = written.Pending(page, PageBytes) > current->Completed();
     Parked request{page, write};
     std::unique_lock lock(parkMutex);
     if (!resolverStarted || resolverStop) {
@@ -513,7 +570,9 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
     for (int waited = 0; !parkSignal.wait_for(lock, std::chrono::seconds(2), [&] { return request.done; }); waited += 2) {
         if (waited == 0) std::fprintf(stderr, "[recode-park] %s fault on page 0x%llx from %s has waited 2 s for the fault resolver; %zu faults parked\n", write ? "write" : "read", static_cast<unsigned long long>(page), FaultSites::Describe(site).c_str(), parked.size());
     }
-    parkNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkStarted).count()), std::memory_order_relaxed);
+    const auto parked = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkStarted).count());
+    parkNanoseconds.fetch_add(parked, std::memory_order_relaxed);
+    noteOwnedSite(site, parked, pendingAtPark);
     return true;
 }
 

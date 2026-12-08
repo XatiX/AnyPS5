@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -758,7 +759,10 @@ public:
         std::lock_guard lock(mutex);
         if (!started) {
             started = true;
-            for (std::size_t i = 0; i < poolWorkers(); ++i) std::thread([this] { worker(); }).detach();
+            for (std::size_t i = 0; i < poolWorkers(); ++i) std::thread([this, i] {
+                if (i == 0u) StartBuilderSampler();
+                worker();
+            }).detach();
         }
         queue.push_back(std::move(job));
         cv.notify_one();

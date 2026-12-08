@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Reports.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -44,6 +45,7 @@ namespace AgcDriver::Unified::Intake {
 namespace {
 
 void consumeDecoded(const Operation& operation, const DecodeState& state) {
+    if (operation.kind == OpKind::Flip) FrameTimeline::Note(FrameTimeline::Point::LaneFlip);
     if (Record::VerifyActive()) Record::SharedVerifier().NoteDecoded(operation, state);
     if (Record::DrawActive()) Record::SharedHandoff().Offer(operation, state);
     if (Resolve::Active()) Resolve::Consume(operation, state);
@@ -121,9 +123,11 @@ std::shared_ptr<DriverDetail::Submission> Copy(const DriverDetail::Submission& s
 }
 
 void Submit(const DriverDetail::Submission& submission) {
+    const FrameTimeline::SubmitCost submitCost;
     const bool decoding = Active() || RouteMemory::DrawScope() || recording();
     if (submission.suspend && decoding) Lanes().NoteSuspend();
     if (submission.suspend || submission.commands.empty()) return;
+    FrameTimeline::NoteSubmission(!submission.flips.empty());
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
     } else if (RouteMemory::Active()) {
@@ -141,7 +145,9 @@ void Submit(const DriverDetail::Submission& submission) {
             Reports::Report();
             return;
         }
+        const auto consumeStarted = FrameTimeline::Now();
         RouteMemory::ConsumeNow();
+        FrameTimeline::NoteConsume(consumeStarted);
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
     }
     if (decoding) Lanes().Push(Copy(submission));

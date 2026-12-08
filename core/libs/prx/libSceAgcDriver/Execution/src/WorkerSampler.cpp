@@ -43,6 +43,7 @@ std::jthread processSamplerThread;
 std::jthread workerSamplerThread;
 std::jthread committerSamplerThread;
 std::jthread laneSamplerThread;
+std::jthread builderSamplerThread;
 std::jthread loopSamplerThread;
 std::jthread hostCopySamplerThread;
 
@@ -404,6 +405,10 @@ void StartLoopSampler(std::uint32_t queue) {
     if (queue == sampledQueue) StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_LOOP")), loopSamplerThread);
 }
 
+void StartBuilderSampler() {
+    StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_BUILDER")), builderSamplerThread);
+}
+
 void StartHostCopySampler() {
     StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_HOST_COPY")), hostCopySamplerThread);
 }
@@ -417,10 +422,12 @@ void StopWorkerSampler() {
     workerSamplerThread.request_stop();
     committerSamplerThread.request_stop();
     laneSamplerThread.request_stop();
+    builderSamplerThread.request_stop();
     if (processSamplerThread.joinable()) processSamplerThread.join();
     if (workerSamplerThread.joinable()) workerSamplerThread.join();
     if (committerSamplerThread.joinable()) committerSamplerThread.join();
     if (laneSamplerThread.joinable()) laneSamplerThread.join();
+    if (builderSamplerThread.joinable()) builderSamplerThread.join();
 }
 
 void GateThreadsSampler(bool open) {
@@ -432,6 +439,7 @@ void StartWorkerSampler(std::uint32_t) {}
 void StartCommitterSampler() {}
 void StartLaneSampler(std::uint32_t) {}
 void StartLoopSampler(std::uint32_t) {}
+void StartBuilderSampler() {}
 void StartHostCopySampler() {}
 void StartThreadsSampler() {}
 void StopWorkerSampler() {}

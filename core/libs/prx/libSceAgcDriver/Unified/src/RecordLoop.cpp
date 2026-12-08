@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
@@ -391,6 +392,7 @@ void runFlipRelease(const std::function<void()>& release) {
     } catch (const std::exception& error) {
         Record::RefuseUnrecorded("loop flip", 0, std::string("the flip release threw: ") + error.what());
     }
+    FrameTimeline::Note(FrameTimeline::Point::Released);
 }
 
 void deliverInterrupt(std::uint32_t queue, std::uint32_t context) {
@@ -1038,6 +1040,7 @@ private:
     void releaseFlip(const Item& item) {
         openLabelBatch.reset();
         stage("releasing a flip");
+        FrameTimeline::Note(FrameTimeline::Point::RecordFlip);
         totals().flips.fetch_add(1, std::memory_order_relaxed);
         auto& shared = flipHandOver();
         const FlipKey key{item.operation.queue, item.operation.submission, item.operation.packetOffset};
