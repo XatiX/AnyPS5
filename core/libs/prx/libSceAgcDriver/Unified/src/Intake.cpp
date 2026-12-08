@@ -128,6 +128,7 @@ void Submit(const DriverDetail::Submission& submission) {
     if (submission.suspend && decoding) Lanes().NoteSuspend();
     if (submission.suspend || submission.commands.empty()) return;
     FrameTimeline::NoteSubmission(!submission.flips.empty());
+    FrameTimeline::NoteSubmitted(submission.serial);
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
     } else if (RouteMemory::Active()) {

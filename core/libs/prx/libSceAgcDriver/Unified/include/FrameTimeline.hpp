@@ -12,6 +12,9 @@ void Note(Point point);
 void NoteSubmission(bool flips);
 [[nodiscard]] std::int64_t Now();
 void NoteConsume(std::int64_t started);
+void NoteSubmitted(std::uint64_t serial);
+[[nodiscard]] std::int64_t SubmittedAt(std::uint64_t serial);
+[[nodiscard]] std::int64_t SteadyNow();
 
 class SubmitCost {
 public:

@@ -552,6 +552,27 @@ bool parallelResolveEnabled() {
     return on;
 }
 
+void copyBuildState(QueueState& into, const QueueState& live) {
+    static const bool full = std::getenv("APS5_RECODE_FULL_BUILD_STATE") != nullptr;
+    if (full) {
+        into = live;
+        return;
+    }
+    into.shader = live.shader;
+    into.context = live.context;
+    into.userConfig = live.userConfig;
+    into.indexBase = live.indexBase;
+    into.drawIndirectBase = live.drawIndirectBase;
+    into.dispatchIndirectBase = live.dispatchIndirectBase;
+    into.indexBufferSize = live.indexBufferSize;
+    into.indexType = live.indexType;
+    into.instanceCount = live.instanceCount;
+    into.predication = live.predication;
+    into.sampleDumpBlocks = live.sampleDumpBlocks;
+    into.splitRenderExtent = live.splitRenderExtent;
+    into.splitPrepare = live.splitPrepare;
+}
+
 bool poolsDispatches() {
     static const bool on = std::getenv("APS5_RECODE_POOL_DISPATCHES") != nullptr;
     return on;
@@ -927,7 +948,7 @@ public:
                 awaitOwnRecord(operation.queue);
                 auto job = std::make_shared<BuiltDrawJob>();
                 job->operation = operation;
-                job->queueState = state.Live();
+                copyBuildState(job->queueState, state.Live());
                 job->submission = state.CurrentSubmission();
                 job->item = loopItem(operation, nullptr, state);
                 job->context = context.get();
@@ -1003,7 +1024,7 @@ public:
             awaitOwnRecord(operation.queue);
             auto job = std::make_shared<BuiltDrawJob>();
             job->operation = operation;
-            job->queueState = state.Live();
+            copyBuildState(job->queueState, state.Live());
             job->submission = state.CurrentSubmission();
             job->item = loopItem(operation, nullptr, state);
             job->context = context.get();

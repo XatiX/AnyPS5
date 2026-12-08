@@ -541,6 +541,81 @@ struct WaitHistory {
     std::map<std::uint32_t, std::pair<std::array<WaitNote, 64>, std::size_t>> rings;
 };
 
+bool notesParkSites() {
+    static const bool on = std::getenv("APS5_RECODE_PARK_SITES") != nullptr;
+    return on;
+}
+
+struct ParkSite {
+    std::uint64_t parks = 0;
+    std::uint64_t nanoseconds = 0;
+    std::uint64_t late = 0;
+    std::int64_t lateNanoseconds = 0;
+    std::uint64_t laterSubmission = 0;
+    std::uint64_t missed = 0;
+    std::uint32_t function = 0;
+};
+
+struct ParkSites {
+    std::mutex mutex;
+    std::map<std::tuple<std::uint32_t, std::uint64_t, std::uint32_t, bool>, ParkSite> sites;
+    std::unordered_map<std::uint64_t, std::uint64_t> storeSubmissions;
+    std::uint64_t parks = 0;
+    std::uint64_t nanoseconds = 0;
+    TickClock::time_point printed = TickClock::now();
+};
+
+ParkSites& parkSites() {
+    static ParkSites sites;
+    return sites;
+}
+
+void noteStoreSubmission(std::uint64_t address, std::uint64_t submission) {
+    auto& state = parkSites();
+    std::lock_guard lock(state.mutex);
+    state.storeSubmissions[address] = submission;
+}
+
+void noteParkSite(std::uint32_t queue, std::uint64_t address, std::uint32_t producer, bool pendingAtPark, std::uint64_t nanoseconds, std::uint64_t waiterSubmission, std::int64_t parkedAt, bool missedAtPark, std::uint32_t function) {
+    auto& state = parkSites();
+    std::lock_guard lock(state.mutex);
+    auto& entry = state.sites[{queue, address, producer, pendingAtPark}];
+    entry.parks++;
+    entry.nanoseconds += nanoseconds;
+    if (missedAtPark) entry.missed++;
+    entry.function = function;
+    if (const auto found = state.storeSubmissions.find(address); found != state.storeSubmissions.end() && address != 0u) {
+        if (found->second > waiterSubmission) entry.laterSubmission++;
+        if (const auto submitted = FrameTimeline::SubmittedAt(found->second); submitted != 0 && submitted > parkedAt) {
+            entry.late++;
+            entry.lateNanoseconds += submitted - parkedAt;
+        }
+    }
+    state.parks++;
+    state.nanoseconds += nanoseconds;
+    const auto now = TickClock::now();
+    if (now - state.printed < std::chrono::seconds(10)) return;
+    state.printed = now;
+    std::vector<std::pair<std::tuple<std::uint32_t, std::uint64_t, std::uint32_t, bool>, ParkSite>> sorted(state.sites.begin(), state.sites.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second.nanoseconds > right.second.nanoseconds; });
+    std::string line;
+    char text[160];
+    char tail[128];
+    for (std::size_t index = 0; index < sorted.size() && index < 8u; ++index) {
+        const auto& [key, value] = sorted[index];
+        const auto& [waiter, at, from, pending] = key;
+        if (from == ~0u) std::snprintf(text, sizeof(text), "; q0x%x 0x%llx from guest%s: %llu parks %.1f ms", waiter, static_cast<unsigned long long>(at), pending ? " pending" : "", static_cast<unsigned long long>(value.parks), static_cast<double>(value.nanoseconds) / 1e6);
+        else std::snprintf(text, sizeof(text), "; q0x%x 0x%llx from q0x%x%s: %llu parks %.1f ms", waiter, static_cast<unsigned long long>(at), from, pending ? " pending" : "", static_cast<unsigned long long>(value.parks), static_cast<double>(value.nanoseconds) / 1e6);
+        std::snprintf(tail, sizeof(tail), " (function %u, an older recorded value passed it at the park %llu, store from a later submission %llu, submitted after the park %llu, %.1f ms after on average)", value.function, static_cast<unsigned long long>(value.missed), static_cast<unsigned long long>(value.laterSubmission), static_cast<unsigned long long>(value.late), value.late != 0u ? static_cast<double>(value.lateNanoseconds) / 1e6 / static_cast<double>(value.late) : 0.0);
+        line += text;
+        line += tail;
+    }
+    std::fprintf(stderr, "[recode-park-sites] 10 s: %llu parks %.1f ms%s\n", static_cast<unsigned long long>(state.parks), static_cast<double>(state.nanoseconds) / 1e6, line.c_str());
+    state.sites.clear();
+    state.parks = 0;
+    state.nanoseconds = 0;
+}
+
 WaitHistory& waitHistory() {
     static WaitHistory history;
     return history;
@@ -647,6 +722,12 @@ public:
             else trace(item, "skip");
             if (parkNext) {
                 parkNext = false;
+                parkedPending = notesParkSites() && item.operation.kind == OpKind::Wait && LabelsPending(item.operation.address, static_cast<std::size_t>(item.operation.size));
+                if (notesParkSites()) {
+                    parkedSteady = FrameTimeline::SteadyNow();
+                    const auto& waited = item.operation;
+                    parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
+                }
                 parked = std::move(item);
                 parkedSince = lastWork;
                 parkedWarned = lastWork;
@@ -733,6 +814,10 @@ public:
             return false;
         }
         if (longFrameNanoseconds() != 0u) noteGapWait(*parked);
+        if (notesParkSites()) {
+            const auto latest = operation.kind == OpKind::RenderingWait ? std::nullopt : Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size));
+            noteParkSite(queue, operation.kind == OpKind::RenderingWait ? 0u : operation.address, latest ? latest->queue : ~0u, parkedPending, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(TickClock::now() - parkedSince).count()), operation.submission, parkedSteady, parkedMissed, operation.function);
+        }
         auto item = std::move(*parked);
         parked.reset();
         stage("finishing an operation");
@@ -1366,6 +1451,7 @@ private:
     }
 
     void store(VulkanDevice& device, const Item& item) {
+        if (notesParkSites() && item.operation.address != 0u) noteStoreSubmission(item.operation.address, item.operation.submission);
         if (item.words.empty()) return;
         const auto opcode = (item.words[0] >> 8u) & 0xffu;
         std::unique_lock lock(RecordMutex());
@@ -1620,6 +1706,9 @@ private:
     std::uint64_t openLabelSerial = 0;
     bool parkable = false;
     bool parkNext = false;
+    bool parkedPending = false;
+    std::int64_t parkedSteady = 0;
+    bool parkedMissed = false;
     std::optional<Item> parked;
     std::shared_ptr<std::atomic<bool>> renderingDone;
     bool parkedForPipeline = false;

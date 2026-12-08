@@ -124,6 +124,36 @@ void Note(Point point) {
     report(s);
 }
 
+std::int64_t SteadyNow() {
+    return now();
+}
+
+namespace {
+
+struct SubmittedStamp {
+    std::atomic<std::uint64_t> serial{0};
+    std::atomic<std::int64_t> at{0};
+};
+
+std::array<SubmittedStamp, 4096>& submittedStamps() {
+    static std::array<SubmittedStamp, 4096> stamps;
+    return stamps;
+}
+
+}
+
+void NoteSubmitted(std::uint64_t serial) {
+    auto& stamp = submittedStamps()[serial % submittedStamps().size()];
+    stamp.at.store(now(), std::memory_order_relaxed);
+    stamp.serial.store(serial, std::memory_order_release);
+}
+
+std::int64_t SubmittedAt(std::uint64_t serial) {
+    const auto& stamp = submittedStamps()[serial % submittedStamps().size()];
+    if (stamp.serial.load(std::memory_order_acquire) != serial) return 0;
+    return stamp.at.load(std::memory_order_relaxed);
+}
+
 std::int64_t Now() {
     return Active() ? now() : 0;
 }
