@@ -1025,7 +1025,10 @@ public:
         watch.offset.store(operation.packetOffset, std::memory_order_relaxed);
         watch.kind.store(static_cast<std::uint32_t>(operation.kind), std::memory_order_relaxed);
         const LaneStage watched(operation.queue, "resolving");
-        if (operation.kind == OpKind::Flip) noteRepeatFrame();
+        if (operation.kind == OpKind::Flip) {
+            noteRepeatFrame();
+            NoteLaneFlip();
+        }
         if (IsDispatch(operation.kind)) {
             if (!routesQueue(operation.queue)) return;
             if (poolsDispatches() && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {

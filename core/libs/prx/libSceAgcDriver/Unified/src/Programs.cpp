@@ -717,6 +717,191 @@ bool memoWhyOn() {
     return on;
 }
 
+bool ordinalWhyOn() {
+    static const bool on = std::getenv("APS5_RECODE_CAPTURE_ORDINAL_WHY") != nullptr;
+    return on;
+}
+
+std::atomic<std::uint64_t>& laneFlips() {
+    static std::atomic<std::uint64_t> flips{0};
+    return flips;
+}
+
+struct OrdinalSeen {
+    std::vector<std::pair<std::size_t, SpanDigest>> spans;
+    std::vector<std::int32_t> bases;
+    std::array<std::uint32_t, 40> words{};
+    bool hasBytes = false;
+    std::vector<std::uint64_t> addresses;
+    std::vector<std::vector<std::byte>> bytes;
+    std::vector<std::uint64_t> reads;
+};
+
+struct OrdinalTable {
+    std::mutex mutex;
+    std::uint64_t frame = ~std::uint64_t{0};
+    std::unordered_map<std::uint64_t, std::uint32_t> uses;
+    std::unordered_map<std::uint64_t, OrdinalSeen> previous;
+    std::unordered_map<std::uint64_t, OrdinalSeen> current;
+    std::array<std::uint64_t, 8> kinds{};
+    std::uint64_t differingBytes = 0;
+    std::uint64_t differingRelocated = 0;
+    std::uint64_t differingAbsolute = 0;
+    std::uint64_t spansCompared = 0;
+    std::uint64_t ordinalSum = 0;
+    std::uint64_t wordsRead = 0;
+    std::uint64_t wordsUnread = 0;
+    std::uint64_t spansReadDiffer = 0;
+    std::uint64_t spansOnlyUnread = 0;
+    std::uint64_t missesOnlyUnread = 0;
+    std::uint64_t missesCompared = 0;
+    std::array<std::array<std::uint32_t, 3>, 6> samples{};
+    std::uint32_t sampleAt = 0;
+};
+
+OrdinalTable& ordinalTable() {
+    static OrdinalTable table;
+    return table;
+}
+
+std::uint64_t takeOrdinal(const void* artifact, std::uint64_t codeAddress, std::uint32_t stage) {
+    std::uint64_t identity = reinterpret_cast<std::uintptr_t>(artifact) * 0x9e3779b97f4a7c15ull;
+    identity ^= codeAddress * 0xbf58476d1ce4e5b9ull;
+    identity ^= static_cast<std::uint64_t>(stage) * 0x94d049bb133111ebull;
+    auto& table = ordinalTable();
+    std::lock_guard lock(table.mutex);
+    const auto frame = laneFlips().load(std::memory_order_relaxed);
+    if (frame != table.frame) {
+        table.previous = std::move(table.current);
+        table.current.clear();
+        table.uses.clear();
+        table.frame = frame;
+    }
+    const auto ordinal = table.uses[identity]++;
+    return identity ^ ((static_cast<std::uint64_t>(ordinal) + 1u) * 0xd6e8feb86659fd93ull);
+}
+
+void noteOrdinal(std::uint64_t ordinalSlot, const std::vector<WatchedSpan>& watched, const std::array<std::uint32_t, 40>& words, bool miss, const std::vector<ShaderRecompiler::MemoryRegion>* recent = nullptr, const std::vector<std::pair<std::uint64_t, std::int32_t>>* reads = nullptr) {
+    OrdinalSeen seen;
+    seen.spans.reserve(watched.size());
+    seen.bases.reserve(watched.size());
+    for (const auto& span : watched) {
+        seen.spans.emplace_back(span.size, span.digest);
+        seen.bases.push_back(span.baseWord);
+    }
+    seen.words = words;
+    if (recent != nullptr && reads != nullptr) {
+        seen.hasBytes = true;
+        seen.addresses.reserve(watched.size());
+        seen.bytes.resize(watched.size());
+        for (std::size_t i = 0; i < watched.size(); ++i) {
+            const auto& span = watched[i];
+            seen.addresses.push_back(span.address);
+            for (const auto& region : *recent) {
+                if (span.address >= region.guestAddress && span.address - region.guestAddress + span.size <= region.bytes.size()) {
+                    const auto* first = region.bytes.data() + (span.address - region.guestAddress);
+                    seen.bytes[i].assign(first, first + span.size);
+                    break;
+                }
+            }
+        }
+        seen.reads.reserve(reads->size());
+        for (const auto& read : *reads) seen.reads.push_back(read.first);
+        std::sort(seen.reads.begin(), seen.reads.end());
+    }
+    auto& table = ordinalTable();
+    std::lock_guard lock(table.mutex);
+    if (miss) {
+        const auto found = table.previous.find(ordinalSlot);
+        if (found == table.previous.end()) {
+            table.kinds[0]++;
+        } else {
+            const auto& before = found->second;
+            bool sameShape = before.spans.size() == seen.spans.size();
+            for (std::size_t i = 0; sameShape && i < seen.spans.size(); ++i) sameShape = before.spans[i].first == seen.spans[i].first;
+            if (!sameShape) {
+                table.kinds[1]++;
+            } else {
+                std::size_t differing = 0;
+                bool anyReadDiffers = false;
+                const bool comparesBytes = before.hasBytes && seen.hasBytes;
+                for (std::size_t i = 0; i < seen.spans.size(); ++i) {
+                    if (before.spans[i].second == seen.spans[i].second) continue;
+                    ++differing;
+                    table.differingBytes += seen.spans[i].first;
+                    if (seen.bases[i] >= 0) table.differingRelocated++;
+                    else table.differingAbsolute++;
+                    if (!comparesBytes || before.bytes[i].size() != seen.bytes[i].size() || seen.bytes[i].empty()) continue;
+                    bool spanReadDiffers = false;
+                    for (std::size_t offset = 0; offset + sizeof(std::uint32_t) <= seen.bytes[i].size(); offset += sizeof(std::uint32_t)) {
+                        std::uint32_t oldWord = 0;
+                        std::uint32_t newWord = 0;
+                        std::memcpy(&oldWord, before.bytes[i].data() + offset, sizeof(oldWord));
+                        std::memcpy(&newWord, seen.bytes[i].data() + offset, sizeof(newWord));
+                        if (oldWord == newWord) continue;
+                        const bool read = std::binary_search(seen.reads.begin(), seen.reads.end(), seen.addresses[i] + offset) || std::binary_search(before.reads.begin(), before.reads.end(), before.addresses[i] + offset);
+                        if (read) {
+                            table.wordsRead++;
+                            spanReadDiffers = true;
+                            if ((table.wordsRead & 1023u) == 1u) {
+                                table.samples[table.sampleAt % table.samples.size()] = {static_cast<std::uint32_t>(offset), oldWord, newWord};
+                                table.sampleAt++;
+                            }
+                        } else {
+                            table.wordsUnread++;
+                        }
+                    }
+                    if (spanReadDiffers) table.spansReadDiffer++;
+                    else table.spansOnlyUnread++;
+                    anyReadDiffers = anyReadDiffers || spanReadDiffers;
+                }
+                if (comparesBytes && differing != 0u) {
+                    table.missesCompared++;
+                    if (!anyReadDiffers) table.missesOnlyUnread++;
+                }
+                table.spansCompared += seen.spans.size();
+                const bool sameWords = before.words == seen.words;
+                if (differing == 0u) table.kinds[sameWords ? 2u : 3u]++;
+                else if (differing == 1u) table.kinds[4]++;
+                else if (differing <= 3u) table.kinds[5]++;
+                else table.kinds[6]++;
+            }
+        }
+    } else {
+        table.kinds[7]++;
+    }
+    table.current[ordinalSlot] = std::move(seen);
+}
+
+void reportOrdinal() {
+    auto& table = ordinalTable();
+    std::lock_guard lock(table.mutex);
+    const auto& k = table.kinds;
+    std::fprintf(stderr, "[recode-capture-ordinal] hits %llu; full captures: no ordinal one frame earlier %llu, other span sizes %llu, same bytes and key words %llu, same bytes other key words %llu, spans differ 1: %llu, 2-3: %llu, 4+: %llu; differing spans %llu relocated %llu absolute (%llu bytes) of %llu compared; %zu programs-ordinals held\n",
+                 static_cast<unsigned long long>(k[7]), static_cast<unsigned long long>(k[0]), static_cast<unsigned long long>(k[1]), static_cast<unsigned long long>(k[2]), static_cast<unsigned long long>(k[3]), static_cast<unsigned long long>(k[4]), static_cast<unsigned long long>(k[5]), static_cast<unsigned long long>(k[6]),
+                 static_cast<unsigned long long>(table.differingRelocated), static_cast<unsigned long long>(table.differingAbsolute), static_cast<unsigned long long>(table.differingBytes), static_cast<unsigned long long>(table.spansCompared), table.previous.size());
+    std::string samples;
+    for (std::size_t i = 0; i < table.samples.size() && i < table.sampleAt; ++i) {
+        char part[64];
+        std::snprintf(part, sizeof(part), " +%x %08x->%08x", table.samples[i][0], table.samples[i][1], table.samples[i][2]);
+        samples += part;
+    }
+    std::fprintf(stderr, "[recode-capture-ordinal] differing words read by the tape %llu, not read %llu; spans with a read word changed %llu, only unread words %llu; misses with only unread words changed %llu of %llu compared; samples%s\n",
+                 static_cast<unsigned long long>(table.wordsRead), static_cast<unsigned long long>(table.wordsUnread), static_cast<unsigned long long>(table.spansReadDiffer), static_cast<unsigned long long>(table.spansOnlyUnread), static_cast<unsigned long long>(table.missesOnlyUnread), static_cast<unsigned long long>(table.missesCompared), samples.c_str());
+    table.wordsRead = 0;
+    table.wordsUnread = 0;
+    table.spansReadDiffer = 0;
+    table.spansOnlyUnread = 0;
+    table.missesOnlyUnread = 0;
+    table.missesCompared = 0;
+    table.sampleAt = 0;
+    table.kinds = {};
+    table.differingBytes = 0;
+    table.differingRelocated = 0;
+    table.differingAbsolute = 0;
+    table.spansCompared = 0;
+}
+
 std::mutex& memoWhyMutex() {
     static std::mutex mutex;
     return mutex;
@@ -784,6 +969,7 @@ void maybeReportCaptureMemo(CaptureMemoTable& table) {
     auto due = table.nextReport.load(std::memory_order_relaxed);
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
     if (memoWhyOn()) reportMemoWhy();
+    if (ordinalWhyOn()) reportOrdinal();
     std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
 }
 
@@ -840,6 +1026,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     const bool canMemo = captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 40u;
     CaptureMemoKey memoKey;
     std::size_t memoSlot = 0;
+    std::uint64_t ordinalSlot = 0;
     if (canMemo) {
         auto& table = captureMemoTable();
         const std::uint64_t lookupMask = lookupArtifactMask(table, source->artifact.get(), allUsedMask) & allUsedMask;
@@ -894,6 +1081,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             memoKey.computeHash = computeHash;
         }
         memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
+        if (ordinalWhyOn()) ordinalSlot = takeOrdinal(memoKey.artifact, memoKey.codeAddress, memoKey.stage);
         std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
         auto& ways = table.sets[memoSlot];
         bool foundKey = false;
@@ -1023,6 +1211,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
                 stage.targetMerges = entry.targetMerges;
+                if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, entry.watched, memoKey.userData, false);
                 for (const auto& span : entry.watched) {
                     bool unusedRelocated = false;
                     const auto liveAddress = relocatedAddress(span, unusedRelocated);
@@ -1237,6 +1426,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 }
                 memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
             }
+            if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, watched, memoKey.userData, true, &recent, &capture->userDataUse.reads);
             if (table.totalWatchedBytes.load(std::memory_order_relaxed) + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
                 evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
             }
@@ -1724,6 +1914,10 @@ std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right
         out += text;
     }
     return out;
+}
+
+void NoteLaneFlip() {
+    laneFlips().fetch_add(1, std::memory_order_relaxed);
 }
 
 }
