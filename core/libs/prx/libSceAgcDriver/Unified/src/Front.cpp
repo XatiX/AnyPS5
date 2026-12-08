@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include <algorithm>
 #include <chrono>
@@ -47,6 +48,7 @@ struct Front::Lane {
     std::uint64_t lagNanoseconds = 0;
     std::uint64_t lagLongest = 0;
     std::uint64_t lagCount = 0;
+    std::uint64_t lagBusyNanoseconds = 0;
     std::atomic<std::uint64_t> throttledShared{0};
     std::chrono::steady_clock::time_point lagReported = std::chrono::steady_clock::now();
 };
@@ -129,7 +131,8 @@ void Front::run(Lane& lane) {
             lane.lagLongest = std::max(lane.lagLongest, lag);
             lane.lagCount++;
             if (start - lane.lagReported >= std::chrono::seconds(10)) {
-                std::fprintf(stderr, "[recode-lane-lag] queue 0x%x: %llu submissions, push to decode mean %.1f ms, longest %.1f ms; %llu submits throttled\n", lane.state.Queue(), static_cast<unsigned long long>(lane.lagCount), lane.lagCount != 0u ? static_cast<double>(lane.lagNanoseconds) / 1e6 / static_cast<double>(lane.lagCount) : 0.0, static_cast<double>(lane.lagLongest) / 1e6, static_cast<unsigned long long>(lane.throttledShared.exchange(0, std::memory_order_relaxed)));
+                std::fprintf(stderr, "[recode-lane-lag] queue 0x%x: %llu submissions, push to decode mean %.1f ms, longest %.1f ms; %llu submits throttled; busy %.0f ms; stages: %s\n", lane.state.Queue(), static_cast<unsigned long long>(lane.lagCount), lane.lagCount != 0u ? static_cast<double>(lane.lagNanoseconds) / 1e6 / static_cast<double>(lane.lagCount) : 0.0, static_cast<double>(lane.lagLongest) / 1e6, static_cast<unsigned long long>(lane.throttledShared.exchange(0, std::memory_order_relaxed)), static_cast<double>(lane.lagBusyNanoseconds) / 1e6, Resolve::LaneStageLine(lane.state.Queue()).c_str());
+                lane.lagBusyNanoseconds = 0;
                 lane.lagNanoseconds = 0;
                 lane.lagLongest = 0;
                 lane.lagCount = 0;
@@ -149,6 +152,7 @@ void Front::run(Lane& lane) {
         lane.state.Hold(nullptr);
         const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
         lane.decodeNanoseconds.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
+        lane.lagBusyNanoseconds += static_cast<std::uint64_t>(spent);
         next->submission.reset();
         {
             std::lock_guard lock(lane.publishedMutex);

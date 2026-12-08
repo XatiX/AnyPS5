@@ -536,7 +536,14 @@ struct LaneWatch {
     std::atomic<std::uint32_t> kind{0};
     std::atomic<std::uint32_t> queue{~0u};
     std::atomic<std::int64_t> since{0};
+    std::array<std::atomic<const char*>, 8> stageNames{};
+    std::array<std::atomic<std::uint64_t>, 8> stageNanoseconds{};
 };
+
+bool timesLaneStages() {
+    static const bool on = std::getenv("APS5_RECODE_LANE_LAG") != nullptr;
+    return on;
+}
 
 std::array<LaneWatch, 8>& laneWatches() {
     static std::array<LaneWatch, 8> watches;
@@ -554,8 +561,22 @@ LaneWatch& laneWatch(std::uint32_t queue) {
 const char* swapLaneStage(std::uint32_t queue, const char* stage) {
     auto& watch = laneWatch(queue);
     watch.queue.store(queue, std::memory_order_relaxed);
-    watch.since.store(watchNow(), std::memory_order_relaxed);
-    return watch.stage.exchange(stage, std::memory_order_relaxed);
+    const auto now = watchNow();
+    const auto before = watch.since.exchange(now, std::memory_order_relaxed);
+    const char* previous = watch.stage.exchange(stage, std::memory_order_relaxed);
+    if (timesLaneStages() && before != 0) {
+        for (std::size_t slot = 0; slot < watch.stageNames.size(); ++slot) {
+            const char* name = watch.stageNames[slot].load(std::memory_order_relaxed);
+            if (name == nullptr) {
+                watch.stageNames[slot].store(previous, std::memory_order_relaxed);
+                name = previous;
+            }
+            if (name != previous) continue;
+            watch.stageNanoseconds[slot].fetch_add(static_cast<std::uint64_t>(now - before), std::memory_order_relaxed);
+            break;
+        }
+    }
+    return previous;
 }
 
 class LaneStage {
@@ -2518,6 +2539,19 @@ std::string LaneLine() {
         if (queue == ~0u) continue;
         char text[256];
         std::snprintf(text, sizeof(text), "%sq0x%x %s for %.1f s (submission %llu offset %u kind %u)", line.empty() ? "" : "; ", queue, watch.stage.load(std::memory_order_relaxed), static_cast<double>(now - watch.since.load(std::memory_order_relaxed)) / 1e9, static_cast<unsigned long long>(watch.submission.load(std::memory_order_relaxed)), watch.offset.load(std::memory_order_relaxed), watch.kind.load(std::memory_order_relaxed));
+        line += text;
+    }
+    return line;
+}
+
+std::string LaneStageLine(std::uint32_t queue) {
+    auto& watch = laneWatch(queue);
+    std::string line;
+    for (std::size_t slot = 0; slot < watch.stageNames.size(); ++slot) {
+        const char* name = watch.stageNames[slot].load(std::memory_order_relaxed);
+        if (name == nullptr) break;
+        char text[128];
+        std::snprintf(text, sizeof(text), "%s%s %.0f ms", line.empty() ? "" : ", ", name, static_cast<double>(watch.stageNanoseconds[slot].exchange(0, std::memory_order_relaxed)) / 1e6);
         line += text;
     }
     return line;
