@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
@@ -622,6 +623,7 @@ public:
         if (TickClock::now() - reported <= std::chrono::seconds(10)) return;
         reported = TickClock::now();
         std::fprintf(stderr, "[recode-loop] queue 0x%x: %s%s\n[recode-loop] queue 0x%x stages (10 s): %s\n", queue, Line().c_str(), stuckLine().c_str(), queue, stageLine().c_str());
+        if (CommandEncoder::Enabled()) std::fprintf(stderr, "%s\n", CommandEncoder::Line().c_str());
     }
 
     void Step(Item item) {
@@ -1670,6 +1672,7 @@ bool submitsOnPark() {
 }
 
 void runSharedThread() {
+    CommandEncoder::AttachThisThread();
     auto& shared = sharedThread();
     StartLoopSampler(0);
     std::vector<Runner*> held;
