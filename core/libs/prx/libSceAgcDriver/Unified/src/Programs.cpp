@@ -588,6 +588,8 @@ struct CaptureMemoTable {
     std::atomic<std::uint64_t> udChgBaseOnly{0};
     std::atomic<std::uint64_t> udChgBaseVal{0};
     std::atomic<std::uint64_t> udChgValOnly{0};
+    std::array<std::atomic<std::uint64_t>, 3> stageNanos{};
+    std::array<std::atomic<std::uint64_t>, 3> stageCounts{};
     std::atomic<std::uint64_t> invalidated{0};
     std::atomic<std::uint64_t> missAllocGen{0};
     std::atomic<std::uint64_t> missWatched{0};
@@ -970,6 +972,16 @@ void maybeReportCaptureMemo(CaptureMemoTable& table) {
     if (now < due || !table.nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
     if (memoWhyOn()) reportMemoWhy();
     if (ordinalWhyOn()) reportOrdinal();
+    {
+        std::array<double, 3> average{};
+        std::array<std::uint64_t, 3> counts{};
+        for (std::size_t outcome = 0; outcome < 3; ++outcome) {
+            counts[outcome] = table.stageCounts[outcome].exchange(0, std::memory_order_relaxed);
+            const auto nanos = table.stageNanos[outcome].exchange(0, std::memory_order_relaxed);
+            average[outcome] = counts[outcome] == 0u ? 0.0 : static_cast<double>(nanos) / static_cast<double>(counts[outcome]) / 1000.0;
+        }
+        std::fprintf(stderr, "[recode-stage-outcomes] since the last report: memo hits %llu at %.1f us, misses %llu at %.1f us, unmemoized %llu at %.1f us per stage\n", static_cast<unsigned long long>(counts[0]), average[0], static_cast<unsigned long long>(counts[1]), average[1], static_cast<unsigned long long>(counts[2]), average[2]);
+    }
     std::fprintf(stderr, "[recode-capture-memo] hits %llu (relocated %llu, patched %llu, %llu of them with another template, patch refused %llu) misses %llu invalidated %llu (allocGen %llu watched %llu) evicted %llu skipped (canMemo %llu regions %llu bytes %llu cap %llu) watched %.1f MiB; missWhy (first %llu ud %llu px %llu vx %llu cs %llu other %llu); udStore (nonRefill %llu valOnly %llu baseVal %llu relocDrop %llu); udChg (baseOnly %llu baseVal %llu valOnly %llu)\n", static_cast<unsigned long long>(table.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.relocatedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchedHits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchOtherShape.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.patchRefused.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.misses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.invalidated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missAllocGen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missWatched.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.evicted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCanMemo.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipRegions.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.skipCap.load(std::memory_order_relaxed)), static_cast<double>(table.totalWatchedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<unsigned long long>(table.missFirstArtifact.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missUserData.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missPixelHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missVertexHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missComputeHash.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.missOtherKey.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udNonRefillable.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsValueOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udAsBaseAndValue.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udRelocDropped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgBaseVal.load(std::memory_order_relaxed)), static_cast<unsigned long long>(table.udChgValOnly.load(std::memory_order_relaxed)));
 }
 
@@ -1002,6 +1014,15 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
 template <typename Lap>
 bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, std::uint32_t budget, ShaderMemory& shaderMemory, ProgramSet& out, const Lap& lap, StageProgram& stage, std::string& reason) {
     const ProbeScope probe(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
+    struct OutcomeTimer {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        std::size_t outcome = 2;
+        ~OutcomeTimer() {
+            auto& table = captureMemoTable();
+            table.stageNanos[outcome].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+            table.stageCounts[outcome].fetch_add(1, std::memory_order_relaxed);
+        }
+    } outcomeTimer;
     const auto source = prepareShader(request, snapshot, codeOffset, probe.Active());
     lap(PhaseVariant);
     if (source == nullptr || source->artifact == nullptr) {
@@ -1211,6 +1232,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
                 stage.targetMerges = entry.targetMerges;
+                outcomeTimer.outcome = 0;
                 if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, entry.watched, memoKey.userData, false);
                 for (const auto& span : entry.watched) {
                     bool unusedRelocated = false;
@@ -1227,11 +1249,13 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             break;
         }
         if (foundKey) {
+            outcomeTimer.outcome = 1;
             table.invalidated.fetch_add(1, std::memory_order_relaxed);
             if (memoWhyOn()) noteMemoWatch(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), failKind, failAddress, failSize, failSpans, failContent);
             if (!lastAllocMatched) table.missAllocGen.fetch_add(1, std::memory_order_relaxed);
             else table.missWatched.fetch_add(1, std::memory_order_relaxed);
         } else {
+            outcomeTimer.outcome = 1;
             table.misses.fetch_add(1, std::memory_order_relaxed);
             const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
             std::lock_guard whyLock(table.maskStripes[whySlot & (CaptureMemoTable::Stripes - 1u)]);
