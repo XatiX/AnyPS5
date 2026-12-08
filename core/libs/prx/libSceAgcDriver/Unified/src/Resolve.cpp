@@ -332,6 +332,40 @@ bool censusesRepeats() {
     return on;
 }
 
+bool censusesSegments() {
+    static const bool on = std::getenv("APS5_RECODE_SEGMENT_CENSUS") != nullptr;
+    return on;
+}
+
+struct SegmentCensus {
+    struct Run {
+        std::uint64_t programs = 0;
+        std::uint64_t images = 0;
+        std::uint32_t ops = 0;
+        std::uint32_t dispatches = 0;
+    };
+    static constexpr std::size_t Sizes = 5;
+    std::mutex mutex;
+    std::unordered_map<std::uint32_t, Run> open;
+    std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 2> now;
+    std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 2> before;
+    bool haveBefore = false;
+    std::uint64_t frames = 0;
+    std::uint64_t runs = 0;
+    std::uint64_t ops = 0;
+    std::uint64_t dispatches = 0;
+    std::array<std::uint64_t, 2> matchedOps{};
+    std::array<std::uint64_t, 2> matchedDispatches{};
+    std::array<std::uint64_t, Sizes> opsBySize{};
+    std::uint32_t largest = 0;
+    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+};
+
+SegmentCensus& segmentCensus() {
+    static auto& census = *new SegmentCensus();
+    return census;
+}
+
 struct RepeatCensus {
     static constexpr std::size_t Levels = 7;
     static constexpr std::size_t Depth = 4;
@@ -360,6 +394,76 @@ std::uint64_t mixRepeat(std::uint64_t hash, std::uint64_t value) {
     return hash * 0xbf58476d1ce4e5b9ull;
 }
 
+void closeSegment(SegmentCensus& census, SegmentCensus::Run& run) {
+    if (run.ops == 0u) return;
+    census.runs++;
+    census.ops += run.ops;
+    census.dispatches += run.dispatches;
+    census.largest = std::max(census.largest, run.ops);
+    const std::size_t size = run.ops == 1u ? 0u : run.ops < 8u ? 1u : run.ops < 32u ? 2u : run.ops < 128u ? 3u : 4u;
+    census.opsBySize[size] += run.ops;
+    const std::array<std::uint64_t, 2> keys{mixRepeat(run.programs, run.ops), mixRepeat(run.images, run.ops)};
+    for (std::size_t level = 0; level < 2u; ++level) {
+        census.now[level][keys[level]]++;
+        if (!census.haveBefore) continue;
+        auto& previous = census.before[level];
+        if (const auto found = previous.find(keys[level]); found != previous.end()) {
+            census.matchedOps[level] += run.ops;
+            census.matchedDispatches[level] += run.dispatches;
+            if (--found->second == 0u) previous.erase(found);
+        }
+    }
+    run = {};
+}
+
+void noteSegmentOp(const Operation& operation, std::uint64_t programs, std::uint64_t images) {
+    auto& census = segmentCensus();
+    std::lock_guard lock(census.mutex);
+    auto& run = census.open[operation.queue];
+    if (run.ops == 0u) {
+        run.programs = operation.queue + 1u;
+        run.images = operation.queue + 1u;
+    }
+    run.programs = mixRepeat(run.programs, programs);
+    run.images = mixRepeat(run.images, images);
+    run.ops++;
+    if (IsDispatch(operation.kind)) run.dispatches++;
+}
+
+void reportSegments(SegmentCensus& census) {
+    const auto clock = std::chrono::steady_clock::now();
+    if (clock - census.reported < std::chrono::seconds(10) || census.frames == 0u || census.ops == 0u) return;
+    census.reported = clock;
+    const auto frames = static_cast<double>(census.frames);
+    const auto share = [](std::uint64_t part, std::uint64_t whole) { return whole != 0u ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0; };
+    std::fprintf(stderr, "[recode-segments] (10 s, %llu frames) runs between sync points %.1f a frame, operations %.1f a frame (dispatches %.1f), largest run %u; operations in runs equal to a run of the frame before: programs %.1f %% (dispatches %.1f %%), + images %.1f %% (dispatches %.1f %%); operations by run size 1 / 2-7 / 8-31 / 32-127 / 128+: %.1f / %.1f / %.1f / %.1f / %.1f %%\n",
+                 static_cast<unsigned long long>(census.frames), static_cast<double>(census.runs) / frames, static_cast<double>(census.ops) / frames, static_cast<double>(census.dispatches) / frames, census.largest,
+                 share(census.matchedOps[0], census.ops), share(census.matchedDispatches[0], census.dispatches), share(census.matchedOps[1], census.ops), share(census.matchedDispatches[1], census.dispatches),
+                 share(census.opsBySize[0], census.ops), share(census.opsBySize[1], census.ops), share(census.opsBySize[2], census.ops), share(census.opsBySize[3], census.ops), share(census.opsBySize[4], census.ops));
+    census.frames = 0;
+    census.runs = 0;
+    census.ops = 0;
+    census.dispatches = 0;
+    census.matchedOps = {};
+    census.matchedDispatches = {};
+    census.opsBySize = {};
+    census.largest = 0;
+}
+
+void noteSegmentCut(const Operation& operation) {
+    if (!censusesSegments() || IsDraw(operation.kind) || IsDispatch(operation.kind) || operation.kind == OpKind::Marker) return;
+    auto& census = segmentCensus();
+    std::lock_guard lock(census.mutex);
+    if (const auto found = census.open.find(operation.queue); found != census.open.end()) closeSegment(census, found->second);
+    if (operation.kind != OpKind::Flip) return;
+    for (auto& [queue, run] : census.open) closeSegment(census, run);
+    census.before = std::move(census.now);
+    for (auto& level : census.now) level.clear();
+    census.haveBefore = true;
+    census.frames++;
+    reportSegments(census);
+}
+
 void noteRepeatFrame() {
     if (!censusesRepeats()) return;
     auto& census = repeatCensus();
@@ -374,7 +478,7 @@ void noteRepeatFrame() {
 }
 
 void noteRepeat(const Operation& operation, const ResolvedDraw* resolved) {
-    if (resolved == nullptr || !censusesRepeats()) return;
+    if (resolved == nullptr || (!censusesRepeats() && !censusesSegments())) return;
     const auto kind = IsDispatch(operation.kind) ? 1u : 0u;
     std::array<std::uint64_t, RepeatCensus::Levels> hashes{};
     std::uint64_t hash = kind + 1u;
@@ -391,6 +495,8 @@ void noteRepeat(const Operation& operation, const ResolvedDraw* resolved) {
         }
     }
     hashes[1] = hash;
+    if (censusesSegments()) noteSegmentOp(operation, hashes[0], hashes[1]);
+    if (!censusesRepeats()) return;
     std::uint64_t sizes = hash;
     std::uint64_t layout = hash;
     std::uint64_t first = 0;
@@ -803,6 +909,7 @@ bool orderingWait(const Operation& operation) {
 }
 
 void notePushed(const Operation& operation) {
+    noteSegmentCut(operation);
     if (!resolvesAfterRecord(operation.queue) && !(resolvesAfterWaits(operation.queue) && orderingWait(operation))) return;
     auto& state = catchUp();
     std::lock_guard lock(state.mutex);
