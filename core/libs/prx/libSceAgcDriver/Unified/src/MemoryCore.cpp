@@ -9,9 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <span>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 #include "prx/libc/include/FailureReport.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 namespace AgcDriver::Unified {
@@ -31,6 +36,65 @@ std::atomic<std::uint64_t> lockFreeWrites{0};
 std::array<std::atomic<std::uint64_t>, 8> consumeStageNanoseconds{};
 std::atomic<std::uint64_t> consumeHashes{0};
 std::atomic<std::uint64_t> unlockedHashNanoseconds{0};
+
+struct DirtyRegionTally {
+    std::uint64_t perOperation = 0;
+    std::uint64_t operationCalls = 0;
+    std::uint64_t global = 0;
+};
+
+bool tallysDirtyRegions() {
+    static const bool tallies = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
+    return tallies;
+}
+
+std::mutex dirtyRegionMutex;
+std::unordered_map<std::uint64_t, DirtyRegionTally> dirtyRegions;
+
+void tallyDirtyRegions(std::span<const DirtyRange> ranges, bool perOperation) {
+    if (!tallysDirtyRegions() || ranges.empty()) return;
+    constexpr std::uint64_t RegionShift = 21u;
+    std::lock_guard lock(dirtyRegionMutex);
+    std::uint64_t lastRegion = ~std::uint64_t{0};
+    for (const auto& range : ranges) {
+        for (auto page = range.address / PageBytes; page < (range.address + range.size + PageBytes - 1u) / PageBytes; ++page) {
+            const auto region = (page * PageBytes) >> RegionShift;
+            auto& tally = dirtyRegions[region];
+            if (perOperation) {
+                tally.perOperation++;
+                if (region != lastRegion) tally.operationCalls++;
+            } else {
+                tally.global++;
+            }
+            lastRegion = region;
+        }
+    }
+}
+
+std::string dirtyRegionReport() {
+    std::vector<std::pair<std::uint64_t, DirtyRegionTally>> top;
+    {
+        std::lock_guard lock(dirtyRegionMutex);
+        top.assign(dirtyRegions.begin(), dirtyRegions.end());
+        dirtyRegions.clear();
+    }
+    std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.perOperation + a.second.global > b.second.perOperation + b.second.global; });
+    std::uint64_t perOperation = 0;
+    std::uint64_t global = 0;
+    for (const auto& [region, tally] : top) {
+        perOperation += tally.perOperation;
+        global += tally.global;
+    }
+    std::string line = "; dirty pages consumed by operations " + std::to_string(perOperation) + ", globally " + std::to_string(global) + " in " + std::to_string(top.size()) + " 2 MiB regions, top:";
+    for (std::size_t index = 0; index < top.size() && index < 12u; ++index) {
+        const auto address = top[index].first << 21u;
+        char part[200];
+        const auto found = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+        std::snprintf(part, sizeof(part), " [0x%llx ops %llu pages in %llu calls, global %llu; allocation 0x%llx+0x%llx]", static_cast<unsigned long long>(address), static_cast<unsigned long long>(top[index].second.perOperation), static_cast<unsigned long long>(top[index].second.operationCalls), static_cast<unsigned long long>(top[index].second.global), static_cast<unsigned long long>(found ? found->address : 0u), static_cast<unsigned long long>(found ? found->bytes : 0u));
+        line += part;
+    }
+    return line;
+}
 
 std::uint64_t consumeClock() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -250,7 +314,7 @@ std::string MemoryCore::ConsumeReport() {
     for (std::size_t index = 0; index < stages.size(); ++index) stages[index] = static_cast<double>(consumeStageNanoseconds[index].exchange(0, std::memory_order_relaxed)) / 1e6;
     char text[384];
     std::snprintf(text, sizeof(text), "hashing before the lock %.1f ms, lock wait %.1f ms,table walk %.1f ms (of it hashing %.1f ms over %llu pages), protect %.1f ms, rearmed checks %.1f ms, unchanged rehash %.1f ms, notes %.1f ms, narrowing %.1f ms", static_cast<double>(unlockedHashNanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6, stages[0], stages[1], stages[7], static_cast<unsigned long long>(consumeHashes.exchange(0, std::memory_order_relaxed)), stages[2], stages[3], stages[4], stages[5], stages[6]);
-    return text;
+    return text + dirtyRegionReport();
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
@@ -321,6 +385,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
         rearmedChanged.fetch_add(1, std::memory_order_relaxed);
     }
     stage(4);
+    tallyDirtyRegions(ranges, false);
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
         Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
@@ -408,6 +473,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     };
     auto ranges = pages.ConsumeDirtyIn(spans, changes, written, prepare, &pageCursor);
     if (changes.empty() && ranges.empty()) return {};
+    tallyDirtyRegions(ranges, true);
     protector.Apply(changes);
     reopenRacedDirty(changes);
     for (const auto& range : ranges) {
