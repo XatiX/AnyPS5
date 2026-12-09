@@ -906,6 +906,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
+    targetOptions.fusedFma = request.target.fusedFma;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.robustBufferAccess2 = request.target.robustBufferAccess2;
     targetOptions.exactRobustLoads = request.target.exactRobustLoads;

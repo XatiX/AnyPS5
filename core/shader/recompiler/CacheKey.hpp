@@ -388,6 +388,7 @@ private:
         append(key, value.float16DenormPreserve);
         append(key, value.spannedWaves);
         append(key, value.spannedAnySubgroup);
+        if (value.fusedFma) key.push_back(0x46464d41u);
         append(key, value.windowSelects);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
