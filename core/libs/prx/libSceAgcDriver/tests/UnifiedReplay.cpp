@@ -2,8 +2,11 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "Recompiler.hpp"
@@ -11,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -19,10 +23,13 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -55,6 +62,7 @@ const char* MissName(Plans::Miss miss) {
         case Plans::Miss::Sync: return "sync";
         case Plans::Miss::VerifyFrame: return "verify frame";
         case Plans::Miss::Unplanned: return "unplanned";
+        case Plans::Miss::TargetOverlap: return "target overlap";
         default: return "?";
     }
 }
@@ -231,7 +239,7 @@ std::unique_ptr<Scene> MakeScene() {
     for (std::uint32_t word = 0; word < 8u; ++word) s.third.words[16u + word] = 0x1000u * (word + 1u);
     s.third.words[32] = 0x7777u;
     s.Load();
-    s.patch = {{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}, {PatchFrom(PatchSource::Shader, 0x240u), s.userData[0]}, {PatchFrom(PatchSource::Shader, 0x241u), s.userData[1]}};
+    s.patch = {{PatchFrom(PatchSource::Context, 0x318u), 0x1000u}, {PatchFrom(PatchSource::Shader, 0x240u), s.userData[0]}, {PatchFrom(PatchSource::Shader, 0x241u), s.userData[1]}, {PatchFrom(PatchSource::UserConfig, 0x24au), 0x10u}, {PatchFrom(PatchSource::Context, 0x390u), 0x1u}};
     s.operation.kind = OpKind::Dispatch;
     s.operation.dispatch = {128u, 1u, 1u, 0x20u, false, 0u};
     s.operation.structure.key = Key;
@@ -264,7 +272,8 @@ std::unique_ptr<Scene> MakeScene() {
     plan->key = Key;
     plan->dispatch = true;
     plan->patchCount = static_cast<std::uint32_t>(s.patch.size());
-    plan->compared = {{0u, s.patch[0]}};
+    Plans::LearnPatch(*plan, s.patch);
+    Expect(plan->compared.size() == 1u && plan->compared[0].first == 3u && plan->addresses.size() == 2u && plan->addresses[0].position == 0u && plan->addresses[0].keyMask == Plans::AddressKeyBits && plan->addresses[1].keyMask == ~Plans::AddressKeyBits, "scene:the user-config word is compared and the colour base is an address word");
     plan->compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
     plan->compute->partialThreads = {};
     plan->partialThreads = {};
@@ -343,10 +352,27 @@ void testKeyChanges() {
     ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::KeyChanged, "keys: a buffer size the list keys on");
     s.third.words[6] = 0x100u;
     ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::None, "keys: size restored");
+    s.patch[0].value = 0x1001u;
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::Check, "keys: the keyed low bits of a target base");
+    Expect(check == Plans::Check::TargetBits, "keys: the low bits of a target base fail the target bits check");
     s.patch[0].value = 0x2000u;
-    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::Check, "keys: a compared target word");
-    Expect(check == Plans::Check::Patch, "keys: the target word fails the patch check");
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::None, "keys: a target base moved by whole 64 KiB blocks");
+    s.patch[0].value = 0x10u;
+    s.patch[4].value = 0u;
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::Check, "keys: a target base moved into the first 64 KiB");
+    Expect(check == Plans::Check::TargetBits, "keys: a base in the first 64 KiB fails the target bits check");
     s.patch[0].value = 0x1000u;
+    s.patch[4].value = 0x1u;
+    s.patch[3].value = 0x11u;
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::Check, "keys: a compared user-config word");
+    Expect(check == Plans::Check::Patch, "keys: the user-config word fails the patch check");
+    s.patch[3].value = 0x10u;
+    s.patch[4].value = 0x101u;
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::Check, "keys: unused high bits of a target base");
+    Expect(check == Plans::Check::TargetBits, "keys: unused high bits fail the target bits check");
+    s.patch[4].value = 0x2u;
+    ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::None, "keys: the address bits of a high base word move");
+    s.patch[4].value = 0x1u;
     s.patch.push_back({PatchFrom(PatchSource::Shader, 0x242u), 0u});
     ExpectMiss(Plans::Replay(*s.plan, s.Live(), out, check), Plans::Miss::Check, "keys: a patch of another length");
     s.patch.pop_back();
@@ -800,6 +826,279 @@ void testEquivalenceWithBuilders() {
     compare("every table and the input moved");
 }
 
+class TargetBlocks {
+public:
+    static constexpr std::size_t Bytes = std::size_t{1} << 16u;
+    static constexpr std::size_t Count = 8;
+
+    TargetBlocks() : base(static_cast<std::byte*>(::operator new(Bytes * Count, std::align_val_t{Bytes}))) { std::memset(base, 0, Bytes * Count); }
+    ~TargetBlocks() { ::operator delete(base, std::align_val_t{Bytes}); }
+    TargetBlocks(const TargetBlocks&) = delete;
+    TargetBlocks& operator=(const TargetBlocks&) = delete;
+
+    std::uint64_t At(std::size_t block) const { return Address(base + block * Bytes); }
+
+private:
+    std::byte* base;
+};
+
+struct Targets {
+    std::uint64_t colour = 0;
+    std::uint64_t depth = 0;
+    std::uint64_t stencil = 0;
+    std::uint64_t htile = 0;
+};
+
+AgcDriver::QueueState TargetQueue(const Targets& at) {
+    AgcDriver::QueueState queue;
+    queue.userConfig[0x242] = 4;
+    queue.userConfig[0x24a] = 0x20;
+    queue.context = {
+        {0x2d5, 0x2000}, {0x1b6, 0}, {0x1b8, 0}, {0x207, 0}, {0x203, 0x800}, {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa}, {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240}, {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010}, {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4},
+        {0x31c, 0x28028}, {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u}, {0x3b8, 0x9000000}, {0x1e0, 0}, {0xc, 0}, {0xd, 0x40040},
+        {0x81, 0x80000000}, {0x82, 0x40040}, {0x90, 0x80000000}, {0x91, 0x40040}, {0x94, 0x80000000}, {0x95, 0x40040}, {0x3, 0}, {0xb4, 0},
+        {0x000, 0}, {0x002, 0}, {0x007, (1u << 16u) | 3u}, {0x00a, 7}, {0x00b, 0}, {0x010, 0x22900983}, {0x011, 0x20000181},
+        {0x200, 0x00700716}, {0x10b, 0x00050050}, {0x10c, 0x01ffff01}, {0x10d, 0x01ffff01},
+    };
+    queue.context[0xb5] = std::bit_cast<std::uint32_t>(1.0f);
+    queue.context[0x10f] = std::bit_cast<std::uint32_t>(32.0f);
+    queue.context[0x110] = std::bit_cast<std::uint32_t>(32.0f);
+    queue.context[0x111] = std::bit_cast<std::uint32_t>(-2.0f);
+    queue.context[0x112] = std::bit_cast<std::uint32_t>(2.0f);
+    queue.context[0x113] = std::bit_cast<std::uint32_t>(1.0f);
+    queue.context[0x114] = 0;
+    const auto base = [&](std::uint32_t low, std::uint32_t high, std::uint64_t address) {
+        queue.context[low] = static_cast<std::uint32_t>(address >> 8u);
+        queue.context[high] = static_cast<std::uint32_t>(address >> 40u);
+    };
+    base(0x318, 0x390, at.colour);
+    base(0x012, 0x01a, at.depth);
+    base(0x014, 0x01c, at.depth);
+    base(0x013, 0x01b, at.stencil);
+    base(0x015, 0x01d, at.stencil);
+    base(0x005, 0x01e, at.htile);
+    queue.shader[0x008] = 0x100;
+    queue.shader[0x009] = 0;
+    return queue;
+}
+
+std::uint64_t StructuralKey(const AgcDriver::QueueState& queue, std::vector<PatchWord>& patch) {
+    auto keys = std::make_unique<StructKeys>();
+    Operation operation;
+    operation.kind = OpKind::Draw;
+    keys->Draw(operation, {}, queue);
+    const auto words = keys->Patch(operation);
+    patch.assign(words.begin(), words.end());
+    return operation.structure.key;
+}
+
+std::optional<AgcDriver::Graphics::State> Decoded(const AgcDriver::QueueState& queue) {
+    try {
+        return AgcDriver::Graphics::DecodeState(queue);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+bool LearnTargets(Scene& s, const Targets& at) {
+    const auto queue = TargetQueue(at);
+    std::optional<AgcDriver::Graphics::State> state;
+    try {
+        state = AgcDriver::Graphics::DecodeState(queue);
+    } catch (const std::exception& error) {
+        Expect(false, std::string("targets: the learning registers do not decode: ") + error.what());
+        return false;
+    }
+    s.operation.kind = OpKind::Draw;
+    s.operation.structure.key = StructuralKey(queue, s.patch);
+    s.operation.structure.patchCount = static_cast<std::uint32_t>(s.patch.size());
+    auto& plan = *s.plan;
+    plan.key = s.operation.structure.key;
+    plan.dispatch = false;
+    plan.compute.reset();
+    plan.patchCount = static_cast<std::uint32_t>(s.patch.size());
+    Plans::LearnPatch(plan, s.patch);
+    plan.targetUses.clear();
+    TargetUses(*state, plan.targetUses);
+    plan.state = std::make_shared<const AgcDriver::Graphics::State>(std::move(*state));
+    plan.overlaps.clear();
+    ResolvedDraw out;
+    auto check = Plans::Check::Count;
+    const auto miss = Plans::Replay(plan, s.Live(), out, check);
+    if (miss != Plans::Miss::None && miss != Plans::Miss::TargetOverlap) {
+        Expect(false, std::string("targets: the learning draw does not replay: ") + MissName(miss));
+        return false;
+    }
+    Plans::OverlapPattern(out, plan.overlaps);
+    return true;
+}
+
+Plans::Miss ReplayAt(Scene& s, const Targets& at, ResolvedDraw& out, Plans::Check& check, bool* moved = nullptr) {
+    const auto key = StructuralKey(TargetQueue(at), s.patch);
+    Expect(key == s.plan->key, "targets: moved targets keep the structural key");
+    out = {};
+    return Plans::Replay(*s.plan, s.Live(), out, check, moved);
+}
+
+std::string StateDifference(const AgcDriver::Graphics::State& replayed, const AgcDriver::Graphics::State& built) {
+    if (replayed.colors.size() != built.colors.size()) return "colour count";
+    for (std::size_t index = 0; index < built.colors.size(); ++index) {
+        if (!(replayed.colors[index] == built.colors[index])) return "colour " + std::to_string(index);
+    }
+    if (replayed.hasColorTarget != built.hasColorTarget || !(replayed.color == built.color)) return "first colour";
+    if (replayed.depth.has_value() != built.depth.has_value() || (built.depth && !(*replayed.depth == *built.depth))) return "depth";
+    if (replayed.renderExtent.width != built.renderExtent.width || replayed.renderExtent.height != built.renderExtent.height || replayed.samples != built.samples) return "render extent";
+    return {};
+}
+
+void testMovedTargets() {
+    auto scene = MakeScene();
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    TargetBlocks blocks;
+    const Targets learned{blocks.At(0), blocks.At(1), blocks.At(2), blocks.At(3)};
+    if (!LearnTargets(s, learned)) return;
+    const auto& plan = *s.plan;
+    Expect(plan.state->colors.size() == 1u && plan.state->depth.has_value() && plan.state->depth->stencilAddress != 0u && plan.state->depth->htileAddress != 0u, "targets: the learning registers decode a colour target and a depth target with stencil and HTILE");
+    Expect(plan.overlaps.empty(), "targets: the learned targets overlap nothing");
+    Expect(plan.compared.size() == 1u && s.patch[plan.compared[0].first].Source() == PatchSource::UserConfig && plan.addresses.size() >= 12u, "targets: user config 0x24a stays compared and every target base word is an address word");
+    for (const auto& address : plan.addresses) Expect(Plans::IsTargetAddress(s.patch[address.position].Index()), "targets: only target base registers are address words");
+    ResolvedDraw out;
+    auto check = Plans::Check::Count;
+    bool moved = true;
+    ExpectMiss(ReplayAt(s, learned, out, check, &moved), Plans::Miss::None, "targets: the learning registers replay");
+    Expect(!moved && out.state == plan.state && out.targetEnd - out.targetBegin == plan.targetUses.size(), "targets: unmoved targets share the learned state and uses");
+    const auto compare = [&](const Targets& at, const std::string& step) {
+        ResolvedDraw replayed;
+        bool targetsMoved = false;
+        const auto miss = ReplayAt(s, at, replayed, check, &targetsMoved);
+        ExpectMiss(miss, Plans::Miss::None, "targets, " + step);
+        if (miss != Plans::Miss::None) return;
+        Expect(targetsMoved && replayed.state != plan.state, "targets, " + step + ": the hit reports moved targets and has its own state");
+        const auto built = Decoded(TargetQueue(at));
+        Expect(built.has_value(), "targets, " + step + ": the builders decode the moved registers");
+        if (!built.has_value() || replayed.state == nullptr) return;
+        const auto state = StateDifference(*replayed.state, *built);
+        Expect(state.empty(), "targets, " + step + ": the rebuilt state differs from the builders' in " + state);
+        std::vector<GuestUse> targets;
+        TargetUses(*built, targets);
+        const std::vector<GuestUse> rebuilt(replayed.uses.begin() + static_cast<std::ptrdiff_t>(replayed.targetBegin), replayed.uses.begin() + static_cast<std::ptrdiff_t>(replayed.targetEnd));
+        Expect(rebuilt == targets, "targets, " + step + ": the rebuilt target uses equal the builders'");
+        auto full = replayed;
+        full.uses.erase(full.uses.begin() + static_cast<std::ptrdiff_t>(full.targetBegin), full.uses.begin() + static_cast<std::ptrdiff_t>(full.targetEnd));
+        full.uses.insert(full.uses.begin() + static_cast<std::ptrdiff_t>(full.targetBegin), targets.begin(), targets.end());
+        full.imageBegin = full.imageBegin - (replayed.targetEnd - replayed.targetBegin) + targets.size();
+        full.targetEnd = full.targetBegin + targets.size();
+        full.state = std::make_shared<const AgcDriver::Graphics::State>(*built);
+        full.layout = plan.layout;
+        const auto difference = Plans::Difference(replayed, full);
+        Expect(difference.empty(), "targets, " + step + ": the replay differs from the builders in " + difference);
+        Expect(replayed.layout.split == plan.layout.split && replayed.layout.keys == plan.layout.keys, "targets, " + step + ": the binding layout is the learned one");
+    };
+    compare({blocks.At(4), learned.depth, learned.stencil, learned.htile}, "colour moved");
+    compare({learned.colour, blocks.At(5), blocks.At(6), learned.htile}, "depth and stencil moved");
+    compare({blocks.At(7), blocks.At(4), blocks.At(5), blocks.At(6)}, "every target moved");
+    compare({learned.colour, learned.depth, learned.stencil, blocks.At(7)}, "HTILE moved");
+    auto keyed = learned;
+    keyed.colour += 0x100u;
+    ExpectMiss(ReplayAt(s, keyed, out, check), Plans::Miss::Check, "targets: a colour base off its 64 KiB block");
+    Expect(check == Plans::Check::TargetBits, "targets: the colour base's low bits fail the target bits check");
+    keyed = learned;
+    keyed.depth += 0x1000u;
+    ExpectMiss(ReplayAt(s, keyed, out, check), Plans::Miss::Check, "targets: a depth base off its 64 KiB block");
+    Expect(check == Plans::Check::TargetBits, "targets: the depth base's low bits fail the target bits check");
+    s.patch.clear();
+    auto junk = TargetQueue(learned);
+    junk.context[0x390] |= 0x100u;
+    Expect(!Decoded(junk).has_value(), "targets: the builders refuse unused high bits of a colour base");
+    if (StructuralKey(junk, s.patch) == plan.key) {
+        out = {};
+        ExpectMiss(Plans::Replay(plan, s.Live(), out, check), Plans::Miss::Check, "targets: unused high bits of a colour base");
+        Expect(check == Plans::Check::TargetBits, "targets: unused high bits fail the target bits check");
+    }
+    auto userConfig = TargetQueue(learned);
+    userConfig.userConfig[0x24a] = 0x21;
+    static_cast<void>(StructuralKey(userConfig, s.patch));
+    out = {};
+    ExpectMiss(Plans::Replay(plan, s.Live(), out, check), Plans::Miss::Check, "targets: a changed user-config word");
+    Expect(check == Plans::Check::Patch, "targets: user config 0x24a fails the patch check");
+    std::vector<PatchWord> ignored;
+    for (const auto& [offset, value, what] : {std::tuple{0x31cu, 0x28024u, "format"}, std::tuple{0x3b0u, (31u << 14u) | 3u, "pitch"}, std::tuple{0x31bu, 0u | (1u << 13u), "slice"}}) {
+        auto changed = TargetQueue(learned);
+        changed.context[offset] = value;
+        Expect(StructuralKey(changed, ignored) != plan.key, std::string("targets: a changed ") + what + " changes the structural key, so the plan is not looked up");
+    }
+    const Targets unmapped{0xffffff0000ull, learned.depth, learned.stencil, learned.htile};
+    ExpectMiss(ReplayAt(s, unmapped, out, check), Plans::Miss::Check, "targets: a colour target moved to unmapped memory");
+    Expect(check == Plans::Check::TargetMemory && !Decoded(TargetQueue(unmapped)).has_value(), "targets: unmapped memory fails the target memory check, as the builders refuse it");
+}
+
+void testTargetOverlaps() {
+    auto scene = MakeScene();
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    TargetBlocks blocks;
+    auto& learn = s.plan->stages[0].learn;
+    learn.imageUses = {{{blocks.At(5), 4096u}, false}};
+    const Targets learned{blocks.At(0), blocks.At(1), blocks.At(2), blocks.At(3)};
+    if (!LearnTargets(s, learned)) return;
+    ResolvedDraw out;
+    auto check = Plans::Check::Count;
+    const auto overlapsBefore = Plans::Counted(Plans::Miss::TargetOverlap);
+    ExpectMiss(ReplayAt(s, {blocks.At(5), learned.depth, learned.stencil, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: a colour target moved onto a sampled image");
+    ExpectMiss(ReplayAt(s, {blocks.At(6), learned.depth, learned.stencil, learned.htile}, out, check), Plans::Miss::None, "overlap: a colour target moved next to the sampled image");
+    ExpectMiss(ReplayAt(s, {learned.colour, blocks.At(5), learned.stencil, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: a depth target moved onto a sampled image");
+    ExpectMiss(ReplayAt(s, {learned.colour, learned.depth, learned.stencil, learned.colour}, out, check), Plans::Miss::TargetOverlap, "overlap: HTILE moved onto the colour target");
+    ExpectMiss(ReplayAt(s, {learned.colour, learned.depth, learned.depth, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: stencil moved onto the depth plane");
+    Plans::Note(Plans::Miss::TargetOverlap);
+    Expect(Plans::Counted(Plans::Miss::TargetOverlap) == overlapsBefore + 1u, "overlap: the miss cause is counted");
+    const Targets sampled{blocks.At(5), learned.depth, learned.stencil, learned.htile};
+    if (!LearnTargets(s, sampled)) return;
+    Expect(!s.plan->overlaps.empty(), "overlap: a colour target on a sampled image learns its overlap");
+    ExpectMiss(ReplayAt(s, sampled, out, check), Plans::Miss::None, "overlap: the learned overlap replays");
+    ExpectMiss(ReplayAt(s, {blocks.At(6), learned.depth, learned.stencil, learned.htile}, out, check), Plans::Miss::TargetOverlap, "overlap: a target moved off the sampled image it overlapped");
+    std::vector<std::uint32_t> pattern;
+    Plans::OverlapPattern(out, pattern);
+    Expect(pattern.empty(), "overlap: the moved draw has no overlap");
+}
+
+void benchmarkTargets() {
+    auto scene = MakeScene();
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    TargetBlocks blocks;
+    const Targets learned{blocks.At(0), blocks.At(1), blocks.At(2), blocks.At(3)};
+    if (!LearnTargets(s, learned)) return;
+    std::vector<PatchWord> same;
+    std::vector<PatchWord> moved;
+    static_cast<void>(StructuralKey(TargetQueue(learned), same));
+    static_cast<void>(StructuralKey(TargetQueue({blocks.At(4), blocks.At(5), blocks.At(6), blocks.At(7)}), moved));
+    constexpr int Rounds = 100000;
+    const auto measure = [&](const std::vector<PatchWord>& patch, const char* what) {
+        s.patch = patch;
+        const auto live = s.Live();
+        int hits = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int round = 0; round < Rounds; ++round) {
+            ResolvedDraw out;
+            auto check = Plans::Check::Count;
+            if (Plans::Replay(*s.plan, live, out, check) == Plans::Miss::None) {
+                auto resolved = std::make_shared<const ResolvedDraw>(std::move(out));
+                hits += resolved->state != nullptr ? 1 : 0;
+            }
+        }
+        Expect(hits == Rounds, std::string("benchmark: every draw round replays (") + what + ")");
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / Rounds;
+    };
+    static_cast<void>(measure(same, "warm"));
+    const auto unchanged = measure(same, "learned targets");
+    const auto relocated = measure(moved, "moved targets");
+    std::printf("[replay-bench] one-stage draw with a colour target and depth, stencil and HTILE: %.0f ns a replay with the learned targets, %.0f ns with every target moved\n", unchanged, relocated);
+    Expect(unchanged < 50000.0 && relocated < 50000.0, "benchmark: a draw replay takes under 50 us");
+}
+
 void benchmark() {
     auto scene = MakeScene();
     if (scene == nullptr) return;
@@ -844,7 +1143,10 @@ int main() {
     testPoisonAndDifference();
     testEviction();
     testEquivalenceWithBuilders();
+    testMovedTargets();
+    testTargetOverlaps();
     benchmark();
+    benchmarkTargets();
     if (failures != 0) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;
