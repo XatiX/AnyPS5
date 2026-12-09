@@ -120,6 +120,13 @@ extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, co
     ++links;
 }
 
+extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint64_t* own) {
+    if (own != nullptr) *own = 0;
+    return 0;
+}
+
+extern "C" void AgcDriverNoteInterpolantMapping_nid_no_patch(std::uint32_t) {}
+
 int main() {
     try {
         using namespace ShaderRegs;

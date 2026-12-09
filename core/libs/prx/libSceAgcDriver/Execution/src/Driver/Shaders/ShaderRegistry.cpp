@@ -62,6 +62,9 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
+#endif
 
 namespace AgcDriver::DriverDetail {
 
@@ -616,6 +619,9 @@ void ShaderPreparationTransaction::Commit() {
             std::swap(destination.rectangleRequested, change.prepared.rectangleRequested);
             destination.deferred = destination.deferred || change.prepared.deferred;
         }
+#if ANYPS5_UNIFIED
+        if (std::ranges::any_of(state->changes, [](const auto& change) { return change.second.edited; })) Unified::HostWrites::NotePreparationChange();
+#endif
     }
     committed = true;
 }
@@ -820,6 +826,9 @@ void PublishRegisteredShader(std::shared_ptr<ShaderRegistry>& registry, const st
     std::erase_if(headers, [&](const auto& current) { return current->headerAddress == snapshot->headerAddress || current->code != snapshot->code; });
     headers.push_back(published);
     registry = std::move(next);
+#if ANYPS5_UNIFIED
+    Unified::HostWrites::NotePreparationChange();
+#endif
     transaction.Commit();
 }
 
@@ -2626,6 +2635,9 @@ void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapsho
 }
 
 void SubmitRegistrationPreparation(std::function<void()> task, const PreparedShaders* prepared) {
+#if ANYPS5_UNIFIED
+    task = Unified::HostWrites::TrackPreparation(std::move(task));
+#endif
     RegistrationPreparePool::Instance().Submit(std::move(task), prepared);
 }
 
@@ -3017,7 +3029,11 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         if (!LazyShaderPreparation()) {
             if (plan == nullptr) return;
             plan->prebuildDevice = localDevice;
-            RegistrationPreparePool::Instance().SubmitBackground([resolving = std::make_shared<ResolvingAbi>(snapshot), plan = std::shared_ptr<RegisteredPreparation>(std::move(plan))] { PrepareResolvedAbi(*resolving, *plan); });
+            std::function<void()> background = [resolving = std::make_shared<ResolvingAbi>(snapshot), plan = std::shared_ptr<RegisteredPreparation>(std::move(plan))] { PrepareResolvedAbi(*resolving, *plan); };
+#if ANYPS5_UNIFIED
+            background = Unified::HostWrites::TrackPreparation(std::move(background));
+#endif
+            RegistrationPreparePool::Instance().SubmitBackground(std::move(background));
             return;
         }
         PreparedShaders::DeferredAbi deferred{key, {}, {}, localDevice};

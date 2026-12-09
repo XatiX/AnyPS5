@@ -14,6 +14,9 @@
 #include <mutex>
 #include <stdexcept>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
+#endif
 
 namespace AgcDriver {
 
@@ -293,6 +296,23 @@ extern "C" void AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span<const Sh
     AgcDriver::DriverDetail::Driver::Get().ResolveGraphicsStagesAbi(stages, context, primitive);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
+}
+
+extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint64_t* own) {
+#if ANYPS5_UNIFIED
+    return AgcDriver::Unified::HostWrites::PreparationEpoch(own);
+#else
+    if (own != nullptr) *own = 0;
+    return 0;
+#endif
+}
+
+extern "C" void AgcDriverNoteInterpolantMapping_nid_no_patch(std::uint32_t outcome) {
+#if ANYPS5_UNIFIED
+    AgcDriver::Unified::HostWrites::NoteInterpolant(outcome);
+#else
+    static_cast<void>(outcome);
+#endif
 }
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes) {

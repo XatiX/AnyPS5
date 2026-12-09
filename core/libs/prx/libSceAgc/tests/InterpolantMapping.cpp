@@ -3,9 +3,11 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
+#include "prx/libSceAgcDriver/Unified/include/InterpolantCache.hpp"
 
 #include <array>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +22,12 @@ Registers preparedMapping{};
 std::size_t preparedCount = 0;
 unsigned mappings = 0;
 unsigned links = 0;
+std::uint64_t preparationEpoch = 0;
+std::uint64_t ownChanges = 0;
+bool foreignChange = false;
+bool ownChange = false;
+std::array<std::uint64_t, 4> outcomes{};
+using InterpolantOutcome = AgcDriver::Unified::InterpolantCache::Outcome;
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -311,6 +319,11 @@ extern "C" void AgcDriverResolveShaderAbi_nid_postfix(const Shader* shader, std:
     std::copy(context.begin(), context.end(), preparedMapping.begin());
     preparedCount = context.size();
     ++mappings;
+    if (foreignChange) ++preparationEpoch;
+    if (ownChange) {
+        ++preparationEpoch;
+        ++ownChanges;
+    }
 }
 
 extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, const Shader* pixel, std::uint32_t primitiveType) {
@@ -318,16 +331,191 @@ extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, co
     ++links;
 }
 
+extern "C" std::uint64_t AgcDriverShaderPreparationEpoch_nid_no_patch(std::uint64_t* own) {
+    if (own != nullptr) *own = ownChanges;
+    return preparationEpoch;
+}
+
+extern "C" void AgcDriverNoteInterpolantMapping_nid_no_patch(std::uint32_t outcome) {
+    if (outcome < outcomes.size()) ++outcomes[outcome];
+}
+
+namespace {
+
+void runMappingTests() {
+    testIdentity();
+    testMapping();
+    testUpdateMapping();
+    testUpdate0100Mapping();
+    testUpdate0100Boundary();
+    testUnversionedMapping();
+    testRejections();
+}
+
+using Variant = int (*)(ShaderRegister*, const Shader*, const Shader*);
+
+const std::array<Variant, 5> variants{
+    +[](ShaderRegister* regs, const Shader* gs, const Shader* ps) { return sceAgcCreateInterpolantMapping_0100(regs, gs, ps); },
+    +[](ShaderRegister* regs, const Shader* gs, const Shader* ps) { return sceAgcCreateInterpolantMapping_10000(regs, gs, ps); },
+    +[](ShaderRegister* regs, const Shader* gs, const Shader* ps) { return sceAgcUpdateInterpolantMapping_10000(regs, gs, ps); },
+    +[](ShaderRegister* regs, const Shader* gs, const Shader* ps) { return sceAgcCreateInterpolantMapping_nid_postfix(regs, gs, ps); },
+    +[](ShaderRegister* regs, const Shader* gs, const Shader* ps) { return sceAgcUpdateInterpolantMapping_nid_postfix(regs, gs, ps); }};
+
+std::uint32_t nextRandom(std::uint64_t& state) {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<std::uint32_t>(state >> 33u);
+}
+
+Registers mapWith(int forced, Variant variant, const Shader* gs, const Shader* ps) {
+    AgcDriver::Unified::InterpolantCache::Forced().store(forced);
+    auto regs = filled();
+    check(variant(regs.data(), gs, ps) == 0, "mapping over generated inputs failed");
+    return regs;
+}
+
+std::uint64_t outcome(InterpolantOutcome kind) {
+    return outcomes[static_cast<std::size_t>(kind)];
+}
+
+void testCacheEquality() {
+    std::uint64_t state = 0x5eed;
+    std::array<ShaderSemantic, 32> inputs{};
+    std::array<ShaderSemantic, 32> outputs{};
+    Shader gs{};
+    Shader ps{};
+    preparationEpoch = 7;
+    std::uint64_t hits = 0;
+    for (int trial = 0; trial < 400; ++trial) {
+        for (auto& input : inputs) {
+            const auto word = nextRandom(state);
+            std::memcpy(&input, &word, sizeof(word));
+        }
+        for (auto& output : outputs) {
+            const auto word = nextRandom(state);
+            std::memcpy(&output, &word, sizeof(word));
+            output.semantic = output.semantic % 40u;
+        }
+        for (auto& input : inputs) input.semantic = input.semantic % 40u;
+        ps.input_semantics = inputs.data();
+        ps.num_input_semantics = nextRandom(state) % 33u;
+        ps.target = nextRandom(state) % 3u;
+        gs.output_semantics = outputs.data();
+        gs.num_output_semantics = static_cast<std::uint16_t>(nextRandom(state) % 33u);
+        const Shader* producer = ps.num_input_semantics == 0 && nextRandom(state) % 2u == 0 ? nullptr : &gs;
+        const auto variant = variants[trial % variants.size()];
+        const auto plain = mapWith(0, variant, producer, &ps);
+        const auto mappingsBefore = mappings;
+        const auto first = mapWith(1, variant, producer, &ps);
+        const auto hitsBefore = outcome(InterpolantOutcome::Hit);
+        const auto calls = mappings;
+        const auto second = mapWith(1, variant, producer, &ps);
+        check(std::memcmp(plain.data(), first.data(), sizeof(plain)) == 0, "a cached mapping differs from the uncached one on its first call");
+        check(std::memcmp(plain.data(), second.data(), sizeof(plain)) == 0, "a cache hit differs from the uncached mapping");
+        check(outcome(InterpolantOutcome::Hit) == hitsBefore + 1u && mappings == calls, "a repeated mapping with a steady epoch was not a hit");
+        check(mappings - mappingsBefore <= 1u, "a cached mapping resolved more than once");
+        hits += outcome(InterpolantOutcome::Hit) - hitsBefore;
+    }
+    check(hits == 400u, "repeated mappings did not all hit");
+}
+
+void testCacheInvalidation() {
+    std::array<ShaderSemantic, 3> inputs{semantic(1, 0, 0), semantic(2, 0, 1), semantic(3, 0, 2)};
+    std::array<ShaderSemantic, 2> outputs{semantic(1, 5, 0), semantic(2, 7, 1)};
+    Shader gs{};
+    gs.output_semantics = outputs.data();
+    gs.num_output_semantics = static_cast<std::uint16_t>(outputs.size());
+    Shader ps{};
+    ps.input_semantics = inputs.data();
+    ps.num_input_semantics = static_cast<std::uint32_t>(inputs.size());
+    const auto variant = variants[1];
+    preparationEpoch = 100;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    auto calls = mappings;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls, "a steady mapping resolved again");
+    ++preparationEpoch;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls + 1u, "a mapping after a preparation change did not resolve again");
+    calls = mappings;
+    inputs[1].default_value = 3;
+    const auto changed = mapWith(1, variant, &gs, &ps);
+    check(mappings == calls + 1u, "a mapping with changed semantics did not resolve again");
+    check(std::memcmp(changed.data(), mapWith(0, variant, &gs, &ps).data(), sizeof(changed)) == 0, "a mapping with changed semantics differs from the uncached one");
+    calls = mappings;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls, "the changed mapping was not cached");
+    ps.target ^= 1u;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls + 1u, "a mapping with a changed pixel header did not resolve again");
+    outputs[0].hardware_mapping = 9;
+    calls = mappings;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls + 1u, "a mapping with changed producer outputs did not resolve again");
+    inputs[2].default_value_hi = 1;
+    foreignChange = true;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    foreignChange = false;
+    calls = mappings;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls + 1u, "a mapping raced by another thread's preparation change was cached");
+    inputs[2].default_value_hi = 3;
+    ownChange = true;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    ownChange = false;
+    calls = mappings;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls, "a mapping whose only preparation change was its own was not cached");
+    preparationEpoch = 0;
+    calls = mappings;
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    static_cast<void>(mapWith(1, variant, &gs, &ps));
+    check(mappings == calls + 2u, "mappings were cached while preparations were running");
+}
+
+void benchmarkCachedMapping() {
+    std::array<ShaderSemantic, 16> inputs{};
+    std::array<ShaderSemantic, 16> outputs{};
+    for (std::uint32_t i = 0; i < inputs.size(); ++i) {
+        inputs[i] = semantic(i + 1u, 0, i % 4u);
+        outputs[i] = semantic(16u - i, i, i % 4u);
+    }
+    Shader gs{};
+    gs.output_semantics = outputs.data();
+    gs.num_output_semantics = static_cast<std::uint16_t>(outputs.size());
+    Shader ps{};
+    ps.input_semantics = inputs.data();
+    ps.num_input_semantics = static_cast<std::uint32_t>(inputs.size());
+    preparationEpoch = 500;
+    AgcDriver::Unified::InterpolantCache::Forced().store(1);
+    auto regs = filled();
+    check(sceAgcCreateInterpolantMapping_nid_postfix(regs.data(), &gs, &ps) == 0, "benchmark mapping failed");
+    constexpr int rounds = 200000;
+    const auto hitsBefore = outcome(InterpolantOutcome::Hit);
+    const auto start = std::chrono::steady_clock::now();
+    for (int round = 0; round < rounds; ++round) sceAgcCreateInterpolantMapping_nid_postfix(regs.data(), &gs, &ps);
+    const auto elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / rounds;
+    check(outcome(InterpolantOutcome::Hit) == hitsBefore + rounds, "benchmark mappings were not all hits");
+    std::printf("cached interpolant mapping: %.1f ns a call\n", elapsed);
+    check(elapsed < 5000.0, "a cached interpolant mapping takes 5 us or more");
+}
+
+}
+
 int main() {
     try {
-        testIdentity();
-        testMapping();
-        testUpdateMapping();
-        testUpdate0100Mapping();
-        testUpdate0100Boundary();
-        testUnversionedMapping();
-        testRejections();
+        AgcDriver::Unified::InterpolantCache::Forced().store(0);
+        runMappingTests();
         check(mappings == 10u && links == 8u, "mapping preparation call count changed");
+        AgcDriver::Unified::InterpolantCache::Forced().store(1);
+        mappings = 0;
+        links = 0;
+        runMappingTests();
+        check(mappings == 10u && links == 8u, "the cache changed the preparation calls while preparations had no epoch");
+        check(outcome(InterpolantOutcome::Hit) == 0u && outcome(InterpolantOutcome::Uncached) != 0u, "mappings without an epoch were not left uncached");
+        testCacheEquality();
+        testCacheInvalidation();
+        benchmarkCachedMapping();
+        AgcDriver::Unified::InterpolantCache::Forced().store(-1);
         LibcRunShutdown_nid_postfix();
         std::puts("AGC interpolant mapping tests passed");
         return 0;

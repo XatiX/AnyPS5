@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/DeviceAccess.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
+#endif
 
 namespace AgcDriver::DriverDetail {
 
@@ -10,6 +13,9 @@ DevicePointer::operator std::shared_ptr<VulkanDevice>() const { return Load(); }
 
 DevicePointer& DevicePointer::operator=(std::shared_ptr<VulkanDevice> value) {
     pointer.store(std::move(value), std::memory_order_release);
+#if ANYPS5_UNIFIED
+    Unified::HostWrites::NotePreparationChange();
+#endif
     return *this;
 }
 
