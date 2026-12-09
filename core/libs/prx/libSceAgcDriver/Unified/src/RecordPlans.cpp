@@ -20,8 +20,16 @@ constexpr std::size_t Flushes = static_cast<std::size_t>(Flush::Count);
 constexpr std::size_t KindHits = Kinds * Hits;
 constexpr std::size_t KindMisses = Kinds * Misses;
 constexpr std::size_t PassChecks = static_cast<std::size_t>(PassCheck::Count);
+constexpr std::size_t EmitMisses = static_cast<std::size_t>(EmitMiss::Count);
+constexpr std::size_t Pieces = static_cast<std::size_t>(Piece::Count);
 
 struct Counters {
+    std::array<std::atomic<std::uint64_t>, Kinds> emits{};
+    std::array<std::atomic<std::uint64_t>, EmitMisses> emitMisses{};
+    std::array<std::atomic<std::uint64_t>, Pieces> pieces{};
+    std::array<std::uint64_t, Kinds> reportedEmits{};
+    std::array<std::uint64_t, EmitMisses> reportedEmitMisses{};
+    std::array<std::uint64_t, Pieces> reportedPieces{};
     std::array<std::atomic<std::uint64_t>, Misses> misses{};
     std::array<std::atomic<std::uint64_t>, Misses> runMisses{};
     std::array<std::atomic<std::uint64_t>, Counts> counts{};
@@ -699,6 +707,255 @@ PassDecision DecidePass(const PassInputs& inputs, bool continueIndirect) {
     return decision;
 }
 
+bool EmitEnabled() {
+    static const bool on = TapeEnabled() && [] {
+        const char* value = std::getenv("APS5_RECODE_RECORD_EMIT");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+void CommandList::Clear() {
+    commands.clear();
+    operands.clear();
+}
+
+bool CommandList::Add(Op op, std::span<const Operand> added) {
+    if (added.size() > EmitOperands) return false;
+    commands.push_back({op, static_cast<std::uint32_t>(operands.size()), static_cast<std::uint32_t>(added.size())});
+    operands.insert(operands.end(), added.begin(), added.end());
+    return true;
+}
+
+std::uint32_t CommandList::BatchSlots() const {
+    std::uint32_t slots = 0;
+    for (const auto& operand : operands) {
+        if (operand.source == Source::Batch) slots = std::max<std::uint32_t>(slots, operand.slot + 1u);
+    }
+    return slots;
+}
+
+std::uint32_t CommandList::PatchSlots() const {
+    std::uint32_t slots = 0;
+    for (const auto& operand : operands) {
+        if (operand.source == Source::Patched) slots = std::max<std::uint32_t>(slots, operand.slot + 1u);
+    }
+    return slots;
+}
+
+bool CommandList::Uses(Op op) const {
+    return std::ranges::any_of(commands, [&](const Encoded& command) { return command.op == op; });
+}
+
+std::span<const Operand> CommandList::OperandsOf(const Encoded& command) const {
+    if (command.first + command.count > operands.size()) return {};
+    return std::span<const Operand>(operands).subspan(command.first, command.count);
+}
+
+EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink) {
+    if (list.Empty()) return EmitStop::Empty;
+    for (const auto& operand : list.operands) {
+        if (operand.source == Source::Batch && operand.slot >= values.batch.size()) return EmitStop::Batch;
+        if (operand.source == Source::Patched && operand.slot >= values.patch.size()) return EmitStop::Patch;
+    }
+    std::array<std::uint64_t, EmitOperands> resolved{};
+    for (const auto& command : list.commands) {
+        const auto operands = list.OperandsOf(command);
+        if (operands.size() != command.count) return EmitStop::Patch;
+        for (std::size_t index = 0; index < operands.size(); ++index) {
+            const auto& operand = operands[index];
+            resolved[index] = operand.source == Source::Plan ? operand.value : operand.source == Source::Batch ? values.batch[operand.slot] : values.patch[operand.slot];
+        }
+        const Issued issued{command.op, std::span<const std::uint64_t>(resolved.data(), operands.size()), command.op == Op::Push ? values.bytes : std::span<const std::byte>{}};
+        if (!sink.Issue(issued)) return EmitStop::Sink;
+    }
+    return EmitStop::None;
+}
+
+bool IssuedLog::Issue(const Issued& command) {
+    entries.push_back({command.op, static_cast<std::uint32_t>(values.size()), static_cast<std::uint32_t>(command.values.size()), command.bytes.empty() ? 0u : BytesValue(command.bytes)});
+    values.insert(values.end(), command.values.begin(), command.values.end());
+    return true;
+}
+
+void IssuedLog::Clear() {
+    entries.clear();
+    values.clear();
+}
+
+std::string_view OpName(Op op) {
+    switch (op) {
+        case Op::Pass: return "pass";
+        case Op::Pipeline: return "pipeline";
+        case Op::Sets: return "descriptor sets";
+        case Op::Push: return "push constants";
+        case Op::Vertex: return "vertex buffers";
+        case Op::Index: return "index buffer";
+        case Op::Draw: return "draw";
+        case Op::DrawIndexed: return "indexed draw";
+        case Op::DrawIndirect: return "indirect draw";
+        case Op::DrawIndexedIndirect: return "indexed indirect draw";
+        case Op::Dispatch: return "dispatch";
+        case Op::DispatchIndirect: return "indirect dispatch";
+        case Op::Count: break;
+    }
+    return "?";
+}
+
+const char* DifferenceIn(const IssuedLog& expected, const IssuedLog& actual) {
+    thread_local std::string text;
+    const auto count = std::min(expected.entries.size(), actual.entries.size());
+    char line[128];
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& left = expected.entries[index];
+        const auto& right = actual.entries[index];
+        if (left.op != right.op) {
+            std::snprintf(line, sizeof(line), "command %zu: %s where %s was emitted", index, OpName(right.op).data(), OpName(left.op).data());
+            text = line;
+            return text.c_str();
+        }
+        if (left.count != right.count) {
+            std::snprintf(line, sizeof(line), "command %zu (%s): %u operands where %u were emitted", index, OpName(left.op).data(), right.count, left.count);
+            text = line;
+            return text.c_str();
+        }
+        for (std::uint32_t operand = 0; operand < left.count; ++operand) {
+            if (expected.values[left.first + operand] == actual.values[right.first + operand]) continue;
+            std::snprintf(line, sizeof(line), "command %zu (%s) operand %u", index, OpName(left.op).data(), operand);
+            text = line;
+            return text.c_str();
+        }
+        if (left.bytes != right.bytes) {
+            std::snprintf(line, sizeof(line), "command %zu (%s) bytes", index, OpName(left.op).data());
+            text = line;
+            return text.c_str();
+        }
+    }
+    if (expected.entries.size() != actual.entries.size()) {
+        std::snprintf(line, sizeof(line), "command count %zu where %zu were emitted", actual.entries.size(), expected.entries.size());
+        text = line;
+        return text.c_str();
+    }
+    return nullptr;
+}
+
+KnownReplay ReplayKnown(KnownPath learned, const KnownNow& now) {
+    const bool empty = now.address == 0u || now.bytes == 0u;
+    if (learned == KnownPath::Zero) return empty ? KnownReplay::Zero : KnownReplay::Derive;
+    if (empty || now.written || !now.noGpuOwned || now.gpuPending) return KnownReplay::Derive;
+    if (learned != KnownPath::Stream && learned != KnownPath::Copied) return KnownReplay::Derive;
+    if (now.stream && now.bytes <= now.streamLimit) return KnownReplay::Stream;
+    return now.bytes <= now.copyLimit ? KnownReplay::Copy : KnownReplay::Derive;
+}
+
+std::string_view KnownPathName(KnownPath path) {
+    switch (path) {
+        case KnownPath::Zero: return "zero";
+        case KnownPath::Copied: return "copied";
+        case KnownPath::Stream: return "stream copy";
+        case KnownPath::Owned: return "owned";
+        case KnownPath::Mapped: return "mapped";
+        case KnownPath::WriteMirror: return "write mirror";
+        case KnownPath::Refused: return "refused";
+        case KnownPath::Count: break;
+    }
+    return "?";
+}
+
+void PatchKnownWords(std::span<std::byte> block, std::span<const KnownWord> known) {
+    for (const auto& word : known) {
+        const std::array<std::uint32_t, 3> values{static_cast<std::uint32_t>(word.device), static_cast<std::uint32_t>(word.device >> 32u), static_cast<std::uint32_t>(std::min<std::uint64_t>(word.bytes, 0xffffffffu))};
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            const auto offset = (static_cast<std::size_t>(word.dword) + index) * sizeof(std::uint32_t);
+            if (offset + sizeof(std::uint32_t) <= block.size()) std::memcpy(block.data() + offset, &values[index], sizeof(std::uint32_t));
+        }
+    }
+}
+
+bool ReplaysInput(std::uint64_t learnedClass, std::uint64_t writtenClass, const InputNow& now) {
+    if (learnedClass != writtenClass || now.bytes == 0u || now.bytes > now.copyLimit) return false;
+    if (!now.noGpuOwned || now.gpuPending) return false;
+    return now.stream || !now.gpuWritten;
+}
+
+EmitMiss CheckEmit(const EmitState& state) {
+    if (!state.listLearned) return EmitMiss::NoList;
+    if (!state.recordsCurrent) return EmitMiss::Records;
+    if (!state.objectsLive) return EmitMiss::Objects;
+    if (!state.staticSetCurrent) return EmitMiss::StaticSet;
+    if (!state.inputClassesHold) return EmitMiss::InputClass;
+    if (!state.knownPathsHold) return EmitMiss::KnownPath;
+    if (!state.ringSpace) return EmitMiss::RingFull;
+    if (!state.passInputsHold) return EmitMiss::Pass;
+    return EmitMiss::None;
+}
+
+std::string_view EmitMissName(EmitMiss miss) {
+    switch (miss) {
+        case EmitMiss::None: return "emitted";
+        case EmitMiss::NoList: return "no command list";
+        case EmitMiss::Records: return "record generation";
+        case EmitMiss::Objects: return "learned object gone";
+        case EmitMiss::StaticSet: return "static set key";
+        case EmitMiss::InputClass: return "input class";
+        case EmitMiss::KnownPath: return "known path";
+        case EmitMiss::RingFull: return "ring full";
+        case EmitMiss::Pass: return "pass inputs";
+        case EmitMiss::List: return "command list";
+        case EmitMiss::Count: break;
+    }
+    return "?";
+}
+
+std::string_view PieceName(Piece piece) {
+    switch (piece) {
+        case Piece::Known: return "known buffers";
+        case Piece::Input: return "inputs";
+        case Piece::Images: return "images";
+        case Piece::Indirect: return "indirect arguments";
+        case Piece::Count: break;
+    }
+    return "?";
+}
+
+void NoteEmit(Kind kind) {
+    counters().emits[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteEmitMiss(EmitMiss miss) {
+    counters().emitMisses[static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteDerived(Piece piece) {
+    counters().pieces[static_cast<std::size_t>(piece)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t CountedEmit(Kind kind) {
+    return counters().emits[static_cast<std::size_t>(kind)].load(std::memory_order_relaxed);
+}
+
+std::uint64_t Counted(EmitMiss miss) {
+    return counters().emitMisses[static_cast<std::size_t>(miss)].load(std::memory_order_relaxed);
+}
+
+std::uint64_t Counted(Piece piece) {
+    return counters().pieces[static_cast<std::size_t>(piece)].load(std::memory_order_relaxed);
+}
+
+bool LearnedSetCurrent(const LearnedSet& learned, const LearnedSet& now) {
+    if (learned.set == 0u || (learned.flags & SetTableMap) != 0u || learned.flags != now.flags) return false;
+    if (learned.ring != now.ring || learned.epoch != now.epoch) return false;
+    if ((learned.flags & SetPageTable) != 0u && (now.pageTable == 0u || learned.pageTable != now.pageTable)) return false;
+    return (learned.flags & SetFault) == 0u || (now.fault != 0u && learned.fault == now.fault);
+}
+
+std::optional<KnownPath> LearnedKnownPath(const Plan& plan, std::uint32_t index) {
+    for (const auto& [learned, path] : plan.knownPaths) {
+        if (learned == index) return path;
+    }
+    return std::nullopt;
+}
+
 std::uint64_t DrawValue(bool indexed, bool indirect, std::uint32_t indexSize, std::uint32_t count, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
     auto hash = mix(0x64726177ull, (indexed ? 1u : 0u) | (indirect ? 2u : 0u) | (static_cast<std::uint64_t>(indexSize) << 8u));
     hash = mix(hash, count);
@@ -962,7 +1219,13 @@ void ResetCounts() {
     for (auto& value : all.kindMisses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.flushes) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.passFailures) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.emits) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.emitMisses) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.pieces) value.store(0, std::memory_order_relaxed);
     std::lock_guard lock(all.reportMutex);
+    all.reportedEmits.fill(0);
+    all.reportedEmitMisses.fill(0);
+    all.reportedPieces.fill(0);
     all.reportedMisses.fill(0);
     all.reportedRunMisses.fill(0);
     all.reportedCounts.fill(0);
@@ -1097,6 +1360,37 @@ std::string CensusLine() {
         if (anyCause) line += ")";
         std::snprintf(text, sizeof(text), ", draws on pass targets %llu, pass inputs changed %llu", get(Count::PassDraws), get(Count::PassInputsChanged));
         line += text;
+    }
+    if (EmitEnabled()) {
+        const auto delta = [](auto& now, auto& reported, std::size_t index) {
+            const auto value = now[index].load(std::memory_order_relaxed);
+            const auto change = value - reported[index];
+            reported[index] = value;
+            return static_cast<unsigned long long>(change);
+        };
+        const auto draws = delta(all.emits, all.reportedEmits, static_cast<std::size_t>(Kind::Draw));
+        const auto dispatches = delta(all.emits, all.reportedEmits, static_cast<std::size_t>(Kind::Dispatch));
+        std::snprintf(text, sizeof(text), "; emitted draws %llu, dispatches %llu (%.1f a frame); emit fallbacks", draws, dispatches, perFrame(draws + dispatches));
+        line += text;
+        bool anyMiss = false;
+        for (std::size_t index = 1; index < EmitMisses; ++index) {
+            const auto value = delta(all.emitMisses, all.reportedEmitMisses, index);
+            if (value == 0u) continue;
+            std::snprintf(text, sizeof(text), "%s %s %llu", anyMiss ? "," : "", EmitMissName(static_cast<EmitMiss>(index)).data(), value);
+            line += text;
+            anyMiss = true;
+        }
+        if (!anyMiss) line += " none";
+        line += "; derived on emitted";
+        bool anyPiece = false;
+        for (std::size_t index = 0; index < Pieces; ++index) {
+            const auto value = delta(all.pieces, all.reportedPieces, index);
+            if (value == 0u) continue;
+            std::snprintf(text, sizeof(text), "%s %s %llu", anyPiece ? "," : "", PieceName(static_cast<Piece>(index)).data(), value);
+            line += text;
+            anyPiece = true;
+        }
+        if (!anyPiece) line += " none";
     }
     line += '\n';
     return line;

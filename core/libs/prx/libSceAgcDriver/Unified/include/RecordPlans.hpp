@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Unified::RecordPlans {
@@ -252,6 +253,173 @@ struct PassDecision {
 
 [[nodiscard]] PassDecision DecidePass(const PassInputs& inputs, bool continueIndirect);
 
+[[nodiscard]] bool EmitEnabled();
+
+inline constexpr std::size_t EmitOperands = 96;
+
+enum class Op : std::uint8_t { Pass, Pipeline, Sets, Push, Vertex, Index, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect, Dispatch, DispatchIndirect, Count };
+enum class Source : std::uint8_t { Plan, Batch, Patched };
+
+struct Operand {
+    Source source = Source::Plan;
+    std::uint16_t slot = 0;
+    std::uint64_t value = 0;
+
+    bool operator==(const Operand&) const = default;
+};
+
+struct Encoded {
+    Op op = Op::Pass;
+    std::uint32_t first = 0;
+    std::uint32_t count = 0;
+
+    bool operator==(const Encoded&) const = default;
+};
+
+struct Issued {
+    Op op = Op::Pass;
+    std::span<const std::uint64_t> values;
+    std::span<const std::byte> bytes;
+};
+
+class CommandSink {
+public:
+    virtual ~CommandSink() = default;
+    virtual bool Issue(const Issued& command) = 0;
+};
+
+template <typename TIssue>
+class FunctionSink final : public CommandSink {
+public:
+    explicit FunctionSink(TIssue issue) : issue(std::move(issue)) {}
+    bool Issue(const Issued& command) override { return issue(command); }
+
+private:
+    TIssue issue;
+};
+
+class CommandList {
+public:
+    void Clear();
+    bool Add(Op op, std::span<const Operand> operands);
+    [[nodiscard]] bool Empty() const { return commands.empty(); }
+    [[nodiscard]] std::size_t Size() const { return commands.size(); }
+    [[nodiscard]] std::uint32_t BatchSlots() const;
+    [[nodiscard]] std::uint32_t PatchSlots() const;
+    [[nodiscard]] bool Uses(Op op) const;
+    [[nodiscard]] std::span<const Operand> OperandsOf(const Encoded& command) const;
+
+    std::vector<Encoded> commands;
+    std::vector<Operand> operands;
+};
+
+struct EmitValues {
+    std::span<const std::uint64_t> batch;
+    std::span<const std::uint64_t> patch;
+    std::span<const std::byte> bytes;
+};
+
+enum class EmitStop : std::uint8_t { None, Empty, Batch, Patch, Sink };
+
+[[nodiscard]] EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink);
+
+class IssuedLog final : public CommandSink {
+public:
+    struct Entry {
+        Op op = Op::Pass;
+        std::uint32_t first = 0;
+        std::uint32_t count = 0;
+        std::uint64_t bytes = 0;
+
+        bool operator==(const Entry&) const = default;
+    };
+
+    bool Issue(const Issued& command) override;
+    void Clear();
+
+    std::vector<Entry> entries;
+    std::vector<std::uint64_t> values;
+};
+
+[[nodiscard]] std::string_view OpName(Op op);
+[[nodiscard]] const char* DifferenceIn(const IssuedLog& expected, const IssuedLog& actual);
+
+enum class KnownPath : std::uint8_t { Zero, Copied, Stream, Owned, Mapped, WriteMirror, Refused, Count };
+
+struct KnownNow {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    bool written = false;
+    bool stream = false;
+    bool noGpuOwned = false;
+    bool gpuPending = false;
+    std::uint64_t copyLimit = 0;
+    std::uint64_t streamLimit = 0;
+};
+
+enum class KnownReplay : std::uint8_t { Zero, Copy, Stream, Derive };
+
+[[nodiscard]] KnownReplay ReplayKnown(KnownPath learned, const KnownNow& now);
+[[nodiscard]] std::string_view KnownPathName(KnownPath path);
+
+struct KnownWord {
+    std::uint32_t dword = 0;
+    std::uint64_t device = 0;
+    std::uint64_t bytes = 0;
+};
+
+void PatchKnownWords(std::span<std::byte> block, std::span<const KnownWord> known);
+
+struct InputNow {
+    std::uint64_t bytes = 0;
+    bool stream = false;
+    bool noGpuOwned = false;
+    bool gpuPending = false;
+    bool gpuWritten = false;
+    std::uint64_t copyLimit = 0;
+};
+
+[[nodiscard]] bool ReplaysInput(std::uint64_t learnedClass, std::uint64_t writtenClass, const InputNow& now);
+
+enum class EmitMiss : std::uint8_t { None, NoList, Records, Objects, StaticSet, InputClass, KnownPath, RingFull, Pass, List, Count };
+enum class Piece : std::uint8_t { Known, Input, Images, Indirect, Count };
+
+struct EmitState {
+    bool listLearned = true;
+    bool recordsCurrent = true;
+    bool objectsLive = true;
+    bool staticSetCurrent = true;
+    bool inputClassesHold = true;
+    bool knownPathsHold = true;
+    bool ringSpace = true;
+    bool passInputsHold = true;
+};
+
+[[nodiscard]] EmitMiss CheckEmit(const EmitState& state);
+[[nodiscard]] std::string_view EmitMissName(EmitMiss miss);
+[[nodiscard]] std::string_view PieceName(Piece piece);
+void NoteEmit(Kind kind);
+void NoteEmitMiss(EmitMiss miss);
+void NoteDerived(Piece piece);
+[[nodiscard]] std::uint64_t CountedEmit(Kind kind);
+[[nodiscard]] std::uint64_t Counted(EmitMiss miss);
+[[nodiscard]] std::uint64_t Counted(Piece piece);
+
+inline constexpr std::uint8_t SetPageTable = 1;
+inline constexpr std::uint8_t SetFault = 2;
+inline constexpr std::uint8_t SetTableMap = 4;
+
+struct LearnedSet {
+    std::uint64_t set = 0;
+    std::uint64_t ring = 0;
+    std::uint64_t pageTable = 0;
+    std::uint64_t fault = 0;
+    std::uint64_t epoch = 0;
+    std::uint8_t flags = 0;
+};
+
+[[nodiscard]] bool LearnedSetCurrent(const LearnedSet& learned, const LearnedSet& now);
+
 struct Plan {
     Key key;
     std::weak_ptr<const void> lanePlan;
@@ -280,7 +448,13 @@ struct Plan {
     std::uint64_t keyShape = 0;
     PassInputs passInputs;
     PassDecision pass;
+    CommandList list;
+    std::uint64_t emitShape = 0;
+    std::vector<std::pair<std::uint32_t, KnownPath>> knownPaths;
+    std::array<LearnedSet, 2> learnedSets{};
 };
+
+[[nodiscard]] std::optional<KnownPath> LearnedKnownPath(const Plan& plan, std::uint32_t index);
 
 [[nodiscard]] bool Live(const Plan& plan);
 [[nodiscard]] Miss Check(const Plan& plan, const Generations& now);
