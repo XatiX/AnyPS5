@@ -22,6 +22,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include <atomic>
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include <chrono>
@@ -132,12 +133,13 @@ void Submit(const DriverDetail::Submission& submission) {
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
     } else if (RouteMemory::Active()) {
-        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
+        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr || StreamMemory::Enabled();
         if (decoding && onLane) {
             static const bool hooked = [] {
                 Lanes().SetPrepare([](bool frameEnd) {
                     RouteMemory::ConsumeNow();
                     if (frameEnd) RouteMemory::AdvanceFrame();
+                    StreamMemory::NoteSubmission();
                 });
                 return true;
             }();

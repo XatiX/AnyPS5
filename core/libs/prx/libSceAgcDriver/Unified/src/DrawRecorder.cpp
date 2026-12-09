@@ -27,6 +27,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelImports.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImageDetile.hpp"
@@ -72,6 +73,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <limits>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -1874,6 +1876,20 @@ std::optional<DrawInput> mirrorInput(std::uint64_t address, std::uint64_t bytes)
 
 constexpr std::uint64_t InputCopyLimitBytes = 64ull << 10u;
 
+bool streamServes() {
+    static const bool serves = StreamMemory::Enabled();
+    return serves;
+}
+
+std::uint64_t writtenCopyLimit() {
+    return streamServes() ? std::max(InputCopyLimitBytes, StreamMemory::CopyLimitBytes) : InputCopyLimitBytes;
+}
+
+std::uint64_t streamClamped(std::uint64_t address, std::uint64_t end, std::uint64_t extended) {
+    if (!streamServes() || extended == end) return extended;
+    return MemoryCore::Get().Pages().StreamIn(address, extended - address) ? end : extended;
+}
+
 bool copiesInputs() {
     static const bool copies = std::getenv("APS5_RECODE_NO_INPUT_COPIES") == nullptr;
     return copies;
@@ -1905,6 +1921,13 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         input = mirrorInput(address, bytes);
     }
     if (!input) return std::nullopt;
+    if (streamServes() && pages.StreamIn(address, bytes)) {
+        if (bytes <= StreamMemory::CopyLimitBytes && copiesInputs()) {
+            source = InputSource::Written;
+            return input;
+        }
+        StreamMemory::Demote(address, bytes, StreamReason::LargeCopy);
+    }
     static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
     const bool quiet = quietFirst && pages.QuietIn(address, bytes);
     const bool gpu = pages.GpuWrittenIn(address, bytes) || (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes);
@@ -2815,6 +2838,7 @@ public:
         printArgumentCensus();
         printExistingPackets();
         std::fprintf(stderr, "%s\n", StageCosts::Line(ResidencyService::Get().Frame()).c_str());
+        if (const auto census = StreamMemory::CensusLine(); !census.empty()) std::fputs(census.c_str(), stderr);
         if (!totals.sampledCreations.empty()) {
             std::vector<std::pair<std::uint64_t, std::string>> top;
             for (const auto& [shape, count] : totals.sampledCreations) top.emplace_back(count, shape);
@@ -3885,6 +3909,17 @@ private:
                 write(0u, 0u);
                 continue;
             }
+            if (streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes)) {
+                const auto copied = ringAddress != 0u && bytes <= StreamMemory::CopyLimitBytes ? streamCopy(address, bytes, serial, completed) : std::nullopt;
+                if (copied.has_value()) {
+                    totals.knownCopied++;
+                    noteKnownPath("stream copy", address, bytes);
+                    tallyKnownPath(stage, "stream copy");
+                    write(ringAddress + *copied, bytes);
+                    continue;
+                }
+                StreamMemory::Demote(address, bytes, bytes <= StreamMemory::CopyLimitBytes ? StreamReason::CopyRefused : StreamReason::LargeCopy);
+            }
             const bool preferOwned = preferOwnedReads && !isPointer;
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
             auto& pageState = MemoryCore::Get().Pages();
@@ -4389,6 +4424,13 @@ private:
         return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
     }
 
+    std::optional<std::uint64_t> streamCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
+        const auto started = TickClock::now();
+        const auto offset = ringCopy(address, bytes, serial, completed);
+        if (offset.has_value()) StreamMemory::NoteCopy(address, bytes, elapsed(started));
+        return offset;
+    }
+
     std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1) {
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
@@ -4507,7 +4549,7 @@ private:
         for (const auto& copy : done) {
             if (copy.address <= address && address + bytes <= copy.address + copy.bytes) return DrawInput{ring->Handle(), copy.offset + (address - copy.address)};
         }
-        const auto offset = ringCopy(address, bytes, serial, completed);
+        const auto offset = streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes) ? streamCopy(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed);
         if (!offset.has_value()) return std::nullopt;
         done.push_back({address, bytes, *offset});
         return DrawInput{ring->Handle(), *offset};
@@ -5156,6 +5198,101 @@ private:
         if (seen.insert("image reads " + std::to_string(program)).second && program == std::strtoull(std::getenv("APS5_RECODE_DUMP_SAMPLED_BY"), nullptr, 16)) std::fprintf(stderr, "[recode-dump] dispatch %016llx: %zu image reads, %zu with a record at their address\n", static_cast<unsigned long long>(program), reads, matched);
     }
 
+    static void streamKnownReads(const Resolve::ResolvedStage& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& allowed) {
+        if (stage.program.variant == nullptr) return;
+        const auto& layout = stage.program.variant->info.bindings;
+        const auto& infos = stage.program.variant->info.info.knownBuffers;
+        const bool hasMemo = stage.knownBuffers.size() == layout.knownBufferCount;
+        for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
+            std::pair<std::uint64_t, std::uint64_t> span{};
+            bool written = false;
+            if (hasMemo) {
+                span = {stage.knownBuffers[index].address, stage.knownBuffers[index].bytes};
+                written = stage.knownBuffers[index].written;
+            } else if (stage.program.capture != nullptr && index < stage.program.capture->snapshot.knownBuffers.size()) {
+                span = Resolve::KnownBufferSpan(index < infos.size() ? infos[index] : ShaderRecompiler::KnownBuffer{}, stage.program.capture->snapshot.knownBuffers[index]);
+                written = index < infos.size() && infos[index].written;
+            }
+            if (!written && span.first != 0u && span.second != 0u && span.second <= StreamMemory::CopyLimitBytes) allowed.push_back(span);
+        }
+    }
+
+    void scanStreamPointers(const PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::vector<std::uint64_t>& pointed) {
+        auto budget = StreamMemory::ScanLimitBytes;
+        const auto stamp = Events::Shared().Serial();
+        const auto generation = pages.StreamGeneration();
+        for (const auto& [address, size] : reads) {
+            if (address == 0u || size == 0u || budget == 0u) continue;
+            const auto bytes = std::min(size, budget);
+            auto& memo = streamScans[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 55u) & (streamScans.size() - 1u)];
+            if (memo.address == address && memo.bytes == bytes && memo.generation == generation && pages.QuietIn(address, bytes) && !Events::Shared().ChangedSince(address, bytes, memo.stamp)) continue;
+            if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes)) continue;
+            budget -= bytes;
+            const auto before = pointed.size();
+            StreamMemory::PointedRegions(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), pointed);
+            if (pointed.size() == before) memo = {address, bytes, stamp, generation};
+        }
+    }
+
+    void guardStream(const Resolve::ResolvedDraw& operation, bool dispatch) {
+        static const bool classifying = StreamMemory::Classifying();
+        if (!classifying) return;
+        auto& pages = MemoryCore::Get().Pages();
+        if (!pages.AnyStreamOrCandidate()) return;
+        const StreamMemory::ProgramScope scope(operation.stages.empty() ? 0u : operation.stages.back().program.codeAddress);
+        auto& allowed = streamAllowedScratch;
+        auto& pointed = streamPointedScratch;
+        allowed.clear();
+        pointed.clear();
+        const bool pageTable = std::ranges::any_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
+        const bool mesh = std::ranges::any_of(operation.stages, [](const Resolve::ResolvedStage& stage) { return stage.program.stage == ShaderRecompiler::ShaderStage::Mesh; });
+        for (const auto& stage : operation.stages) {
+            streamKnownReads(stage, allowed);
+            if (!pageTable || stage.program.capture == nullptr) continue;
+            StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.userData), pointed);
+            StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.flattenedSrt), pointed);
+        }
+        if (!dispatch && !mesh && !operation.stages.empty()) {
+            for (const auto& attribute : operation.stages.front().program.vertexAttributes) {
+                if (const auto address = vertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
+            }
+        }
+        constexpr auto None = std::numeric_limits<std::size_t>::max();
+        std::size_t fixed = 0;
+        std::size_t indexAt = None;
+        std::size_t indirectAt = None;
+        if (dispatch) {
+            if (operation.operation.dispatch.indirect && operation.operation.dispatch.indirectAddress != 0u) indirectAt = fixed++;
+        } else {
+            const auto& facts = operation.operation.draw;
+            if (facts.indexed && facts.indexAddress != 0u) indexAt = fixed++;
+            if (facts.indirect && facts.indirectAddress != 0u && facts.indirectBytes != 0u) ++fixed;
+            if (facts.indirect && facts.countAddress != 0u) ++fixed;
+        }
+        const auto decodeEnd = fixed + static_cast<std::size_t>(std::ranges::count_if(operation.decodeReads, [](const auto& read) { return read.first != 0u && read.second != 0u; }));
+        for (std::size_t index = 0; index < operation.uses.size(); ++index) {
+            const auto& use = operation.uses[index];
+            if (use.size == 0u || !pages.StreamOrCandidateIn(use.address, use.size)) continue;
+            auto reason = StreamReason::Count;
+            if (use.write || (index >= operation.targetBegin && index < operation.targetEnd)) {
+                reason = StreamReason::GpuWrite;
+            } else if (index < fixed) {
+                if (index == indexAt) reason = mesh ? StreamReason::MirrorRead : StreamReason::Count;
+                else if (index != indirectAt) reason = StreamReason::MirrorArguments;
+            } else if (index < decodeEnd) {
+                if (pageTable) reason = StreamReason::MirrorRead;
+            } else if (index >= operation.imageBegin) {
+                reason = StreamReason::TableRead;
+            } else if (!StreamMemory::Covered(allowed, use.address, use.size)) {
+                reason = StreamReason::BufferRead;
+            }
+            if (reason != StreamReason::Count) StreamMemory::Demote(use.address, use.size, reason);
+        }
+        if (pageTable) scanStreamPointers(pages, operation.decodeReads, pointed);
+        for (const auto base : pointed) StreamMemory::Demote(base, StreamRegionBytes, StreamReason::ComputedAddress);
+        StreamMemory::ConsumeDemoted();
+    }
+
     static void consumeForUses(const Resolve::ResolvedDraw& operation) {
         static const char* const mode = std::getenv("APS5_RECODE_CONSUME_USES");
         static const bool global = mode != nullptr && std::string_view(mode) == "global";
@@ -5207,6 +5344,7 @@ private:
         writtenRecords.clear();
         stageStorageImages.clear();
         auto dMark = TickClock::now();
+        guardStream(dispatch, true);
         consumeForUses(dispatch);
         writeBackForReaders(context, dispatch);
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
@@ -6650,7 +6788,8 @@ private:
             if (GuestMemory::Accessible(record, 32u, false)) std::memcpy(lastArgumentsCpu.data(), record, 32u);
             lastArgumentsGpu = MemoryCore::Get().Pages().GpuWrittenIn(address, bytes) || gpuPending(address, bytes);
         }
-        if (mirrorPart("args") && argumentsFromMirror()) {
+        const bool stream = streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes);
+        if (mirrorPart("args") && argumentsFromMirror() && !stream) {
             if (const auto input = mirrorInput(address, bytes)) {
                 buffer = input->buffer;
                 offset = input->offset;
@@ -6671,6 +6810,7 @@ private:
             totals.snapshotArguments++;
             return true;
         }
+        if (stream) StreamMemory::Demote(address, bytes, StreamReason::MirrorArguments);
         if (mirrorPart("args")) {
             if (const auto input = mirrorInput(address, bytes)) {
                 buffer = input->buffer;
@@ -7384,6 +7524,7 @@ private:
         noteDrawTargets(draw);
         writtenRecords.clear();
         stageStorageImages.clear();
+        guardStream(draw, false);
         consumeForUses(draw);
         auto preMark = TickClock::now();
         writeBackForReaders(context, draw);
@@ -7550,7 +7691,8 @@ private:
                     return false;
                 }
                 const auto address = vertexAddress(attribute);
-                inputRanges.push_back({address, unclampedInputEnd(attribute, address, address + Graphics::VertexBufferExtent(attribute)), 0});
+                const auto extentEnd = address + Graphics::VertexBufferExtent(attribute);
+                inputRanges.push_back({address, streamClamped(address, extentEnd, unclampedInputEnd(attribute, address, extentEnd)), 0});
                 if (static const char* listed = std::getenv("APS5_RECODE_TRACE_DRAW_STATE"); listed != nullptr && *listed != '\0' && Downgrades::ListedHash(listed, Downgrades::ProgramHash(stages.front().program.codeAddress))) {
                     static std::atomic<std::uint32_t> lines{0};
                     if (lines.fetch_add(1, std::memory_order_relaxed) < 400u) std::fprintf(stderr, "[recode-draw-input] program %016llx submission %llu attribute %zu address 0x%llx extent 0x%llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.front().program.codeAddress)), static_cast<unsigned long long>(draw.operation.submission), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(Graphics::VertexBufferExtent(attribute)));
@@ -7575,7 +7717,7 @@ private:
                     if (Downgrades::Active() && inputRefusalLines.fetch_add(1, std::memory_order_relaxed) < 16u) std::fprintf(stderr, "[recode-input] vertex buffer 0x%llx+0x%llx not imported: source %d, gpu pending %d, GPU-owned pages %zu, aliased %d, program %016llx\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), static_cast<int>(source), gpuPending(begin, end - begin) ? 1 : 0, MemoryCore::Get().Pages().GpuOwnedIn(begin, end - begin).size(), DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin)) ? 1 : 0, static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)));
                     return false;
                 }
-                if (source == InputSource::Written && copiesInputs() && end - begin <= InputCopyLimitBytes) inputCopies.push_back({begin, end - begin, index});
+                if (source == InputSource::Written && copiesInputs() && end - begin <= writtenCopyLimit()) inputCopies.push_back({begin, end - begin, index});
                 if (source != InputSource::Written) compareInput(context, *recorder, begin, end - begin, *input, 0, stages.front().program.codeAddress);
                 recorder->NotePendingRead(begin, end - begin, Graphics::Recorder::ReadKind::DrawInput);
                 unionInputs.push_back(*input);
@@ -7730,7 +7872,10 @@ private:
         copiedInputs.clear();
         for (const auto& copy : inputCopies) {
             const auto input = copiedInput(copiedInputs, copy.address, copy.bytes, serial, completed);
-            if (!input) continue;
+            if (!input) {
+                StreamMemory::Demote(copy.address, copy.bytes, StreamReason::CopyRefused);
+                continue;
+            }
             for (std::size_t index = 0; index < inputRanges.size(); ++index) {
                 if (inputRanges[index].merged != copy.merged) continue;
                 vertexBuffers[index] = input->buffer;
@@ -8080,10 +8225,12 @@ private:
             }
             countInput(totals, source);
             if (source != InputSource::Written) compareInput(context, *recorder, parameters.indexAddress, bytes, *indexInput, 1, stages.front().program.codeAddress);
-            if (source == InputSource::Written && copiesInputs() && bytes <= InputCopyLimitBytes) {
+            if (source == InputSource::Written && copiesInputs() && bytes <= writtenCopyLimit()) {
                 if (const auto copied = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed)) {
                     indexInput = copied;
                     totals.inputsCopied++;
+                } else {
+                    StreamMemory::Demote(parameters.indexAddress, bytes, StreamReason::CopyRefused);
                 }
             }
             recorder->NotePendingRead(parameters.indexAddress, bytes, Graphics::Recorder::ReadKind::DrawInput);
@@ -9690,6 +9837,15 @@ private:
     std::vector<VkBuffer> vertexBuffersScratch;
     std::vector<VkDeviceSize> vertexOffsetsScratch;
     std::vector<InputCopy> inputCopiesScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> streamAllowedScratch;
+    std::vector<std::uint64_t> streamPointedScratch;
+    struct StreamScan {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t stamp = 0;
+        std::uint64_t generation = 0;
+    };
+    std::array<StreamScan, 512> streamScans{};
     std::vector<InputRange> inputRangesScratch;
     std::vector<DrawInput> unionInputsScratch;
     std::vector<InputSource> unionSourcesScratch;

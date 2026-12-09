@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -1542,6 +1543,8 @@ private:
             }
             const auto copy = memoryCopyOf(item.words);
             if (copy) {
+                StreamMemory::Demote(copy->source, copy->bytes, StreamReason::MirrorCopy);
+                StreamMemory::Demote(copy->destination, copy->bytes, StreamReason::GpuWrite);
                 totals().copies.fetch_add(1, std::memory_order_relaxed);
                 if (Record::StoresToMirror(copy->bytes, copy->destination) && Record::CopyInMirror(context, *context.recorder, *copy)) {
                     totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
