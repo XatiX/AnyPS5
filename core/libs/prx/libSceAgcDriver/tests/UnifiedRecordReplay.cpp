@@ -1,5 +1,8 @@
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -8,9 +11,11 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -303,6 +308,409 @@ void microBenchmark() {
     Expect(located == static_cast<std::uint64_t>(ranges.size()) * (Operations / 50u) * Frames, "every benchmark range is located");
 }
 
+class FakeSurface final : public Images::DeviceSurface {
+public:
+    std::uint64_t View(const Images::ViewKey&, std::uint32_t, std::string&) override { return 1u; }
+    std::uint32_t Layout() const override { return 0u; }
+};
+
+class FakeDevice final : public Images::SurfaceDevice {
+public:
+    std::shared_ptr<Images::DeviceSurface> Create(const Images::SurfaceKey&, std::span<const std::uint32_t, 8>, std::string&) override { return std::make_shared<FakeSurface>(); }
+};
+
+const std::array<std::uint32_t, 8> noWords{};
+
+Images::SurfaceKey surfaceKey(std::uint64_t address, std::uint64_t bytes, std::uint32_t format = 10u) {
+    Images::SurfaceKey key;
+    key.address = address;
+    key.bytes = bytes;
+    key.format = format;
+    key.width = 64u;
+    key.height = 64u;
+    key.mips = 1u;
+    return key;
+}
+
+struct TableFixture {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog writes;
+    Images::SurfaceTable table{device, shared, writes};
+
+    std::shared_ptr<Images::Surface> Make(std::uint64_t address, std::uint64_t bytes, std::uint32_t format = 10u) {
+        std::string reason;
+        return table.Create(surfaceKey(address, bytes, format), noWords, reason);
+    }
+};
+
+using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+void testOccupancy() {
+    TableFixture fixture;
+    auto& table = fixture.table;
+    Expect(!table.Occupied(0x10000000u, 0x100u), "an empty table occupies no block");
+    auto small = fixture.Make(0x10008000u, 0x2000u);
+    Expect(small != nullptr, "a record is created");
+    if (small == nullptr) return;
+    Expect(table.Occupied(0x10000000u, 4u), "a use in the record's 64 KiB block is occupied");
+    Expect(table.Occupied(0x1000fff0u, 0x20u), "a use crossing into the record's block is occupied");
+    Expect(!table.Occupied(0x10010000u, 0x100u), "the next block is free");
+    auto large = fixture.Make(0x20000000u, std::uint64_t{24} << 20u, 11u);
+    Expect(large != nullptr && table.Occupied(0x20000000u + (std::uint64_t{20} << 20u), 4u), "a large record occupies every block it spans");
+    auto same = fixture.Make(0x10004000u, 0x1000u, 12u);
+    table.Retire(small, "test");
+    Expect(table.Occupied(0x10000000u, 4u), "a block stays occupied while another record holds it");
+    table.Retire(same, "test");
+    Expect(!table.Occupied(0x10000000u, 0x10000u), "retiring the last record frees its block");
+    table.Retire(large, "test");
+    Expect(!table.Occupied(0x20000000u, std::uint64_t{24} << 20u), "retiring a large record frees its blocks");
+    const std::uint64_t high = Images::OccupancyFlatBlocks * Images::OccupancyBlockBytes + 0x30000u;
+    auto far = fixture.Make(high, 0x1000u);
+    Expect(far != nullptr && table.Occupied(high - 0x10000u, 0x20000u), "a record above the flat bitmap is found");
+    Expect(!table.Occupied(high + 0x10000u, 0x10u), "the block after a record above the flat bitmap is free");
+    Expect(table.OccupiedIn(Ranges{{0x1000u, 4u}, {high, 4u}}) && !table.OccupiedIn(Ranges{{0x1000u, 4u}}), "a range list is occupied when any range is");
+}
+
+void testPreClearMatchesScans() {
+    std::mt19937_64 random(21u);
+    for (int round = 0; round < 40; ++round) {
+        TableFixture fixture;
+        auto& table = fixture.table;
+        std::vector<std::shared_ptr<Images::Surface>> records;
+        const auto base = 0x40000000ull;
+        for (int index = 0; index < 24; ++index) {
+            const auto address = base + (random() % 0x2000000u) / 0x1000u * 0x1000u;
+            const auto bytes = 0x1000u + (random() % 0x80000u) / 0x1000u * 0x1000u;
+            auto record = fixture.Make(address, bytes, 10u + static_cast<std::uint32_t>(index));
+            if (record == nullptr) continue;
+            static_cast<void>(table.Seed(record));
+            if (random() % 2u == 0u) table.MarkGpuWritten(*record);
+            records.push_back(record);
+        }
+        for (std::size_t index = 0; index < records.size(); index += 5u) table.Retire(records[index], "test");
+        SpanIndex depth;
+        depth.Assign({{base + 0x3000000u, base + 0x3100000u}});
+        for (int use = 0; use < 200; ++use) {
+            Ranges readers{{base + (random() % 0x3200000u), 4u + random() % 0x20000u}};
+            Ranges writers{{base + (random() % 0x3200000u), 4u + random() % 0x20000u}};
+            const bool clear = PreClear(table, depth, readers, writers);
+            if (!clear) continue;
+            const bool acted = !table.StaleOverlappingIn(readers).empty() || !table.GpuNewerOverlappingIn(writers).empty();
+            const bool depthActed = depth.Overlaps(readers[0].first, readers[0].second) || depth.Overlaps(writers[0].first, writers[0].second);
+            Expect(!acted && !depthActed, "a clear pre-phase check means the write-back and hand-over scans find nothing");
+        }
+    }
+    TableFixture fixture;
+    auto written = fixture.Make(0x50000000u, 0x4000u);
+    fixture.table.MarkGpuWritten(*written);
+    SpanIndex depth;
+    Expect(!PreClear(fixture.table, depth, Ranges{{0x5000c000u, 16u}}, {}), "a read in an occupied block takes the partial path");
+    Expect(!fixture.table.StaleOverlappingIn(Ranges{{0x50001000u, 16u}}).empty(), "the partial path's scan finds the written record");
+    depth.Assign({{0x60000000u, 0x60100000u}});
+    Expect(!PreClear(fixture.table, depth, {}, Ranges{{0x600ff000u, 0x2000u}}), "a write over a depth record takes the partial path");
+    Expect(PreClear(fixture.table, depth, Ranges{{0x70000000u, 16u}}, Ranges{{0x70100000u, 16u}}), "uses away from every record take the full path");
+}
+
+void testRecordGenerations() {
+    TableFixture fixture;
+    auto& table = fixture.table;
+    std::vector<std::shared_ptr<Images::Surface>> records;
+    for (std::uint32_t index = 0; index < 4u; ++index) records.push_back(fixture.Make(0x30000000u + index * 0x100000u, 0x4000u));
+    Expect(std::ranges::all_of(records, [](const auto& record) { return record != nullptr; }), "four records are created");
+    if (!std::ranges::all_of(records, [](const auto& record) { return record != nullptr; })) return;
+    Expect(records[0]->generation != records[1]->generation && records[0]->generation != 0u, "every record starts at its own generation");
+    std::vector<std::vector<LearnedRecord>> plans;
+    for (const auto& record : records) plans.push_back(std::vector<LearnedRecord>{LearnedRecord{record, record->generation}});
+    for (const auto& plan : plans) Expect(RecordsCurrent(plan), "a freshly learned record list is current");
+    const auto seeded = records[1]->generation;
+    static_cast<void>(table.Seed(records[1]));
+    Expect(records[1]->generation != seeded && !Images::Current(*records[1], seeded), "seeding a record raises its generation");
+    Images::RaiseGeneration(*records[2]);
+    table.Retire(records[3], "test");
+    std::uint32_t replayed = 0;
+    std::uint32_t fellBack = 0;
+    for (const auto& plan : plans) {
+        if (RecordsCurrent(plan)) ++replayed;
+        else ++fellBack;
+    }
+    Expect(replayed == 1u && fellBack == 3u, "only the operations whose records were seeded, handed over or retired fall back; the rest of the run replays");
+    plans[2] = std::vector<LearnedRecord>{LearnedRecord{records[2], records[2]->generation}};
+    Expect(RecordsCurrent(plans[2]), "a fallen-back operation replays after relearning its records");
+    const std::weak_ptr<Images::Surface> gone = records[3];
+    records[3].reset();
+    Expect(!RecordsCurrent(std::vector<LearnedRecord>{LearnedRecord{gone, 1u}}),"a released record is never current");
+    const auto before = Counted(Kind::Dispatch, Hit::Miss);
+    NoteHit(Kind::Dispatch, Hit::Miss, Miss::Records);
+    Expect(Counted(Kind::Dispatch, Hit::Miss) == before + 1u, "a record generation miss is counted for dispatches");
+}
+
+void testRunNotes() {
+    std::mt19937_64 random(31u);
+    Events::ChangeLog perOperation;
+    Events::ChangeLog merged;
+    const auto perStamp = perOperation.Serial();
+    const auto mergedStamp = merged.Serial();
+    RunNotes notes;
+    notes.Open(0u, 7u);
+    Expect(notes.SameRun(0u, 7u) && !notes.SameRun(0u, 8u) && !notes.SameRun(1u, 7u), "run notes belong to one run of one queue");
+    const std::uint64_t base = 0x80000000ull;
+    std::vector<NoteRange> written;
+    for (int operation = 0; operation < 64; ++operation) {
+        for (int range = 0; range < 3; ++range) {
+            const auto begin = base + (random() % 0x400000u) / 16u * 16u;
+            const auto end = begin + 16u + (random() % 0x3000u) / 16u * 16u;
+            static_cast<void>(perOperation.Note(begin, end - begin, 0u, "dispatch writes"));
+            notes.Add(begin, end, 0u, "dispatch writes");
+            written.push_back({begin, end, 0u, "dispatch writes"});
+        }
+        notes.NoteOperation();
+    }
+    Expect(notes.Operations() == 64u && notes.Pending(), "a run holds its operations' notes");
+    Expect(notes.Touches(written[17].begin + 4u, 4u), "a read of a noted range touches the pending notes");
+    Expect(!notes.Touches(base + 0x10000000u, 0x100u) && !notes.Touches(0x1000u, 4u), "a read far from every note does not touch them");
+    Expect(notes.TouchesAny(std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0x2000u, 4u}, {written[40].begin, 1u}}), "a range list touches when any range does");
+    const auto readers = Counted(Flush::Reader);
+    const auto flushedBefore = Counted(Count::NotesFlushed);
+    const auto drained = notes.Drain(Flush::Reader, merged);
+    Expect(!notes.Pending() && drained > 0u && drained < written.size(), "a flush merges the run's notes into fewer ranges");
+    Expect(Counted(Flush::Reader) == readers + 1u && Counted(Count::NotesFlushed) == flushedBefore + drained, "a flush counts its cause and the merged notes");
+    Expect(notes.Drain(Flush::RunEnd, merged) == 0u, "an empty flush notes nothing");
+    bool same = true;
+    bool samePrecise = true;
+    for (int query = 0; query < 4000; ++query) {
+        const auto address = base - 0x10000u + random() % 0x420000u;
+        const auto bytes = 1u + random() % 0x800u;
+        if (perOperation.ChangedSince(address, bytes, perStamp) != merged.ChangedSince(address, bytes, mergedStamp)) same = false;
+        if (perOperation.ChangedSincePrecise(address, bytes, perStamp, 0u) != merged.ChangedSincePrecise(address, bytes, mergedStamp, 0u)) samePrecise = false;
+    }
+    Expect(same, "merged run notes change the same buckets as per-operation notes");
+    Expect(samePrecise, "merged run notes change the same bytes as per-operation notes");
+    const auto causes = std::array{Flush::RunEnd, Flush::Fallback, Flush::Images, Flush::Records, Flush::Partial, Flush::PassFeedback, Flush::Limit, Flush::Frame, Flush::Idle};
+    for (const auto cause : causes) {
+        const auto counted = Counted(cause);
+        notes.Add(base, base + 0x100u, 0u, "dispatch writes");
+        static_cast<void>(notes.Drain(cause, merged));
+        Expect(Counted(cause) == counted + 1u && !FlushName(cause).empty(), "every flush point drains and counts its cause");
+    }
+}
+
+void testKnownCopyStamp() {
+    Events::ChangeLog log;
+    RunNotes notes;
+    notes.Open(0u, 1u);
+    const std::uint64_t buffer = 0x90000000ull;
+    const std::uint64_t bytes = 0x800u;
+    const auto copiedAt = log.Serial();
+    const auto copyFresh = [&](bool flushFirst) {
+        if (flushFirst && notes.Pending() && notes.Touches(buffer, bytes)) static_cast<void>(notes.Drain(Flush::Reader, log));
+        return !log.ChangedSince(buffer, bytes, copiedAt);
+    };
+    Expect(copyFresh(true), "an unwritten known buffer reuses its copy");
+    notes.Add(buffer + 0x100u, buffer + 0x200u, 0u, "dispatch writes");
+    Expect(copyFresh(false), "without the flush a later reader would reuse a stale copy");
+    Expect(!copyFresh(true), "flushing before the copy lookup makes the reader copy the written bytes again");
+    Expect(!notes.Pending(), "the reader's flush empties the run notes");
+    notes.Add(buffer + 0x100000u, buffer + 0x100100u, 0u, "dispatch writes");
+    const auto beforeOther = log.Serial();
+    Expect(!copyFresh(true) && log.Serial() == beforeOther && notes.Pending(), "a write elsewhere does not flush the notes");
+}
+
+void testRunChecks() {
+    RunStamp learned;
+    learned.heap = 0x1000u;
+    learned.tapeEpoch = 3u;
+    learned.mapRetireEpoch = 4u;
+    learned.removals = 5u;
+    learned.residencyFrame = 6u;
+    learned.consumeEpoch = 7u;
+    learned.allocations = 8u;
+    Expect(CheckRun(learned, learned) == RunCheck::None, "an unchanged run passes");
+    auto now = learned;
+    now.diagnostics = true;
+    Expect(CheckRun(learned, now) == RunCheck::Diagnostics && RunCheckName(RunCheck::Diagnostics) == "diagnostics", "any diagnostic turns the tape off");
+    now = learned;
+    now.metadataPending = true;
+    Expect(CheckRun(learned, now) == RunCheck::Metadata, "pending metadata clears turn the tape off");
+    now = learned;
+    now.heap = 0x2000u;
+    Expect(CheckRun(learned, now) == RunCheck::Heap && RunCut(learned, now), "a rebuilt heap fails the run and cuts it");
+    now = learned;
+    now.tapeEpoch = 4u;
+    Expect(CheckRun(learned, now) == RunCheck::TapeEpoch && RunCut(learned, now), "a replaced device or cleared pipeline cache fails the run");
+    now = learned;
+    now.removals = 9u;
+    Expect(CheckRun(learned, now) == RunCheck::None && !KnownPathsCurrent(learned, now), "a residency removal invalidates the learned known-buffer paths");
+    now = learned;
+    now.allocations = 9u;
+    Expect(!KnownPathsCurrent(learned, now), "a guest allocation invalidates the learned known-buffer paths");
+    now = learned;
+    now.mapRetireEpoch = 9u;
+    Expect(!KnownPathsCurrent(learned, now), "a retired mapping invalidates the learned known-buffer paths");
+    now = learned;
+    now.consumeEpoch = 8u;
+    Expect(RunCut(learned, now) && KnownPathsCurrent(learned, now), "a consume inside a run cuts the run");
+    now = learned;
+    now.residencyFrame = 7u;
+    Expect(RunCut(learned, now), "a new residency frame cuts the run");
+    Expect(!RunCut(learned, learned), "an unchanged run is not cut");
+}
+
+Decisions tappedDispatch(const std::array<std::pair<std::uint64_t, std::uint64_t>, 3>& known, const std::array<std::uint32_t, 3>& groups, std::uint64_t pipeline) {
+    Decisions tap;
+    tap.Add(Field::Pre, 0u, 0u);
+    tap.Add(Field::Layout, 0u, 0x77u);
+    tap.Add(Field::Pipeline, 0u, pipeline);
+    tap.Add(Field::Sets, 0u, 0x102u);
+    tap.Add(Field::Push, 0u, 32u);
+    for (std::uint32_t index = 0; index < known.size(); ++index) tap.Add(Field::Known, index, SpanValue(known[index].first, known[index].second));
+    tap.Cover(Field::Copies);
+    tap.Add(Field::Barrier, 0u, 1u);
+    tap.Add(Field::Dispatch, 0u, DispatchValue(false, groups));
+    tap.Add(Field::Keep, 0u, 3u);
+    tap.Add(Field::Slots, 0u, 0xabcdu);
+    tap.Add(Field::Records, 0u, 0u);
+    tap.Add(Field::Notes, 0u, NotesValue({{0x5000u, 0x6000u, 0u, nullptr}, {0x5800u, 0x7000u, 0u, nullptr}}));
+    return tap;
+}
+
+DispatchPatch patchFor(std::span<const std::pair<std::uint64_t, std::uint64_t>> known, const std::array<std::uint32_t, 3>& groups) {
+    DispatchPatch patch;
+    patch.preClear = true;
+    patch.dispatch = DispatchValue(false, groups);
+    patch.knownPredicted = true;
+    patch.known = known;
+    patch.keeps = 3u;
+    patch.records = 0u;
+    patch.notes = NotesValue({{0x5000u, 0x7000u, 0u, nullptr}});
+    return patch;
+}
+
+void testDecisionVerify() {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> first{{{0x1000u, 0x100u}, {0x8000u, 0x40u}, {0x20000u, 0x1000u}}};
+    const auto learned = tappedDispatch(first, {8u, 4u, 1u}, 0xaaa0u);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> moved{{{0x3000u, 0x100u}, {0x9000u, 0x40u}, {0x24000u, 0x1000u}}};
+    const std::array<std::uint32_t, 3> groups{16u, 2u, 1u};
+    Decisions predicted;
+    PredictDispatch(learned, patchFor(moved, groups), predicted);
+    auto actual = tappedDispatch(moved, groups, 0xaaa0u);
+    Expect(Compare(predicted, actual) == nullptr, "a replayed dispatch predicts the full path's decisions with moved known buffers and new group counts");
+    std::ranges::reverse(actual.items);
+    Expect(Compare(predicted, actual) == nullptr, "decisions compare regardless of order");
+    const auto named = [&](const Decisions& tap) {
+        const auto* field = Compare(predicted, tap);
+        return field == nullptr ? std::string_view{} : std::string_view(field);
+    };
+    Expect(named(tappedDispatch(moved, groups, 0xbbb0u)) == "pipeline", "a different pipeline is named");
+    auto other = moved;
+    other[1].second = 0x80u;
+    Expect(named(tappedDispatch(other, groups, 0xaaa0u)) == "known buffers", "a different known buffer span is named");
+    Expect(named(tappedDispatch(moved, {16u, 3u, 1u}, 0xaaa0u)) == "dispatch", "different group counts are named");
+    actual = tappedDispatch(moved, groups, 0xaaa0u);
+    actual.Add(Field::Copies, 2u, SpanValue(moved[2].first, moved[2].second));
+    Expect(named(actual) == "copied bytes", "a stale stream copy is named");
+    actual = tappedDispatch(moved, groups, 0xaaa0u);
+    std::ranges::find_if(actual.items, [](const Decision& item) { return item.field == Field::Pre; })->value = 1u;
+    Expect(named(actual) == "write-back and hand-over", "a pre-phase the replay would skip but the full path ran is named");
+    actual = tappedDispatch(moved, groups, 0xaaa0u);
+    actual.Add(Field::Records, 0u, 1u);
+    Expect(named(actual) == "own records", "a different own-record count is named");
+    auto unpredicted = patchFor(moved, groups);
+    unpredicted.knownPredicted = false;
+    PredictDispatch(learned, unpredicted, predicted);
+    Expect(Compare(predicted, tappedDispatch(other, groups, 0xaaa0u)) == nullptr, "an unpredicted field is not compared");
+    Expect(DispatchValue(true, groups) == DispatchValue(true, {1u, 1u, 1u}) && DispatchValue(false, groups) != DispatchValue(true, groups), "indirect dispatches compare without their group counts");
+    Store store;
+    auto lane = std::make_shared<const Lane>();
+    auto plan = makePlan(lane, 2u, {});
+    plan.dispatch = true;
+    plan.taped = true;
+    plan.decisions = learned;
+    const auto key = plan.key;
+    store.Learn(std::move(plan), 1u);
+    PredictDispatch(store.Find(key, 2u)->decisions, patchFor(moved, groups), predicted);
+    if (Compare(predicted, tappedDispatch(moved, groups, 0xbbb0u)) != nullptr) store.Poison(key, 2u);
+    Expect(store.Poisoned(key, 2u + PoisonFrames - 1u) && store.Find(key, 3u) == nullptr, "a decision mismatch poisons the dispatch plan for 30 frames");
+    Expect(!store.Poisoned(key, 2u + PoisonFrames), "the decision poison ends after 30 frames");
+}
+
+void tapeBenchmark() {
+    constexpr int Operations = 20000;
+    constexpr int RunLength = 50;
+    TableFixture fixture;
+    std::mt19937_64 random(41u);
+    std::vector<std::shared_ptr<Images::Surface>> records;
+    for (std::uint32_t index = 0; index < 400u; ++index) {
+        auto record = fixture.Make(0x100000000ull + static_cast<std::uint64_t>(index) * 0x400000u, 0x80000u + (random() % 8u) * 0x10000u, 10u + index);
+        if (record == nullptr) continue;
+        static_cast<void>(fixture.table.Seed(record));
+        if (index % 3u == 0u) fixture.table.MarkGpuWritten(*record);
+        records.push_back(record);
+    }
+    SpanIndex depth;
+    depth.Assign({{0x100000000ull, 0x100100000ull}, {0x180000000ull, 0x180400000ull}});
+    const std::vector<LearnedRecord> learnedRecords{LearnedRecord{records[1], records[1]->generation}, LearnedRecord{records[2], records[2]->generation}};
+    RunStamp stamp;
+    stamp.heap = 1u;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> clearReaders;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> clearWriters;
+    for (int index = 0; index < 6; ++index) clearReaders.emplace_back(0x100000000ull + static_cast<std::uint64_t>(index) * 0x400000u + 0x200000u, 0x1000u);
+    clearWriters.emplace_back(0x100000000ull + 7u * 0x400000u + 0x300000u, 0x2000u);
+    auto hitReaders = clearReaders;
+    hitReaders[2].first = records[3]->key.address + 0x100u;
+    auto hitWriters = clearWriters;
+    hitWriters[0].first = records[6]->key.address + 0x100u;
+    Events::ChangeLog log;
+    RunNotes notes;
+    std::uint64_t outcomes = 0;
+    auto started = std::chrono::steady_clock::now();
+    notes.Open(0u, 0u);
+    for (int operation = 0; operation < Operations; ++operation) {
+        outcomes += CheckRun(stamp, stamp) == RunCheck::None ? 1u : 0u;
+        outcomes += RecordsCurrent(learnedRecords) ? 1u : 0u;
+        notes.NoteOperation();
+        outcomes += notes.TouchesAny(clearReaders) ? 0u : 1u;
+        outcomes += PreClear(fixture.table, depth, clearReaders, clearWriters) ? 1u : 0u;
+        notes.Add(clearWriters[0].first, clearWriters[0].first + clearWriters[0].second, 0u, "dispatch writes");
+        if (operation % RunLength == RunLength - 1) static_cast<void>(notes.Drain(Flush::RunEnd, log));
+    }
+    const auto full = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Operations;
+    Expect(outcomes == static_cast<std::uint64_t>(Operations) * 4u, "every benchmark full hit passes its checks");
+    outcomes = 0;
+    started = std::chrono::steady_clock::now();
+    for (int operation = 0; operation < Operations; ++operation) {
+        outcomes += CheckRun(stamp, stamp) == RunCheck::None ? 1u : 0u;
+        outcomes += RecordsCurrent(learnedRecords) ? 1u : 0u;
+        if (PreClear(fixture.table, depth, hitReaders, hitWriters)) continue;
+        if (notes.Pending()) static_cast<void>(notes.Drain(Flush::Partial, log));
+        outcomes += fixture.table.StaleOverlappingIn(hitReaders).size();
+        outcomes += fixture.table.GpuNewerOverlappingIn(hitWriters).size();
+        for (const auto& [address, bytes] : hitReaders) outcomes += depth.Overlaps(address, bytes) ? 1u : 0u;
+    }
+    const auto partial = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Operations;
+    Expect(outcomes >= static_cast<std::uint64_t>(Operations) * 3u, "every benchmark partial hit finds the records its uses touch");
+    std::vector<StreamRange> ranges;
+    for (int index = 0; index < 50; ++index) ranges.push_back({0x100000u + static_cast<std::uint64_t>(index) * 0x300u, 0x100u + static_cast<std::uint64_t>(index % 7) * 0x40u});
+    std::vector<std::byte> guest(0x20000u, std::byte{3});
+    std::vector<std::byte> ring(0x20000u);
+    constexpr int RunCount = 2000;
+    std::uint64_t flushed = 0;
+    started = std::chrono::steady_clock::now();
+    for (int run = 0; run < RunCount; ++run) {
+        RunStamp opened = stamp;
+        outcomes += RunCut(opened, stamp) ? 0u : 1u;
+        notes.Open(0u, static_cast<std::uint64_t>(run) + 1u);
+        const auto batch = PlanBatch(ranges);
+        for (std::size_t index = 0; index < batch.spans.size(); ++index) std::memcpy(ring.data() + batch.offsets[index], guest.data() + (batch.spans[index].address - 0x100000u), static_cast<std::size_t>(batch.spans[index].bytes));
+        for (int operation = 0; operation < RunLength; ++operation) notes.Add(0x200000000ull + static_cast<std::uint64_t>(operation % 10) * 0x1000u, 0x200000000ull + static_cast<std::uint64_t>(operation % 10) * 0x1000u + 0x800u, 0u, "dispatch writes");
+        flushed += notes.Drain(Flush::RunEnd, log);
+    }
+    const auto spent = std::chrono::steady_clock::now() - started;
+    const auto prologue = std::chrono::duration<double, std::micro>(spent).count() / RunCount;
+    std::printf("record tape micro-benchmark: %.3f us a dispatch full hit (run and record checks, occupancy pre-check, deferred note), %.3f us a partial hit (scans and flush), %.2f us a run prologue and epilogue (50-range batch, 50 notes merged into %.1f)\n", full, partial, prologue, static_cast<double>(flushed) / RunCount);
+    Expect(flushed == static_cast<std::uint64_t>(RunCount) * 10u, "each benchmark run merges its notes to one range per written block");
+}
+
 }
 
 int main() {
@@ -314,7 +722,15 @@ int main() {
     testVerifyPoisons();
     testOrder();
     testLifetime();
+    testOccupancy();
+    testPreClearMatchesScans();
+    testRecordGenerations();
+    testRunNotes();
+    testKnownCopyStamp();
+    testRunChecks();
+    testDecisionVerify();
     microBenchmark();
+    tapeBenchmark();
     if (failures != 0) {
         std::fprintf(stderr, "%d record replay checks failed\n", failures);
         return 1;
