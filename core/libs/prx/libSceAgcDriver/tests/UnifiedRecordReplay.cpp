@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -711,6 +712,314 @@ void tapeBenchmark() {
     Expect(flushed == static_cast<std::uint64_t>(RunCount) * 10u, "each benchmark run merges its notes to one range per written block");
 }
 
+PassFacts passFacts(std::uint32_t colors, std::uint32_t format, std::uint32_t samples) {
+    PassFacts facts;
+    for (std::uint32_t index = 0; index < colors; ++index) facts.colors.push_back({format + index, samples, 0x10000u | index, index == 0u});
+    facts.hasDepth = true;
+    facts.depth = {40u, samples, 0x3u, true};
+    facts.shape = 0x5150u + colors;
+    return facts;
+}
+
+PassInputs cleanInputs() {
+    PassInputs inputs;
+    inputs.merges = true;
+    inputs.complete = true;
+    inputs.depth = true;
+    return inputs;
+}
+
+Decisions tappedDraw(std::span<const KnownSpan> known, std::uint64_t draw, std::uint64_t renderPass, const PassFacts& facts, const PassInputs& inputs, const PassDecision& decision) {
+    Decisions tap;
+    tap.Add(Field::Pre, 0u, 0u);
+    tap.Add(Field::Vertex, 0u, 0x31u);
+    tap.Add(Field::Vertex, 1u, 0x32u);
+    tap.Add(Field::Index, 0u, 2u);
+    tap.Add(Field::Targets, 0u, FactsValue(facts));
+    tap.Add(Field::RenderPass, 0u, renderPass);
+    tap.Add(Field::Pass, 0u, inputs.Value());
+    tap.Add(Field::Pass, 1u, decision.Value());
+    tap.Add(Field::Layout, 0u, 0x88u);
+    tap.Add(Field::Layout, 1u, 0x89u);
+    tap.Add(Field::Pipeline, 0u, 0xcc0u);
+    tap.Add(Field::Sets, 0u, 0x201u);
+    tap.Add(Field::Push, 0u, 64u);
+    for (const auto& span : known) tap.Add(Field::Known, span.index, SpanValue(span.address, span.bytes));
+    tap.Cover(Field::Copies);
+    tap.Add(Field::Barrier, 0u, 0u);
+    tap.Add(Field::Draw, 0u, draw);
+    tap.Add(Field::Keep, 0u, 4u);
+    tap.Add(Field::Slots, 0u, 0x1234u);
+    tap.Add(Field::Slots, 1u << 16u, 0x5678u);
+    tap.Add(Field::Records, 0u, 0u);
+    tap.Add(Field::Notes, 0u, 0u);
+    return tap;
+}
+
+void testDrawVerify() {
+    const auto facts = passFacts(2u, 10u, 1u);
+    const auto inputs = cleanInputs();
+    const auto decision = DecidePass(inputs, false);
+    const std::array<KnownSpan, 2> first{{{0u, 0x1000u, 0x100u}, {(1u << 16u) | 1u, 0x8000u, 0x40u}}};
+    const auto learned = tappedDraw(first, DrawValue(true, false, 2u, 300u, 1u, 0u, 0u), 0x77770u, facts, inputs, decision);
+    const std::array<KnownSpan, 2> moved{{{0u, 0x3000u, 0x100u}, {(1u << 16u) | 1u, 0x9000u, 0x40u}}};
+    const auto draw = DrawValue(true, false, 2u, 612u, 2u, 0u, 0u);
+    DrawPatch patch;
+    patch.preClear = true;
+    patch.draw = draw;
+    patch.knownPredicted = true;
+    patch.known = moved;
+    patch.keeps = 4u;
+    patch.renderPassPredicted = true;
+    patch.renderPass = 0x99990u;
+    Decisions predicted;
+    PredictDraw(learned, patch, predicted);
+    const auto replayed = DecidePass(inputs, false);
+    Expect(replayed == decision, "a learned draw with unchanged pass inputs replays the full path's pass decision");
+    auto actual = tappedDraw(moved, draw, 0x99990u, facts, inputs, replayed);
+    Expect(Compare(predicted, actual) == nullptr, "a replayed draw predicts the full path's decisions with moved known buffers, new counts and a new render pass key");
+    const auto named = [&](const Decisions& tap) {
+        const auto* field = Compare(predicted, tap);
+        return field == nullptr ? std::string_view{} : std::string_view(field);
+    };
+    Expect(named(tappedDraw(moved, draw, 0x99991u, facts, inputs, replayed)) == "render pass", "a different render pass key is named");
+    auto forcedInputs = inputs;
+    forcedInputs.feedback = true;
+    Expect(named(tappedDraw(moved, draw, 0x99990u, facts, forcedInputs, DecidePass(forcedInputs, false))) == "pass decisions", "different pass inputs and decision are named");
+    Expect(named(tappedDraw(moved, DrawValue(true, false, 4u, 612u, 2u, 0u, 0u), 0x99990u, facts, inputs, replayed)) == "draw", "a different index size is named");
+    Expect(named(tappedDraw(moved, draw, 0x99990u, passFacts(2u, 11u, 1u), inputs, replayed)) == "pass targets", "different target facts are named");
+    actual = tappedDraw(moved, draw, 0x99990u, facts, inputs, replayed);
+    std::ranges::find_if(actual.items, [](const Decision& item) { return item.field == Field::Vertex; })->value = 0x41u;
+    Expect(named(actual) == "vertex inputs", "a different vertex input class is named");
+    Store store;
+    auto lane = std::make_shared<const Lane>();
+    auto plan = makePlan(lane, 4u, {});
+    plan.taped = true;
+    plan.decisions = learned;
+    plan.targets = facts;
+    plan.targetsValue = FactsValue(facts);
+    plan.passInputs = inputs;
+    plan.pass = decision;
+    const auto key = plan.key;
+    store.Learn(std::move(plan), 1u);
+    PredictDraw(store.Find(key, 2u)->decisions, patch, predicted);
+    if (Compare(predicted, tappedDraw(moved, draw, 0x99991u, facts, inputs, replayed)) != nullptr) store.Poison(key, 2u);
+    Expect(store.Poisoned(key, 2u + PoisonFrames - 1u) && store.Find(key, 3u) == nullptr, "a draw decision mismatch poisons the draw plan for 30 frames");
+    Expect(!store.Poisoned(key, 2u + PoisonFrames), "the draw poison ends after 30 frames");
+}
+
+void testDecidePass() {
+    const auto inputs = cleanInputs();
+    Expect(!DecidePass(inputs, false).forced && DecidePass(inputs, false).fenced, "a complete merged pass with depth is fenced and not forced");
+    const auto with = [&](auto change) {
+        auto changed = inputs;
+        change(changed);
+        return changed;
+    };
+    Expect(DecidePass(with([](PassInputs& value) { value.complete = false; }), false).forced, "an incomplete merge forces the pass");
+    Expect(DecidePass(with([](PassInputs& value) { value.storesImages = true; }), false).forced, "storage image writes force the pass");
+    Expect(DecidePass(with([](PassInputs& value) { value.indirect = true; }), false).forced, "an unsnapshotted indirect draw forces the pass");
+    const auto snapshot = DecidePass(with([](PassInputs& value) {
+        value.indirect = true;
+        value.snapshot = true;
+        value.indirectClass = Indirect::Snapshot;
+    }), false);
+    Expect(!snapshot.forced && snapshot.snapshot && snapshot.indirect == Indirect::Snapshot, "a snapshotted indirect draw continues the pass");
+    Expect(DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), true).forced && !DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), false).forced, "an argument patch forces the pass only when indirect draws continue it");
+    Expect(TapesIndirect(Indirect::None) && TapesIndirect(Indirect::Snapshot) && !TapesIndirect(Indirect::Patched) && !TapesIndirect(Indirect::Mirror) && !TapesIndirect(Indirect::Mesh), "only direct and snapshotted draws go on the tape");
+    Expect(with([](PassInputs& value) { value.depth = false; }).Value() != inputs.Value(), "pass inputs values differ per input");
+}
+
+void testPassTargets() {
+    const auto learned = passFacts(2u, 10u, 1u);
+    const auto learnedValue = FactsValue(learned);
+    PassTargets pass;
+    PassId id{1u, 5u, 9u, 3u, 2u, 1u};
+    const auto checked = Counted(Count::PassesChecked);
+    pass.Open(id, learned);
+    Expect(pass.IsOpen() && pass.Current(id), "an opened pass is current for its id");
+    Expect(pass.Check(learned, learnedValue) == PassCheck::None && pass.Check(learned, learnedValue) == PassCheck::None, "a pass with the learned facts passes its check");
+    Expect(Counted(Count::PassesChecked) == checked + 1u, "a pass is counted once however many draws check it");
+    pass.RememberKey(0xabcu, 0x1111u);
+    auto framebuffer = std::make_shared<int>(7);
+    pass.RememberFramebuffer(0x40u, 0x0780'0438u, framebuffer);
+    Expect(pass.Key(0xabcu) == std::optional<std::uint64_t>{0x1111u} && !pass.Key(0xabdu).has_value(), "the render pass key is kept per pass by key shape");
+    Expect(pass.Framebuffer(0x40u, 0x0780'0438u) == framebuffer && pass.Framebuffer(0x41u, 0x0780'0438u) == nullptr, "the framebuffer is kept per pass by pipeline and extent");
+    auto retired = id;
+    retired.retirements = 4u;
+    pass.Follow(retired);
+    Expect(pass.Current(retired) && pass.Framebuffer(0x40u, 0x0780'0438u) == framebuffer, "a retirement elsewhere keeps the pass framebuffer");
+    auto batch = retired;
+    batch.serial = 10u;
+    pass.Follow(batch);
+    Expect(pass.Framebuffer(0x40u, 0x0780'0438u) == nullptr && pass.Key(0xabcu).has_value(), "a new batch drops the pass framebuffer but keeps the key");
+    TableFixture fixture;
+    auto color = fixture.Make(0x70000000u, 0x40000u);
+    auto depth = fixture.Make(0x71000000u, 0x40000u, 40u);
+    auto movedColor = fixture.Make(0x78000000u, 0x40000u);
+    auto movedDepth = fixture.Make(0x79000000u, 0x40000u, 40u);
+    Expect(color != nullptr && depth != nullptr && movedColor != nullptr && movedDepth != nullptr, "target records are created");
+    if (color == nullptr || depth == nullptr || movedColor == nullptr || movedDepth == nullptr) return;
+    const auto movedId = PassId{1u, 6u, 10u, 4u, 2u, 1u};
+    const auto passes = Counted(Count::PassesChecked);
+    pass.Open(movedId, passFacts(2u, 10u, 1u));
+    Expect(pass.Check(learned, learnedValue) == PassCheck::None, "a pass whose targets moved keeps its facts and still hits");
+    Expect(!pass.Key(0xabcu).has_value() && Counted(Count::PassesChecked) == passes + 1u, "a new pass starts empty and is checked once");
+    const std::vector<const Images::Surface*> own{movedColor.get(), movedDepth.get()};
+    const Ranges targets{{movedColor->key.address, movedColor->key.bytes}, {movedDepth->key.address, movedDepth->key.bytes}};
+    Expect(pass.TargetsClearFor(fixture.table, targets, own), "moved targets holding only their own records are clear");
+    const auto formatFailures = Counted(PassCheck::Format);
+    pass.Open(PassId{1u, 7u, 10u, 4u, 2u, 1u}, passFacts(2u, 12u, 1u));
+    Expect(pass.Check(learned, learnedValue) == PassCheck::Format && pass.Check(learned, learnedValue) == PassCheck::Format, "a pass whose colour format changed fails as format");
+    Expect(Counted(PassCheck::Format) == formatFailures + 1u, "a failed pass is counted once by cause");
+    const auto sampleFailures = Counted(PassCheck::Samples);
+    pass.Open(PassId{1u, 8u, 10u, 4u, 2u, 1u}, passFacts(2u, 10u, 4u));
+    Expect(pass.Check(learned, learnedValue) == PassCheck::Samples && Counted(PassCheck::Samples) == sampleFailures + 1u, "a pass whose sample count changed fails as samples");
+    Expect(CheckPass(learned, passFacts(3u, 10u, 1u)) == PassCheck::Slots, "a different slot count fails as slots");
+    auto shape = learned;
+    shape.shape ^= 1u;
+    Expect(CheckPass(learned, shape) == PassCheck::Shape, "a different key shape fails as shape");
+    auto metadata = learned;
+    metadata.depth.metadata = false;
+    Expect(CheckPass(learned, metadata) == PassCheck::Metadata && PassCheckName(PassCheck::Metadata) == "metadata", "lost depth metadata fails as metadata");
+    auto view = learned;
+    view.colors[1].viewClass ^= 0x10000u;
+    Expect(CheckPass(learned, view) == PassCheck::ViewClass, "a different view class fails as view class");
+    pass.Close();
+    Expect(!pass.IsOpen() && !pass.Current(movedId), "a closed pass is not current");
+}
+
+void testDrawReadsPending() {
+    Events::ChangeLog log;
+    const auto stamp = log.Serial();
+    RunNotes notes;
+    notes.Open(0u, 3u);
+    const std::uint64_t vertex = 0xa0000000ull;
+    const std::uint64_t index = 0xa0100000ull;
+    notes.Add(vertex + 0x400u, vertex + 0x800u, 0u, "dispatch writes");
+    const Ranges vertexInputs{{vertex, 0x1000u}};
+    const Ranges indexInputs{{index, 0x600u}};
+    const Ranges elsewhere{{0xb0000000ull, 0x1000u}};
+    OperationReads reads;
+    reads.readers = elsewhere;
+    Expect(!ReadsPending(notes, reads), "a draw whose reads miss the notes does not flush");
+    reads.inputs = vertexInputs;
+    Expect(ReadsPending(notes, reads), "a draw reading a vertex buffer with a pending note flushes first");
+    const auto readers = Counted(Flush::Reader);
+    if (ReadsPending(notes, reads)) static_cast<void>(notes.Drain(Flush::Reader, log));
+    Expect(!notes.Pending() && log.ChangedSince(vertex, 0x1000u, stamp) && Counted(Flush::Reader) == readers + 1u, "the flush notes the vertex buffer write before the draw reads it");
+    notes.Add(index, index + 0x10u, 0u, "dispatch writes");
+    reads.inputs = indexInputs;
+    Expect(ReadsPending(notes, reads), "a draw reading an index buffer with a pending note flushes first");
+    reads.inputs = vertexInputs;
+    Expect(!ReadsPending(notes, reads), "a vertex range away from the index note does not flush");
+    reads.known = indexInputs;
+    Expect(ReadsPending(notes, reads), "a known buffer read over a pending note flushes");
+    static_cast<void>(notes.Drain(Flush::RunEnd, log));
+    Expect(!ReadsPending(notes, reads), "nothing pending means nothing to flush");
+}
+
+void testPassFeedback() {
+    RunNotes notes;
+    Events::ChangeLog log;
+    notes.Open(0u, 4u);
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> targets{{0xc0000000ull, 0xc0400000ull}};
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> sampled{{0xc0100000ull, 0xc0100100ull}};
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> other{{0xc1000000ull, 0xc1000100ull}};
+    Expect(PassFeedback(true, sampled, targets), "a draw sampling an open pass's target is feedback");
+    Expect(!PassFeedback(false, sampled, targets) && !PassFeedback(true, other, targets), "a closed pass or a read elsewhere is not feedback");
+    notes.Add(0xd0000000ull, 0xd0001000ull, 0u, "dispatch writes");
+    const auto feedback = Counted(Flush::PassFeedback);
+    if (PassFeedback(true, sampled, targets) && notes.Pending()) static_cast<void>(notes.Drain(Flush::PassFeedback, log));
+    Expect(!notes.Pending() && Counted(Flush::PassFeedback) == feedback + 1u, "feedback that ends the pass flushes the pending notes and counts the cause");
+}
+
+void testTargetsClear() {
+    TableFixture fixture;
+    auto& table = fixture.table;
+    auto target = fixture.Make(0xe0000000u, 0x20000u);
+    Expect(target != nullptr, "a target record is created");
+    if (target == nullptr) return;
+    const std::vector<const Images::Surface*> own{target.get()};
+    const Ranges targets{{0xe0000000u, 0x20000u}};
+    Expect(TargetsClear(table, targets, own), "a target block holding only the pass's own record is clear");
+    Expect(!TargetsClear(table, targets, {}), "a target block with a record the pass does not own is occupied");
+    Expect(TargetsClear(table, Ranges{{0xe1000000u, 0x10000u}}, {}), "an empty target block is clear");
+    PassTargets pass;
+    pass.Open(PassId{2u, 1u, 1u, 0u, 0u, 0u}, passFacts(1u, 10u, 1u));
+    Expect(pass.TargetsClearFor(table, targets, own), "the pass caches a clear target check");
+    auto stranger = fixture.Make(0xe0024000u, 0x1000u, 77u);
+    Expect(!TargetsClear(table, Ranges{{0xe0020000u, 0x8000u}}, own), "another record in a target block is not clear");
+    Expect(!pass.TargetsClearFor(table, Ranges{{0xe0000000u, 0x28000u}}, own), "a record created inside the pass reruns the cached check and takes the partial path");
+    SpanIndex depth;
+    Expect(!PreClear(table, depth, {}, Ranges{{0xe0024000u, 0x100u}}), "the partial path's pre-check sees the occupied block");
+    table.Retire(stranger, "test");
+    Expect(pass.TargetsClearFor(table, Ranges{{0xe0000000u, 0x28000u}}, own), "retiring the stranger clears the target blocks again");
+}
+
+void drawBenchmark() {
+    constexpr int Draws = 20000;
+    constexpr int DrawsPerPass = 40;
+    TableFixture fixture;
+    std::vector<std::shared_ptr<Images::Surface>> targets;
+    for (std::uint32_t index = 0; index < 4u; ++index) targets.push_back(fixture.Make(0x140000000ull + index * 0x1000000u, 0x800000u, 10u + index));
+    for (std::uint32_t index = 0; index < 200u; ++index) static_cast<void>(fixture.Make(0x180000000ull + static_cast<std::uint64_t>(index) * 0x400000u, 0x80000u, 100u + index));
+    const std::vector<const Images::Surface*> own{targets[0].get(), targets[1].get(), targets[2].get(), targets[3].get()};
+    Ranges targetRanges;
+    for (const auto& target : targets) targetRanges.emplace_back(target->key.address, target->key.bytes);
+    SpanIndex depth;
+    depth.Assign({{0x143000000ull, 0x143800000ull}});
+    const std::vector<LearnedRecord> learnedRecords{LearnedRecord{targets[0], targets[0]->generation}, LearnedRecord{targets[3], targets[3]->generation}};
+    const auto learned = passFacts(3u, 10u, 1u);
+    const auto learnedValue = FactsValue(learned);
+    const auto learnedInputs = cleanInputs();
+    const auto learnedDecision = DecidePass(learnedInputs, false);
+    RunStamp stamp;
+    stamp.heap = 1u;
+    Ranges readers{{0x1c0000000ull, 0x1000u}, {0x1c0100000ull, 0x400u}};
+    Ranges writers{{0x1c1000000ull, 0x2000u}};
+    Ranges inputs{{0x1c2000000ull, 0x8000u}, {0x1c2100000ull, 0x2000u}};
+    PassTargets pass;
+    Events::ChangeLog log;
+    RunNotes notes;
+    notes.Open(0u, 0u);
+    auto framebuffer = std::make_shared<int>(1);
+    std::uint64_t outcomes = 0;
+    auto started = std::chrono::steady_clock::now();
+    for (int draw = 0; draw < Draws; ++draw) {
+        if (draw % DrawsPerPass == 0) {
+            pass.Open(PassId{1u, static_cast<std::uint64_t>(draw), 1u, 0u, 0u, 0u}, learned);
+            pass.RememberKey(0x5150u, 0xfeedu);
+            pass.RememberFramebuffer(0x40u, 0x0780'0438u, framebuffer);
+        }
+        outcomes += CheckRun(stamp, stamp) == RunCheck::None ? 1u : 0u;
+        outcomes += RecordsCurrent(learnedRecords) ? 1u : 0u;
+        OperationReads reads{readers, writers, {}, {}, inputs};
+        outcomes += ReadsPending(notes, reads) ? 0u : 1u;
+        outcomes += pass.Check(learned, learnedValue) == PassCheck::None ? 1u : 0u;
+        outcomes += pass.TargetsClearFor(fixture.table, targetRanges, own) && PreClear(fixture.table, depth, readers, writers) ? 1u : 0u;
+        outcomes += pass.Framebuffer(0x40u, 0x0780'0438u) != nullptr && pass.Key(0x5150u).has_value() ? 1u : 0u;
+        outcomes += cleanInputs() == learnedInputs && learnedDecision.fenced ? 1u : 0u;
+        notes.Add(0x1c3000000ull, 0x1c3002000ull, 0u, "draw writes");
+        notes.NoteOperation();
+        if (draw % 50 == 49) static_cast<void>(notes.Drain(Flush::RunEnd, log));
+    }
+    const auto full = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Draws;
+    Expect(outcomes == static_cast<std::uint64_t>(Draws) * 7u, "every benchmark draw full hit passes its checks");
+    constexpr int Passes = 20000;
+    std::uint64_t failed = 0;
+    started = std::chrono::steady_clock::now();
+    for (int index = 0; index < Passes; ++index) {
+        auto resolved = passFacts(3u, 10u + static_cast<std::uint32_t>(index & 1), 1u);
+        pass.Open(PassId{1u, 100000u + static_cast<std::uint64_t>(index), 1u, 0u, 0u, 0u}, std::move(resolved));
+        failed += pass.Check(learned, learnedValue) == PassCheck::None ? 0u : 1u;
+        failed += pass.TargetsClearFor(fixture.table, targetRanges, own) ? 0u : 1u;
+    }
+    const auto check = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / Passes;
+    Expect(failed == static_cast<std::uint64_t>(Passes) / 2u, "half the benchmark passes fail their format check");
+    std::printf("draw tape micro-benchmark: %.3f us a draw full hit (run, record, pending-read, pass and target checks, cached key and framebuffer, pass decision, deferred note), %.3f us a pass check (facts, open, check, target blocks)\n", full, check);
+}
+
 }
 
 int main() {
@@ -729,8 +1038,15 @@ int main() {
     testKnownCopyStamp();
     testRunChecks();
     testDecisionVerify();
+    testDrawVerify();
+    testDecidePass();
+    testPassTargets();
+    testDrawReadsPending();
+    testPassFeedback();
+    testTargetsClear();
     microBenchmark();
     tapeBenchmark();
+    drawBenchmark();
     if (failures != 0) {
         std::fprintf(stderr, "%d record replay checks failed\n", failures);
         return 1;
