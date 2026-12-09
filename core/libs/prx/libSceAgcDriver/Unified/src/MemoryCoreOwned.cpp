@@ -556,6 +556,21 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         return true;
     }
     const bool pendingAtPark = written.Pending(page, PageBytes) > current->Completed();
+    static const int direct = [] {
+        const char* mode = std::getenv("APS5_RECODE_FAULT_RESOLVE");
+        if (mode == nullptr || std::strcmp(mode, "landed") == 0) return 1;
+        return std::strcmp(mode, "all") == 0 ? 2 : 0;
+    }();
+    if (direct == 2 || (direct == 1 && !pendingAtPark)) {
+        const auto site = FaultSites::PendingSite();
+        const auto started = std::chrono::steady_clock::now();
+        resolvePage(page, write);
+        faultsResolved.fetch_add(1, std::memory_order_relaxed);
+        const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        parkNanoseconds.fetch_add(spent, std::memory_order_relaxed);
+        noteOwnedSite(site, spent, pendingAtPark);
+        return true;
+    }
     Parked request{page, write};
     std::unique_lock lock(parkMutex);
     if (!resolverStarted || resolverStop) {
