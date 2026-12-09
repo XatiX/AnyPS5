@@ -347,6 +347,7 @@ function(add_shader_recompiler target runtimeTarget)
             SampledTextureNumericClass
             SetDebugProbeActive
             SrtEvaluatingBranch
+            Detail::SrtTape::For
             ShaderCacheDirectory
             ShaderDiskCache::Shutdown
             ShaderStage

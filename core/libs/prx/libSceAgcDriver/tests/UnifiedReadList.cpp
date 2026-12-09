@@ -1,0 +1,549 @@
+#include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "BdaAbi.hpp"
+#include "Recompiler.hpp"
+#include <spirv/unified1/spirv.hpp>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace AgcDriver::Unified;
+using namespace AgcDriver::Unified::ReadLists;
+
+namespace {
+
+int failures = 0;
+
+void Expect(bool condition, const std::string& what) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+    ++failures;
+}
+
+const char* OutcomeName(Outcome outcome) {
+    switch (outcome) {
+        case Outcome::Hit: return "hit";
+        case Outcome::KeyChanged: return "key changed";
+        case Outcome::ImageMoved: return "image moved";
+        case Outcome::GpuOwned: return "GPU-owned";
+        case Outcome::Unreadable: return "unreadable";
+        case Outcome::Unsafe: return "unsafe";
+        case Outcome::ShortUserData: return "short user data";
+        default: return "?";
+    }
+}
+
+void ExpectOutcome(Outcome got, Outcome wanted, const std::string& what) {
+    Expect(got == wanted, what + ": got " + OutcomeName(got) + ", wanted " + OutcomeName(wanted));
+}
+
+struct alignas(4096) Page {
+    std::array<std::uint32_t, 1024> words{};
+};
+
+std::uint32_t Low(const void* pointer) {
+    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
+}
+
+std::uint32_t High(const void* pointer) {
+    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer) >> 32u);
+}
+
+std::uint64_t Address(const void* pointer) {
+    return reinterpret_cast<std::uintptr_t>(pointer);
+}
+
+ShaderRecompiler::MemoryRegion Region(const Page& page) {
+    return {Address(&page), std::as_bytes(std::span(page.words))};
+}
+
+class Graph {
+public:
+    explicit Graph(std::uint32_t userWords) { graph.userWords = userWords; }
+
+    std::uint32_t Add(GraphNode node) {
+        graph.nodes.push_back(node);
+        return static_cast<std::uint32_t>(graph.nodes.size() - 1u);
+    }
+    std::uint32_t Const(std::uint64_t value) {
+        GraphNode node;
+        node.op = NodeOp::Const;
+        node.immediate = value;
+        return Add(node);
+    }
+    std::uint32_t User(std::uint32_t word) {
+        GraphNode node;
+        node.op = NodeOp::UserData;
+        node.immediate = word;
+        return Add(node);
+    }
+    std::uint32_t Read(std::uint32_t lo, std::uint32_t hi, std::int64_t immediate) {
+        GraphNode node;
+        node.op = NodeOp::Read;
+        node.argumentCount = 3;
+        node.arguments = {lo, hi, Const(0), 0u, 0u};
+        node.immediate = static_cast<std::uint64_t>(immediate);
+        return Add(node);
+    }
+    std::uint32_t Based(std::int32_t word, std::uint32_t hi, std::int64_t immediate) {
+        GraphNode node;
+        node.op = NodeOp::Read;
+        node.argumentCount = 3;
+        node.baseWord = word;
+        node.arguments = {User(static_cast<std::uint32_t>(word)), hi, Const(0), 0u, 0u};
+        node.immediate = static_cast<std::uint64_t>(immediate);
+        return Add(node);
+    }
+    std::uint32_t BufferRead(std::uint32_t lo, std::uint32_t hi, std::uint32_t records, std::uint32_t word3, std::uint64_t immediate) {
+        GraphNode node;
+        node.op = NodeOp::ReadConstBuffer;
+        node.argumentCount = 5;
+        node.arguments = {lo, hi, Const(0), records, word3};
+        node.immediate = immediate;
+        return Add(node);
+    }
+    std::uint32_t Opaque(std::initializer_list<std::uint32_t> arguments) {
+        GraphNode node;
+        node.op = NodeOp::Opaque;
+        for (const auto argument : arguments) node.arguments[node.argumentCount++] = argument;
+        return Add(node);
+    }
+    void Output(Role role, std::uint32_t index, std::uint32_t dword, std::uint32_t node) { graph.outputs.push_back({role, index, dword, node}); }
+
+    ReadGraph graph;
+};
+
+std::shared_ptr<ReadList> Learn(ReadGraph graph, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const char* what) {
+    const char* refusal = nullptr;
+    const auto shape = Classify(std::move(graph), refusal);
+    Expect(shape != nullptr, std::string(what) + ": classify refused: " + (refusal != nullptr ? refusal : "?"));
+    if (shape == nullptr) return nullptr;
+    auto list = Compile(shape, userData, memory, nullptr, refusal);
+    Expect(list != nullptr, std::string(what) + ": compile refused: " + (refusal != nullptr ? refusal : "?"));
+    return list;
+}
+
+Outcome RunGuest(const ReadList& list, std::span<const std::uint32_t> userData, RunState& state) {
+    GuestPageCache cache;
+    return Run(list, userData, GuestReader(&cache), state);
+}
+
+struct ChaseLayout {
+    Page first;
+    Page second;
+    Page third;
+    Page moved;
+    std::array<std::uint32_t, 8> userData{};
+    std::uint32_t bufferBase = 0;
+
+    void Point(Page& table, std::uint32_t index, const Page& to) {
+        table.words[index] = Low(&to);
+        table.words[index + 1u] = High(&to);
+    }
+    void Descriptor(Page& table, std::uint32_t at, std::uint32_t base, std::uint32_t high, std::uint32_t size, std::uint32_t format) {
+        table.words[at] = base;
+        table.words[at + 1u] = high;
+        table.words[at + 2u] = size;
+        table.words[at + 3u] = format;
+    }
+};
+
+ReadGraph ChaseGraph() {
+    Graph graph(8);
+    const auto pointerLow = graph.Based(0, graph.User(1), 0);
+    const auto pointerHigh = graph.Based(0, graph.User(1), 4);
+    const auto nextLow = graph.Read(pointerLow, pointerHigh, 8);
+    const auto nextHigh = graph.Read(pointerLow, pointerHigh, 12);
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Output(Role::Buffer, 0, dword, graph.Read(nextLow, nextHigh, 0x10 + dword * 4));
+    for (std::uint32_t dword = 0; dword < 8u; ++dword) graph.Output(Role::Image, 0, dword, graph.Read(nextLow, nextHigh, 0x40 + dword * 4));
+    graph.Output(Role::Sampler, 0, 0, graph.User(2));
+    graph.Output(Role::Flat, 0, 0, graph.User(4));
+    graph.Output(Role::Flat, 1, 0, graph.Read(nextLow, nextHigh, 0x80));
+    return graph.graph;
+}
+
+void FillChase(ChaseLayout& layout) {
+    layout.userData = {Low(&layout.first), High(&layout.first), 0x1234u, 0x5555u, 0xabcdu, 0, 0, 0};
+    layout.Point(layout.first, 0, layout.second);
+    layout.Point(layout.second, 2, layout.third);
+    layout.Descriptor(layout.third, 4, 0x10000000u, 0x00200012u, 0x100u, 0x31016facu);
+    for (std::uint32_t word = 0; word < 8u; ++word) layout.third.words[16u + word] = 0x1000u * (word + 1u);
+    layout.third.words[32] = 0x7777u;
+}
+
+ShaderRecompiler::ResourceSnapshot SnapshotOf(const ChaseLayout& layout) {
+    ShaderRecompiler::ResourceSnapshot snapshot;
+    snapshot.userData.assign(layout.userData.begin(), layout.userData.end());
+    snapshot.buffers.resize(1);
+    snapshot.buffers[0].dwordCount = 4;
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) snapshot.buffers[0].dwords[dword] = layout.third.words[4u + dword];
+    snapshot.flattenedSrt = {layout.userData[4], layout.third.words[32]};
+    return snapshot;
+}
+
+void testHitWithNewAddresses() {
+    auto layout = std::make_unique<ChaseLayout>();
+    FillChase(*layout);
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->first), Region(layout->second), Region(layout->third)};
+    auto list = Learn(ChaseGraph(), layout->userData, memory, "chase");
+    if (list == nullptr) return;
+    Expect(list->reads.size() == 17u, "chase: 17 reads, got " + std::to_string(list->reads.size()));
+    RunState state;
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::Hit, "chase: same memory");
+    Expect(!state.changed, "chase: same memory changes nothing");
+    layout->moved = layout->third;
+    layout->moved.words[4] = 0x20000000u;
+    layout->moved.words[5] = 0x00200034u;
+    layout->moved.words[32] = 0x8888u;
+    layout->Point(layout->second, 2, layout->moved);
+    layout->userData[4] = 0xbeefu;
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::Hit, "chase: moved table and new base");
+    Expect(state.changed, "chase: moved table is a change");
+    auto snapshot = SnapshotOf(*layout);
+    snapshot.buffers[0].dwords = {};
+    snapshot.flattenedSrt = {0u, 0u};
+    Apply(*list, state, snapshot);
+    Expect(snapshot.buffers[0].dwords[0] == 0x20000000u && snapshot.buffers[0].dwords[1] == 0x00200034u, "chase: new base patched into the buffer");
+    Expect(snapshot.buffers[0].dwords[2] == 0x100u && snapshot.buffers[0].dwords[3] == 0x31016facu, "chase: key fields patched as learned");
+    Expect(snapshot.flattenedSrt[0] == 0xbeefu && snapshot.flattenedSrt[1] == 0x8888u, "chase: flat words passed through");
+    Expect(snapshot.userData[4] == 0xbeefu, "chase: user data copied");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+    AppendReads(*list, state, reads);
+    const auto covers = [&](const Page& page) { return std::ranges::any_of(reads, [&](const auto& read) { return read.first >= Address(&page) && read.first < Address(&page) + sizeof(Page); }); };
+    Expect(covers(layout->moved) && !covers(layout->third), "chase: decode reads follow the moved table");
+}
+
+void testKeyWords() {
+    auto layout = std::make_unique<ChaseLayout>();
+    FillChase(*layout);
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->first), Region(layout->second), Region(layout->third)};
+    const auto list = Learn(ChaseGraph(), layout->userData, memory, "keys");
+    if (list == nullptr) return;
+    RunState state;
+    struct Change {
+        const char* what;
+        std::uint32_t* word;
+        std::uint32_t value;
+        Outcome outcome;
+    };
+    auto& third = layout->third.words;
+    const std::array<Change, 13> changes{{
+        {"V# base low aligned", &third[4], 0x10000100u, Outcome::Hit},
+        {"V# base high bits", &third[5], 0x00200099u, Outcome::Hit},
+        {"V# base misalignment", &third[4], 0x10000001u, Outcome::KeyChanged},
+        {"V# base to zero", &third[4], 0u, Outcome::KeyChanged},
+        {"V# stride", &third[5], 0x00300012u, Outcome::KeyChanged},
+        {"V# size", &third[6], 0x200u, Outcome::KeyChanged},
+        {"V# format", &third[7], 0x31016fadu, Outcome::KeyChanged},
+        {"T# base", &third[16], 0x9000u, Outcome::ImageMoved},
+        {"T# base high byte", &third[17], 0x2001u, Outcome::ImageMoved},
+        {"T# format", &third[17], 0x3000u, Outcome::KeyChanged},
+        {"T# size", &third[18], 0x1u, Outcome::KeyChanged},
+        {"key user word", &layout->userData[2], 0x1235u, Outcome::KeyChanged},
+        {"unused user word", &layout->userData[3], 0x6666u, Outcome::Hit},
+    }};
+    for (const auto& change : changes) {
+        const auto before = *change.word;
+        *change.word = change.value;
+        ExpectOutcome(RunGuest(*list, layout->userData, state), change.outcome, std::string("keys: ") + change.what);
+        *change.word = before;
+    }
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::Hit, "keys: restored");
+}
+
+void testPointerChase() {
+    auto layout = std::make_unique<ChaseLayout>();
+    FillChase(*layout);
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->first), Region(layout->second), Region(layout->third)};
+    const auto list = Learn(ChaseGraph(), layout->userData, memory, "levels");
+    if (list == nullptr) return;
+    auto second = std::make_unique<Page>(layout->second);
+    auto third = std::make_unique<Page>(layout->third);
+    auto first = std::make_unique<Page>(layout->first);
+    third->words[4] = 0x30000000u;
+    second->words[2] = Low(third.get());
+    second->words[3] = High(third.get());
+    first->words[0] = Low(second.get());
+    first->words[1] = High(second.get());
+    auto userData = layout->userData;
+    userData[0] = Low(first.get());
+    userData[1] = High(first.get());
+    RunState state;
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::Hit, "levels: all three tables moved");
+    ShaderRecompiler::ResourceSnapshot snapshot = SnapshotOf(*layout);
+    Apply(*list, state, snapshot);
+    Expect(snapshot.buffers[0].dwords[0] == 0x30000000u, "levels: base read through two moved pointers");
+    Expect(state.addresses[0] == Address(first.get()) && state.addresses[2] == Address(second.get()) + 8u, "levels: reads follow each moved pointer");
+}
+
+void testGpuOwnedRead() {
+    auto layout = std::make_unique<ChaseLayout>();
+    FillChase(*layout);
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->first), Region(layout->second), Region(layout->third)};
+    const auto list = Learn(ChaseGraph(), layout->userData, memory, "owned");
+    if (list == nullptr) return;
+    auto& written = AgcDriver::Unified::MemoryCore::Get().Written();
+    const auto address = Address(&layout->third.words[4]);
+    static_cast<void>(written.Note(address, 16u, 1u));
+    RunState state;
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::GpuOwned, "owned: a GPU-written V#");
+    static_cast<void>(written.Discard(address, 16u));
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::Hit, "owned: landed again");
+}
+
+void testRefusals() {
+    auto layout = std::make_unique<ChaseLayout>();
+    FillChase(*layout);
+    const std::array<ShaderRecompiler::MemoryRegion, 2> partial{Region(layout->first), Region(layout->second)};
+    const char* refusal = nullptr;
+    const auto shape = Classify(ChaseGraph(), refusal);
+    Expect(shape != nullptr && Compile(shape, layout->userData, partial, nullptr, refusal) == nullptr && refusal != nullptr && std::string_view(refusal) == "a read the capture did not make", "refusal: a read outside the captured memory");
+    Graph failing(4);
+    GraphNode fail;
+    failing.Output(Role::Flat, 0, 0, failing.Opaque({failing.Add(fail)}));
+    Expect(Classify(failing.graph, refusal) == nullptr && refusal != nullptr, "refusal: a failing node");
+    Graph wide(4);
+    wide.Output(Role::Flat, 0, 0, wide.User(9));
+    Expect(Classify(wide.graph, refusal) == nullptr, "refusal: a user word past the count");
+    auto snapshotted = SnapshotOf(*layout);
+    snapshotted.buffers[0].dwords[2] = 0x999u;
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->first), Region(layout->second), Region(layout->third)};
+    Expect(Compile(shape, layout->userData, memory, &snapshotted, refusal) == nullptr, "refusal: an output the capture did not produce");
+    const auto own = SnapshotOf(*layout);
+    Expect(Compile(shape, layout->userData, memory, &own, refusal) != nullptr, "refusal: the capture's own outputs compile");
+    ShaderRecompiler::ResourceSnapshot poisoned;
+    poisoned.srtPoison.resize(1);
+    Expect(Ineligible(poisoned) != nullptr, "refusal: poisoned reads are ineligible");
+}
+
+void testConstantBuffer() {
+    auto page = std::make_unique<Page>();
+    auto moved = std::make_unique<Page>();
+    for (std::uint32_t word = 0; word < 64u; ++word) page->words[word] = 0x100u + word;
+    *moved = *page;
+    moved->words[2] = 0x4242u;
+    std::array<std::uint32_t, 4> userData{Low(page.get()), High(page.get()) | (4u << 16u), 16u, 0x31016facu};
+    Graph graph(4);
+    const auto word = graph.BufferRead(graph.User(0), graph.User(1), graph.User(2), graph.User(3), 8u);
+    graph.Output(Role::Flat, 0, 0, word);
+    const auto outside = graph.BufferRead(graph.User(0), graph.User(1), graph.User(2), graph.User(3), 0x400u);
+    graph.Output(Role::Flat, 1, 0, outside);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{Region(*page)};
+    const auto list = Learn(graph.graph, userData, memory, "constant buffer");
+    if (list == nullptr) return;
+    Expect(list->reads.size() == 2u && list->reads[1].mode == ReadMode::BufferOutside, "constant buffer: a read past the records is not made");
+    RunState state;
+    userData[0] = Low(moved.get());
+    userData[1] = High(moved.get()) | (4u << 16u);
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::Hit, "constant buffer: moved base");
+    Expect(state.values[list->userWords] == 0x4242u, "constant buffer: word read at the new base");
+    userData[2] = 1024u;
+    ExpectOutcome(RunGuest(*list, userData, state), Outcome::KeyChanged, "constant buffer: records are a key");
+}
+
+ShaderRecompiler::SpirvTarget BufferTarget() {
+    static constexpr std::array<std::uint32_t, 6> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
+    static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    ShaderRecompiler::SpirvTarget target{};
+    target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+    target.supportedCapabilities = capabilities;
+    target.supportedExtensions = extensions;
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.fragmentShaderBarycentricEnabled = false;
+    return target;
+}
+
+struct Layout {
+    const char* name;
+    std::vector<std::uint32_t> code;
+};
+
+std::vector<Layout> Layouts() {
+    const std::vector<std::uint32_t> tail{0x34020082u, 0xe0301000u, 0x80030201u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+    const auto with = [&](std::initializer_list<std::uint32_t> head) {
+        std::vector<std::uint32_t> code(head);
+        code.insert(code.end(), tail.begin(), tail.end());
+        return code;
+    };
+    return {
+        {"two-level pointer chase", with({0xf4040200u, 0xfa000000u, 0xbf8cc07fu, 0xf4040284u, 0xfa000008u, 0xbf8cc07fu, 0xf4080305u, 0xfa000010u, 0xbf8cc07fu})},
+        {"one table in user data", with({0xf4080300u, 0xfa000020u, 0xbf8cc07fu})},
+        {"buffer descriptor in user data", with({0xbe8c0408u, 0xbe8d0409u, 0xbe8e040au, 0xbe8f040bu})},
+    };
+}
+
+struct CaptureMemory {
+    Page root;
+    Page middle;
+    Page leaf;
+    Page input;
+    Page output;
+    Page spare;
+};
+
+bool HostRead(void*, std::uint64_t address, std::uint32_t* value) {
+    std::memcpy(value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(*value));
+    return true;
+}
+
+std::string DifferenceOf(const ShaderRecompiler::ResourceSnapshot& left, const ShaderRecompiler::ResourceSnapshot& right) {
+    if (left.buffers != right.buffers) return "buffers";
+    if (left.knownBuffers != right.knownBuffers) return "known buffers";
+    if (left.images != right.images) return "images";
+    if (left.samplers != right.samplers) return "samplers";
+    if (left.flattenedSrt != right.flattenedSrt) return "flattened table";
+    if (left.userData != right.userData) return "user data";
+    return {};
+}
+
+void testEquivalenceWithCapture() {
+    auto memory = std::make_unique<CaptureMemory>();
+    const auto descriptor = [](const Page& page, std::uint32_t bytes) { return std::array<std::uint32_t, 4>{Low(&page), High(&page), bytes, 0x31016facu}; };
+    for (const auto& layout : Layouts()) {
+        const std::string name = layout.name;
+        std::array<std::uint32_t, 16> userData{};
+        const auto place = [&](CaptureMemory& at, const Page& inputPage) {
+            userData[0] = Low(&at.root);
+            userData[1] = High(&at.root);
+            at.root.words[0] = Low(&at.middle);
+            at.root.words[1] = High(&at.middle);
+            at.middle.words[2] = Low(&at.leaf);
+            at.middle.words[3] = High(&at.leaf);
+            const auto input = descriptor(inputPage, 128u);
+            std::copy(input.begin(), input.end(), at.leaf.words.begin() + 4);
+            std::copy(input.begin(), input.end(), at.root.words.begin() + 8);
+            std::copy(input.begin(), input.end(), userData.begin() + 8);
+            const auto output = descriptor(at.output, 128u);
+            std::copy(output.begin(), output.end(), userData.begin() + 4);
+        };
+        place(*memory, memory->input);
+        std::array<ShaderRecompiler::MemoryRegion, 1> code{{{Address(layout.code.data()), std::as_bytes(std::span(layout.code))}}};
+        ShaderRecompiler::RecompileRequest request{};
+        request.shader = {ShaderRecompiler::ShaderStage::Compute, Address(layout.code.data()), layout.code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.context.memory = code;
+        request.target = BufferTarget();
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = false;
+        std::shared_ptr<const ShaderRecompiler::ResourceCapture> learned;
+        try {
+            ShaderRecompiler::SrtRuntime runtime{};
+            runtime.userData = userData;
+            runtime.readMemory = &HostRead;
+            learned = ShaderRecompiler::CaptureResources(request, runtime);
+        } catch (const std::exception& error) {
+            Expect(false, name + ": capture threw: " + error.what());
+            continue;
+        }
+        const char* refusal = nullptr;
+        const auto shape = ShapeFor(learned->plan, static_cast<std::uint32_t>(learned->snapshot.userData.size()), refusal);
+        Expect(shape != nullptr, name + ": shape refused: " + (refusal != nullptr ? refusal : "?"));
+        if (shape == nullptr) continue;
+        const std::array<ShaderRecompiler::MemoryRegion, 3> regions{Region(memory->root), Region(memory->middle), Region(memory->leaf)};
+        const auto list = Compile(shape, learned->snapshot.userData, regions, &learned->snapshot, refusal);
+        Expect(list != nullptr, name + ": compile refused: " + (refusal != nullptr ? refusal : "?"));
+        if (list == nullptr) continue;
+        Expect(learned->snapshot.buffers.size() + learned->snapshot.knownBuffers.size() >= 2u, name + ": the capture produced both buffers");
+        const auto fresh = [&] {
+            ShaderRecompiler::SrtRuntime runtime{};
+            runtime.userData = userData;
+            runtime.readMemory = &HostRead;
+            return ShaderRecompiler::CaptureResources(request, runtime);
+        };
+        const auto compare = [&](const char* step, Outcome wanted) {
+            RunState state;
+            const auto outcome = RunGuest(*list, userData, state);
+            ExpectOutcome(outcome, wanted, name + ", " + step);
+            const auto full = fresh();
+            if (outcome != Outcome::Hit) {
+                Expect(!DifferenceOf(learned->snapshot, full->snapshot).empty(), name + ", " + step + ": a miss where the full capture changed nothing");
+                return;
+            }
+            const bool moves = !DifferenceOf(learned->snapshot, full->snapshot).empty();
+            Expect(moves == state.changed, name + ", " + step + ": the list's change flag disagrees with the full capture");
+            auto patched = learned->snapshot;
+            Apply(*list, state, patched);
+            const auto difference = DifferenceOf(patched, full->snapshot);
+            Expect(difference.empty(), name + ", " + step + ": read-list result differs from the full capture in " + difference);
+        };
+        compare("same memory", Outcome::Hit);
+        auto moved = std::make_unique<CaptureMemory>(*memory);
+        place(*moved, memory->spare);
+        compare("every table and the input moved", Outcome::Hit);
+        moved->leaf.words[6] = 64u;
+        moved->root.words[10] = 64u;
+        userData[10] = 64u;
+        compare("input size changed", Outcome::KeyChanged);
+        place(*memory, memory->input);
+    }
+}
+
+void benchmark() {
+    std::vector<std::unique_ptr<Page>> pages;
+    for (int index = 0; index < 4; ++index) pages.push_back(std::make_unique<Page>());
+    std::array<std::uint32_t, 16> userData{Low(pages[0].get()), High(pages[0].get()), 1u, 2u, 3u, 4u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    pages[0]->words[0] = Low(pages[1].get());
+    pages[0]->words[1] = High(pages[1].get());
+    for (std::uint32_t word = 0; word < 64u; ++word) pages[1]->words[8u + word] = 0x00200000u + word;
+    Graph graph(16);
+    const auto low = graph.Based(0, graph.User(1), 0);
+    const auto high = graph.Based(0, graph.User(1), 4);
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Output(Role::Buffer, 0, dword, graph.Read(low, high, 0x20 + dword * 4));
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Output(Role::Buffer, 1, dword, graph.Read(low, high, 0x30 + dword * 4));
+    for (std::uint32_t dword = 0; dword < 8u; ++dword) graph.Output(Role::Image, 0, dword, graph.Read(low, high, 0x40 + dword * 4));
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Output(Role::Sampler, 0, dword, graph.Read(low, high, 0x60 + dword * 4));
+    for (std::uint32_t word = 2; word < 6u; ++word) graph.Output(Role::Flat, word, 0, graph.User(word));
+    const std::array<ShaderRecompiler::MemoryRegion, 2> memory{Region(*pages[0]), Region(*pages[1])};
+    const auto list = Learn(graph.graph, userData, memory, "benchmark");
+    if (list == nullptr) return;
+    RunState state;
+    constexpr int Rounds = 200000;
+    const auto measure = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        int hits = 0;
+        for (int round = 0; round < Rounds; ++round) {
+            userData[2] = 1u;
+            hits += RunGuest(*list, userData, state) == Outcome::Hit ? 1 : 0;
+        }
+        Expect(hits == Rounds, "benchmark: every round hits");
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / Rounds;
+    };
+    static_cast<void>(measure());
+    const auto nanoseconds = measure();
+    std::printf("[read-list-bench] %zu reads, %zu user words checked: %.0f ns a stage\n", list->reads.size(), list->shape->userChecks.size(), nanoseconds);
+    Expect(nanoseconds < 20000.0, "benchmark: a stage's read list runs in under 20 us");
+}
+
+}
+
+int main() {
+    testHitWithNewAddresses();
+    testKeyWords();
+    testPointerChase();
+    testGpuOwnedRead();
+    testRefusals();
+    testConstantBuffer();
+    testEquivalenceWithCapture();
+    benchmark();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d failures\n", failures);
+        return 1;
+    }
+    std::printf("read lists: all passed\n");
+    return 0;
+}

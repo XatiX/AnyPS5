@@ -1,0 +1,1018 @@
+#include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace AgcDriver::Unified::ReadLists {
+
+namespace {
+
+constexpr std::uint64_t AddressMask = 0x0000ffffffffffffull;
+constexpr std::uint32_t LoKeyMask = 3u;
+constexpr std::uint32_t HiKeyMask = 0xffff0000u;
+constexpr std::uint32_t MaxDepth = 1024;
+
+bool isLeaf(NodeOp op) {
+    return op == NodeOp::UserData || op == NodeOp::Read || op == NodeOp::ReadConstBuffer;
+}
+
+bool isRead(NodeOp op) {
+    return op == NodeOp::Read || op == NodeOp::ReadConstBuffer;
+}
+
+struct LeafUse {
+    bool used = false;
+    bool key = false;
+    bool image = false;
+    bool address = false;
+    std::uint32_t mask = 0;
+};
+
+class Classifier {
+public:
+    explicit Classifier(const ReadGraph& graph) : graph(graph), genericSeen(graph.nodes.size(), 0u), readSeen(graph.nodes.size(), 0u), leafOfNode(graph.nodes.size(), NoLeaf), uses(graph.userWords) {}
+
+    bool Run() {
+        if (graph.userWords > MaxUserWords) return refuse("user data past 64 words");
+        for (const auto& output : graph.outputs) {
+            if (output.node >= graph.nodes.size()) return refuse("output outside the graph");
+            const auto& node = graph.nodes[output.node];
+            if (!isLeaf(node.op)) {
+                generic(output.node, 0);
+                continue;
+            }
+            const auto leaf = leafFor(output.node, 0);
+            if (leaf == NoLeaf) return false;
+            outputUse(leaf, output);
+        }
+        return refusal == nullptr;
+    }
+
+    const char* refusal = nullptr;
+    const ReadGraph& graph;
+    std::vector<std::uint8_t> genericSeen;
+    std::vector<std::uint8_t> readSeen;
+    std::vector<std::uint16_t> leafOfNode;
+    std::vector<LeafUse> uses;
+    std::vector<ShapeRead> reads;
+    std::vector<Patch> patches;
+
+private:
+    bool refuse(const char* why) {
+        if (refusal == nullptr) refusal = why;
+        return false;
+    }
+
+    std::uint16_t userLeaf(std::uint64_t word) {
+        if (word >= graph.userWords) {
+            refuse("user word past the stage's count");
+            return NoLeaf;
+        }
+        uses[static_cast<std::size_t>(word)].used = true;
+        return static_cast<std::uint16_t>(word);
+    }
+
+    std::uint16_t leafFor(std::uint32_t index, std::uint32_t depth) {
+        const auto& node = graph.nodes[index];
+        if (node.op == NodeOp::UserData) return userLeaf(node.immediate);
+        read(index, depth);
+        return leafOfNode[index];
+    }
+
+    void addressUse(std::uint16_t leaf, std::uint32_t mask) {
+        if (leaf == NoLeaf) return;
+        auto& use = uses[leaf];
+        use.used = true;
+        use.address = true;
+        use.mask |= mask;
+    }
+
+    void outputUse(std::uint16_t leaf, const GraphOutput& output) {
+        auto& use = uses[leaf];
+        use.used = true;
+        switch (output.role) {
+            case Role::Buffer:
+            case Role::KnownBuffer:
+            case Role::KnownPointer:
+                if (output.dword == 0u) addressUse(leaf, LoKeyMask);
+                else if (output.dword == 1u) addressUse(leaf, HiKeyMask);
+                else use.key = true;
+                break;
+            case Role::Image:
+                if (output.dword == 0u) {
+                    use.image = true;
+                } else if (output.dword == 1u) {
+                    use.image = true;
+                    use.mask |= 0xffffff00u;
+                } else {
+                    use.key = true;
+                }
+                break;
+            case Role::Sampler: use.key = true; break;
+            case Role::Flat: break;
+        }
+        if (output.role != Role::Image && output.role != Role::Sampler) patches.push_back({output.role, output.index, output.dword, leaf});
+    }
+
+    void generic(std::uint32_t index, std::uint32_t depth) {
+        if (refusal != nullptr) return;
+        if (index >= graph.nodes.size()) {
+            refuse("argument outside the graph");
+            return;
+        }
+        if (depth > MaxDepth) {
+            refuse("graph too deep");
+            return;
+        }
+        if (genericSeen[index] != 0u) return;
+        genericSeen[index] = 1u;
+        const auto& node = graph.nodes[index];
+        switch (node.op) {
+            case NodeOp::Fail: refuse("a failing tape node"); return;
+            case NodeOp::Const: return;
+            case NodeOp::UserData: {
+                const auto leaf = userLeaf(node.immediate);
+                if (leaf != NoLeaf) uses[leaf].key = true;
+                return;
+            }
+            case NodeOp::Read:
+            case NodeOp::ReadConstBuffer: {
+                read(index, depth + 1u);
+                if (leafOfNode[index] != NoLeaf) uses[leafOfNode[index]].key = true;
+                return;
+            }
+            default:
+                for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) generic(node.arguments[argument], depth + 1u);
+                return;
+        }
+    }
+
+    void addressArgument(std::uint32_t index, bool high, ShapeRead& shape, std::uint32_t depth) {
+        if (index >= graph.nodes.size()) {
+            refuse("argument outside the graph");
+            return;
+        }
+        (high ? shape.hiNode : shape.loNode) = index;
+        const auto& node = graph.nodes[index];
+        auto source = index;
+        std::uint32_t mask = ~std::uint32_t{0};
+        if (node.op == NodeOp::And32 && node.argumentCount >= 2u && node.arguments[0] < graph.nodes.size() && node.arguments[1] < graph.nodes.size()) {
+            const auto& left = graph.nodes[node.arguments[0]];
+            const auto& right = graph.nodes[node.arguments[1]];
+            if (right.op == NodeOp::Const && isLeaf(left.op)) {
+                source = node.arguments[0];
+                mask = static_cast<std::uint32_t>(right.immediate);
+            } else if (left.op == NodeOp::Const && isLeaf(right.op)) {
+                source = node.arguments[1];
+                mask = static_cast<std::uint32_t>(left.immediate);
+            }
+        }
+        if (!isLeaf(graph.nodes[source].op)) {
+            generic(index, depth + 1u);
+            return;
+        }
+        const auto leaf = leafFor(source, depth + 1u);
+        if (leaf == NoLeaf) {
+            refuse("unresolved address source");
+            return;
+        }
+        addressUse(leaf, high ? HiKeyMask : LoKeyMask);
+        (high ? shape.hi : shape.lo) = leaf;
+        (high ? shape.hiMask : shape.loMask) = mask;
+    }
+
+    void read(std::uint32_t index, std::uint32_t depth) {
+        if (refusal != nullptr || readSeen[index] != 0u) return;
+        if (depth > MaxDepth) {
+            refuse("graph too deep");
+            return;
+        }
+        readSeen[index] = 1u;
+        const auto& node = graph.nodes[index];
+        const bool buffer = node.op == NodeOp::ReadConstBuffer;
+        if (node.argumentCount < (buffer ? 5u : 3u)) {
+            refuse("a read without its arguments");
+            return;
+        }
+        ShapeRead shape;
+        shape.node = index;
+        shape.buffer = buffer;
+        if (node.baseWord >= 0) {
+            const auto leaf = userLeaf(static_cast<std::uint64_t>(node.baseWord));
+            if (leaf == NoLeaf) return;
+            addressUse(leaf, LoKeyMask);
+            shape.lo = leaf;
+            shape.loAdds = true;
+            shape.loAdd = node.baseOffset;
+            shape.loMask = node.baseMask;
+        } else {
+            addressArgument(node.arguments[0], false, shape, depth);
+        }
+        addressArgument(node.arguments[1], true, shape, depth);
+        generic(node.arguments[2], depth + 1u);
+        if (buffer) {
+            generic(node.arguments[3], depth + 1u);
+            generic(node.arguments[4], depth + 1u);
+        }
+        if (refusal != nullptr) return;
+        if (reads.size() >= MaxReads) {
+            refuse("more than 256 reads");
+            return;
+        }
+        leafOfNode[index] = static_cast<std::uint16_t>(graph.userWords + reads.size());
+        uses.emplace_back();
+        reads.push_back(shape);
+    }
+};
+
+std::uint64_t mixHash(std::uint64_t hash, std::uint64_t value) {
+    hash ^= value;
+    hash *= 0x100000001b3ull;
+    return hash;
+}
+
+class Evaluator {
+public:
+    Evaluator(const ReadGraph& graph, std::span<const std::uint32_t> userData) : graph(graph), userData(userData), values(graph.nodes.size(), 0u), states(graph.nodes.size(), 0u) {}
+
+    void Set(std::uint32_t index, std::uint64_t value) {
+        values[index] = value;
+        states[index] = 1u;
+    }
+
+    bool Value(std::uint32_t index, std::uint64_t& result, std::uint32_t depth = 0) {
+        if (index >= graph.nodes.size() || depth > MaxDepth) return false;
+        if (states[index] == 1u) {
+            result = values[index];
+            return true;
+        }
+        if (states[index] == 2u) return false;
+        std::uint64_t value = 0;
+        if (!compute(graph.nodes[index], value, depth)) {
+            states[index] = 2u;
+            return false;
+        }
+        Set(index, value);
+        result = value;
+        return true;
+    }
+
+private:
+    bool compute(const GraphNode& node, std::uint64_t& result, std::uint32_t depth) {
+        switch (node.op) {
+            case NodeOp::Const: result = node.immediate; return true;
+            case NodeOp::UserData:
+                if (node.immediate >= userData.size()) return false;
+                result = userData[static_cast<std::size_t>(node.immediate)];
+                return true;
+            case NodeOp::Read:
+            case NodeOp::ReadConstBuffer:
+            case NodeOp::Fail:
+            case NodeOp::Opaque: return false;
+            default: break;
+        }
+        std::array<std::uint64_t, 5> operand{};
+        for (std::uint8_t index = 0; index < node.argumentCount && index < operand.size(); ++index) {
+            if (!Value(node.arguments[index], operand[index], depth + 1u)) return false;
+        }
+        const auto a = operand[0];
+        const auto b = operand[1];
+        const auto c = operand[2];
+        switch (node.op) {
+            case NodeOp::And32: result = static_cast<std::uint32_t>(a & b); return true;
+            case NodeOp::And64: result = a & b; return true;
+            case NodeOp::Or32: result = static_cast<std::uint32_t>(a | b); return true;
+            case NodeOp::Xor32: result = static_cast<std::uint32_t>(a ^ b); return true;
+            case NodeOp::Not32: result = ~static_cast<std::uint32_t>(a); return true;
+            case NodeOp::IAdd32: result = static_cast<std::uint32_t>(a + b); return true;
+            case NodeOp::IAdd64: result = a + b; return true;
+            case NodeOp::ISub32: result = static_cast<std::uint32_t>(a - b); return true;
+            case NodeOp::ISub64: result = a - b; return true;
+            case NodeOp::IMul32: result = static_cast<std::uint32_t>(a * b); return true;
+            case NodeOp::IMul64: result = a * b; return true;
+            case NodeOp::Shl32: result = static_cast<std::uint32_t>(a) << (b & 31u); return true;
+            case NodeOp::Shl64: result = a << (b & 63u); return true;
+            case NodeOp::Shr32: result = static_cast<std::uint32_t>(a) >> (b & 31u); return true;
+            case NodeOp::Shr64: result = a >> (b & 63u); return true;
+            case NodeOp::ExtractHalf: result = static_cast<std::uint32_t>(a >> (node.component * 32u)); return true;
+            case NodeOp::AddCarry: {
+                const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + static_cast<std::uint32_t>(b);
+                result = node.component == 0u ? static_cast<std::uint32_t>(sum) : static_cast<std::uint32_t>(sum >> 32u);
+                return true;
+            }
+            case NodeOp::ConstructU64: result = static_cast<std::uint32_t>(a) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) << 32u); return true;
+            case NodeOp::UExtract: {
+                const auto offset = static_cast<std::uint32_t>(b);
+                const auto width = static_cast<std::uint32_t>(c);
+                if (offset > 32u || width > 32u - offset) return false;
+                const auto mask = width == 32u ? 0xffffffffu : width == 0u ? 0u : (std::uint32_t{1} << width) - 1u;
+                result = width == 0u ? 0u : (static_cast<std::uint32_t>(a) >> offset) & mask;
+                return true;
+            }
+            case NodeOp::Select: result = a != 0u ? b : c; return true;
+            default: return false;
+        }
+    }
+
+    const ReadGraph& graph;
+    std::span<const std::uint32_t> userData;
+    std::vector<std::uint64_t> values;
+    std::vector<std::uint8_t> states;
+};
+
+bool learnedWord(std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, std::uint32_t& value) {
+    for (const auto& region : memory) {
+        if (address < region.guestAddress || address - region.guestAddress > region.bytes.size() || region.bytes.size() - (address - region.guestAddress) < sizeof(std::uint32_t)) continue;
+        std::memcpy(&value, region.bytes.data() + (address - region.guestAddress), sizeof(value));
+        return true;
+    }
+    return false;
+}
+
+bool signedAddress(std::uint64_t base, std::int64_t offset, std::uint64_t& result) {
+    if (base > AddressMask) return false;
+    if (offset < 0) {
+        const auto magnitude = std::uint64_t{0} - static_cast<std::uint64_t>(offset);
+        if (magnitude > base) return false;
+        result = base - magnitude;
+        return true;
+    }
+    const auto magnitude = static_cast<std::uint64_t>(offset);
+    if (magnitude > AddressMask - base) return false;
+    result = base + magnitude;
+    return true;
+}
+
+template <typename Snapshot>
+auto* outputValue(Snapshot& snapshot, const Patch& patch) {
+    auto* values = patch.role == Role::Buffer ? &snapshot.buffers : (patch.role == Role::KnownBuffer || patch.role == Role::KnownPointer) ? &snapshot.knownBuffers : nullptr;
+    using Value = std::remove_reference_t<decltype((*values)[0])>;
+    if (values == nullptr || patch.index >= values->size() || patch.dword >= (*values)[patch.index].dwords.size()) return static_cast<Value*>(nullptr);
+    return &(*values)[patch.index];
+}
+
+bool outputMatches(const ShaderRecompiler::ResourceSnapshot& snapshot, const Patch& patch, std::uint32_t value) {
+    if (patch.role == Role::Flat) return patch.index < snapshot.flattenedSrt.size() && snapshot.flattenedSrt[patch.index] == value;
+    const auto* descriptor = outputValue(snapshot, patch);
+    return descriptor != nullptr && patch.dword < descriptor->dwordCount && descriptor->dwords[patch.dword] == value;
+}
+
+NodeOp opOf(ShaderRecompiler::Detail::SrtTape::Op op) {
+    using Op = ShaderRecompiler::Detail::SrtTape::Op;
+    switch (op) {
+        case Op::Fail: return NodeOp::Fail;
+        case Op::Const: return NodeOp::Const;
+        case Op::UserData: return NodeOp::UserData;
+        case Op::Read: return NodeOp::Read;
+        case Op::ReadConstBuffer: return NodeOp::ReadConstBuffer;
+        case Op::BitwiseAnd32: return NodeOp::And32;
+        case Op::BitwiseAnd64: return NodeOp::And64;
+        case Op::BitwiseOr32: return NodeOp::Or32;
+        case Op::BitwiseXor32: return NodeOp::Xor32;
+        case Op::BitwiseNot32: return NodeOp::Not32;
+        case Op::IAdd32: return NodeOp::IAdd32;
+        case Op::IAdd64: return NodeOp::IAdd64;
+        case Op::ISub32: return NodeOp::ISub32;
+        case Op::ISub64: return NodeOp::ISub64;
+        case Op::IMul32: return NodeOp::IMul32;
+        case Op::IMul64: return NodeOp::IMul64;
+        case Op::ShiftLeftLogical32: return NodeOp::Shl32;
+        case Op::ShiftLeftLogical64: return NodeOp::Shl64;
+        case Op::ShiftRightLogical32: return NodeOp::Shr32;
+        case Op::ShiftRightLogical64: return NodeOp::Shr64;
+        case Op::ExtractHalf: return NodeOp::ExtractHalf;
+        case Op::AddCarry: return NodeOp::AddCarry;
+        case Op::ConstructU64: return NodeOp::ConstructU64;
+        case Op::BitFieldUExtract: return NodeOp::UExtract;
+        case Op::Select: return NodeOp::Select;
+        default: return NodeOp::Opaque;
+    }
+}
+
+struct Census {
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Count::Total)> counts{};
+    std::atomic<std::uint64_t> runNanoseconds{0};
+    std::mutex mutex;
+    std::map<std::string, std::uint64_t, std::less<>> ineligible;
+    std::map<std::string, std::uint64_t, std::less<>> refused;
+    std::array<std::uint64_t, static_cast<std::size_t>(Count::Total)> reported{};
+    std::uint64_t reportedNanoseconds = 0;
+    std::uint64_t reportedFrame = 0;
+};
+
+Census& census() {
+    static auto* held = new Census();
+    return *held;
+}
+
+void noteReason(std::map<std::string, std::uint64_t, std::less<>>& reasons, const char* reason) {
+    const std::string_view text = reason != nullptr ? reason : "unknown";
+    auto& held = census();
+    std::lock_guard lock(held.mutex);
+    if (const auto found = reasons.find(text); found != reasons.end()) {
+        ++found->second;
+        return;
+    }
+    if (reasons.size() < 64u) reasons.emplace(std::string(text), 1u);
+}
+
+std::string topReasons(std::map<std::string, std::uint64_t, std::less<>>& reasons) {
+    std::vector<std::pair<std::uint64_t, std::string>> sorted;
+    for (const auto& [reason, count] : reasons) sorted.emplace_back(count, reason);
+    reasons.clear();
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+    std::string text;
+    for (std::size_t index = 0; index < sorted.size() && index < 5u; ++index) {
+        text += index == 0u ? " " : ", ";
+        text += sorted[index].second + " " + std::to_string(sorted[index].first);
+    }
+    return text.empty() ? " none" : text;
+}
+
+struct Entry {
+    StageKey key;
+    std::shared_ptr<const ReadList> list;
+    std::uint64_t used = 0;
+};
+
+struct Table {
+    static constexpr std::size_t Sets = 2048;
+    static constexpr std::size_t Stripes = 64;
+    std::array<std::mutex, Stripes> stripes;
+    std::array<std::array<Entry, Ways>, Sets> sets{};
+    std::atomic<std::uint64_t> clock{0};
+};
+
+Table& table() {
+    static auto* held = new Table();
+    return *held;
+}
+
+ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t learnedAddress, std::uint32_t& value) {
+    auto& cache = *static_cast<GuestPageCache*>(context);
+    auto& core = MemoryCore::Get();
+    const auto page = address & ~(PageBytes - 1u);
+    if (page != cache.page) {
+        const auto state = core.Pages().StateOf(address);
+        if (state == PageState::GpuOwned) return ReadStatus::GpuOwned;
+        if (state == PageState::Reserved) return ReadStatus::Unreadable;
+        if (state == PageState::Untracked && page != (learnedAddress & ~(PageBytes - 1u)) && !GuestMemory::Accessible(reinterpret_cast<const void*>(page), PageBytes)) return ReadStatus::Unreadable;
+        cache.page = page;
+    }
+    if (auto& written = core.Written(); !written.Empty() && written.Any(address, sizeof(value))) return ReadStatus::GpuOwned;
+    GuestMemory::CopyGuestBytes(&value, reinterpret_cast<const void*>(address), sizeof(value));
+    return ReadStatus::Ok;
+}
+
+}
+
+Mode CurrentMode() {
+    static const Mode mode = [] {
+        const char* value = std::getenv("APS5_RECODE_READ_LISTS");
+        if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) return Mode::Off;
+        if (std::strcmp(value, "verify") == 0) return Mode::Verify;
+        return Mode::On;
+    }();
+    return mode;
+}
+
+std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
+    refusal = nullptr;
+    auto shape = std::make_shared<Shape>();
+    shape->graph = std::move(graph);
+    Classifier classifier(shape->graph);
+    if (!classifier.Run()) {
+        refusal = classifier.refusal != nullptr ? classifier.refusal : "unclassified";
+        return nullptr;
+    }
+    shape->reads = std::move(classifier.reads);
+    shape->leafOfNode = std::move(classifier.leafOfNode);
+    shape->patches = std::move(classifier.patches);
+    const auto leaves = classifier.uses.size();
+    shape->kinds.assign(leaves, LeafKind::Pass);
+    shape->keyMasks.assign(leaves, 0u);
+    for (std::size_t leaf = 0; leaf < leaves; ++leaf) {
+        const auto& use = classifier.uses[leaf];
+        if (!use.used) continue;
+        if (use.key) {
+            shape->kinds[leaf] = LeafKind::Key;
+            shape->keyMasks[leaf] = ~std::uint32_t{0};
+        } else if (use.image) {
+            shape->kinds[leaf] = LeafKind::Image;
+            shape->keyMasks[leaf] = use.mask;
+        } else if (use.address) {
+            shape->kinds[leaf] = LeafKind::Address;
+            shape->keyMasks[leaf] = use.mask;
+        }
+        if (leaf < shape->graph.userWords && shape->kinds[leaf] != LeafKind::Pass) shape->userChecks.push_back(static_cast<std::uint16_t>(leaf));
+    }
+    return shape;
+}
+
+std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal) {
+    refusal = nullptr;
+    if (shape == nullptr) {
+        refusal = "no shape";
+        return nullptr;
+    }
+    const auto& graph = shape->graph;
+    if (userData.size() < graph.userWords) {
+        refusal = "user data shorter than the stage's count";
+        return nullptr;
+    }
+    auto list = std::make_shared<ReadList>();
+    list->shape = shape;
+    list->userWords = graph.userWords;
+    list->learned.assign(graph.userWords + shape->reads.size(), 0u);
+    std::copy_n(userData.begin(), graph.userWords, list->learned.begin());
+    list->reads.reserve(shape->reads.size());
+    Evaluator evaluator(graph, userData);
+    const auto sourceValue = [&](std::uint16_t leaf, std::uint32_t node, std::uint64_t& value) {
+        if (leaf != NoLeaf) {
+            value = list->learned[leaf];
+            return true;
+        }
+        return evaluator.Value(node, value);
+    };
+    for (std::size_t index = 0; index < shape->reads.size(); ++index) {
+        const auto& read = shape->reads[index];
+        const auto& node = graph.nodes[read.node];
+        ListRead entry;
+        entry.lo = read.lo;
+        entry.hi = read.hi;
+        entry.loAdds = read.loAdds;
+        entry.loAdd = read.loAdd;
+        entry.loMask = read.loMask;
+        entry.hiMask = read.hiMask;
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+        if (!sourceValue(read.lo, read.loNode, lo) || !sourceValue(read.hi, read.hiNode, hi)) {
+            refusal = "an address part the list cannot evaluate";
+            return nullptr;
+        }
+        if (read.lo == NoLeaf) entry.loConst = lo;
+        if (read.hi == NoLeaf) entry.hiConst = hi;
+        if (read.loAdds) {
+            const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) + read.loAdd;
+            if (sum > 0xffffffffull) {
+                refusal = "a based read past 4 GiB";
+                return nullptr;
+            }
+            lo = sum;
+        }
+        lo = static_cast<std::uint32_t>(lo) & read.loMask;
+        if (read.hi != NoLeaf) hi &= read.hiMask;
+        const auto base = ((hi << 32u) | static_cast<std::uint32_t>(lo)) & AddressMask;
+        std::uint64_t offsetValue = 0;
+        if (!evaluator.Value(node.arguments[2], offsetValue)) {
+            refusal = "a read offset the list cannot evaluate";
+            return nullptr;
+        }
+        std::uint64_t address = 0;
+        std::uint32_t value = 0;
+        bool performs = true;
+        if (read.buffer) {
+            std::uint64_t records = 0;
+            if (!evaluator.Value(node.arguments[3], records)) {
+                refusal = "a buffer size the list cannot evaluate";
+                return nullptr;
+            }
+            const auto byteOffset = node.immediate + static_cast<std::uint32_t>(offsetValue);
+            const auto aligned = byteOffset & ~std::uint64_t{3};
+            const auto stride = (static_cast<std::uint32_t>(hi) >> 16u) & 0x3fffu;
+            const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
+            entry.offset = static_cast<std::int64_t>(byteOffset);
+            if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
+                entry.mode = ReadMode::BufferOutside;
+                performs = false;
+            } else {
+                entry.mode = ReadMode::BufferWord;
+                address = ((base & ~std::uint64_t{3}) + byteOffset) & ~std::uint64_t{3};
+            }
+        } else {
+            entry.mode = ReadMode::Word;
+            const auto immediate = static_cast<std::int64_t>(node.immediate);
+            entry.offset = (immediate & ~std::int64_t{3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(offsetValue) & ~3u);
+            if (!signedAddress(base & ~std::uint64_t{3}, entry.offset, address)) {
+                refusal = "a read address out of range";
+                return nullptr;
+            }
+        }
+        if (performs) {
+            if (base == 0u) {
+                refusal = "a read from a null root";
+                return nullptr;
+            }
+            if (!learnedWord(memory, address, value)) {
+                refusal = "a read the capture did not make";
+                return nullptr;
+            }
+        }
+        entry.learnedAddress = address;
+        list->learned[graph.userWords + index] = value;
+        evaluator.Set(read.node, value);
+        list->reads.push_back(entry);
+    }
+    if (snapshot != nullptr) {
+        if (snapshot->userData.size() < graph.userWords) {
+            refusal = "captured user data shorter than the stage's count";
+            return nullptr;
+        }
+        for (std::uint32_t word = 0; word < graph.userWords; ++word) {
+            if (snapshot->userData[word] != userData[word]) {
+                refusal = "captured user data differs";
+                return nullptr;
+            }
+        }
+        for (const auto& patch : shape->patches) {
+            if (!outputMatches(*snapshot, patch, list->learned[patch.leaf])) {
+                refusal = "an output the list does not reproduce";
+                return nullptr;
+            }
+        }
+    }
+    std::uint64_t signature = mixHash(0xcbf29ce484222325ull, reinterpret_cast<std::uintptr_t>(shape.get()));
+    for (std::size_t leaf = 0; leaf < list->learned.size(); ++leaf) {
+        const auto kind = shape->kinds[leaf];
+        if (kind == LeafKind::Pass) continue;
+        const auto mask = shape->keyMasks[leaf];
+        signature = mixHash(signature, (static_cast<std::uint64_t>(leaf) << 40u) | (static_cast<std::uint64_t>(kind) << 33u) | ((list->learned[leaf] & ~mask) == 0u ? (std::uint64_t{1} << 32u) : 0u) | (list->learned[leaf] & mask));
+        if (kind == LeafKind::Image) signature = mixHash(signature, list->learned[leaf]);
+    }
+    list->signature = signature;
+    return list;
+}
+
+Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state) {
+    const auto& shape = *list.shape;
+    const auto users = list.userWords;
+    if (userData.size() < users) return Outcome::ShortUserData;
+    auto& values = state.values;
+    const auto* learned = list.learned.data();
+    const auto* kinds = shape.kinds.data();
+    const auto* masks = shape.keyMasks.data();
+    bool changed = false;
+    for (std::uint32_t word = 0; word < users; ++word) {
+        values[word] = userData[word];
+        changed = changed || userData[word] != learned[word];
+    }
+    const auto check = [&](std::uint16_t leaf, std::uint32_t value) {
+        const auto before = learned[leaf];
+        if (value == before) return Outcome::Hit;
+        const auto kind = kinds[leaf];
+        if (kind == LeafKind::Pass) return Outcome::Hit;
+        const auto mask = masks[leaf];
+        if (((value ^ before) & mask) != 0u) return Outcome::KeyChanged;
+        if (kind == LeafKind::Image) return Outcome::ImageMoved;
+        if (((value & ~mask) == 0u) != ((before & ~mask) == 0u)) return Outcome::KeyChanged;
+        return Outcome::Hit;
+    };
+    for (const auto leaf : shape.userChecks) {
+        if (const auto outcome = check(leaf, values[leaf]); outcome != Outcome::Hit) return outcome;
+    }
+    const auto count = list.reads.size();
+    const auto* reads = list.reads.data();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& read = reads[index];
+        std::uint64_t lo = read.lo != NoLeaf ? values[read.lo] : read.loConst;
+        if (read.loAdds) {
+            lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) + read.loAdd;
+            if (lo > 0xffffffffull) return Outcome::Unsafe;
+        }
+        lo = static_cast<std::uint32_t>(lo) & read.loMask;
+        const std::uint64_t hi = read.hi != NoLeaf ? (values[read.hi] & read.hiMask) : read.hiConst;
+        const auto base = ((hi << 32u) | lo) & AddressMask;
+        std::uint64_t address = 0;
+        std::uint32_t value = 0;
+        if (read.mode != ReadMode::BufferOutside) {
+            if (read.mode == ReadMode::BufferWord) {
+                address = ((base & ~std::uint64_t{3}) + static_cast<std::uint64_t>(read.offset)) & ~std::uint64_t{3};
+            } else if (!signedAddress(base & ~std::uint64_t{3}, read.offset, address)) {
+                return Outcome::Unsafe;
+            }
+            if (base == 0u) return Outcome::Unsafe;
+            switch (reader.read(reader.context, address, read.learnedAddress, value)) {
+                case ReadStatus::Ok: break;
+                case ReadStatus::GpuOwned: return Outcome::GpuOwned;
+                case ReadStatus::Unreadable: return Outcome::Unreadable;
+            }
+        }
+        state.addresses[index] = address;
+        const auto leaf = static_cast<std::uint16_t>(users + index);
+        values[leaf] = value;
+        if (value != learned[leaf]) {
+            changed = true;
+            if (const auto outcome = check(leaf, value); outcome != Outcome::Hit) return outcome;
+        }
+    }
+    state.changed = changed;
+    return Outcome::Hit;
+}
+
+void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::ResourceSnapshot& snapshot) {
+    const auto users = std::min<std::size_t>(list.userWords, snapshot.userData.size());
+    std::copy_n(state.values.begin(), users, snapshot.userData.begin());
+    for (const auto& patch : list.shape->patches) {
+        const auto value = state.values[patch.leaf];
+        if (patch.role == Role::Flat) {
+            if (patch.index < snapshot.flattenedSrt.size()) snapshot.flattenedSrt[patch.index] = value;
+            continue;
+        }
+        if (auto* descriptor = outputValue(snapshot, patch); descriptor != nullptr) descriptor->dwords[patch.dword] = value;
+    }
+}
+
+void AppendReads(const ReadList& list, const RunState& state, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads) {
+    for (std::size_t index = 0; index < list.reads.size(); ++index) {
+        if (list.reads[index].mode == ReadMode::BufferOutside) continue;
+        const auto address = state.addresses[index];
+        if (!reads.empty() && reads.back().first + reads.back().second == address) {
+            reads.back().second += sizeof(std::uint32_t);
+            continue;
+        }
+        if (!reads.empty() && address >= reads.back().first && address + sizeof(std::uint32_t) <= reads.back().first + reads.back().second) continue;
+        reads.emplace_back(address, sizeof(std::uint32_t));
+    }
+}
+
+ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint32_t userWords, const char*& refusal) {
+    refusal = nullptr;
+    ReadGraph graph;
+    graph.userWords = userWords;
+    if (ShaderRecompiler::GcnGuestShaders()) {
+        refusal = "GCN guest shaders";
+        return graph;
+    }
+    if (!plan.srtPlanComplete) {
+        refusal = "incomplete SRT plan";
+        return graph;
+    }
+    if (!plan.controlFlow.empty()) {
+        refusal = "control flow";
+        return graph;
+    }
+    if (plan.uniformFill.fill.kind != ShaderRecompiler::UniformFillKind::None) {
+        refusal = "uniform fill";
+        return graph;
+    }
+    const auto& info = plan.info;
+    if (std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; }) || std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; })) {
+        refusal = "image or sampler tables";
+        return graph;
+    }
+    const auto* tape = ShaderRecompiler::Detail::SrtTape::For(plan);
+    if (tape == nullptr) {
+        refusal = "no SRT tape";
+        return graph;
+    }
+    using Tape = ShaderRecompiler::Detail::SrtTape;
+    const auto& nodes = tape->NodeList();
+    graph.nodes.resize(nodes.size());
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+        const auto& from = nodes[index];
+        auto& to = graph.nodes[index];
+        to.op = opOf(from.op);
+        to.component = from.component;
+        to.argumentCount = from.argumentCount;
+        to.baseWord = from.baseWord;
+        to.baseOffset = from.baseOffset;
+        to.baseMask = from.baseMask;
+        to.arguments = from.arguments;
+        to.immediate = from.immediate;
+    }
+    const auto buffers = info.buffers.size();
+    const auto images = info.images.size();
+    const auto samplers = info.samplers.size();
+    const auto knownFirst = buffers + images + samplers;
+    if (plan.materializationSources.size() != knownFirst + info.knownBuffers.size()) {
+        refusal = "materialization sources out of step";
+        graph.nodes.clear();
+        return graph;
+    }
+    const auto& sourceDwords = tape->SourceDwords();
+    for (std::size_t position = 0; position < plan.materializationSources.size(); ++position) {
+        const auto sourceIndex = plan.materializationSources[position];
+        if (sourceIndex >= plan.descriptorSources.size() || sourceIndex >= sourceDwords.size()) {
+            refusal = "descriptor source outside the plan";
+            graph.nodes.clear();
+            return graph;
+        }
+        const auto& source = plan.descriptorSources[sourceIndex];
+        GraphOutput output;
+        if (position < buffers) {
+            output.role = Role::Buffer;
+            output.index = static_cast<std::uint32_t>(position);
+        } else if (position < buffers + images) {
+            output.role = Role::Image;
+            output.index = static_cast<std::uint32_t>(position - buffers);
+        } else if (position < knownFirst) {
+            output.role = Role::Sampler;
+            output.index = static_cast<std::uint32_t>(position - buffers - images);
+        } else {
+            output.index = static_cast<std::uint32_t>(position - knownFirst);
+            output.role = info.knownBuffers[output.index].Pointer() ? Role::KnownPointer : Role::KnownBuffer;
+        }
+        for (std::uint32_t dword = 0; dword < source.dwordCount && dword < 8u; ++dword) {
+            const auto node = sourceDwords[sourceIndex][dword];
+            if (node == Tape::NoNode || node >= nodes.size()) {
+                refusal = "a descriptor word without a tape node";
+                graph.nodes.clear();
+                return graph;
+            }
+            output.dword = dword;
+            output.node = node;
+            graph.outputs.push_back(output);
+        }
+    }
+    const auto& flatRoots = tape->FlatRoots();
+    if (flatRoots.size() != plan.srtReads.size()) {
+        refusal = "flat slots out of step";
+        graph.nodes.clear();
+        return graph;
+    }
+    for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) {
+        if (flatRoots[slot] == Tape::NoNode || flatRoots[slot] >= nodes.size()) {
+            refusal = "a flat slot without a tape node";
+            graph.nodes.clear();
+            return graph;
+        }
+        graph.outputs.push_back({Role::Flat, plan.srtReads[slot].flatOffset, 0u, flatRoots[slot]});
+    }
+    return graph;
+}
+
+std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, std::uint32_t userWords, const char*& refusal) {
+    refusal = nullptr;
+    if (plan == nullptr) {
+        refusal = "no resource plan";
+        return nullptr;
+    }
+    struct Slot {
+        std::shared_ptr<const ShaderRecompiler::IrResourcePlan> plan;
+        std::uint32_t userWords = 0;
+        std::shared_ptr<const Shape> shape;
+        const char* refusal = nullptr;
+    };
+    constexpr std::size_t Slots = 256;
+    thread_local std::vector<Slot> slots(Slots);
+    const auto key = reinterpret_cast<std::uintptr_t>(plan.get());
+    auto& slot = slots[((key >> 4u) ^ (key >> 13u) ^ userWords) % Slots];
+    if (slot.plan == plan && slot.userWords == userWords) {
+        refusal = slot.refusal;
+        return slot.shape;
+    }
+    auto graph = GraphFromPlan(*plan, userWords, refusal);
+    std::shared_ptr<const Shape> shape;
+    if (refusal == nullptr) shape = Classify(std::move(graph), refusal);
+    slot = {plan, userWords, shape, refusal};
+    return shape;
+}
+
+const char* Ineligible(const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    if (!snapshot.srtPoison.empty()) return "poisoned SRT reads";
+    if (snapshot.nullRootReads != 0u) return "null SRT roots";
+    if (!snapshot.tables.tables.empty() || !snapshot.tables.nested.empty() || !snapshot.tables.ranges.empty()) return "image tables";
+    if (snapshot.uniformFill.kind != ShaderRecompiler::UniformFillKind::None) return "uniform fill";
+    if (snapshot.userData.size() > MaxUserWords) return "user data past 64 words";
+    return nullptr;
+}
+
+Reader GuestReader(void* pageCache) {
+    return {&readGuestWord, pageCache};
+}
+
+std::uint64_t StageKey::Hash() const {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto word : words) hash = mixHash(hash, word);
+    return hash ^ (hash >> 29u);
+}
+
+Found Lookup(const StageKey& key) {
+    Found found;
+    auto& held = table();
+    const auto hash = key.Hash();
+    const auto set = static_cast<std::size_t>(hash % Table::Sets);
+    std::lock_guard lock(held.stripes[set % Table::Stripes]);
+    for (auto& entry : held.sets[set]) {
+        if (entry.list == nullptr || !(entry.key == key)) continue;
+        entry.used = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+        found.lists[found.count++] = entry.list;
+    }
+    return found;
+}
+
+void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
+    if (list == nullptr) return;
+    auto& held = table();
+    const auto hash = key.Hash();
+    const auto set = static_cast<std::size_t>(hash % Table::Sets);
+    std::lock_guard lock(held.stripes[set % Table::Stripes]);
+    auto& ways = held.sets[set];
+    Entry* target = nullptr;
+    for (auto& entry : ways) {
+        if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || (list->shape != nullptr && entry.list->signature == list->signature))) {
+            target = &entry;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        for (auto& entry : ways) {
+            if (entry.list == nullptr) {
+                target = &entry;
+                break;
+            }
+        }
+    }
+    if (target == nullptr) {
+        target = &ways[0];
+        for (auto& entry : ways) {
+            if (entry.used < target->used) target = &entry;
+        }
+    }
+    target->key = key;
+    target->list = std::move(list);
+    target->used = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+}
+
+void Note(Count count, std::uint64_t amount) {
+    census().counts[static_cast<std::size_t>(count)].fetch_add(amount, std::memory_order_relaxed);
+}
+
+void NoteIneligible(const char* reason) {
+    noteReason(census().ineligible, reason);
+}
+
+void NoteCompileRefused(const char* reason) {
+    Note(Count::CompileRefused);
+    noteReason(census().refused, reason);
+}
+
+void NoteRun(std::uint64_t nanoseconds) {
+    census().runNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+    StageCosts::Note(StageCosts::Stage::ReadList, nanoseconds, 1u);
+}
+
+Count CountOf(Outcome outcome) {
+    switch (outcome) {
+        case Outcome::Hit: return Count::Hits;
+        case Outcome::KeyChanged: return Count::KeyChanged;
+        case Outcome::ImageMoved: return Count::ImageMoved;
+        case Outcome::GpuOwned: return Count::GpuOwned;
+        case Outcome::Unreadable:
+        case Outcome::Unsafe:
+        case Outcome::ShortUserData: return Count::Unreadable;
+        default: return Count::NoList;
+    }
+}
+
+std::string CensusLine(std::uint64_t frame) {
+    if (CurrentMode() == Mode::Off) return {};
+    auto& held = census();
+    std::array<std::uint64_t, static_cast<std::size_t>(Count::Total)> spent{};
+    std::uint64_t nanoseconds = 0;
+    std::string ineligible;
+    std::string refused;
+    std::uint64_t frames = 0;
+    std::uint64_t mismatchesTotal = 0;
+    std::uint64_t comparedTotal = 0;
+    {
+        std::lock_guard lock(held.mutex);
+        for (std::size_t index = 0; index < spent.size(); ++index) {
+            const auto now = held.counts[index].load(std::memory_order_relaxed);
+            spent[index] = now - held.reported[index];
+            held.reported[index] = now;
+        }
+        mismatchesTotal = held.reported[static_cast<std::size_t>(Count::VerifyMismatches)];
+        comparedTotal = held.reported[static_cast<std::size_t>(Count::VerifyCompared)];
+        const auto runNanoseconds = held.runNanoseconds.load(std::memory_order_relaxed);
+        nanoseconds = runNanoseconds - held.reportedNanoseconds;
+        held.reportedNanoseconds = runNanoseconds;
+        frames = frame > held.reportedFrame ? frame - held.reportedFrame : 0u;
+        held.reportedFrame = frame;
+        ineligible = topReasons(held.ineligible);
+        refused = topReasons(held.refused);
+    }
+    if (spent[static_cast<std::size_t>(Count::Stages)] == 0u && spent[static_cast<std::size_t>(Count::Compiles)] == 0u) return {};
+    const double per = frames == 0u ? 1.0 : static_cast<double>(frames);
+    const auto at = [&](Count count) { return static_cast<double>(spent[static_cast<std::size_t>(count)]) / per; };
+    const auto stages = spent[static_cast<std::size_t>(Count::Stages)];
+    char text[1024];
+    std::snprintf(text, sizeof(text), "[recode-read-lists] %s, a frame over %llu frames: stages %.0f, hits %.0f (new addresses %.0f); misses: no list %.0f, key word changed %.0f, image address moved %.0f, GPU-owned read %.0f, unreadable %.0f, allocations moved %.0f, ineligible %.0f; compiles %.0f, refused %.0f; list %.2f us a stage, %.2f ms a frame; verify compared %llu, mismatches %llu (since start); ineligible:%s; refused:%s\n",
+                  CurrentMode() == Mode::Verify ? "verify" : "on", static_cast<unsigned long long>(frames), at(Count::Stages), at(Count::Hits), at(Count::PatchedHits), at(Count::NoList), at(Count::KeyChanged), at(Count::ImageMoved), at(Count::GpuOwned), at(Count::Unreadable), at(Count::Allocations), at(Count::Ineligible), at(Count::Compiles), at(Count::CompileRefused),
+                  stages == 0u ? 0.0 : static_cast<double>(nanoseconds) / static_cast<double>(stages) / 1000.0, static_cast<double>(nanoseconds) / per / 1.0e6, static_cast<unsigned long long>(comparedTotal), static_cast<unsigned long long>(mismatchesTotal), ineligible.c_str(), refused.c_str());
+    return text;
+}
+
+}

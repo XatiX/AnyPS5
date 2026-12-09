@@ -41,6 +41,7 @@ enum class Kind : std::uint32_t {
     HtileClearRefused,
     ExistingPacket,
     StreamDemoted,
+    ReadListMismatch,
     Count,
 };
 

@@ -29,9 +29,6 @@ public:
     };
     const std::vector<UserWordSlot>& UserWordSlots() const { return userWordSlots; }
 
-private:
-    friend class SrtTapeCompiler;
-    static std::shared_ptr<const SrtTape> Compile(const IrResourcePlan& plan);
     enum class Op : std::uint8_t {
         Fail, Const, UserData, ShaderBase, Read, ReadConstBuffer, ExtractHalf, AddCarry, ConstructU64,
         ConvertF32U32, ConvertU32F32, FPMul32, FPTrunc32, FPIsNan32, FPOrdLessThanEqual32, FPOrdGreaterThanEqual32, FPUnordLessThanEqual32, FPUnordGreaterThanEqual32,
@@ -54,6 +51,13 @@ private:
         std::uint64_t immediate = 0;
         const IrValue* source = nullptr;
     };
+    const std::vector<Node>& NodeList() const { return nodes; }
+    const std::vector<std::array<std::uint32_t, 8>>& SourceDwords() const { return sourceDwords; }
+    const std::vector<std::uint32_t>& FlatRoots() const { return flatRoots; }
+
+private:
+    friend class SrtTapeCompiler;
+    static std::shared_ptr<const SrtTape> Compile(const IrResourcePlan& plan);
     struct Frame;
     bool evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const;
     bool compute(Frame& frame, const Node& node, std::uint64_t& result) const;
