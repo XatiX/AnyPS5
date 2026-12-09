@@ -188,6 +188,9 @@ public:
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
     void PrepareHostWrite(std::uint64_t address, std::uint64_t size);
+    enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
+    bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
     bool OpenCleanForImport(std::uint64_t address, std::uint64_t size);
     void LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view = nullptr);
     void CollectWrites(std::uint64_t address, std::uint64_t size, PageTable::WrittenRun written, void* context);
@@ -310,6 +313,9 @@ private:
         std::uint64_t sequence = 0;
     };
     std::unordered_set<std::uint64_t> sharedPages;
+    static constexpr std::size_t SharedFilterWords = 16384;
+    std::array<std::atomic<std::uint64_t>, SharedFilterWords> sharedFilter{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
     std::atomic<std::uint64_t> sharedNarrowedBytes{0};
     mutable std::mutex storedMutex;

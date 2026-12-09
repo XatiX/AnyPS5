@@ -1,0 +1,287 @@
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <thread>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "prx/libc/include/GuestArena.hpp"
+#endif
+
+using namespace AgcDriver::Unified;
+
+namespace {
+
+int failures = 0;
+
+void Expect(bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++failures;
+}
+
+#ifdef _WIN32
+constexpr std::uint64_t Pages = 64;
+
+std::uint64_t reserve(std::uint64_t pages = Pages) {
+    return reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, pages * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+}
+
+void release(std::uint64_t base) {
+    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+}
+
+DWORD protectionAt(std::uint64_t address) {
+    MEMORY_BASIC_INFORMATION info{};
+    VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info));
+    return info.Protect;
+}
+
+std::uint64_t fastCount(MemoryCore::FastHostWrite kind) {
+    return MemoryCore::Get().FastHostWriteCounts()[static_cast<std::size_t>(kind)];
+}
+
+std::uint64_t hostCount(GuestArena::HostWriteCount kind) {
+    std::array<std::uint64_t, static_cast<std::size_t>(GuestArena::HostWriteCount::Count)> counts{};
+    GuestArena::GuestArenaHostWriteCounts_nid_no_patch(counts.data(), counts.size());
+    return counts[static_cast<std::size_t>(kind)];
+}
+
+bool consumedPage(const std::vector<DirtyRange>& ranges, std::uint64_t page) {
+    return std::ranges::any_of(ranges, [&](const DirtyRange& range) { return page >= range.address && page < range.address + range.size; });
+}
+
+std::atomic<int> routed{0};
+
+LONG WINAPI routeToGuestArena(EXCEPTION_POINTERS* info) {
+    if (!GuestArena::GuestArenaHandleGpuFault_nid_no_patch(info)) {
+        const auto* record = info->ExceptionRecord;
+        if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+        return protectionAt(record->ExceptionInformation[1]) == PAGE_READWRITE ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    }
+    routed.fetch_add(1);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void testWritablePagesNeedNothing() {
+    auto& core = MemoryCore::Get();
+    const auto untracked = reserve(4);
+    const auto ready = fastCount(MemoryCore::FastHostWrite::Ready);
+    Expect(core.TryPrepareHostWrite(untracked + 0x10, 2 * PageBytes), "a host write to untracked memory takes the fast path");
+    const auto base = reserve();
+    core.Register(base, 4 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.PrepareHostWrite(base + PageBytes, 8);
+    Expect(core.Pages().StateOf(base + PageBytes) == PageState::CpuDirty, "the slow host write leaves the page dirty");
+    Expect(core.TryPrepareHostWrite(base + PageBytes + 0x40, 0x100), "a host write to a dirty page takes the fast path");
+    Expect(fastCount(MemoryCore::FastHostWrite::Ready) == ready + 2u, "both writable writes count as ready");
+    Expect(protectionAt(base + PageBytes) == PAGE_READWRITE, "the dirty page stays writable");
+    core.Unregister(base, 4 * PageBytes);
+    release(base);
+    release(untracked);
+}
+
+void testFastPathOpensACleanPage() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve();
+    core.Register(base, 4 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    Expect(protectionAt(base + 2 * PageBytes) == PAGE_READONLY && core.Pages().StateOf(base + 2 * PageBytes) == PageState::CpuClean, "a consumed page is clean and armed");
+    const auto opened = fastCount(MemoryCore::FastHostWrite::Opened);
+    Expect(core.TryPrepareHostWrite(base + 2 * PageBytes + 0x20, PageBytes), "a host write to clean pages takes the fast path");
+    Expect(fastCount(MemoryCore::FastHostWrite::Opened) == opened + 1u, "the fast write counts as opened");
+    Expect(protectionAt(base + 2 * PageBytes) == PAGE_READWRITE && protectionAt(base + 3 * PageBytes) == PAGE_READWRITE, "every clean page the write covers opens");
+    Expect(core.Pages().StateOf(base + 2 * PageBytes) == PageState::CpuDirty && core.Pages().StateOf(base + 3 * PageBytes) == PageState::CpuDirty, "the opened pages are dirty");
+    *reinterpret_cast<volatile std::uint8_t*>(base + 2 * PageBytes + 0x20) = 7;
+    const auto consumed = core.ConsumeDirty();
+    Expect(consumedPage(consumed, base + 2 * PageBytes) && consumedPage(consumed, base + 3 * PageBytes) && !consumedPage(consumed, base), "the next consume sees exactly the pages the fast write opened");
+    Expect(protectionAt(base + 2 * PageBytes) == PAGE_READONLY, "the consume arms the written page again");
+    core.Unregister(base, 4 * PageBytes);
+    release(base);
+}
+
+void testGpuOwnedAndSharedPagesTakeTheSlowPath() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve();
+    core.Register(base, 8 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.MarkGpuOwned(base + PageBytes, PageBytes);
+    Expect(core.Pages().StateOf(base + PageBytes) == PageState::GpuOwned, "the page is GPU-owned");
+    const auto owned = fastCount(MemoryCore::FastHostWrite::GpuOwned);
+    Expect(!core.TryPrepareHostWrite(base + PageBytes - 8, 16), "a host write touching a GPU-owned page declines the fast path");
+    Expect(fastCount(MemoryCore::FastHostWrite::GpuOwned) == owned + 1u, "the GPU-owned decline is counted");
+    Expect(core.Pages().StateOf(base) == PageState::CpuClean && core.Pages().StateOf(base + PageBytes) == PageState::GpuOwned, "a declined fast write changes no page");
+    core.TrackGpuShared(base + 4 * PageBytes, PageBytes);
+    const auto shared = fastCount(MemoryCore::FastHostWrite::Shared);
+    Expect(!core.TryPrepareHostWrite(base + 4 * PageBytes, 8), "a host write to a clean GPU-shared page declines the fast path");
+    Expect(fastCount(MemoryCore::FastHostWrite::Shared) == shared + 1u && core.Pages().StateOf(base + 4 * PageBytes) == PageState::CpuClean, "the shared decline is counted and leaves the page clean");
+    core.PrepareHostWrite(base + 4 * PageBytes, 8);
+    Expect(core.Pages().StateOf(base + 4 * PageBytes) == PageState::CpuDirty, "the slow path opens the shared page");
+    Expect(core.TryPrepareHostWrite(base + 4 * PageBytes, 8), "a dirty shared page takes the fast path");
+    core.Unregister(base, 8 * PageBytes);
+    release(base);
+}
+
+void testFastWritesRaceFaultsAndConsumes() {
+    auto& core = MemoryCore::Get();
+    constexpr std::uint64_t pages = 256;
+    constexpr int writers = 4;
+    constexpr int faulters = 2;
+    constexpr int rounds = 4000;
+    const auto base = reserve(pages);
+    const auto churn = reserve(16);
+    core.Register(base, pages * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    std::atomic<bool> stop{false};
+    std::vector<std::vector<std::uint64_t>> written(writers + faulters);
+    std::set<std::uint64_t> consumed;
+    std::thread consumer([&] {
+        while (!stop.load()) {
+            for (const auto& range : core.ConsumeDirty()) {
+                for (auto page = range.address & ~(PageBytes - 1); page < range.address + range.size; page += PageBytes) consumed.insert(page);
+            }
+        }
+    });
+    std::thread churner([&] {
+        while (!stop.load()) {
+            core.Register(churn, 16 * PageBytes);
+            std::this_thread::yield();
+            core.Unregister(churn, 16 * PageBytes);
+        }
+    });
+    std::vector<std::thread> threads;
+    for (int worker = 0; worker < writers + faulters; ++worker) {
+        threads.emplace_back([&, worker] {
+            std::uint32_t state = 0x9e3779b9u * static_cast<std::uint32_t>(worker + 1);
+            for (int round = 0; round < rounds; ++round) {
+                state = state * 1664525u + 1013904223u;
+                const auto page = base + (state >> 8) % pages * PageBytes;
+                const auto offset = (state & 0xff) * 8u;
+                if (worker < writers) {
+                    if (!core.TryPrepareHostWrite(page + offset, 8)) core.PrepareHostWrite(page + offset, 8);
+                    const auto spare = churn + (state >> 16) % 16 * PageBytes;
+                    if (!core.TryPrepareHostWrite(spare, 8)) core.PrepareHostWrite(spare, 8);
+                    *reinterpret_cast<volatile std::uint64_t*>(spare) = round;
+                }
+                *reinterpret_cast<volatile std::uint64_t*>(page + offset) = (static_cast<std::uint64_t>(worker) << 32) | static_cast<std::uint32_t>(round);
+                written[worker].push_back(page);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    stop.store(true);
+    consumer.join();
+    churner.join();
+    for (const auto& range : core.ConsumeDirty()) {
+        for (auto page = range.address & ~(PageBytes - 1); page < range.address + range.size; page += PageBytes) consumed.insert(page);
+    }
+    RemoveVectoredExceptionHandler(handler);
+    bool all = true;
+    for (const auto& pagesWritten : written) {
+        for (const auto page : pagesWritten) all = all && consumed.contains(page);
+    }
+    Expect(all, "every page written by a fast host write or a fault reaches a consume");
+    core.Unregister(base, pages * PageBytes);
+    release(churn);
+    release(base);
+}
+
+void benchmarkHostWrites() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(4);
+    core.Register(base, 4 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.PrepareHostWrite(base, PageBytes);
+    constexpr int rounds = 1000000;
+    auto start = std::chrono::steady_clock::now();
+    for (int round = 0; round < rounds; ++round) static_cast<void>(core.TryPrepareHostWrite(base + 64, 64));
+    const auto prepare = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / rounds;
+    std::vector<std::uint8_t> heap(4096);
+    std::uint8_t local[64]{};
+    const auto source = std::uint64_t{0x1122334455667788};
+    start = std::chrono::steady_clock::now();
+    for (int round = 0; round < rounds; ++round) {
+        if (GuestArena::GuestArenaBeginHostWrite_nid_postfix(heap.data() + 128, 8)) {
+            std::memcpy(heap.data() + 128, &source, 8);
+            GuestArena::GuestArenaEndHostWrite_nid_postfix(heap.data() + 128, 8);
+        }
+    }
+    const auto plain = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / rounds;
+    start = std::chrono::steady_clock::now();
+    for (int round = 0; round < rounds; ++round) {
+        if (GuestArena::GuestArenaBeginHostWrite_nid_postfix(local + 8, 8)) {
+            std::memcpy(local + 8, &source, 8);
+            GuestArena::GuestArenaEndHostWrite_nid_postfix(local + 8, 8);
+        }
+    }
+    const auto stack = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / rounds;
+    std::printf("fast core prepare of a dirty page: %.1f ns; small host write to the heap: %.1f ns; to the own stack: %.1f ns\n", prepare, plain, stack);
+    Expect(prepare < 1000.0 && plain < 1000.0 && stack < 1000.0, "one small fast host write takes less than 1 us");
+    core.Unregister(base, 4 * PageBytes);
+    release(base);
+}
+
+void testLibcFastPath() {
+    if (!GuestArena::GuestArenaFastHostWrites_nid_no_patch()) {
+        std::printf("APS5_RECODE_FAST_HOST_WRITES is off; skipping the guest arena fast path checks\n");
+        return;
+    }
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(4);
+    core.Register(base, 4 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto plain = hostCount(GuestArena::HostWriteCount::Plain);
+    auto* target = reinterpret_cast<std::uint8_t*>(base + PageBytes + 16);
+    Expect(GuestArena::GuestArenaBeginHostWrite_nid_postfix(target, 32), "a host write to a clean tracked page begins");
+    Expect(protectionAt(base + PageBytes) == PAGE_READWRITE && core.Pages().StateOf(base + PageBytes) == PageState::CpuDirty, "the fast begin opens the clean page");
+    std::memset(target, 0x3c, 32);
+    GuestArena::GuestArenaEndHostWrite_nid_postfix(target, 32);
+    Expect(hostCount(GuestArena::HostWriteCount::Plain) == plain + 1u, "the write took the plain path");
+    Expect(consumedPage(core.ConsumeDirty(), base + PageBytes), "the consume sees the fast host write");
+    std::uint8_t local[32]{};
+    const auto stack = hostCount(GuestArena::HostWriteCount::Stack);
+    Expect(GuestArena::GuestArenaBeginHostWrite_nid_postfix(local, sizeof(local)), "a host write to the own stack begins");
+    GuestArena::GuestArenaEndHostWrite_nid_postfix(local, sizeof(local));
+    Expect(hostCount(GuestArena::HostWriteCount::Stack) == stack + 1u, "the own stack write is counted");
+    core.MarkGpuOwned(base + 3 * PageBytes, PageBytes);
+    const auto slowCore = hostCount(GuestArena::HostWriteCount::SlowCore);
+    auto* owned = reinterpret_cast<std::uint8_t*>(base + 3 * PageBytes);
+    if (GuestArena::GuestArenaBeginHostWrite_nid_postfix(owned, 8)) GuestArena::GuestArenaEndHostWrite_nid_postfix(owned, 8);
+    Expect(hostCount(GuestArena::HostWriteCount::SlowCore) == slowCore + 1u, "a host write to a GPU-owned page takes the core's slow path");
+    core.Unregister(base, 4 * PageBytes);
+    release(base);
+}
+#endif
+
+}
+
+int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    auto& core = MemoryCore::Get();
+    Expect(core.Install(), "the memory core installs its fault handler");
+    testWritablePagesNeedNothing();
+    testFastPathOpensACleanPage();
+    testGpuOwnedAndSharedPagesTakeTheSlowPath();
+    testLibcFastPath();
+    testFastWritesRaceFaultsAndConsumes();
+    benchmarkHostWrites();
+    core.Uninstall();
+#endif
+    if (failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("unified host write tests passed\n");
+    return 0;
+}

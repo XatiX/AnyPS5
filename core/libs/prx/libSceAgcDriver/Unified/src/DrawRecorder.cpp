@@ -45,6 +45,7 @@
 #include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HtileClears.hpp"
+#include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataClears.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
@@ -2873,6 +2874,7 @@ public:
         }
         if (const auto lists = ReadLists::CensusLine(ResidencyService::Get().Frame()); !lists.empty()) std::fputs(lists.c_str(), stderr);
         if (const auto planned = RecordPlans::CensusLine(); !planned.empty()) std::fputs(planned.c_str(), stderr);
+        if (const auto writes = HostWrites::CensusLine(); !writes.empty()) std::fputs(writes.c_str(), stderr);
         if (!totals.sampledCreations.empty()) {
             std::vector<std::pair<std::uint64_t, std::string>> top;
             for (const auto& [shape, count] : totals.sampledCreations) top.emplace_back(count, shape);

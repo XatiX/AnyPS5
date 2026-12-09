@@ -164,6 +164,10 @@ void prepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
     MemoryCore::Get().PrepareHostWrite(address, bytes);
 }
 
+[[maybe_unused]] bool tryPrepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
+    return MemoryCore::Get().TryPrepareHostWrite(address, bytes);
+}
+
 }
 
 MemoryCore& MemoryCore::Get() {
@@ -180,6 +184,7 @@ bool MemoryCore::Install() {
 #ifdef _WIN32
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(prepareGuestHostWrite);
+    GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite);
     if (std::getenv("APS5_RECODE_NO_PROTECT_OWNER") == nullptr) protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
     return true;
 #else
@@ -199,6 +204,7 @@ void MemoryCore::AdvanceFrame() {
 }
 
 void MemoryCore::Uninstall() {
+    GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
 #ifdef _WIN32
@@ -592,7 +598,11 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges)
 void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     MemoryCoreHold lock(mutex);
-    for (std::uint64_t page = address & ~(PageBytes - 1u); page < address + size; page += PageBytes) sharedPages.insert(page);
+    for (std::uint64_t page = address & ~(PageBytes - 1u); page < address + size; page += PageBytes) {
+        sharedPages.insert(page);
+        const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
+        sharedFilter[bit / 64u].fetch_or(std::uint64_t{1} << (bit % 64u), std::memory_order_seq_cst);
+    }
 }
 
 void MemoryCore::keepSharedPreImage(std::uint64_t page) {
@@ -704,6 +714,68 @@ void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         }
     }
     protector.Apply(changes);
+}
+
+bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) {
+    const auto note = [&](FastHostWrite kind) { fastHostWrites[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed); };
+    if (size == 0) return true;
+    if (!lockFreeFaults()) {
+        note(FastHostWrite::Locked);
+        return false;
+    }
+    const auto end = address + size;
+    const auto shared = [&](std::uint64_t page) {
+        const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
+        return (sharedFilter[bit / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (bit % 64u))) != 0;
+    };
+    bool opens = false;
+    for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
+        const auto state = pages.StateOf(page);
+        if (state == PageState::GpuOwned) {
+            note(FastHostWrite::GpuOwned);
+            return false;
+        }
+        if (state != PageState::CpuClean) continue;
+        if (shared(page)) {
+            note(FastHostWrite::Shared);
+            return false;
+        }
+        opens = true;
+    }
+    consumeEpoch.fetch_add(1, std::memory_order_release);
+    Downgrades::WatchTouch("a host write", address, size);
+    Events::Shared().NoteCpu(address, size, "host writes");
+    if (!opens) {
+        note(FastHostWrite::Ready);
+        return true;
+    }
+    for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
+        for (int attempt = 0;; ++attempt) {
+            const auto state = pages.StateOf(page);
+            if (state == PageState::GpuOwned || attempt == 4) {
+                note(state == PageState::GpuOwned ? FastHostWrite::GpuOwned : FastHostWrite::Raced);
+                return false;
+            }
+            if (state != PageState::CpuClean) break;
+            if (shared(page)) {
+                note(FastHostWrite::Shared);
+                return false;
+            }
+            if (!pages.BeginWriteFault(page)) continue;
+            protector.Open(page, PageBytes);
+            pages.EndWriteFault(page);
+            hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    note(FastHostWrite::Opened);
+    return true;
+}
+
+std::array<std::uint64_t, static_cast<std::size_t>(MemoryCore::FastHostWrite::Count)> MemoryCore::FastHostWriteCounts() const {
+    std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> counts{};
+    for (std::size_t index = 0; index < counts.size(); ++index) counts[index] = fastHostWrites[index].load(std::memory_order_relaxed);
+    return counts;
 }
 
 bool MemoryCore::OpenCleanForImport(std::uint64_t address, std::uint64_t size) {

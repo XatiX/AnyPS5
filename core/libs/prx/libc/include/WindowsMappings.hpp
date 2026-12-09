@@ -172,6 +172,7 @@ public:
             if (single(done)) {
                 auto runBytes = pageBytes;
                 while (done + runBytes < bytes && (base + runBytes) % chunkBytes != 0 && single(done + runBytes)) runBytes += pageBytes;
+                markInterest(base, base + runBytes);
                 split(base, runBytes);
                 commitResident(base, runBytes);
                 if (createdPrivate != nullptr) {
@@ -207,6 +208,7 @@ public:
                 const auto shared = pageOf(*slot);
                 for (const auto alias : shared->aliases) views.at(alias).aliasDemoted = false;
                 const auto viewBytes = std::min(pageBytes, sectionBytes - done);
+                markInterest(base, base + pageBytes);
                 split(base, pageBytes);
                 mapShared(base, section, offset + done, protection, viewProtection, viewBytes);
                 slot->stored = true;
@@ -230,6 +232,7 @@ public:
                 runBytes += pageBytes;
             } while (done + runBytes < bytes && !single(done + runBytes));
             if (!perPage) commitSection(section, offset + done, runBytes);
+            markInterest(base, base + runBytes);
             split(base, runBytes);
             mapRun(base, runBytes, section, offset + done);
             protectCapped(base, runBytes, protection, "protect shared guest pages");
@@ -458,7 +461,56 @@ public:
             protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes);
             view.armed &= static_cast<std::uint8_t>(~opened);
         }
+        if (store) settleInterest(address, end);
         return true;
+    }
+
+    static constexpr std::size_t PlainGranuleBytes = 0x10000;
+    static constexpr std::size_t PlainGranulesAtMost = 64;
+    static constexpr std::size_t PlainThreads = 256;
+    static constexpr std::size_t PlainDepth = 4;
+
+    bool TryBeginPlainHostWrite(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || address == 0 || address >= plainAddressLimit || bytes > plainAddressLimit - address) return false;
+        const auto end = address + bytes;
+        if ((end - 1) / PlainGranuleBytes - address / PlainGranuleBytes >= PlainGranulesAtMost) return false;
+        auto* slot = plainSlot();
+        if (slot == nullptr) return false;
+        for (auto& write : slot->writes) {
+            if (write.first.load(std::memory_order_relaxed) != 0) continue;
+            write.end.store(end, std::memory_order_relaxed);
+            write.first.store(address, std::memory_order_seq_cst);
+            if (!interested(address, end)) return true;
+            write.first.store(0, std::memory_order_release);
+            return false;
+        }
+        return false;
+    }
+
+    bool EndPlainHostWrite(std::uintptr_t address, std::size_t bytes) {
+        auto* slot = plainSlot();
+        if (slot == nullptr) return false;
+        const auto end = address + bytes;
+        for (auto& write : slot->writes) {
+            if (write.first.load(std::memory_order_relaxed) != address || write.end.load(std::memory_order_relaxed) != end) continue;
+            write.first.store(0, std::memory_order_seq_cst);
+            if (interested(address, end)) {
+                std::lock_guard lock(mutex);
+                disown(address, end);
+                for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool PlainInterest(std::uintptr_t address, std::size_t bytes) const {
+        if (bytes == 0 || address >= plainAddressLimit || bytes > plainAddressLimit - address) return true;
+        return interested(address, address + bytes);
+    }
+
+    bool PlainWriteOpen(std::uintptr_t address, std::size_t bytes) const {
+        return plainWriteOverlaps(address, address + bytes);
     }
 
     void EndHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
@@ -599,6 +651,7 @@ public:
         std::size_t alreadyPending = 0;
         for (auto it = ownedPending.lower_bound(first); it != ownedPending.end() && it->first <= end; ++it) ++alreadyPending;
         if (count - alreadyPending > ownedEntryLimit - ownedPending.size()) return false;
+        markInterest(first, end + 1);
         for (auto block = first; block < end; block += ownedBlockBytes) {
             if (!ownable(block, flags)) return false;
         }
@@ -686,6 +739,11 @@ public:
                 cursor = chunkEnd;
                 continue;
             }
+            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> open;
+            forEachPlainWrite([&](std::uintptr_t from, std::uintptr_t to) {
+                if (from < chunkEnd && cursor < to) open.emplace_back(from, to);
+            });
+            const auto writing = [&](std::uintptr_t page) { return std::ranges::any_of(open, [&](const auto& write) { return write.first < page + 4096 && page < write.second; }); };
             while (cursor < chunkEnd) {
                 const auto limit = zeroSpanEnd(cursor);
                 const auto stop = limit == 0 ? std::min(chunkEnd, (cursor & ~(pageBytes - 1)) + pageBytes) : std::min(chunkEnd, limit);
@@ -694,7 +752,7 @@ public:
                 if (const auto bits = zeroPages.find(chunk); bits != zeroPages.end()) {
                     for (auto page = cursor; page < stop; page += 4096) {
                         const auto bit = (page - chunk) >> 12;
-                        if ((bits->second[bit >> 6] >> (bit & 63) & 1) != 0) report(page, page + 4096);
+                        if ((bits->second[bit >> 6] >> (bit & 63) & 1) != 0 && !writing(page)) report(page, page + 4096);
                     }
                 }
                 cursor = stop;
@@ -716,16 +774,19 @@ public:
 
 private:
     void addHostWrites(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, std::size_t capacity) const {
-        if (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end)) return;
+        const bool plain = plainWriteOverlaps(address, end);
+        if (!plain && (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end))) return;
         std::vector<std::uintptr_t> merged;
         merged.reserve(*count);
         for (std::size_t index = 0; index < *count; ++index) merged.push_back(reinterpret_cast<std::uintptr_t>(pages[index]));
         const auto collected = merged.size();
-        for (const auto& [first, last] : ownedHostStores) {
+        const auto add = [&](std::uintptr_t first, std::uintptr_t last) {
             const auto from = std::max(first, address) & ~std::uintptr_t{4095};
             const auto to = std::min(last, end);
             for (auto page = from; page < to; page += 4096) merged.push_back(std::max(page, address));
-        }
+        };
+        for (const auto& [first, last] : ownedHostStores) add(first, last);
+        if (plain) forEachPlainWrite(add);
         if (merged.size() == collected) return;
         std::sort(merged.begin(), merged.end());
         merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
@@ -954,6 +1015,110 @@ private:
         bool pthread;
     };
 
+    static constexpr std::uintptr_t plainAddressLimit = std::uintptr_t{1} << 47;
+    static constexpr std::size_t plainLeafGranules = 0x4000;
+    static constexpr std::size_t plainLeaves = plainAddressLimit / PlainGranuleBytes / plainLeafGranules;
+
+    struct PlainWrite {
+        std::atomic<std::uintptr_t> first{0};
+        std::atomic<std::uintptr_t> end{0};
+    };
+
+    struct PlainSlot {
+        std::atomic<std::uint32_t> owner{0};
+        std::array<PlainWrite, PlainDepth> writes;
+    };
+
+    PlainSlot* plainSlot() {
+        struct Claim {
+            PlainSlot* slot = nullptr;
+            bool tried = false;
+            Claim() = default;
+            Claim(const Claim&) = delete;
+            Claim& operator=(const Claim&) = delete;
+            ~Claim() {
+                if (slot == nullptr) return;
+                for (auto& write : slot->writes) write.first.store(0, std::memory_order_release);
+                slot->owner.store(0, std::memory_order_release);
+            }
+        };
+        thread_local Claim claim;
+        if (claim.tried) return claim.slot;
+        claim.tried = true;
+        for (std::size_t index = 0; index < plainSlots.size(); ++index) {
+            std::uint32_t expected = 0;
+            if (!plainSlots[index].owner.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) continue;
+            auto high = plainHigh.load(std::memory_order_seq_cst);
+            while (high < index + 1 && !plainHigh.compare_exchange_weak(high, index + 1, std::memory_order_seq_cst)) {}
+            claim.slot = &plainSlots[index];
+            break;
+        }
+        return claim.slot;
+    }
+
+    template<class TVisit>
+    void forEachPlainWrite(TVisit&& visit) const {
+        const auto high = plainHigh.load(std::memory_order_seq_cst);
+        for (std::size_t index = 0; index < high; ++index) {
+            for (const auto& write : plainSlots[index].writes) {
+                const auto first = write.first.load(std::memory_order_seq_cst);
+                if (first == 0) continue;
+                visit(first, write.end.load(std::memory_order_acquire));
+            }
+        }
+    }
+
+    bool plainWriteOverlaps(std::uintptr_t first, std::uintptr_t end) const {
+        bool overlaps = false;
+        forEachPlainWrite([&](std::uintptr_t from, std::uintptr_t to) { overlaps = overlaps || (from < end && first < to); });
+        return overlaps;
+    }
+
+    bool interested(std::uintptr_t first, std::uintptr_t end) const {
+        const auto last = (end - 1) / PlainGranuleBytes;
+        for (auto granule = first / PlainGranuleBytes; granule <= last; ++granule) {
+            const auto* leaf = interestLeaves[granule / plainLeafGranules].load(std::memory_order_seq_cst);
+            if (leaf == nullptr) {
+                granule = (granule / plainLeafGranules + 1) * plainLeafGranules - 1;
+                continue;
+            }
+            if ((leaf[granule % plainLeafGranules / 64].load(std::memory_order_seq_cst) >> (granule % 64) & 1u) != 0) return true;
+        }
+        return false;
+    }
+
+    void markInterest(std::uintptr_t first, std::uintptr_t end) {
+        if (end <= first || first >= plainAddressLimit) return;
+        end = std::min(end, plainAddressLimit);
+        const auto last = (end - 1) / PlainGranuleBytes;
+        for (auto granule = first / PlainGranuleBytes; granule <= last; ++granule) {
+            auto& top = interestLeaves[granule / plainLeafGranules];
+            auto* leaf = top.load(std::memory_order_seq_cst);
+            if (leaf == nullptr) {
+                leaf = new std::atomic<std::uint64_t>[plainLeafGranules / 64]{};
+                top.store(leaf, std::memory_order_seq_cst);
+            }
+            leaf[granule % plainLeafGranules / 64].fetch_or(std::uint64_t{1} << (granule % 64), std::memory_order_seq_cst);
+        }
+    }
+
+    void settleInterest(std::uintptr_t first, std::uintptr_t end) {
+        if (end <= first || first >= plainAddressLimit) return;
+        end = std::min(end, plainAddressLimit);
+        const auto last = (end - 1) / PlainGranuleBytes;
+        for (auto granule = first / PlainGranuleBytes; granule <= last; ++granule) {
+            auto* leaf = interestLeaves[granule / plainLeafGranules].load(std::memory_order_relaxed);
+            if (leaf == nullptr) continue;
+            auto& word = leaf[granule % plainLeafGranules / 64];
+            const auto bit = std::uint64_t{1} << (granule % 64);
+            if ((word.load(std::memory_order_relaxed) & bit) == 0) continue;
+            const auto base = granule * PlainGranuleBytes;
+            const auto view = views.lower_bound(base);
+            if ((view != views.end() && view->first < base + PlainGranuleBytes) || ownedWords.contains(base)) continue;
+            word.fetch_and(~bit, std::memory_order_seq_cst);
+        }
+    }
+
     static bool ownedRange(std::uintptr_t address, std::size_t bytes, std::size_t count) {
         if (address == 0 || bytes == 0 || address >= (std::uintptr_t{1} << 47) || bytes > (std::uintptr_t{1} << 47) - address) return false;
         return count == ((address + bytes - 1) / ownedBlockBytes - address / ownedBlockBytes + 1);
@@ -983,7 +1148,7 @@ private:
 
     bool ownable(std::uintptr_t block, unsigned flags) {
         const auto end = block + ownedBlockBytes;
-        if (overlapsOwnedRange(ownedPins, block, end) || overlapsOwnedRange(ownedHostAccess, block, end)) return false;
+        if (overlapsOwnedRange(ownedPins, block, end) || overlapsOwnedRange(ownedHostAccess, block, end) || plainWriteOverlaps(block, end)) return false;
         for (auto cursor = block; cursor < end;) {
             const auto memory = query(cursor);
             if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE || (memory.Protect != PAGE_READWRITE && memory.Protect != PAGE_EXECUTE_READWRITE)) return false;
@@ -1971,6 +2136,9 @@ private:
     static inline std::atomic<std::uint64_t> queries{0};
 #endif
     Lock mutex;
+    std::array<PlainSlot, PlainThreads> plainSlots;
+    std::atomic<std::size_t> plainHigh{0};
+    std::array<std::atomic<std::atomic<std::uint64_t>*>, plainLeaves> interestLeaves{};
     HANDLE zeroSection = nullptr;
     AllocateFunction allocate = nullptr;
     MapFunction map = nullptr;
