@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordTape.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -701,6 +702,7 @@ public:
         reported = TickClock::now();
         std::fprintf(stderr, "[recode-loop] queue 0x%x: %s%s\n[recode-loop] queue 0x%x stages (10 s): %s\n", queue, Line().c_str(), stuckLine().c_str(), queue, stageLine().c_str());
         if (CommandEncoder::Enabled()) std::fprintf(stderr, "%s\n", CommandEncoder::Line().c_str());
+        if (queue == 0u && RecordTape::CensusActive()) std::fprintf(stderr, "%s\n", RecordTape::CensusLine().c_str());
     }
 
     void Step(Item item) {
@@ -1126,6 +1128,7 @@ private:
         openLabelBatch.reset();
         stage("releasing a flip");
         FrameTimeline::Note(FrameTimeline::Point::RecordFlip);
+        if (RecordTape::CensusActive()) RecordTape::NoteFrame();
         totals().flips.fetch_add(1, std::memory_order_relaxed);
         auto& shared = flipHandOver();
         const FlipKey key{item.operation.queue, item.operation.submission, item.operation.packetOffset};
@@ -1169,6 +1172,7 @@ private:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, false);
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
         std::string reason;
         stage("draw precheck");
@@ -1241,6 +1245,7 @@ private:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, true);
         const auto context = device.graphicsContext();
         std::string reason;
         if (!item.resolved->readHashes.empty()) {
