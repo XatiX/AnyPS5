@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -1670,6 +1671,7 @@ private:
                                     out.readHashes.push_back(entry.write || use >= out.imageBegin || entry.size > (1ull << 20u) ? 0u : HashGuestRange(entry.address, entry.size));
                                 }
                             }
+                            if (RecordPlans::Enabled()) out.lanePlan = found.plans[index];
                             attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
                             used = found.plans[index];
                             miss = Plans::Miss::None;

@@ -1135,6 +1135,7 @@ private:
         stage("releasing a flip");
         FrameTimeline::Note(FrameTimeline::Point::RecordFlip);
         if (RecordTape::CensusActive()) RecordTape::NoteFrame();
+        Record::NoteRecordFrame();
         totals().flips.fetch_add(1, std::memory_order_relaxed);
         auto& shared = flipHandOver();
         const FlipKey key{item.operation.queue, item.operation.submission, item.operation.packetOffset};

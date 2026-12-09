@@ -43,6 +43,7 @@ enum class Kind : std::uint32_t {
     StreamDemoted,
     ReadListMismatch,
     ReplayMismatch,
+    RecordReplayMismatch,
     Count,
 };
 

@@ -156,7 +156,7 @@ const char* stageDifference(const ResolvedStage& a, const ResolvedStage& b) {
 }
 
 bool Enabled() {
-    static const bool on = set(std::getenv("APS5_RECODE_REPLAY"));
+    static const bool on = set(std::getenv("APS5_RECODE_REPLAY")) || set(std::getenv("APS5_RECODE_RECORD_REPLAY"));
     return on;
 }
 

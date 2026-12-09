@@ -83,6 +83,15 @@ void RecordQueue::ForEachLeading(const std::function<bool(const Item&)>& visitor
     }
 }
 
+bool RecordQueue::TryForEachLeading(const std::function<bool(const Item&)>& visitor) const {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& item : items) {
+        if (!visitor(item)) break;
+    }
+    return true;
+}
+
 std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     std::unique_lock lock(mutex);
     if (items.empty() && !closed) {

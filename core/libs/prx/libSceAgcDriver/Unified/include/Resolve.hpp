@@ -67,6 +67,7 @@ struct ResolvedDraw {
     std::shared_ptr<const Graphics::State> state;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> decodeReads;
     mutable std::vector<std::uint64_t> readHashes;
+    std::shared_ptr<const void> lanePlan;
 };
 
 [[nodiscard]] std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes);

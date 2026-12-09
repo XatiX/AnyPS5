@@ -482,7 +482,8 @@ Mode CurrentMode() {
     static const Mode mode = [] {
         const char* value = std::getenv("APS5_RECODE_READ_LISTS");
         const char* replay = std::getenv("APS5_RECODE_REPLAY");
-        const bool replays = replay != nullptr && *replay != '\0' && std::strcmp(replay, "0") != 0;
+        const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
+        const bool replays = (replay != nullptr && *replay != '\0' && std::strcmp(replay, "0") != 0) || (recordReplay != nullptr && *recordReplay != '\0' && std::strcmp(recordReplay, "0") != 0);
         if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) return replays ? Mode::On : Mode::Off;
         if (std::strcmp(value, "verify") == 0) return Mode::Verify;
         return Mode::On;
