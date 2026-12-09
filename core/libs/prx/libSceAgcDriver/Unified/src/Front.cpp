@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include <algorithm>
@@ -30,7 +32,14 @@ struct Front::Lane {
 
     private:
         void deliver(const Operation& operation) {
-            if (front.consumer) front.consumer(operation, lane.state);
+            if (!front.consumer) return;
+            if (!lane.timesDecode) {
+                front.consumer(operation, lane.state);
+                return;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            front.consumer(operation, lane.state);
+            lane.consumerNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
         }
         Front& front;
         Lane& lane;
@@ -51,6 +60,8 @@ struct Front::Lane {
     std::uint64_t lagCount = 0;
     std::uint64_t lagBusyNanoseconds = 0;
     std::atomic<std::uint64_t> throttledShared{0};
+    bool timesDecode = StructKey::Enabled();
+    std::uint64_t consumerNanoseconds = 0;
     std::chrono::steady_clock::time_point lagReported = std::chrono::steady_clock::now();
 };
 
@@ -146,15 +157,24 @@ void Front::run(Lane& lane) {
         if (next->reset) lane.state.ResetQueueState();
         if (next->prepared && prepare) prepare(next->frameEnd);
         lane.state.Hold(next->submission);
+        const auto decodeStart = lane.timesDecode ? std::chrono::steady_clock::now() : start;
+        const auto decodedBefore = lane.state.Counts().operations;
         DecodeSubmission(*next->submission, lane.state, sink);
         Operation end{};
         end.kind = OpKind::SubmissionEnd;
         end.queue = next->submission->queue;
         end.submission = next->submission->serial;
         end.packetOffset = static_cast<std::uint32_t>(next->submission->commands.size());
+        lane.state.Stamp(end);
         sink.Emit(end);
         lane.state.Hold(nullptr);
-        const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        const auto finished = std::chrono::steady_clock::now();
+        if (lane.timesDecode) {
+            const auto decoding = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - decodeStart).count());
+            StageCosts::Note(StageCosts::Stage::Decode, decoding - std::min(decoding, lane.consumerNanoseconds), lane.state.Counts().operations - decodedBefore + 1u);
+            lane.consumerNanoseconds = 0;
+        }
+        const auto spent = std::chrono::duration_cast<std::chrono::nanoseconds>(finished - start).count();
         lane.decodeNanoseconds.fetch_add(static_cast<std::uint64_t>(spent), std::memory_order_relaxed);
         lane.lagBusyNanoseconds += static_cast<std::uint64_t>(spent);
         next->submission.reset();
