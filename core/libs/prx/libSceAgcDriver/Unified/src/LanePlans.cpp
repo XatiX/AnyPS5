@@ -4,6 +4,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -153,6 +156,140 @@ const char* stageDifference(const ResolvedStage& a, const ResolvedStage& b) {
     return nullptr;
 }
 
+constexpr std::size_t ColourSlots = 8;
+constexpr std::size_t CmaskBases = 8;
+constexpr std::size_t FmaskBases = 16;
+constexpr std::size_t DccBases = 24;
+constexpr std::size_t DepthRead = 32;
+constexpr std::size_t StencilRead = 33;
+constexpr std::size_t DepthWrite = 34;
+constexpr std::size_t StencilWrite = 35;
+constexpr std::size_t HtileBase = 36;
+constexpr std::uint32_t ColourStride = 0xf;
+constexpr std::uint64_t KeyedAddressBytes = std::uint64_t{1} << 16u;
+
+using Deltas = std::array<std::uint64_t, TargetBases>;
+
+struct BaseRegister {
+    std::size_t base = TargetBases;
+    bool high = false;
+};
+
+BaseRegister baseRegisterOf(std::uint32_t offset) {
+    switch (offset) {
+        case 0x005u: return {HtileBase, false};
+        case 0x012u: return {DepthRead, false};
+        case 0x013u: return {StencilRead, false};
+        case 0x014u: return {DepthWrite, false};
+        case 0x015u: return {StencilWrite, false};
+        case 0x01au: return {DepthRead, true};
+        case 0x01bu: return {StencilRead, true};
+        case 0x01cu: return {DepthWrite, true};
+        case 0x01du: return {StencilWrite, true};
+        case 0x01eu: return {HtileBase, true};
+        default: break;
+    }
+    if (offset >= 0x318u && offset < 0x318u + ColourSlots * ColourStride) {
+        const auto slot = static_cast<std::size_t>((offset - 0x318u) / ColourStride);
+        switch ((offset - 0x318u) % ColourStride) {
+            case 0x0u: return {slot, false};
+            case 0x7u: return {CmaskBases + slot, false};
+            case 0x9u: return {FmaskBases + slot, false};
+            case 0xdu: return {DccBases + slot, false};
+            default: return {};
+        }
+    }
+    if (offset >= 0x390u && offset < 0x390u + 4u * ColourSlots) return {static_cast<std::size_t>(offset - 0x390u), true};
+    return {};
+}
+
+std::uint64_t combined(std::span<const PatchWord> patch, const TargetBase& base) {
+    const std::uint64_t low = base.low < patch.size() ? patch[base.low].value : 0u;
+    const std::uint64_t high = base.high < patch.size() ? patch[base.high].value : 0u;
+    return ((high & 0xffu) << 40u) | (low << 8u);
+}
+
+bool shift(std::uint64_t& field, std::uint64_t delta) {
+    if (field == 0u || delta == 0u) return true;
+    field += delta;
+    return field != 0u;
+}
+
+bool relocate(Graphics::ColorTarget& target, const Deltas& deltas) {
+    if (target.slot >= ColourSlots) return false;
+    const auto slot = static_cast<std::size_t>(target.slot);
+    const auto colour = deltas[slot];
+    const auto dcc = deltas[DccBases + slot];
+    return shift(target.address, colour) && shift(target.surfaceAddress, colour) && shift(target.arrayAddress, colour) && shift(target.cmaskAddress, deltas[CmaskBases + slot]) && shift(target.fmaskAddress, deltas[FmaskBases + slot]) && shift(target.dccAddress, dcc) && shift(target.chainDccAddress, dcc);
+}
+
+bool relocate(Graphics::State& state, const Deltas& deltas) {
+    for (auto& target : state.colors) {
+        if (!relocate(target, deltas)) return false;
+    }
+    if (!relocate(state.color, deltas)) return false;
+    if (!state.depth) return true;
+    auto& depth = *state.depth;
+    return shift(depth.address, deltas[DepthRead]) && shift(depth.stencilAddress, deltas[StencilRead]) && shift(depth.htileAddress, deltas[HtileBase]);
+}
+
+bool reachable(const Graphics::State& state, const Deltas& deltas) {
+    const bool gcn = ShaderRecompiler::GcnGuestShaders();
+    for (const auto& target : state.colors) {
+        const auto slot = static_cast<std::size_t>(target.slot);
+        if (deltas[slot] != 0u && !GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(target.address)), target.bytes, true)) return false;
+        if (!gcn && target.samples == 1u && target.cmaskAddress != 0u && deltas[CmaskBases + slot] != 0u && !GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(target.cmaskAddress)), target.cmaskBytes, true)) return false;
+    }
+    return true;
+}
+
+bool overlaps(const GuestUse& left, const GuestUse& right) {
+    return left.size != 0u && right.size != 0u && left.address < right.address + right.size && right.address < left.address + left.size;
+}
+
+}
+
+bool IsTargetAddress(std::uint32_t contextOffset) {
+    return baseRegisterOf(contextOffset).base < TargetBases;
+}
+
+void LearnPatch(Plan& plan, std::span<const PatchWord> patch) {
+    plan.compared.clear();
+    plan.addresses.clear();
+    plan.bases = {};
+    const bool gcn = ShaderRecompiler::GcnGuestShaders();
+    for (std::size_t index = 0; index < patch.size(); ++index) {
+        const auto& word = patch[index];
+        const auto source = word.Source();
+        if (source != PatchSource::Context && source != PatchSource::UserConfig) continue;
+        const auto position = static_cast<std::uint32_t>(index);
+        const auto place = source == PatchSource::Context ? baseRegisterOf(word.Index()) : BaseRegister{};
+        if (place.base >= TargetBases) {
+            plan.compared.emplace_back(position, word);
+            continue;
+        }
+        auto& base = plan.bases[place.base];
+        (place.high ? base.high : base.low) = position;
+        const auto keyMask = !place.high ? AddressKeyBits : gcn && place.base < DepthRead ? ~0u : ~AddressKeyBits;
+        plan.addresses.push_back({position, keyMask, word});
+    }
+    for (auto& base : plan.bases) base.learned = combined(patch, base);
+}
+
+void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern) {
+    pattern.clear();
+    const auto& uses = draw.uses;
+    const auto begin = std::min(draw.targetBegin, uses.size());
+    const auto end = std::clamp(draw.targetEnd, begin, uses.size());
+    for (auto target = begin; target < end; ++target) {
+        for (std::size_t other = 0; other < uses.size(); ++other) {
+            if (other == target || (other >= begin && other < target) || !overlaps(uses[target], uses[other])) continue;
+            const auto region = other < begin ? 0u : other < end ? 1u : 2u;
+            const auto index = other < begin ? other : other < end ? other - begin : other - end;
+            const bool same = uses[target].address == uses[other].address && uses[target].size == uses[other].size;
+            pattern.push_back((static_cast<std::uint32_t>(target - begin) << 24u) | (region << 22u) | ((static_cast<std::uint32_t>(index) & 0xfffffu) << 2u) | (same ? 1u : 2u));
+        }
+    }
 }
 
 bool Enabled() {
@@ -286,7 +423,7 @@ std::size_t PlanBytes() {
 }
 
 std::size_t EstimateBytes(const Plan& plan) {
-    std::size_t bytes = sizeof(Plan) + plan.compared.size() * sizeof(std::pair<std::uint32_t, PatchWord>) + plan.targetUses.size() * sizeof(GuestUse) + plan.layout.bindings.size() * sizeof(Bindings::Binding) + (plan.layout.keys[0].size() + plan.layout.keys[1].size()) * sizeof(std::uint32_t);
+    std::size_t bytes = sizeof(Plan) + plan.compared.size() * sizeof(std::pair<std::uint32_t, PatchWord>) + plan.addresses.size() * sizeof(AddressWord) + plan.overlaps.size() * sizeof(std::uint32_t) + plan.targetUses.size() * sizeof(GuestUse) + plan.layout.bindings.size() * sizeof(Bindings::Binding) + (plan.layout.keys[0].size() + plan.layout.keys[1].size()) * sizeof(std::uint32_t);
     for (const auto& stage : plan.stages) {
         bytes += sizeof(PlanStage) + stage.slots.size() * sizeof(std::uint32_t) + stage.deferredImages.size() * sizeof(Heap::DeferredImage);
         bytes += stage.learn.owners.size() * sizeof(std::weak_ptr<const void>) + stage.learn.imageUses.size() * sizeof(Heap::ImageUse) + stage.learn.imageSpans.size() * sizeof(Heap::Span);
@@ -323,16 +460,44 @@ Miss Gate(const Operation& operation, std::size_t patchWords) {
     return Miss::None;
 }
 
-Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check) try {
+Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved) try {
     const auto fail = [&](Check failed) {
         check = failed;
         return Miss::Check;
     };
+    if (targetsMoved != nullptr) *targetsMoved = false;
     if (plan.refusal != nullptr || live.operation == nullptr || live.shader == nullptr || live.lookup == nullptr || live.bufferUses == nullptr) return Miss::Unplanned;
     const auto& operation = *live.operation;
     if (plan.patchCount != live.patch.size()) return fail(Check::Patch);
     for (const auto& [position, word] : plan.compared) {
         if (position >= live.patch.size() || !(live.patch[position] == word)) return fail(Check::Patch);
+    }
+    bool differs = false;
+    for (const auto& address : plan.addresses) {
+        if (address.position >= live.patch.size()) return fail(Check::Patch);
+        const auto& word = live.patch[address.position];
+        if (word.source != address.learned.source || ((word.value ^ address.learned.value) & address.keyMask) != 0u) return fail(Check::TargetBits);
+        differs = differs || word.value != address.learned.value;
+    }
+    Deltas deltas{};
+    bool moved = false;
+    if (differs) {
+        for (std::size_t index = 0; index < TargetBases; ++index) {
+            const auto& base = plan.bases[index];
+            if (base.low == NoWord && base.high == NoWord) continue;
+            const auto now = combined(live.patch, base);
+            if ((now < KeyedAddressBytes) != (base.learned < KeyedAddressBytes)) return fail(Check::TargetBits);
+            deltas[index] = now - base.learned;
+            moved = moved || deltas[index] != 0u;
+        }
+        const auto inPlace = [&](std::size_t read, std::size_t write) { return (combined(live.patch, plan.bases[read]) == combined(live.patch, plan.bases[write])) == (plan.bases[read].learned == plan.bases[write].learned); };
+        if (!inPlace(DepthRead, DepthWrite) || !inPlace(StencilRead, StencilWrite)) return fail(Check::TargetBits);
+    }
+    std::shared_ptr<Graphics::State> movedState;
+    if (moved && !plan.dispatch) {
+        if (plan.state == nullptr) return Miss::Unplanned;
+        movedState = std::make_shared<Graphics::State>(*plan.state);
+        if (!relocate(*movedState, deltas) || !reachable(*movedState, deltas)) return fail(Check::TargetMemory);
     }
     const auto stageCount = plan.stages.size();
     thread_local std::vector<std::vector<std::uint32_t>> userData;
@@ -415,9 +580,14 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check)
     }
     if (!plan.dispatch) {
         out.targetBegin = out.uses.size();
-        out.uses.insert(out.uses.end(), plan.targetUses.begin(), plan.targetUses.end());
+        if (movedState != nullptr) {
+            TargetUses(*movedState, out.uses);
+            out.state = std::move(movedState);
+        } else {
+            out.uses.insert(out.uses.end(), plan.targetUses.begin(), plan.targetUses.end());
+            out.state = plan.state;
+        }
         out.targetEnd = out.uses.size();
-        out.state = plan.state;
     }
     std::size_t imageCount = 0;
     out.stages.reserve(stageCount);
@@ -453,7 +623,13 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check)
     for (const auto& stage : plan.stages) {
         for (const auto& use : stage.learn.imageUses) out.uses.push_back({use.memory.address, use.memory.bytes, use.write});
     }
+    if (!plan.dispatch) {
+        thread_local std::vector<std::uint32_t> pattern;
+        OverlapPattern(out, pattern);
+        if (pattern != plan.overlaps) return Miss::TargetOverlap;
+    }
     out.layout = plan.layout;
+    if (targetsMoved != nullptr) *targetsMoved = moved && !plan.dispatch;
     return Miss::None;
 } catch (const std::exception&) {
     check = Check::Threw;
@@ -478,9 +654,14 @@ std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full) {
     if (replayed.layout.split != full.layout.split || replayed.layout.keys != full.layout.keys || replayed.layout.bindings.size() != full.layout.bindings.size()) return "binding layout";
     if ((replayed.state == nullptr) != (full.state == nullptr)) return "state presence";
     if (replayed.state != nullptr && replayed.state != full.state) {
-        if (replayed.state->colors != full.state->colors) return "colour targets";
-        if (replayed.state->depth != full.state->depth) return "depth target";
-        if (replayed.state->renderExtent.width != full.state->renderExtent.width || replayed.state->renderExtent.height != full.state->renderExtent.height) return "render extent";
+        const auto& left = *replayed.state;
+        const auto& right = *full.state;
+        if (left.colors != right.colors) return "colour targets";
+        if (left.hasColorTarget != right.hasColorTarget || (left.hasColorTarget && !(left.color == right.color))) return "first colour target";
+        if (left.depth != right.depth) return "depth target";
+        if (left.renderExtent.width != right.renderExtent.width || left.renderExtent.height != right.renderExtent.height || left.renderLayers != right.renderLayers) return "render extent";
+        if (left.samples != right.samples || left.depthTest != right.depthTest || left.depthWrite != right.depthWrite || left.stencilTest != right.stencilTest || left.blends.size() != right.blends.size()) return "target state";
+        if (left.scissor.offset.x != right.scissor.offset.x || left.scissor.offset.y != right.scissor.offset.y || left.scissor.extent.width != right.scissor.extent.width || left.scissor.extent.height != right.scissor.extent.height) return "scissor";
     }
     return {};
 }
@@ -530,10 +711,10 @@ std::string CensusText() {
     const auto checked = [&](Check value) { return static_cast<unsigned long long>(checks[static_cast<std::size_t>(value)]); };
     const auto counted = [&](Count value) { return static_cast<unsigned long long>(counts[static_cast<std::size_t>(value)]); };
     const auto hits = misses[static_cast<std::size_t>(Miss::None)];
-    char text[1024];
-    std::snprintf(text, sizeof(text), "; plans: %llu draws and dispatches, %llu replayed (%.1f %%); misses: no plan %llu, read list key changed %llu, image moved %llu, GPU-owned %llu, unreadable %llu, unsafe %llu, short user data %llu, allocations %llu, failed check %llu (patch %llu, program %llu, user data %llu, vertex %llu, partial threads %llu, images %llu, owners %llu, slots %llu, threw %llu), GPU-written %llu, poisoned %llu, verify frame %llu, unplanned %llu; sync %llu; learned %llu, refused %llu, evicted %llu, poisoned %llu, held %zu (%.1f MiB); verify compared %llu, mismatched %llu",
-        static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(hits), attempts == 0u ? 0.0 : 100.0 * static_cast<double>(hits) / static_cast<double>(attempts), at(Miss::NoPlan), at(Miss::KeyChanged), at(Miss::ImageMoved), at(Miss::GpuOwned), at(Miss::Unreadable), at(Miss::Unsafe), at(Miss::ShortUserData), at(Miss::Allocations), at(Miss::Check),
-        checked(Check::Patch), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::VerifyFrame), at(Miss::Unplanned), at(Miss::Sync),
+    char text[1536];
+    std::snprintf(text, sizeof(text), "; plans: %llu draws and dispatches, %llu replayed (%.1f %%, %llu with moved targets); misses: no plan %llu, read list key changed %llu, image moved %llu, GPU-owned %llu, unreadable %llu, unsafe %llu, short user data %llu, allocations %llu, failed check %llu (patch %llu, target bits %llu, target memory %llu, program %llu, user data %llu, vertex %llu, partial threads %llu, images %llu, owners %llu, slots %llu, threw %llu), target overlap %llu, GPU-written %llu, poisoned %llu, verify frame %llu, unplanned %llu; sync %llu; learned %llu, refused %llu, evicted %llu, poisoned %llu, held %zu (%.1f MiB); verify compared %llu, mismatched %llu",
+        static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(hits), attempts == 0u ? 0.0 : 100.0 * static_cast<double>(hits) / static_cast<double>(attempts), counted(Count::TargetsMoved), at(Miss::NoPlan), at(Miss::KeyChanged), at(Miss::ImageMoved), at(Miss::GpuOwned), at(Miss::Unreadable), at(Miss::Unsafe), at(Miss::ShortUserData), at(Miss::Allocations), at(Miss::Check),
+        checked(Check::Patch), checked(Check::TargetBits), checked(Check::TargetMemory), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::TargetOverlap), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::VerifyFrame), at(Miss::Unplanned), at(Miss::Sync),
         counted(Count::Learned), counted(Count::Refused), counted(Count::Evicted), counted(Count::Poisoned), PlanCount(), static_cast<double>(PlanBytes()) / 1048576.0, counted(Count::VerifyCompared), counted(Count::VerifyMismatches));
     std::string line = text;
     std::vector<std::pair<std::uint64_t, std::string>> reasons;

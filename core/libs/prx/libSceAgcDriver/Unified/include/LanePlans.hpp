@@ -38,6 +38,7 @@ enum class Miss : std::uint8_t {
     Sync,
     VerifyFrame,
     Unplanned,
+    TargetOverlap,
     Count,
 };
 
@@ -51,6 +52,8 @@ enum class Check : std::uint8_t {
     Owners,
     Slots,
     Threw,
+    TargetBits,
+    TargetMemory,
     Count,
 };
 
@@ -61,6 +64,7 @@ enum class Count : std::uint8_t {
     Poisoned,
     VerifyCompared,
     VerifyMismatches,
+    TargetsMoved,
     Count,
 };
 
@@ -70,6 +74,9 @@ inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
 inline constexpr std::size_t PlanCap = 32768;
 inline constexpr std::size_t ByteCap = std::size_t{256} << 20u;
+inline constexpr std::uint32_t NoWord = ~0u;
+inline constexpr std::size_t TargetBases = 37;
+inline constexpr std::uint32_t AddressKeyBits = 0xffu;
 
 [[nodiscard]] bool Enabled();
 [[nodiscard]] std::uint32_t VerifyEvery();
@@ -108,6 +115,18 @@ struct PlanStage {
     StageLearn learn;
 };
 
+struct AddressWord {
+    std::uint32_t position = 0;
+    std::uint32_t keyMask = 0;
+    PatchWord learned;
+};
+
+struct TargetBase {
+    std::uint32_t low = NoWord;
+    std::uint32_t high = NoWord;
+    std::uint64_t learned = 0;
+};
+
 struct Plan {
     std::uint64_t key = 0;
     bool dispatch = false;
@@ -115,6 +134,9 @@ struct Plan {
     std::uint64_t until = 0;
     std::vector<PlanStage> stages;
     std::vector<std::pair<std::uint32_t, PatchWord>> compared;
+    std::vector<AddressWord> addresses;
+    std::array<TargetBase, TargetBases> bases{};
+    std::vector<std::uint32_t> overlaps;
     std::uint32_t patchCount = 0;
     std::vector<GuestUse> targetUses;
     Bindings::Layout layout;
@@ -158,8 +180,11 @@ struct Live {
     Heap::Stamps now{};
 };
 
+[[nodiscard]] bool IsTargetAddress(std::uint32_t contextOffset);
+void LearnPatch(Plan& plan, std::span<const PatchWord> patch);
+void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern);
 [[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords);
-[[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check);
+[[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved = nullptr);
 [[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
 [[nodiscard]] std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full);
 

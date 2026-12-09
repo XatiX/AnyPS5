@@ -1663,8 +1663,10 @@ private:
                     for (std::size_t index = 0; index < found.count; ++index) {
                         ResolvedDraw out;
                         auto failed = Plans::Check::Count;
-                        const auto result = Plans::Replay(*found.plans[index], live, out, failed);
+                        bool moved = false;
+                        const auto result = Plans::Replay(*found.plans[index], live, out, failed, &moved);
                         if (result == Plans::Miss::None) {
+                            if (moved) Plans::Note(Plans::Count::TargetsMoved);
                             if (dispatch && !out.stages.empty() && ChecksReads(out.stages.front().program.codeAddress)) {
                                 for (std::size_t use = 0; use < out.uses.size(); ++use) {
                                     const auto& entry = out.uses[use];
@@ -1786,10 +1788,7 @@ private:
         plan->key = key;
         plan->dispatch = job.dispatch;
         plan->patchCount = static_cast<std::uint32_t>(job.patch.size());
-        for (std::size_t index = 0; index < job.patch.size(); ++index) {
-            const auto source = job.patch[index].Source();
-            if (source == PatchSource::Context || source == PatchSource::UserConfig) plan->compared.emplace_back(static_cast<std::uint32_t>(index), job.patch[index]);
-        }
+        Plans::LearnPatch(*plan, job.patch);
         std::vector<Plans::StageSource> sources;
         if (job.dispatch) {
             if (draw.stages.size() != 1u || job.programs.computeSnapshot == nullptr || !job.programs.compute.has_value()) return refuse("dispatch without its program");
@@ -1831,6 +1830,7 @@ private:
             if (draw.state == nullptr) return refuse("no state");
             plan->targetUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetBegin), draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetEnd));
             plan->state = draw.state;
+            Plans::OverlapPattern(draw, plan->overlaps);
         }
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
             const auto& resolved = draw.stages[index];
