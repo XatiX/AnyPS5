@@ -28,6 +28,14 @@ std::atomic<std::uint64_t> faultProtectNanoseconds{0};
 
 std::atomic<std::uint64_t> lockFreeWrites{0};
 
+std::array<std::atomic<std::uint64_t>, 8> consumeStageNanoseconds{};
+std::atomic<std::uint64_t> consumeHashes{0};
+std::atomic<std::uint64_t> unlockedHashNanoseconds{0};
+
+std::uint64_t consumeClock() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 struct DeclinedFault {
     std::atomic<std::uint64_t> address{0};
     std::atomic<const char*> reason{nullptr};
@@ -124,7 +132,7 @@ void MemoryCore::Uninstall() {
 }
 
 void MemoryCore::Register(std::uint64_t address, std::uint64_t size) {
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     protector.Apply(pages.Register(address, size));
 }
 
@@ -140,12 +148,12 @@ void MemoryCore::Reserve(std::uint64_t address, std::uint64_t size) {
 
 void MemoryCore::MakeResident(std::uint64_t address, std::uint64_t size) {
     if (checksResidentFirst() && !pages.HasReserved(address, size)) return;
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     protector.Apply(pages.MakeResident(address, size));
 }
 
 void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.Unregister(address, size));
 }
@@ -230,45 +238,76 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
     return false;
 }
 
+std::string MemoryCore::ConsumeReport() {
+    std::array<double, 8> stages{};
+    for (std::size_t index = 0; index < stages.size(); ++index) stages[index] = static_cast<double>(consumeStageNanoseconds[index].exchange(0, std::memory_order_relaxed)) / 1e6;
+    char text[384];
+    std::snprintf(text, sizeof(text), "hashing before the lock %.1f ms, lock wait %.1f ms,table walk %.1f ms (of it hashing %.1f ms over %llu pages), protect %.1f ms, rearmed checks %.1f ms, unchanged rehash %.1f ms, notes %.1f ms, narrowing %.1f ms", static_cast<double>(unlockedHashNanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6, stages[0], stages[1], stages[7], static_cast<unsigned long long>(consumeHashes.exchange(0, std::memory_order_relaxed)), stages[2], stages[3], stages[4], stages[5], stages[6]);
+    return text;
+}
+
 std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
-    static const bool unlockedHash = std::getenv("APS5_RECODE_UNLOCKED_HASH") != nullptr;
+    static const bool unlockedHash = std::getenv("APS5_RECODE_LOCKED_HASH") == nullptr;
     std::unique_lock hashLock(hashMutex);
     std::unordered_map<std::uint64_t, bool> hashed;
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
     if (hashBusy && unlockedHash && pages.BusyHashDue()) {
+        const auto started = consumeClock();
         for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false, okBegin, okEnd));
+        unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
     }
-    std::unique_lock lock(mutex);
+    const auto lockStarted = consumeClock();
+    MemoryCoreTimedMutex timedMutex(mutex);
+    std::unique_lock lock(timedMutex);
+    auto stageStarted = consumeClock();
+    consumeStageNanoseconds[0].fetch_add(stageStarted - lockStarted, std::memory_order_relaxed);
+    const auto stage = [&](std::size_t index) {
+        const auto now = consumeClock();
+        consumeStageNanoseconds[index].fetch_add(now - stageStarted, std::memory_order_relaxed);
+        stageStarted = now;
+    };
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
     const PageTable::WriteCheck written = [this, &hashed, &unchanged, &okBegin, &okEnd](std::uint64_t page, bool proven) {
         bool changed = false;
-        if (const auto found = hashed.find(page); !proven && found != hashed.end()) changed = found->second;
-        else changed = rehash(page, proven, okBegin, okEnd);
+        if (const auto found = hashed.find(page); !proven && found != hashed.end()) {
+            changed = found->second;
+        } else {
+            const auto started = consumeClock();
+            changed = rehash(page, proven, okBegin, okEnd);
+            consumeStageNanoseconds[7].fetch_add(consumeClock() - started, std::memory_order_relaxed);
+            consumeHashes.fetch_add(1, std::memory_order_relaxed);
+        }
         if (!changed) unchanged.push_back(page);
         return changed;
     };
     auto ranges = hashBusy ? pages.ConsumeDirty(changes, written) : pages.ConsumeDirty(changes);
+    stage(1);
     protector.Apply(changes);
     reopenRacedDirty(changes);
+    stage(2);
     okBegin = okEnd = 0;
     for (const auto& [page, hash] : pages.TakeRearmedUnproven()) {
         if (pages.StateOf(page * PageBytes) != PageState::CpuClean || PageHash(page) == hash) continue;
         ranges.push_back({page * PageBytes, PageBytes});
         rearmedChanged.fetch_add(1, std::memory_order_relaxed);
     }
+    stage(3);
     for (const auto page : unchanged) {
         if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !rehash(page, false, okBegin, okEnd)) continue;
         ranges.push_back({page * PageBytes, PageBytes});
         rearmedChanged.fetch_add(1, std::memory_order_relaxed);
     }
+    stage(4);
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
         Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
     }
+    stage(5);
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
+    stage(6);
     lock.unlock();
     hashLock.unlock();
     storeHashes(changes);
@@ -296,7 +335,7 @@ void MemoryCore::reopenRacedDirty(std::span<const ProtectionChange> changes) {
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     std::vector<ProtectionChange> changes;
     auto ranges = pages.ConsumeDirty(changes);
     protector.Apply(changes);
@@ -312,7 +351,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         return {};
     }
     std::unique_lock hashLock(hashMutex);
-    std::unique_lock lock(mutex);
+    MemoryCoreTimedMutex timedMutex(mutex);
+    std::unique_lock lock(timedMutex);
     auto& changes = consumeChangesScratch;
     changes.clear();
     std::uint64_t okBegin = 0;
@@ -454,7 +494,7 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges)
 
 void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     for (std::uint64_t page = address & ~(PageBytes - 1u); page < address + size; page += PageBytes) sharedPages.insert(page);
 }
 
@@ -466,7 +506,7 @@ void MemoryCore::keepSharedPreImage(std::uint64_t page) {
 }
 
 void MemoryCore::MarkGpuOwned(std::uint64_t address, std::uint64_t size) {
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.MarkGpuOwned(address, size));
 }
@@ -498,7 +538,8 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
         lockFreeWrites.fetch_add(1, std::memory_order_relaxed);
         return !held || declined(address, write, PageState::CpuClean, "opened without the lock, but a mapped view holds the page read-only");
     }
-    std::unique_lock lock(mutex);
+    MemoryCoreTimedMutex timedMutex(mutex);
+    std::unique_lock lock(timedMutex);
     faultLockNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);
     const auto state = pages.StateOf(address);
     if (state == PageState::Untracked || state == PageState::Reserved) {
@@ -547,7 +588,7 @@ void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     consumeEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     std::vector<ProtectionChange> changes;
     const auto end = address + size;
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
@@ -570,7 +611,7 @@ void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
 
 bool MemoryCore::OpenCleanForImport(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return false;
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     std::vector<ProtectionChange> changes;
     const auto end = address + size;
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
@@ -598,7 +639,7 @@ void MemoryCore::LandGpuWrite(std::uint64_t address, std::span<const std::byte> 
         landedBytes.fetch_add(bytes.size(), std::memory_order_relaxed);
         return;
     }
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     std::vector<ProtectionChange> open;
     std::vector<ProtectionChange> close;
     const auto end = address + bytes.size();
@@ -639,7 +680,7 @@ void MemoryCore::CollectWrites(std::uint64_t address, std::uint64_t size, PageTa
 
 void MemoryCore::NoteDriverWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     if (written.Any(address, size)) {
         written.Discard(address, size);
         for (auto page = address & ~(PageBytes - 1); page < address + size; page += PageBytes) {

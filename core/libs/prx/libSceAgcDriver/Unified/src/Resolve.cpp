@@ -743,6 +743,11 @@ void copyBuildState(QueueState& into, const QueueState& live) {
     into.splitPrepare = live.splitPrepare;
 }
 
+bool tracesLaneWaits() {
+    static const bool on = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
+    return on;
+}
+
 bool poolsDispatches() {
     static const bool on = std::getenv("APS5_RECODE_NO_POOL_DISPATCHES") == nullptr;
     return on;
@@ -955,6 +960,14 @@ struct BuiltDrawJob {
     std::string reason;
     bool built = false;
     std::uint64_t buildNanoseconds = 0;
+    std::int64_t submittedAt = 0;
+    std::atomic<std::int64_t> startedAt{0};
+    std::uint64_t laneWaitQueued = 0;
+    std::uint64_t laneWaitBuilding = 0;
+    std::uint64_t parkedNanoseconds = 0;
+    ShaderMemory::ThreadCosts memoryCosts;
+    std::uint64_t readBackNanoseconds = 0;
+    MemoryCore::FlushCosts flushCosts;
     std::atomic<bool> done{false};
     std::mutex doneMutex;
     std::condition_variable doneCv;
@@ -964,6 +977,7 @@ class ProgramBuilderPool {
 public:
 
     void Submit(std::shared_ptr<BuiltDrawJob> job, const std::function<void(std::uint32_t)>& onDone) {
+        job->submittedAt = watchNow();
         std::lock_guard lock(mutex);
         if (!started) {
             committed = onDone;
@@ -988,6 +1002,11 @@ private:
                 queue.pop_front();
             }
             const auto startedAt = std::chrono::steady_clock::now();
+            job->startedAt.store(watchNow(), std::memory_order_relaxed);
+            const auto parkedBefore = MemoryCore::ThreadParkedNanoseconds();
+            const auto costsBefore = ShaderMemory::ThreadCostsOf();
+            const auto readBackBefore = MemoryCore::ThreadReadBackNanoseconds();
+            const auto flushBefore = MemoryCore::ThreadFlushCosts();
             resolvingQueue = job->operation.queue;
             try {
                 ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
@@ -1003,6 +1022,12 @@ private:
                 job->reason = error.what();
             }
             resolvingQueue = ~0u;
+            job->parkedNanoseconds = MemoryCore::ThreadParkedNanoseconds() - parkedBefore;
+            const auto& costsAfter = ShaderMemory::ThreadCostsOf();
+            job->readBackNanoseconds = MemoryCore::ThreadReadBackNanoseconds() - readBackBefore;
+            const auto& flushAfter = MemoryCore::ThreadFlushCosts();
+            job->flushCosts = {flushAfter.lockWait - flushBefore.lockWait, flushAfter.staged - flushBefore.staged, flushAfter.protect - flushBefore.protect};
+            job->memoryCosts = {costsAfter.slowReads - costsBefore.slowReads, costsAfter.slowNanoseconds - costsBefore.slowNanoseconds, costsAfter.prepareNanoseconds - costsBefore.prepareNanoseconds, costsAfter.pages - costsBefore.pages, costsAfter.spanNanoseconds - costsBefore.spanNanoseconds, costsAfter.guardNanoseconds - costsBefore.guardNanoseconds, costsAfter.flushNanoseconds - costsBefore.flushNanoseconds, costsAfter.mirrorNanoseconds - costsBefore.mirrorNanoseconds};
             job->buildNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startedAt).count());
             {
                 std::lock_guard doneLock(job->doneMutex);
@@ -1614,6 +1639,79 @@ private:
         return job;
     }
 
+    struct LaneWaitTally {
+        std::uint64_t jobs = 0;
+        std::uint64_t waited = 0;
+        std::uint64_t queued = 0;
+        std::uint64_t build = 0;
+        std::uint64_t delay = 0;
+        std::uint64_t parked = 0;
+        std::uint64_t slow = 0;
+        std::array<std::uint64_t, PhaseCount> phases{};
+        ShaderMemory::ThreadCosts memory;
+        std::uint64_t readBack = 0;
+        MemoryCore::FlushCosts flush;
+    };
+
+    void noteLaneWait(const BuiltDrawJob& job, std::uint64_t codeAddress) {
+        std::lock_guard lock(laneWaitMutex);
+        auto& all = laneWaitTotals;
+        all.jobs++;
+        all.build += job.buildNanoseconds;
+        all.parked += job.parkedNanoseconds;
+        if (job.buildNanoseconds >= 200'000u) all.slow++;
+        const auto started = job.startedAt.load(std::memory_order_relaxed);
+        if (started > job.submittedAt) all.delay += static_cast<std::uint64_t>(started - job.submittedAt);
+        const auto waited = job.laneWaitQueued + job.laneWaitBuilding;
+        if (waited != 0u) {
+            auto& entry = laneWaits[Downgrades::ProgramHash(codeAddress)];
+            entry.jobs++;
+            entry.waited += waited;
+            entry.queued += job.laneWaitQueued;
+            entry.build += job.buildNanoseconds;
+            entry.parked += job.parkedNanoseconds;
+            for (std::size_t phase = 0; phase < PhaseCount; ++phase) entry.phases[phase] += job.programs.nanoseconds[phase];
+            entry.memory.slowReads += job.memoryCosts.slowReads;
+            entry.memory.slowNanoseconds += job.memoryCosts.slowNanoseconds;
+            entry.memory.prepareNanoseconds += job.memoryCosts.prepareNanoseconds;
+            entry.memory.pages += job.memoryCosts.pages;
+            entry.memory.spanNanoseconds += job.memoryCosts.spanNanoseconds;
+            entry.memory.guardNanoseconds += job.memoryCosts.guardNanoseconds;
+            entry.memory.flushNanoseconds += job.memoryCosts.flushNanoseconds;
+            entry.memory.mirrorNanoseconds += job.memoryCosts.mirrorNanoseconds;
+            entry.readBack += job.readBackNanoseconds;
+            entry.flush.lockWait += job.flushCosts.lockWait;
+            entry.flush.staged += job.flushCosts.staged;
+            entry.flush.protect += job.flushCosts.protect;
+            all.waited += waited;
+            all.queued += job.laneWaitQueued;
+        }
+        const auto now = watchNow();
+        if (laneWaitReported == 0) laneWaitReported = now;
+        if (now - laneWaitReported < 10'000'000'000ll) return;
+        laneWaitReported = now;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> order;
+        for (const auto& [hash, entry] : laneWaits) order.emplace_back(entry.waited, hash);
+        std::sort(order.begin(), order.end(), std::greater<>());
+        std::string line;
+        for (std::size_t index = 0; index < order.size() && index < 12u; ++index) {
+            const auto& entry = laneWaits[order[index].second];
+            const auto each = [&](std::uint64_t value) { return entry.jobs != 0u ? value / 1e3 / static_cast<double>(entry.jobs) : 0.0; };
+            const auto count = [&](std::uint64_t value) { return entry.jobs != 0u ? static_cast<double>(value) / static_cast<double>(entry.jobs) : 0.0; };
+            char text[640];
+            std::snprintf(text, sizeof(text), "; %016llx %llu jobs waited %.1f ms (queued %.1f), build %.0f us each (parked %.0f; decode %.0f, prepare %.0f, capture %.0f, materialize %.0f, variant %.0f; slow reads %.1f taking %.0f, pages %.1f prepared in %.0f: span %.0f, guard %.0f, flush %.0f, mirror %.0f; read back %.0f, lock wait %.0f, staged %.0f, protect %.0f)",static_cast<unsigned long long>(order[index].second), static_cast<unsigned long long>(entry.jobs), entry.waited / 1e6, entry.queued / 1e6, each(entry.build), each(entry.parked), each(entry.phases[PhaseDecode]), each(entry.phases[PhasePrepare]), each(entry.phases[PhaseCapture]), each(entry.phases[PhaseMaterialize]), each(entry.phases[PhaseVariant]), count(entry.memory.slowReads), each(entry.memory.slowNanoseconds), count(entry.memory.pages), each(entry.memory.prepareNanoseconds), each(entry.memory.spanNanoseconds), each(entry.memory.guardNanoseconds), each(entry.memory.flushNanoseconds), each(entry.memory.mirrorNanoseconds), each(entry.readBack), each(entry.flush.lockWait), each(entry.flush.staged), each(entry.flush.protect));
+            line += text;
+        }
+        std::fprintf(stderr, "[recode-lane-waits] 10 s: %llu jobs (%llu of them built in 200 us or more, %.1f ms parked in all), build %.0f us and start delay %.0f us each; lane waited %.1f ms on %zu programs (%.1f ms on jobs not yet started)%s\n", static_cast<unsigned long long>(all.jobs), static_cast<unsigned long long>(all.slow), all.parked / 1e6, all.jobs != 0u ? all.build / 1e3 / static_cast<double>(all.jobs) : 0.0, all.jobs != 0u ? all.delay / 1e3 / static_cast<double>(all.jobs) : 0.0, all.waited / 1e6, laneWaits.size(), all.queued / 1e6, line.c_str());
+        laneWaits.clear();
+        laneWaitTotals = {};
+    }
+
+    std::mutex laneWaitMutex;
+    std::unordered_map<std::uint64_t, LaneWaitTally> laneWaits;
+    LaneWaitTally laneWaitTotals;
+    std::int64_t laneWaitReported = 0;
+
     void commitJob(std::uint32_t queue, BuiltDrawJob& job) {
         if (job.passthrough) {
             Loop::QueueFor(queue).Push(std::move(job.item));
@@ -1633,6 +1731,7 @@ private:
             bound = context.get();
         }
         noteWriters(job.operation, draw.get());
+        if (tracesLaneWaits()) noteLaneWait(job, draw != nullptr && !draw->stages.empty() ? draw->stages.back().program.codeAddress : 0u);
         if (job.dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
         job.item.resolved = std::move(draw);
         Loop::QueueFor(queue).Push(std::move(job.item));
@@ -1674,10 +1773,23 @@ private:
             }
             if (waitFor == nullptr || onlyReady) return;
             const auto wallStarted = std::chrono::steady_clock::now();
+            const bool queued = tracesLaneWaits() && waitFor->startedAt.load(std::memory_order_relaxed) == 0;
             {
                 const LaneStage watched(queue, why != nullptr ? why : waitFor->dispatch ? "awaiting a pooled dispatch build" : "awaiting a pooled draw build");
                 std::unique_lock doneLock(waitFor->doneMutex);
                 waitFor->doneCv.wait(doneLock, [&] { return waitFor->done.load(std::memory_order_acquire); });
+            }
+            if (tracesLaneWaits()) {
+                const auto waited = elapsed(wallStarted);
+                if (queued) {
+                    const auto started = waitFor->startedAt.load(std::memory_order_relaxed);
+                    const auto now = watchNow();
+                    const auto building = started > 0 && now > started ? static_cast<std::uint64_t>(now - started) : 0u;
+                    waitFor->laneWaitBuilding += std::min(building, waited);
+                    waitFor->laneWaitQueued += waited - std::min(building, waited);
+                } else {
+                    waitFor->laneWaitBuilding += waited;
+                }
             }
             StageCosts::Note(StageCosts::Stage::Resolve, elapsed(wallStarted), 0u);
         }

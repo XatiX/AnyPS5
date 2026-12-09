@@ -432,18 +432,40 @@ ShaderMemory::Page& ShaderMemory::page(std::uint64_t base) {
     return page;
 }
 
+bool ShaderMemory::TimesThreadCosts() {
+    static const bool on = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
+    return on;
+}
+
 void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
+    struct PrepareTimer {
+        bool on;
+        std::chrono::steady_clock::time_point started;
+        ~PrepareTimer() {
+            if (!on) return;
+            auto& costs = ThreadCostsOf();
+            costs.pages++;
+            costs.prepareNanoseconds += NanosecondsSince(started);
+        }
+    } prepareTimer{TimesThreadCosts(), TimesThreadCosts() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     // A page is either mapped whole or read word by word where the guest mapped less than a page,
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
-        if (WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None) {
+        const auto spanStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool spanPending = WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None;
+        if (prepareTimer.on) ThreadCostsOf().spanNanoseconds += NanosecondsSince(spanStarted);
+        if (spanPending) {
             page.wordwise = true;
             ++CaptureTotals().pagesWordwise;
             return;
         }
         const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto guardStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         GuestMemory::GuardRead(base, PageBytes);
+        const auto flushStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (prepareTimer.on) ThreadCostsOf().guardNanoseconds += NanosecondsSince(guardStarted);
         GuestMemory::FlushGpuWrites(base, PageBytes);
+        if (prepareTimer.on) ThreadCostsOf().flushNanoseconds += NanosecondsSince(flushStarted);
         if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
         page.lazy = true;
     }
@@ -481,6 +503,16 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             return true;
         }
     }
+    struct SlowTimer {
+        bool on;
+        std::chrono::steady_clock::time_point started;
+        ~SlowTimer() {
+            if (!on) return;
+            auto& costs = ThreadCostsOf();
+            costs.slowReads++;
+            costs.slowNanoseconds += NanosecondsSince(started);
+        }
+    } slowTimer{TimesThreadCosts(), TimesThreadCosts() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     if (!self.initial.empty() && address + sizeof(*value) > self.initial.begin()->first && address < InitialEnd(self.initial)) {
         const auto next = std::upper_bound(self.initial.begin(), self.initial.end(), address, [](std::uint64_t value, const auto& entry) { return value < entry.first; });
         if (next != self.initial.begin()) {

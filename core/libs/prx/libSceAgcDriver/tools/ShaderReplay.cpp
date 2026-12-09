@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <exception>
@@ -251,7 +252,10 @@ bool Replay(const std::filesystem::path& path) {
                 ShaderRecompiler::RequestMemoryView memory(request.request.context.memory);
                 const auto runtime = memory.MakeRuntime(request.request.context.userData, request.request.shader.codeAddress);
                 phase = "capture";
+                const auto timed = std::chrono::steady_clock::now();
+                for (int repeat = 0; repeat < 49; ++repeat) static_cast<void>(invocation->Capture(runtime));
                 const auto capture = invocation->Capture(runtime);
+                std::printf("  capture %.1f us each\n", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - timed).count() / 50.0);
                 if (capture->plan != nullptr) {
                     const auto& plan = *capture->plan;
                     for (std::size_t index = 0; index < plan.info.knownBuffers.size(); ++index) {

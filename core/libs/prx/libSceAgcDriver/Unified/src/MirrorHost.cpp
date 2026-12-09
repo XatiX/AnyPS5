@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -196,6 +199,64 @@ Host& host() {
     return shared;
 }
 
+bool writesBack() {
+    static const bool on = std::getenv("APS5_RECODE_NO_WRITE_BACK") == nullptr;
+    return on;
+}
+
+std::shared_ptr<Graphics::Buffer>& writeBackStaging() {
+    static auto& staging = *new std::shared_ptr<Graphics::Buffer>();
+    return staging;
+}
+
+void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& context, VkCommandBuffer commands, std::uint64_t serial) {
+    if (&recorder != Graphics::Recorder::Active()) return;
+    auto& core = MemoryCore::Get();
+    auto& staging = writeBackStaging();
+    if (staging == nullptr) {
+        const auto bytes = static_cast<std::size_t>(MemoryCore::WriteBackSlots) * PageBytes;
+        try {
+            staging = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            core.SetWriteBackStaging(staging->Bytes().data(), {});
+        } catch (const std::exception&) {
+            staging = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            core.SetWriteBackStaging(staging->Bytes().data(), [held = staging] { held->Invalidate(); });
+        }
+    }
+    auto copies = core.TakeWriteBacks(serial);
+    if (copies.empty()) return;
+    std::vector<std::pair<std::uint64_t, VkBufferCopy>> regions;
+    regions.reserve(copies.size());
+    for (const auto& copy : copies) {
+        const auto span = ResidencyService::Get().MirrorSpan(copy.page, PageBytes);
+        if (!span || span->handle == 0u || span->bytes < PageBytes) {
+            core.DropWriteBack(copy.page, serial);
+            continue;
+        }
+        regions.push_back({span->handle, VkBufferCopy{span->offset, static_cast<VkDeviceSize>(copy.slot) * PageBytes, PageBytes}});
+    }
+    if (regions.empty()) return;
+    std::ranges::sort(regions, {}, &std::pair<std::uint64_t, VkBufferCopy>::first);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    const auto copyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    std::vector<VkBufferCopy> group;
+    for (std::size_t first = 0; first < regions.size();) {
+        auto last = first;
+        group.clear();
+        while (last < regions.size() && regions[last].first == regions[first].first) group.push_back(regions[last++].second);
+        copyBuffer(commands, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(regions[first].first)), staging->Handle(), static_cast<std::uint32_t>(group.size()), group.data());
+        first = last;
+    }
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    static auto lastReport = std::chrono::steady_clock::now();
+    if (const auto now = std::chrono::steady_clock::now(); now - lastReport >= std::chrono::seconds(10)) {
+        lastReport = now;
+        const auto tally = core.WriteBackCounts();
+        std::fprintf(stderr, "[recode-write-back] %llu pages copied at batch ends, %llu landed from them; missed: %llu not kept, %llu not copied, %llu not complete, %llu written since; %llu of %u slots in use\n", static_cast<unsigned long long>(tally.copied), static_cast<unsigned long long>(tally.landed), static_cast<unsigned long long>(tally.missed[0]), static_cast<unsigned long long>(tally.missed[1]), static_cast<unsigned long long>(tally.missed[2]), static_cast<unsigned long long>(tally.missed[3]), static_cast<unsigned long long>(tally.slotsUsed), MemoryCore::WriteBackSlots);
+        if (const auto holds = MemoryCoreHold::Report(); !holds.empty()) std::fprintf(stderr, "[recode-core-holds] 10 s%s\n[recode-consume-stages] 10 s: %s\n", holds.c_str(), MemoryCore::ConsumeReport().c_str());
+    }
+}
+
 }
 
 std::uint64_t SkippedUploadBytes() {
@@ -293,7 +354,13 @@ void Attach(const std::shared_ptr<VulkanDevice>& device) {
     MemoryCore::Get().SetHost(&host());
     ResidencyService::Get().SetBatchedBinds(std::getenv("APS5_RECODE_SYNC_BINDS") == nullptr);
     ResidencyService::Get().SetKeep([](std::uint64_t address, std::uint64_t size) { return MemoryCore::Get().Written().Any(address, size); });
-    GuestMemory::SetMirrorFlushHook([](std::uint64_t address, std::size_t bytes) { MemoryCore::Get().FlushGpuWrites(address, bytes); });
+    GuestMemory::SetMirrorFlushHook([](std::uint64_t address, std::size_t bytes) {
+        if (!ShaderMemory::TimesThreadCosts()) return MemoryCore::Get().FlushGpuWrites(address, bytes);
+        const auto started = std::chrono::steady_clock::now();
+        MemoryCore::Get().FlushGpuWrites(address, bytes);
+        ShaderMemory::ThreadCostsOf().mirrorNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+    });
+    if (writesBack()) Graphics::Recorder::SetBatchEndHook(&writeBackBatch);
 }
 
 }

@@ -4,15 +4,19 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
+#include <array>
 #include <atomic>
 #include <utility>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <source_location>
 #include <span>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -77,6 +81,33 @@ struct GpuWriteMark {
     std::uint64_t sequence = 0;
 };
 
+class MemoryCoreHold {
+public:
+    explicit MemoryCoreHold(std::mutex& held, std::source_location site = std::source_location::current());
+    ~MemoryCoreHold();
+    MemoryCoreHold(const MemoryCoreHold&) = delete;
+    MemoryCoreHold& operator=(const MemoryCoreHold&) = delete;
+    static std::string Report();
+
+private:
+    std::mutex& mutex;
+    std::uint32_t line;
+    std::int64_t started = 0;
+};
+
+class MemoryCoreTimedMutex {
+public:
+    explicit MemoryCoreTimedMutex(std::mutex& held, std::source_location site = std::source_location::current());
+    void lock();
+    void unlock();
+    bool try_lock();
+
+private:
+    std::mutex& mutex;
+    std::uint32_t line;
+    std::int64_t started = 0;
+};
+
 class MemoryHost {
 public:
     virtual ~MemoryHost() = default;
@@ -105,6 +136,24 @@ public:
 
     static MemoryCore& Get();
 
+    static std::uint64_t& ThreadParkedNanoseconds() {
+        thread_local std::uint64_t parked = 0;
+        return parked;
+    }
+    static std::uint64_t& ThreadReadBackNanoseconds() {
+        thread_local std::uint64_t readBack = 0;
+        return readBack;
+    }
+    struct FlushCosts {
+        std::uint64_t lockWait = 0;
+        std::uint64_t staged = 0;
+        std::uint64_t protect = 0;
+    };
+    static FlushCosts& ThreadFlushCosts() {
+        thread_local FlushCosts costs;
+        return costs;
+    }
+
     class OpensOwnedReads {
     public:
         OpensOwnedReads();
@@ -130,6 +179,7 @@ public:
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const { return pages.OwnedBy(address, size); }
     void Unregister(std::uint64_t address, std::uint64_t size);
     std::vector<DirtyRange> ConsumeDirty();
+    static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
     void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
@@ -167,6 +217,23 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
     void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
     void LandOpened();
+    struct WriteBackCopy {
+        std::uint64_t page = 0;
+        std::uint32_t slot = 0;
+    };
+    static constexpr std::uint32_t WriteBackSlots = 1024;
+    static constexpr std::uint32_t WriteBackLifetime = 4096;
+    static constexpr std::uint64_t WriteBackNoteBytes = 16u * PageBytes;
+    void SetWriteBackStaging(const std::byte* bytes, std::function<void()> invalidate);
+    [[nodiscard]] std::vector<WriteBackCopy> TakeWriteBacks(std::uint64_t serial);
+    void DropWriteBack(std::uint64_t page, std::uint64_t serial);
+    struct WriteBackTally {
+        std::uint64_t copied = 0;
+        std::uint64_t landed = 0;
+        std::array<std::uint64_t, 4> missed{};
+        std::uint64_t slotsUsed = 0;
+    };
+    [[nodiscard]] WriteBackTally WriteBackCounts();
     [[nodiscard]] std::vector<DirtyRange> WithoutGpuWritten(std::span<const DirtyRange> ranges) const;
     [[nodiscard]] GpuWritten& Written() { return written; }
     [[nodiscard]] PageTable& Pages() { return pages; }
@@ -203,8 +270,11 @@ private:
     void landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
     void openWithPreImage(std::uint64_t page);
     void keepSharedPreImage(std::uint64_t page);
-    std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end);
+    std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
     void noteHot(std::uint64_t page);
+    void noteWriteBack(std::uint64_t page);
+    const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
+    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false);
     void resolverLoop();
 
     std::mutex hashMutex;
@@ -245,6 +315,18 @@ private:
     std::map<std::uint64_t, StoredBefore> storedBefore;
     std::uint64_t landedDiffBytes = 0;
     std::vector<Hot> hot;
+    struct WriteBack {
+        std::uint32_t slot = 0;
+        std::uint32_t life = 0;
+        std::uint64_t serial = 0;
+    };
+    std::unordered_map<std::uint64_t, WriteBack> writeBacks;
+    std::vector<std::uint32_t> freeWriteBackSlots;
+    const std::byte* writeBackBytes = nullptr;
+    std::function<void()> writeBackInvalidate;
+    std::atomic<std::uint64_t> writeBackCopies{0};
+    std::atomic<std::uint64_t> writeBackLanded{0};
+    std::array<std::atomic<std::uint64_t>, 4> writeBackMisses{};
     std::mutex parkMutex;
     std::condition_variable parkSignal;
     std::deque<Parked*> parked;

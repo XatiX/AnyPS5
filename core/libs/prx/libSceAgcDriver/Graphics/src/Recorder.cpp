@@ -75,6 +75,7 @@ namespace AgcDriver::Graphics {
 namespace {
 
 Recorder* activeRecorder = nullptr;
+std::atomic<Recorder::BatchEndHook> batchEndHook{nullptr};
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
 
 bool DrawProfiled() {
@@ -1874,6 +1875,10 @@ CommandState& Recorder::GraphicsState() {
 
 Recorder* Recorder::Active() {
     return activeRecorder;
+}
+
+void Recorder::SetBatchEndHook(BatchEndHook hook) {
+    batchEndHook.store(hook, std::memory_order_release);
 }
 
 void Recorder::Activate() {
@@ -5343,6 +5348,7 @@ void Recorder::Submit() {
         recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
+    if (const auto hook = batchEndHook.load(std::memory_order_acquire); hook != nullptr) hook(*this, context, open->commands, submissions + 1);
     EndGpuTiming(open->batchTiming);
     if (!GpuTimingEnabled()) reportBarriers();
     if (FlipReadCheck()) {

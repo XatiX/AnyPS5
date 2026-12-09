@@ -29,6 +29,34 @@ constexpr std::uint64_t pageOf(std::uint64_t address) {
     return address & ~(PageBytes - 1);
 }
 
+bool timesHolds() {
+    static const bool on = std::getenv("APS5_RECODE_TRACE_LANE_WAITS") != nullptr;
+    return on;
+}
+
+std::int64_t holdNow() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct HoldSite {
+    std::atomic<std::uint64_t> holds{0};
+    std::atomic<std::uint64_t> nanoseconds{0};
+    std::atomic<std::uint64_t> longest{0};
+    std::atomic<std::uint32_t> file{0};
+};
+
+std::array<HoldSite, 8192>& holdSites() {
+    static auto& sites = *new std::array<HoldSite, 8192>();
+    return sites;
+}
+
+bool timedReadMirror(MemoryHost& current, std::uint64_t address, std::span<std::byte> out) {
+    const auto started = std::chrono::steady_clock::now();
+    const bool read = current.ReadMirror(address, out);
+    MemoryCore::ThreadReadBackNanoseconds() += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+    return read;
+}
+
 void noteOwnedSite(std::uintptr_t site, std::uint64_t nanoseconds, bool pending) {
     static const bool on = std::getenv("APS5_RECODE_OWNED_SITES") != nullptr;
     if (!on) return;
@@ -212,7 +240,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
         quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     auto take = pages.TakeForGpu(address, size, takeDirty);
     if (!take.changes.empty()) readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(take.changes);
@@ -235,7 +263,7 @@ void MemoryCore::leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::u
         std::fprintf(stderr, "[recode-gpu-owned] write outside the second view: 0x%llx+0x%llx, %s memory; first page %s, last page %s\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(size), Protector::RegionKind(address), current->View(firstPage, PageBytes) != nullptr ? "viewed" : "not viewed", current->View(lastPage, PageBytes) != nullptr ? "viewed" : "not viewed");
     }
     const auto drop = [&](std::uint64_t begin, std::uint64_t stop) {
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         static const bool perPage = std::getenv("APS5_RECODE_DISCARD_PER_PAGE") != nullptr;
         if (!perPage && stop > begin && pages.NoGpuOwnedIn(begin, stop - begin)) {
             written.Discard(begin, stop - begin);
@@ -325,7 +353,8 @@ void MemoryCore::LandDiff(std::uint64_t address, std::span<const std::byte> befo
 
 void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current) {
     const auto bytes = before.size();
-    std::unique_lock lock(mutex);
+    MemoryCoreTimedMutex timedMutex(mutex);
+    std::unique_lock lock(timedMutex);
     Downgrades::WatchTouch("a diff landing", address, bytes);
     Downgrades::WatchWords("a diff landing, before", address, before);
     Downgrades::WatchWords("a diff landing, after", address, after);
@@ -392,15 +421,17 @@ void MemoryCore::openWithPreImage(std::uint64_t page) {
     Events::Shared().Note(page, PageBytes, 0, "pre-image opens");
 }
 
-std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end) {
+std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack) {
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return 0;
     begin = std::max(begin, page);
     end = std::min(end, page + PageBytes);
     if (begin >= end) return 0;
     const auto span = end - begin;
+    std::vector<std::byte> mirror(static_cast<std::size_t>(span));
+    bool staged = false;
     {
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         const auto found = preImages.find(page);
         if (found == preImages.end()) return 0;
         if (!written.Any(page, PageBytes)) {
@@ -409,10 +440,17 @@ std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t compl
         }
         const auto pieces = written.In(begin, span);
         if (std::ranges::none_of(pieces, [&](const WrittenRange& piece) { return piece.serial <= completed; })) return 0;
+        if (const auto* bytes = stagedPage(page, completed); bytes != nullptr) {
+            std::memcpy(mirror.data(), bytes + (begin - page), mirror.size());
+            staged = true;
+            writeBackLanded.fetch_add(1, std::memory_order_relaxed);
+        } else if (notesWriteBack) {
+            noteWriteBack(page);
+        }
     }
-    std::vector<std::byte> mirror(static_cast<std::size_t>(span));
-    if (!current->ReadMirror(begin, mirror)) return 0;
-    std::unique_lock lock(mutex);
+    if (!staged && !timedReadMirror(*current, begin, mirror)) return 0;
+    MemoryCoreTimedMutex timedMutex(mutex);
+    std::unique_lock lock(timedMutex);
     const auto found = preImages.find(page);
     auto* view = current->View(begin, static_cast<std::size_t>(span));
     if (found == preImages.end() || view == nullptr) return 0;
@@ -455,6 +493,165 @@ void MemoryCore::noteHot(std::uint64_t page) {
     *std::ranges::min_element(hot, {}, &Hot::life) = {page, HotLifetime};
 }
 
+MemoryCoreHold::MemoryCoreHold(std::mutex& held, std::source_location site) : mutex(held), line(site.line() % 4096u + (std::string_view(site.file_name()).find("Owned") != std::string_view::npos ? 4096u : 0u)) {
+    mutex.lock();
+    if (timesHolds()) started = holdNow();
+}
+
+MemoryCoreHold::~MemoryCoreHold() {
+    if (started != 0) {
+        const auto held = static_cast<std::uint64_t>(holdNow() - started);
+        auto& site = holdSites()[line];
+        site.holds.fetch_add(1, std::memory_order_relaxed);
+        site.nanoseconds.fetch_add(held, std::memory_order_relaxed);
+        auto longest = site.longest.load(std::memory_order_relaxed);
+        while (held > longest && !site.longest.compare_exchange_weak(longest, held, std::memory_order_relaxed)) {
+        }
+    }
+    mutex.unlock();
+}
+
+MemoryCoreTimedMutex::MemoryCoreTimedMutex(std::mutex& held, std::source_location site) : mutex(held), line(site.line() % 4096u + (std::string_view(site.file_name()).find("Owned") != std::string_view::npos ? 4096u : 0u)) {
+}
+
+void MemoryCoreTimedMutex::lock() {
+    mutex.lock();
+    started = timesHolds() ? holdNow() : 0;
+}
+
+bool MemoryCoreTimedMutex::try_lock() {
+    if (!mutex.try_lock()) return false;
+    started = timesHolds() ? holdNow() : 0;
+    return true;
+}
+
+void MemoryCoreTimedMutex::unlock() {
+    if (started != 0) {
+        const auto held = static_cast<std::uint64_t>(holdNow() - started);
+        auto& site = holdSites()[line];
+        site.holds.fetch_add(1, std::memory_order_relaxed);
+        site.nanoseconds.fetch_add(held, std::memory_order_relaxed);
+        auto longest = site.longest.load(std::memory_order_relaxed);
+        while (held > longest && !site.longest.compare_exchange_weak(longest, held, std::memory_order_relaxed)) {
+        }
+        started = 0;
+    }
+    mutex.unlock();
+}
+
+std::string MemoryCoreHold::Report() {
+    auto& sites = holdSites();
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> order;
+    for (std::uint32_t index = 0; index < sites.size(); ++index) {
+        const auto total = sites[index].nanoseconds.exchange(0, std::memory_order_relaxed);
+        if (total != 0) order.push_back({total, index});
+    }
+    std::ranges::sort(order, std::greater{});
+    std::string text;
+    for (std::size_t index = 0; index < std::min<std::size_t>(order.size(), 8u); ++index) {
+        auto& site = sites[order[index].second];
+        char part[160];
+        std::snprintf(part, sizeof(part), "; %s:%u held %.1f ms over %llu holds, longest %.0f us", order[index].second >= 4096u ? "Owned" : "Core", order[index].second % 4096u, static_cast<double>(order[index].first) / 1e6, static_cast<unsigned long long>(site.holds.exchange(0, std::memory_order_relaxed)), static_cast<double>(site.longest.exchange(0, std::memory_order_relaxed)) / 1e3);
+        text += part;
+    }
+    return text;
+}
+
+void MemoryCore::SetWriteBackStaging(const std::byte* bytes, std::function<void()> invalidate) {
+    MemoryCoreHold lock(mutex);
+    writeBackBytes = bytes;
+    writeBackInvalidate = std::move(invalidate);
+    writeBacks.clear();
+    freeWriteBackSlots.clear();
+    for (std::uint32_t slot = WriteBackSlots; slot != 0; --slot) freeWriteBackSlots.push_back(slot - 1);
+}
+
+void MemoryCore::noteWriteBack(std::uint64_t page) {
+    if (writeBackBytes == nullptr) return;
+    if (const auto found = writeBacks.find(page); found != writeBacks.end()) {
+        found->second.life = WriteBackLifetime;
+        return;
+    }
+    if (freeWriteBackSlots.empty()) return;
+    writeBacks.emplace(page, WriteBack{freeWriteBackSlots.back(), WriteBackLifetime, 0});
+    freeWriteBackSlots.pop_back();
+}
+
+std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t serial) {
+    std::vector<WriteBackCopy> copies;
+    MemoryCoreHold lock(mutex);
+    for (auto entry = writeBacks.begin(); entry != writeBacks.end();) {
+        auto& back = entry->second;
+        if (back.life == 0) {
+            freeWriteBackSlots.push_back(back.slot);
+            entry = writeBacks.erase(entry);
+            continue;
+        }
+        --back.life;
+        if (written.Any(entry->first, PageBytes) && written.Pending(entry->first, PageBytes) == serial) {
+            back.serial = serial;
+            copies.push_back({entry->first, back.slot});
+        }
+        ++entry;
+    }
+    writeBackCopies.fetch_add(copies.size(), std::memory_order_relaxed);
+    return copies;
+}
+
+MemoryCore::WriteBackTally MemoryCore::WriteBackCounts() {
+    WriteBackTally tally;
+    tally.copied = writeBackCopies.load(std::memory_order_relaxed);
+    tally.landed = writeBackLanded.load(std::memory_order_relaxed);
+    for (std::size_t index = 0; index < tally.missed.size(); ++index) tally.missed[index] = writeBackMisses[index].load(std::memory_order_relaxed);
+    MemoryCoreHold lock(mutex);
+    tally.slotsUsed = writeBacks.size();
+    return tally;
+}
+
+void MemoryCore::DropWriteBack(std::uint64_t page, std::uint64_t serial) {
+    MemoryCoreHold lock(mutex);
+    if (const auto found = writeBacks.find(page); found != writeBacks.end() && found->second.serial == serial) found->second.serial = 0;
+}
+
+const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t completed) {
+    const auto found = writeBacks.find(page);
+    if (found == writeBacks.end()) {
+        if (writeBackBytes != nullptr) writeBackMisses[0].fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    auto& back = found->second;
+    const auto landsNewer = [&] {
+        if (written.Pending(page, PageBytes) <= back.serial) return false;
+        const auto pieces = written.In(page, PageBytes);
+        return std::ranges::any_of(pieces, [&](const WrittenRange& piece) { return piece.serial > back.serial && piece.serial <= completed; });
+    };
+    const auto missed = back.serial == 0 ? 1 : back.serial > completed ? 2 : landsNewer() ? 3 : 0;
+    if (missed != 0) {
+        writeBackMisses[missed].fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    back.life = WriteBackLifetime;
+    if (writeBackInvalidate) writeBackInvalidate();
+    return writeBackBytes + static_cast<std::size_t>(back.slot) * PageBytes;
+}
+
+bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write) {
+    if (written.Pending(page, PageBytes) > completed) return false;
+    const auto* staged = stagedPage(page, completed);
+    if (staged == nullptr) return false;
+    auto* view = current.View(page, PageBytes);
+    if (view == nullptr) return false;
+    Downgrades::WatchTouch("a GPU-owned page landing from its write-back", page, PageBytes);
+    std::memcpy(view, staged, PageBytes);
+    written.Take(page, PageBytes, completed);
+    const auto protectStarted = timesHolds() ? holdNow() : 0;
+    protector.Apply(pages.Reclaim(page, PageBytes, write));
+    if (protectStarted != 0) ThreadFlushCosts().protect += static_cast<std::uint64_t>(holdNow() - protectStarted);
+    ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+    writeBackLanded.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 namespace {
 
 std::uint64_t ownedReadAround() {
@@ -472,8 +669,10 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
         std::uint64_t serial = 0;
         std::uint64_t first = page;
         {
-            std::lock_guard lock(mutex);
+            MemoryCoreHold lock(mutex);
             if (pages.StateOf(page) != PageState::GpuOwned) return true;
+            if (landStaged(page, current->Completed(), *current, write)) return true;
+            noteWriteBack(page);
             const auto limit = ownedReadAround();
             count = 1;
             while (count < limit && pages.StateOf(page + count * PageBytes) == PageState::GpuOwned) ++count;
@@ -495,14 +694,14 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
         const auto readStarted = std::chrono::steady_clock::now();
-        const bool read = current->ReadMirror(first, mirror);
+        const bool read = timedReadMirror(*current, first, mirror);
         resolveReadNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count()), std::memory_order_relaxed);
         resolveReadPages.fetch_add(count, std::memory_order_relaxed);
         if (!read) {
             why = "the mirror read failed";
             break;
         }
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         const auto completed = current->Completed();
         std::vector<ProtectionChange> changes;
         for (std::uint64_t index = 0; index < count; ++index) {
@@ -524,7 +723,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
             return true;
         }
     }
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     if (pages.StateOf(page) == PageState::GpuOwned) {
         openWithPreImage(page);
         if (faultsOpenedStale.fetch_add(1, std::memory_order_relaxed) < 50u) std::fprintf(stderr, "[recode-owned-stale] %s fault on page 0x%llx opened with its old bytes: %s (pending serial %llu, completed %llu)\n", write ? "write" : "read", static_cast<unsigned long long>(page), why, static_cast<unsigned long long>(written.Pending(page, PageBytes)), static_cast<unsigned long long>(current != nullptr ? current->Completed() : 0u));
@@ -550,7 +749,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
             bypassLanded.fetch_add(1, std::memory_order_relaxed);
             return resolvePage(page, write);
         }
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         if (pages.StateOf(page) == PageState::GpuOwned) openWithPreImage(page);
         faultsBypassed.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -568,6 +767,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         faultsResolved.fetch_add(1, std::memory_order_relaxed);
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
         parkNanoseconds.fetch_add(spent, std::memory_order_relaxed);
+        ThreadParkedNanoseconds() += spent;
         noteOwnedSite(site, spent, pendingAtPark);
         return true;
     }
@@ -587,6 +787,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
     }
     const auto parked = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkStarted).count());
     parkNanoseconds.fetch_add(parked, std::memory_order_relaxed);
+    ThreadParkedNanoseconds() += parked;
     noteOwnedSite(site, parked, pendingAtPark);
     return true;
 }
@@ -644,30 +845,39 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     constexpr std::size_t FlushRunPages = 256;
     std::vector<std::uint64_t> landable;
     const auto end = address + size;
+    const bool notesWriteBack = size <= WriteBackNoteBytes;
     for (auto page = pageOf(address); page < end; page += PageBytes) {
         if (!written.Any(page, PageBytes)) continue;
         const auto completed = current->Completed();
         bool owned = false;
         {
-            std::lock_guard lock(mutex);
+            const bool timed = timesHolds();
+            const auto lockStarted = timed ? holdNow() : 0;
+            MemoryCoreHold lock(mutex);
+            const auto locked = timed ? holdNow() : 0;
+            ThreadFlushCosts().lockWait += static_cast<std::uint64_t>(locked - lockStarted);
             owned = pages.StateOf(page) == PageState::GpuOwned;
             if (owned && written.Pending(page, PageBytes) > completed) {
                 flushPendingBytes.fetch_add(PageBytes, std::memory_order_relaxed);
                 continue;
             }
+            const bool landed = owned && landStaged(page, completed, *current);
+            if (timed) ThreadFlushCosts().staged += static_cast<std::uint64_t>(holdNow() - locked);
+            if (landed) continue;
+            if (owned && notesWriteBack) noteWriteBack(page);
         }
         if (!owned) {
             const bool small = size <= SmallReadBytes;
             const auto begin = small ? std::max(address, page) : page;
             const auto stop = small ? std::min(end, page + PageBytes) : page + PageBytes;
-            if (landOpenPieces(page, completed, begin, stop) == 0 && written.Pending(begin, stop - begin) > completed) flushPendingBytes.fetch_add(stop - begin, std::memory_order_relaxed);
+            if (landOpenPieces(page, completed, begin, stop, notesWriteBack) == 0 && written.Pending(begin, stop - begin) > completed) flushPendingBytes.fetch_add(stop - begin, std::memory_order_relaxed);
             continue;
         }
         landable.push_back(page);
     }
     if (!landable.empty() && landable.size() < ownedReadAround() && ownedReadAround() > ReadAheadPages) {
         const auto completed = current->Completed();
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         const auto lands = [&](std::uint64_t page) { return pages.StateOf(page) == PageState::GpuOwned && written.Any(page, PageBytes) && written.Pending(page, PageBytes) <= completed; };
         while (landable.size() < ownedReadAround() && lands(landable.back() + PageBytes)) landable.push_back(landable.back() + PageBytes);
         std::vector<std::uint64_t> before;
@@ -682,8 +892,8 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
         const auto count = last - first;
         first = last;
         mirror.resize(count * PageBytes);
-        if (!current->ReadMirror(run, mirror)) continue;
-        std::lock_guard lock(mutex);
+        if (!timedReadMirror(*current, run, mirror)) continue;
+        MemoryCoreHold lock(mutex);
         for (std::size_t index = 0; index < count; ++index) {
             const auto page = run + index * PageBytes;
             if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > current->Completed()) continue;
@@ -704,7 +914,7 @@ std::vector<std::uint64_t> MemoryCore::TakeLandAheadPages() {
     const auto completed = current->Completed();
     std::vector<std::uint64_t> due;
     {
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         std::erase_if(hot, [](const Hot& entry) { return entry.life == 0; });
         for (auto& entry : hot) {
             --entry.life;
@@ -720,7 +930,7 @@ void MemoryCore::ApplyLandAhead(std::span<const std::uint64_t> due, std::span<co
     if (due.empty() || pieces.empty()) return;
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
-    std::lock_guard lock(mutex);
+    MemoryCoreHold lock(mutex);
     const auto completed = current->Completed();
     for (const auto page : due) {
         if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > completed) continue;
@@ -769,7 +979,7 @@ void MemoryCore::LandOpened() {
     if (current == nullptr) return;
     std::vector<std::uint64_t> opened;
     {
-        std::lock_guard lock(mutex);
+        MemoryCoreHold lock(mutex);
         opened.reserve(preImages.size());
         for (const auto& [page, image] : preImages) opened.push_back(page);
     }
