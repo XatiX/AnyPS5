@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -2841,7 +2842,12 @@ public:
         printExistingPackets();
         std::fprintf(stderr, "%s\n", StageCosts::Line(ResidencyService::Get().Frame()).c_str());
         if (const auto census = StreamMemory::CensusLine(); !census.empty()) std::fputs(census.c_str(), stderr);
-        if (const auto replay = StructKey::CensusLine(); !replay.empty()) std::fputs(replay.c_str(), stderr);
+        if (auto replay = StructKey::CensusLine(); !replay.empty()) {
+            while (!replay.empty() && replay.back() == '\n') replay.pop_back();
+            replay += Resolve::Plans::CensusText();
+            replay += '\n';
+            std::fputs(replay.c_str(), stderr);
+        }
         if (const auto lists = ReadLists::CensusLine(ResidencyService::Get().Frame()); !lists.empty()) std::fputs(lists.c_str(), stderr);
         if (!totals.sampledCreations.empty()) {
             std::vector<std::pair<std::uint64_t, std::string>> top;

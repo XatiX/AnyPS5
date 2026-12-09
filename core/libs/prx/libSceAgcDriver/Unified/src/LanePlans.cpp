@@ -1,0 +1,550 @@
+#include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <map>
+#include <unordered_map>
+
+namespace AgcDriver::Unified::Resolve::Plans {
+
+namespace {
+
+constexpr std::size_t Shards = 16;
+constexpr std::size_t Misses = static_cast<std::size_t>(Miss::Count);
+constexpr std::size_t Checks = static_cast<std::size_t>(Check::Count);
+constexpr std::size_t Counts = static_cast<std::size_t>(Count::Count);
+
+struct Entry {
+    std::array<std::shared_ptr<const Plan>, Ways> plans;
+    std::uint64_t poisonedUntil = 0;
+};
+
+struct Shard {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, Entry> entries;
+};
+
+struct Table {
+    std::array<Shard, Shards> shards;
+    std::atomic<std::size_t> plans{0};
+    std::atomic<std::size_t> bytes{0};
+};
+
+Table& table() {
+    static auto& shared = *new Table();
+    return shared;
+}
+
+Shard& shardOf(std::uint64_t key) {
+    return table().shards[static_cast<std::size_t>(key ^ (key >> 29u)) & (Shards - 1u)];
+}
+
+struct Counters {
+    std::array<std::atomic<std::uint64_t>, Misses> misses{};
+    std::array<std::atomic<std::uint64_t>, Checks> checks{};
+    std::array<std::atomic<std::uint64_t>, Counts> counts{};
+    std::array<std::atomic<std::uint64_t>, Misses> total{};
+    std::mutex reasonMutex;
+    std::map<std::string, std::uint64_t> reasons;
+};
+
+Counters& counters() {
+    static auto& shared = *new Counters();
+    return shared;
+}
+
+std::atomic<std::uint64_t>& frames() {
+    static std::atomic<std::uint64_t> shared{1};
+    return shared;
+}
+
+bool set(const char* value) {
+    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+}
+
+void release(std::shared_ptr<const Plan>& plan) {
+    if (plan == nullptr) return;
+    auto& all = table();
+    all.plans.fetch_sub(1, std::memory_order_relaxed);
+    all.bytes.fetch_sub(plan->bytes, std::memory_order_relaxed);
+    plan.reset();
+}
+
+bool idle(const Plan& plan, std::uint64_t frame, std::uint64_t frames) {
+    if (plan.refusal != nullptr) return plan.until <= frame;
+    return plan.used.load(std::memory_order_relaxed) + frames < frame;
+}
+
+std::size_t sweep(std::uint64_t frame, std::uint64_t frames) {
+    std::size_t evicted = 0;
+    for (auto& shard : table().shards) {
+        std::lock_guard lock(shard.mutex);
+        for (auto at = shard.entries.begin(); at != shard.entries.end();) {
+            bool empty = true;
+            for (auto& plan : at->second.plans) {
+                if (plan != nullptr && idle(*plan, frame, frames)) {
+                    if (plan->refusal == nullptr) ++evicted;
+                    release(plan);
+                }
+                if (plan != nullptr) empty = false;
+            }
+            if (empty && at->second.poisonedUntil <= frame) at = shard.entries.erase(at);
+            else ++at;
+        }
+    }
+    if (evicted != 0u) Note(Count::Evicted, evicted);
+    return evicted;
+}
+
+bool overCap() {
+    auto& all = table();
+    return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= ByteCap;
+}
+
+bool sameSnapshot(const ShaderRecompiler::ResourceSnapshot& a, const ShaderRecompiler::ResourceSnapshot& b) {
+    return a.buffers == b.buffers && a.knownBuffers == b.knownBuffers && a.images == b.images && a.samplers == b.samplers && a.flattenedSrt == b.flattenedSrt && a.userData == b.userData;
+}
+
+const char* stageDifference(const ResolvedStage& a, const ResolvedStage& b) {
+    const auto& left = a.program;
+    const auto& right = b.program;
+    if (left.stage != right.stage || left.codeAddress != right.codeAddress) return "program";
+    if (left.pushOffset != right.pushOffset) return "push offset";
+    if (left.result != right.result && (left.result == nullptr || right.result == nullptr || !(left.result->spirv.ContentHash() == right.result->spirv.ContentHash()))) return "module";
+    if (left.variant != right.variant) return "variant";
+    if ((left.capture == nullptr) != (right.capture == nullptr)) return "capture presence";
+    if (left.capture != nullptr && left.capture != right.capture && !sameSnapshot(left.capture->snapshot, right.capture->snapshot)) return "captured resources";
+    if (left.words.pushConstants != right.words.pushConstants) return "push constants";
+    if (left.words.bindings != right.words.bindings) return "binding words";
+    if (left.words.poisonedSrtReads != right.words.poisonedSrtReads) return "poisoned SRT reads";
+    if (left.targetMerges != right.targetMerges) return "target merges";
+    if (left.vertexAttributes.size() != right.vertexAttributes.size()) return "vertex attributes";
+    for (std::size_t index = 0; index < left.vertexAttributes.size(); ++index) {
+        const auto& x = left.vertexAttributes[index];
+        const auto& y = right.vertexAttributes[index];
+        if (x.location != y.location || x.components != y.components || x.fetchIndex != y.fetchIndex || x.formatComponents != y.formatComponents || x.resource.fields != y.resource.fields) return "vertex attributes";
+    }
+    if (a.slots != b.slots) return "slots";
+    if ((a.tableMap == nullptr) != (b.tableMap == nullptr)) return "table map";
+    if (a.owners.size() != b.owners.size()) return "image owners";
+    for (std::size_t index = 0; index < a.owners.size(); ++index) {
+        if (a.owners[index] != b.owners[index]) return "image owners";
+    }
+    if (a.deferredImages.size() != b.deferredImages.size()) return "deferred images";
+    for (std::size_t index = 0; index < a.deferredImages.size(); ++index) {
+        const auto& x = a.deferredImages[index];
+        const auto& y = b.deferredImages[index];
+        if (x.index != y.index || x.request.kind != y.request.kind || x.request.flags != y.request.flags || x.request.words != y.request.words) return "deferred images";
+    }
+    if (a.knownBuffers.size() != b.knownBuffers.size()) return "known buffers";
+    for (std::size_t index = 0; index < a.knownBuffers.size(); ++index) {
+        const auto& x = a.knownBuffers[index];
+        const auto& y = b.knownBuffers[index];
+        if (x.address != y.address || x.bytes != y.bytes || x.written != y.written || x.pointer != y.pointer) return "known buffers";
+    }
+    return nullptr;
+}
+
+}
+
+bool Enabled() {
+    static const bool on = set(std::getenv("APS5_RECODE_REPLAY"));
+    return on;
+}
+
+std::uint32_t VerifyEvery() {
+    static const std::uint32_t every = [] {
+        const char* value = std::getenv("APS5_RECODE_REPLAY_VERIFY");
+        if (value == nullptr || *value == '\0') return 0u;
+        return static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+    }();
+    return every;
+}
+
+bool VerifyFrame(std::uint64_t frame) {
+    const auto every = VerifyEvery();
+    return every != 0u && frame % every == 0u;
+}
+
+std::uint64_t Frame() {
+    return frames().load(std::memory_order_relaxed);
+}
+
+void NoteFlip() {
+    const auto frame = frames().fetch_add(1, std::memory_order_relaxed) + 1u;
+    EndFrame(frame);
+}
+
+Found Lookup(std::uint64_t key, std::uint64_t frame) {
+    Found found;
+    auto& shard = shardOf(key);
+    std::lock_guard lock(shard.mutex);
+    const auto at = shard.entries.find(key);
+    if (at == shard.entries.end()) return found;
+    auto& entry = at->second;
+    if (entry.poisonedUntil > frame) {
+        found.poisoned = true;
+        return found;
+    }
+    for (auto& plan : entry.plans) {
+        if (plan == nullptr) continue;
+        if (plan->refusal != nullptr && plan->until <= frame) {
+            release(plan);
+            continue;
+        }
+        found.plans[found.count++] = plan;
+    }
+    return found;
+}
+
+void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
+    if (plan == nullptr || plan->key == 0u) return;
+    if (plan->refusal == nullptr && overCap()) {
+        sweep(frame, 1u);
+        if (overCap()) {
+            Note(Count::Refused);
+            NoteRefusal("plan memory cap");
+            return;
+        }
+    }
+    plan->used.store(frame, std::memory_order_relaxed);
+    auto& all = table();
+    auto& shard = shardOf(plan->key);
+    std::lock_guard lock(shard.mutex);
+    auto& entry = shard.entries[plan->key];
+    if (entry.poisonedUntil > frame) return;
+    std::size_t way = Ways;
+    if (plan->refusal != nullptr) {
+        for (auto& held : entry.plans) {
+            if (held != nullptr && held->refusal == nullptr) return;
+        }
+        for (auto& held : entry.plans) release(held);
+        way = 0;
+    } else {
+        for (auto& held : entry.plans) {
+            if (held != nullptr && held->refusal != nullptr) release(held);
+        }
+        for (std::size_t index = 0; index < Ways && way == Ways; ++index) {
+            if (entry.plans[index] != nullptr && SameLists(*entry.plans[index], *plan)) way = index;
+        }
+        for (std::size_t index = 0; index < Ways && way == Ways; ++index) {
+            if (entry.plans[index] == nullptr) way = index;
+        }
+        if (way == Ways) {
+            way = 0;
+            for (std::size_t index = 1; index < Ways; ++index) {
+                if (entry.plans[index]->used.load(std::memory_order_relaxed) < entry.plans[way]->used.load(std::memory_order_relaxed)) way = index;
+            }
+        }
+        if (entry.plans[way] != nullptr) {
+            release(entry.plans[way]);
+            Note(Count::Evicted);
+        }
+    }
+    all.plans.fetch_add(1, std::memory_order_relaxed);
+    all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
+    entry.plans[way] = std::move(plan);
+}
+
+void Poison(std::uint64_t key, std::uint64_t frame) {
+    auto& shard = shardOf(key);
+    std::lock_guard lock(shard.mutex);
+    auto& entry = shard.entries[key];
+    for (auto& plan : entry.plans) release(plan);
+    entry.poisonedUntil = frame + PoisonFrames;
+    Note(Count::Poisoned);
+}
+
+void EndFrame(std::uint64_t frame) {
+    sweep(frame, IdleFrames);
+}
+
+void Clear() {
+    for (auto& shard : table().shards) {
+        std::lock_guard lock(shard.mutex);
+        for (auto& [key, entry] : shard.entries) {
+            for (auto& plan : entry.plans) release(plan);
+        }
+        shard.entries.clear();
+    }
+}
+
+std::size_t PlanCount() {
+    return table().plans.load(std::memory_order_relaxed);
+}
+
+std::size_t PlanBytes() {
+    return table().bytes.load(std::memory_order_relaxed);
+}
+
+std::size_t EstimateBytes(const Plan& plan) {
+    std::size_t bytes = sizeof(Plan) + plan.compared.size() * sizeof(std::pair<std::uint32_t, PatchWord>) + plan.targetUses.size() * sizeof(GuestUse) + plan.layout.bindings.size() * sizeof(Bindings::Binding) + (plan.layout.keys[0].size() + plan.layout.keys[1].size()) * sizeof(std::uint32_t);
+    for (const auto& stage : plan.stages) {
+        bytes += sizeof(PlanStage) + stage.slots.size() * sizeof(std::uint32_t) + stage.deferredImages.size() * sizeof(Heap::DeferredImage);
+        bytes += stage.learn.owners.size() * sizeof(std::weak_ptr<const void>) + stage.learn.imageUses.size() * sizeof(Heap::ImageUse) + stage.learn.imageSpans.size() * sizeof(Heap::Span);
+        bytes += stage.program.vertexAttributes.size() * sizeof(ShaderRecompiler::VertexAttribute) + stage.program.words.pushConstants.size();
+        for (const auto& [position, words] : stage.program.words.bindings) bytes += sizeof(position) + words.size() * sizeof(std::uint32_t);
+    }
+    return bytes;
+}
+
+bool SameLists(const Plan& left, const Plan& right) {
+    if (left.stages.size() != right.stages.size() || left.dispatch != right.dispatch) return false;
+    for (std::size_t index = 0; index < left.stages.size(); ++index) {
+        if (left.stages[index].program.readList != right.stages[index].program.readList) return false;
+    }
+    return true;
+}
+
+Miss MissOf(ReadLists::Outcome outcome) {
+    switch (outcome) {
+        case ReadLists::Outcome::Hit: return Miss::None;
+        case ReadLists::Outcome::KeyChanged: return Miss::KeyChanged;
+        case ReadLists::Outcome::ImageMoved: return Miss::ImageMoved;
+        case ReadLists::Outcome::GpuOwned: return Miss::GpuOwned;
+        case ReadLists::Outcome::Unreadable: return Miss::Unreadable;
+        case ReadLists::Outcome::ShortUserData: return Miss::ShortUserData;
+        default: return Miss::Unsafe;
+    }
+}
+
+Miss Gate(const Operation& operation, std::size_t patchWords) {
+    if (!IsDraw(operation.kind) && !IsDispatch(operation.kind)) return Miss::Sync;
+    if (IsDraw(operation.kind) && (operation.draw.indirect || operation.kind == OpKind::DrawIndirect)) return Miss::GpuWritten;
+    if (!operation.structure.Present() || patchWords == 0u || patchWords != operation.structure.patchCount) return Miss::Unplanned;
+    return Miss::None;
+}
+
+Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check) try {
+    const auto fail = [&](Check failed) {
+        check = failed;
+        return Miss::Check;
+    };
+    if (plan.refusal != nullptr || live.operation == nullptr || live.shader == nullptr || live.lookup == nullptr || live.bufferUses == nullptr) return Miss::Unplanned;
+    const auto& operation = *live.operation;
+    if (plan.patchCount != live.patch.size()) return fail(Check::Patch);
+    for (const auto& [position, word] : plan.compared) {
+        if (position >= live.patch.size() || !(live.patch[position] == word)) return fail(Check::Patch);
+    }
+    const auto stageCount = plan.stages.size();
+    thread_local std::vector<std::vector<std::uint32_t>> userData;
+    thread_local std::vector<ShaderRecompiler::ShaderVertexStageInfo> vertices;
+    thread_local std::vector<Graphics::DecodeRead> reads;
+    thread_local ReadLists::RunState runState;
+    if (userData.size() < stageCount) userData.resize(stageCount);
+    if (vertices.size() < stageCount) vertices.resize(stageCount);
+    out = ResolvedDraw{operation, {}, {}, true};
+    const auto& shader = *live.shader;
+    for (std::size_t index = 0; index < stageCount; ++index) {
+        const auto& source = plan.stages[index].source;
+        const auto snapshot = live.lookup(live.registry, source.address, source.type);
+        if (snapshot == nullptr || snapshot != source.snapshot) return fail(Check::Program);
+        if (source.compute && (DriverDetail::SkippedShader(source.address) || DriverDetail::RefusedDispatch(source.address))) return fail(Check::Program);
+        auto& words = userData[index];
+        words.clear();
+        std::uint32_t count = 0;
+        if (source.compute) {
+            count = (DriverDetail::readRegister(shader, source.resourceRegister) >> 1u) & 0x1fu;
+        } else if (!source.nullPixel) {
+            const auto resources = DriverDetail::readUserData(shader, source.resourceRegister);
+            count = ((resources >> 1u) & 0x1fu) | (((resources >> 27u) & 1u) << 5u);
+        }
+        if (count > 32u) return fail(Check::UserData);
+        for (std::uint32_t word = 0; word < count; ++word) words.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
+        if (!source.decodesVertex) continue;
+        vertices[index] = DriverDetail::DecodeOrderedVertexStageInfo(snapshot->header, snapshot->headerAddress, words, reads, source.hiddenUserWords);
+        for (const auto& read : reads) {
+            if (read.address != 0u && read.size != 0u) out.decodeReads.emplace_back(read.address, static_cast<std::uint64_t>(read.size));
+        }
+        if (VertexFormatHash(vertices[index]) != plan.stages[index].program.vertexKey) return fail(Check::Vertex);
+    }
+    std::vector<StageProgram> programs(stageCount);
+    for (std::size_t index = 0; index < stageCount; ++index) {
+        const auto& learned = plan.stages[index].program;
+        if (learned.readList == nullptr) return Miss::Unplanned;
+        const auto& list = *learned.readList;
+        if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
+        if (live.cache != nullptr) *live.cache = {};
+        if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
+        auto& program = programs[index];
+        TakeReadList(list, runState, program, out.decodeReads);
+        if (runState.changed && learned.capture != nullptr && (program.capture->snapshot.images != learned.capture->snapshot.images || program.capture->snapshot.samplers != learned.capture->snapshot.samplers)) return fail(Check::Slots);
+        program.stage = learned.stage;
+        program.codeAddress = learned.codeAddress;
+        program.pushOffset = learned.pushOffset;
+        program.readList = learned.readList;
+        program.vertexKey = learned.vertexKey;
+        program.vertexAttributes = learned.vertexAttributes;
+        if (plan.stages[index].source.decodesVertex) {
+            const auto& vertex = vertices[index];
+            for (auto& attribute : program.vertexAttributes) {
+                if (attribute.location >= vertex.resources.size()) return fail(Check::Vertex);
+                attribute.resource = vertex.resources[attribute.location];
+            }
+        }
+    }
+    if (plan.dispatch) {
+        if (!plan.compute.has_value()) return Miss::Unplanned;
+        auto compute = *plan.compute;
+        ApplyPartialThreads(compute, operation.dispatch, shader);
+        if (compute.partialThreads != plan.partialThreads) return fail(Check::PartialThreads);
+        const auto& facts = operation.dispatch;
+        if (facts.indirect) {
+            if (facts.indirectAddress != 0u) out.uses.push_back({facts.indirectAddress, 3u * sizeof(std::uint32_t), false});
+            else out.complete = false;
+        }
+    } else {
+        const auto& facts = operation.draw;
+        if (facts.indexed && facts.indexAddress != 0u) out.uses.push_back({facts.indexAddress, static_cast<std::uint64_t>(facts.indexCount) * facts.indexSize, false});
+        if (facts.indirect) {
+            if (facts.indirectAddress != 0u && facts.indirectBytes != 0u) out.uses.push_back({facts.indirectAddress, facts.indirectBytes, false});
+            else out.complete = false;
+            if (facts.countAddress != 0u) out.uses.push_back({facts.countAddress, sizeof(std::uint32_t), false});
+        }
+    }
+    for (const auto& [address, size] : out.decodeReads) {
+        if (address != 0u && size != 0u) out.uses.push_back({address, size, false});
+    }
+    if (!plan.dispatch) {
+        out.targetBegin = out.uses.size();
+        out.uses.insert(out.uses.end(), plan.targetUses.begin(), plan.targetUses.end());
+        out.targetEnd = out.uses.size();
+        out.state = plan.state;
+    }
+    std::size_t imageCount = 0;
+    out.stages.reserve(stageCount);
+    for (std::size_t index = 0; index < stageCount; ++index) {
+        const auto& stage = plan.stages[index];
+        const auto& learn = stage.learn;
+        if (!learn.imageSpans.empty()) {
+            if (learn.storageWrittenVersion != live.storageWrittenVersion) return fail(Check::Images);
+            if (live.now.shared != learn.stamps.shared || live.now.images != learn.stamps.images) {
+                for (const auto& span : learn.imageSpans) {
+                    if (Events::Shared().ChangedSince(span.address, span.bytes, learn.stamps.shared) || Events::Images().ChangedSince(span.address, span.bytes, learn.stamps.images)) return fail(Check::Images);
+                }
+            }
+        }
+        std::vector<std::shared_ptr<const void>> owners;
+        owners.reserve(learn.owners.size());
+        for (const auto& weak : learn.owners) {
+            auto owner = weak.lock();
+            if (owner == nullptr) return fail(Check::Owners);
+            owners.push_back(std::move(owner));
+        }
+        auto& program = programs[index];
+        std::vector<KnownBufferMemo> knownMemo;
+        live.bufferUses(*program.variant, program.capture->snapshot, out.uses, &knownMemo);
+        ResolvedStage resolved{std::move(program), stage.slots, {}, std::move(owners), stage.deferredImages, std::move(knownMemo)};
+        std::string reason;
+        if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) return fail(Check::Slots);
+        imageCount += learn.imageUses.size();
+        out.stages.push_back(std::move(resolved));
+    }
+    out.imageBegin = out.uses.size();
+    out.uses.reserve(out.uses.size() + imageCount);
+    for (const auto& stage : plan.stages) {
+        for (const auto& use : stage.learn.imageUses) out.uses.push_back({use.memory.address, use.memory.bytes, use.write});
+    }
+    out.layout = plan.layout;
+    return Miss::None;
+} catch (const std::exception&) {
+    check = Check::Threw;
+    return Miss::Check;
+}
+
+std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full) {
+    if (replayed.stages.size() != full.stages.size()) return "stage count";
+    for (std::size_t index = 0; index < replayed.stages.size(); ++index) {
+        if (const auto* what = stageDifference(replayed.stages[index], full.stages[index]); what != nullptr) return "stage " + std::to_string(index) + " " + what;
+    }
+    if (replayed.decodeReads != full.decodeReads) return "decode reads";
+    if (replayed.targetBegin != full.targetBegin || replayed.targetEnd != full.targetEnd) return "target range";
+    if (replayed.imageBegin != full.imageBegin) return "image range";
+    if (replayed.uses.size() != full.uses.size()) return "use count";
+    for (std::size_t index = 0; index < replayed.uses.size(); ++index) {
+        if (replayed.uses[index] == full.uses[index]) continue;
+        const bool target = index >= full.targetBegin && index < full.targetEnd;
+        return std::string(target ? "target use " : index >= full.imageBegin ? "image use " : "buffer use ") + std::to_string(index);
+    }
+    if (replayed.complete != full.complete) return "completeness";
+    if (replayed.layout.split != full.layout.split || replayed.layout.keys != full.layout.keys || replayed.layout.bindings.size() != full.layout.bindings.size()) return "binding layout";
+    if ((replayed.state == nullptr) != (full.state == nullptr)) return "state presence";
+    if (replayed.state != nullptr && replayed.state != full.state) {
+        if (replayed.state->colors != full.state->colors) return "colour targets";
+        if (replayed.state->depth != full.state->depth) return "depth target";
+        if (replayed.state->renderExtent.width != full.state->renderExtent.width || replayed.state->renderExtent.height != full.state->renderExtent.height) return "render extent";
+    }
+    return {};
+}
+
+void Note(Miss miss) {
+    auto& all = counters();
+    all.misses[static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
+    all.total[static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteCheck(Check check) {
+    counters().checks[static_cast<std::size_t>(check)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void Note(Count count, std::uint64_t amount) {
+    counters().counts[static_cast<std::size_t>(count)].fetch_add(amount, std::memory_order_relaxed);
+}
+
+void NoteRefusal(const char* reason) {
+    auto& all = counters();
+    std::lock_guard lock(all.reasonMutex);
+    if (all.reasons.size() < 32u || all.reasons.contains(reason)) all.reasons[reason]++;
+}
+
+std::uint64_t Counted(Miss miss) {
+    return counters().total[static_cast<std::size_t>(miss)].load(std::memory_order_relaxed);
+}
+
+std::uint64_t Counted(Count count) {
+    return counters().counts[static_cast<std::size_t>(count)].load(std::memory_order_relaxed);
+}
+
+std::string CensusText() {
+    if (!Enabled()) return {};
+    auto& all = counters();
+    std::array<std::uint64_t, Misses> misses{};
+    std::array<std::uint64_t, Checks> checks{};
+    std::array<std::uint64_t, Counts> counts{};
+    std::uint64_t attempts = 0;
+    for (std::size_t index = 0; index < Misses; ++index) {
+        misses[index] = all.misses[index].exchange(0, std::memory_order_relaxed);
+        if (index != static_cast<std::size_t>(Miss::Sync)) attempts += misses[index];
+    }
+    for (std::size_t index = 0; index < Checks; ++index) checks[index] = all.checks[index].exchange(0, std::memory_order_relaxed);
+    for (std::size_t index = 0; index < Counts; ++index) counts[index] = all.counts[index].exchange(0, std::memory_order_relaxed);
+    const auto at = [&](Miss miss) { return static_cast<unsigned long long>(misses[static_cast<std::size_t>(miss)]); };
+    const auto checked = [&](Check value) { return static_cast<unsigned long long>(checks[static_cast<std::size_t>(value)]); };
+    const auto counted = [&](Count value) { return static_cast<unsigned long long>(counts[static_cast<std::size_t>(value)]); };
+    const auto hits = misses[static_cast<std::size_t>(Miss::None)];
+    char text[1024];
+    std::snprintf(text, sizeof(text), "; plans: %llu draws and dispatches, %llu replayed (%.1f %%); misses: no plan %llu, read list key changed %llu, image moved %llu, GPU-owned %llu, unreadable %llu, unsafe %llu, short user data %llu, allocations %llu, failed check %llu (patch %llu, program %llu, user data %llu, vertex %llu, partial threads %llu, images %llu, owners %llu, slots %llu, threw %llu), GPU-written %llu, poisoned %llu, verify frame %llu, unplanned %llu; sync %llu; learned %llu, refused %llu, evicted %llu, poisoned %llu, held %zu (%.1f MiB); verify compared %llu, mismatched %llu",
+        static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(hits), attempts == 0u ? 0.0 : 100.0 * static_cast<double>(hits) / static_cast<double>(attempts), at(Miss::NoPlan), at(Miss::KeyChanged), at(Miss::ImageMoved), at(Miss::GpuOwned), at(Miss::Unreadable), at(Miss::Unsafe), at(Miss::ShortUserData), at(Miss::Allocations), at(Miss::Check),
+        checked(Check::Patch), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::VerifyFrame), at(Miss::Unplanned), at(Miss::Sync),
+        counted(Count::Learned), counted(Count::Refused), counted(Count::Evicted), counted(Count::Poisoned), PlanCount(), static_cast<double>(PlanBytes()) / 1048576.0, counted(Count::VerifyCompared), counted(Count::VerifyMismatches));
+    std::string line = text;
+    std::vector<std::pair<std::uint64_t, std::string>> reasons;
+    {
+        std::lock_guard lock(all.reasonMutex);
+        for (const auto& [reason, count] : all.reasons) reasons.emplace_back(count, reason);
+        all.reasons.clear();
+    }
+    std::sort(reasons.begin(), reasons.end(), std::greater<>());
+    for (std::size_t index = 0; index < reasons.size() && index < 4u; ++index) line += (index == 0u ? "; refusals: " : ", ") + reasons[index].second + " " + std::to_string(reasons[index].first);
+    return line;
+}
+
+}

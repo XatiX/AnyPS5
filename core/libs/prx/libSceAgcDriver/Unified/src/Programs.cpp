@@ -1042,9 +1042,8 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
     return false;
 }
 
-void takeReadListHit(const ReadListHit& hit, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
-    const auto& list = *hit.list;
-    if (hit.state.changed) {
+void takeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
+    if (state.changed) {
         auto capture = std::make_shared<ShaderRecompiler::ResourceCapture>();
         capture->plan = list.capture->plan;
         capture->source = list.capture->source;
@@ -1052,7 +1051,7 @@ void takeReadListHit(const ReadListHit& hit, StageProgram& stage, std::vector<st
         capture->userDataUse.asBase = list.capture->userDataUse.asBase;
         capture->userDataUse.asValue = list.capture->userDataUse.asValue;
         capture->userDataUse.asPlain = list.capture->userDataUse.asPlain;
-        ReadLists::Apply(list, hit.state, capture->snapshot);
+        ReadLists::Apply(list, state, capture->snapshot);
         ShaderRecompiler::RefillTemplate(*list.templateShape, capture->snapshot, stage.words);
         stage.capture = std::move(capture);
     } else {
@@ -1063,7 +1062,11 @@ void takeReadListHit(const ReadListHit& hit, StageProgram& stage, std::vector<st
     stage.variant = list.variant;
     stage.shape = list.templateShape;
     stage.targetMerges = list.targetMerges;
-    ReadLists::AppendReads(list, hit.state, decodeReads);
+    ReadLists::AppendReads(list, state, decodeReads);
+}
+
+void takeReadListHit(const ReadListHit& hit, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
+    takeReadList(*hit.list, hit.state, stage, decodeReads);
 }
 
 const char* readListDifference(const StageProgram& listed, const StageProgram& full) {
@@ -1099,11 +1102,12 @@ void verifyReadList(const ReadListHit& hit, const StageProgram& full, std::uint6
     }
 }
 
-void learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage) {
-    const auto refuse = [&](const char* reason, bool compiled) {
+std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage) {
+    const auto refuse = [&](const char* reason, bool compiled) -> std::shared_ptr<const ReadLists::ReadList> {
         if (compiled) ReadLists::NoteCompileRefused(reason);
         else ReadLists::NoteIneligible(reason);
         ReadLists::Store(key, std::make_shared<ReadLists::ReadList>());
+        return nullptr;
     };
     if (stage.shape == nullptr || !stage.shape->refillable) return refuse("template not refillable", false);
     if (const auto* reason = ReadLists::Ineligible(capture->snapshot); reason != nullptr) return refuse(reason, false);
@@ -1121,7 +1125,9 @@ void learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const S
     list->registeredImages = !capture->snapshot.registeredImages.empty();
     list->allocationsGeneration = capture->snapshot.imageAllocationGeneration;
     ReadLists::Note(ReadLists::Count::Compiles);
-    ReadLists::Store(key, std::move(list));
+    std::shared_ptr<const ReadLists::ReadList> learned = std::move(list);
+    ReadLists::Store(key, learned);
+    return learned;
 }
 
 struct PreparedMemoEntry {
@@ -1222,19 +1228,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             const auto& mode = *request.context.floatMode;
             memoKey.floatModeBits = static_cast<std::uint64_t>(mode.floatMode) | (mode.dx10Clamp ? (std::uint64_t{1} << 32u) : 0u) | (mode.ieeeMode ? (std::uint64_t{1} << 33u) : 0u) | (mode.fp16Overflow ? (std::uint64_t{1} << 34u) : 0u) | (std::uint64_t{1} << 35u);
         }
-        if (request.context.vertex.has_value()) {
-            std::uint64_t vertexHash = 14695981039346656037ull;
-            const auto mix = [&](std::uint64_t value) {
-                vertexHash ^= value;
-                vertexHash *= 1099511628211ull;
-            };
-            mix(request.context.vertex->resources.size());
-            for (const auto& resource : request.context.vertex->resources) {
-                mix(resource.fields[3]);
-                mix(resource.fields[1] >> 16u);
-            }
-            memoKey.vertexHash = vertexHash;
-        }
+        if (request.context.vertex.has_value()) memoKey.vertexHash = VertexFormatHash(*request.context.vertex);
         if (request.context.compute.has_value()) {
             std::uint64_t computeHash = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t value) {
@@ -1248,7 +1242,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             readKey = readListKey(memoKey);
             if (runReadLists(readKey, request.context.userData, readHit) && readMode == ReadLists::Mode::On) {
                 takeReadListHit(readHit, stage, out.decodeReads);
-                readHit.list.reset();
+                stage.readList = std::move(readHit.list);
                 outcomeTimer.outcome = 0;
                 lap(PhasePrepare);
                 lap(PhaseCapture);
@@ -1539,7 +1533,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             verifyReadList(readHit, stage, snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
             readHit.list.reset();
         }
-        learnReadList(readKey, capture, out.memory, stage);
+        stage.readList = learnReadList(readKey, capture, out.memory, stage);
     }
     if (!canMemo) {
         captureMemoTable().skipCanMemo.fetch_add(1, std::memory_order_relaxed);
@@ -1954,6 +1948,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
         built.codeAddress = program.binary.codeAddress;
         built.pushOffset = result->pushConstants.empty() ? 0u : pushCursor;
         built.vertexAttributes = std::move(attributes);
+        built.vertexKey = vertexInfos[i].has_value() ? VertexFormatHash(*vertexInfos[i]) : 0u;
         out.stages.push_back(std::move(built));
         pushCursor += static_cast<std::uint32_t>(out.stages.back().result->pushConstants.size());
     }
@@ -1995,16 +1990,9 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
     for (std::uint32_t index = 0; index < userCount; ++index) userData.push_back(DriverDetail::readUserData(shader, 0x240 + index));
     auto compute = Graphics::DecodeComputeStageInfo(shader, snapshot->header);
     const auto codeOffset = static_cast<std::size_t>((address - snapshot->codeAddress) / sizeof(std::uint32_t));
-    const std::array<std::uint32_t, 3> groups{facts.groupsX, facts.groupsY, facts.groupsZ};
-    if (!facts.indirect && (facts.initiator & 0x20u) != 0u) {
-        for (std::uint32_t axis = 0; axis < 3; ++axis) {
-            if (groups[axis] % compute.numThreads[axis] != 0u) compute.partialThreads = groups;
-        }
-    }
-    if (!facts.indirect && (facts.initiator & 0x2u) != 0u) {
-        const auto partial = Pm4::PartialGroupThreads(groups, {DriverDetail::readRegister(shader, 0x207), DriverDetail::readRegister(shader, 0x208), DriverDetail::readRegister(shader, 0x209)});
-        if (partial != std::array<std::uint32_t, 3>{}) compute.partialThreads = partial;
-    }
+    out.computeSnapshot = snapshot;
+    out.compute = compute;
+    ApplyPartialThreads(compute, facts, shader);
     if (facts.indirect && (facts.initiator & 0x20u) != 0u) {
         reason = "indirect dispatch in thread units";
         return false;
@@ -2102,6 +2090,37 @@ std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right
         out += text;
     }
     return out;
+}
+
+void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
+    takeReadList(list, state, stage, decodeReads);
+}
+
+std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex) {
+    std::uint64_t vertexHash = 14695981039346656037ull;
+    const auto mix = [&](std::uint64_t value) {
+        vertexHash ^= value;
+        vertexHash *= 1099511628211ull;
+    };
+    mix(vertex.resources.size());
+    for (const auto& resource : vertex.resources) {
+        mix(resource.fields[3]);
+        mix(resource.fields[1] >> 16u);
+    }
+    return vertexHash;
+}
+
+void ApplyPartialThreads(ShaderRecompiler::ShaderComputeStageInfo& compute, const DispatchFacts& facts, const Registers& shader) {
+    const std::array<std::uint32_t, 3> groups{facts.groupsX, facts.groupsY, facts.groupsZ};
+    if (!facts.indirect && (facts.initiator & 0x20u) != 0u) {
+        for (std::uint32_t axis = 0; axis < 3; ++axis) {
+            if (groups[axis] % compute.numThreads[axis] != 0u) compute.partialThreads = groups;
+        }
+    }
+    if (!facts.indirect && (facts.initiator & 0x2u) != 0u) {
+        const auto partial = Pm4::PartialGroupThreads(groups, {DriverDetail::readRegister(shader, 0x207), DriverDetail::readRegister(shader, 0x208), DriverDetail::readRegister(shader, 0x209)});
+        if (partial != std::array<std::uint32_t, 3>{}) compute.partialThreads = partial;
+    }
 }
 
 void NoteLaneFlip() {

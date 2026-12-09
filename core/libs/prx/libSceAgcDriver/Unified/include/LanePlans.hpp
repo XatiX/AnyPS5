@@ -1,0 +1,188 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_LANEPLANS_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_LANEPLANS_HPP
+
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace AgcDriver::DriverDetail {
+struct ShaderSnapshot;
+}
+
+namespace AgcDriver::Unified::Resolve::Plans {
+
+enum class Miss : std::uint8_t {
+    None,
+    NoPlan,
+    KeyChanged,
+    ImageMoved,
+    GpuOwned,
+    Unreadable,
+    Unsafe,
+    ShortUserData,
+    Allocations,
+    Check,
+    GpuWritten,
+    Poisoned,
+    Sync,
+    VerifyFrame,
+    Unplanned,
+    Count,
+};
+
+enum class Check : std::uint8_t {
+    Patch,
+    Program,
+    UserData,
+    Vertex,
+    PartialThreads,
+    Images,
+    Owners,
+    Slots,
+    Threw,
+    Count,
+};
+
+enum class Count : std::uint8_t {
+    Learned,
+    Refused,
+    Evicted,
+    Poisoned,
+    VerifyCompared,
+    VerifyMismatches,
+    Count,
+};
+
+inline constexpr std::size_t Ways = 4;
+inline constexpr std::uint64_t IdleFrames = 8;
+inline constexpr std::uint64_t PoisonFrames = 30;
+inline constexpr std::uint64_t RefusalFrames = 60;
+inline constexpr std::size_t PlanCap = 32768;
+inline constexpr std::size_t ByteCap = std::size_t{256} << 20u;
+
+[[nodiscard]] bool Enabled();
+[[nodiscard]] std::uint32_t VerifyEvery();
+[[nodiscard]] bool VerifyFrame(std::uint64_t frame);
+[[nodiscard]] std::uint64_t Frame();
+void NoteFlip();
+
+struct StageLearn {
+    bool plannable = false;
+    const char* refusal = nullptr;
+    Heap::Stamps stamps{};
+    std::uint64_t storageWrittenVersion = 0;
+    std::vector<std::weak_ptr<const void>> owners;
+    std::vector<Heap::ImageUse> imageUses;
+    std::vector<Heap::Span> imageSpans;
+    std::vector<std::pair<std::uint32_t, const char*>> samplerDowngrades;
+};
+
+struct StageSource {
+    std::shared_ptr<const DriverDetail::ShaderSnapshot> snapshot;
+    std::uint64_t address = 0;
+    std::uint8_t type = 0;
+    std::uint32_t resourceRegister = 0;
+    std::uint32_t userDataBase = 0;
+    std::uint32_t hiddenUserWords = 0;
+    bool compute = false;
+    bool nullPixel = false;
+    bool decodesVertex = false;
+};
+
+struct PlanStage {
+    StageSource source;
+    StageProgram program;
+    std::vector<std::uint32_t> slots;
+    std::vector<Heap::DeferredImage> deferredImages;
+    StageLearn learn;
+};
+
+struct Plan {
+    std::uint64_t key = 0;
+    bool dispatch = false;
+    const char* refusal = nullptr;
+    std::uint64_t until = 0;
+    std::vector<PlanStage> stages;
+    std::vector<std::pair<std::uint32_t, PatchWord>> compared;
+    std::uint32_t patchCount = 0;
+    std::vector<GuestUse> targetUses;
+    Bindings::Layout layout;
+    std::shared_ptr<const Graphics::State> state;
+    std::optional<ShaderRecompiler::ShaderComputeStageInfo> compute;
+    std::array<std::uint32_t, 3> partialThreads{};
+    std::size_t bytes = 0;
+    mutable std::atomic<std::uint64_t> used{0};
+};
+
+struct Found {
+    std::array<std::shared_ptr<const Plan>, Ways> plans;
+    std::size_t count = 0;
+    bool poisoned = false;
+};
+
+[[nodiscard]] Found Lookup(std::uint64_t key, std::uint64_t frame);
+void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame);
+void Poison(std::uint64_t key, std::uint64_t frame);
+void EndFrame(std::uint64_t frame);
+void Clear();
+[[nodiscard]] std::size_t PlanCount();
+[[nodiscard]] std::size_t PlanBytes();
+[[nodiscard]] std::size_t EstimateBytes(const Plan& plan);
+[[nodiscard]] bool SameLists(const Plan& left, const Plan& right);
+
+using ProgramLookup = std::shared_ptr<const DriverDetail::ShaderSnapshot> (*)(const void* registry, std::uint64_t address, std::uint8_t type);
+using BufferUseFunction = void (*)(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo);
+
+struct Live {
+    const Operation* operation = nullptr;
+    std::span<const PatchWord> patch;
+    const Registers* shader = nullptr;
+    const void* registry = nullptr;
+    ProgramLookup lookup = nullptr;
+    BufferUseFunction bufferUses = nullptr;
+    ReadLists::Reader reader;
+    ReadLists::GuestPageCache* cache = nullptr;
+    std::uint64_t allocationsGeneration = 0;
+    std::uint64_t storageWrittenVersion = 0;
+    Heap::Stamps now{};
+};
+
+[[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords);
+[[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check);
+[[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
+[[nodiscard]] std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full);
+
+void Note(Miss miss);
+void NoteCheck(Check check);
+void Note(Count count, std::uint64_t amount = 1);
+void NoteRefusal(const char* reason);
+[[nodiscard]] std::uint64_t Counted(Miss miss);
+[[nodiscard]] std::uint64_t Counted(Count count);
+[[nodiscard]] std::string CensusText();
+
+template <typename Enqueue, typename Push>
+bool PushInOrder(std::mutex& commit, bool (*pending)(void*), void* context, const Enqueue& enqueue, const Push& push) {
+    std::unique_lock lock(commit, std::try_to_lock);
+    if (!lock.owns_lock() || pending(context)) {
+        if (lock.owns_lock()) lock.unlock();
+        enqueue();
+        return false;
+    }
+    push();
+    return true;
+}
+
+}
+
+#endif

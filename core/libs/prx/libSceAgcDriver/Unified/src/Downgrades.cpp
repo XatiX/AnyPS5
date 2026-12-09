@@ -143,6 +143,7 @@ std::string_view KindName(Kind kind) {
         case Kind::ExistingPacket: return "existing-packet";
         case Kind::StreamDemoted: return "stream-demoted";
         case Kind::ReadListMismatch: return "read-list-mismatch";
+        case Kind::ReplayMismatch: return "replay-mismatch";
         default: return "unknown";
     }
 }
@@ -165,6 +166,7 @@ Severity SeverityOf(Kind kind) {
         case Kind::MetadataClearRefused:
         case Kind::HtileClearRefused:
         case Kind::ReadListMismatch: return Severity::Severe;
+        case Kind::ReplayMismatch: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;
         case Kind::ExistingPath:
         case Kind::StorageRecordMissing:

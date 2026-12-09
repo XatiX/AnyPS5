@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -244,28 +246,42 @@ struct ResolveInput {
     const DriverDetail::Submission* submission = nullptr;
     std::vector<OperationGuard> ownedGuards;
     const std::vector<OperationGuard>* guards = nullptr;
+    std::span<const PatchWord> patch;
+    std::vector<PatchWord> ownedPatch;
+    bool patchOwned = false;
 
     [[nodiscard]] const QueueState& Live() const { return *state; }
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return guards != nullptr ? *guards : ownedGuards; }
+    [[nodiscard]] std::span<const PatchWord> Patch() const { return patchOwned ? std::span<const PatchWord>(ownedPatch) : patch; }
 };
 
-ResolveInput viewOf(const DecodeState& state) {
+bool plansOperation(const Operation& operation) {
+    return Plans::Enabled() && (IsDraw(operation.kind) || IsDispatch(operation.kind));
+}
+
+ResolveInput viewOf(const DecodeState& state, const Operation& operation) {
     ResolveInput input;
     input.state = std::shared_ptr<const QueueState>(std::shared_ptr<const QueueState>{}, &state.Live());
     input.held = state.Held();
     input.submission = state.CurrentSubmission();
     input.guards = &state.Guards();
+    if (plansOperation(operation)) input.patch = state.Patch(operation);
     return input;
 }
 
-ResolveInput copyOf(const DecodeState& state) {
+ResolveInput copyOf(const DecodeState& state, const Operation& operation) {
     ResolveInput input;
     input.state = std::make_shared<const QueueState>(state.Live());
     input.held = state.Held();
     input.submission = state.CurrentSubmission();
     input.ownedGuards = state.Guards();
+    if (plansOperation(operation)) {
+        const auto patch = state.Patch(operation);
+        input.ownedPatch.assign(patch.begin(), patch.end());
+        input.patchOwned = true;
+    }
     return input;
 }
 
@@ -955,6 +971,11 @@ struct BuiltDrawJob {
     bool verify = false;
     bool dispatch = false;
     bool passthrough = false;
+    bool replayed = false;
+    bool learn = false;
+    std::shared_ptr<const ResolvedDraw> check;
+    std::vector<PatchWord> patch;
+    std::vector<Plans::StageLearn> learned;
     ShaderRecompiler::SpirvTarget wave32;
     ShaderRecompiler::SpirvTarget wave64;
     ProgramSet programs;
@@ -1063,6 +1084,7 @@ public:
             surfaceDevice.reset();
             std::fprintf(stderr, "[recode-resolve] device replaced: image records dropped, they refill from guest memory\n");
         }
+        Plans::Clear();
         attached = device;
         attachedShared.store(device, std::memory_order_release);
         attachedDevice.store(device.get(), std::memory_order_release);
@@ -1164,6 +1186,7 @@ public:
         if (operation.kind == OpKind::Flip) {
             noteRepeatFrame();
             NoteLaneFlip();
+            if (Plans::Enabled()) Plans::NoteFlip();
         }
         if (IsDispatch(operation.kind)) {
             if (!routesQueue(operation.queue)) return;
@@ -1173,6 +1196,11 @@ public:
                     waitCapturedWriters(operation.queue);
                 }
                 awaitOwnRecord(operation.queue);
+                auto attempt = Plans::Enabled() ? attemptReplay(operation, state, true) : PlanAttempt{};
+                if (attempt.resolved != nullptr && !attempt.verify) {
+                    pushReplayed(operation, state, std::move(attempt.resolved), true);
+                    return;
+                }
                 auto job = std::make_shared<BuiltDrawJob>();
                 job->operation = operation;
                 copyBuildState(job->queueState, state.Live());
@@ -1184,6 +1212,7 @@ public:
                 job->templates = &templates;
                 job->verify = verifyTemplates();
                 job->dispatch = true;
+                takeAttempt(*job, std::move(attempt));
                 job->wave32 = computeWave32;
                 job->wave64 = computeWave64;
                 {
@@ -1224,6 +1253,7 @@ public:
             return;
         }
         if (!IsDraw(operation.kind)) {
+            if (Plans::Enabled()) Plans::Note(Plans::Miss::Sync);
             if (workerCommits() && Loop::OwnsLoop() && (!orderingWait(operation) || (!resolvesAfterRecord(operation.queue) && !resolvesAfterWaits(operation.queue))) && deferBehindBuilds(operation, state)) return;
             drainQueue(operation.queue, 0u, false, "awaiting builds: before a non-draw");
             if (Loop::OwnsLoop()) {
@@ -1250,6 +1280,11 @@ public:
                 waitCapturedWriters(operation.queue);
             }
             awaitOwnRecord(operation.queue);
+            auto attempt = Plans::Enabled() ? attemptReplay(operation, state, false) : PlanAttempt{};
+            if (attempt.resolved != nullptr && !attempt.verify) {
+                pushReplayed(operation, state, std::move(attempt.resolved), false);
+                return;
+            }
             auto job = std::make_shared<BuiltDrawJob>();
             job->operation = operation;
             copyBuildState(job->queueState, state.Live());
@@ -1260,6 +1295,7 @@ public:
             job->fixedSlots = fixedSlots;
             job->templates = &templates;
             job->verify = verifyTemplates();
+            takeAttempt(*job, std::move(attempt));
             {
                 std::lock_guard pendingLock(pendingMutex);
                 pendingBuilds[operation.queue].push_back(job);
@@ -1495,7 +1531,7 @@ private:
         std::fprintf(stderr, "[recode-parallel-check] %llu pool builds rebuilt serially, %llu differed:%s\n", static_cast<unsigned long long>(parallelChecks), static_cast<unsigned long long>(parallelMismatches), kinds.c_str());
     }
 
-    std::shared_ptr<const ResolvedDraw> finishBuiltDispatch(BuiltDrawJob& job) {
+    std::shared_ptr<const ResolvedDraw> finishBuiltDispatch(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned = nullptr) {
         dispatchTotals.draws++;
         if (refill == nullptr) {
             dispatchTotals.noDevice++;
@@ -1521,7 +1557,7 @@ private:
             if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
         }
         const auto beforeTargets = dispatch.uses.size();
-        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.programs, beforeTargets, slotsStarted);
+        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.programs, beforeTargets, slotsStarted, learned);
         if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
             resolved->readHashes.clear();
             for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
@@ -1532,7 +1568,7 @@ private:
         return resolved;
     }
 
-    std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job) {
+    std::shared_ptr<const ResolvedDraw> finishBuiltDraw(BuiltDrawJob& job, std::vector<Plans::StageLearn>* learned = nullptr) {
         totals.draws++;
         if (refill == nullptr) {
             totals.noDevice++;
@@ -1577,7 +1613,238 @@ private:
         draw.targetBegin = beforeTargets;
         draw.targetEnd = draw.uses.size();
         draw.state = std::make_shared<const Graphics::State>(job.programs.decode.state);
-        return resolveStages(totals, std::move(draw), job.programs, beforeTargets, slotsStarted);
+        return resolveStages(totals, std::move(draw), job.programs, beforeTargets, slotsStarted, learned);
+    }
+
+    struct PlanAttempt {
+        std::shared_ptr<const ResolvedDraw> resolved;
+        bool verify = false;
+        bool learn = false;
+        std::vector<PatchWord> patch;
+    };
+
+    static std::shared_ptr<const DriverDetail::ShaderSnapshot> lookupProgram(const void* registry, std::uint64_t address, std::uint8_t type) {
+        return DriverDetail::ProgramSnapshot(*static_cast<const DriverDetail::ShaderRegistry*>(registry), address, {type});
+    }
+
+    PlanAttempt attemptReplay(const Operation& operation, const ResolveInput& state, bool dispatch) {
+        PlanAttempt attempt;
+        const auto started = std::chrono::steady_clock::now();
+        const auto frame = Plans::Frame();
+        const auto patch = state.Patch();
+        auto miss = Plans::Miss::NoPlan;
+        auto check = Plans::Check::Count;
+        std::shared_ptr<const Plans::Plan> used;
+        if (const auto gate = Plans::Gate(operation, patch.size()); gate != Plans::Miss::None) {
+            miss = gate;
+        } else {
+            const auto found = Plans::Lookup(operation.structure.key, frame);
+            if (found.poisoned) {
+                miss = Plans::Miss::Poisoned;
+            } else if (found.count != 0u && found.plans[0]->refusal != nullptr) {
+                miss = Plans::Miss::Unplanned;
+            } else {
+                attempt.learn = true;
+                if (found.count != 0u && memo != nullptr) {
+                    ReadLists::GuestPageCache cache;
+                    Plans::Live live;
+                    live.operation = &operation;
+                    live.patch = patch;
+                    live.shader = &state.Live().shader;
+                    live.registry = state.CurrentSubmission()->shaders.get();
+                    live.lookup = &Resolver::lookupProgram;
+                    live.bufferUses = &Resolver::bufferUses;
+                    live.reader = ReadLists::GuestReader(&cache);
+                    live.cache = &cache;
+                    live.allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                    live.storageWrittenVersion = storageWrittenVersion.load(std::memory_order_relaxed);
+                    live.now = memo->Now();
+                    for (std::size_t index = 0; index < found.count; ++index) {
+                        ResolvedDraw out;
+                        auto failed = Plans::Check::Count;
+                        const auto result = Plans::Replay(*found.plans[index], live, out, failed);
+                        if (result == Plans::Miss::None) {
+                            if (dispatch && !out.stages.empty() && ChecksReads(out.stages.front().program.codeAddress)) {
+                                for (std::size_t use = 0; use < out.uses.size(); ++use) {
+                                    const auto& entry = out.uses[use];
+                                    out.readHashes.push_back(entry.write || use >= out.imageBegin || entry.size > (1ull << 20u) ? 0u : HashGuestRange(entry.address, entry.size));
+                                }
+                            }
+                            attempt.resolved = std::make_shared<const ResolvedDraw>(std::move(out));
+                            used = found.plans[index];
+                            miss = Plans::Miss::None;
+                            break;
+                        }
+                        if (index == 0u) {
+                            miss = result;
+                            check = failed;
+                        }
+                    }
+                }
+            }
+        }
+        if (attempt.resolved != nullptr) {
+            attempt.learn = false;
+            used->used.store(frame, std::memory_order_relaxed);
+            if (Plans::VerifyFrame(frame)) {
+                attempt.verify = true;
+                miss = Plans::Miss::VerifyFrame;
+            } else if (Downgrades::Active()) {
+                for (const auto& stage : used->stages) {
+                    if (stage.learn.samplerDowngrades.empty()) continue;
+                    const Downgrades::ProgramScope programScope(stage.program.codeAddress);
+                    for (const auto& [code, message] : stage.learn.samplerDowngrades) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, code, message);
+                }
+            }
+        }
+        if (miss == Plans::Miss::Check && check != Plans::Check::Count) Plans::NoteCheck(check);
+        if (attempt.learn) attempt.patch.assign(patch.begin(), patch.end());
+        Plans::Note(miss);
+        StageCosts::Note(StageCosts::Stage::Replay, elapsed(started), miss == Plans::Miss::None ? 1u : 0u);
+        return attempt;
+    }
+
+    static void takeAttempt(BuiltDrawJob& job, PlanAttempt attempt) {
+        job.learn = attempt.learn;
+        job.patch = std::move(attempt.patch);
+        if (attempt.verify) job.check = std::move(attempt.resolved);
+    }
+
+    void finishReplayed(const Operation& operation, const ResolvedDraw& draw, bool dispatch) {
+        if (!dispatch) noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(draw.targetBegin, draw.targetEnd - draw.targetBegin));
+        noteWriters(operation, &draw);
+        if (!dispatch) return;
+        const auto device = attachedShared.load(std::memory_order_acquire);
+        const auto* bound = context.get();
+        if (device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, draw);
+    }
+
+    void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch) {
+        const auto queue = operation.queue;
+        auto item = loopItem(operation, resolved, state);
+        struct Pending {
+            Resolver* resolver;
+            std::uint32_t queue;
+        } pending{this, queue};
+        const auto builds = [](void* raw) {
+            auto& self = *static_cast<Pending*>(raw);
+            std::lock_guard pendingLock(self.resolver->pendingMutex);
+            const auto found = self.resolver->pendingBuilds.find(self.queue);
+            return found != self.resolver->pendingBuilds.end() && !found->second.empty();
+        };
+        Plans::PushInOrder(commitMutexFor(queue), +builds, &pending, [&] {
+            auto job = std::make_shared<BuiltDrawJob>();
+            job->operation = operation;
+            job->passthrough = true;
+            job->replayed = true;
+            job->dispatch = dispatch;
+            job->item = std::move(item);
+            job->done.store(true, std::memory_order_release);
+            {
+                std::lock_guard pendingLock(pendingMutex);
+                pendingBuilds[queue].push_back(std::move(job));
+            }
+            askCommit(queue);
+        }, [&] {
+            finishReplayed(operation, *resolved, dispatch);
+            Loop::QueueFor(queue).Push(std::move(item));
+            notePushed(operation);
+        });
+    }
+
+    void verifyReplay(const BuiltDrawJob& job, const ResolvedDraw* full) {
+        Plans::Note(Plans::Count::VerifyCompared);
+        const auto difference = full == nullptr ? std::string("full resolve refused") : Plans::Difference(*job.check, *full);
+        if (difference.empty()) return;
+        Plans::Note(Plans::Count::VerifyMismatches);
+        Plans::Poison(job.operation.structure.key, Plans::Frame());
+        const auto code = job.check->stages.empty() ? 0u : job.check->stages.back().program.codeAddress;
+        Downgrades::Note(code, Downgrades::Kind::ReplayMismatch, job.dispatch ? 1u : 0u, difference);
+    }
+
+    void learnPlan(const BuiltDrawJob& job, const ResolvedDraw& draw) {
+        const auto frame = Plans::Frame();
+        const auto key = job.operation.structure.key;
+        const auto refuse = [&](const char* reason) {
+            Plans::Note(Plans::Count::Refused);
+            Plans::NoteRefusal(reason);
+            auto marker = std::make_shared<Plans::Plan>();
+            marker->key = key;
+            marker->dispatch = job.dispatch;
+            marker->refusal = reason;
+            marker->until = frame + Plans::RefusalFrames;
+            marker->bytes = sizeof(Plans::Plan);
+            Plans::Store(std::move(marker), frame);
+        };
+        if (!draw.complete) return refuse("incomplete");
+        if (!fastStagesEnabled()) return refuse("fast stages off");
+        if (job.learned.size() != draw.stages.size() || draw.stages.empty()) return refuse("stages not learned");
+        if (job.patch.size() != job.operation.structure.patchCount) return refuse("patch truncated");
+        auto plan = std::make_shared<Plans::Plan>();
+        plan->key = key;
+        plan->dispatch = job.dispatch;
+        plan->patchCount = static_cast<std::uint32_t>(job.patch.size());
+        for (std::size_t index = 0; index < job.patch.size(); ++index) {
+            const auto source = job.patch[index].Source();
+            if (source == PatchSource::Context || source == PatchSource::UserConfig) plan->compared.emplace_back(static_cast<std::uint32_t>(index), job.patch[index]);
+        }
+        std::vector<Plans::StageSource> sources;
+        if (job.dispatch) {
+            if (draw.stages.size() != 1u || job.programs.computeSnapshot == nullptr || !job.programs.compute.has_value()) return refuse("dispatch without its program");
+            plan->compute = job.programs.compute;
+            auto applied = *job.programs.compute;
+            ApplyPartialThreads(applied, job.operation.dispatch, job.queueState.shader);
+            plan->partialThreads = applied.partialThreads;
+            Plans::StageSource source;
+            source.snapshot = job.programs.computeSnapshot;
+            source.address = draw.stages.front().program.codeAddress;
+            source.type = 0u;
+            source.resourceRegister = 0x213u;
+            source.userDataBase = 0x240u;
+            source.compute = true;
+            sources.push_back(std::move(source));
+        } else {
+            const auto& decode = job.programs.decode;
+            const auto& stages = decode.state.stages;
+            if (stages.mesh || stages.tessellation || stages.tessellationGeometry) return refuse("mesh or tessellation");
+            if (decode.programs.size() != draw.stages.size()) return refuse("program count");
+            for (const auto& program : decode.programs) {
+                if (program.snapshot == nullptr) return refuse("program without a snapshot");
+                if (program.merged) return refuse("merged program");
+                if (program.tailContinuation != nullptr) return refuse("user data tail continuation");
+                const auto stage = program.binary.stage;
+                if (stage != ShaderRecompiler::ShaderStage::Vertex && stage != ShaderRecompiler::ShaderStage::Fragment) return refuse("stage kind");
+                Plans::StageSource source;
+                source.snapshot = program.snapshot;
+                source.address = program.binary.codeAddress;
+                source.type = stage == ShaderRecompiler::ShaderStage::Fragment ? 1u : 2u;
+                source.resourceRegister = program.resourceRegister;
+                source.userDataBase = program.userDataBase;
+                source.hiddenUserWords = 8u - std::min(program.firstUserSgpr, 8u);
+                source.nullPixel = program.nullPixel;
+                source.decodesVertex = stage != ShaderRecompiler::ShaderStage::Fragment;
+                if (job.submission == nullptr || job.submission->shaders == nullptr || lookupProgram(job.submission->shaders.get(), source.address, source.type) != program.snapshot) return refuse("program snapshot not stable");
+                sources.push_back(std::move(source));
+            }
+            if (draw.state == nullptr) return refuse("no state");
+            plan->targetUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetBegin), draw.uses.begin() + static_cast<std::ptrdiff_t>(draw.targetEnd));
+            plan->state = draw.state;
+        }
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            const auto& resolved = draw.stages[index];
+            const auto& learned = job.learned[index];
+            if (!learned.plannable) return refuse(learned.refusal != nullptr ? learned.refusal : "stage not plannable");
+            if (resolved.program.readList == nullptr) return refuse("stage without a read list");
+            if (resolved.tableMap != nullptr) return refuse("image tables");
+            if (!resolved.program.targetMerges.empty()) return refuse("target merges");
+            if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
+            if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.programs.decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
+            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned});
+        }
+        plan->layout = draw.layout;
+        plan->bytes = Plans::EstimateBytes(*plan);
+        Plans::Note(Plans::Count::Learned);
+        Plans::Store(std::move(plan), frame);
     }
 
     bool deferBehindBuilds(const Operation& operation, const ResolveInput& state) {
@@ -1721,6 +1988,7 @@ private:
 
     void commitJob(std::uint32_t queue, BuiltDrawJob& job) {
         if (job.passthrough) {
+            if (job.replayed && job.item.resolved != nullptr) finishReplayed(job.operation, *job.item.resolved, job.dispatch);
             Loop::QueueFor(queue).Push(std::move(job.item));
             notePushed(job.operation);
             return;
@@ -1733,10 +2001,13 @@ private:
         {
             std::lock_guard lock(mutex);
             if (checksParallelBuilds()) checkBuiltDraw(job);
-            draw = job.dispatch ? finishBuiltDispatch(job) : finishBuiltDraw(job);
+            auto* learned = job.learn ? &job.learned : nullptr;
+            draw = job.dispatch ? finishBuiltDispatch(job, learned) : finishBuiltDraw(job, learned);
             device = attached;
             bound = context.get();
         }
+        if (job.check != nullptr) verifyReplay(job, draw.get());
+        if (job.learn && draw != nullptr) learnPlan(job, *draw);
         noteWriters(job.operation, draw.get());
         if (tracesLaneWaits()) noteLaneWait(job, draw != nullptr && !draw->stages.empty() ? draw->stages.back().program.codeAddress : 0u);
         if (job.dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
@@ -1913,7 +2184,8 @@ private:
         return resolved;
     }
 
-    std::shared_ptr<const ResolvedDraw> resolveStages(Totals& counts, ResolvedDraw draw, ProgramSet& programs, std::size_t beforeTargets, std::chrono::steady_clock::time_point slotsStarted) {
+    std::shared_ptr<const ResolvedDraw> resolveStages(Totals& counts, ResolvedDraw draw, ProgramSet& programs, std::size_t beforeTargets, std::chrono::steady_clock::time_point slotsStarted, std::vector<Plans::StageLearn>* learned = nullptr) {
+        if (learned != nullptr) learned->clear();
         std::string reason;
         const auto beforeBuffers = draw.uses.size();
         const auto placeholdersBefore = refill->Counts().placeholders;
@@ -1998,6 +2270,18 @@ private:
                         }
                         tablePlaceholdersHere += refill->Counts().placeholders - tablePlaceholders;
                         counts.tableStages++;
+                    }
+                    if (learned != nullptr) {
+                        Plans::StageLearn learn;
+                        learn.refusal = entry.hasTableMap ? "image tables" : nullptr;
+                        learn.plannable = learn.refusal == nullptr;
+                        learn.stamps = entry.stamps;
+                        learn.storageWrittenVersion = entry.storageWrittenVersion;
+                        learn.owners = entry.owners;
+                        learn.imageUses = entry.imageUses;
+                        learn.imageSpans = entry.nonDeferredImageSpans;
+                        learn.samplerDowngrades = entry.samplerDowngrades;
+                        learned->push_back(std::move(learn));
                     }
                     draw.stages.push_back(std::move(resolved));
                     continue;
@@ -2149,6 +2433,24 @@ private:
                 resolvedTables = std::move(tables);
                 tablePlaceholdersHere += refill->Counts().placeholders - tablePlaceholders;
                 counts.tableStages++;
+            }
+            if (learned != nullptr) {
+                Plans::StageLearn learn;
+                const bool placeholders = refill->Counts().placeholders != stagePlaceholdersBefore;
+                const bool writtenStorage = std::ranges::any_of(requests, [](const Heap::SlotRequest& request) { return (request.flags & (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) == (Heap::RequestFlag::Storage | Heap::RequestFlag::Written); });
+                learn.refusal = !canFastStage ? "stage not memoizable" : hasTableMap ? "image tables" : placeholders ? "placeholders" : writtenStorage ? "written storage image" : nullptr;
+                learn.plannable = learn.refusal == nullptr;
+                learn.stamps = beforeStamps;
+                learn.storageWrittenVersion = beforeStorageVer;
+                for (const auto& owner : resolved.owners) learn.owners.push_back(owner);
+                learn.imageUses.assign(imageUses.begin() + static_cast<std::ptrdiff_t>(beforeStageImageUses), imageUses.end());
+                if (!resolved.owners.empty()) {
+                    for (const auto& use : learn.imageUses) {
+                        if (use.memory.bytes != 0u) learn.imageSpans.push_back(use.memory);
+                    }
+                }
+                learn.samplerDowngrades = stageSamplerDowngrades;
+                learned->push_back(std::move(learn));
             }
             counts.fastStageMisses++;
             if (canFastStage && refill->Counts().placeholders != stagePlaceholdersBefore) counts.fastStageWhy[6]++;
@@ -2826,10 +3128,10 @@ void resolveLoop() {
 
 void Consume(const Operation& operation, const DecodeState& state) {
     if (!resolvesOnOwnThread()) {
-        consumeInput(operation, viewOf(state));
+        consumeInput(operation, viewOf(state, operation));
         return;
     }
-    auto input = copyOf(state);
+    auto input = copyOf(state, operation);
     auto& jobs = resolveJobs();
     std::unique_lock lock(jobs.mutex);
     if (!jobs.started) {
