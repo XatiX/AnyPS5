@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include <algorithm>
 #include <chrono>
@@ -88,6 +89,9 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
         lane->state.SetUses(uses);
         Lane& created = *lane;
         created.thread = std::thread([this, &created, queue] {
+            char name[16];
+            std::snprintf(name, sizeof(name), "rc lane %x", static_cast<unsigned>(queue));
+            AgcDriver::DriverDetail::NameDriverThread(name);
             StartLaneSampler(queue);
             run(created);
         });

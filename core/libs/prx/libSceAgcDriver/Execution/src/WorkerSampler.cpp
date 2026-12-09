@@ -6,12 +6,14 @@
 #include <cstring>
 #ifdef _WIN32
 #include "prx/libSceAgcDriver/Execution/include/StackWalk.hpp"
+#include "prx/libc/include/general/ThreadName.hpp"
 #include <windows.h>
 #include <tlhelp32.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cwchar>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -46,6 +48,7 @@ std::jthread laneSamplerThread;
 std::jthread builderSamplerThread;
 std::jthread loopSamplerThread;
 std::jthread hostCopySamplerThread;
+std::jthread namedSamplerThread;
 
 std::optional<std::string> ConfiguredPath(const wchar_t* value) {
     if (value == nullptr) return std::nullopt;
@@ -369,6 +372,58 @@ void StartCallingThreadSampler(const std::optional<std::string>& path, std::jthr
     });
 }
 
+HANDLE OpenNamedThread(const std::wstring& name) {
+    using GetThreadDescriptionFunction = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto getDescription = ThreadName::Resolve<GetThreadDescriptionFunction>("GetThreadDescription");
+    if (getDescription == nullptr) return nullptr;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    const DWORD process = GetCurrentProcessId();
+    HANDLE found = nullptr;
+    for (BOOL more = Thread32First(snapshot, &entry); more && found == nullptr; more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != process) continue;
+        const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+        if (thread == nullptr) continue;
+        PWSTR description = nullptr;
+        if (SUCCEEDED(getDescription(thread, &description)) && description != nullptr) {
+            if (std::wcscmp(description, name.c_str()) == 0) found = thread;
+            LocalFree(description);
+        }
+        if (found != thread) CloseHandle(thread);
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+
+void StartNamedSampler() {
+    static std::atomic<bool> started{false};
+    const auto path = ConfiguredPath(_wgetenv(L"APS5_SAMPLE_NAMED"));
+    const wchar_t* name = _wgetenv(L"APS5_SAMPLE_NAMED_THREAD");
+    if (!path || name == nullptr || started.exchange(true, std::memory_order_acq_rel)) return;
+    namedSamplerThread = Libc::StartHostJThread([path = *path, name = std::wstring(name)](std::stop_token token) {
+        HANDLE target = nullptr;
+        while (!token.stop_requested() && (target = OpenNamedThread(name)) == nullptr) std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (target == nullptr) return;
+        auto sampler = std::make_unique<Sampler>();
+        sampler->target = target;
+        sampler->path = path;
+        sampler->depth = Sampler::WorkerDepth;
+        sampler->keepStacks = true;
+        auto flushed = std::chrono::steady_clock::now();
+        while (!token.stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            sampler->sample();
+            if (std::chrono::steady_clock::now() - flushed > std::chrono::seconds(20)) {
+                sampler->write();
+                flushed = std::chrono::steady_clock::now();
+            }
+        }
+        sampler->write();
+    });
+}
+
 }
 
 void StartWorkerSampler(std::uint32_t queue) {
@@ -398,6 +453,7 @@ void StartLaneSampler(std::uint32_t queue) {
 
 void StartLoopSampler(std::uint32_t queue) {
     if (queue == 0) StartProcessSampler();
+    StartNamedSampler();
     static const auto sampledQueue = [] {
         const char* value = std::getenv("APS5_SAMPLE_WORKER_QUEUE");
         return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
@@ -418,6 +474,8 @@ void StopWorkerSampler() {
     if (loopSamplerThread.joinable()) loopSamplerThread.join();
     hostCopySamplerThread.request_stop();
     if (hostCopySamplerThread.joinable()) hostCopySamplerThread.join();
+    namedSamplerThread.request_stop();
+    if (namedSamplerThread.joinable()) namedSamplerThread.join();
     processSamplerThread.request_stop();
     workerSamplerThread.request_stop();
     committerSamplerThread.request_stop();

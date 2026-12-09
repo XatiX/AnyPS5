@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include <atomic>
@@ -34,6 +35,7 @@ State& state() {
 }
 
 void run() {
+    AgcDriver::DriverDetail::NameDriverThread("rc releases");
     auto& shared = state();
     std::unique_lock lock(shared.mutex);
     for (;;) {

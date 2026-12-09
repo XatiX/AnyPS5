@@ -16,6 +16,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include <algorithm>
@@ -644,6 +645,7 @@ public:
 
 private:
     void run() {
+        AgcDriver::DriverDetail::NameDriverThread("rc item reaper");
         std::vector<Item> local;
         for (;;) {
             {
@@ -670,6 +672,9 @@ public:
     explicit Runner(std::uint32_t queue) : queue(queue) {}
 
     void Run() {
+        char name[16];
+        std::snprintf(name, sizeof(name), "rc runner %x", static_cast<unsigned>(queue));
+        AgcDriver::DriverDetail::NameDriverThread(name);
         StartLoopSampler(queue);
         auto& items = QueueFor(queue);
         Attach();
@@ -1769,6 +1774,7 @@ bool submitsOnPark() {
 }
 
 void runSharedThread() {
+    AgcDriver::DriverDetail::NameDriverThread("rc record");
     CommandEncoder::AttachThisThread();
     auto& shared = sharedThread();
     StartLoopSampler(0);

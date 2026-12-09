@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
@@ -793,6 +794,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
 }
 
 void MemoryCore::resolverLoop() {
+    AgcDriver::DriverDetail::NameDriverThread("rc owned faults");
     std::unique_lock lock(parkMutex);
     for (;;) {
         parkSignal.wait(lock, [&] { return resolverStop || !parked.empty(); });

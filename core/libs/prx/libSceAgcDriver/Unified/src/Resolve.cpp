@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -983,6 +984,9 @@ public:
             committed = onDone;
             started = true;
             for (std::size_t i = 0; i < poolWorkers(); ++i) std::thread([this, i] {
+                char name[16];
+                std::snprintf(name, sizeof(name), "rc builder %zu", i);
+                AgcDriver::DriverDetail::NameDriverThread(name);
                 if (i == 0u) StartBuilderSampler();
                 worker();
             }).detach();
@@ -1601,7 +1605,10 @@ private:
             commitAsked.insert(queue);
             if (!commitThreadStarted) {
                 commitThreadStarted = true;
-                std::thread([this] { commitLoop(); }).detach();
+                std::thread([this] {
+                    AgcDriver::DriverDetail::NameDriverThread("rc commit");
+                    commitLoop();
+                }).detach();
             }
         }
         commitThreadCv.notify_one();
@@ -2790,6 +2797,7 @@ ResolveJobs& resolveJobs() {
 }
 
 void resolveLoop() {
+    AgcDriver::DriverDetail::NameDriverThread("rc resolve");
     auto& jobs = resolveJobs();
     std::unique_lock lock(jobs.mutex);
     for (;;) {

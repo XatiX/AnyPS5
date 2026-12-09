@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 
@@ -215,6 +216,7 @@ void runRecords(std::uint64_t until) {
 }
 
 void encoderThread() {
+    AgcDriver::DriverDetail::NameDriverThread("rc encoder");
     auto& queue = ring();
     for (;;) {
         auto head = queue.head.load(std::memory_order_acquire);

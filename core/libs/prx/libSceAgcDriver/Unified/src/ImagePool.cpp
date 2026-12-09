@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
@@ -245,6 +246,7 @@ bool freesInline() {
 }
 
 void runDeferredFrees() {
+    AgcDriver::DriverDetail::NameDriverThread("rc image frees");
     auto& shared = deferredFrees();
     for (;;) {
         std::tuple<VkDevice, VkDeviceMemory, PFN_vkFreeMemory> next;

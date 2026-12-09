@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -573,6 +574,7 @@ public:
 
 private:
     void run() {
+        AgcDriver::DriverDetail::NameDriverThread("rc table reaper");
         for (;;) {
             std::vector<RetiredBatch> local;
             {
@@ -2172,6 +2174,7 @@ DrawPipelineBuilds& drawPipelineBuilds() {
 }
 
 void runDrawPipelineBuilds() {
+    AgcDriver::DriverDetail::NameDriverThread("rc draw builds");
     auto& builds = drawPipelineBuilds();
     for (;;) {
         std::unique_ptr<DrawPipelineJob> job;
@@ -4936,6 +4939,7 @@ private:
             return;
         }
         std::thread([this, context, &owner] {
+            AgcDriver::DriverDetail::NameDriverThread("rc replay");
             replayList(context, owner);
             listReplaying.store(false, std::memory_order_release);
         }).detach();
@@ -10028,6 +10032,7 @@ bool usesHostCopyThread() {
 }
 
 void hostCopyLoop() {
+    AgcDriver::DriverDetail::NameDriverThread("rc host copy");
     StartHostCopySampler();
     auto& copies = hostCopies();
     std::deque<HostCopyItem> batch;
