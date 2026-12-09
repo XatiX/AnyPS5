@@ -943,6 +943,7 @@ private:
     }
 
     void settleIdle() {
+        if (Record::RunNotesPending()) Record::FlushRunNotes();
         reportIdle();
         honourSubmitRequest();
         keepRecorderMoving();
@@ -974,6 +975,11 @@ private:
 
     void handle(const Item& item) {
         trace(item, "take");
+        if (Record::RunNotesPending()) {
+            const auto kind = item.operation.kind;
+            const bool operation = item.resolved != nullptr && item.guards.empty() && (kind == OpKind::Draw || kind == OpKind::DrawIndirect || kind == OpKind::Dispatch || kind == OpKind::DispatchIndirect);
+            Record::NoteLoopItem(item.operation.queue, item.operation.structure.run, operation);
+        }
         if (item.operation.predicated && item.guards.empty()) totals().predicated.fetch_add(1, std::memory_order_relaxed);
         if (item.operation.kind == OpKind::SubmissionEnd) {
             if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) hook->hook(hook->owner, item.operation.submission);

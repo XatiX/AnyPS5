@@ -1828,6 +1828,11 @@ bool marksDispatchWrites() {
     return marks;
 }
 
+std::atomic<bool>& pendingRunNotes() {
+    static std::atomic<bool> pending{false};
+    return pending;
+}
+
 bool buildsPipelinesAhead() {
     static const bool ahead = std::getenv("APS5_RECODE_ASYNC_COMPUTE_PIPELINES") != nullptr;
     return ahead;
@@ -2526,8 +2531,21 @@ public:
         return false;
     }
 
+    void NoteLoopItem(std::uint32_t queue, std::uint64_t run, bool operation) {
+        std::lock_guard lock(mutex);
+        if (operation && runNotes.SameRun(queue, run) && runNotes.Operations() < RecordPlans::RunNoteOperations) return;
+        flushRunNotes(RecordPlans::Flush::RunEnd);
+    }
+
+    void FlushRunNotes() {
+        std::lock_guard lock(mutex);
+        flushRunNotes(RecordPlans::Flush::Idle);
+    }
+
     void NoteRecordFrame() {
         std::lock_guard lock(mutex);
+        flushRunNotes(RecordPlans::Flush::Frame);
+        tapeRun.open = false;
         RecordPlans::SharedRuns().Close();
         RecordPlans::NoteFlip();
         static_cast<void>(RecordPlans::Shared().EndFrame(RecordPlans::Frame()));
@@ -3177,6 +3195,9 @@ public:
         targetMemo = {};
         recordTargetMemo = {};
         ++recordEpoch;
+        flushRunNotes(RecordPlans::Flush::Frame);
+        RecordPlans::BumpTapeEpoch();
+        tapeRun = {};
         planned = {};
         runStream = {};
         RecordPlans::Shared().Clear();
@@ -3877,6 +3898,11 @@ private:
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             const auto write = [&](std::uint64_t device, std::uint64_t bytes) {
+                if (planned.tapping) {
+                    const auto& span = hasMemo ? stage.knownBuffers[index] : Resolve::KnownBufferMemo{};
+                    tapDecisions.Add(RecordPlans::Field::Known, index, RecordPlans::SpanValue(span.address, span.bytes));
+                    if (hasMemo) tapCopy(index, span.address, device, bytes);
+                }
                 put(dword, static_cast<std::uint32_t>(device));
                 put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
@@ -4603,6 +4629,219 @@ private:
 
     void beginPlanned(const Resolve::ResolvedDraw& work, bool dispatch) {
         if (!RecordPlans::Enabled()) return;
+        decidePlanned(work, dispatch);
+        if (!RecordPlans::TapeEnabled()) return;
+        if (planned.replay && dispatch && planned.plan != nullptr) beginTape(work, *planned.plan);
+        planned.tapping = dispatch && (planned.learn || planned.verify) && !tapeDiagnostics();
+        if (planned.tapping) {
+            tapDecisions.Clear();
+            predictedDecisions.Clear();
+        }
+        if (!planned.tape) flushRunNotes(RecordPlans::Flush::Fallback);
+    }
+
+    static bool tapeDiagnostics() {
+        static const bool fixed = frameCapture().ops != 0u || nanCensus().draws != 0u || dumpsRecords() || tracedDrawState() != nullptr || !targetTraceList().empty() || hangMarking() || watchesBatchPrograms() || Images::WatchesRecords() || sourcesOfProgram() != 0u || dumpsSampledEnabled() || [] {
+            const char* value = std::getenv("APS5_RECODE_PROBE_OUTPUT");
+            return value != nullptr && *value != '\0';
+        }();
+        return fixed || Downgrades::Watching();
+    }
+
+    RecordPlans::RunStamp tapeStamp() const {
+        RecordPlans::RunStamp stamp;
+        stamp.heap = reinterpret_cast<std::uintptr_t>(Resolve::HeapDevice());
+        stamp.tapeEpoch = RecordPlans::TapeEpoch();
+        stamp.mapRetireEpoch = mapRetireEpoch;
+        stamp.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u;
+        const auto& residency = ResidencyService::Get();
+        stamp.removals = residency.Removals();
+        stamp.residencyFrame = residency.Frame();
+        stamp.consumeEpoch = MemoryCore::Get().ConsumeEpoch();
+        stamp.allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        stamp.metadataPending = metadataClears != nullptr && metadataClears->AnyPending();
+        stamp.diagnostics = tapeDiagnostics();
+        return stamp;
+    }
+
+    void flushRunNotes(RecordPlans::Flush cause) {
+        if (!runNotes.Pending()) return;
+        const auto started = TickClock::now();
+        static_cast<void>(runNotes.Drain(cause, Events::Shared()));
+        RecordPlans::Note(RecordPlans::Count::Epilogues);
+        pendingRunNotes().store(false, std::memory_order_release);
+        StageCosts::Note(StageCosts::Stage::RunEpilogue, elapsed(started), 1u);
+    }
+
+    void openTapeRun(std::uint32_t queue, std::uint64_t run) {
+        if (tapeRun.open && tapeRun.queue == queue && tapeRun.run == run) {
+            const auto consumeEpoch = MemoryCore::Get().ConsumeEpoch();
+            const auto residencyFrame = ResidencyService::Get().Frame();
+            tapeRun.stamp.metadataPending = metadataClears != nullptr && metadataClears->AnyPending();
+            if (consumeEpoch == tapeRun.stamp.consumeEpoch && residencyFrame == tapeRun.stamp.residencyFrame) return;
+            flushRunNotes(RecordPlans::Flush::Frame);
+            tapeRun.stamp = tapeStamp();
+            return;
+        }
+        flushRunNotes(RecordPlans::Flush::RunEnd);
+        tapeRun.open = true;
+        tapeRun.queue = queue;
+        tapeRun.run = run;
+        tapeRun.stamp = tapeStamp();
+        runNotes.Open(queue, run);
+    }
+
+    void beginTape(const Resolve::ResolvedDraw& work, RecordPlans::Plan& plan) {
+        openTapeRun(planned.queue, work.operation.structure.run);
+        if (!plan.taped) {
+            plannedMiss(RecordPlans::Miss::NoRecordPlan);
+            return;
+        }
+        const auto check = RecordPlans::CheckRun(plan.stamp, tapeRun.stamp);
+        if (check == RecordPlans::RunCheck::Diagnostics) {
+            planned.tapeMiss = RecordPlans::Miss::RunCheck;
+            return;
+        }
+        if (check != RecordPlans::RunCheck::None) {
+            plannedMiss(RecordPlans::Miss::RunCheck);
+            return;
+        }
+        if (!RecordPlans::RecordsCurrent(plan.records)) {
+            plannedMiss(RecordPlans::Miss::Records);
+            return;
+        }
+        if (runNotes.Operations() >= RecordPlans::RunNoteOperations) {
+            flushRunNotes(RecordPlans::Flush::Limit);
+            runNotes.Open(planned.queue, work.operation.structure.run);
+        }
+        runNotes.NoteOperation();
+        planned.tape = true;
+    }
+
+    void tapeUseRanges(const Resolve::ResolvedDraw& work, bool all) {
+        auto& readers = tapeReadersScratch;
+        auto& writers = tapeWritersScratch;
+        readers.clear();
+        writers.clear();
+        for (std::size_t index = 0; index < work.uses.size(); ++index) {
+            const auto& use = work.uses[index];
+            if (use.size == 0u) continue;
+            if (!all && (index >= work.imageBegin || (index >= work.targetBegin && index < work.targetEnd))) continue;
+            (use.write ? writers : readers).emplace_back(use.address, use.size);
+        }
+    }
+
+    bool tapePreClear(const Context& context, const Resolve::ResolvedDraw& work) {
+        auto* table = Resolve::Surfaces();
+        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return true;
+        if (shadowsGhosts() && !shadowGhosts.empty()) return false;
+        tapeUseRanges(work, false);
+        if (!Images::DepthRecordsOn()) {
+            if (tapeRun.depthGeneration != ~std::uint64_t{0}) {
+                tapeRun.depthGeneration = ~std::uint64_t{0};
+                tapeRun.depth.Assign({});
+            }
+        } else if (Images::Depths().Generation() != tapeRun.depthGeneration) {
+            tapeRun.depthGeneration = Images::Depths().ExtentSpans(tapeDepthScratch);
+            tapeRun.depth.Assign(tapeDepthScratch);
+        }
+        return RecordPlans::PreClear(*table, tapeRun.depth, tapeReadersScratch, tapeWritersScratch);
+    }
+
+    void tapPre(const Context& context, const Resolve::ResolvedDraw& work) {
+        auto* table = Resolve::Surfaces();
+        bool acted = shadowsGhosts() && !shadowGhosts.empty();
+        if (table != nullptr && context.recorder != nullptr && ownsImages() && !acted) {
+            tapeUseRanges(work, false);
+            auto& writers = tapeWritersScratch;
+            std::erase_if(writers, [](const auto& range) { return wideWrite(range.second); });
+            acted = !table->StaleOverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !table->GpuNewerOverlappingIn(writers).empty());
+            if (!acted && Images::DepthRecordsOn()) acted = !Images::Depths().OverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !Images::Depths().OverlappingAspectsIn(writers).empty());
+        }
+        tapDecisions.Add(RecordPlans::Field::Pre, 0u, acted ? 1u : 0u);
+    }
+
+    bool tapeReadsPending(const Resolve::ResolvedDraw& work) {
+        if (!runNotes.Pending()) return false;
+        tapeUseRanges(work, true);
+        if (runNotes.TouchesAny(tapeReadersScratch) || runNotes.TouchesAny(tapeWritersScratch) || runNotes.TouchesAny(work.decodeReads)) return true;
+        if (work.operation.dispatch.indirect && runNotes.Touches(work.operation.dispatch.indirectAddress, 3u * sizeof(std::uint32_t))) return true;
+        for (const auto& stage : work.stages) {
+            for (const auto& known : stage.knownBuffers) {
+                if (runNotes.Touches(known.address, known.bytes)) return true;
+            }
+        }
+        if (auto* table = Resolve::Surfaces(); table != nullptr && table->HasWork()) return true;
+        return false;
+    }
+
+    void deferRunNotes(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const char* source) {
+        for (const auto& [begin, end] : ranges) runNotes.Add(begin, end, 0u, source);
+        RouteMemory::NoteGpuWrites(ranges);
+        if (runNotes.Pending()) pendingRunNotes().store(true, std::memory_order_release);
+    }
+
+    static std::uint64_t slotsValue(std::span<const std::uint32_t> slots) {
+        return RecordPlans::BytesValue(std::as_bytes(slots));
+    }
+
+    void tapCopy(std::uint32_t index, std::uint64_t address, std::uint64_t device, std::uint64_t bytes) {
+        if (ring == nullptr || ringAddress == 0u || device < ringAddress || device >= ringAddress + RingBytes || bytes == 0u) return;
+        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>({bytes, RecordPlans::CopyHashBytes, ringAddress + RingBytes - device}));
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), length, false)) return;
+        const auto copied = std::span<const std::byte>(ring->Bytes().data() + (device - ringAddress), length);
+        const auto guest = std::span<const std::byte>(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address)), length);
+        if (RecordPlans::BytesValue(copied) != RecordPlans::BytesValue(guest)) tapDecisions.Add(RecordPlans::Field::Copies, index, RecordPlans::SpanValue(address, bytes));
+    }
+
+    static bool insideRecords(const std::vector<RecordPlans::LearnedRecord>& records, std::uint64_t address, std::uint64_t bytes) {
+        return std::ranges::any_of(records, [&](const RecordPlans::LearnedRecord& learned) {
+            const auto record = learned.record.lock();
+            return record != nullptr && record->key.address <= address && address + bytes <= record->key.address + record->key.bytes;
+        });
+    }
+
+    void predictDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, const RecordPlans::Plan& plan) {
+        const auto& stage = dispatch.stages.front();
+        auto& known = tapeKnownScratch;
+        known.clear();
+        RecordPlans::DispatchPatch patch;
+        patch.preClear = tapePreClear(context, dispatch);
+        patch.dispatch = RecordPlans::DispatchValue(dispatch.operation.dispatch.indirect, groups);
+        patch.knownPredicted = stage.program.variant != nullptr && stage.knownBuffers.size() == stage.program.variant->info.bindings.knownBufferCount;
+        if (patch.knownPredicted) {
+            for (const auto& buffer : stage.knownBuffers) known.emplace_back(buffer.address, buffer.bytes);
+        }
+        patch.known = known;
+        patch.keeps = plan.fixedKeeps + static_cast<std::uint32_t>(stage.owners.size());
+        patch.records = plan.records.size();
+        std::vector<RecordPlans::NoteRange> notes;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        for (const auto& use : dispatch.uses) {
+            if (!use.write || insideRecords(plan.records, use.address, use.size)) continue;
+            ranges.emplace_back(use.address, use.address + use.size);
+        }
+        keepNarrowRanges(ranges);
+        for (const auto& [begin, end] : ranges) notes.push_back({begin, end, 0u, nullptr});
+        patch.notes = RecordPlans::NotesValue(std::move(notes));
+        RecordPlans::PredictDispatch(plan.decisions, patch, predictedDecisions);
+        planned.predicted = true;
+    }
+
+    void endTape(const Resolve::ResolvedDraw& work, bool recorded) {
+        const auto kind = planned.dispatch ? RecordPlans::Kind::Dispatch : RecordPlans::Kind::Draw;
+        if (planned.tape && recorded) {
+            RecordPlans::NoteHit(kind, planned.partial ? RecordPlans::Hit::Partial : RecordPlans::Hit::Full);
+            return;
+        }
+        if (planned.tape) flushRunNotes(RecordPlans::Flush::Fallback);
+        auto miss = planned.tapeMiss != RecordPlans::Miss::None ? planned.tapeMiss : planned.miss;
+        if (miss == RecordPlans::Miss::None) miss = RecordPlans::Miss::Ineligible;
+        RecordPlans::NoteHit(kind, RecordPlans::Hit::Miss, miss);
+        static_cast<void>(work);
+    }
+
+    void decidePlanned(const Resolve::ResolvedDraw& work, bool dispatch) {
         planned = {};
         plannedCapture.Clear();
         RecordPlans::Note(RecordPlans::Count::Operations);
@@ -4652,6 +4891,7 @@ private:
         if (!planned.active) return;
         auto& runs = RecordPlans::SharedRuns();
         const auto frame = RecordPlans::Frame();
+        if (RecordPlans::TapeEnabled()) endTape(work, recorded);
         if (recorded && planned.replay) {
             RecordPlans::Note(RecordPlans::Count::Replayed);
             runs.Outcome(planned.queue, RecordPlans::Miss::None);
@@ -4664,6 +4904,7 @@ private:
             RecordPlans::Note(RecordPlans::Count::VerifyCompared);
             const auto* differs = RecordPlans::Difference(planned.plan->commands, plannedCapture.commands);
             const bool checked = differs != nullptr && !planned.dispatch && (std::string_view(differs) == "vertex input" || std::string_view(differs) == "pipeline");
+            if (differs == nullptr && planned.predicted) differs = RecordPlans::Compare(predictedDecisions, tapDecisions);
             if (checked) {
                 miss = std::string_view(differs) == "pipeline" ? RecordPlans::Miss::Pipeline : RecordPlans::Miss::Vertex;
                 planned.learn = true;
@@ -4699,10 +4940,18 @@ private:
         plan.fragmentLayout = planned.fragmentLayout;
         plan.vertexHash = planned.vertexHash;
         plan.masked = std::move(planned.masked);
+        if (planned.tapping) {
+            plan.taped = true;
+            plan.stamp = tapeStamp();
+            plan.records = std::move(planned.records);
+            plan.decisions = tapDecisions;
+            plan.fixedKeeps = planned.keeps >= planned.owners ? planned.keeps - planned.owners : 0u;
+        }
         static_cast<void>(RecordPlans::Shared().Learn(std::move(plan), frame));
     }
 
     std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1) {
+        if (runNotes.Pending() && runNotes.Touches(address, bytes)) flushRunNotes(RecordPlans::Flush::Reader);
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
         const auto copyStart = serveTimers ? TickClock::now() : TickClock::time_point{};
@@ -5615,12 +5864,27 @@ private:
         writtenRecords.clear();
         stageStorageImages.clear();
         auto dMark = TickClock::now();
+        if (planned.active && planned.verify && planned.tapping && planned.plan != nullptr && planned.plan->taped && !dispatch.stages.empty() && RecordPlans::RecordsCurrent(planned.plan->records)) predictDispatch(context, dispatch, groups, *planned.plan);
+        if (planned.tape) {
+            if (tapeReadsPending(dispatch)) flushRunNotes(RecordPlans::Flush::Reader);
+            else if (std::ranges::any_of(dispatch.stages, [](const Resolve::ResolvedStage& stage) { return !stage.deferredImages.empty() || tableImagesDeferred(stage); })) flushRunNotes(RecordPlans::Flush::Images);
+        }
         guardStream(dispatch, true);
         consumeForUses(dispatch);
-        writeBackForReaders(context, dispatch);
-        if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
-        handOverForWriters(context, dispatch);
-        if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+        if (planned.tape && tapePreClear(context, dispatch)) {
+            noteClashWrites(dispatch);
+            noteMetadataWrites(dispatch);
+        } else {
+            if (planned.tape) {
+                planned.partial = true;
+                flushRunNotes(RecordPlans::Flush::Partial);
+            }
+            if (planned.tapping) tapPre(context, dispatch);
+            writeBackForReaders(context, dispatch);
+            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
+            handOverForWriters(context, dispatch);
+            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+        }
         totals.dispatchSplit[0] += elapsed(dMark);
         if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
         dMark = TickClock::now();
@@ -7188,6 +7452,10 @@ private:
             plannedEmit(RecordPlans::Step::Layout, planned.mainLayout, 0u, 0u);
             plannedEmit(RecordPlans::Step::Pipeline, handleBits(pipeline->pipeline), 0u, 0u);
         }
+        if (planned.tapping) {
+            tapDecisions.Add(RecordPlans::Field::Layout, 0u, handleBits(main));
+            tapDecisions.Add(RecordPlans::Field::Pipeline, 0u, handleBits(pipeline->pipeline));
+        }
 
         recorder->OpenBatch();
         const auto serial = recorder->OpenBatchSerial();
@@ -7238,6 +7506,7 @@ private:
         if (!argsOk) {
             return false;
         }
+        if (planned.tapping && indirect && ring != nullptr && argumentBuffer == ring->Handle()) tapCopy(0xffffu, dispatch.operation.dispatch.indirectAddress, ringAddress + argumentOffset, 3u * sizeof(std::uint32_t));
         totals.dispatchSplit[2] += elapsed(dMark);
         dMark = TickClock::now();
 
@@ -7352,11 +7621,39 @@ private:
             plannedEmit(RecordPlans::Step::Push, 0u, 0u, static_cast<std::uint32_t>(push.size()));
             plannedEmit(RecordPlans::Step::Dispatch, 0u, 0u, 0u);
         }
-        recorder->Keep(pipeline);
-        if (workgroupSlice != nullptr) recorder->Keep(workgroupSlice);
-        for (const auto& owned : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owned));
-        if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
-        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
+        std::uint32_t keeps = 0;
+        const bool keptForPlan = planned.tape && planned.plan != nullptr && planned.plan->keptSerial == serial && planned.plan->pipeline == pipeline;
+        if (!keptForPlan) recorder->Keep(pipeline);
+        if (planned.tape && planned.plan != nullptr && planned.plan->pipeline == pipeline) planned.plan->keptSerial = serial;
+        ++keeps;
+        if (workgroupSlice != nullptr) {
+            recorder->Keep(workgroupSlice);
+            ++keeps;
+        }
+        for (const auto& owned : stage.owners) {
+            recorder->Keep(std::const_pointer_cast<void>(owned));
+            ++keeps;
+        }
+        if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) {
+            recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+            ++keeps;
+        }
+        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
+            recorder->Keep(cachedMirrorTable);
+            ++keeps;
+        }
+        if (planned.tapping) {
+            tapDecisions.Add(RecordPlans::Field::Sets, 0u, static_cast<std::uint64_t>(dynamicOffsetCount) | (workgroupSlice != nullptr ? 0x100u : 0u));
+            tapDecisions.Add(RecordPlans::Field::Push, 0u, push.size());
+            tapDecisions.Add(RecordPlans::Field::Barrier, 0u, (runs ? 1u : 0u) | (indirect ? 2u : 0u));
+            tapDecisions.Add(RecordPlans::Field::Dispatch, 0u, RecordPlans::DispatchValue(indirect, groups));
+            tapDecisions.Add(RecordPlans::Field::Keep, 0u, keeps);
+            if (hasStageOverrides && !stageOverridesScratch.empty() && stageOverridesScratch[0].hasWords) tapDecisions.Add(RecordPlans::Field::Slots, 0u, slotsValue(stageOverridesScratch[0].slots));
+            else tapDecisions.Cover(RecordPlans::Field::Slots);
+            planned.keeps = keeps;
+            planned.owners = static_cast<std::uint32_t>(stage.owners.size());
+        }
+        if (planned.tape && (!written.empty() || !writtenRecords.empty())) flushRunNotes(RecordPlans::Flush::Records);
         noteStorageWrites(context, *recorder, written, Downgrades::ProgramHash(stage.program.codeAddress));
         if (nanCensus().draws != 0u && (censusReads().empty() || !censusWriters().empty())) {
             for (const auto& record : writtenRecords) censusRecord(context, *recorder, record, Downgrades::ProgramHash(stage.program.codeAddress));
@@ -7386,7 +7683,25 @@ private:
             }
         }
         keepNarrowRanges(writtenRanges);
-        if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "dispatch writes");
+        if (planned.tapping) {
+            std::vector<RecordPlans::NoteRange> notes;
+            notes.reserve(writtenRanges.size());
+            for (const auto& [begin, end] : writtenRanges) notes.push_back({begin, end, 0u, nullptr});
+            tapDecisions.Add(RecordPlans::Field::Notes, 0u, RecordPlans::NotesValue(std::move(notes)));
+            planned.records.clear();
+            for (const auto& record : ownRecords) {
+                if (record != nullptr) planned.records.push_back({record, record->generation});
+            }
+            tapDecisions.Add(RecordPlans::Field::Records, 0u, planned.records.size());
+        }
+        if (!writtenRanges.empty()) {
+            if (planned.tape && RecordPlans::RunNotesEnabled() && ownRecords.empty() && written.empty()) {
+                deferRunNotes(writtenRanges, "dispatch writes");
+            } else {
+                if (planned.tape) RecordPlans::Note(RecordPlans::Count::NotesImmediate, writtenRanges.size());
+                Events::NoteRanges(writtenRanges, 0, "dispatch writes");
+            }
+        }
         restampOwnRecords(ownRecords, writtenRanges);
         if (marksDispatchWrites()) {
             for (const auto& [begin, end] : writtenRanges) {
@@ -9235,6 +9550,7 @@ private:
     }
 
     bool handOverShape(const Context& context, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, std::string& why) {
+        Images::RaiseGeneration(*record);
         applyMetadataClear(context, record, recordingProgram);
         static const bool dropsChangedByLive = std::getenv("APS5_RECODE_DROP_CHANGED_BY_LIVE") != nullptr;
         const bool changed = record->gpuNewer && table.ChangedSinceWrite(*record);
@@ -10232,6 +10548,14 @@ private:
         std::uint64_t vertexHash = 0;
         std::shared_ptr<const void> vertexInput;
         std::shared_ptr<const void> masked;
+        bool tape = false;
+        bool partial = false;
+        bool tapping = false;
+        bool predicted = false;
+        RecordPlans::Miss tapeMiss = RecordPlans::Miss::None;
+        std::vector<RecordPlans::LearnedRecord> records;
+        std::uint32_t keeps = 0;
+        std::uint32_t owners = 0;
     };
     struct RunStream {
         std::uint32_t queue = ~std::uint32_t{0};
@@ -10243,9 +10567,25 @@ private:
         std::vector<RecordPlans::StreamRange> ranges;
     };
     static constexpr std::size_t RunStreamRanges = 4096;
+    struct TapeRun {
+        bool open = false;
+        std::uint32_t queue = 0;
+        std::uint64_t run = 0;
+        RecordPlans::RunStamp stamp;
+        std::uint64_t depthGeneration = ~std::uint64_t{0};
+        RecordPlans::SpanIndex depth;
+    };
     PlannedOperation planned;
     RecordPlans::Capture plannedCapture;
     RunStream runStream;
+    TapeRun tapeRun;
+    RecordPlans::RunNotes runNotes;
+    RecordPlans::Decisions tapDecisions;
+    RecordPlans::Decisions predictedDecisions;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeReadersScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeWritersScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeDepthScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeKnownScratch;
     std::uint64_t recordEpoch = 0;
     VkBuffer mirrorTableHandle() {
         const auto& residency = ResidencyService::Get();
@@ -11460,6 +11800,20 @@ bool RecordColorMetadataPass(const Context& context, const Graphics::ColorMetada
 void NoteRecordFrame() {
     if (!RecordPlans::Enabled()) return;
     shared().NoteRecordFrame();
+}
+
+bool RunNotesPending() {
+    return pendingRunNotes().load(std::memory_order_acquire);
+}
+
+void NoteLoopItem(std::uint32_t queue, std::uint64_t run, bool operation) {
+    if (!RunNotesPending()) return;
+    shared().NoteLoopItem(queue, run, operation);
+}
+
+void FlushRunNotes() {
+    if (!RunNotesPending()) return;
+    shared().FlushRunNotes();
 }
 
 void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
