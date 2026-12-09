@@ -260,6 +260,7 @@ private:
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
     bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1);
+    bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     bool resolveOwnedFault(std::uint64_t address, bool write);

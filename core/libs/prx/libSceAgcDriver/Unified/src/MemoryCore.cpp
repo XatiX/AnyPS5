@@ -218,7 +218,14 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
         return proven;
     }
-    const auto hash = PageHash(page);
+    return rehashKnown(page, proven, PageHash(page));
+}
+
+bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash) {
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+    auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
+    if (!rehashEveryDraw && !proven && page != 0u && fast.page == page && fast.epoch == epoch) return false;
     if (page != 0u && fast.page == page) {
         if (!proven && fast.hash == hash) {
             fast.epoch = epoch;
@@ -249,11 +256,24 @@ std::string MemoryCore::ConsumeReport() {
 std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
     static const bool unlockedHash = std::getenv("APS5_RECODE_LOCKED_HASH") == nullptr;
+    static const bool hashesOutsideLocks = std::getenv("APS5_RECODE_HASH_UNDER_HASH_LOCK") == nullptr;
+    std::unordered_map<std::uint64_t, std::uint64_t> precomputed;
+    if (hashBusy && unlockedHash && hashesOutsideLocks && pages.BusyHashDue()) {
+        const auto started = consumeClock();
+        for (const auto page : pages.BusyPages()) {
+            if (page == 0u || !Protector::Readable(page * PageBytes)) continue;
+            precomputed.emplace(page, PageHash(page));
+        }
+        unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
+    }
     std::unique_lock hashLock(hashMutex);
     std::unordered_map<std::uint64_t, bool> hashed;
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    if (hashBusy && unlockedHash && pages.BusyHashDue()) {
+    if (!precomputed.empty()) {
+        hashed.reserve(precomputed.size());
+        for (const auto& [page, hash] : precomputed) hashed.emplace(page, rehashKnown(page, false, hash));
+    } else if (hashBusy && unlockedHash && !hashesOutsideLocks && pages.BusyHashDue()) {
         const auto started = consumeClock();
         for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false, okBegin, okEnd));
         unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
