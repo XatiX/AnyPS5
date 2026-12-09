@@ -184,7 +184,7 @@ public:
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
     void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
-    void AdvanceFrame() { readableGen.fetch_add(1, std::memory_order_release); consumeEpoch.fetch_add(1, std::memory_order_release); pages.AdvanceFrame(); }
+    void AdvanceFrame();
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
     void PrepareHostWrite(std::uint64_t address, std::uint64_t size);

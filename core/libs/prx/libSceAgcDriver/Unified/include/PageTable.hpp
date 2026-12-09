@@ -68,6 +68,19 @@ struct UnprovenPage {
     std::uint64_t hash = 0;
 };
 
+inline constexpr std::uint64_t StreamRegionBytes = 0x200000;
+
+enum class StreamReason : std::uint8_t { Promoted, GpuWrite, GpuOwned, DriverStore, Unmapped, MirrorRead, ComputedAddress, BufferRead, CopyRefused, TableRead, MirrorArguments, MirrorCopy, LargeCopy, Count };
+
+struct StreamEvent {
+    std::uint64_t region = 0;
+    StreamReason reason = StreamReason::Promoted;
+    std::uint64_t program = 0;
+    bool stream = true;
+};
+
+std::uint64_t& StreamProgram();
+
 struct GpuTake {
     std::vector<ProtectionChange> changes;
     std::vector<DirtyRange> owned;
@@ -131,6 +144,29 @@ public:
     [[nodiscard]] std::vector<UnprovenPage> TakeRearmedUnproven();
     static constexpr std::size_t GrowChunkPages = 16;
     static constexpr std::size_t WholeLimitPages = 256;
+    static constexpr std::size_t StreamPages = StreamRegionBytes / PageBytes;
+    static constexpr std::uint32_t StreamWrites = 6;
+    void SetStreamMemory(bool next, bool promote = true) {
+        streams = next;
+        streamPromote = promote;
+    }
+    [[nodiscard]] bool StreamsPromote() const { return streams && streamPromote; }
+    [[nodiscard]] bool StreamsOn() const { return streams; }
+    [[nodiscard]] bool AnyStream() const { return streamHalves.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] bool AnyStreamOrCandidate() const { return streamHalves.load(std::memory_order_acquire) != 0u || candidateHalves.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] bool StreamIn(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool StreamOrCandidateAt(std::uint64_t address) const;
+    [[nodiscard]] bool StreamOrCandidateIn(std::uint64_t address, std::uint64_t bytes) const;
+    std::vector<ProtectionChange> PromoteStream();
+    void DemoteStream(std::uint64_t address, std::uint64_t bytes, StreamReason reason);
+    [[nodiscard]] bool StreamDemotedPending() const { return demotedPending.load(std::memory_order_acquire); }
+    [[nodiscard]] std::vector<DirtyRange> TakeStreamDemoted();
+    [[nodiscard]] std::vector<StreamEvent> TakeStreamEvents();
+    [[nodiscard]] std::vector<DirtyRange> StreamRegions() const;
+    void NoteStreamCopy(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeStreamCopied();
+    [[nodiscard]] std::uint64_t StreamBlockedCandidates() const { return blockedCandidates.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t StreamGeneration() const { return streamGeneration.load(std::memory_order_acquire); }
 
 private:
     static constexpr std::size_t LeafBits = 13;
@@ -163,6 +199,12 @@ private:
         std::uint32_t unreportedPages = 0;
         std::atomic<std::uint32_t> gpuWrittenPages{0};
         std::atomic<std::uint32_t> gpuOwnedPages{0};
+        std::atomic<std::uint8_t> stream{0};
+        std::atomic<std::uint8_t> candidate{0};
+        std::uint8_t blocked = 0;
+        std::array<std::uint8_t, 2> streamHistory{};
+        std::array<std::uint32_t, 2> streamFrame{};
+        std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
 
     struct Leaf {
@@ -180,6 +222,10 @@ private:
     void settle(Region& region, std::uint64_t page, bool listed);
     std::uint8_t noteWritten(Region& region, std::size_t slot, std::uint32_t epoch);
     static void forget(Region& region, std::size_t slot);
+    static bool streamPage(const Region& region, std::size_t slot) { return ((region.stream.load(std::memory_order_acquire) >> (slot / StreamPages)) & 1u) != 0u; }
+    void noteStreamWrite(Region& region, std::uint64_t page);
+    void blockStream(std::uint64_t address, std::uint64_t bytes, StreamReason reason);
+    void demoteHalf(Region& region, std::uint64_t base, std::size_t half, StreamReason reason);
     void drainFaults();
     void list(std::uint64_t page);
     void unlist(std::uint64_t page);
@@ -212,6 +258,18 @@ private:
     bool busyHashedOnce = false;
     bool framePaced = false;
     bool windowed = false;
+    bool streams = false;
+    bool streamPromote = true;
+    std::atomic<std::uint32_t> streamHalves{0};
+    std::atomic<std::uint32_t> candidateHalves{0};
+    std::atomic<std::uint64_t> streamLow{~std::uint64_t{0}};
+    std::atomic<std::uint64_t> streamHigh{0};
+    std::atomic<bool> demotedPending{false};
+    std::atomic<std::uint64_t> blockedCandidates{0};
+    std::atomic<std::uint64_t> streamGeneration{0};
+    std::vector<std::uint64_t> streamCandidates;
+    std::vector<DirtyRange> streamDemoted;
+    std::vector<StreamEvent> streamEvents;
     PageTableCounts counts;
 };
 

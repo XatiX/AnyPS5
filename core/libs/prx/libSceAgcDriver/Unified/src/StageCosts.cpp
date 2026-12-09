@@ -34,7 +34,7 @@ void Note(Stage stage, std::uint64_t nanoseconds, std::uint64_t operations) {
 }
 
 std::string Line(std::uint64_t frame) {
-    static constexpr std::array<const char*, Stages> names{"resolve", "order wait", "record", "host copy", "device drain"};
+    static constexpr std::array<const char*, Stages> names{"resolve", "order wait", "record", "host copy", "device drain", "stream copy"};
     auto& costs = ledger();
     std::lock_guard lock(costs.mutex);
     const auto frames = frame > costs.reportedFrame ? frame - costs.reportedFrame : 0u;
@@ -43,6 +43,7 @@ std::string Line(std::uint64_t frame) {
     for (std::size_t index = 0; index < Stages; ++index) {
         const auto nanoseconds = costs.nanoseconds[index].load(std::memory_order_relaxed);
         const auto operations = costs.operations[index].load(std::memory_order_relaxed);
+        if (index == static_cast<std::size_t>(Stage::StreamCopy) && operations == 0u) continue;
         const auto spent = nanoseconds - costs.reportedNanoseconds[index];
         const auto count = operations - costs.reportedOperations[index];
         costs.reportedNanoseconds[index] = nanoseconds;

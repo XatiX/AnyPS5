@@ -147,6 +147,7 @@ void MemoryCore::SetHost(MemoryHost* next) {
 GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty) {
     GpuWriteMark mark;
     if (size == 0) return mark;
+    if (pages.StreamIn(address, size)) pages.DemoteStream(address, size, StreamReason::GpuWrite);
     auto* current = host.load(std::memory_order_acquire);
     const bool hasPatientView = current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr;
     static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;

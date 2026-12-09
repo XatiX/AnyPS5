@@ -141,6 +141,7 @@ std::string_view KindName(Kind kind) {
         case Kind::MetadataClearRefused: return "metadata-clear-refused";
         case Kind::HtileClearRefused: return "htile-clear-refused";
         case Kind::ExistingPacket: return "existing-packet";
+        case Kind::StreamDemoted: return "stream-demoted";
         default: return "unknown";
     }
 }
@@ -171,7 +172,8 @@ Severity SeverityOf(Kind kind) {
         case Kind::UpstreamDepth: return Severity::Fallback;
         case Kind::KnownNull:
         case Kind::TableStorageRejected:
-        case Kind::KnownPrefix: return Severity::Warn;
+        case Kind::KnownPrefix:
+        case Kind::StreamDemoted: return Severity::Warn;
         default: return Severity::Info;
     }
 }

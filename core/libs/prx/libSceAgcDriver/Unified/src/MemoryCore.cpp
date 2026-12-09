@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -173,6 +174,7 @@ MemoryCore& MemoryCore::Get() {
 bool MemoryCore::Install() {
     pages.SetHasher(&MemoryCore::readableHash);
     pages.SetWindowed(std::getenv("APS5_RECODE_NO_BUSY_WINDOW") == nullptr);
+    pages.SetStreamMemory(StreamMemory::Classifying(), StreamMemory::Enabled());
     FaultSites::Install();
     LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);
 #ifdef _WIN32
@@ -185,6 +187,15 @@ bool MemoryCore::Install() {
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(prepareGuestHostWrite);
     return true;
 #endif
+}
+
+void MemoryCore::AdvanceFrame() {
+    readableGen.fetch_add(1, std::memory_order_release);
+    consumeEpoch.fetch_add(1, std::memory_order_release);
+    pages.AdvanceFrame();
+    if (!pages.AnyStreamOrCandidate()) return;
+    MemoryCoreHold lock(mutex);
+    protector.Apply(pages.PromoteStream());
 }
 
 void MemoryCore::Uninstall() {

@@ -40,6 +40,7 @@ enum class Kind : std::uint32_t {
     MetadataClearRefused,
     HtileClearRefused,
     ExistingPacket,
+    StreamDemoted,
     Count,
 };
 
