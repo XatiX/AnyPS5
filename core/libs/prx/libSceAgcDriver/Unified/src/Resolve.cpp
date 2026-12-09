@@ -744,7 +744,7 @@ void copyBuildState(QueueState& into, const QueueState& live) {
 }
 
 bool poolsDispatches() {
-    static const bool on = std::getenv("APS5_RECODE_POOL_DISPATCHES") != nullptr;
+    static const bool on = std::getenv("APS5_RECODE_NO_POOL_DISPATCHES") == nullptr;
     return on;
 }
 
