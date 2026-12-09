@@ -19,6 +19,7 @@ constexpr std::size_t Hits = static_cast<std::size_t>(Hit::Count);
 constexpr std::size_t Flushes = static_cast<std::size_t>(Flush::Count);
 constexpr std::size_t KindHits = Kinds * Hits;
 constexpr std::size_t KindMisses = Kinds * Misses;
+constexpr std::size_t PassChecks = static_cast<std::size_t>(PassCheck::Count);
 
 struct Counters {
     std::array<std::atomic<std::uint64_t>, Misses> misses{};
@@ -27,6 +28,7 @@ struct Counters {
     std::array<std::atomic<std::uint64_t>, KindHits> hits{};
     std::array<std::atomic<std::uint64_t>, KindMisses> kindMisses{};
     std::array<std::atomic<std::uint64_t>, Flushes> flushes{};
+    std::array<std::atomic<std::uint64_t>, PassChecks> passFailures{};
     std::mutex reportMutex;
     std::array<std::uint64_t, Misses> reportedMisses{};
     std::array<std::uint64_t, Misses> reportedRunMisses{};
@@ -34,6 +36,7 @@ struct Counters {
     std::array<std::uint64_t, KindHits> reportedHits{};
     std::array<std::uint64_t, KindMisses> reportedKindMisses{};
     std::array<std::uint64_t, Flushes> reportedFlushes{};
+    std::array<std::uint64_t, PassChecks> reportedPassFailures{};
     std::uint64_t reportedFrame = 0;
 };
 
@@ -171,6 +174,12 @@ std::string_view FieldName(Field field) {
         case Field::Records: return "own records";
         case Field::Keep: return "keep";
         case Field::Slots: return "slots";
+        case Field::Targets: return "pass targets";
+        case Field::RenderPass: return "render pass";
+        case Field::Pass: return "pass decisions";
+        case Field::Vertex: return "vertex inputs";
+        case Field::Index: return "index input";
+        case Field::Draw: return "draw";
         case Field::Count: break;
     }
     return "?";
@@ -620,6 +629,259 @@ void PredictDispatch(const Decisions& learned, const DispatchPatch& patch, Decis
     out.Add(Field::Notes, 0u, patch.notes);
 }
 
+std::uint64_t FactsValue(const PassFacts& facts) {
+    const auto fact = [](std::uint64_t hash, const TargetFact& one) {
+        hash = mix(hash, one.format);
+        hash = mix(hash, one.samples);
+        hash = mix(hash, one.viewClass);
+        return mix(hash, one.metadata ? 1u : 0u);
+    };
+    auto hash = mix(0x7461726765747300ull, facts.colors.size());
+    for (const auto& color : facts.colors) hash = fact(hash, color);
+    hash = mix(hash, facts.hasDepth ? 1u : 0u);
+    if (facts.hasDepth) hash = fact(hash, facts.depth);
+    return mix(hash, facts.shape);
+}
+
+PassCheck CheckPass(const PassFacts& learned, const PassFacts& now) {
+    if (learned.colors.size() != now.colors.size() || learned.hasDepth != now.hasDepth) return PassCheck::Slots;
+    if (learned.shape != now.shape) return PassCheck::Shape;
+    const auto slot = [](const TargetFact& left, const TargetFact& right) {
+        if (left.format != right.format) return PassCheck::Format;
+        if (left.samples != right.samples) return PassCheck::Samples;
+        if (left.viewClass != right.viewClass) return PassCheck::ViewClass;
+        if (left.metadata != right.metadata) return PassCheck::Metadata;
+        return PassCheck::None;
+    };
+    for (std::size_t index = 0; index < learned.colors.size(); ++index) {
+        if (const auto check = slot(learned.colors[index], now.colors[index]); check != PassCheck::None) return check;
+    }
+    if (learned.hasDepth) return slot(learned.depth, now.depth);
+    return PassCheck::None;
+}
+
+std::string_view PassCheckName(PassCheck check) {
+    switch (check) {
+        case PassCheck::None: return "none";
+        case PassCheck::Slots: return "slots";
+        case PassCheck::Format: return "format";
+        case PassCheck::Samples: return "samples";
+        case PassCheck::ViewClass: return "view class";
+        case PassCheck::Shape: return "key shape";
+        case PassCheck::Metadata: return "metadata";
+        case PassCheck::Count: break;
+    }
+    return "?";
+}
+
+bool TapesIndirect(Indirect indirect) {
+    return indirect == Indirect::None || indirect == Indirect::Snapshot;
+}
+
+std::uint64_t PassInputs::Value() const {
+    std::uint64_t bits = 0;
+    const std::array flags{merges, complete, feedback, storesImages, argumentPatch, meshPatch, indirectProbe, indirect, snapshot, indirectCount, depth};
+    for (std::size_t index = 0; index < flags.size(); ++index) bits |= static_cast<std::uint64_t>(flags[index] ? 1u : 0u) << index;
+    return bits | (static_cast<std::uint64_t>(indirectClass) << 16u);
+}
+
+std::uint64_t PassDecision::Value() const {
+    return (forced ? 1u : 0u) | (fenced ? 2u : 0u) | (snapshot ? 4u : 0u) | (static_cast<std::uint64_t>(indirect) << 8u);
+}
+
+PassDecision DecidePass(const PassInputs& inputs, bool continueIndirect) {
+    PassDecision decision;
+    const bool common = !inputs.merges || !inputs.complete || inputs.feedback || inputs.storesImages || inputs.meshPatch;
+    decision.forced = continueIndirect ? common || inputs.argumentPatch || inputs.indirectProbe : common || (inputs.indirect && !inputs.snapshot) || inputs.indirectCount;
+    decision.fenced = inputs.depth;
+    decision.snapshot = inputs.snapshot;
+    decision.indirect = inputs.indirectClass;
+    return decision;
+}
+
+std::uint64_t DrawValue(bool indexed, bool indirect, std::uint32_t indexSize, std::uint32_t count, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
+    auto hash = mix(0x64726177ull, (indexed ? 1u : 0u) | (indirect ? 2u : 0u) | (static_cast<std::uint64_t>(indexSize) << 8u));
+    hash = mix(hash, count);
+    hash = mix(hash, instances);
+    hash = mix(hash, firstVertex);
+    return mix(hash, firstInstance);
+}
+
+void PredictDraw(const Decisions& learned, const DrawPatch& patch, Decisions& out) {
+    out.Clear();
+    constexpr std::array learnedFields{Field::Layout, Field::Pipeline, Field::Sets, Field::Push, Field::Barrier, Field::Slots, Field::Targets, Field::Pass, Field::Vertex, Field::Index};
+    for (const auto field : learnedFields) {
+        if (!learned.Covers(field)) continue;
+        out.Cover(field);
+        for (const auto& item : learned.items) {
+            if (item.field == field) out.Add(item.field, item.index, item.value);
+        }
+    }
+    if (patch.preClear) out.Add(Field::Pre, 0u, 0u);
+    out.Add(Field::Draw, 0u, patch.draw);
+    if (patch.knownPredicted && learned.Covers(Field::Known)) {
+        out.Cover(Field::Known);
+        for (const auto& item : learned.items) {
+            if (item.field != Field::Known) continue;
+            const auto found = std::ranges::find_if(patch.known, [&](const KnownSpan& span) { return span.index == item.index; });
+            if (found != patch.known.end()) out.Add(Field::Known, item.index, SpanValue(found->address, found->bytes));
+        }
+    }
+    out.Cover(Field::Copies);
+    if (patch.renderPassPredicted) out.Add(Field::RenderPass, 0u, patch.renderPass);
+    out.Add(Field::Keep, 0u, patch.keeps);
+    out.Add(Field::Records, 0u, patch.records);
+    out.Add(Field::Notes, 0u, patch.notes);
+}
+
+bool ReadsPending(const RunNotes& notes, const OperationReads& reads) {
+    if (!notes.Pending()) return false;
+    return notes.TouchesAny(reads.readers) || notes.TouchesAny(reads.writers) || notes.TouchesAny(reads.decode) || notes.TouchesAny(reads.known) || notes.TouchesAny(reads.inputs);
+}
+
+bool PassFeedback(bool passOpen, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::span<const std::pair<std::uint64_t, std::uint64_t>> targets) {
+    if (!passOpen) return false;
+    for (const auto& [begin, end] : reads) {
+        for (const auto& [otherBegin, otherEnd] : targets) {
+            if (begin < otherEnd && otherBegin < end) return true;
+        }
+    }
+    return false;
+}
+
+bool TargetsClear(const Images::SurfaceTable& table, GuestRanges targets, std::span<const Images::Surface* const> own) {
+    for (const auto& [address, bytes] : targets) {
+        if (bytes == 0u || !table.Occupied(address, bytes)) continue;
+        const auto first = address / Images::OccupancyBlockBytes * Images::OccupancyBlockBytes;
+        const auto last = (address + bytes - 1u) / Images::OccupancyBlockBytes * Images::OccupancyBlockBytes + Images::OccupancyBlockBytes;
+        for (const auto& record : table.Overlapping(first, last - first)) {
+            if (record == nullptr || record->retired) continue;
+            if (std::ranges::find(own, record.get()) == own.end()) return false;
+        }
+    }
+    return true;
+}
+
+void PassTargets::Open(const PassId& id, PassFacts resolved) {
+    if (opened && id == current && resolved == facts) return;
+    current = id;
+    opened = true;
+    facts = std::move(resolved);
+    value = FactsValue(facts);
+    checked.clear();
+    counted = false;
+    failed = false;
+    keys.clear();
+    framebuffers.clear();
+    clearKnown = false;
+}
+
+void PassTargets::Follow(const PassId& id) {
+    if (!opened || id == current) return;
+    if (id.serial != current.serial || id.recorder != current.recorder || id.depthReleases != current.depthReleases) framebuffers.clear();
+    if (id.retirements != current.retirements) clearKnown = false;
+    current = id;
+}
+
+void PassTargets::Close() {
+    opened = false;
+    checked.clear();
+    keys.clear();
+    framebuffers.clear();
+    clearKnown = false;
+}
+
+PassCheck PassTargets::Check(const PassFacts& learned, std::uint64_t learnedValue) {
+    for (const auto& entry : checked) {
+        if (entry.value == learnedValue) return entry.result;
+    }
+    const auto result = learnedValue == value ? PassCheck::None : CheckPass(learned, facts);
+    if (checked.size() >= CacheEntries) checked.erase(checked.begin());
+    checked.push_back({learnedValue, result});
+    if (!counted) {
+        counted = true;
+        Note(Count::PassesChecked);
+    }
+    if (result != PassCheck::None && !failed) {
+        failed = true;
+        counters().passFailures[static_cast<std::size_t>(result)].fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+void PassTargets::Seed(std::uint64_t learnedValue, PassCheck result) {
+    if (!opened) return;
+    for (const auto& entry : checked) {
+        if (entry.value == learnedValue) return;
+    }
+    if (checked.size() >= CacheEntries) checked.erase(checked.begin());
+    checked.push_back({learnedValue, result});
+    if (!counted) {
+        counted = true;
+        Note(Count::PassesChecked);
+    }
+    if (result != PassCheck::None && !failed) {
+        failed = true;
+        counters().passFailures[static_cast<std::size_t>(result)].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NotePassCheck(PassCheck result) {
+    Note(Count::PassesChecked);
+    if (result != PassCheck::None) counters().passFailures[static_cast<std::size_t>(result)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::optional<std::uint64_t> PassTargets::Key(std::uint64_t shape) const {
+    for (const auto& entry : keys) {
+        if (entry.shape == shape) return entry.key;
+    }
+    return std::nullopt;
+}
+
+void PassTargets::RememberKey(std::uint64_t shape, std::uint64_t key) {
+    if (!opened) return;
+    for (auto& entry : keys) {
+        if (entry.shape != shape) continue;
+        entry.key = key;
+        return;
+    }
+    if (keys.size() >= CacheEntries) keys.erase(keys.begin());
+    keys.push_back({shape, key});
+}
+
+std::shared_ptr<void> PassTargets::Framebuffer(std::uintptr_t pipeline, std::uint64_t extent) const {
+    for (const auto& entry : framebuffers) {
+        if (entry.pipeline == pipeline && entry.extent == extent) return entry.framebuffer;
+    }
+    return nullptr;
+}
+
+void PassTargets::RememberFramebuffer(std::uintptr_t pipeline, std::uint64_t extent, std::shared_ptr<void> framebuffer) {
+    if (!opened || framebuffer == nullptr) return;
+    for (auto& entry : framebuffers) {
+        if (entry.pipeline != pipeline || entry.extent != extent) continue;
+        entry.framebuffer = std::move(framebuffer);
+        return;
+    }
+    if (framebuffers.size() >= CacheEntries) framebuffers.erase(framebuffers.begin());
+    framebuffers.push_back({pipeline, extent, std::move(framebuffer)});
+}
+
+bool PassTargets::TargetsClearFor(const Images::SurfaceTable& table, GuestRanges targets, std::span<const Images::Surface* const> own) {
+    const auto creations = table.Creations();
+    const auto retirements = table.Retirements();
+    if (clearKnown && creations == clearCreations && retirements == clearRetirements) return clear;
+    clear = TargetsClear(table, targets, own);
+    clearKnown = opened;
+    clearCreations = creations;
+    clearRetirements = retirements;
+    return clear;
+}
+
+std::uint64_t Counted(PassCheck check) {
+    return counters().passFailures[static_cast<std::size_t>(check)].load(std::memory_order_relaxed);
+}
+
 void NoteHit(Kind kind, Hit hit, Miss miss) {
     auto& all = counters();
     all.hits[static_cast<std::size_t>(kind) * Hits + static_cast<std::size_t>(hit)].fetch_add(1, std::memory_order_relaxed);
@@ -685,6 +947,7 @@ std::string_view MissName(Miss miss) {
         case Miss::Ineligible: return "ineligible";
         case Miss::Records: return "record generation";
         case Miss::RunCheck: return "run check";
+        case Miss::Targets: return "pass targets";
         case Miss::Count: break;
     }
     return "?";
@@ -698,6 +961,7 @@ void ResetCounts() {
     for (auto& value : all.hits) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.kindMisses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.flushes) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.passFailures) value.store(0, std::memory_order_relaxed);
     std::lock_guard lock(all.reportMutex);
     all.reportedMisses.fill(0);
     all.reportedRunMisses.fill(0);
@@ -705,6 +969,7 @@ void ResetCounts() {
     all.reportedHits.fill(0);
     all.reportedKindMisses.fill(0);
     all.reportedFlushes.fill(0);
+    all.reportedPassFailures.fill(0);
     all.reportedFrame = 0;
 }
 
@@ -745,6 +1010,12 @@ std::string CensusLine() {
         const auto now = all.flushes[index].load(std::memory_order_relaxed);
         flushes[index] = now - all.reportedFlushes[index];
         all.reportedFlushes[index] = now;
+    }
+    std::array<std::uint64_t, PassChecks> passFailures{};
+    for (std::size_t index = 0; index < PassChecks; ++index) {
+        const auto now = all.passFailures[index].load(std::memory_order_relaxed);
+        passFailures[index] = now - all.reportedPassFailures[index];
+        all.reportedPassFailures[index] = now;
     }
     const auto frame = Frame();
     const auto frameCount = frame > all.reportedFrame ? frame - all.reportedFrame : 0u;
@@ -812,6 +1083,20 @@ std::string CensusLine() {
             anyFlush = true;
         }
         if (!anyFlush) line += " none";
+        std::uint64_t failed = 0;
+        for (const auto value : passFailures) failed += value;
+        std::snprintf(text, sizeof(text), "; passes checked %llu, failed %llu", get(Count::PassesChecked), static_cast<unsigned long long>(failed));
+        line += text;
+        bool anyCause = false;
+        for (std::size_t index = 1; index < PassChecks; ++index) {
+            if (passFailures[index] == 0u) continue;
+            std::snprintf(text, sizeof(text), "%s%s %llu", anyCause ? ", " : " (", PassCheckName(static_cast<PassCheck>(index)).data(), static_cast<unsigned long long>(passFailures[index]));
+            line += text;
+            anyCause = true;
+        }
+        if (anyCause) line += ")";
+        std::snprintf(text, sizeof(text), ", draws on pass targets %llu, pass inputs changed %llu", get(Count::PassDraws), get(Count::PassInputsChanged));
+        line += text;
     }
     line += '\n';
     return line;

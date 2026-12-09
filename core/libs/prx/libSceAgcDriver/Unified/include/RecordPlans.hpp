@@ -37,6 +37,7 @@ enum class Miss : std::uint8_t {
     Ineligible,
     Records,
     RunCheck,
+    Targets,
     Count,
 };
 
@@ -71,6 +72,9 @@ enum class Count : std::uint8_t {
     NotesFlushed,
     NotesImmediate,
     Epilogues,
+    PassesChecked,
+    PassDraws,
+    PassInputsChanged,
     Count,
 };
 
@@ -162,7 +166,7 @@ struct LearnedRecord {
 
 [[nodiscard]] bool RecordsCurrent(std::span<const LearnedRecord> records);
 
-enum class Field : std::uint8_t { Pre, Layout, Pipeline, Sets, Push, Known, Copies, Barrier, Dispatch, Notes, Records, Keep, Slots, Count };
+enum class Field : std::uint8_t { Pre, Layout, Pipeline, Sets, Push, Known, Copies, Barrier, Dispatch, Notes, Records, Keep, Slots, Targets, RenderPass, Pass, Vertex, Index, Draw, Count };
 
 struct Decision {
     Field field = Field::Pre;
@@ -190,6 +194,64 @@ public:
 [[nodiscard]] std::uint64_t SpanValue(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::uint64_t MirrorValue(std::uint64_t guestAddress);
 
+struct TargetFact {
+    std::uint32_t format = 0;
+    std::uint32_t samples = 0;
+    std::uint32_t viewClass = 0;
+    bool metadata = false;
+
+    bool operator==(const TargetFact&) const = default;
+};
+
+struct PassFacts {
+    std::vector<TargetFact> colors;
+    bool hasDepth = false;
+    TargetFact depth;
+    std::uint64_t shape = 0;
+
+    bool operator==(const PassFacts&) const = default;
+};
+
+enum class PassCheck : std::uint8_t { None, Slots, Format, Samples, ViewClass, Shape, Metadata, Count };
+
+[[nodiscard]] std::uint64_t FactsValue(const PassFacts& facts);
+[[nodiscard]] PassCheck CheckPass(const PassFacts& learned, const PassFacts& now);
+[[nodiscard]] std::string_view PassCheckName(PassCheck check);
+
+enum class Indirect : std::uint8_t { None, Snapshot, Prepatched, Patched, Mirror, Count, Mesh };
+
+[[nodiscard]] bool TapesIndirect(Indirect indirect);
+
+struct PassInputs {
+    bool merges = false;
+    bool complete = false;
+    bool feedback = false;
+    bool storesImages = false;
+    bool argumentPatch = false;
+    bool meshPatch = false;
+    bool indirectProbe = false;
+    bool indirect = false;
+    bool snapshot = false;
+    bool indirectCount = false;
+    bool depth = false;
+    Indirect indirectClass = Indirect::None;
+
+    bool operator==(const PassInputs&) const = default;
+    [[nodiscard]] std::uint64_t Value() const;
+};
+
+struct PassDecision {
+    bool forced = false;
+    bool fenced = false;
+    bool snapshot = false;
+    Indirect indirect = Indirect::None;
+
+    bool operator==(const PassDecision&) const = default;
+    [[nodiscard]] std::uint64_t Value() const;
+};
+
+[[nodiscard]] PassDecision DecidePass(const PassInputs& inputs, bool continueIndirect);
+
 struct Plan {
     Key key;
     std::weak_ptr<const void> lanePlan;
@@ -212,6 +274,12 @@ struct Plan {
     Decisions decisions;
     std::uint32_t fixedKeeps = 0;
     std::uint64_t keptSerial = ~std::uint64_t{0};
+    std::uintptr_t keptHandle = 0;
+    PassFacts targets;
+    std::uint64_t targetsValue = 0;
+    std::uint64_t keyShape = 0;
+    PassInputs passInputs;
+    PassDecision pass;
 };
 
 [[nodiscard]] bool Live(const Plan& plan);
@@ -350,6 +418,102 @@ struct DispatchPatch {
 };
 
 void PredictDispatch(const Decisions& learned, const DispatchPatch& patch, Decisions& out);
+
+[[nodiscard]] std::uint64_t DrawValue(bool indexed, bool indirect, std::uint32_t indexSize, std::uint32_t count, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance);
+
+struct KnownSpan {
+    std::uint32_t index = 0;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct DrawPatch {
+    bool preClear = false;
+    std::uint64_t draw = 0;
+    bool knownPredicted = false;
+    std::span<const KnownSpan> known;
+    std::uint32_t keeps = 0;
+    std::uint64_t records = 0;
+    std::uint64_t notes = 0;
+    bool renderPassPredicted = false;
+    std::uint64_t renderPass = 0;
+};
+
+void PredictDraw(const Decisions& learned, const DrawPatch& patch, Decisions& out);
+
+struct OperationReads {
+    GuestRanges readers;
+    GuestRanges writers;
+    GuestRanges decode;
+    GuestRanges known;
+    GuestRanges inputs;
+};
+
+[[nodiscard]] bool ReadsPending(const RunNotes& notes, const OperationReads& reads);
+[[nodiscard]] bool PassFeedback(bool passOpen, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::span<const std::pair<std::uint64_t, std::uint64_t>> targets);
+[[nodiscard]] bool TargetsClear(const Images::SurfaceTable& table, GuestRanges targets, std::span<const Images::Surface* const> own);
+
+struct PassId {
+    std::uint64_t recorder = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t serial = 0;
+    std::uint64_t retirements = 0;
+    std::uint64_t depthGeneration = 0;
+    std::uint64_t depthReleases = 0;
+
+    bool operator==(const PassId&) const = default;
+};
+
+class PassTargets {
+public:
+    void Open(const PassId& id, PassFacts resolved);
+    void Follow(const PassId& id);
+    void Close();
+    [[nodiscard]] bool IsOpen() const { return opened; }
+    [[nodiscard]] bool Current(const PassId& id) const { return opened && id == current; }
+    [[nodiscard]] const PassFacts& Facts() const { return facts; }
+    [[nodiscard]] std::uint64_t Value() const { return value; }
+    PassCheck Check(const PassFacts& learned, std::uint64_t learnedValue);
+    void Seed(std::uint64_t learnedValue, PassCheck result);
+    [[nodiscard]] std::optional<std::uint64_t> Key(std::uint64_t shape) const;
+    void RememberKey(std::uint64_t shape, std::uint64_t key);
+    [[nodiscard]] std::shared_ptr<void> Framebuffer(std::uintptr_t pipeline, std::uint64_t extent) const;
+    void RememberFramebuffer(std::uintptr_t pipeline, std::uint64_t extent, std::shared_ptr<void> framebuffer);
+    [[nodiscard]] bool TargetsClearFor(const Images::SurfaceTable& table, GuestRanges targets, std::span<const Images::Surface* const> own);
+
+private:
+    struct Checked {
+        std::uint64_t value = 0;
+        PassCheck result = PassCheck::None;
+    };
+    struct KeyEntry {
+        std::uint64_t shape = 0;
+        std::uint64_t key = 0;
+    };
+    struct FramebufferEntry {
+        std::uintptr_t pipeline = 0;
+        std::uint64_t extent = 0;
+        std::shared_ptr<void> framebuffer;
+    };
+    static constexpr std::size_t CacheEntries = 16;
+
+    PassId current;
+    bool opened = false;
+    PassFacts facts;
+    std::uint64_t value = 0;
+    std::vector<Checked> checked;
+    bool counted = false;
+    bool failed = false;
+    std::vector<KeyEntry> keys;
+    std::vector<FramebufferEntry> framebuffers;
+    bool clearKnown = false;
+    bool clear = false;
+    std::uint64_t clearCreations = 0;
+    std::uint64_t clearRetirements = 0;
+};
+
+void NotePassCheck(PassCheck result);
+[[nodiscard]] std::uint64_t Counted(PassCheck check);
 
 void NoteHit(Kind kind, Hit hit, Miss miss = Miss::None);
 void NoteFlush(Flush cause);

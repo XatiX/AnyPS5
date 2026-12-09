@@ -916,15 +916,6 @@ struct RecordTargetMemo {
     VkImageView depthView = VK_NULL_HANDLE;
 };
 
-bool overlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> left, std::span<const std::pair<std::uint64_t, std::uint64_t>> right) {
-    for (const auto& [begin, end] : left) {
-        for (const auto& [otherBegin, otherEnd] : right) {
-            if (begin < otherEnd && otherBegin < end) return true;
-        }
-    }
-    return false;
-}
-
 bool servesFaultPages() {
     static const bool serves = std::getenv("APS5_RECODE_NO_FAULT_SERVE") == nullptr;
     return serves;
@@ -3194,6 +3185,7 @@ public:
         pendingDiffs.clear();
         targetMemo = {};
         recordTargetMemo = {};
+        tapePass.Close();
         ++recordEpoch;
         flushRunNotes(RecordPlans::Flush::Frame);
         RecordPlans::BumpTapeEpoch();
@@ -3900,8 +3892,9 @@ private:
             const auto write = [&](std::uint64_t device, std::uint64_t bytes) {
                 if (planned.tapping) {
                     const auto& span = hasMemo ? stage.knownBuffers[index] : Resolve::KnownBufferMemo{};
-                    tapDecisions.Add(RecordPlans::Field::Known, index, RecordPlans::SpanValue(span.address, span.bytes));
-                    if (hasMemo) tapCopy(index, span.address, device, bytes);
+                    const auto tapped = tapStage(stage) | index;
+                    tapDecisions.Add(RecordPlans::Field::Known, tapped, RecordPlans::SpanValue(span.address, span.bytes));
+                    if (hasMemo) tapCopy(tapped, span.address, device, bytes);
                 }
                 put(dword, static_cast<std::uint32_t>(device));
                 put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
@@ -4631,13 +4624,17 @@ private:
         if (!RecordPlans::Enabled()) return;
         decidePlanned(work, dispatch);
         if (!RecordPlans::TapeEnabled()) return;
-        if (planned.replay && dispatch && planned.plan != nullptr) beginTape(work, *planned.plan);
-        planned.tapping = dispatch && (planned.learn || planned.verify) && !tapeDiagnostics();
+        if (planned.replay && planned.plan != nullptr) beginTape(work, *planned.plan);
+        planned.tapping = (dispatch || drawTapes(work)) && (planned.learn || planned.verify) && !tapeDiagnostics();
         if (planned.tapping) {
             tapDecisions.Clear();
             predictedDecisions.Clear();
         }
         if (!planned.tape) flushRunNotes(RecordPlans::Flush::Fallback);
+    }
+
+    static bool drawTapes(const Resolve::ResolvedDraw& work) {
+        return work.state != nullptr && !work.state->stages.mesh.has_value();
     }
 
     static bool tapeDiagnostics() {
@@ -4693,6 +4690,10 @@ private:
 
     void beginTape(const Resolve::ResolvedDraw& work, RecordPlans::Plan& plan) {
         openTapeRun(planned.queue, work.operation.structure.run);
+        if (!planned.dispatch && (!drawTapes(work) || (plan.taped && !RecordPlans::TapesIndirect(plan.pass.indirect)))) {
+            planned.tapeMiss = RecordPlans::Miss::Ineligible;
+            return;
+        }
         if (!plan.taped) {
             plannedMiss(RecordPlans::Miss::NoRecordPlan);
             return;
@@ -4761,16 +4762,32 @@ private:
         tapDecisions.Add(RecordPlans::Field::Pre, 0u, acted ? 1u : 0u);
     }
 
-    bool tapeReadsPending(const Resolve::ResolvedDraw& work) {
+    bool tapeReadsPending(const Resolve::ResolvedDraw& work, const Pm4::DrawParameters* parameters) {
         if (!runNotes.Pending()) return false;
         tapeUseRanges(work, true);
-        if (runNotes.TouchesAny(tapeReadersScratch) || runNotes.TouchesAny(tapeWritersScratch) || runNotes.TouchesAny(work.decodeReads)) return true;
-        if (work.operation.dispatch.indirect && runNotes.Touches(work.operation.dispatch.indirectAddress, 3u * sizeof(std::uint32_t))) return true;
+        auto& known = tapeKnownScratch;
+        auto& inputs = tapeInputsScratch;
+        known.clear();
+        inputs.clear();
         for (const auto& stage : work.stages) {
-            for (const auto& known : stage.knownBuffers) {
-                if (runNotes.Touches(known.address, known.bytes)) return true;
+            for (const auto& buffer : stage.knownBuffers) known.emplace_back(buffer.address, buffer.bytes);
+        }
+        if (parameters == nullptr) {
+            if (work.operation.dispatch.indirect) inputs.emplace_back(work.operation.dispatch.indirectAddress, 3u * sizeof(std::uint32_t));
+        } else {
+            if (!work.stages.empty()) {
+                for (const auto& attribute : work.stages.front().program.vertexAttributes) {
+                    if (const auto address = vertexAddress(attribute); address != 0u) inputs.emplace_back(address, Graphics::VertexBufferExtent(attribute));
+                }
+            }
+            if (parameters->indexed && parameters->indexAddress != 0u) inputs.emplace_back(parameters->indexAddress, static_cast<std::uint64_t>(parameters->indexCount) * parameters->indexSize);
+            if (parameters->indirect.has_value()) {
+                inputs.emplace_back(parameters->indirect->arguments, parameters->indirect->RangeBytes());
+                if (parameters->indirect->countIndirect) inputs.emplace_back(parameters->indirect->countAddress, sizeof(std::uint32_t));
             }
         }
+        const RecordPlans::OperationReads reads{tapeReadersScratch, tapeWritersScratch, work.decodeReads, known, inputs};
+        if (RecordPlans::ReadsPending(runNotes, reads)) return true;
         if (auto* table = Resolve::Surfaces(); table != nullptr && table->HasWork()) return true;
         return false;
     }
@@ -4779,6 +4796,13 @@ private:
         for (const auto& [begin, end] : ranges) runNotes.Add(begin, end, 0u, source);
         RouteMemory::NoteGpuWrites(ranges);
         if (runNotes.Pending()) pendingRunNotes().store(true, std::memory_order_release);
+    }
+
+    std::uint32_t tapStage(const Resolve::ResolvedStage& stage) const {
+        if (planned.work == nullptr) return 0u;
+        const auto& stages = planned.work->stages;
+        if (stages.empty() || &stage < stages.data() || &stage >= stages.data() + stages.size()) return 0u;
+        return static_cast<std::uint32_t>(&stage - stages.data()) << 16u;
     }
 
     static std::uint64_t slotsValue(std::span<const std::uint32_t> slots) {
@@ -4828,9 +4852,128 @@ private:
         planned.predicted = true;
     }
 
+    static RecordPlans::PassId tapePassId(Graphics::Recorder& recorder) {
+        const auto* table = Resolve::Surfaces();
+        return {recorder.Id(), recorder.RenderPassGeneration(), recorder.OpenBatchSerial(), table != nullptr ? table->Retirements() : 0u, Images::DepthRecordsOn() ? Images::Depths().Generation() : 0u, Graphics::DepthSurfacesReleased()};
+    }
+
+    static bool tracksPass() {
+        return recordsTargets() && memoizesTargets();
+    }
+
+    bool passMemoCurrent(Graphics::Recorder& recorder, const Graphics::State& state) {
+        const auto& memo = recordTargetMemo;
+        if (!memo.valid || !tracksPass() || !tapePass.Current(tapePassId(recorder))) return false;
+        if (state.colors.size() != memo.colors.size() || !std::equal(state.colors.begin(), state.colors.end(), memo.colors.begin())) return false;
+        if (state.depth.has_value() != memo.depth.has_value() || (state.depth && !(*state.depth == *memo.depth))) return false;
+        return std::ranges::none_of(memo.targetRecords, [](const std::shared_ptr<Images::Surface>& record) { return record == nullptr || record->retired; });
+    }
+
+    bool tapeTargetsClear(const Context& context, const Resolve::ResolvedDraw& draw) {
+        auto* table = Resolve::Surfaces();
+        if (table == nullptr || context.recorder == nullptr || !ownsImages() || draw.state == nullptr) return true;
+        auto& targets = tapeTargetsScratch;
+        targets.clear();
+        for (std::size_t index = draw.targetBegin; index < draw.targetEnd && index < draw.uses.size(); ++index) {
+            const auto& use = draw.uses[index];
+            if (use.size != 0u) targets.emplace_back(use.address, use.size);
+        }
+        if (targets.empty()) return true;
+        if (!passMemoCurrent(*context.recorder, *draw.state)) return RecordPlans::TargetsClear(*table, targets, {});
+        auto& own = tapeOwnScratch;
+        own.clear();
+        for (const auto& record : recordTargetMemo.targetRecords) own.push_back(record.get());
+        return tapePass.TargetsClearFor(*table, targets, own);
+    }
+
+    static void passFactsOf(const Graphics::State& state, std::span<const std::shared_ptr<Images::Surface>> targetRecords, const std::shared_ptr<Images::DepthRecord>& depthRecord, RecordPlans::PassFacts& out) {
+        out.colors.clear();
+        for (std::size_t index = 0; index < state.colors.size(); ++index) {
+            const auto& color = state.colors[index];
+            const auto* record = index < targetRecords.size() ? targetRecords[index].get() : nullptr;
+            RecordPlans::TargetFact fact;
+            fact.format = static_cast<std::uint32_t>(color.format);
+            fact.samples = color.samples;
+            fact.viewClass = record != nullptr ? record->key.format | (record->key.dimension << 16u) | (color.layers > 1u ? 1u << 24u : 0u) | (color.volume ? 1u << 25u : 0u) : ~std::uint32_t{0};
+            fact.metadata = color.dccAddress != 0u || color.cmaskAddress != 0u || color.fmaskAddress != 0u;
+            out.colors.push_back(fact);
+        }
+        out.hasDepth = state.depth.has_value();
+        out.depth = {};
+        if (state.depth) {
+            out.depth.format = static_cast<std::uint32_t>(state.depth->format);
+            out.depth.samples = state.depth->samples;
+            out.depth.viewClass = (state.depth->stencilAddress != 0u ? 1u : 0u) | (state.depth->htileStencil ? 2u : 0u) | (state.depth->lastSlice != state.depth->firstSlice ? 4u : 0u) | (depthRecord != nullptr ? 8u : 0u);
+            out.depth.metadata = state.depth->htileAddress != 0u;
+        }
+        out.shape = (static_cast<std::uint64_t>(state.colors.size()) << 8u) | (state.depth ? 1u : 0u);
+        for (const auto& color : state.colors) out.shape = out.shape * 0x100000001b3ull ^ (static_cast<std::uint64_t>(color.exportIndex) | (static_cast<std::uint64_t>(color.slot) << 8u));
+    }
+
+    void drawStorageRanges(const Resolve::ResolvedDraw& draw, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const {
+        out.clear();
+        constexpr auto storageWrite = Heap::RequestFlag::Storage | Heap::RequestFlag::Written;
+        for (const auto& stage : draw.stages) {
+            for (const auto& deferred : stage.deferredImages) {
+                if ((deferred.request.flags & storageWrite) != storageWrite) continue;
+                try {
+                    const auto resource = Graphics::DecodeTextureResource(deferred.request.words);
+                    out.emplace_back(resource.baseAddress, resource.baseAddress + Graphics::SurfaceGuestBytes(resource));
+                } catch (const std::exception&) {
+                }
+            }
+        }
+    }
+
+    static std::uint64_t drawValueOf(const Pm4::DrawParameters& parameters) {
+        if (parameters.indirect.has_value()) return RecordPlans::DrawValue(parameters.indexed, true, parameters.indexSize, parameters.indirect->count, parameters.indirect->stride, 0u, 0u);
+        return RecordPlans::DrawValue(parameters.indexed, false, parameters.indexSize, parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance);
+    }
+
+    void predictDraw(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const RecordPlans::Plan& plan) {
+        auto& known = tapeKnownSpans;
+        known.clear();
+        RecordPlans::DrawPatch patch;
+        patch.preClear = tapePreClear(context, draw) && tapeTargetsClear(context, draw);
+        patch.draw = drawValueOf(parameters);
+        patch.knownPredicted = true;
+        std::uint32_t owners = 0;
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            const auto& stage = draw.stages[index];
+            owners += static_cast<std::uint32_t>(stage.owners.size());
+            if (stage.program.variant == nullptr) continue;
+            if (stage.knownBuffers.size() != stage.program.variant->info.bindings.knownBufferCount) patch.knownPredicted = false;
+            for (std::size_t buffer = 0; buffer < stage.knownBuffers.size(); ++buffer) known.push_back({static_cast<std::uint32_t>(index << 16u) | static_cast<std::uint32_t>(buffer), stage.knownBuffers[buffer].address, stage.knownBuffers[buffer].bytes});
+        }
+        patch.known = known;
+        patch.keeps = plan.fixedKeeps + owners;
+        patch.records = plan.records.size();
+        auto& ranges = tapeInputsScratch;
+        drawStorageRanges(draw, ranges);
+        keepNarrowRanges(ranges);
+        std::vector<RecordPlans::NoteRange> notes;
+        for (const auto& [begin, end] : ranges) notes.push_back({begin, end, 0u, nullptr});
+        patch.notes = RecordPlans::NotesValue(std::move(notes));
+        RecordPlans::PredictDraw(plan.decisions, patch, predictedDecisions);
+        planned.predicted = true;
+    }
+
+    void tapDrawWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenRanges, const std::vector<std::shared_ptr<Images::Surface>>& ownRecords) {
+        if (!planned.tapping) return;
+        std::vector<RecordPlans::NoteRange> notes;
+        notes.reserve(writtenRanges.size());
+        for (const auto& [begin, end] : writtenRanges) notes.push_back({begin, end, 0u, nullptr});
+        tapDecisions.Add(RecordPlans::Field::Notes, 0u, RecordPlans::NotesValue(std::move(notes)));
+        planned.records.clear();
+        for (const auto& record : ownRecords) {
+            if (record != nullptr) planned.records.push_back({record, record->generation});
+        }
+        tapDecisions.Add(RecordPlans::Field::Records, 0u, planned.records.size());
+    }
+
     void endTape(const Resolve::ResolvedDraw& work, bool recorded) {
         const auto kind = planned.dispatch ? RecordPlans::Kind::Dispatch : RecordPlans::Kind::Draw;
-        if (planned.tape && recorded) {
+        if (planned.tape && recorded && planned.tapeMiss == RecordPlans::Miss::None) {
             RecordPlans::NoteHit(kind, planned.partial ? RecordPlans::Hit::Partial : RecordPlans::Hit::Full);
             return;
         }
@@ -4946,6 +5089,14 @@ private:
             plan.records = std::move(planned.records);
             plan.decisions = tapDecisions;
             plan.fixedKeeps = planned.keeps >= planned.owners ? planned.keeps - planned.owners : 0u;
+            if (!planned.dispatch) {
+                if (planned.facts == nullptr) return;
+                plan.targets = *planned.facts;
+                plan.targetsValue = planned.factsValue;
+                plan.keyShape = planned.keyShape;
+                plan.passInputs = planned.passInputs;
+                plan.pass = planned.pass;
+            }
         }
         static_cast<void>(RecordPlans::Shared().Learn(std::move(plan), frame));
     }
@@ -5866,7 +6017,7 @@ private:
         auto dMark = TickClock::now();
         if (planned.active && planned.verify && planned.tapping && planned.plan != nullptr && planned.plan->taped && !dispatch.stages.empty() && RecordPlans::RecordsCurrent(planned.plan->records)) predictDispatch(context, dispatch, groups, *planned.plan);
         if (planned.tape) {
-            if (tapeReadsPending(dispatch)) flushRunNotes(RecordPlans::Flush::Reader);
+            if (tapeReadsPending(dispatch, nullptr)) flushRunNotes(RecordPlans::Flush::Reader);
             else if (std::ranges::any_of(dispatch.stages, [](const Resolve::ResolvedStage& stage) { return !stage.deferredImages.empty() || tableImagesDeferred(stage); })) flushRunNotes(RecordPlans::Flush::Images);
         }
         guardStream(dispatch, true);
@@ -8128,17 +8279,38 @@ private:
         noteDrawTargets(draw);
         writtenRecords.clear();
         stageStorageImages.clear();
+        if (planned.active && planned.verify && planned.tapping && planned.plan != nullptr && planned.plan->taped && RecordPlans::RecordsCurrent(planned.plan->records)) predictDraw(context, draw, parameters, *planned.plan);
+        const bool plainImages = std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.deferredImages.empty() && !tableImagesDeferred(stage); });
+        if (planned.tape) {
+            if (tapeReadsPending(draw, &parameters)) flushRunNotes(RecordPlans::Flush::Reader);
+            else if (!plainImages) flushRunNotes(RecordPlans::Flush::Images);
+        }
         guardStream(draw, false);
         consumeForUses(draw);
         auto preMark = TickClock::now();
-        writeBackForReaders(context, draw);
-        if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
-        totals.preSplit[0] += elapsed(preMark);
-        preMark = TickClock::now();
-        handOverForWriters(context, draw);
-        if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
-        totals.preSplit[1] += elapsed(preMark);
-        if (std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.deferredImages.empty() && !tableImagesDeferred(stage); })) return recordWithSlots(context, draw, draw.stages, parameters, reason);
+        if (planned.tape && tapePreClear(context, draw) && tapeTargetsClear(context, draw)) {
+            noteClashWrites(draw);
+            noteMetadataWrites(draw);
+            totals.preSplit[0] += elapsed(preMark);
+        } else {
+            if (planned.tape) {
+                planned.partial = true;
+                flushRunNotes(RecordPlans::Flush::Partial);
+            }
+            if (planned.tapping) tapPre(context, draw);
+            writeBackForReaders(context, draw);
+            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
+            totals.preSplit[0] += elapsed(preMark);
+            preMark = TickClock::now();
+            handOverForWriters(context, draw);
+            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+            totals.preSplit[1] += elapsed(preMark);
+        }
+        if (plainImages) {
+            if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
+            tapDrawWrites({}, {});
+            return true;
+        }
         preMark = TickClock::now();
         if (stageOverridesScratch.size() < draw.stages.size()) stageOverridesScratch.resize(draw.stages.size());
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
@@ -8184,6 +8356,7 @@ private:
         totals.deferredReads++;
         totals.preSplit[2] += elapsed(preMark);
         if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
+        if (planned.tape && (!written.empty() || !writtenRecords.empty())) flushRunNotes(RecordPlans::Flush::Records);
         if (!written.empty() || !writtenRecords.empty()) {
             noteStorageWrites(context, *context.recorder, written);
             totals.drawStorageWrites += written.size() + writtenRecords.size();
@@ -8193,7 +8366,15 @@ private:
             for (const auto& [begin, end] : writtenRanges) Downgrades::WatchTouch("a draw storage write outside its records", begin, end - begin);
         }
         keepNarrowRanges(writtenRanges);
-        if (!writtenRanges.empty()) Events::NoteRanges(writtenRanges, 0, "draw writes");
+        tapDrawWrites(writtenRanges, ownRecords);
+        if (!writtenRanges.empty()) {
+            if (planned.tape && RecordPlans::RunNotesEnabled() && ownRecords.empty() && written.empty()) {
+                deferRunNotes(writtenRanges, "draw writes");
+            } else {
+                if (planned.tape) RecordPlans::Note(RecordPlans::Count::NotesImmediate, writtenRanges.size());
+                Events::NoteRanges(writtenRanges, 0, "draw writes");
+            }
+        }
         restampOwnRecords(ownRecords, writtenRanges);
         return true;
     }
@@ -8326,6 +8507,7 @@ private:
                 recorder->NotePendingRead(begin, end - begin, Graphics::Recorder::ReadKind::DrawInput);
                 unionInputs.push_back(*input);
                 unionSources.push_back(source);
+                if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Vertex, static_cast<std::uint32_t>(index), static_cast<std::uint64_t>(source));
             }
             for (const auto& range : inputRanges) {
                 countInput(totals, unionSources[range.merged]);
@@ -8334,6 +8516,7 @@ private:
             }
             totals.inputsMerged += inputRanges.size() - unions.size();
         }
+        if (planned.tapping) tapDecisions.Cover(RecordPlans::Field::Vertex);
         split(0);
         auto& views = viewsScratch;
         auto& owners = ownersScratch;
@@ -8356,11 +8539,16 @@ private:
         phase = TickClock::now();
         recordingProgram = stages.empty() ? 0u : stages.back().program.codeAddress;
         traceQueue("draw", recordingProgram, static_cast<std::uint32_t>(draw.operation.queue), draw.operation.submission);
+        const bool tapeDraw = planned.active && !planned.dispatch && (planned.tape || planned.tapping);
+        const bool passTracked = tapeDraw && tracksPass();
+        const auto passBefore = passTracked ? tapePassId(*recorder) : RecordPlans::PassId{};
+        bool memoHit = false;
         const bool memoUsable = std::exchange(targetMemo.valid, false) && !recordsTargets();
         const bool recordMemoUsable = std::exchange(recordTargetMemo.valid, false) && recordsTargets() && memoizesTargets();
         std::shared_ptr<Images::DepthRecord> depthRecord;
         if (!recordMemoUsable) totals.targetMemoRefusals[0]++;
         if (recordMemoUsable && recordTargetsFromMemo(*recorder, state, views, owners, targetRecords, depthRecord)) {
+            memoHit = true;
             totals.targetMemoHits++;
             if (!targetRecords.empty()) totals.recordTargetDraws++;
             if (depthRecord != nullptr) totals.depthRecordDraws++;
@@ -8433,6 +8621,41 @@ private:
             }
             totals.targetDepthNanoseconds += elapsed(depthStarted);
         }
+        if (!tapeDraw && !memoHit && tapePass.IsOpen()) tapePass.Close();
+        bool onPass = false;
+        bool passReady = false;
+        bool passSeeded = false;
+        std::uint64_t seededValue = 0;
+        auto passResult = RecordPlans::PassCheck::None;
+        if (tapeDraw) {
+            onPass = passTracked && memoHit && tapePass.Current(passBefore);
+            if (onPass) {
+                planned.facts = &tapePass.Facts();
+                planned.factsValue = tapePass.Value();
+            } else {
+                passFactsOf(state, targetRecords, depthRecord, tapeFactsScratch);
+                planned.facts = &tapeFactsScratch;
+                planned.factsValue = RecordPlans::FactsValue(tapeFactsScratch);
+            }
+            if (planned.tape && planned.replay) {
+                const auto& plan = *planned.plan;
+                if (onPass) {
+                    passResult = tapePass.Check(plan.targets, plan.targetsValue);
+                } else {
+                    passResult = plan.targetsValue == planned.factsValue ? RecordPlans::PassCheck::None : RecordPlans::CheckPass(plan.targets, *planned.facts);
+                    passSeeded = passTracked;
+                    seededValue = plan.targetsValue;
+                    if (!passTracked) RecordPlans::NotePassCheck(passResult);
+                }
+                if (passResult != RecordPlans::PassCheck::None) {
+                    plannedMiss(RecordPlans::Miss::Targets);
+                    planned.tapeMiss = RecordPlans::Miss::Targets;
+                } else {
+                    passReady = onPass;
+                }
+            }
+            if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Targets, 0u, planned.factsValue);
+        }
         if (depthRecord != nullptr && nanCensus().draws != 0u && !censusWriters().empty()) censusDepth(context, *recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
         if (!targetRecords.empty() || depthRecord != nullptr) {
             const auto drainStarted = TickClock::now();
@@ -8482,7 +8705,17 @@ private:
         }
         const bool meshWindow = Graphics::UsesMeshWindow(shaders);
         if (meshWindow) Graphics::PrepareMeshWindow(context);
-        auto framebuffer = pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
+        passReady = passReady && planned.replay;
+        const auto framebufferExtent = ((static_cast<std::uint64_t>(state.renderExtent.width) << 32u) | state.renderExtent.height) ^ (static_cast<std::uint64_t>(state.renderLayers) << 48u);
+        std::shared_ptr<Graphics::Framebuffer> framebuffer;
+        bool framebufferFromPass = false;
+        if (passReady) {
+            if (auto kept = tapePass.Framebuffer(reinterpret_cast<std::uintptr_t>(pipeline.get()), framebufferExtent); kept != nullptr) {
+                framebuffer = std::static_pointer_cast<Graphics::Framebuffer>(std::move(kept));
+                framebufferFromPass = true;
+            }
+        }
+        if (framebuffer == nullptr) framebuffer = pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
         std::optional<Graphics::State> maskedMade;
         const std::optional<Graphics::State>* maskedFrom = planned.replay ? static_cast<const std::optional<Graphics::State>*>(planned.plan->masked.get()) : nullptr;
         std::uint32_t outputMask = 0;
@@ -8660,6 +8893,7 @@ private:
             Graphics::MeshArgumentRules rules{};
         };
         std::optional<MeshArgumentDispatch> meshArgumentPatch;
+        auto indirectClass = RecordPlans::Indirect::None;
         if (parameters.indirect) {
             using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
             const auto& args = *parameters.indirect;
@@ -8681,7 +8915,9 @@ private:
                 }
             }
             if (prepatched) {
+                indirectClass = RecordPlans::Indirect::Prepatched;
             } else if (meshIndirect) {
+                indirectClass = RecordPlans::Indirect::Mesh;
                 if (ringAddress == 0u && !context.bufferDeviceAddress) {
                     reason = "mesh indirect requires buffer device address";
                     return false;
@@ -8753,7 +8989,9 @@ private:
                 argumentBuffer = ring->Handle();
                 argumentOffset = *offset;
                 totals.snapshotArguments++;
+                indirectClass = RecordPlans::Indirect::Snapshot;
             } else {
+                indirectClass = args.countIndirect ? RecordPlans::Indirect::Count : RecordPlans::Indirect::Mirror;
                 if (rewritten && !PatchableArguments(args)) {
                     reason = "constant rule on GPU-written arguments the patch does not take";
                     return false;
@@ -8804,6 +9042,7 @@ private:
                     argumentPatch = ArgumentPatch{argumentBuffer, argumentOffset, *placed, sourceDevice};
                     argumentBuffer = ring->Handle();
                     argumentOffset = *placed;
+                    if (indirectClass == RecordPlans::Indirect::Mirror) indirectClass = RecordPlans::Indirect::Patched;
                 }
             }
             totals.indirect++;
@@ -8865,7 +9104,9 @@ private:
                 }
             }
             recorder->NotePendingRead(parameters.indexAddress, bytes, Graphics::Recorder::ReadKind::DrawInput);
+            if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Index, 0u, static_cast<std::uint64_t>(source));
         }
+        if (planned.tapping) tapDecisions.Cover(RecordPlans::Field::Index);
         split(4);
 
         markHangPhase(context, *recorder, 1u);
@@ -8922,7 +9163,17 @@ private:
             watchOnGpu(context, *recorder, recorder->Commands(), Downgrades::ProgramHash(watched->program.codeAddress), draw.operation.queue, draw.operation.submission, true);
         }
         split(5);
-        const auto key = Graphics::DrawRenderPassKey(context, state, views);
+        std::uint64_t keyShape = 0;
+        if (tapeDraw) keyShape = passReady ? planned.plan->keyShape : Graphics::DrawRenderPassKey(context, state, {});
+        planned.keyShape = keyShape;
+        std::optional<std::uint64_t> passKey;
+        if (passReady) passKey = tapePass.Key(keyShape);
+        else if (planned.predicted && planned.plan != nullptr && passTracked && memoHit && tapePass.Current(passBefore)) passKey = tapePass.Key(planned.plan->keyShape);
+        if (planned.predicted && passKey.has_value()) predictedDecisions.Add(RecordPlans::Field::RenderPass, 0u, *passKey);
+        const bool keyFromPass = passReady && passKey.has_value();
+        const auto key = keyFromPass ? *passKey : Graphics::DrawRenderPassKey(context, state, views);
+        if (keyFromPass && framebufferFromPass) RecordPlans::Note(RecordPlans::Count::PassDraws);
+        if (planned.tapping) tapDecisions.Add(RecordPlans::Field::RenderPass, 0u, key);
         auto& passReads = passReadsScratch;
         auto& passWrites = passWritesScratch;
         auto& drawTargets = drawTargetsScratch;
@@ -8951,14 +9202,42 @@ private:
         const bool storesImages = std::ranges::any_of(stageStorageImages, [](const std::pair<VkImage, bool>& image) { return image.second; });
         access.anyReads = pageTableHandle != VK_NULL_HANDLE;
         access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [](const Resolve::ResolvedStage& stage) { return Graphics::ShaderStoresThroughAddresses(stage.program.result->spirv); });
-        const bool feedback = recorder->RenderPassOpen() && overlaps(passReads, passTargets);
+        const bool feedback = RecordPlans::PassFeedback(recorder->RenderPassOpen(), passReads, passTargets);
         if (feedback) totals.passFeedback++;
         const bool snapshotArguments = parameters.indirect && (meshArgumentOwned != nullptr || (ring != nullptr && argumentBuffer == ring->Handle())) && !argumentPatch.has_value() && !meshArgumentPatch.has_value() && !meshRestartPatch.has_value();
         const bool needsIndirectProbe = parameters.indirect && !snapshotArguments && !meshIndirect && willProbeDrawArguments(*parameters.indirect, stages.empty() ? 0u : stages.back().program.codeAddress);
-        const bool forced = indirectPassContinueEnabled()
-            ? (!mergesPasses() || !draw.complete || feedback || storesImages || argumentPatch.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value() || meshRestartActive || needsIndirectProbe)
-            : (!mergesPasses() || !draw.complete || feedback || storesImages || (parameters.indirect && !snapshotArguments) || indirectCount.has_value() || meshArgumentPatch.has_value() || meshRestartPatch.has_value() || meshRestartActive);
-        const bool fenced = state.depth.has_value();
+        RecordPlans::PassInputs passInputs;
+        passInputs.merges = mergesPasses();
+        passInputs.complete = draw.complete;
+        passInputs.feedback = feedback;
+        passInputs.storesImages = storesImages;
+        passInputs.argumentPatch = argumentPatch.has_value();
+        passInputs.meshPatch = meshArgumentPatch.has_value() || meshRestartPatch.has_value() || meshRestartActive;
+        passInputs.indirectProbe = needsIndirectProbe;
+        passInputs.indirect = parameters.indirect.has_value();
+        passInputs.snapshot = snapshotArguments;
+        passInputs.indirectCount = indirectCount.has_value();
+        passInputs.depth = state.depth.has_value();
+        passInputs.indirectClass = indirectClass;
+        RecordPlans::PassDecision passDecision;
+        if (planned.tape && planned.replay && planned.plan != nullptr && passInputs == planned.plan->passInputs) {
+            passDecision = planned.plan->pass;
+        } else {
+            if (planned.tape && planned.replay) {
+                planned.partial = true;
+                RecordPlans::Note(RecordPlans::Count::PassInputsChanged);
+            }
+            passDecision = RecordPlans::DecidePass(passInputs, indirectPassContinueEnabled());
+        }
+        const bool forced = passDecision.forced;
+        const bool fenced = passDecision.fenced;
+        if (planned.tapping) {
+            planned.passInputs = passInputs;
+            planned.pass = passDecision;
+            tapDecisions.Add(RecordPlans::Field::Pass, 0u, passInputs.Value());
+            tapDecisions.Add(RecordPlans::Field::Pass, 1u, passDecision.Value());
+        }
+        if (feedback && runNotes.Pending()) flushRunNotes(RecordPlans::Flush::PassFeedback);
         split(6);
         if (hangMarking()) {
             const auto marked = recorder->Commands();
@@ -9094,15 +9373,51 @@ private:
             plannedEmit(RecordPlans::Step::Draw, 0u, 0u, 0u);
         }
         recorder->LeaveRenderPassOpen(key, 0, fenced, access);
-        recorder->Keep(pipeline);
-        recorder->Keep(framebuffer);
-        if (meshArgumentOwned != nullptr) recorder->Keep(meshArgumentOwned);
+        const auto keepSerial = recorder->OpenBatchSerial();
+        const auto pipelineHandle = reinterpret_cast<std::uintptr_t>(pipeline.get());
+        const bool planKeeps = planned.tape && planned.replay && planned.plan != nullptr;
+        if (!planKeeps || planned.plan->keptSerial != keepSerial || planned.plan->keptHandle != pipelineHandle) recorder->Keep(pipeline);
+        if (planKeeps) {
+            planned.plan->keptSerial = keepSerial;
+            planned.plan->keptHandle = pipelineHandle;
+        }
+        if (!framebufferFromPass || keepSerial != passBefore.serial) recorder->Keep(framebuffer);
+        std::uint32_t keeps = 2u;
+        std::uint32_t stageOwners = 0;
+        if (meshArgumentOwned != nullptr) {
+            recorder->Keep(meshArgumentOwned);
+            ++keeps;
+        }
         for (std::size_t index = 0; index < stages.size(); ++index) {
             const auto& stage = stages[index];
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
-            if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+            stageOwners += static_cast<std::uint32_t>(stage.owners.size());
+            if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) {
+                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+                ++keeps;
+            }
         }
-        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder->Keep(cachedMirrorTable);
+        keeps += stageOwners;
+        if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
+            recorder->Keep(cachedMirrorTable);
+            ++keeps;
+        }
+        if (planned.tapping) {
+            tapDecisions.Add(RecordPlans::Field::Layout, 0u, handleBits(sets.main));
+            tapDecisions.Add(RecordPlans::Field::Layout, 1u, sets.split ? handleBits(sets.fragment) : 0u);
+            tapDecisions.Add(RecordPlans::Field::Pipeline, 0u, handleBits(pipeline.get()));
+            tapDecisions.Add(RecordPlans::Field::Sets, 0u, static_cast<std::uint64_t>(setDynamicCounts[0] + setDynamicCounts[1]) | (static_cast<std::uint64_t>(setCount) << 8u));
+            tapDecisions.Add(RecordPlans::Field::Push, 0u, static_cast<std::uint64_t>(pushStages));
+            tapDecisions.Add(RecordPlans::Field::Barrier, 0u, (parameters.indirect || meshRestartActive) ? 2u : 0u);
+            tapDecisions.Add(RecordPlans::Field::Draw, 0u, drawValueOf(parameters));
+            tapDecisions.Add(RecordPlans::Field::Keep, 0u, keeps + static_cast<std::uint32_t>(targetRecords.size()) + (depthRecord != nullptr ? 1u : 0u));
+            tapDecisions.Cover(RecordPlans::Field::Slots);
+            for (std::size_t index = 0; index < stages.size(); ++index) {
+                if (hasStageOverrides && index < stageOverridesScratch.size() && stageOverridesScratch[index].hasWords) tapDecisions.Add(RecordPlans::Field::Slots, static_cast<std::uint32_t>(index), slotsValue(stageOverridesScratch[index].slots));
+            }
+            planned.keeps = keeps + static_cast<std::uint32_t>(targetRecords.size()) + (depthRecord != nullptr ? 1u : 0u);
+            planned.owners = stageOwners;
+        }
         if (depthRecord != nullptr && state.depth) {
             const VkImageAspectFlags writtenDepthAspects = (state.depthWrite ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | ((state.stencilTest && writesStencil(state)) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             if (writtenDepthAspects != 0u) retireSurfacesUnderDepthWrite(context, *depthRecord, writtenDepthAspects);
@@ -9139,7 +9454,26 @@ private:
             if (recordsTargets()) rememberRecordTargets(*recorder, state, views, targetRecords, depthRecord);
             else rememberTargets(*recorder, state, views, residents);
         }
+        if (passTracked) rememberPass(*recorder, onPass, passSeeded ? std::optional<std::uint64_t>(seededValue) : std::nullopt, passResult, keyShape, key, pipelineHandle, framebufferExtent, framebuffer);
         return true;
+    }
+
+    void rememberPass(Graphics::Recorder& recorder, bool onPass, std::optional<std::uint64_t> seeded, RecordPlans::PassCheck result, std::uint64_t keyShape, std::uint64_t key, std::uintptr_t pipelineHandle, std::uint64_t framebufferExtent, const std::shared_ptr<Graphics::Framebuffer>& framebuffer) {
+        if (!recordTargetMemo.valid || !recorder.RenderPassOpen()) {
+            tapePass.Close();
+            if (seeded.has_value()) RecordPlans::NotePassCheck(result);
+            return;
+        }
+        const auto after = tapePassId(recorder);
+        if (onPass) {
+            tapePass.Follow(after);
+        } else if (planned.facts != nullptr) {
+            tapePass.Open(after, *planned.facts);
+            planned.facts = &tapePass.Facts();
+        }
+        if (seeded.has_value()) tapePass.Seed(*seeded, result);
+        tapePass.RememberKey(keyShape, key);
+        tapePass.RememberFramebuffer(pipelineHandle, framebufferExtent, framebuffer);
     }
 
     std::shared_ptr<Images::Surface> targetRecord(const Context& context, const Graphics::ColorTarget& color, VkImageView& view) {
@@ -10556,6 +10890,11 @@ private:
         std::vector<RecordPlans::LearnedRecord> records;
         std::uint32_t keeps = 0;
         std::uint32_t owners = 0;
+        const RecordPlans::PassFacts* facts = nullptr;
+        std::uint64_t factsValue = 0;
+        std::uint64_t keyShape = 0;
+        RecordPlans::PassInputs passInputs;
+        RecordPlans::PassDecision pass;
     };
     struct RunStream {
         std::uint32_t queue = ~std::uint32_t{0};
@@ -10586,6 +10925,12 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeWritersScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeDepthScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeKnownScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeInputsScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tapeTargetsScratch;
+    std::vector<const Images::Surface*> tapeOwnScratch;
+    std::vector<RecordPlans::KnownSpan> tapeKnownSpans;
+    RecordPlans::PassFacts tapeFactsScratch;
+    RecordPlans::PassTargets tapePass;
     std::uint64_t recordEpoch = 0;
     VkBuffer mirrorTableHandle() {
         const auto& residency = ResidencyService::Get();
