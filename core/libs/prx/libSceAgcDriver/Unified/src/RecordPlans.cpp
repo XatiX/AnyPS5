@@ -14,17 +14,39 @@ namespace {
 
 constexpr std::size_t Misses = static_cast<std::size_t>(Miss::Count);
 constexpr std::size_t Counts = static_cast<std::size_t>(Count::Count);
+constexpr std::size_t Kinds = static_cast<std::size_t>(Kind::Count);
+constexpr std::size_t Hits = static_cast<std::size_t>(Hit::Count);
+constexpr std::size_t Flushes = static_cast<std::size_t>(Flush::Count);
+constexpr std::size_t KindHits = Kinds * Hits;
+constexpr std::size_t KindMisses = Kinds * Misses;
 
 struct Counters {
     std::array<std::atomic<std::uint64_t>, Misses> misses{};
     std::array<std::atomic<std::uint64_t>, Misses> runMisses{};
     std::array<std::atomic<std::uint64_t>, Counts> counts{};
+    std::array<std::atomic<std::uint64_t>, KindHits> hits{};
+    std::array<std::atomic<std::uint64_t>, KindMisses> kindMisses{};
+    std::array<std::atomic<std::uint64_t>, Flushes> flushes{};
     std::mutex reportMutex;
     std::array<std::uint64_t, Misses> reportedMisses{};
     std::array<std::uint64_t, Misses> reportedRunMisses{};
     std::array<std::uint64_t, Counts> reportedCounts{};
+    std::array<std::uint64_t, KindHits> reportedHits{};
+    std::array<std::uint64_t, KindMisses> reportedKindMisses{};
+    std::array<std::uint64_t, Flushes> reportedFlushes{};
     std::uint64_t reportedFrame = 0;
 };
+
+std::atomic<std::uint64_t>& tapeEpochs() {
+    static std::atomic<std::uint64_t> shared{1};
+    return shared;
+}
+
+std::uint64_t fnv(std::span<const std::byte> bytes) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto value : bytes) hash = (hash ^ static_cast<std::uint64_t>(value)) * 0x100000001b3ull;
+    return hash;
+}
 
 Counters& counters() {
     static auto& shared = *new Counters();
@@ -54,6 +76,138 @@ std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
 bool Enabled() {
     static const bool on = set(std::getenv("APS5_RECODE_RECORD_REPLAY"));
     return on;
+}
+
+bool TapeEnabled() {
+    static const bool on = Enabled() && [] {
+        const char* value = std::getenv("APS5_RECODE_RECORD_TAPE");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+bool RunNotesEnabled() {
+    static const bool on = TapeEnabled() && [] {
+        const char* value = std::getenv("APS5_RECODE_RECORD_RUN_NOTES");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+std::uint64_t TapeEpoch() {
+    return tapeEpochs().load(std::memory_order_acquire);
+}
+
+void BumpTapeEpoch() {
+    tapeEpochs().fetch_add(1, std::memory_order_acq_rel);
+}
+
+RunCheck CheckRun(const RunStamp& learned, const RunStamp& now) {
+    if (now.diagnostics) return RunCheck::Diagnostics;
+    if (now.metadataPending) return RunCheck::Metadata;
+    if (learned.heap != now.heap) return RunCheck::Heap;
+    if (learned.tapeEpoch != now.tapeEpoch) return RunCheck::TapeEpoch;
+    return RunCheck::None;
+}
+
+bool KnownPathsCurrent(const RunStamp& learned, const RunStamp& now) {
+    return learned.removals == now.removals && learned.allocations == now.allocations && learned.mapRetireEpoch == now.mapRetireEpoch;
+}
+
+bool RunCut(const RunStamp& opened, const RunStamp& now) {
+    return opened.consumeEpoch != now.consumeEpoch || opened.residencyFrame != now.residencyFrame || opened.heap != now.heap || opened.tapeEpoch != now.tapeEpoch;
+}
+
+std::string_view RunCheckName(RunCheck check) {
+    switch (check) {
+        case RunCheck::None: return "none";
+        case RunCheck::Diagnostics: return "diagnostics";
+        case RunCheck::Metadata: return "metadata clears";
+        case RunCheck::Heap: return "heap";
+        case RunCheck::TapeEpoch: return "tape epoch";
+        case RunCheck::Count: break;
+    }
+    return "?";
+}
+
+bool RecordsCurrent(std::span<const LearnedRecord> records) {
+    for (const auto& learned : records) {
+        const auto record = learned.record.lock();
+        if (record == nullptr || !Images::Current(*record, learned.generation)) return false;
+    }
+    return true;
+}
+
+void Decisions::Add(Field field, std::uint32_t index, std::uint64_t value) {
+    items.push_back({field, index, value});
+    mask |= 1u << static_cast<std::uint32_t>(field);
+}
+
+void Decisions::Cover(Field field) {
+    mask |= 1u << static_cast<std::uint32_t>(field);
+}
+
+bool Decisions::Covers(Field field) const {
+    return (mask & (1u << static_cast<std::uint32_t>(field))) != 0u;
+}
+
+void Decisions::Clear() {
+    items.clear();
+    mask = 0;
+}
+
+std::string_view FieldName(Field field) {
+    switch (field) {
+        case Field::Pre: return "write-back and hand-over";
+        case Field::Layout: return "set layout";
+        case Field::Pipeline: return "pipeline";
+        case Field::Sets: return "descriptor sets";
+        case Field::Push: return "push constants";
+        case Field::Known: return "known buffers";
+        case Field::Copies: return "copied bytes";
+        case Field::Barrier: return "barriers";
+        case Field::Dispatch: return "dispatch";
+        case Field::Notes: return "write notes";
+        case Field::Records: return "own records";
+        case Field::Keep: return "keep";
+        case Field::Slots: return "slots";
+        case Field::Count: break;
+    }
+    return "?";
+}
+
+const char* Compare(const Decisions& predicted, const Decisions& actual) {
+    thread_local std::vector<Decision> left;
+    thread_local std::vector<Decision> right;
+    const auto order = [](const Decision& a, const Decision& b) { return a.index != b.index ? a.index < b.index : a.value < b.value; };
+    for (std::uint32_t field = 0; field < static_cast<std::uint32_t>(Field::Count); ++field) {
+        const auto which = static_cast<Field>(field);
+        if (!predicted.Covers(which)) continue;
+        left.clear();
+        right.clear();
+        for (const auto& item : predicted.items) {
+            if (item.field == which) left.push_back(item);
+        }
+        for (const auto& item : actual.items) {
+            if (item.field == which) right.push_back(item);
+        }
+        std::ranges::sort(left, order);
+        std::ranges::sort(right, order);
+        if (left != right) return FieldName(which).data();
+    }
+    return nullptr;
+}
+
+std::uint64_t BytesValue(std::span<const std::byte> bytes) {
+    return mix(fnv(bytes), bytes.size());
+}
+
+std::uint64_t SpanValue(std::uint64_t address, std::uint64_t bytes) {
+    return mix(mix(0x7370616eull, address), bytes);
+}
+
+std::uint64_t MirrorValue(std::uint64_t guestAddress) {
+    return mix(0x6d6972726f72ull, guestAddress);
 }
 
 std::uint32_t VerifyEvery() {
@@ -241,6 +395,8 @@ void Runs::close(Queue& queue) {
     if (!queue.open) return;
     queue.open = false;
     if (queue.work == 0u) return;
+    RecordPlans::Note(Count::RunOperations, queue.work);
+    RecordPlans::Note(queue.work <= 1u ? Count::RunLength1 : queue.work <= 4u ? Count::RunLength4 : queue.work <= 16u ? Count::RunLength16 : queue.work <= 64u ? Count::RunLength64 : Count::RunLengthMore);
     if (queue.replayed == queue.work) {
         RecordPlans::Note(Count::RunsReplayed);
     } else if (queue.replayed != 0u) {
@@ -327,6 +483,178 @@ bool Overlaps(std::span<const NoteRange> notes, std::uint64_t address, std::uint
     return std::ranges::any_of(notes, [&](const NoteRange& note) { return note.begin < end && address < note.end; });
 }
 
+std::uint64_t NotesValue(std::vector<NoteRange> notes) {
+    MergeNotes(notes);
+    std::uint64_t hash = 0x6e6f746573ull;
+    for (const auto& note : notes) {
+        hash = mix(hash, note.begin);
+        hash = mix(hash, note.end);
+        hash = mix(hash, note.owner);
+    }
+    return mix(hash, notes.size());
+}
+
+void RunNotes::Open(std::uint32_t queue, std::uint64_t run) {
+    openQueue = queue;
+    openRun = run;
+    opened = true;
+    operations = 0;
+}
+
+void RunNotes::Add(std::uint64_t begin, std::uint64_t end, std::uintptr_t owner, const char* source) {
+    if (end <= begin) return;
+    notes.push_back({begin, end, owner, source});
+    const auto first = begin / Images::OccupancyBlockBytes;
+    const auto last = (end - 1u) / Images::OccupancyBlockBytes;
+    firstBlock = std::min(firstBlock, first);
+    lastBlock = std::max(lastBlock, last);
+    if (last - first >= FilterBits) {
+        filter.fill(~std::uint64_t{0});
+    } else {
+        for (auto block = first; block <= last; ++block) {
+            const auto bit = filterOf(block);
+            filter[bit / 64u] |= std::uint64_t{1} << (bit % 64u);
+        }
+    }
+    RecordPlans::Note(Count::NotesNoted);
+}
+
+bool RunNotes::Touches(std::uint64_t address, std::uint64_t bytes) const {
+    if (notes.empty() || bytes == 0u) return false;
+    const auto first = address / Images::OccupancyBlockBytes;
+    const auto last = (address + bytes - 1u) / Images::OccupancyBlockBytes;
+    if (last < firstBlock || first > lastBlock) return false;
+    bool maybe = last - first >= FilterBits;
+    for (auto block = first; !maybe && block <= last; ++block) {
+        const auto bit = filterOf(block);
+        maybe = (filter[bit / 64u] & (std::uint64_t{1} << (bit % 64u))) != 0u;
+    }
+    if (!maybe) return false;
+    return std::ranges::any_of(notes, [&](const NoteRange& note) {
+        const auto noteFirst = note.begin / Images::OccupancyBlockBytes;
+        const auto noteLast = (note.end - 1u) / Images::OccupancyBlockBytes;
+        return noteFirst <= last && first <= noteLast;
+    });
+}
+
+bool RunNotes::TouchesAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    if (notes.empty()) return false;
+    return std::ranges::any_of(ranges, [&](const auto& range) { return Touches(range.first, range.second); });
+}
+
+std::size_t RunNotes::Drain(Flush cause, Events::ChangeLog& log) {
+    if (notes.empty()) return 0u;
+    MergeNotes(notes);
+    for (const auto& note : notes) static_cast<void>(log.Note(note.begin, note.end - note.begin, note.owner, note.source));
+    const auto flushed = notes.size();
+    RecordPlans::Note(Count::NotesFlushed, flushed);
+    NoteFlush(cause);
+    notes.clear();
+    filter.fill(0u);
+    firstBlock = ~std::uint64_t{0};
+    lastBlock = 0;
+    return flushed;
+}
+
+void SpanIndex::Assign(std::vector<std::pair<std::uint64_t, std::uint64_t>> spans) {
+    std::erase_if(spans, [](const auto& span) { return span.second <= span.first; });
+    std::ranges::sort(spans);
+    begins.clear();
+    ends.clear();
+    reach.clear();
+    std::uint64_t farthest = 0;
+    for (const auto& [begin, end] : spans) {
+        begins.push_back(begin);
+        ends.push_back(end);
+        farthest = std::max(farthest, end);
+        reach.push_back(farthest);
+    }
+}
+
+bool SpanIndex::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
+    if (begins.empty() || bytes == 0u) return false;
+    const auto end = address + bytes;
+    auto at = static_cast<std::size_t>(std::lower_bound(begins.begin(), begins.end(), end) - begins.begin());
+    while (at != 0u) {
+        --at;
+        if (reach[at] <= address) return false;
+        if (ends[at] > address) return true;
+    }
+    return false;
+}
+
+bool PreClear(const Images::SurfaceTable& table, const SpanIndex& depth, GuestRanges readers, GuestRanges writers) {
+    if (table.OccupiedIn(readers) || table.OccupiedIn(writers)) return false;
+    if (depth.Empty()) return true;
+    const auto touches = [&](GuestRanges ranges) { return std::ranges::any_of(ranges, [&](const auto& range) { return depth.Overlaps(range.first, range.second); }); };
+    return !touches(readers) && !touches(writers);
+}
+
+std::uint64_t DispatchValue(bool indirect, const std::array<std::uint32_t, 3>& groups) {
+    if (indirect) return 1u;
+    return 0x100000000000000ull ^ static_cast<std::uint64_t>(groups[0]) ^ (static_cast<std::uint64_t>(groups[1]) << 20u) ^ (static_cast<std::uint64_t>(groups[2]) << 40u);
+}
+
+void PredictDispatch(const Decisions& learned, const DispatchPatch& patch, Decisions& out) {
+    out.Clear();
+    constexpr std::array learnedFields{Field::Layout, Field::Pipeline, Field::Sets, Field::Push, Field::Barrier, Field::Slots};
+    for (const auto field : learnedFields) {
+        if (!learned.Covers(field)) continue;
+        out.Cover(field);
+        for (const auto& item : learned.items) {
+            if (item.field == field) out.Add(item.field, item.index, item.value);
+        }
+    }
+    if (patch.preClear) out.Add(Field::Pre, 0u, 0u);
+    out.Add(Field::Dispatch, 0u, patch.dispatch);
+    if (patch.knownPredicted && learned.Covers(Field::Known)) {
+        out.Cover(Field::Known);
+        for (const auto& item : learned.items) {
+            if (item.field != Field::Known || item.index >= patch.known.size()) continue;
+            out.Add(Field::Known, item.index, SpanValue(patch.known[item.index].first, patch.known[item.index].second));
+        }
+    }
+    out.Cover(Field::Copies);
+    out.Add(Field::Keep, 0u, patch.keeps);
+    out.Add(Field::Records, 0u, patch.records);
+    out.Add(Field::Notes, 0u, patch.notes);
+}
+
+void NoteHit(Kind kind, Hit hit, Miss miss) {
+    auto& all = counters();
+    all.hits[static_cast<std::size_t>(kind) * Hits + static_cast<std::size_t>(hit)].fetch_add(1, std::memory_order_relaxed);
+    if (hit == Hit::Miss) all.kindMisses[static_cast<std::size_t>(kind) * Misses + static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteFlush(Flush cause) {
+    counters().flushes[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Counted(Kind kind, Hit hit) {
+    return counters().hits[static_cast<std::size_t>(kind) * Hits + static_cast<std::size_t>(hit)].load(std::memory_order_relaxed);
+}
+
+std::uint64_t Counted(Flush cause) {
+    return counters().flushes[static_cast<std::size_t>(cause)].load(std::memory_order_relaxed);
+}
+
+std::string_view FlushName(Flush cause) {
+    switch (cause) {
+        case Flush::RunEnd: return "run end";
+        case Flush::Fallback: return "fallback";
+        case Flush::Reader: return "reader";
+        case Flush::Images: return "images";
+        case Flush::Records: return "own records";
+        case Flush::Partial: return "partial";
+        case Flush::PassFeedback: return "pass feedback";
+        case Flush::Limit: return "run limit";
+        case Flush::Frame: return "frame";
+        case Flush::Idle: return "idle";
+        case Flush::Count: break;
+    }
+    return "?";
+}
+
 void Note(Count count, std::uint64_t amount) {
     counters().counts[static_cast<std::size_t>(count)].fetch_add(amount, std::memory_order_relaxed);
 }
@@ -355,6 +683,8 @@ std::string_view MissName(Miss miss) {
         case Miss::Poisoned: return "poisoned";
         case Miss::Verify: return "verify";
         case Miss::Ineligible: return "ineligible";
+        case Miss::Records: return "record generation";
+        case Miss::RunCheck: return "run check";
         case Miss::Count: break;
     }
     return "?";
@@ -365,10 +695,16 @@ void ResetCounts() {
     for (auto& value : all.misses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.runMisses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.counts) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.hits) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.kindMisses) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.flushes) value.store(0, std::memory_order_relaxed);
     std::lock_guard lock(all.reportMutex);
     all.reportedMisses.fill(0);
     all.reportedRunMisses.fill(0);
     all.reportedCounts.fill(0);
+    all.reportedHits.fill(0);
+    all.reportedKindMisses.fill(0);
+    all.reportedFlushes.fill(0);
     all.reportedFrame = 0;
 }
 
@@ -391,6 +727,24 @@ std::string CensusLine() {
         const auto runs = all.runMisses[index].load(std::memory_order_relaxed);
         runMisses[index] = runs - all.reportedRunMisses[index];
         all.reportedRunMisses[index] = runs;
+    }
+    std::array<std::uint64_t, KindHits> hits{};
+    std::array<std::uint64_t, KindMisses> kindMisses{};
+    std::array<std::uint64_t, Flushes> flushes{};
+    for (std::size_t index = 0; index < KindHits; ++index) {
+        const auto now = all.hits[index].load(std::memory_order_relaxed);
+        hits[index] = now - all.reportedHits[index];
+        all.reportedHits[index] = now;
+    }
+    for (std::size_t index = 0; index < KindMisses; ++index) {
+        const auto now = all.kindMisses[index].load(std::memory_order_relaxed);
+        kindMisses[index] = now - all.reportedKindMisses[index];
+        all.reportedKindMisses[index] = now;
+    }
+    for (std::size_t index = 0; index < Flushes; ++index) {
+        const auto now = all.flushes[index].load(std::memory_order_relaxed);
+        flushes[index] = now - all.reportedFlushes[index];
+        all.reportedFlushes[index] = now;
     }
     const auto frame = Frame();
     const auto frameCount = frame > all.reportedFrame ? frame - all.reportedFrame : 0u;
@@ -425,6 +779,40 @@ std::string CensusLine() {
     std::snprintf(text, sizeof(text), "; plans learned %llu, dropped %llu, poisoned %llu, live %zu; verify compared %llu, mismatched %llu; prologues %llu: ranges %llu in %llu spans, %.1f KiB, served %llu, refused %llu",
         get(Count::Learned), get(Count::Dropped), get(Count::Poisoned), Shared().Size(), get(Count::VerifyCompared), get(Count::VerifyMismatches), get(Count::Prologues), get(Count::PrologueRanges), get(Count::PrologueSpans), static_cast<double>(counts[static_cast<std::size_t>(Count::PrologueBytes)]) / 1024.0, get(Count::PrologueServed), get(Count::PrologueRefused));
     line += text;
+    if (TapeEnabled()) {
+        static constexpr std::array<const char*, Kinds> kindNames{"draws", "dispatches"};
+        line += "; tape";
+        for (std::size_t kind = 0; kind < Kinds; ++kind) {
+            const auto full = hits[kind * Hits + static_cast<std::size_t>(Hit::Full)];
+            const auto partial = hits[kind * Hits + static_cast<std::size_t>(Hit::Partial)];
+            const auto missed = hits[kind * Hits + static_cast<std::size_t>(Hit::Miss)];
+            const auto total = full + partial + missed;
+            const auto share = [&](std::uint64_t value) { return total == 0u ? 0.0 : 100.0 * static_cast<double>(value) / static_cast<double>(total); };
+            std::snprintf(text, sizeof(text), "%s %s full %llu (%.1f %%), partial %llu (%.1f %%), missed %llu", kind == 0u ? "" : ";", kindNames[kind], static_cast<unsigned long long>(full), share(full), static_cast<unsigned long long>(partial), share(partial), static_cast<unsigned long long>(missed));
+            line += text;
+            bool causes = false;
+            for (std::size_t index = 1; index < Misses; ++index) {
+                const auto value = kindMisses[kind * Misses + index];
+                if (value == 0u) continue;
+                std::snprintf(text, sizeof(text), "%s%s %.1f %%", causes ? ", " : " (", MissName(static_cast<Miss>(index)).data(), share(value));
+                line += text;
+                causes = true;
+            }
+            if (causes) line += ")";
+        }
+        const auto runCount = get(Count::RunLength1) + get(Count::RunLength4) + get(Count::RunLength16) + get(Count::RunLength64) + get(Count::RunLengthMore);
+        std::snprintf(text, sizeof(text), "; run length %.1f (1: %llu, 2-4: %llu, 5-16: %llu, 17-64: %llu, more: %llu); notes merged %llu of %llu noted, %llu direct, epilogues %llu; flushes",
+            runCount == 0u ? 0.0 : static_cast<double>(get(Count::RunOperations)) / static_cast<double>(runCount), get(Count::RunLength1), get(Count::RunLength4), get(Count::RunLength16), get(Count::RunLength64), get(Count::RunLengthMore), get(Count::NotesFlushed), get(Count::NotesNoted), get(Count::NotesImmediate), get(Count::Epilogues));
+        line += text;
+        bool anyFlush = false;
+        for (std::size_t index = 0; index < Flushes; ++index) {
+            if (flushes[index] == 0u) continue;
+            std::snprintf(text, sizeof(text), "%s %s %llu", anyFlush ? "," : "", FlushName(static_cast<Flush>(index)).data(), static_cast<unsigned long long>(flushes[index]));
+            line += text;
+            anyFlush = true;
+        }
+        if (!anyFlush) line += " none";
+    }
     line += '\n';
     return line;
 }

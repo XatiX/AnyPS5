@@ -98,6 +98,36 @@ struct Surface {
     bool handedToWrite = false;
     std::uint64_t mirrorUse = 0;
     bool refreshing = false;
+    std::uint64_t generation = 0;
+};
+
+[[nodiscard]] std::uint64_t NextGeneration();
+void RaiseGeneration(Surface& surface);
+
+[[nodiscard]] inline bool Current(const Surface& surface, std::uint64_t learned) {
+    return !surface.retired && surface.generation == learned;
+}
+
+inline constexpr std::uint64_t OccupancyBlockBytes = 0x10000;
+inline constexpr std::uint64_t OccupancyFlatBlocks = std::uint64_t{1} << 24u;
+
+class Occupancy {
+public:
+    Occupancy();
+    void Add(std::uint64_t address, std::uint64_t bytes);
+    void Remove(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] bool Occupied(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] std::uint64_t Blocks() const { return blocks.load(std::memory_order_relaxed); }
+
+private:
+    static constexpr std::size_t Words = static_cast<std::size_t>(OccupancyFlatBlocks / 64u);
+    void set(std::uint64_t block, bool on);
+    std::unique_ptr<std::atomic<std::uint64_t>[]> bits;
+    std::unordered_map<std::uint64_t, std::uint32_t> counts;
+    std::unordered_map<std::uint64_t, std::uint32_t> high;
+    std::atomic<std::size_t> highCount{0};
+    std::atomic<std::uint64_t> blocks{0};
+    mutable std::mutex highMutex;
 };
 
 [[nodiscard]] bool MetadataRecords();
@@ -189,6 +219,9 @@ public:
     bool RetiredSince(std::uint64_t& cursor, std::vector<const Surface*>& out) const;
     [[nodiscard]] std::uint64_t Creations() const { return creations.load(std::memory_order_acquire); }
     bool CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const;
+    [[nodiscard]] bool Occupied(std::uint64_t address, std::uint64_t bytes) const { return occupancy.Occupied(address, bytes); }
+    [[nodiscard]] bool OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    [[nodiscard]] std::uint64_t OccupiedBlocks() const { return occupancy.Blocks(); }
 
 private:
     struct KeyHash {
@@ -223,6 +256,7 @@ private:
     std::multimap<std::uint64_t, std::shared_ptr<Surface>> byAddress;
     std::vector<std::shared_ptr<Surface>> large;
     std::uint64_t widest = 0;
+    Occupancy occupancy;
     std::vector<std::shared_ptr<Surface>> work;
     std::atomic<bool> hasWork{false};
     std::vector<std::shared_ptr<Surface>> newer;

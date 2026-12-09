@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RECORDPLANS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RECORDPLANS_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,8 @@ inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::size_t PlanCap = 65536;
 inline constexpr std::uint64_t BatchAlignment = 256;
 inline constexpr std::uint64_t BatchLimitBytes = std::uint64_t{8} << 20u;
+inline constexpr std::size_t RunNoteOperations = 64;
+inline constexpr std::uint64_t CopyHashBytes = 4096;
 
 enum class Miss : std::uint8_t {
     None,
@@ -31,8 +35,14 @@ enum class Miss : std::uint8_t {
     Poisoned,
     Verify,
     Ineligible,
+    Records,
+    RunCheck,
     Count,
 };
+
+enum class Kind : std::uint8_t { Draw, Dispatch, Count };
+enum class Hit : std::uint8_t { Full, Partial, Miss, Count };
+enum class Flush : std::uint8_t { RunEnd, Fallback, Reader, Images, Records, Partial, PassFeedback, Limit, Frame, Idle, Count };
 
 enum class Count : std::uint8_t {
     Operations,
@@ -51,10 +61,24 @@ enum class Count : std::uint8_t {
     PrologueBytes,
     PrologueServed,
     PrologueRefused,
+    RunOperations,
+    RunLength1,
+    RunLength4,
+    RunLength16,
+    RunLength64,
+    RunLengthMore,
+    NotesNoted,
+    NotesFlushed,
+    NotesImmediate,
+    Epilogues,
     Count,
 };
 
 [[nodiscard]] bool Enabled();
+[[nodiscard]] bool TapeEnabled();
+[[nodiscard]] bool RunNotesEnabled();
+[[nodiscard]] std::uint64_t TapeEpoch();
+void BumpTapeEpoch();
 [[nodiscard]] std::uint32_t VerifyEvery();
 [[nodiscard]] bool VerifyFrame(std::uint64_t frame);
 [[nodiscard]] std::uint64_t Frame();
@@ -109,6 +133,63 @@ struct StreamRange {
     bool operator==(const StreamRange&) const = default;
 };
 
+struct RunStamp {
+    std::uintptr_t heap = 0;
+    std::uint64_t tapeEpoch = 0;
+    std::uint64_t mapRetireEpoch = 0;
+    std::uint64_t depthGeneration = 0;
+    std::uint64_t removals = 0;
+    std::uint64_t residencyFrame = 0;
+    std::uint64_t consumeEpoch = 0;
+    std::uint64_t allocations = 0;
+    bool metadataPending = false;
+    bool diagnostics = false;
+
+    bool operator==(const RunStamp&) const = default;
+};
+
+enum class RunCheck : std::uint8_t { None, Diagnostics, Metadata, Heap, TapeEpoch, Count };
+
+[[nodiscard]] RunCheck CheckRun(const RunStamp& learned, const RunStamp& now);
+[[nodiscard]] bool KnownPathsCurrent(const RunStamp& learned, const RunStamp& now);
+[[nodiscard]] bool RunCut(const RunStamp& opened, const RunStamp& now);
+[[nodiscard]] std::string_view RunCheckName(RunCheck check);
+
+struct LearnedRecord {
+    std::weak_ptr<Images::Surface> record;
+    std::uint64_t generation = 0;
+};
+
+[[nodiscard]] bool RecordsCurrent(std::span<const LearnedRecord> records);
+
+enum class Field : std::uint8_t { Pre, Layout, Pipeline, Sets, Push, Known, Copies, Barrier, Dispatch, Notes, Records, Keep, Slots, Count };
+
+struct Decision {
+    Field field = Field::Pre;
+    std::uint32_t index = 0;
+    std::uint64_t value = 0;
+
+    bool operator==(const Decision&) const = default;
+};
+
+class Decisions {
+public:
+    void Add(Field field, std::uint32_t index, std::uint64_t value);
+    void Cover(Field field);
+    [[nodiscard]] bool Covers(Field field) const;
+    void Clear();
+    [[nodiscard]] std::size_t Size() const { return items.size(); }
+
+    std::vector<Decision> items;
+    std::uint32_t mask = 0;
+};
+
+[[nodiscard]] std::string_view FieldName(Field field);
+[[nodiscard]] const char* Compare(const Decisions& predicted, const Decisions& actual);
+[[nodiscard]] std::uint64_t BytesValue(std::span<const std::byte> bytes);
+[[nodiscard]] std::uint64_t SpanValue(std::uint64_t address, std::uint64_t bytes);
+[[nodiscard]] std::uint64_t MirrorValue(std::uint64_t guestAddress);
+
 struct Plan {
     Key key;
     std::weak_ptr<const void> lanePlan;
@@ -125,6 +206,12 @@ struct Plan {
     std::shared_ptr<const void> masked;
     std::uint64_t learned = 0;
     std::uint64_t used = 0;
+    bool taped = false;
+    RunStamp stamp;
+    std::vector<LearnedRecord> records;
+    Decisions decisions;
+    std::uint32_t fixedKeeps = 0;
+    std::uint64_t keptSerial = ~std::uint64_t{0};
 };
 
 [[nodiscard]] bool Live(const Plan& plan);
@@ -206,6 +293,69 @@ struct NoteRange {
 
 void MergeNotes(std::vector<NoteRange>& notes);
 [[nodiscard]] bool Overlaps(std::span<const NoteRange> notes, std::uint64_t address, std::uint64_t bytes);
+[[nodiscard]] std::uint64_t NotesValue(std::vector<NoteRange> notes);
+
+class RunNotes {
+public:
+    void Open(std::uint32_t queue, std::uint64_t run);
+    [[nodiscard]] bool SameRun(std::uint32_t queue, std::uint64_t run) const { return opened && queue == openQueue && run == openRun; }
+    void Add(std::uint64_t begin, std::uint64_t end, std::uintptr_t owner, const char* source);
+    void NoteOperation() { ++operations; }
+    [[nodiscard]] std::size_t Operations() const { return operations; }
+    [[nodiscard]] bool Pending() const { return !notes.empty(); }
+    [[nodiscard]] bool Touches(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool TouchesAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    std::size_t Drain(Flush cause, Events::ChangeLog& log);
+    [[nodiscard]] std::span<const NoteRange> Held() const { return notes; }
+
+private:
+    static constexpr std::size_t FilterBits = 4096;
+    static std::size_t filterOf(std::uint64_t block) { return static_cast<std::size_t>((block * 0x9e3779b97f4a7c15ull) >> 52u) & (FilterBits - 1u); }
+
+    std::vector<NoteRange> notes;
+    std::array<std::uint64_t, FilterBits / 64u> filter{};
+    std::uint64_t firstBlock = ~std::uint64_t{0};
+    std::uint64_t lastBlock = 0;
+    std::uint32_t openQueue = 0;
+    std::uint64_t openRun = 0;
+    bool opened = false;
+    std::size_t operations = 0;
+};
+
+class SpanIndex {
+public:
+    void Assign(std::vector<std::pair<std::uint64_t, std::uint64_t>> spans);
+    [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool Empty() const { return begins.empty(); }
+
+private:
+    std::vector<std::uint64_t> begins;
+    std::vector<std::uint64_t> ends;
+    std::vector<std::uint64_t> reach;
+};
+
+using GuestRanges = std::span<const std::pair<std::uint64_t, std::uint64_t>>;
+
+[[nodiscard]] bool PreClear(const Images::SurfaceTable& table, const SpanIndex& depth, GuestRanges readers, GuestRanges writers);
+[[nodiscard]] std::uint64_t DispatchValue(bool indirect, const std::array<std::uint32_t, 3>& groups);
+
+struct DispatchPatch {
+    bool preClear = false;
+    std::uint64_t dispatch = 0;
+    bool knownPredicted = false;
+    GuestRanges known;
+    std::uint32_t keeps = 0;
+    std::uint64_t records = 0;
+    std::uint64_t notes = 0;
+};
+
+void PredictDispatch(const Decisions& learned, const DispatchPatch& patch, Decisions& out);
+
+void NoteHit(Kind kind, Hit hit, Miss miss = Miss::None);
+void NoteFlush(Flush cause);
+[[nodiscard]] std::uint64_t Counted(Kind kind, Hit hit);
+[[nodiscard]] std::uint64_t Counted(Flush cause);
+[[nodiscard]] std::string_view FlushName(Flush cause);
 
 void Note(Count count, std::uint64_t amount = 1);
 void NoteMiss(Miss miss);
