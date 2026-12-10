@@ -1346,7 +1346,60 @@ bool knownCopyMemoEnabled() {
     return on;
 }
 
+bool fastDigestEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_FAST_DIGEST");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.2")))
+std::pair<std::uint64_t, std::uint64_t> digestKnownBytesCrc32(const void* data, std::size_t size) {
+    const auto* ptr = static_cast<const std::byte*>(data);
+    std::uint64_t h0 = 0x9e3779b97f4a7c15ull ^ size;
+    std::uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (size * 0x94d049bb133111ebull);
+    std::uint64_t h2 = 0x165667b19e3779f9ull;
+    std::uint64_t h3 = 0x27d4eb2f165667c5ull;
+    std::size_t offset = 0;
+    while (offset + 32u <= size) {
+        std::uint64_t w0 = 0;
+        std::uint64_t w1 = 0;
+        std::uint64_t w2 = 0;
+        std::uint64_t w3 = 0;
+        std::memcpy(&w0, ptr + offset, 8u);
+        std::memcpy(&w1, ptr + offset + 8u, 8u);
+        std::memcpy(&w2, ptr + offset + 16u, 8u);
+        std::memcpy(&w3, ptr + offset + 24u, 8u);
+        h0 = __builtin_ia32_crc32di(h0, w0);
+        h1 = __builtin_ia32_crc32di(h1, w1);
+        h2 = __builtin_ia32_crc32di(h2, w2);
+        h3 = __builtin_ia32_crc32di(h3, w3);
+        offset += 32u;
+    }
+    while (offset + 8u <= size) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, ptr + offset, 8u);
+        h0 = __builtin_ia32_crc32di(h0, word);
+        h1 = __builtin_ia32_crc32di(h1, word ^ 0x517cc1b727220a95ull);
+        offset += 8u;
+    }
+    if (offset < size) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, ptr + offset, size - offset);
+        h0 = __builtin_ia32_crc32di(h0, tail);
+        h1 = __builtin_ia32_crc32di(h1, tail ^ 0x517cc1b727220a95ull);
+    }
+    return {h0 ^ (h2 << 16u) ^ (h2 >> 48u), h1 ^ (h3 << 16u) ^ (h3 >> 48u)};
+}
+#endif
+
 std::pair<std::uint64_t, std::uint64_t> digestKnownBytes(const void* data, std::size_t size) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool hasCrc32 = __builtin_cpu_supports("sse4.2");
+    if (fastDigestEnabled() && hasCrc32) return digestKnownBytesCrc32(data, size);
+#endif
     const auto* ptr = static_cast<const std::byte*>(data);
     std::uint64_t h0 = 0x9e3779b97f4a7c15ull ^ size;
     std::uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (size * 0x94d049bb133111ebull);
@@ -6269,17 +6322,24 @@ private:
         pointed.clear();
         const bool pageTable = std::ranges::any_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
         const bool mesh = std::ranges::any_of(operation.stages, [](const Resolve::ResolvedStage& stage) { return stage.program.stage == ShaderRecompiler::ShaderStage::Mesh; });
-        for (const auto& stage : operation.stages) {
-            streamKnownReads(stage, allowed);
-            if (!pageTable || stage.program.capture == nullptr) continue;
-            StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.userData), pointed);
-            StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.flattenedSrt), pointed);
-        }
-        if (!dispatch && !mesh && !operation.stages.empty()) {
-            for (const auto& attribute : operation.stages.front().program.vertexAttributes) {
-                if (const auto address = vertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
+        if (pageTable) {
+            for (const auto& stage : operation.stages) {
+                if (stage.program.capture == nullptr) continue;
+                StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.userData), pointed);
+                StreamMemory::PointedRegions(pages, std::span<const std::uint32_t>(stage.program.capture->snapshot.flattenedSrt), pointed);
             }
         }
+        bool allowedBuilt = false;
+        const auto ensureAllowed = [&] {
+            if (allowedBuilt) return;
+            allowedBuilt = true;
+            for (const auto& stage : operation.stages) streamKnownReads(stage, allowed);
+            if (!dispatch && !mesh && !operation.stages.empty()) {
+                for (const auto& attribute : operation.stages.front().program.vertexAttributes) {
+                    if (const auto address = vertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
+                }
+            }
+        };
         constexpr auto None = std::numeric_limits<std::size_t>::max();
         std::size_t fixed = 0;
         std::size_t indexAt = None;
@@ -6306,8 +6366,9 @@ private:
                 if (pageTable) reason = StreamReason::MirrorRead;
             } else if (index >= operation.imageBegin) {
                 reason = StreamReason::TableRead;
-            } else if (!StreamMemory::Covered(allowed, use.address, use.size)) {
-                reason = StreamReason::BufferRead;
+            } else {
+                ensureAllowed();
+                if (!StreamMemory::Covered(allowed, use.address, use.size)) reason = StreamReason::BufferRead;
             }
             if (reason != StreamReason::Count) StreamMemory::Demote(use.address, use.size, reason);
         }

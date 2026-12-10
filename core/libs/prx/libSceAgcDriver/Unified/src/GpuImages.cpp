@@ -1189,7 +1189,7 @@ void Directory::NoteMisses(std::span<const Graphics::DeviceImageMiss> misses) {
     }
 }
 
-DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), coalesce(CoalesceEnabled()), prepareOnce(PrepareOnceEnabled()) {
+DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), coalesce(CoalesceEnabled()), frameRing(FrameRingEnabled()), prepareOnce(PrepareOnceEnabled()) {
     if (!context.bufferDeviceAddress) throw std::runtime_error("the device image table needs buffer device addresses");
     if (ringCapacity == 0u || ringCapacity > (1u << 20u)) throw std::runtime_error("the device image miss ring capacity must be 1 to 1048576 records");
     seenSlots = std::max<std::uint32_t>(MinSeenSlots, std::bit_ceil(ringCapacity * 4u));
@@ -1357,7 +1357,9 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
     return true;
 }
 
-std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorder, std::uint64_t batch) {
+std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorder, std::uint64_t batch, std::uint64_t frame) {
+    std::shared_ptr<Graphics::Buffer> retiring;
+    if (frameRing) retiring = std::move(ring);
     {
         std::lock_guard ringLock(rings->mutex);
         if (!rings->free.empty()) {
@@ -1369,13 +1371,24 @@ std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorde
     }
     std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
     ringBatch = batch;
+    ringFrame = frame;
+    keptBatch = batch;
     preparedBatch.store(batch, std::memory_order_release);
-    recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
-    recorder.OweHostRead();
+    if (frameRing) {
+        if (retiring != nullptr) {
+            recorder.OnComplete([shared = rings, held = std::move(retiring)] { drain(shared, held); });
+            recorder.OweHostRead();
+        }
+    } else {
+        recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
+        recorder.OweHostRead();
+    }
     if (discardBatch != batch) {
         recorder.OnDiscard([this] {
             std::lock_guard discardLock(mutex);
             republish = true;
+            ringFrame = ~std::uint64_t{0};
+            keptBatch = 0;
             preparedBatch.store(0u, std::memory_order_release);
         });
         discardBatch = batch;
@@ -1400,9 +1413,19 @@ void DeviceTable::PrepareBatch(Graphics::Recorder& recorder) {
     const auto batch = recorder.OpenSerial();
     if (preparedBatch.load(std::memory_order_acquire) == batch) return;
     std::lock_guard lock(mutex);
-    if (!headerReady || republish || ringBatch == batch || recorder.RenderPassOpen()) return;
-    const auto ringFields = assignRing(recorder, batch);
+    if (!headerReady || republish || recorder.RenderPassOpen()) return;
     const auto frame = ResidencyService::Get().Frame();
+    if (frameRing ? (ring != nullptr && ringFrame == frame) : (ringBatch == batch)) {
+        if (keptBatch != batch) {
+            recorder.Keep(table);
+            recorder.Keep(ring);
+            recorder.Keep(used);
+            keptBatch = batch;
+        }
+        preparedBatch.store(batch, std::memory_order_release);
+        return;
+    }
+    const auto ringFields = assignRing(recorder, batch, frame);
     const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
     const bool inFlight = recorder.CompletedThrough() + 1u < batch;
     if (!inFlight && mapped) {
@@ -1426,8 +1449,9 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     published = false;
     auto& keys = directory.Keys();
     const auto batch = recorder.OpenSerial();
+    const auto frame = directory.Now();
     const bool discarded = std::exchange(republish, false);
-    const bool assign = discarded || ring == nullptr || ringBatch != batch;
+    const bool assign = discarded || ring == nullptr || (frameRing ? ringFrame != frame : ringBatch != batch);
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
     const bool rebuilt = grown || discarded || keys.Rebuilt() || keys.Layout() != tableLayout;
     auto changed = keys.TakeChanged();
@@ -1441,7 +1465,12 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     auto& counts = directory.Mutable();
     ++counts.publications;
     const bool passOpen = recorder.RenderPassOpen();
-    const auto frame = directory.Now();
+    if (!assign && keptBatch != batch) {
+        recorder.Keep(table);
+        recorder.Keep(ring);
+        recorder.Keep(used);
+        keptBatch = batch;
+    }
     if (mapped && !rebuilt) {
         bool streamRing = false;
         const bool inFlight = recorder.CompletedThrough() + 1u < batch;
@@ -1458,7 +1487,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         }
         changed = std::move(streamed);
         if (assign) {
-            ringFields = assignRing(recorder, batch);
+            ringFields = assignRing(recorder, batch, frame);
             streamRing = inFlight;
             if (!streamRing) writeHeader(Abi::HeaderRingLow, ringFields);
             const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
@@ -1578,7 +1607,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     }
     if (assign || grown || (mapped && rebuilt)) {
         if (assign) {
-            static_cast<void>(assignRing(recorder, batch));
+            static_cast<void>(assignRing(recorder, batch, frame));
         }
         std::array<std::uint32_t, Abi::HeaderWords> fields{};
         const auto tableAddress = table->DeviceAddress();
@@ -1669,6 +1698,14 @@ DeviceTable* Installed() {
 bool CoalesceEnabled() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_COALESCE");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+bool FrameRingEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_FRAME_RING");
         return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return on;

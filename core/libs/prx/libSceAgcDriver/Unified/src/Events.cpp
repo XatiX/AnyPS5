@@ -11,6 +11,14 @@ namespace {
 
 thread_local std::uint64_t threadNotes = 0;
 
+bool fastChangelogEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_FAST_CHANGELOG");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 }
 
 std::uint64_t ThreadNotes() {
@@ -56,7 +64,7 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
         if (read == RecentRead::Busy) continue;
         if (read == RecentRead::Overwritten) return coarse();
         if (entry.epoch <= stamp) {
-            if (++older == 64u) return false;
+            if (++older == (fastChangelogEnabled() ? 16u : 64u)) return false;
             continue;
         }
         older = 0;
@@ -80,7 +88,7 @@ bool ChangeLog::ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, s
         if (read == RecentRead::Busy) continue;
         if (read == RecentRead::Overwritten) return false;
         if (entry.epoch <= stamp) {
-            if (++older == 64u) return true;
+            if (++older == (fastChangelogEnabled() ? 16u : 64u)) return true;
             continue;
         }
         older = 0;
@@ -105,6 +113,20 @@ const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t b
 }
 
 void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner) {
+    if (fastChangelogEnabled()) {
+        const auto version = bucket.version.load(std::memory_order_relaxed);
+        bucket.version.store(version + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        const auto previousOwner = bucket.owner.load(std::memory_order_relaxed);
+        if (previousOwner != owner) {
+            bucket.epochByOthers.store(bucket.epoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            bucket.owner.store(owner, std::memory_order_relaxed);
+        }
+        bucket.epoch.store(epoch, std::memory_order_relaxed);
+        if (owner == 0) bucket.epochWithoutOwner.store(epoch, std::memory_order_relaxed);
+        bucket.version.store(version + 2u, std::memory_order_release);
+        return;
+    }
     bucket.version.fetch_add(1, std::memory_order_acq_rel);
     const auto previousOwner = bucket.owner.load(std::memory_order_relaxed);
     if (previousOwner != owner) {

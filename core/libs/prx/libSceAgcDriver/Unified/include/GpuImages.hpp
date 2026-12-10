@@ -372,7 +372,7 @@ public:
 private:
     struct Rings;
     bool publish(Graphics::Recorder& recorder, bool& published);
-    std::array<std::uint32_t, 3> assignRing(Graphics::Recorder& recorder, std::uint64_t batch);
+    std::array<std::uint32_t, 3> assignRing(Graphics::Recorder& recorder, std::uint64_t batch, std::uint64_t frame);
     void recordTableBarrier(void* commands, bool before) const;
     void writeBucket(std::uint32_t bucket);
     void writeHeader(std::uint32_t first, std::span<const std::uint32_t> fields);
@@ -395,6 +395,7 @@ private:
     std::uint64_t tableLayout = 0;
     bool mapped = false;
     bool coalesce = true;
+    bool frameRing = true;
     bool headerReady = false;
     bool pendingClear = false;
     bool pendingCheck = false;
@@ -405,6 +406,8 @@ private:
     bool pendingUsedReady = false;
     std::uint64_t usedCopyFrame = 0;
     std::uint64_t ringBatch = 0;
+    std::uint64_t ringFrame = ~std::uint64_t{0};
+    std::uint64_t keptBatch = 0;
     std::uint64_t discardBatch = 0;
     bool republish = true;
     bool prepareOnce = true;
@@ -420,6 +423,7 @@ private:
 void Install(DeviceTable* table);
 [[nodiscard]] DeviceTable* Installed();
 [[nodiscard]] bool CoalesceEnabled();
+[[nodiscard]] bool FrameRingEnabled();
 [[nodiscard]] std::string CensusLine(std::uint64_t frame);
 void MaybeReport();
 
