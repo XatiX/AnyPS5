@@ -541,16 +541,35 @@ at test and retime all cycle 1 and cycle 2 switches are on.
 - Expect: read-list ineligible stages 2,425 towards 650 a frame (image tables only); lane plan
   hits up for the stages without image tables.
 
-**C2b. Image tables in draw stages** (4.5). The GPU image table for draw stages
-(`APS5_RECODE_GPU_IMAGE_TABLE_STAGES=all`, built in F8a, never run), and the table's churn:
-- A record change refreshes the entry in place (0 refreshes in place at the beach: every recheck
-  retires, 36 % of misses follow a record change).
-- Entries are evicted for age only under pressure (28,634 unused evictions in 155 frames with 11k
-  of 32k slots live; 64 % of misses are new or evicted keys).
-- Publication without breaking a render pass (421 pass breaks in 155 frames).
-- Expect: image-table ineligible stages towards 0; table misses 26 towards 3 a frame; no pass
-  breaks; the picture unchanged (a miss samples zero for one batch). Draws' CPU image tables leave
-  the record thread (13 % of it) and the lane (about a third of it) even before plans hit.
+**C2b. Image tables in draw stages, keys bound in stream order** (4.5). Draw stages read their T#
+tables through the GPU image table as compute stages do (`APS5_RECODE_GPU_IMAGE_TABLE_STAGES`
+defaults to `all`; `compute` restores cycle 1). The table learns keys only from shader misses and
+priming today. That costs 26 misses a frame for compute alone (each samples zero for one batch):
+- 36 % follow a record change: the once-a-frame recheck finds no live record and retires the key,
+  so 0 entries are refreshed in place.
+- 64 % are new or evicted keys: transient targets are placed anew each frame, and 28,634 entries
+  were evicted as unused in 155 frames with 11k of 32k slots live.
+
+Draws would make this worse, because their CPU table refills are what primes the table today. So
+the CPU binds the keys it can see at the operation's place in the stream:
+- The lane reads each served table the CPU wrote and forms its keys (masked T# words, interface,
+  sampler) without resolving them. Replayed operations do the same from the patched table
+  address. Tables the GPU wrote, and tables too large to read per operation, stay on the miss path.
+- The record thread checks each key at its operation:
+  - current: nothing to do;
+  - record changed: rebind here, with record creation and hand-over allowed as the CPU table path
+    allows them, in place when the slot stays;
+  - absent: bind and insert.
+- Inserts reach the GPU before the batch runs, without breaking a render pass. A slot that changes
+  inside a pass is published in order, and the pass break is counted.
+- Entries are evicted for age only under pressure (above 75 % full).
+- Expect:
+  - stages refused for image tables: towards 0;
+  - misses on tables the CPU wrote: from 26 a frame towards 0;
+  - the lane's table work (about a third of the lane) and the record thread's `bindTableImages`
+    (13 % of it): gone for served stages;
+  - pass breaks: none in steady state (421 in 155 frames today);
+  - the picture: unchanged.
 
 **C2c. Indirect draws in plans** (4.2, 4.5). Indirect draws and dispatches take lane plans: the
 argument address is a patch word, the arguments stay on the GPU (the draw or dispatch reads them
