@@ -82,6 +82,7 @@ bool g_float16WidenNans = false;
 bool g_float16NarrowNans = false;
 bool g_directResources = false;
 bool g_mirrorAddressing = false;
+bool g_vectorLoads = false;
 
 bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_t> spirv) {
     if (g_spirv) {
@@ -111,8 +112,32 @@ bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_
     return true;
 }
 
+void MergeOverlappingRegions(ShaderRecompiler::DeserializedRequest& request) {
+    auto& regions = request.memory;
+    std::sort(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& left, const ShaderRecompiler::MemoryRegion& right) { return left.guestAddress < right.guestAddress; });
+    std::vector<ShaderRecompiler::MemoryRegion> merged;
+    for (const auto& region : regions) {
+        if (merged.empty() || region.guestAddress >= merged.back().guestAddress + merged.back().bytes.size()) {
+            merged.push_back(region);
+            continue;
+        }
+        auto& last = merged.back();
+        const auto end = std::max<std::uint64_t>(last.guestAddress + last.bytes.size(), region.guestAddress + region.bytes.size());
+        std::vector<std::byte> bytes(static_cast<std::size_t>(end - last.guestAddress));
+        std::copy(region.bytes.begin(), region.bytes.end(), bytes.begin() + static_cast<std::ptrdiff_t>(region.guestAddress - last.guestAddress));
+        std::copy(last.bytes.begin(), last.bytes.end(), bytes.begin());
+        request.memoryBytesStorage.push_back(std::move(bytes));
+        last.bytes = request.memoryBytesStorage.back();
+    }
+    if (merged.size() == regions.size()) return;
+    std::printf("  merged %zu overlapping memory regions into %zu\n", regions.size(), merged.size());
+    regions = std::move(merged);
+    request.request.context.memory = regions;
+}
+
 bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
+    MergeOverlappingRegions(request);
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
     if (g_waveLdsMemoryBarriers) request.request.target.waveLdsMemoryBarriers = true;
@@ -122,6 +147,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_directResources) request.request.target.directResources = true;
     if (g_mirrorAddressing) request.request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::MirrorVersion;
+    if (g_vectorLoads) request.request.target.vectorLoads = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
@@ -337,7 +363,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--direct] [--mirror] [--spanned-shuffle-memory] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--direct] [--mirror] [--vector-loads] [--spanned-shuffle-memory] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
@@ -432,6 +458,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--mirror") {
             g_mirrorAddressing = true;
+            continue;
+        }
+        if (arguments[i] == "--vector-loads") {
+            g_vectorLoads = true;
             continue;
         }
         try {
