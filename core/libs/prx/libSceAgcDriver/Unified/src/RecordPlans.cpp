@@ -113,6 +113,14 @@ bool RunNotesEnabled() {
     return on;
 }
 
+bool PlansByContentEnabled() {
+    static const bool on = Enabled() && [] {
+        const char* value = std::getenv("APS5_RECODE_RECORD_PLANS_BY_CONTENT");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 std::uint64_t TapeEpoch() {
     return tapeEpochs().load(std::memory_order_acquire);
 }
@@ -265,8 +273,8 @@ void NoteFlip() {
 
 std::size_t KeyHash::operator()(const Key& key) const noexcept {
     auto hash = mix(0x7265636f7264ull, key.lanePlan);
-    hash = mix(hash, (static_cast<std::uint64_t>(key.queue) << 32u) | key.ordinal);
-    hash = mix(hash, key.position);
+    hash = mix(hash, (static_cast<std::uint64_t>(key.queue) << 32u) | key.position);
+    hash = mix(hash, key.prefix);
     return static_cast<std::size_t>(hash ^ (hash >> 29u));
 }
 
@@ -384,6 +392,8 @@ Store& Shared() {
     return shared;
 }
 
+Runs::Runs(bool byContent) : byContent(byContent) {}
+
 Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key) {
     auto& state = queues[queue];
     Place place;
@@ -393,23 +403,42 @@ Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ord
         if (newFrame) {
             state.previous = std::move(state.current);
             state.current.clear();
+            state.previousPrefixes = std::move(state.currentPrefixes);
+            state.currentPrefixes.clear();
         }
         state.open = true;
         state.run = run;
         state.ordinal = ordinal;
+        state.prefix = 0x72756e70726566ull;
         state.broken = false;
+        state.ordinalBroken = false;
         state.work = 0;
         state.replayed = 0;
         state.first = Miss::None;
         place.starts = true;
     }
-    if (state.current.size() <= ordinal) state.current.resize(static_cast<std::size_t>(ordinal) + 1u);
-    auto& keys = state.current[ordinal];
-    if (keys.size() <= position) keys.resize(static_cast<std::size_t>(position) + 1u, 0u);
-    keys[position] = key;
-    const bool same = ordinal < state.previous.size() && position < state.previous[ordinal].size() && state.previous[ordinal][position] == key;
-    if (!same) state.broken = true;
-    place.matches = !state.broken;
+    state.prefix = mix(mix(state.prefix, position), key);
+    if (state.currentPrefixes.size() < PrefixCap) state.currentPrefixes.insert(state.prefix);
+    if (ordinal < 16384u && position < 4096u) {
+        if (state.current.size() <= ordinal) state.current.resize(static_cast<std::size_t>(ordinal) + 1u);
+        auto& keys = state.current[ordinal];
+        if (keys.size() <= position) keys.resize(static_cast<std::size_t>(position) + 1u, 0u);
+        keys[position] = key;
+    }
+    const bool ordinalSame = ordinal < state.previous.size() && position < state.previous[ordinal].size() && state.previous[ordinal][position] == key;
+    if (!ordinalSame) state.ordinalBroken = true;
+    const bool contentSame = state.previousPrefixes.contains(state.prefix);
+    if (!contentSame) {
+        state.broken = true;
+        if (byContent) RecordPlans::Note(Count::PrefixMisses);
+    }
+    if (byContent) {
+        place.matches = !state.broken;
+        place.prefix = state.prefix;
+    } else {
+        place.matches = !state.ordinalBroken;
+        place.prefix = ordinal;
+    }
     return place;
 }
 
@@ -426,6 +455,8 @@ void Runs::close(Queue& queue) {
     if (!queue.open) return;
     queue.open = false;
     if (queue.work == 0u) return;
+    if (!queue.broken) RecordPlans::Note(Count::RunsMatchedContent);
+    if (!queue.ordinalBroken) RecordPlans::Note(Count::RunsMatchedOrdinal);
     RecordPlans::Note(Count::RunOperations, queue.work);
     RecordPlans::Note(queue.work <= 1u ? Count::RunLength1 : queue.work <= 4u ? Count::RunLength4 : queue.work <= 16u ? Count::RunLength16 : queue.work <= 64u ? Count::RunLength64 : Count::RunLengthMore);
     if (queue.replayed == queue.work) {
@@ -1388,6 +1419,8 @@ std::string CensusLine() {
         any = true;
     }
     if (any) line += ")";
+    std::snprintf(text, sizeof(text), ", content match %llu (ordinal %llu), prefix misses %llu", get(Count::RunsMatchedContent), get(Count::RunsMatchedOrdinal), get(Count::PrefixMisses));
+    line += text;
     std::snprintf(text, sizeof(text), "; operations %.1f a frame, replayed %llu (%.1f %%)", perFrame(operations), static_cast<unsigned long long>(replayed), operations == 0u ? 0.0 : 100.0 * static_cast<double>(replayed) / static_cast<double>(operations));
     line += text;
     line += "; fallbacks";

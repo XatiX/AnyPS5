@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@ namespace AgcDriver::Unified::RecordPlans {
 inline constexpr std::uint64_t IdleFrames = 8;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::size_t PlanCap = 65536;
+inline constexpr std::size_t PrefixCap = 65536;
 inline constexpr std::uint64_t BatchAlignment = 256;
 inline constexpr std::uint64_t BatchLimitBytes = std::uint64_t{8} << 20u;
 inline constexpr std::size_t RunNoteOperations = 64;
@@ -77,12 +79,16 @@ enum class Count : std::uint8_t {
     PassesChecked,
     PassDraws,
     PassInputsChanged,
+    RunsMatchedContent,
+    RunsMatchedOrdinal,
+    PrefixMisses,
     Count,
 };
 
 [[nodiscard]] bool Enabled();
 [[nodiscard]] bool TapeEnabled();
 [[nodiscard]] bool RunNotesEnabled();
+[[nodiscard]] bool PlansByContentEnabled();
 [[nodiscard]] std::uint64_t TapeEpoch();
 void BumpTapeEpoch();
 [[nodiscard]] std::uint32_t VerifyEvery();
@@ -122,7 +128,7 @@ using Generations = std::array<std::uint64_t, static_cast<std::size_t>(Input::Co
 struct Key {
     std::uintptr_t lanePlan = 0;
     std::uint32_t queue = 0;
-    std::uint32_t ordinal = 0;
+    std::uint64_t prefix = 0;
     std::uint32_t position = 0;
 
     bool operator==(const Key&) const = default;
@@ -516,8 +522,10 @@ public:
     struct Place {
         bool matches = false;
         bool starts = false;
+        std::uint64_t prefix = 0;
     };
 
+    explicit Runs(bool byContent = PlansByContentEnabled());
     Place Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ordinal, std::uint32_t position, std::uint64_t key);
     void Outcome(std::uint32_t queue, Miss miss);
     void Close();
@@ -526,10 +534,14 @@ private:
     struct Queue {
         std::vector<std::vector<std::uint64_t>> previous;
         std::vector<std::vector<std::uint64_t>> current;
+        std::unordered_set<std::uint64_t> previousPrefixes;
+        std::unordered_set<std::uint64_t> currentPrefixes;
         std::uint64_t run = ~std::uint64_t{0};
+        std::uint64_t prefix = 0;
         std::uint32_t ordinal = 0;
         bool open = false;
         bool broken = false;
+        bool ordinalBroken = false;
         std::uint32_t work = 0;
         std::uint32_t replayed = 0;
         Miss first = Miss::None;
@@ -537,6 +549,7 @@ private:
 
     void close(Queue& queue);
 
+    bool byContent = true;
     std::unordered_map<std::uint32_t, Queue> queues;
 };
 

@@ -5041,8 +5041,9 @@ private:
         planned.dispatch = dispatch;
         planned.work = &work;
         planned.queue = work.operation.queue;
-        planned.key = {reinterpret_cast<std::uintptr_t>(work.lanePlan.get()), work.operation.queue, facts.ordinal, facts.position};
-        const auto place = RecordPlans::SharedRuns().Note(planned.queue, facts.run, facts.ordinal, facts.position, RecordPlans::KeyHash{}(planned.key));
+        const auto opKey = facts.Present() ? facts.key : reinterpret_cast<std::uintptr_t>(work.lanePlan.get());
+        const auto place = RecordPlans::SharedRuns().Note(planned.queue, facts.run, facts.ordinal, facts.position, opKey);
+        planned.key = {reinterpret_cast<std::uintptr_t>(work.lanePlan.get()), work.operation.queue, place.prefix, facts.position};
         const auto frame = RecordPlans::Frame();
         auto& store = RecordPlans::Shared();
         if (work.lanePlan == nullptr) {

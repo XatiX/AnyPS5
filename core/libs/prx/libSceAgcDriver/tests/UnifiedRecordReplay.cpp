@@ -80,7 +80,7 @@ void testLearnThenReplay() {
     Expect(tape.commands == commands, "a replayed plan emits the learned commands");
     Expect(Difference(found->commands, tape.commands) == nullptr, "replayed and learned commands do not differ");
     Expect(found->used == 2u, "finding a plan stamps its use");
-    Expect(store.Find({key.lanePlan, 1u, key.ordinal, key.position}, 2u) == nullptr, "another queue has no plan");
+    Expect(store.Find({key.lanePlan, 1u, key.prefix, key.position}, 2u) == nullptr, "another queue has no plan");
 }
 
 void testGenerationFallback() {
@@ -272,7 +272,7 @@ void microBenchmark() {
     const Generations generations{1u, 1u};
     for (std::uint32_t index = 0; index < Operations; ++index) {
         auto plan = makePlan(lanes[index], index % 50u, generations);
-        plan.key.ordinal = index / 50u;
+        plan.key.prefix = index / 50u;
         store.Learn(std::move(plan), 1u);
     }
     Tape tape;
@@ -1613,6 +1613,122 @@ void emitBenchmark() {
     std::printf("record emit micro-benchmark: %.3f us a whole emitted draw, %.3f us a whole emitted dispatch (checks, static set memo, known-path replay, word block and known words, list emit; Vulkan calls excluded)\n", draw, dispatchCost);
 }
 
+void testContentShiftReplays() {
+    Runs runs(true);
+    Store store;
+    const auto l0 = std::make_shared<const Lane>(Lane{1});
+    const auto l1 = std::make_shared<const Lane>(Lane{2});
+    const auto l2 = std::make_shared<const Lane>(Lane{3});
+    const auto lExtra = std::make_shared<const Lane>(Lane{99});
+    const Generations generations{1u, 1u};
+    const std::array<std::pair<std::shared_ptr<const Lane>, std::uint64_t>, 2> runA{{{l0, 0x101u}, {l1, 0x102u}}};
+    const std::array<std::pair<std::shared_ptr<const Lane>, std::uint64_t>, 1> runB{{{l2, 0x201u}}};
+    for (std::uint32_t pos = 0; pos < runA.size(); ++pos) {
+        const auto place = runs.Note(0u, 10u, 0u, pos, runA[pos].second);
+        Expect(!place.matches, "shift: frame 1 run A does not match yet");
+        auto plan = makePlan(runA[pos].first, pos, generations);
+        plan.key.prefix = place.prefix;
+        store.Learn(std::move(plan), 1u);
+    }
+    for (std::uint32_t pos = 0; pos < runB.size(); ++pos) {
+        const auto place = runs.Note(0u, 11u, 1u, pos, runB[pos].second);
+        Expect(!place.matches, "shift: frame 1 run B does not match yet");
+        auto plan = makePlan(runB[pos].first, pos, generations);
+        plan.key.prefix = place.prefix;
+        store.Learn(std::move(plan), 1u);
+    }
+    const auto extraPlace = runs.Note(0u, 20u, 0u, 0u, 0x999u);
+    Expect(!extraPlace.matches, "shift: inserted run at ordinal 0 misses");
+    for (std::uint32_t pos = 0; pos < runA.size(); ++pos) {
+        const auto place = runs.Note(0u, 21u, 1u, pos, runA[pos].second);
+        Expect(place.matches, "shift: run A shifted to ordinal 1 still matches");
+        const Key key{reinterpret_cast<std::uintptr_t>(runA[pos].first.get()), 0u, place.prefix, pos};
+        Expect(store.Find(key, 2u) != nullptr, "shift: run A shifted to ordinal 1 hits its plan");
+    }
+    for (std::uint32_t pos = 0; pos < runB.size(); ++pos) {
+        const auto place = runs.Note(0u, 22u, 2u, pos, runB[pos].second);
+        Expect(place.matches, "shift: run B shifted to ordinal 2 still matches");
+        const Key key{reinterpret_cast<std::uintptr_t>(runB[pos].first.get()), 0u, place.prefix, pos};
+        Expect(store.Find(key, 2u) != nullptr, "shift: run B shifted to ordinal 2 hits its plan");
+    }
+}
+
+void testContentChangeAtK() {
+    Runs runs(true);
+    Store store;
+    const auto l0 = std::make_shared<const Lane>(Lane{10});
+    const auto l1 = std::make_shared<const Lane>(Lane{11});
+    const auto l2 = std::make_shared<const Lane>(Lane{12});
+    const Generations generations{1u, 1u};
+    const std::array<std::shared_ptr<const Lane>, 3> lanes{l0, l1, l2};
+    const std::array<std::uint64_t, 3> keys1{0x11u, 0x22u, 0x33u};
+    for (std::uint32_t pos = 0; pos < 3u; ++pos) {
+        const auto place = runs.Note(0u, 1u, 0u, pos, keys1[pos]);
+        auto plan = makePlan(lanes[pos], pos, generations);
+        plan.key.prefix = place.prefix;
+        store.Learn(std::move(plan), 1u);
+    }
+    const std::array<std::uint64_t, 3> keys2{0x11u, 0x99u, 0x33u};
+    const auto p0 = runs.Note(0u, 2u, 0u, 0u, keys2[0]);
+    const auto p1 = runs.Note(0u, 2u, 0u, 1u, keys2[1]);
+    const auto p2 = runs.Note(0u, 2u, 0u, 2u, keys2[2]);
+    Expect(p0.matches && !p1.matches && !p2.matches, "change at k: positions before k match and from k onward miss");
+    Expect(store.Find({reinterpret_cast<std::uintptr_t>(l0.get()), 0u, p0.prefix, 0u}, 2u) != nullptr, "change at k: position 0 hits its plan");
+    Expect(store.Find({reinterpret_cast<std::uintptr_t>(l1.get()), 0u, p1.prefix, 1u}, 2u) == nullptr, "change at k: position 1 misses its plan");
+    Expect(store.Find({reinterpret_cast<std::uintptr_t>(l2.get()), 0u, p2.prefix, 2u}, 2u) == nullptr, "change at k: position 2 misses its plan");
+}
+
+void testContentSharedPlans() {
+    Runs runs(true);
+    Store store;
+    const auto lane = std::make_shared<const Lane>(Lane{20});
+    const Generations generations{1u, 1u};
+    const auto p0 = runs.Note(0u, 1u, 0u, 0u, 0xaaaau);
+    const auto p1 = runs.Note(0u, 1u, 0u, 1u, 0xbbbbu);
+    auto plan0 = makePlan(lane, 0u, generations);
+    plan0.key.prefix = p0.prefix;
+    store.Learn(std::move(plan0), 1u);
+    auto plan1 = makePlan(lane, 1u, generations);
+    plan1.key.prefix = p1.prefix;
+    store.Learn(std::move(plan1), 1u);
+    const auto q0 = runs.Note(0u, 2u, 1u, 0u, 0xaaaau);
+    const auto q1 = runs.Note(0u, 2u, 1u, 1u, 0xbbbbu);
+    Expect(q0.prefix == p0.prefix && q1.prefix == p1.prefix, "shared plans: identical runs produce identical prefix hashes");
+    Expect(store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, q0.prefix, 0u}, 1u) != nullptr, "shared plans: second run in same frame shares plan 0");
+    Expect(store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, q1.prefix, 1u}, 1u) != nullptr, "shared plans: second run in same frame shares plan 1");
+}
+
+void testOrdinalOffSwitch() {
+    Runs runs(false);
+    const auto f1a = runs.Note(0u, 1u, 0u, 0u, 0x101u);
+    const auto f1b = runs.Note(0u, 1u, 0u, 1u, 0x102u);
+    Expect(!f1a.matches && !f1b.matches && f1a.prefix == 0u && f1b.prefix == 0u, "ordinal off switch: frame 1 uses ordinal as prefix");
+    const auto f2extra = runs.Note(0u, 2u, 0u, 0u, 0x999u);
+    const auto f2shifted = runs.Note(0u, 3u, 1u, 0u, 0x101u);
+    Expect(!f2extra.matches && !f2shifted.matches && f2shifted.prefix == 1u, "ordinal off switch: shifting runs by one ordinal misses");
+}
+
+void contentPrefixBenchmark() {
+    Runs runs(true);
+    constexpr int Frames = 100;
+    constexpr std::uint32_t RunsPerFrame = 25;
+    constexpr std::uint32_t OpsPerRun = 40;
+    std::uint64_t matched = 0;
+    const auto started = std::chrono::steady_clock::now();
+    for (int frame = 0; frame < Frames; ++frame) {
+        for (std::uint32_t ordinal = 0; ordinal < RunsPerFrame; ++ordinal) {
+            const std::uint64_t run = static_cast<std::uint64_t>(frame) * RunsPerFrame + ordinal + 1u;
+            for (std::uint32_t pos = 0; pos < OpsPerRun; ++pos) {
+                const auto place = runs.Note(0u, run, ordinal, pos, 0x100000ull + ordinal * 100u + pos);
+                if (place.matches) ++matched;
+            }
+        }
+    }
+    const auto nsPerOp = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - started).count() / static_cast<double>(Frames * RunsPerFrame * OpsPerRun);
+    Expect(matched == static_cast<std::uint64_t>(Frames - 1) * RunsPerFrame * OpsPerRun, "content prefix benchmark matches all frames after the first");
+    std::printf("runs content prefix micro-benchmark: %.1f ns per operation\n", nsPerOp);
+}
+
 }
 
 int main() {
@@ -1650,10 +1766,15 @@ int main() {
     testIndirectTape();
     testEmitFallbacks();
     testEmitOff();
+    testContentShiftReplays();
+    testContentChangeAtK();
+    testContentSharedPlans();
+    testOrdinalOffSwitch();
     microBenchmark();
     tapeBenchmark();
     drawBenchmark();
     emitBenchmark();
+    contentPrefixBenchmark();
     if (failures != 0) {
         std::fprintf(stderr, "%d record replay checks failed\n", failures);
         return 1;
