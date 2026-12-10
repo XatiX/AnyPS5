@@ -702,6 +702,15 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 **C9b. Zero-allocation flat open-addressed `PrefixSet` and skip unused ordinal vectors in `RecordPlans::Runs::Note`** (`RecordPlans.hpp`/`RecordPlans.cpp`; `1.0%` self of `rc record`).
 - Replace `std::unordered_set<std::uint64_t>` prefix sets with a flat open-addressed `PrefixSet` swapped per frame, and skip `state.current` / `ordinalBroken` tracking when `byContent` is true.
 
+**Cycle 9 outcome** (`61f14db99b`, retimed 10 Dec at `r1753` with empty `$Env` verifying all 7 default-on perf switches from `b9b2c78ba1`).
+- `rt-r1753-on-sample`: **p50 57.9 ms**, p90 **67.2 ms** (`170/166/170`), GPU busy **62.2 %**, `resolve` **49.07 ms**, `record` **43.85 ms**, write faults **274.5/frame**.
+- In the record-loop self profile (`loop-145-185.txt`), `RecordPlans::Runs::Note` dropped out of top-30 (`1.0% -> <0.5%`), `GuestRangeSet::Insert` dropped `1.1% -> 0.7%`, and `Runner::Step` dropped `91.1% -> 82.0%`.
+
+### Cycle 10 (big structural win: graphics CPU image tables in `ReadLists` & `LanePlans`)
+
+**C10a. Allow CPU image-table stages in `ReadLists` and `LanePlans`** (`APS5_RECODE_TABLE_REPLAY=0` off, on by default).
+- Key non-patch `userData` words for CPU-table stages (`!gpuTables`, non-nested), track table + SRT read spans in `ReadList::tableSpans` against `Events::Shared()` and `PageTable::QuietIn`, and store `resolved.tableMap` + `tableUses` + `tableMap->owners` in `LanePlans::PlanStage` so graphics draws replay on lane & record tape without GPU image-table pixel-shader overhead.
+
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
@@ -821,6 +830,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 9 retime, 007 beach (`r1753`, `61f14db99b`, 3-run on-only, empty Env) | `rt-r1753-on-a` (`on-a` retry): p50 64.9 ms, p90 74.4 ms, resolve 51.87 ms, record 49.62 ms, host copy 49.49 ms; `rt-r1753-on-b`: p50 63.4 ms, p90 69.1 ms (157/158/157), GPU busy 65.5 %, resolve 65.06 ms, record 47.91 ms, host copy 44.95 ms, peaks private 16,627 MiB, VRAM 8,480 MiB; `rt-r1753-on-sample`: p50 57.9 ms, p90 67.2 ms (170/166/170), GPU busy 62.2 %, resolve 49.07 ms, record 43.85 ms, host copy 44.89 ms, write faults 274.5 (handler 22.17 ms), peaks private 16,590 MiB, VRAM 9,128 MiB (`Runner::Step` 82.0 %, `Runs::Note` <0.5 %, `GuestRangeSet::Insert` 0.7 %) | `rt-r1753-on-a`, `rt-r1753-on-b`, `rt-r1753-on-sample`, 2026-12-10 |
 |---|---|---|
 | Cycle 8 retime, 007 beach (`r1752`, `d4943f3676`, 3-run on-only) | `rt-r1752-on-a`: p50 58.3 ms, p90 67.5 ms (166/156/171), GPU busy 65.4 %, resolve 46.21 ms, record 43.71 ms, host copy 46.51 ms, write faults 275.9, peaks private 16,502 MiB, VRAM 8,768 MiB. `rt-r1752-on-b`: p50 63.7 ms, p90 72.7 ms (155/154/156), GPU busy 66.4 %, resolve 52.15 ms, record 47.55 ms, host copy 48.65 ms, write faults 437.2, lane replay 46.2 %, record replay 12.36 ms, `record emit` 8.61 ms, peaks private 15,945 MiB, VRAM 8,666 MiB. `rt-r1752-on-sample`: p50 62.0 ms, p90 72.4 ms, GPU busy 65.8 %, resolve 51.03 ms, record 49.60 ms, host copy 46.72 ms, write faults 390.0 | `rt-r1752-on-a`, `rt-r1752-on-b`, `rt-r1752-on-sample`, 2026-12-10 |
 |---|---|---|
