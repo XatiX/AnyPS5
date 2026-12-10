@@ -148,6 +148,8 @@ std::string_view KindName(Kind kind) {
         case Kind::GpuImageRefused: return "gpu-image-refused";
         case Kind::GpuImageUnbound: return "gpu-image-unbound";
         case Kind::GpuImageTableFull: return "gpu-image-table-full";
+        case Kind::GpuImageKeysSkipped: return "gpu-image-keys-skipped";
+        case Kind::GpuImageStreamTable: return "gpu-image-stream-table";
         default: return "unknown";
     }
 }
@@ -174,7 +176,9 @@ Severity SeverityOf(Kind kind) {
         case Kind::RecordReplayMismatch: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;
         case Kind::GpuImageRefused:
-        case Kind::GpuImageTableFull: return Severity::Fallback;
+        case Kind::GpuImageTableFull:
+        case Kind::GpuImageKeysSkipped:
+        case Kind::GpuImageStreamTable: return Severity::Fallback;
         case Kind::GpuImageUnbound: return Severity::Warn;
         case Kind::ExistingPath:
         case Kind::StorageRecordMissing:

@@ -1961,6 +1961,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
         built.pushOffset = result->pushConstants.empty() ? 0u : pushCursor;
         built.vertexAttributes = std::move(attributes);
         built.vertexKey = vertexInfos[i].has_value() ? VertexFormatHash(*vertexInfos[i]) : 0u;
+        FormGpuKeys(built, request.context.userData);
         out.stages.push_back(std::move(built));
         pushCursor += static_cast<std::uint32_t>(out.stages.back().result->pushConstants.size());
     }
@@ -2033,6 +2034,7 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
     built.stage = Stage::Compute;
     built.codeAddress = address;
     built.pushOffset = 0u;
+    FormGpuKeys(built, request.context.userData);
     out.stages.push_back(std::move(built));
     appendMaterializedReads(out.memory, initialMemory, out.decodeReads);
     return true;
@@ -2106,6 +2108,13 @@ std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right
 
 void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads) {
     takeReadList(list, state, stage, decodeReads);
+}
+
+void FormGpuKeys(StageProgram& stage, std::span<const std::uint32_t> userData) {
+    stage.gpuKeys.reset();
+    if (!GpuImages::Current().keys || GpuImages::Installed() == nullptr) return;
+    if (stage.capture == nullptr || stage.capture->plan == nullptr || stage.variant == nullptr || !stage.capture->snapshot.tables.tables.empty() || !GpuImages::Served(stage.result.get(), stage.variant->info)) return;
+    stage.gpuKeys = GpuImages::StageKeys(*stage.capture->plan, stage.variant->info, stage.capture->snapshot, userData, stage.codeAddress);
 }
 
 std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex) {

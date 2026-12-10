@@ -8,10 +8,12 @@
 #include "BdaAbi.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
+#include "ImageTableAbi.hpp"
 #include "Recompiler.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -56,6 +58,7 @@ struct alignas(4096) Guest {
 };
 
 const std::vector<std::uint32_t> WholeCode{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+const std::vector<std::uint32_t> PixelCode{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf09c0f08u, 0x00450000u, 0xf800180fu, 0x03020100u, 0xbf810000u};
 
 std::uint64_t Address(const void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -75,9 +78,12 @@ struct Fixture {
     Texture textures[2];
     Guest guest;
     std::array<std::uint32_t, 2> userData{};
+    ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::CompiledVariant> variant;
+
+    [[nodiscard]] const std::vector<std::uint32_t>& Code() const { return stage == ShaderRecompiler::ShaderStage::Compute ? WholeCode : PixelCode; }
 };
 
 bool HostRead(void*, std::uint64_t address, std::uint32_t* value) {
@@ -90,11 +96,18 @@ ShaderRecompiler::RecompileRequest Request(const Fixture& fixture, bool bindless
     static constexpr std::array<std::uint32_t, 4> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     RecompileRequest request{};
-    request.shader = {ShaderStage::Compute, Address(WholeCode.data()), WholeCode, 0, {}};
+    request.shader = {fixture.stage, Address(fixture.Code().data()), fixture.Code(), 0, {}};
     request.context.waveSize = 64;
     request.context.userDataBaseRegister = 0;
     request.context.userData = fixture.userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    if (fixture.stage == ShaderStage::Compute) {
+        request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    } else {
+        request.context.pixel = ShaderPixelStageInfo{};
+        request.context.pixel->wave32 = true;
+        request.context.pixel->targetOutputMode[0] = 9u;
+        request.context.waveSize = 32u;
+    }
     request.target.vulkanVersion = 0x00401000u;
     request.target.spirvVersion = 0x00010300u;
     request.target.subgroupSize = 32u;
@@ -111,12 +124,13 @@ ShaderRecompiler::RecompileRequest Request(const Fixture& fixture, bool bindless
 
 std::array<ShaderRecompiler::MemoryRegion, 2> Regions(const Fixture& fixture) {
     const auto* guest = reinterpret_cast<const std::byte*>(&fixture.guest);
-    const auto* code = reinterpret_cast<const std::byte*>(WholeCode.data());
-    return {{{Address(guest), std::span(guest, sizeof(Guest))}, {Address(code), std::span(code, WholeCode.size() * sizeof(std::uint32_t))}}};
+    const auto* code = reinterpret_cast<const std::byte*>(fixture.Code().data());
+    return {{{Address(guest), std::span(guest, sizeof(Guest))}, {Address(code), std::span(code, fixture.Code().size() * sizeof(std::uint32_t))}}};
 }
 
-std::unique_ptr<Fixture> Compile(bool bindless) {
+std::unique_ptr<Fixture> Compile(bool bindless, ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute) {
     auto fixture = std::make_unique<Fixture>();
+    fixture->stage = stage;
     auto& guest = fixture->guest;
     for (std::uint32_t record = 0; record < Records; ++record) guest.heap[record] = ImageWords(fixture->textures[record & 1u].bytes.data(), 1u + record % 3u);
     const auto heap = BufferWords(guest.heap.data(), 32u, Records);
@@ -184,11 +198,17 @@ void testSettings() {
     using ShaderRecompiler::ShaderStage;
     const auto off = GpuImages::ParseSettings(nullptr, nullptr, nullptr);
     Expect(!off.enabled && !GpuImages::Lowers(off, ShaderStage::Compute, 0x1234u), "settings: unset lowers nothing");
-    const auto compute = GpuImages::ParseSettings("1", nullptr, nullptr);
-    Expect(GpuImages::Lowers(compute, ShaderStage::Compute, 0x1234u), "settings: compute lowers by default");
-    Expect(!GpuImages::Lowers(compute, ShaderStage::Fragment, 0x1234u), "settings: pixel stages need stages=all");
+    Expect(!off.keys, "settings: keys are formed without the table");
+    const auto standard = GpuImages::ParseSettings("1", nullptr, nullptr);
+    Expect(GpuImages::Lowers(standard, ShaderStage::Compute, 0x1234u) && GpuImages::Lowers(standard, ShaderStage::Fragment, 0x1234u) && GpuImages::Lowers(standard, ShaderStage::Vertex, 0x1234u), "settings: the table does not lower every stage by default");
+    Expect(!GpuImages::Lowers(standard, ShaderStage::Mesh, 0x1234u), "settings: the default lowers mesh stages");
+    Expect(standard.keys, "settings: stream-order keys are not on by default with the table");
+    const auto compute = GpuImages::ParseSettings("1", "compute", nullptr);
+    Expect(GpuImages::Lowers(compute, ShaderStage::Compute, 0x1234u) && !GpuImages::Lowers(compute, ShaderStage::Fragment, 0x1234u), "settings: stages=compute does not keep cycle 1's compute-only lowering");
     const auto all = GpuImages::ParseSettings("1", "all", nullptr);
     Expect(GpuImages::Lowers(all, ShaderStage::Fragment, 0x1234u) && !GpuImages::Lowers(all, ShaderStage::Mesh, 0x1234u), "settings: all lowers graphics but never mesh");
+    const auto keyless = GpuImages::ParseSettings("1", nullptr, nullptr, "0");
+    Expect(keyless.enabled && !keyless.keys, "settings: APS5_RECODE_GPU_IMAGE_KEYS=0 does not turn the keys off");
     const auto listed = GpuImages::ParseSettings("1", nullptr, "00000000deadbeef");
     Expect(GpuImages::Lowers(listed, ShaderStage::Compute, 0xdeadbeefu) && !GpuImages::Lowers(listed, ShaderStage::Compute, 0xfeedu), "settings: the program list filters by hash prefix");
     Fixture fixture;
@@ -470,11 +490,25 @@ void testEviction(const Fixture& served) {
     const auto stamps = UsedStamps(aged, std::span(keys).first(5u), 78u);
     Expect(aged.NoteUsed(stamps, aged.Keys().Layout()) == 5u && aged.Totals().stampsRead == 5u && aged.Totals().usedReads == 1u, "stamps: the readback after the growth did not map to the five stamped keys");
     Expect(aged.LastUsed(keys[0]) == std::optional<std::uint64_t>(78u) && aged.LastUsed(keys[4]) == std::optional<std::uint64_t>(78u), "stamps: a stamped key's last use is not the stamped frame");
-    Expect(aged.Live() == 5u && aged.Totals().evictedUnused == 5u && aged.Totals().retires == 0u && !aged.Present(keys[5]) && aged.Present(keys[0]), "eviction: the keys unused for 64 frames were not the ones evicted");
-    Expect(aged.Pending() == 5u && aged.Release(1u) == 0u && aged.Release(2u) == 5u, "eviction: evicted bindings were not held until their serial completed");
+    Expect(aged.Live() == 10u && aged.Totals().evictedUnused == 0u && aged.Pending() == 0u && aged.Present(keys[5]), "eviction: keys unused for 64 frames were evicted from a table below three quarters of its cap");
     aged.Advance(150u, 3u);
     InsertMissed(aged, keys[0], binder);
     Expect(aged.LastUsed(keys[0]) == std::optional<std::uint64_t>(150u), "eviction: a miss on a live key did not mark it used");
+
+    GpuImages::Directory crowded(16u, 16u);
+    for (std::uint32_t index = 0; index < 7u; ++index) {
+        crowded.Advance(index + 1u, index + 1u);
+        InsertMissed(crowded, keys[index], binder);
+    }
+    crowded.Advance(90u, 9u);
+    const auto recent = UsedStamps(crowded, std::span(keys).subspan(5u, 2u), 89u);
+    Expect(crowded.NoteUsed(recent, crowded.Keys().Layout()) == 2u, "pressure stamps: the two stamped keys were not read");
+    Expect(crowded.Live() == 6u && crowded.Totals().evictedUnused == 1u && !crowded.Present(keys[0]) && crowded.Present(keys[1]) && crowded.Present(keys[5]) && crowded.Present(keys[6]), "pressure stamps: unused keys were not evicted oldest first only down to three quarters of the cap");
+    Expect(crowded.Pending() == 1u && crowded.Release(8u) == 0u && crowded.Release(9u) == 1u, "pressure stamps: the evicted binding was not held until its serial completed");
+    std::vector<AgcDriver::Graphics::DeviceImageMiss> evictedMiss{{keys[0], 0x40u}, {RefusedKey(valid, 40u), 0x44u}};
+    const auto before = crowded.Totals();
+    crowded.NoteMisses(evictedMiss);
+    Expect(crowded.Totals().missesEvicted == before.missesEvicted + 1u && crowded.Totals().missesOther == before.missesOther + 1u && crowded.Totals().missesChanged == before.missesChanged, "census: a miss on an evicted key and a new key were not split");
 
     GpuImages::Directory pressed(16u, 16u);
     Expect(pressed.Capacity() == 8u, "pressure: the cap is not half the maximum buckets");
@@ -671,6 +705,290 @@ void testRequests(const Fixture& served) {
     Expect(requests.sampled == (use.samplerClass != Bindless::NoSamplerClass), "requests: the sampler request does not follow the use's sampler class");
 }
 
+struct HostTables {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t gpuBegin = 0;
+    std::uint64_t gpuEnd = 0;
+    std::uint64_t reads = 0;
+};
+
+GpuImages::TableRead HostTable(void* context, std::uint64_t address, std::uint32_t* words, std::size_t count) {
+    auto& host = *static_cast<HostTables*>(context);
+    ++host.reads;
+    const auto last = address + count * sizeof(std::uint32_t);
+    if (address < host.gpuEnd && last > host.gpuBegin) return GpuImages::TableRead::GpuWritten;
+    if (address < host.begin || last > host.end) return GpuImages::TableRead::Unreadable;
+    std::memcpy(words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), count * sizeof(std::uint32_t));
+    return GpuImages::TableRead::Ok;
+}
+
+HostTables HostOf(const Fixture& fixture) {
+    return {Address(&fixture.guest), Address(&fixture.guest) + sizeof(Guest), 0u, 0u, 0u};
+}
+
+std::shared_ptr<const GpuImages::KeySet> FormOn(const Fixture& fixture, HostTables& host, GpuImages::FormNotes& notes) {
+    return GpuImages::FormKeys(*fixture.capture->plan, InfoOf(fixture), fixture.capture->snapshot, fixture.userData, Address(fixture.Code().data()), GpuImages::TableSource{&HostTable, &host}, notes);
+}
+
+std::set<Abi::Key> ExpectedKeys(const Fixture& fixture) {
+    std::set<Abi::Key> expected;
+    for (const auto& use : GpuImages::UsesOf(InfoOf(fixture), fixture.capture->snapshot)) {
+        for (std::uint32_t record = 0; record < Records; ++record) expected.insert(KeyOf(fixture, record, use));
+    }
+    return expected;
+}
+
+std::set<std::array<std::uint32_t, 8>> Relative(const std::set<std::array<std::uint32_t, 8>>& words) {
+    if (words.empty()) return {};
+    std::uint32_t first = 0xffffffffu;
+    for (const auto& descriptor : words) first = std::min(first, descriptor[0]);
+    std::set<std::array<std::uint32_t, 8>> relative;
+    for (auto descriptor : words) {
+        descriptor[0] -= first;
+        relative.insert(descriptor);
+    }
+    return relative;
+}
+
+std::set<std::array<std::uint32_t, 8>> TableWords(const Fixture& cpu) {
+    std::set<std::array<std::uint32_t, 8>> read;
+    for (const auto& table : cpu.capture->snapshot.tables.tables) {
+        for (std::uint32_t record = 0; record < table.keys && record < table.codes.size(); ++record) {
+            const auto code = table.codes[record];
+            if ((code & 0x80000000u) != 0u || code >= table.words.size()) continue;
+            std::array<std::uint32_t, 8> masked{};
+            for (std::uint32_t word = 0; word < masked.size(); ++word) masked[word] = Bindless::MaskedDescriptorWord(word, table.words[code].dwords[word]);
+            read.insert(masked);
+        }
+    }
+    return read;
+}
+
+std::set<std::array<std::uint32_t, 8>> KeyWords(const std::set<Abi::Key>& keys) {
+    std::set<std::array<std::uint32_t, 8>> words;
+    for (const auto& key : keys) {
+        std::array<std::uint32_t, 8> descriptor{};
+        std::copy_n(key.begin(), descriptor.size(), descriptor.begin());
+        words.insert(descriptor);
+    }
+    return words;
+}
+
+void testKeyForming(const Fixture& served, const Fixture& cpu) {
+    auto host = HostOf(served);
+    GpuImages::FormNotes notes;
+    const auto set = FormOn(served, host, notes);
+    Expect(set != nullptr && notes.tables == 1u, "keys: the served stage's table was not read once");
+    if (set == nullptr) return;
+    const auto expected = ExpectedKeys(served);
+    std::set<Abi::Key> formed;
+    bool hashed = true;
+    for (const auto& streamKey : set->keys) {
+        formed.insert(streamKey.key);
+        hashed = hashed && streamKey.hash == Abi::Hash(streamKey.key);
+    }
+    Expect(!expected.empty() && formed == expected && formed.size() == set->keys.size(), "keys: the formed keys are not every record's T# with every use, " + std::to_string(formed.size()) + " formed, " + std::to_string(expected.size()) + " expected");
+    Expect(hashed, "keys: a formed key carries a hash other than the shader's");
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    for (const auto& use : uses) {
+        const auto id = static_cast<std::uint64_t>(use.interfaceId);
+        Expect(ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(id) != nullptr, "keys: a use's interface id is not the one the shader registered");
+    }
+    const auto& tables = cpu.capture->snapshot.tables.tables;
+    Expect(tables.size() == 1u && tables[0].keys == Records, "keys: the CPU table path did not read the same eight records");
+    if (tables.size() != 1u) return;
+    const auto cpuWords = TableWords(cpu);
+    const auto keyWords = KeyWords(formed);
+    Expect(!cpuWords.empty() && Relative(cpuWords) == Relative(keyWords), "keys: the T#s behind the keys are not the ones the CPU table path read, " + std::to_string(keyWords.size()) + " against " + std::to_string(cpuWords.size()));
+    GpuImages::FormNotes again;
+    const auto second = FormOn(served, host, again);
+    Expect(second != nullptr && second->keys == set->keys && second->id != set->id, "keys: forming twice over unchanged memory gave different keys");
+}
+
+void testDrawStage(const Fixture& pixel, const Fixture& cpu) {
+    Expect(pixel.result != nullptr && pixel.result->bindlessHeap, "draw stage: the pixel stage was not lowered to the GPU image table");
+    Expect(pixel.capture->snapshot.tables.tables.empty(), "draw stage: the pixel stage resolved its table on the CPU");
+    Expect(GpuImages::Served(pixel.result.get(), InfoOf(pixel)), "draw stage: the pixel stage does not count as served");
+    Expect(ReadLists::Ineligible(pixel.capture->snapshot) == nullptr, "draw stage: the served pixel snapshot is ineligible for a read list");
+    const char* refusal = nullptr;
+    const auto shape = ReadLists::ShapeFor(pixel.capture->plan, static_cast<std::uint32_t>(pixel.capture->snapshot.userData.size()), refusal, true);
+    Expect(shape != nullptr, std::string("draw stage: the served pixel stage's read list shape was refused: ") + (refusal != nullptr ? refusal : "?"));
+    if (shape != nullptr) {
+        const auto regions = Regions(pixel);
+        refusal = nullptr;
+        const auto list = ReadLists::Compile(shape, pixel.capture->snapshot.userData, regions, &pixel.capture->snapshot, refusal);
+        Expect(list != nullptr, std::string("draw stage: the served pixel stage's read list did not compile: ") + (refusal != nullptr ? refusal : "?"));
+        if (list != nullptr) {
+            CountedReads counted{Address(pixel.guest.heap.data()), Address(pixel.guest.heap.data()) + sizeof(pixel.guest.heap)};
+            ReadLists::RunState state;
+            Expect(ReadLists::Run(*list, pixel.capture->snapshot.userData, ReadLists::Reader{&CountedRead, &counted}, state) == ReadLists::Outcome::Hit && counted.tableReads == 0u, "draw stage: the read list missed or read the table's T# words");
+        }
+    }
+    auto host = HostOf(pixel);
+    GpuImages::FormNotes notes;
+    const auto set = FormOn(pixel, host, notes);
+    std::set<Abi::Key> formed;
+    if (set != nullptr) {
+        for (const auto& streamKey : set->keys) formed.insert(streamKey.key);
+    }
+    const auto cpuWords = TableWords(cpu);
+    const auto uses = GpuImages::UsesOf(InfoOf(pixel), pixel.capture->snapshot);
+    Expect(set != nullptr && !cpuWords.empty() && Relative(KeyWords(formed)) == Relative(cpuWords) && formed.size() == cpuWords.size() * uses.size(), "draw stage: the pixel stage's keys are not the T#s the CPU table path reads for it, with its uses: " + std::to_string(formed.size()) + " keys, " + std::to_string(cpuWords.size()) + " T#s");
+}
+
+void testGpuWrittenTable(const Fixture& served) {
+    auto host = HostOf(served);
+    host.gpuBegin = Address(served.guest.heap.data()) + 64u;
+    host.gpuEnd = host.gpuBegin + 4u;
+    GpuImages::FormNotes notes;
+    const auto set = FormOn(served, host, notes);
+    Expect(set != nullptr && set->keys.empty() && notes.tables == 0u && notes.skipped[static_cast<std::size_t>(GpuImages::TableSkip::GpuWritten)] == 1u, "gpu-written: a table with a GPU-written record formed keys instead of staying on the miss path");
+    const auto& plan = *served.capture->plan;
+    if (plan.info.images.empty() || plan.info.images[0].source >= plan.descriptorSources.size() || !plan.descriptorSources[plan.info.images[0].source].tableColumn.has_value()) return;
+    if (plan.descriptorSources[plan.info.images[0].source].tableColumn->maxKey != 0xffffffffu) return;
+    auto& guest = const_cast<Guest&>(served.guest);
+    const auto saved = guest.srt[2];
+    guest.srt[2] = ShaderRecompiler::ImageTableAbi::MaxKeys + 1u;
+    auto large = HostOf(served);
+    GpuImages::FormNotes largeNotes;
+    const auto none = FormOn(served, large, largeNotes);
+    guest.srt[2] = saved;
+    Expect(none != nullptr && none->keys.empty() && largeNotes.skipped[static_cast<std::size_t>(GpuImages::TableSkip::TooLarge)] == 1u && large.reads < 64u, "too large: a table past the CPU path's key limit was read");
+}
+
+struct OrderedRecords {
+    std::map<std::array<std::uint32_t, 8>, std::shared_ptr<int>> records;
+    std::map<const void*, std::uint32_t> generations;
+    std::set<const void*> moved;
+    std::uint32_t next = 1;
+    std::uint64_t calls = 0;
+    std::uint64_t creating = 0;
+
+    GpuImages::Directory::Binder Binder() {
+        return [this](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string&) {
+            ++calls;
+            if (requests.creates) ++creating;
+            auto& record = records[requests.image.words];
+            if (record == nullptr || moved.contains(record.get())) record = std::make_shared<int>(static_cast<int>(next++));
+            out.slot = static_cast<std::uint32_t>(*record);
+            out.samplerSlot = requests.sampled ? 7u : 0u;
+            out.owner = record;
+            out.source = record.get();
+            const auto at = generations[record.get()];
+            out.current = [this, source = record.get(), at] { return generations[source] == at; };
+            return true;
+        };
+    }
+};
+
+void testStreamOrder(const Fixture& served) {
+    auto host = HostOf(served);
+    GpuImages::FormNotes notes;
+    const auto set = FormOn(served, host, notes);
+    if (set == nullptr || set->keys.empty()) {
+        Expect(false, "stream order: no keys to bind");
+        return;
+    }
+    const auto count = set->keys.size();
+    GpuImages::Directory directory(64u, 256u);
+    directory.Advance(1u, 1u);
+    OrderedRecords records;
+    const auto binder = records.Binder();
+    Expect(directory.BindInOrder(*set, binder, 1u, 10u) == count, "stream order: the absent keys were not all inserted");
+    const auto inserted = directory.TakeInserted();
+    const auto changed = directory.Keys().TakeChanged();
+    Expect(directory.Totals().keysInserted == count && directory.Live() == count && records.creating == records.calls, "stream order: the absent keys were not bound with creation allowed");
+    Expect(inserted.size() == count && std::ranges::all_of(changed, [&](std::uint32_t bucket) { return std::ranges::find(inserted, bucket) != inserted.end(); }), "stream order: an insert changed a bucket other than its own empty one");
+    Expect(directory.TakeCauses() == 0u, "stream order: inserting absent keys needs a stream publication, which would break an open pass");
+    for (const auto& streamKey : set->keys) Expect(directory.Ordered(streamKey.key), "stream order: an inserted key is not ordered");
+
+    auto calls = records.calls;
+    Expect(directory.BindInOrder(*set, binder, 1u, 10u) == 0u && records.calls == calls && directory.Totals().setsCurrent == 1u, "stream order: a current key set was checked key by key or bound again");
+    Expect(directory.BindInOrder(*set, binder, 1u, 11u) == 0u && records.calls == calls && directory.Totals().keysCurrent == 2u * count, "stream order: current keys were bound again after a write elsewhere");
+    Expect(directory.Keys().TakeChanged().empty() && directory.TakeInserted().empty(), "stream order: current keys changed table buckets");
+
+    GpuImages::KeyRequests requests;
+    std::string refusal;
+    const bool requested = GpuImages::RequestsFor(set->keys.front().key, requests, refusal) && !requests.settled;
+    Expect(requested, "stream order: the first key has no image request");
+    if (!requested) return;
+    const void* source = records.records[requests.image.words].get();
+    ++records.generations[source];
+    directory.NoteRecordChanges();
+    const auto before = directory.Totals();
+    calls = records.calls;
+    Expect(directory.BindInOrder(*set, binder, 2u, 11u) != 0u, "stream order: a changed record was not rebound");
+    const auto refreshed = directory.Totals().keysRefreshed - before.keysRefreshed;
+    Expect(refreshed != 0u && refreshed < count && records.calls - calls == refreshed && directory.Totals().keysRebound == before.keysRebound, "stream order: the keys of the raised record were not refreshed in place once each");
+    Expect(directory.Keys().TakeChanged().empty() && directory.TakeCauses() == 0u && directory.Pending() == 0u, "stream order: a refresh in place rewrote a bucket or held a binding");
+
+    records.moved.insert(source);
+    ++records.generations[source];
+    directory.NoteRecordChanges();
+    const auto oldSlot = directory.Find(set->keys.front().key);
+    Expect(directory.BindInOrder(*set, binder, 3u, 11u) != 0u, "stream order: a moved record was not rebound");
+    const auto rebound = directory.Totals().keysRebound - before.keysRebound;
+    const auto newSlot = directory.Find(set->keys.front().key);
+    Expect(rebound == refreshed && oldSlot.has_value() && newSlot.has_value() && newSlot->slot != oldSlot->slot, "stream order: the keys of the moved record did not move to the new slot");
+    Expect(!directory.Keys().TakeChanged().empty() && (directory.TakeCauses() & (1u << static_cast<std::uint32_t>(GpuImages::PassCause::SlotChange))) != 0u && directory.TakeInserted().empty(), "stream order: a slot change was not published in the stream as a slot change");
+    Expect(directory.Pending() == rebound && directory.Release(2u) == 0u && directory.Release(3u) == rebound, "stream order: the old bindings were not held until the operation's serial completed");
+
+    std::vector<GpuImages::StreamKey> extra(set->keys.begin(), set->keys.end());
+    auto fresh = set->keys.front().key;
+    fresh[0] ^= 0x100u;
+    extra.push_back(GpuImages::Hashed(fresh));
+    GpuImages::KeySet grown{extra, set->id + 1000u};
+    const auto liveBefore = directory.Live();
+    Expect(directory.BindInOrder(grown, binder, 4u, 11u) == 1u && directory.Live() == liveBefore + 1u && directory.TakeInserted().size() == 1u && directory.TakeCauses() == 0u, "stream order: a new key in a known set was not inserted alone without a stream publication");
+    Expect(directory.Totals().keysChecked == directory.Totals().keysCurrent + directory.Totals().keysRefreshed + directory.Totals().keysRebound + directory.Totals().keysInserted + directory.Totals().keysUnbound, "census: the checked keys do not split into current, refreshed, rebound, inserted and unbound");
+}
+
+void testOrderedCheck(const Fixture& served) {
+    auto host = HostOf(served);
+    GpuImages::FormNotes notes;
+    const auto set = FormOn(served, host, notes);
+    if (set == nullptr || set->keys.empty()) return;
+    GpuImages::Directory directory(64u, 256u);
+    directory.Advance(1u, 1u);
+    OrderedRecords records;
+    const auto binder = records.Binder();
+    static_cast<void>(directory.BindInOrder(*set, binder, 1u, 1u));
+    for (auto& [words, record] : records.records) ++records.generations[record.get()];
+    const auto calls = records.calls;
+    Expect(directory.Check(2u, binder) == 0u && records.calls == calls, "ordered: the frame check rebound keys bound in stream order");
+}
+
+void testBindBenchmark(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    constexpr std::uint32_t Keys = 4096u;
+    GpuImages::KeySet set;
+    set.id = 77u;
+    for (std::uint32_t index = 0; index < Keys; ++index) {
+        auto key = KeyOf(served, index % Records, uses[index % uses.size()]);
+        key[0] += index * 0x10u;
+        set.keys.push_back(GpuImages::Hashed(key));
+    }
+    GpuImages::Directory directory(16384u, 16384u);
+    directory.Advance(1u, 1u);
+    StableSlots slots;
+    const auto binder = slots.Binder();
+    static_cast<void>(directory.BindInOrder(set, binder, 1u, 1u));
+    Expect(directory.Live() == Keys, "benchmark: the key set did not bind, " + std::to_string(directory.Live()) + " live");
+    constexpr std::uint64_t Rounds = 64u;
+    const auto calls = slots.calls;
+    const auto start = std::chrono::steady_clock::now();
+    for (std::uint64_t round = 0; round < Rounds; ++round) static_cast<void>(directory.BindInOrder(set, binder, 1u, 2u + round));
+    const auto perKey = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()) / static_cast<double>(Rounds * Keys);
+    const auto setStart = std::chrono::steady_clock::now();
+    for (std::uint64_t round = 0; round < Rounds; ++round) static_cast<void>(directory.BindInOrder(set, binder, 1u, 1u + Rounds));
+    const auto perSet = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - setStart).count()) / static_cast<double>(Rounds);
+    std::printf("gpu image keys: %.1f ns a current key checked in stream order, %.1f ns a current set\n", perKey, perSet);
+    Expect(slots.calls == calls, "benchmark: a current key called the binder");
+    Expect(perKey < 400.0, "benchmark: a current key took " + std::to_string(perKey) + " ns");
+}
+
 }
 
 int main() {
@@ -687,6 +1005,14 @@ int main() {
         testRetireInPlace(*served);
         testChangedRecords(*served);
         testPrimeBound(*served);
+        testKeyForming(*served, *cpu);
+        const auto pixel = Compile(true, ShaderRecompiler::ShaderStage::Fragment);
+        const auto pixelCpu = Compile(false, ShaderRecompiler::ShaderStage::Fragment);
+        testDrawStage(*pixel, *pixelCpu);
+        testGpuWrittenTable(*served);
+        testStreamOrder(*served);
+        testOrderedCheck(*served);
+        testBindBenchmark(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;
@@ -695,6 +1021,6 @@ int main() {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;
     }
-    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding, eviction by age and pressure, stamp readback, retirement in place, compaction, rechecks after record changes, priming bound passed\n");
+    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding, eviction by pressure, stamp readback, retirement in place, compaction, rechecks after record changes, priming bound, key forming, served draw stage, GPU-written and large tables, stream-order binding, ordered keys outside the frame check, per-key check cost passed\n");
     return 0;
 }

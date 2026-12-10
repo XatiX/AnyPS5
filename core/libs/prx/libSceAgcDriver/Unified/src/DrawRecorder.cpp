@@ -10774,6 +10774,12 @@ private:
                         const auto surface = held.lock();
                         return surface != nullptr && Images::Current(*surface, generation) && Resolve::HeapDevice() == heap;
                     };
+                    out.refresh = [held = std::weak_ptr<Images::Surface>(record)] {
+                        const auto surface = held.lock();
+                        auto* surfaces = Resolve::Surfaces();
+                        if (surface == nullptr || surfaces == nullptr || !refreshesRecords() || surface->retired || surface->gpuNewer || surface->mirrorStale) return false;
+                        return surfaces->RefreshIfChanged(surface);
+                    };
                     out.source = record.get();
                 }
             } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
@@ -10795,9 +10801,15 @@ private:
         if (planned.tape) flushRunNotes(RecordPlans::Flush::Images);
         GpuImages::PrepareNotes notes;
         const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal); };
+        std::vector<GpuImages::OrderedKeys> ordered;
+        for (const auto& stage : work.stages) {
+            if (stage.program.gpuKeys == nullptr || stage.program.result == nullptr || !stage.program.result->bindlessHeap) continue;
+            ordered.push_back({stage.program.gpuKeys.get(), [&, served = &stage.program](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *served, requests, out, refusal); }});
+        }
         bool overflowed = false;
         const auto changed = Images::TakeChangedSurfaces(overflowed);
-        if (!table->Prepare(*context.recorder, binder, changed, overflowed, notes, reason)) return false;
+        if (!table->Prepare(*context.recorder, binder, ordered, changed, overflowed, notes, reason)) return false;
+        if (notes.refreshed != 0u) drainSurfaces(context, *context.recorder);
         table->Served();
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
         if (notes.unbound != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageUnbound, 0u, "a missed T# stays a miss until it binds");

@@ -302,6 +302,7 @@ function(add_shader_recompiler target runtimeTarget)
             NativeCachePath_nid_no_patch
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
+            ImageTableAbi::ScalarAddressDword
             ImageTableAbi::TableHeader
             FmaskLayoutOf
             IsFmaskTextureFormat

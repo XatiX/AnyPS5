@@ -10,9 +10,14 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver::Unified::GpuImages {
+struct KeySet;
+}
 
 namespace AgcDriver::Unified::Resolve {
 
@@ -41,6 +46,7 @@ struct StageProgram {
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
     std::shared_ptr<const ReadLists::ReadList> readList;
     std::uint64_t vertexKey = 0;
+    std::shared_ptr<const GpuImages::KeySet> gpuKeys;
 };
 
 enum ProgramPhase : std::size_t {
@@ -73,6 +79,7 @@ void NoteLaneFlip();
 [[nodiscard]] bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts, ProgramSet& out, std::string& reason);
 [[nodiscard]] std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right);
 void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads);
+void FormGpuKeys(StageProgram& stage, std::span<const std::uint32_t> userData);
 [[nodiscard]] std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex);
 void ApplyPartialThreads(ShaderRecompiler::ShaderComputeStageInfo& compute, const DispatchFacts& facts, const Registers& shader);
 

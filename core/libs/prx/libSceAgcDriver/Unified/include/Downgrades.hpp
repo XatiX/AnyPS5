@@ -47,6 +47,8 @@ enum class Kind : std::uint32_t {
     GpuImageRefused,
     GpuImageUnbound,
     GpuImageTableFull,
+    GpuImageKeysSkipped,
+    GpuImageStreamTable,
     Count,
 };
 

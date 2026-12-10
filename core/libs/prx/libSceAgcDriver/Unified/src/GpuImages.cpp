@@ -3,16 +3,22 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "Optimization/SrtWalker.hpp"
+#include "ImageTableAbi.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <string_view>
 #include <utility>
 
@@ -25,8 +31,310 @@ namespace Bindless = ShaderRecompiler::BindlessImageAbi;
 using Materializer = ShaderRecompiler::ResourceMaterializer;
 
 constexpr VkBufferUsageFlags DeviceUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+constexpr VkMemoryPropertyFlags MappedProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 constexpr std::size_t UpdateBufferBytes = 65536u;
 constexpr std::uint32_t MinSeenSlots = 4096u;
+constexpr std::uint64_t GuestPageBytes = 4096u;
+constexpr std::uint32_t ReductionBits = 3u << 29u;
+constexpr std::uint64_t DomainPositions = 256u;
+
+std::uint32_t causeBit(PassCause cause) {
+    return 1u << static_cast<std::uint32_t>(cause);
+}
+
+struct FormTally {
+    std::atomic<std::uint64_t> sets{0};
+    std::atomic<std::uint64_t> memoHits{0};
+    std::atomic<std::uint64_t> tables{0};
+    std::atomic<std::uint64_t> keys{0};
+    std::array<std::atomic<std::uint64_t>, TableSkips> skipped{};
+};
+
+FormTally& formTally() {
+    static FormTally tally;
+    return tally;
+}
+
+std::atomic<std::uint64_t>& nextSetId() {
+    static std::atomic<std::uint64_t> id{1};
+    return id;
+}
+
+struct ColumnRef {
+    const ShaderRecompiler::TableColumn* column = nullptr;
+    std::array<std::uint32_t, 4> heap{};
+    std::vector<Use> uses;
+    bool narrowed = false;
+    std::vector<std::uint32_t> domain;
+};
+
+struct WalkerRead {
+    TableSource source;
+    TableRead status = TableRead::Ok;
+};
+
+bool walkerRead(void* context, std::uint64_t address, std::uint32_t* value) {
+    auto& read = *static_cast<WalkerRead*>(context);
+    const auto status = read.source.read(read.source.context, address, value, 1u);
+    if (status == TableRead::Ok) return true;
+    if (read.status != TableRead::GpuWritten) read.status = status;
+    return false;
+}
+
+void noteSkip(FormNotes& notes, TableSkip reason) {
+    ++notes.skipped[static_cast<std::size_t>(reason)];
+}
+
+bool simpleColumn(const ShaderRecompiler::IrResourcePlan& plan, const ShaderRecompiler::TableColumn& column) {
+    if (column.indirect || column.selected || column.dynamic || column.buffer || column.sampler || !column.pointerHops.empty()) return false;
+    if (column.dwordCount == 0u || column.dwordCount > Abi::DescriptorWords || column.stride == 0u) return false;
+    const auto known = [&](std::uint32_t source) { return source < plan.descriptorSources.size() && !plan.descriptorSources[source].tableColumn.has_value(); };
+    return known(column.heapSource) && std::ranges::all_of(column.keyDomains, [&](const ShaderRecompiler::KeyDomain& domain) { return known(domain.source); });
+}
+
+void narrowDomain(const ShaderRecompiler::IrResourcePlan& plan, const ShaderRecompiler::TableColumn& column, ShaderRecompiler::SrtRuntime& runtime, const TableSource& source, ColumnRef& ref) {
+    std::vector<std::uint32_t> values{0u};
+    for (const auto& domain : column.keyDomains) {
+        ShaderRecompiler::DescriptorValue key;
+        try {
+            ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(plan, domain.source, runtime, key);
+        } catch (const std::exception&) {
+            return;
+        }
+        if (domain.value) {
+            values.push_back(key.dwords[0]);
+            continue;
+        }
+        if ((key.dwords[3] >> 30u) != 0u || domain.stride == 0u) return;
+        const auto base = ((static_cast<std::uint64_t>(key.dwords[1]) << 32u) | key.dwords[0]) & 0xffffffffffffull;
+        const auto stride = (key.dwords[1] >> 16u) & 0x3fffu;
+        const std::uint64_t size = stride == 0u ? key.dwords[2] : static_cast<std::uint64_t>(stride) * key.dwords[2];
+        const std::uint64_t first = domain.offset & ~3u;
+        const std::uint64_t positions = size >= first + 4u ? (size - first - 4u) / domain.stride + 1u : 0u;
+        if (positions > DomainPositions) return;
+        for (std::uint64_t index = 0; index < positions; ++index) {
+            std::uint32_t word = 0;
+            if (source.read(source.context, base + first + index * domain.stride, &word, 1u) != TableRead::Ok) return;
+            values.push_back(word);
+        }
+    }
+    ref.narrowed = true;
+    ref.domain = std::move(values);
+}
+
+std::vector<ColumnRef> columnsOf(const ShaderRecompiler::IrResourcePlan& plan, const ShaderRecompiler::CompiledShaderInfo& compiled, const ShaderRecompiler::ResourceSnapshot& snapshot, std::span<const std::uint32_t> userData, std::uint64_t shaderBase, const TableSource& source, FormNotes& notes) {
+    std::vector<ColumnRef> columns;
+    const auto& info = compiled.info;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (!Materializer::BindlessImage(info, compiled.stage, resource)) continue;
+        const auto& image = info.images[resource];
+        const auto sourceIndex = resource < plan.info.images.size() ? plan.info.images[resource].source : image.source;
+        if (sourceIndex >= plan.descriptorSources.size() || !plan.descriptorSources[sourceIndex].tableColumn.has_value() || !simpleColumn(plan, *plan.descriptorSources[sourceIndex].tableColumn)) {
+            noteSkip(notes, TableSkip::Shape);
+            continue;
+        }
+        const auto& column = *plan.descriptorSources[sourceIndex].tableColumn;
+        const auto id = Materializer::BindlessInterfaceId(image, info.runtimeImageModes[resource]);
+        std::vector<Use> uses;
+        bool tableSampler = false;
+        for (const auto& pair : info.sampledPairs) {
+            if (pair.image != resource || pair.sampler >= info.samplers.size()) continue;
+            if (info.samplers[pair.sampler].table != ShaderRecompiler::NoTable) {
+                tableSampler = true;
+                continue;
+            }
+            Use use{id, Bindless::DirectSamplerClass, {}};
+            if (pair.sampler < snapshot.samplers.size()) std::copy_n(snapshot.samplers[pair.sampler].dwords.begin(), use.sampler.size(), use.sampler.begin());
+            use.sampler[0] = DirectSamplerWord0(use.sampler[0]);
+            uses.push_back(use);
+        }
+        if (!image.sampledOnly) uses.push_back({id, Bindless::NoSamplerClass, {}});
+        if (tableSampler) noteSkip(notes, TableSkip::TableSampler);
+        if (uses.empty()) continue;
+        if (const auto known = std::ranges::find_if(columns, [&](const ColumnRef& ref) { return ref.column == &column; }); known != columns.end()) {
+            known->uses.insert(known->uses.end(), uses.begin(), uses.end());
+            continue;
+        }
+        ShaderRecompiler::DescriptorValue value;
+        WalkerRead read{source};
+        ShaderRecompiler::SrtRuntime runtime;
+        runtime.userData = userData;
+        runtime.shaderBase = shaderBase;
+        runtime.readMemory = &walkerRead;
+        runtime.readSpecializationMemory = &walkerRead;
+        runtime.userContext = &read;
+        try {
+            ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(plan, column.heapSource, runtime, value);
+        } catch (const std::exception&) {
+            noteSkip(notes, read.status == TableRead::GpuWritten ? TableSkip::GpuWritten : TableSkip::Unreadable);
+            continue;
+        }
+        ColumnRef ref{&column, {}, std::move(uses)};
+        std::copy_n(value.dwords.begin(), ref.heap.size(), ref.heap.begin());
+        if (!column.keyDomains.empty()) narrowDomain(plan, column, runtime, source, ref);
+        columns.push_back(std::move(ref));
+    }
+    for (auto& ref : columns) {
+        std::ranges::sort(ref.uses);
+        ref.uses.erase(std::unique(ref.uses.begin(), ref.uses.end()), ref.uses.end());
+    }
+    return columns;
+}
+
+struct RecordPlace {
+    std::uint64_t address = 0;
+    std::uint32_t count = 0;
+};
+
+std::optional<RecordPlace> placeRecord(const ShaderRecompiler::TableColumn& column, std::uint64_t base, std::uint64_t size, std::uint32_t record) {
+    const auto offset = column.addend + record * column.stride;
+    if (offset >= column.foldedAddend && offset > 0xffffffffu - column.foldedCarry) return std::nullopt;
+    if (column.address) {
+        const auto address = ShaderRecompiler::ImageTableAbi::ScalarAddressDword(base, offset, column.offset);
+        if (!address.has_value()) return std::nullopt;
+        return RecordPlace{*address & ~std::uint64_t{3u}, column.dwordCount};
+    }
+    const std::uint64_t start = static_cast<std::uint64_t>(offset) + column.offset;
+    const std::uint64_t aligned = start & ~std::uint64_t{3u};
+    const std::uint64_t carried = start <= 0xffffffffull ? ((0xffffffffull - start) >> 2u) + 1u : 0u;
+    const std::uint64_t sized = size >= aligned + 4u ? ((size - aligned - 4u) >> 2u) + 1u : 0u;
+    const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>({carried, sized, column.dwordCount}));
+    return RecordPlace{base + aligned, count};
+}
+
+void readColumn(const ColumnRef& ref, const TableSource& source, FormNotes& notes, std::vector<StreamKey>& out) {
+    namespace Table = ShaderRecompiler::ImageTableAbi;
+    const auto& column = *ref.column;
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    std::uint32_t records = 0;
+    if (column.address) {
+        base = (static_cast<std::uint64_t>(ref.heap[1]) << 32u) | ref.heap[0];
+        records = Table::ScalarAddressRecords(column.stride);
+    } else {
+        if ((ref.heap[3] >> 30u) != 0u) return;
+        base = ((static_cast<std::uint64_t>(ref.heap[1]) << 32u) | ref.heap[0]) & 0xffffffffffffull;
+        const auto stride = (ref.heap[1] >> 16u) & 0x3fffu;
+        size = stride == 0u ? ref.heap[2] : static_cast<std::uint64_t>(stride) * ref.heap[2];
+        records = Table::ScalarBufferRecords(column.addend, column.stride, column.offset, size);
+    }
+    records = std::min(records, Table::KeyRecords(column.maxKey, column.stride));
+    std::vector<std::uint32_t> chosen;
+    if (ref.narrowed) {
+        records = std::min(records, Table::MaxKeys);
+        const std::uint32_t unwrapped = 0xffffffffu / column.stride;
+        for (const auto value : ref.domain) {
+            const std::uint32_t relative = value * column.stride;
+            const auto record = value <= unwrapped ? value : relative % column.stride == 0u ? relative / column.stride : records;
+            if (record < records) chosen.push_back(record);
+        }
+        std::ranges::sort(chosen);
+        chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+    } else {
+        if (records > Table::MaxKeys) {
+            noteSkip(notes, TableSkip::TooLarge);
+            return;
+        }
+        chosen.resize(records);
+        std::iota(chosen.begin(), chosen.end(), 0u);
+    }
+    if (chosen.empty()) return;
+    std::vector<RecordPlace> places(chosen.size());
+    std::uint64_t low = ~std::uint64_t{0};
+    std::uint64_t high = 0;
+    for (std::size_t at = 0; at < chosen.size(); ++at) {
+        const auto place = placeRecord(column, base, size, chosen[at]);
+        if (!place.has_value() || place->count == 0u) continue;
+        places[at] = *place;
+        low = std::min(low, place->address);
+        high = std::max(high, place->address + place->count * sizeof(std::uint32_t));
+    }
+    if (low >= high) return;
+    std::vector<std::uint32_t> words(static_cast<std::size_t>((high - low) / sizeof(std::uint32_t)));
+    const auto whole = source.read(source.context, low, words.data(), words.size());
+    if (whole == TableRead::GpuWritten) {
+        noteSkip(notes, TableSkip::GpuWritten);
+        return;
+    }
+    ++notes.tables;
+    notes.ranges.emplace_back(low, high - low);
+    for (const auto& place : places) {
+        if (place.count == 0u) continue;
+        std::array<std::uint32_t, Abi::DescriptorWords> descriptor{};
+        const auto at = static_cast<std::size_t>((place.address - low) / sizeof(std::uint32_t));
+        if (whole == TableRead::Ok) {
+            std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(at), place.count, descriptor.begin());
+        } else if (const auto status = source.read(source.context, place.address, descriptor.data(), place.count); status != TableRead::Ok) {
+            if (status == TableRead::GpuWritten) {
+                noteSkip(notes, TableSkip::GpuWritten);
+                return;
+            }
+            continue;
+        }
+        const bool unbound = std::ranges::all_of(descriptor, [](std::uint32_t word) { return word == 0xffffffffu; });
+        if (unbound || Abi::NullDescriptor(descriptor[0], descriptor[1])) continue;
+        for (const auto& use : ref.uses) out.push_back({Bindless::MakeKey(std::span<const std::uint32_t, Abi::DescriptorWords>(descriptor.data(), Abi::DescriptorWords), use.interfaceId, use.samplerClass, std::span<const std::uint32_t, Abi::SamplerWords>(use.sampler.data(), Abi::SamplerWords)), 0u});
+    }
+}
+
+std::shared_ptr<const KeySet> keysOf(std::span<const ColumnRef> columns, const TableSource& source, FormNotes& notes) {
+    auto set = std::make_shared<KeySet>();
+    for (const auto& ref : columns) readColumn(ref, source, notes, set->keys);
+    std::ranges::sort(set->keys, [](const StreamKey& left, const StreamKey& right) { return left.key < right.key; });
+    set->keys.erase(std::unique(set->keys.begin(), set->keys.end(), [](const StreamKey& left, const StreamKey& right) { return left.key == right.key; }), set->keys.end());
+    for (auto& streamKey : set->keys) streamKey.hash = Abi::Hash(streamKey.key);
+    set->id = nextSetId().fetch_add(1u, std::memory_order_relaxed);
+    return set;
+}
+
+TableRead guestRead(void*, std::uint64_t address, std::uint32_t* words, std::size_t count) {
+    if (count == 0u) return TableRead::Ok;
+    auto& core = MemoryCore::Get();
+    const auto bytes = static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+    const auto end = address + bytes;
+    if (end < address) return TableRead::Unreadable;
+    for (auto page = address & ~(GuestPageBytes - 1u); page < end; page += GuestPageBytes) {
+        const auto state = core.Pages().StateOf(std::max(page, address));
+        if (state == PageState::GpuOwned) return TableRead::GpuWritten;
+        if (state == PageState::Reserved) return TableRead::Unreadable;
+        const auto first = std::max(page, address);
+        const auto last = std::min(page + GuestPageBytes, end);
+        if (state == PageState::Untracked && !GuestMemory::Accessible(reinterpret_cast<const void*>(first), static_cast<std::size_t>(last - first))) return TableRead::Unreadable;
+    }
+    if (const auto& written = core.Written(); !written.Empty() && written.Any(address, bytes)) return TableRead::GpuWritten;
+    GuestMemory::CopyGuestBytes(words, reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
+    return TableRead::Ok;
+}
+
+struct KeyMemo {
+    std::vector<std::uint64_t> signature;
+    std::shared_ptr<const KeySet> set;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::uint64_t serial = 0;
+};
+
+struct MemoTable {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, KeyMemo> entries;
+};
+
+MemoTable& keyMemos() {
+    static auto* memos = new MemoTable();
+    return *memos;
+}
+
+bool memoCurrent(const KeyMemo& memo, std::uint64_t serial) {
+    auto& core = MemoryCore::Get();
+    if (memo.serial == 0u || core.Pages().HasPendingFaults()) return false;
+    const auto& written = core.Written();
+    const auto& events = Events::Shared();
+    for (const auto& [address, bytes] : memo.ranges) {
+        if (!written.Empty() && written.Any(address, bytes)) return false;
+        if (memo.serial != serial && events.ChangedSince(address, bytes, memo.serial)) return false;
+        if (!core.Pages().QuietIn(address, bytes)) return false;
+    }
+    return true;
+}
 
 std::size_t ringWords(std::uint32_t capacity) {
     return Abi::RingRecordsWord + static_cast<std::size_t>(capacity) * Abi::RecordWords;
@@ -53,16 +361,17 @@ struct DeviceTable::Rings {
     bool usedReady = false;
 };
 
-Settings ParseSettings(const char* enabled, const char* stages, const char* programs) {
+Settings ParseSettings(const char* enabled, const char* stages, const char* programs, const char* keys) {
     Settings settings;
     settings.enabled = enabled != nullptr && std::string_view(enabled) == "1";
-    settings.graphics = stages != nullptr && std::string_view(stages) == "all";
+    settings.graphics = stages == nullptr || std::string_view(stages) != "compute";
+    settings.keys = settings.enabled && (keys == nullptr || std::string_view(keys) != "0");
     if (programs != nullptr) settings.programs = programs;
     return settings;
 }
 
 const Settings& Current() {
-    static const Settings settings = ParseSettings(std::getenv("APS5_RECODE_GPU_IMAGE_TABLE"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_STAGES"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_PROGRAMS"));
+    static const Settings settings = ParseSettings(std::getenv("APS5_RECODE_GPU_IMAGE_TABLE"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_STAGES"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_PROGRAMS"), std::getenv("APS5_RECODE_GPU_IMAGE_KEYS"));
     return settings;
 }
 
@@ -164,6 +473,7 @@ std::vector<Use> UsesOf(const ShaderRecompiler::CompiledShaderInfo& compiled, co
             if (pair.image != resource || pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table != ShaderRecompiler::NoTable) continue;
             Use use{id, Bindless::DirectSamplerClass, {}};
             if (pair.sampler < snapshot.samplers.size()) std::copy_n(snapshot.samplers[pair.sampler].dwords.begin(), use.sampler.size(), use.sampler.begin());
+            use.sampler[0] = DirectSamplerWord0(use.sampler[0]);
             uses.push_back(use);
         }
         if (!info.images[resource].sampledOnly) uses.push_back({id, Bindless::NoSamplerClass, {}});
@@ -171,6 +481,91 @@ std::vector<Use> UsesOf(const ShaderRecompiler::CompiledShaderInfo& compiled, co
     std::ranges::sort(uses);
     uses.erase(std::unique(uses.begin(), uses.end()), uses.end());
     return uses;
+}
+
+std::uint32_t DirectSamplerWord0(std::uint32_t word) {
+    return (word & ReductionBits) == ReductionBits ? word & ~ReductionBits : word;
+}
+
+StreamKey Hashed(const Key& key) {
+    return {key, Abi::Hash(key)};
+}
+
+std::shared_ptr<const KeySet> FormKeys(const ShaderRecompiler::IrResourcePlan& plan, const ShaderRecompiler::CompiledShaderInfo& compiled, const ShaderRecompiler::ResourceSnapshot& snapshot, std::span<const std::uint32_t> userData, std::uint64_t shaderBase, const TableSource& source, FormNotes& notes) {
+    const auto columns = columnsOf(plan, compiled, snapshot, userData, shaderBase, source, notes);
+    return keysOf(columns, source, notes);
+}
+
+TableSource GuestTables() {
+    return {&guestRead, nullptr};
+}
+
+std::shared_ptr<const KeySet> StageKeys(const ShaderRecompiler::IrResourcePlan& plan, const ShaderRecompiler::CompiledShaderInfo& compiled, const ShaderRecompiler::ResourceSnapshot& snapshot, std::span<const std::uint32_t> userData, std::uint64_t codeAddress) {
+    auto& tally = formTally();
+    tally.sets.fetch_add(1u, std::memory_order_relaxed);
+    FormNotes notes;
+    const auto source = GuestTables();
+    const auto columns = columnsOf(plan, compiled, snapshot, userData, codeAddress, source, notes);
+    std::shared_ptr<const KeySet> set;
+    if (!columns.empty()) {
+        std::vector<std::uint64_t> signature;
+        signature.push_back(reinterpret_cast<std::uintptr_t>(&plan));
+        for (const auto& ref : columns) {
+            signature.push_back(reinterpret_cast<std::uintptr_t>(ref.column));
+            for (const auto word : ref.heap) signature.push_back(word);
+            signature.push_back(ref.narrowed ? ref.domain.size() : ~std::uint64_t{0});
+            for (const auto value : ref.domain) signature.push_back(value);
+            for (const auto& use : ref.uses) {
+                signature.push_back(use.interfaceId);
+                signature.push_back(use.samplerClass);
+                for (const auto word : use.sampler) signature.push_back(word);
+            }
+        }
+        std::uint64_t hash = 0xcbf29ce484222325ull;
+        for (const auto word : signature) hash = (hash ^ word) * 0x100000001b3ull;
+        auto& memos = keyMemos();
+        const auto serial = Events::Shared().Serial();
+        {
+            std::lock_guard lock(memos.mutex);
+            if (const auto found = memos.entries.find(hash); found != memos.entries.end() && found->second.signature == signature && memoCurrent(found->second, serial)) {
+                found->second.serial = serial;
+                set = found->second.set;
+                tally.memoHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (set == nullptr) {
+            const auto skippedBefore = notes.skipped;
+            set = keysOf(columns, source, notes);
+            tally.tables.fetch_add(notes.tables, std::memory_order_relaxed);
+            tally.keys.fetch_add(set->keys.size(), std::memory_order_relaxed);
+            const bool settled = notes.skipped[static_cast<std::size_t>(TableSkip::GpuWritten)] == skippedBefore[static_cast<std::size_t>(TableSkip::GpuWritten)] && notes.skipped[static_cast<std::size_t>(TableSkip::Unreadable)] == skippedBefore[static_cast<std::size_t>(TableSkip::Unreadable)];
+            if (settled) {
+                std::lock_guard lock(memos.mutex);
+                if (memos.entries.size() >= KeyMemos) memos.entries.clear();
+                memos.entries[hash] = {std::move(signature), set, std::move(notes.ranges), serial};
+            }
+        }
+    }
+    bool skipped = false;
+    for (std::size_t reason = 0; reason < TableSkips; ++reason) {
+        if (notes.skipped[reason] == 0u) continue;
+        skipped = true;
+        tally.skipped[reason].fetch_add(notes.skipped[reason], std::memory_order_relaxed);
+    }
+    if (skipped && Downgrades::Active()) Downgrades::Note(codeAddress, Downgrades::Kind::GpuImageKeysSkipped, 0u, "a T# table the CPU cannot read keeps the GPU image miss path");
+    if (set == nullptr || set->keys.empty()) return nullptr;
+    return set;
+}
+
+FormTotals FormCounts() {
+    const auto& tally = formTally();
+    FormTotals totals;
+    totals.sets = tally.sets.load(std::memory_order_relaxed);
+    totals.memoHits = tally.memoHits.load(std::memory_order_relaxed);
+    totals.tables = tally.tables.load(std::memory_order_relaxed);
+    totals.keys = tally.keys.load(std::memory_order_relaxed);
+    for (std::size_t reason = 0; reason < TableSkips; ++reason) totals.skipped[reason] = tally.skipped[reason].load(std::memory_order_relaxed);
+    return totals;
 }
 
 std::size_t Primer::WordsHash::operator()(const std::array<std::uint32_t, 8>& words) const {
@@ -230,8 +625,34 @@ std::size_t Directory::KeyHash::operator()(const Key& key) const {
 Directory::Directory(std::uint32_t buckets, std::uint32_t maxBuckets) : keys(buckets, maxBuckets) {}
 
 void Directory::Advance(std::uint64_t frame, std::uint64_t serial) {
+    if (frame != now) ++epoch;
     now = frame;
     openSerial = serial;
+}
+
+bool Directory::Ordered(const Key& key) const {
+    const auto found = entries.find(key);
+    return found != entries.end() && found->second.ordered;
+}
+
+void Directory::noteInsertion(const Key& key, Graphics::DeviceImageKeys::Insertion insertion, PassCause cause) {
+    ++epoch;
+    if (insertion == Graphics::DeviceImageKeys::Insertion::Inserted) {
+        if (const auto bucket = keys.BucketOf(key); bucket.has_value()) inserted.push_back(*bucket);
+        return;
+    }
+    noteCause(cause);
+}
+
+void Directory::rememberEvicted(std::span<const Key> evictedKeys) {
+    for (const auto& key : evictedKeys) {
+        if (!evicted.insert(key).second) continue;
+        evictedOrder.push_back(key);
+        while (evictedOrder.size() > EvictedMemory) {
+            evicted.erase(evictedOrder.front());
+            evictedOrder.pop_front();
+        }
+    }
 }
 
 std::optional<std::uint64_t> Directory::LastUsed(const Key& key) const {
@@ -364,12 +785,13 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
         if (dead.erase(key) != 0u) ++counts.revived;
         else if (insertion == Graphics::DeviceImageKeys::Insertion::Updated) ++counts.updates;
         else ++counts.inserts;
+        noteInsertion(key, insertion, PassCause::Miss);
         if (const auto previous = retired.find(key); previous != retired.end()) {
             ++counts.reinserts;
             retired.erase(previous);
         }
         indexSource(key, result.source);
-        entries[key] = {std::move(result), requests, now};
+        entries[key] = {std::move(result), requests, now, false, 0u};
         ++bound;
     }
     if (!later.empty()) clearSeen = true;
@@ -403,7 +825,10 @@ std::size_t Directory::retireKeys(std::span<const Key> dropped, std::uint64_t se
         entries.erase(found);
         ++count;
     }
-    if (count != 0u) clearSeen = true;
+    if (count != 0u) {
+        clearSeen = true;
+        ++epoch;
+    }
     return count;
 }
 
@@ -412,7 +837,10 @@ std::size_t Directory::retire(const std::function<bool(const Key&)>& drop, std::
     for (const auto& [key, entry] : entries) {
         if (drop(key)) dropped.push_back(key);
     }
-    return retireKeys(dropped, serial);
+    const auto count = retireKeys(dropped, serial);
+    if (count != 0u) noteCause(PassCause::Evict);
+    rememberEvicted(dropped);
+    return count;
 }
 
 std::size_t Directory::Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial) {
@@ -421,6 +849,7 @@ std::size_t Directory::Retire(const std::function<bool(const Key&)>& drop, std::
         if (drop(key)) dropped.push_back(key);
     }
     const auto count = retireKeys(dropped, serial);
+    if (count != 0u) noteCause(PassCause::Check);
     for (const auto& key : dropped) ++retired[key];
     counts.retires += count;
     return count;
@@ -449,9 +878,9 @@ std::size_t Directory::evictOldest(std::size_t target) {
     std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(count), ages.end());
     std::unordered_set<Key, KeyHash> oldest;
     for (std::size_t at = 0; at < count; ++at) oldest.insert(*ages[at].second);
-    const auto evicted = retire([&](const Key& key) { return oldest.contains(key); }, openSerial);
-    counts.evictedPressure += evicted;
-    return evicted;
+    const auto evictedCount = retire([&](const Key& key) { return oldest.contains(key); }, openSerial);
+    counts.evictedPressure += evictedCount;
+    return evictedCount;
 }
 
 std::size_t Directory::Evict() {
@@ -474,18 +903,36 @@ std::size_t Directory::NoteUsed(std::span<const std::uint32_t> used, std::uint64
         ++read;
     }
     counts.stampsRead += read;
-    const auto evicted = retire([&](const Key& key) { return now >= entries.at(key).lastUsed + UnusedFrames; }, openSerial);
-    counts.evictedUnused += evicted;
+    const auto cap = Capacity();
+    if (entries.size() * 4u <= cap * 3u) return read;
+    std::vector<std::pair<std::uint64_t, const Key*>> unused;
+    for (const auto& [key, entry] : entries) {
+        if (now >= entry.lastUsed + UnusedFrames) unused.emplace_back(entry.lastUsed, &key);
+    }
+    std::ranges::sort(unused, [](const auto& left, const auto& right) { return left.first < right.first; });
+    std::vector<Key> dropped;
+    for (const auto& [lastUsed, key] : unused) {
+        if ((entries.size() - dropped.size()) * 4u <= cap * 3u) break;
+        dropped.push_back(*key);
+    }
+    const auto evictedCount = retireKeys(dropped, openSerial);
+    if (evictedCount != 0u) noteCause(PassCause::Evict);
+    rememberEvicted(dropped);
+    counts.evictedUnused += evictedCount;
     return read;
 }
 
-bool Directory::checkEntry(const Key& key, Entry& entry, std::uint64_t serial, const Binder& binder) {
-    if (!entry.bound.current || entry.bound.current()) return true;
-    if (!binder) return false;
+Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint64_t serial, const Binder& binder, bool creates, PassCause cause) {
+    if (!entry.bound.current || entry.bound.current()) return Recheck::Current;
+    if (!binder) return Recheck::Failed;
     Bound fresh;
     std::string refusal;
-    if (!binder(entry.requests, fresh, refusal)) return false;
+    entry.requests.creates = creates;
+    const bool bound = binder(entry.requests, fresh, refusal);
+    entry.requests.creates = false;
+    if (!bound) return Recheck::Failed;
     const auto oldSource = entry.bound.source;
+    Recheck outcome = Recheck::Refreshed;
     if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
         if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
         entry.bound = std::move(fresh);
@@ -495,21 +942,137 @@ bool Directory::checkEntry(const Key& key, Entry& entry, std::uint64_t serial, c
         value.slot = fresh.slot;
         value.mode = entry.requests.mode;
         value.samplerSlot = fresh.samplerSlot;
-        if (keys.Insert(key, value) == Graphics::DeviceImageKeys::Insertion::Full) return false;
+        if (keys.Insert(key, value) == Graphics::DeviceImageKeys::Insertion::Full) return Recheck::Failed;
+        noteCause(cause);
         held.push_back({serial, std::move(entry.bound)});
         entry.bound = std::move(fresh);
         ++counts.updates;
+        outcome = Recheck::Updated;
     }
+    ++epoch;
     if (entry.bound.source != oldSource) {
         unindexSource(key, oldSource);
         indexSource(key, entry.bound.source);
     }
-    return true;
+    return outcome;
+}
+
+std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events) {
+    if (set.keys.empty()) return 0u;
+    if (const auto known = checkedSets.find(set.id); known != checkedSets.end() && known->second.epoch == epoch && known->second.events == events) {
+        ++counts.setsCurrent;
+        counts.keysChecked += set.keys.size();
+        counts.keysCurrent += set.keys.size();
+        return 0u;
+    }
+    std::size_t changed = 0;
+    bool settled = true;
+    std::vector<Key> stale;
+    for (const auto& streamKey : set.keys) {
+        ++counts.keysChecked;
+        const auto found = entries.find(Probe{&streamKey.key, streamKey.hash});
+        if (found != entries.end()) {
+            auto& entry = found->second;
+            entry.ordered = true;
+            entry.lastUsed = now;
+            const auto outcome = checkEntry(streamKey.key, entry, serial, binder, true, PassCause::SlotChange);
+            switch (outcome) {
+                case Recheck::Current:
+                    if (entry.cleanEvents != events) {
+                        if (entry.bound.refresh && entry.bound.refresh()) {
+                            ++refreshed;
+                            ++counts.bytesRefreshed;
+                        }
+                        entry.cleanEvents = events;
+                    }
+                    ++counts.keysCurrent;
+                    break;
+                case Recheck::Refreshed:
+                    entry.cleanEvents = events;
+                    ++counts.keysRefreshed;
+                    ++changed;
+                    break;
+                case Recheck::Updated:
+                    entry.cleanEvents = events;
+                    ++counts.keysRebound;
+                    ++changed;
+                    break;
+                case Recheck::Failed:
+                    stale.push_back(streamKey.key);
+                    ++counts.keysUnbound;
+                    settled = false;
+                    break;
+            }
+            continue;
+        }
+        KeyRequests requests;
+        std::string refusal;
+        Bound result;
+        Graphics::DeviceImageValue value;
+        bool refused = false;
+        if (!RequestsFor(streamKey.key, requests, refusal)) {
+            refused = true;
+        } else {
+            requests.creates = true;
+            const bool ready = requests.settled || binder(requests, result, refusal);
+            requests.creates = false;
+            if (!ready) {
+                ++counts.keysUnbound;
+                ++counts.unbound;
+                settled = false;
+                continue;
+            }
+        }
+        value.mode = requests.mode;
+        if (refused) {
+            value.fault = RefusedFault;
+            ++counts.refusals;
+        } else {
+            value.slot = result.slot;
+            value.samplerSlot = result.samplerSlot;
+        }
+        if (entries.size() >= Capacity()) static_cast<void>(evictOldest(Capacity() / 2u));
+        auto insertion = entries.size() >= Capacity() ? Graphics::DeviceImageKeys::Insertion::Full : keys.Insert(streamKey.key, value);
+        if (insertion == Graphics::DeviceImageKeys::Insertion::Full && purge() != 0u) insertion = keys.Insert(streamKey.key, value);
+        if (insertion == Graphics::DeviceImageKeys::Insertion::Full) {
+            ++counts.keysFull;
+            ++counts.full;
+            settled = false;
+            continue;
+        }
+        if (dead.erase(streamKey.key) != 0u) {
+            ++counts.revived;
+            noteInsertion(streamKey.key, Graphics::DeviceImageKeys::Insertion::Updated, PassCause::SlotChange);
+        } else {
+            ++counts.inserts;
+            noteInsertion(streamKey.key, insertion, PassCause::SlotChange);
+        }
+        if (const auto previous = retired.find(streamKey.key); previous != retired.end()) {
+            ++counts.reinserts;
+            retired.erase(previous);
+        }
+        indexSource(streamKey.key, result.source);
+        entries[streamKey.key] = {std::move(result), requests, now, true, events};
+        ++counts.keysInserted;
+        ++changed;
+    }
+    if (!stale.empty()) {
+        const auto dropped = retireKeys(stale, serial);
+        if (dropped != 0u) noteCause(PassCause::SlotChange);
+        for (const auto& key : stale) ++retired[key];
+        counts.retires += dropped;
+    }
+    if (settled) {
+        if (checkedSets.size() >= CheckedSets) checkedSets.clear();
+        checkedSets[set.id] = {epoch, events};
+    }
+    return changed;
 }
 
 std::size_t Directory::retireStale(const std::vector<Key>& stale, std::uint64_t serial, const Binder& binder) {
     if (stale.empty()) return 0u;
     const auto dropped = retireKeys(stale, serial);
+    if (dropped != 0u) noteCause(PassCause::Check);
     for (const auto& key : stale) ++retired[key];
     counts.retires += dropped;
     if (!binder) {
@@ -521,7 +1084,8 @@ std::size_t Directory::retireStale(const std::vector<Key>& stale, std::uint64_t 
 std::size_t Directory::Check(std::uint64_t serial, const Binder& binder) {
     std::vector<Key> stale;
     for (auto& [key, entry] : entries) {
-        if (!checkEntry(key, entry, serial, binder)) stale.push_back(key);
+        if (entry.ordered) continue;
+        if (checkEntry(key, entry, serial, binder, false, PassCause::Check) == Recheck::Failed) stale.push_back(key);
     }
     return retireStale(stale, serial, binder);
 }
@@ -540,7 +1104,7 @@ std::size_t Directory::CheckChanged(std::span<const void* const> sources, std::u
         const auto found = entries.find(key);
         if (found == entries.end()) continue;
         ++counts.rechecked;
-        if (!checkEntry(key, found->second, serial, binder)) stale.push_back(key);
+        if (checkEntry(key, found->second, serial, binder, false, PassCause::Check) == Recheck::Failed) stale.push_back(key);
     }
     return retireStale(stale, serial, binder);
 }
@@ -568,6 +1132,7 @@ void Directory::NoteMisses(std::span<const Graphics::DeviceImageMiss> misses) {
             continue;
         }
         if (retired.contains(miss.key)) ++counts.missesChanged;
+        else if (evicted.contains(miss.key)) ++counts.missesEvicted;
         else ++counts.missesOther;
         Want(miss.key, true);
     }
@@ -578,8 +1143,37 @@ DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCap
     if (ringCapacity == 0u || ringCapacity > (1u << 20u)) throw std::runtime_error("the device image miss ring capacity must be 1 to 1048576 records");
     seenSlots = std::max<std::uint32_t>(MinSeenSlots, std::bit_ceil(ringCapacity * 4u));
     rings->capacity = ringCapacity;
-    header = std::make_shared<Graphics::Buffer>(context, Abi::HeaderWords * sizeof(std::uint32_t), DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (Current().keys) {
+        try {
+            header = std::make_shared<Graphics::Buffer>(context, Abi::HeaderWords * sizeof(std::uint32_t), DeviceUsage, MappedProperties);
+            mapped = true;
+        } catch (const std::exception&) {
+            header.reset();
+            mapped = false;
+            Downgrades::Note(0u, Downgrades::Kind::GpuImageStreamTable, 0u, "no device-local host-visible memory: GPU image table inserts go through the command stream");
+        }
+    }
+    if (header == nullptr) header = std::make_shared<Graphics::Buffer>(context, Abi::HeaderWords * sizeof(std::uint32_t), DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     seen = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(seenSlots) * sizeof(std::uint32_t), DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+}
+
+std::shared_ptr<Graphics::Buffer> DeviceTable::tableBuffer(std::size_t bytes) const {
+    return std::make_shared<Graphics::Buffer>(context, bytes, DeviceUsage, mapped ? MappedProperties : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+}
+
+void DeviceTable::writeBucket(std::uint32_t bucket) {
+    const auto words = directory.Keys().Words();
+    const auto* from = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
+    auto* to = reinterpret_cast<std::uint32_t*>(table->Bytes().data()) + static_cast<std::size_t>(bucket) * Abi::BucketWords;
+    std::memcpy(to, from, Abi::StateWord * sizeof(std::uint32_t));
+    std::memcpy(to + Abi::SlotWord, from + Abi::SlotWord, (Abi::BucketWords - Abi::SlotWord) * sizeof(std::uint32_t));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::atomic_ref<std::uint32_t>(to[Abi::StateWord]).store(from[Abi::StateWord], std::memory_order_release);
+}
+
+void DeviceTable::writeHeader(std::uint32_t first, std::span<const std::uint32_t> fields) {
+    auto* to = reinterpret_cast<std::uint32_t*>(header->Bytes().data()) + first;
+    for (std::size_t word = 0; word < fields.size(); ++word) std::atomic_ref<std::uint32_t>(to[word]).store(fields[word], std::memory_order_release);
 }
 
 DeviceTable::~DeviceTable() {
@@ -608,46 +1202,60 @@ void DeviceTable::NoteEligible(bool readList, bool plan) {
     if (plan) plans.fetch_add(1u, std::memory_order_relaxed);
 }
 
-bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason) {
+bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason) {
     std::unique_lock lock(mutex);
     try {
         const auto open = recorder.OpenSerial();
         const auto frame = ResidencyService::Get().Frame();
+        const bool held = mapped && recorder.RenderPassOpen();
+        auto& counts = directory.Mutable();
         directory.Advance(frame, open);
         directory.Release(recorder.CompletedThrough());
         std::vector<Graphics::DeviceImageMiss> misses;
-        std::vector<std::uint32_t> usedStamps;
-        std::uint64_t usedLayout = 0;
-        bool usedReady = false;
         {
             std::lock_guard ringLock(rings->mutex);
             misses = Graphics::DistinctDeviceImageMisses(std::exchange(rings->misses, {}));
-            usedReady = std::exchange(rings->usedReady, false);
-            if (usedReady) {
-                usedStamps = std::exchange(rings->used, {});
-                usedLayout = rings->usedLayout;
+            if (std::exchange(rings->usedReady, false)) {
+                pendingUsed = std::exchange(rings->used, {});
+                pendingUsedLayout = rings->usedLayout;
+                pendingUsedReady = true;
             }
         }
-        if (usedReady) static_cast<void>(directory.NoteUsed(usedStamps, usedLayout));
+        const auto before = directory.Totals();
+        if (pendingUsedReady && !held) {
+            pendingUsedReady = false;
+            static_cast<void>(directory.NoteUsed(std::exchange(pendingUsed, {}), pendingUsedLayout));
+        }
         if (!misses.empty()) {
             missesSeen.fetch_add(misses.size(), std::memory_order_relaxed);
             directory.NoteMisses(misses);
         }
         static_cast<void>(directory.Prime(SharedPrimer(), PrimeBudget));
-        if (frame != checkedStamp || changedOverflowed) {
+        if (!changed.empty() || changedOverflowed) directory.NoteRecordChanges();
+        pendingCheck = pendingCheck || frame != checkedStamp || changedOverflowed;
+        if (pendingCheck && !held) {
+            pendingCheck = false;
             checkedStamp = frame;
             static_cast<void>(directory.Check(open, binder));
+            if (!changed.empty()) static_cast<void>(directory.CheckChanged(changed, open, binder));
         } else if (!changed.empty()) {
             static_cast<void>(directory.CheckChanged(changed, open, binder));
         }
-        static_cast<void>(directory.Evict());
-        static_cast<void>(directory.Compact());
-        const auto before = directory.Totals();
+        if (pendingCheck) ++counts.deferred;
+        const auto events = Events::Shared().Serial();
+        for (const auto& stage : ordered) {
+            if (stage.keys != nullptr) static_cast<void>(directory.BindInOrder(*stage.keys, stage.binder, open, events));
+        }
+        if (!held) {
+            static_cast<void>(directory.Evict());
+            static_cast<void>(directory.Compact());
+        }
         static_cast<void>(directory.Bind(binder, BindBudget));
         const auto& after = directory.Totals();
         notes.refused = after.refusals - before.refusals;
         notes.unbound = after.unbound - before.unbound;
         notes.full = after.full - before.full;
+        notes.refreshed = directory.TakeRefreshed();
         if (!publish(recorder, notes.published)) {
             reason = "device image table publish failed";
             return false;
@@ -668,18 +1276,117 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     const bool discarded = std::exchange(republish, false);
     const bool assign = discarded || ring == nullptr || ringBatch != batch;
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
-    const bool rebuilt = grown || discarded || keys.Rebuilt();
-    const auto changed = keys.TakeChanged();
-    bool clear = directory.TakeClearSeen();
+    const bool rebuilt = grown || discarded || keys.Rebuilt() || keys.Layout() != tableLayout;
+    auto changed = keys.TakeChanged();
+    auto inserted = directory.TakeInserted();
+    const auto causes = directory.TakeCauses();
+    bool clear = directory.TakeClearSeen() || std::exchange(pendingClear, false);
     {
         std::lock_guard ringLock(rings->mutex);
         clear = std::exchange(rings->clearSeen, false) || clear;
     }
     auto& counts = directory.Mutable();
     ++counts.publications;
+    const bool passOpen = recorder.RenderPassOpen();
+    const auto frame = directory.Now();
+    if (mapped && !rebuilt) {
+        bool streamRing = false;
+        std::array<std::uint32_t, 3> ringFields{};
+        std::ranges::sort(inserted);
+        std::vector<std::uint32_t> streamed;
+        for (const auto bucket : changed) {
+            if (std::ranges::binary_search(inserted, bucket)) {
+                writeBucket(bucket);
+                ++counts.directBuckets;
+            } else {
+                streamed.push_back(bucket);
+            }
+        }
+        changed = std::move(streamed);
+        if (assign) {
+            {
+                std::lock_guard ringLock(rings->mutex);
+                if (!rings->free.empty()) {
+                    ring = std::move(rings->free.back());
+                    rings->free.pop_back();
+                } else {
+                    ring = std::make_shared<Graphics::Buffer>(context, ringWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+                }
+            }
+            std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
+            ringBatch = batch;
+            recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
+            recorder.OweHostRead();
+            if (discardBatch != batch) {
+                recorder.OnDiscard([this] {
+                    std::lock_guard discardLock(mutex);
+                    republish = true;
+                });
+                discardBatch = batch;
+            }
+            const auto ringAddress = ring->DeviceAddress();
+            ringFields = {static_cast<std::uint32_t>(ringAddress), static_cast<std::uint32_t>(ringAddress >> 32u), ringCapacity};
+            streamRing = recorder.CompletedThrough() + 1u < batch;
+            if (!streamRing) writeHeader(Abi::HeaderRingLow, ringFields);
+            const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
+            writeHeader(Abi::HeaderFrameStamp, stamp);
+            recorder.Keep(table);
+            recorder.Keep(ring);
+            recorder.Keep(used);
+        }
+        const bool readback = used != nullptr && frame >= usedCopyFrame + UsedReadFrames;
+        if (passOpen && (clear || readback)) {
+            pendingClear = pendingClear || clear;
+            clear = false;
+        }
+        const bool copyUsed = readback && !passOpen;
+        if (changed.empty() && !clear && !copyUsed && !streamRing) return true;
+        published = true;
+        if (passOpen) {
+            ++counts.passBreaks;
+            const auto cause = !changed.empty() ? ((causes & causeBit(PassCause::SlotChange)) != 0u ? PassCause::SlotChange : (causes & causeBit(PassCause::Check)) != 0u ? PassCause::Check : (causes & causeBit(PassCause::Evict)) != 0u ? PassCause::Evict : PassCause::Miss) : streamRing ? PassCause::Batch : clear ? PassCause::Clear : PassCause::Readback;
+            ++counts.passBreakCauses[static_cast<std::size_t>(cause)];
+        }
+        VkCommandBuffer commands = recorder.Commands();
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (streamRing) {
+            context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), Abi::HeaderRingLow * sizeof(std::uint32_t), sizeof(ringFields), ringFields.data());
+            ++counts.streamedRings;
+        }
+        if (copyUsed) {
+            auto readbackBuffer = std::make_shared<Graphics::Buffer>(context, used->Size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            const VkBufferCopy region{0, 0, used->Size()};
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, used->Handle(), readbackBuffer->Handle(), 1, &region);
+            recorder.OnComplete([shared = rings, readbackBuffer, layout = keys.Layout()] { readUsed(shared, readbackBuffer, layout); });
+            recorder.OweHostRead();
+            usedCopyFrame = frame;
+        }
+        if (clear) {
+            context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);
+            ++counts.seenClears;
+        }
+        const auto words = keys.Words();
+        for (std::size_t first = 0; first < changed.size();) {
+            auto last = first;
+            while (last + 1u < changed.size() && changed[last + 1u] == changed[last] + 1u && (last + 2u - first) * Abi::BucketBytes <= UpdateBufferBytes) ++last;
+            const auto offset = static_cast<VkDeviceSize>(changed[first]) * Abi::BucketBytes;
+            context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, table->Handle(), offset, static_cast<VkDeviceSize>(last + 1u - first) * Abi::BucketBytes, words.data() + static_cast<std::size_t>(changed[first]) * Abi::BucketWords);
+            counts.bucketUpdates += last + 1u - first;
+            first = last + 1u;
+        }
+        recorder.Keep(table);
+        recorder.Keep(ring);
+        recorder.Keep(used);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        return true;
+    }
     if (!assign && !rebuilt && changed.empty() && !clear) return true;
     published = true;
-    if (recorder.RenderPassOpen()) ++counts.passBreaks;
+    if (recorder.RenderPassOpen()) {
+        ++counts.passBreaks;
+        const auto cause = rebuilt ? PassCause::Rebuild : !inserted.empty() ? PassCause::Insert : !changed.empty() ? ((causes & causeBit(PassCause::SlotChange)) != 0u ? PassCause::SlotChange : (causes & causeBit(PassCause::Check)) != 0u ? PassCause::Check : (causes & causeBit(PassCause::Evict)) != 0u ? PassCause::Evict : PassCause::Miss) : clear ? PassCause::Clear : PassCause::Batch;
+        ++counts.passBreakCauses[static_cast<std::size_t>(cause)];
+    }
     VkCommandBuffer commands = recorder.Commands();
     if (discardBatch != batch) {
         recorder.OnDiscard([this] {
@@ -689,7 +1396,6 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         discardBatch = batch;
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-    const auto frame = directory.Now();
     if (assign && !rebuilt && used != nullptr && frame >= usedCopyFrame + UsedReadFrames) {
         auto readback = std::make_shared<Graphics::Buffer>(context, used->Size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const VkBufferCopy region{0, 0, used->Size()};
@@ -704,20 +1410,27 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     }
     const auto words = keys.Words();
     const auto bytes = words.size() * sizeof(std::uint32_t);
-    if (grown) {
+    if (grown || (mapped && rebuilt)) {
         if (table != nullptr) recorder.Keep(table);
-        table = std::make_shared<Graphics::Buffer>(context, bytes, DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        table = tableBuffer(bytes);
         tableBuckets = keys.Buckets();
+    }
+    if (grown) {
         if (used != nullptr) recorder.Keep(used);
         used = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(keys.Buckets()) * sizeof(std::uint32_t), DeviceUsage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     }
     if (rebuilt) {
         context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, used->Handle(), 0, VK_WHOLE_SIZE, 0u);
-        auto staging = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(staging->Bytes().data(), words.data(), bytes);
-        const VkBufferCopy region{0, 0, bytes};
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
-        recorder.Keep(std::move(staging));
+        if (mapped) {
+            std::memcpy(table->Bytes().data(), words.data(), bytes);
+        } else {
+            auto staging = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(staging->Bytes().data(), words.data(), bytes);
+            const VkBufferCopy region{0, 0, bytes};
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
+            recorder.Keep(std::move(staging));
+        }
+        tableLayout = keys.Layout();
         ++counts.uploads;
     } else {
         for (std::size_t first = 0; first < changed.size();) {
@@ -729,7 +1442,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
             first = last + 1u;
         }
     }
-    if (assign || grown) {
+    if (assign || grown || (mapped && rebuilt)) {
         if (assign) {
             {
                 std::lock_guard ringLock(rings->mutex);
@@ -763,7 +1476,12 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         fields[Abi::HeaderUsedLow] = static_cast<std::uint32_t>(usedAddress);
         fields[Abi::HeaderUsedHigh] = static_cast<std::uint32_t>(usedAddress >> 32u);
         fields[Abi::HeaderFrameStamp] = Abi::FrameStamp(frame);
-        context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), 0, sizeof(fields), fields.data());
+        if (mapped && !headerReady) {
+            writeHeader(0u, fields);
+            headerReady = true;
+        } else {
+            context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), 0, sizeof(fields), fields.data());
+        }
     }
     recorder.Keep(table);
     recorder.Keep(ring);
@@ -809,6 +1527,7 @@ Counts DeviceTable::Totals() const {
     counts.readLists = readLists.load(std::memory_order_relaxed);
     counts.plans = plans.load(std::memory_order_relaxed);
     counts.primerWords = SharedPrimer().End();
+    counts.forming = FormCounts();
     counts.live = directory.Live();
     counts.dead = directory.Dead();
     counts.pending = directory.Pending();
@@ -836,9 +1555,15 @@ std::string CensusLine(std::uint64_t frame) {
     char text[1536];
     std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu refreshed in place, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu without a record, %llu full, %llu evicted (unused %llu, pressure %llu), %llu dead in place (%llu revived, %llu compactions), %llu rechecked after record changes, used stamps read %llu (%llu readbacks, %llu stale), %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped; %llu bound by then, %llu after record changes, %llu new or evicted), %llu ring drains, %llu primed of %llu T#s (%llu skipped above half the cap), %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
         static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.refreshes, last.refreshes), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.unheld, last.unheld), delta(now.full, last.full), delta(now.evictedUnused + now.evictedPressure, last.evictedUnused + last.evictedPressure), delta(now.evictedUnused, last.evictedUnused), delta(now.evictedPressure, last.evictedPressure), static_cast<unsigned long long>(now.dead), delta(now.revived, last.revived), delta(now.compactions, last.compactions), delta(now.rechecked, last.rechecked), delta(now.stampsRead, last.stampsRead), delta(now.usedReads, last.usedReads), delta(now.staleReads, last.staleReads), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.missesLive, last.missesLive), delta(now.missesChanged, last.missesChanged), delta(now.missesOther, last.missesOther), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.primeSkips, last.primeSkips), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
+    std::string line = text;
+    const auto cause = [&](PassCause which) { return delta(now.passBreakCauses[static_cast<std::size_t>(which)], last.passBreakCauses[static_cast<std::size_t>(which)]); };
+    const auto skipped = [&](TableSkip which) { return delta(now.forming.skipped[static_cast<std::size_t>(which)], last.forming.skipped[static_cast<std::size_t>(which)]); };
+    std::snprintf(text, sizeof(text), "; keys in stream order %llu checked (%llu current, %llu sets current as a whole, %llu refreshed in place, %llu rebound to a new slot, %llu inserted, %llu unbound, %llu full, %llu record bytes refreshed), %llu key sets formed (%llu from the memo), tables read %llu (%llu keys), tables skipped: GPU-written %llu, too large %llu, shape %llu, unreadable %llu, table samplers %llu; %llu buckets written through the mapping, %llu miss ring switches in the stream (earlier batches in flight), %llu checks deferred while a pass is open; pass breaks by cause: insert %llu, batch %llu, rebuild %llu, slot change %llu, check %llu, evict %llu, miss %llu, seen clear %llu, readback %llu; misses after record changes %llu, after evictions %llu, new %llu",
+        delta(now.keysChecked, last.keysChecked), delta(now.keysCurrent, last.keysCurrent), delta(now.setsCurrent, last.setsCurrent), delta(now.keysRefreshed, last.keysRefreshed), delta(now.keysRebound, last.keysRebound), delta(now.keysInserted, last.keysInserted), delta(now.keysUnbound, last.keysUnbound), delta(now.keysFull, last.keysFull), delta(now.bytesRefreshed, last.bytesRefreshed), delta(now.forming.sets, last.forming.sets), delta(now.forming.memoHits, last.forming.memoHits), delta(now.forming.tables, last.forming.tables), delta(now.forming.keys, last.forming.keys), skipped(TableSkip::GpuWritten), skipped(TableSkip::TooLarge), skipped(TableSkip::Shape), skipped(TableSkip::Unreadable), skipped(TableSkip::TableSampler), delta(now.directBuckets, last.directBuckets), delta(now.streamedRings, last.streamedRings), delta(now.deferred, last.deferred), cause(PassCause::Insert), cause(PassCause::Batch), cause(PassCause::Rebuild), cause(PassCause::SlotChange), cause(PassCause::Check), cause(PassCause::Evict), cause(PassCause::Miss), cause(PassCause::Clear), cause(PassCause::Readback), delta(now.missesChanged, last.missesChanged), delta(now.missesEvicted, last.missesEvicted), delta(now.missesOther, last.missesOther));
+    line += text;
     last = now;
     lastFrame = frame;
-    return text;
+    return line;
 }
 
 void MaybeReport() {

@@ -548,6 +548,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         program.readList = learned.readList;
         program.vertexKey = learned.vertexKey;
         program.vertexAttributes = learned.vertexAttributes;
+        FormGpuKeys(program, userData[index]);
         if (plan.stages[index].source.decodesVertex) {
             const auto& vertex = vertices[index];
             for (auto& attribute : program.vertexAttributes) {
