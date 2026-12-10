@@ -675,6 +675,21 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 **C7b. Skip empty `tableReaper().Enqueue` in `bindTableImages`** (`DrawRecorder.cpp`).
 - Avoid enqueueing an empty `RetiredBatch` on every `bindTableImages` call when `records`, `owners`, `bounds`, and `tables` are all empty.
 
+**Cycle 7 outcome** (`49e0ed0ff7`, retimed 10 Dec at `r1750`, 5/5 runs passed on attempt 1/3, 0 crashes, 0 device losses).
+- First time all-on beat all-off: **p50 58.1 ms** vs **61.2 ms** all-off (p90 **66.9 ms** vs **66.2 ms**), `171/171/170` presents/10 s.
+- vs Cycle 6 (`rt-r1749-on-b`): write faults dropped **771.9 -> 348.7/frame (-54.8%)**, `resolve` **60.25 -> 54.66 ms (-5.59 ms)**, `record` **44.55 -> 43.58 ms**, `host copy` **48.30 -> 45.99 ms**, `p50` **59.1 -> 58.1 ms** (p90 **67.9 -> 66.9 ms**), private commit `16,614 MiB`, VRAM `8,504 MiB`.
+
+### Cycle 8 (selected by sampled record-thread hotspots in `rt-r1750-on-sample`)
+
+**C8a. Prefix-max binary search in `SurfaceTable::StaleOverlappingIn`** (`Images.hpp`/`Images.cpp`).
+- Track running `prefixMaxEnd` in `staleFlat` and `upper_bound` on `prefixMaxEnd > address` (`StaleOverlappingIn` was `1.1%` self of `rc record`).
+
+**C8b. Lazily-built flat prefix-max vector `flatByAddress` in `SurfaceTable::visitOverlapping`** (`Images.hpp`/`Images.cpp`).
+- Replace the `std::multimap::lower_bound(address - widest)` walk in `visitOverlapping` with a cached `flatByAddress` vector + `prefixMaxEnd` binary search (`Overlapping` was `1.0%` self of `rc record`).
+
+**C8c. Lazily-built flat prefix-max vector `flatSpans` in `MetadataClears::noteWriteLocked`** (`MetadataClears.hpp`/`MetadataClears.cpp`).
+- Replace the `std::map::lower_bound({from, 0u})` walk in `noteWriteLocked` with a cached `flatSpans` vector + `prefixMaxEnd` binary search (`noteWriteLocked` was `0.9%` self of `rc record`).
+
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
@@ -794,6 +809,9 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 7 retime, 007 beach (`r1750`, `49e0ed0ff7`, second runs) | all off (`rt-r1750-off-b`): p50 61.2 ms, p90 66.2 ms (161/161/161 frames/10 s), GPU busy 64.9 %, resolve 67.36 ms (35.2 us x 1,915), record 42.32 ms (22.1 us x 1,919), host copy 37.43 ms, write faults 357.0 (handler 24.78 ms), GPU-owned faults 31.86, peaks private 17,049 MiB, VRAM 7,813 MiB. All on (`rt-r1750-on-b` / `rt-r1750-on-sample`): p50 58.1 / 57.9 ms, p90 66.9 / 68.1 ms (171/171/170 / 169/169/171 frames/10 s), GPU busy 66.0 / 64.5 %, resolve 54.66 / 52.39 ms, record 43.58 / 43.87 ms, host copy 45.99 / 44.84 ms, write faults 348.7 / 329.1 (handler 26.04 / 22.66 ms), GPU-owned faults 3.69 / 3.76, peaks private 16,614 / 16,338 MiB, VRAM 8,504 / 8,539 MiB; lane replay 46.9 %, record replay 11.34 ms (13.7 us x 826), `record emit` 8.11 ms (13.5 us x 602) | `rt-r1750-off-b`, `rt-r1750-on-b`, `rt-r1750-on-sample`, 2026-12-10 |
+| Sampled Cycle 7 all-on beach (`rt-r1750-on-sample`, 145-185 s) | `rc record` 91.1 % `Runner::Step` (`draw` 49.1 %, `recordWithSlots` 33.4 %; top self: `bindGpuImage` 1.6 %, `recordWithSlots` 1.6 %, `ChangedSincePrecise` 1.6 %, `ChangeLog::Note` 1.4 %, `bindTableImages` 1.4 %, `ServeOwned` 1.1 %, `serveKnownBuffers` 1.1 %, `StaleOverlappingIn` 1.1 %, `GuestRangeSet::Insert` 1.1 %, `commit` 1.1 %, `Overlapping` 1.0 %, `RecordPlans::Runs::Note` 1.0 %, `MetadataClears::noteWriteLocked` 0.9 %) | `rt-r1750-on-sample`, 2026-12-10 |
 |---|---|---|
 | Cycle 6 retime, 007 beach (`r1749`, `e879a73362`, second runs) | all off (`rt-r1749-off-b`): p50 54.6 ms, p90 60.8 ms (180-181 frames/10 s), GPU busy 65.2 %, resolve 53.21 ms (31.5 us x 1,690), record 39.61 ms (23.5 us x 1,686), host copy 34.54 ms, peaks private 17,363 MiB, VRAM 7,826 MiB. All on (`rt-r1749-on-b` / `rt-r1749-on-sample`): p50 59.1 / 57.4 ms, p90 67.9 / 68.9 ms (168-169 / 99-172 frames/10 s), GPU busy 61.2 / 64.7 %, resolve 60.25 / 60.86 ms, record 44.55 / 44.14 ms, host copy 48.30 / 47.77 ms, write faults 771.9 (handler 24.63 ms), GPU-owned faults 3.88, peaks private 16,276 / 16,303 MiB, VRAM 8,417 / 8,470 MiB; decode 5.14 ms, read list 1.23 ms, replay 4.06 ms, record replay 9.33 ms (31.4 %, tape draws full 12.9 %, dispatches full 39.0 %, emitted 404.6/frame, `record emit` 6.31 ms); stream active on 2 regions (`0x3501800000` 32.0 KiB/frame, `0x3501a00000` 196.2 KiB/frame, 388 copies / 228.2 KiB in 0.0 us) | `rt-r1749-off-b`, `rt-r1749-on-b`, `rt-r1749-on-sample`, 2026-12-10 |
 |---|---|---|
