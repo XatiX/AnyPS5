@@ -24,6 +24,12 @@ the CPU writes (**stream memory**) reaches the GPU only as copies of the ranges 
 reference, never through page tracking or the mirror. GPU time and our work on the game's threads
 are two further tracks with their own budgets.
 
+**After cycle 1 (2026-12-10).** Cycle 1 built the replay core, stream memory and the work on the
+game's threads behind switches (6.0). With all of them on, the beach runs clean but slower: 63.7 ms
+a frame against 56.2 ms with all off. The replay core pays its costs and rarely hits (the lane
+replays 3.3 % of operations, the record tape fully hits 0.3 % of draws and 1.3 % of dispatches), and
+no stream region qualifies. Cycle 2 (6.1) makes the replay core hit.
+
 ## 0. How to use this file
 
 ### 0.1 Reading order and the work cycle
@@ -262,6 +268,11 @@ into per-frame rings, the bytes behind them, draw counts and the placement of tr
 - **Verification.** Every Nth frame (`APS5_RECODE_REPLAY_VERIFY=N`) the builders run the full
   resolve beside the replay and compare the results. A mismatch poisons the plan for 30 frames and
   is reported through `Downgrades`. Sync operations always take the full path.
+- **Measured in cycle 1 (beach, r1729).** The lane replayed 3.3 % of draws and dispatches. Of its
+  misses, 79 % had no plan because 74 % of stages got no read list (SRT walks with control flow
+  73 % of those stages, image tables 27 %), 16.5 % were indirect draws (refused as GPU-written) and
+  about 4 % changed a key word. So read lists follow branches with their conditions as key words
+  (C2a), draws read image tables on the GPU too (C2b), and indirect draws take plans (C2c).
 
 ### 4.3 Memory
 
@@ -285,6 +296,10 @@ form.
 - A region that breaks a condition goes back to tracked memory at once, and the report names it:
   a GPU write, or a shader read through an address the CPU did not resolve (the mirror would serve
   it stale, the W3 failure).
+- Cycle 1 at the beach: no region qualified. Shaders read every candidate through the mirror (V#
+  words embedded in the command-buffer ring), through tables or images, or through computed
+  addresses. The rings stay tracked memory (870 write faults a frame). Stream memory that also
+  serves mirror reads, or write watching in place of write faults, is a cycle 3 candidate (6.1).
 
 **Tracked memory.**
 - Everything else the CPU writes and the GPU reads: textures, static buffers, rare updates.
@@ -294,6 +309,10 @@ form.
   `Submit` again once the consume covers tracked memory only.
 - Operations do not consume. A plan lists the tracked regions it reads; the run prologue compares
   their generations once per run.
+- Two rules from the cycle 1 beach device loss (section 10). A busy page rearmed to clean and
+  read-only is compared with its stored hash after the protect, never through the epoch's cached
+  result, so a store between the consume's hash and the protect still reaches the mirror. A driver
+  store or device write that settles dirty pages uploads their CPU bytes outside the written range.
 
 **GPU-written memory.**
 - Stays in the mirror; lands on the CPU when the CPU reads it (a fault on a GPU-owned page) or
@@ -348,8 +367,13 @@ its run consume was built and reverted in r1717 and is not needed).
 - **GPU budget 14 ms a frame at the beach (now about 19).** Work by GPU time per program
   (`APS5_PROFILE_GPU`): the largest dispatches (`46bc8ad89620` 3.6-4.2 ms, `845afc0d3193` 1.7 ms,
   `898de76ccde7` 1.6 ms), copies caused by image hand-overs and write-backs, detiles (about 3 ms a
-  frame). Fused multiply-add on `46bc8ad89620` saves 0.5 ms but is opt-in until the 007 loader
-  crash (`RenderThread +0x17bd927`) is explained.
+  frame). Fused multiply-add on `46bc8ad89620` saves 0.5 ms but stays opt-in: a codegen change
+  makes the beach load's pipelines cold, and the 007 loading crash (`RenderThread +0x17bd927`)
+  follows our record thread parking on cold pipeline builds (section 10).
+- **Builds must not park the record thread for seconds at a load.** Recode draws use a heap set,
+  which upstream's pipeline-library fast link refuses, so every new draw pipeline is a full driver
+  compile. Candidates (cycle 3): pipeline libraries for heap-set draws, an unoptimized first build
+  swapped for the optimized one later, journal replay of the recode's pipelines at boot.
 
 ### 4.7 Completions and the latency chain
 
@@ -455,7 +479,7 @@ are revision 4.
 
 ## 6. Build steps
 
-### 6.0 Where the build stands (2026-12-09)
+### 6.0 Where the build stands (2026-12-10)
 
 Built on `recode/main` (history in `archive\notes\RECODE-done-steps.md` and `archive\notes\RECODE-rev3.md`
 section 6): front end with decode threads, snapshot rings and wait edges; memory core with
@@ -468,95 +492,100 @@ the full route by default, 007 has no fallbacks. Diagnostics: downgrade report, 
 `[recode-fatal]`, stage counters, per-thread samplers including one for a game thread by name
 (`APS5_SAMPLE_NAMED`), named core threads (`rc lane`, `rc builder`, `rc record`, ...).
 
+Cycle 1 (F0 to F9; change phase `0604594d68`, test fixes up to `45a4ace749`, libs `r1729`): stream
+memory with its census, structural key and runs, read lists, lane replay with moved targets,
+record replay with record plans, tape and emit, fast host writes and the interpolant cache, vector
+loads, blocking waits, the GPU image table and readback ahead. Each part has its own switch (rows
+in `docs\dev\ENVIRONMENT.md`, commits in the Cycle 1 log of `CLAUDE.md`), and all are off by default.
+
 Best frames (`notes\progress.json`): 007 beach 56.2 ms (r1719), Age of Mythology 16.7 ms (menu,
 r1363), LEGO 47.1 ms (r1181), Ghost of Yōtei 148.6 ms (r1145), FF Resonance crashes at scene entry.
 
-### 6.1 Cycle 1: the replay core
+### 6.1 Cycle 2: make the replay core hit
 
-Cycle 1 is built as one change (0.1, decision 21): parts F0 to F9 below, then test, fix, retime
-and replan. Each part has its own switch so that the fix phase can turn parts off one at a time;
-at test and retime all of them are on. "Expect" is what the retime is read against; nothing here
-is timed part by part.
+**Cycle 1 outcome** (parts F0 to F9, built 9-10 Dec, tested and retimed 10 Dec at libs `r1729`;
+the part texts are in `archive\notes\RECODE-rev4-cycle1.md` 6.1, the commits in the Cycle 1 log of
+`CLAUDE.md`). All on runs the 007 beach at 63.7 ms a frame against 56.2 ms all off (section 10).
+Every part runs clean after the busy-rearm fix (`45a4ace749`), but the replay core does not
+engage:
+- Lane replay covers 3.3 % of draws and dispatches, the record tape 0.3 % of draws and 1.3 % of
+  dispatches as full hits. 79 % of the lane's misses have no plan because 74 % of stages
+  get no read list (SRT walks with control flow 73 % of them, image tables 27 %); indirect draws
+  are refused outright (16.5 % of lane misses, "GPU-written").
+- So cycle 1's switches cost without paying: record 26.3 us an operation against 21.0 us all off,
+  resolve 62-66 ms against 55-60 ms a frame. In the sampled all-on run the GPU image table's
+  prepare and bind take 6.2 % of the record thread and the stream-memory checks about 3.3 %, with
+  no stream region in use.
+- Where the time goes with everything on (`rt1-on-sample`, section 10): the record thread is the
+  bottleneck (about 83 % busy; draws 51 %, dispatches 22 %; binding draws' image tables on the CPU
+  alone 13 %); the lane spends a third of its time on image tables (`PatchImageTables` 16 %,
+  `TableResolutions::Find` 17 %); the builders wait 72 % of the time; the game's render thread
+  spins on our fences.
+- Stream memory finds no eligible region at the beach: every candidate is refused because shaders
+  read it through the mirror (V# words embedded in the command-buffer ring), through tables or
+  images, or through computed addresses (4.3). Write faults stay at 870 a frame.
+- Working as designed: readback ahead (faults on GPU-owned pages 31 to 5.4 a frame), blocking
+  waits (encoder 85-88 % to 54-55 % of a core), fast host writes (97 % of host writes on the own
+  stack path), vector loads, the GPU image table for compute stages.
 
-**F0. Census counters** (built with the parts they serve, read at test).
-- Stream census per 2 MiB region: frames written of the last 8, GPU writes, shader reads through
-  resolved ranges against computed addresses (`[recode-stream-census]`). Shows which regions F1
-  treats as stream memory and why any was demoted, on 007 and on FF (the W3 failure).
-- Replay census: structural-key, run and plan hit rates per frame, misses by cause
-  (`[recode-replay]`).
-- Stage counters for every new stage in `[recode-stages]` (us an operation, ms a frame).
+Cycle 2 makes the replay core hit, built as one change like cycle 1. Every part keeps its switch;
+at test and retime all cycle 1 and cycle 2 switches are on.
 
-**F1. Stream memory** (4.3, decision 20). `APS5_RECODE_STREAM_MEMORY`.
-- Region classifier fed by the per-page write history `PageTable::noteWritten` keeps
-  (`HistoryFrames` = 8 when frame-paced); demotion on a GPU write or an unresolved read.
-- Stream regions unprotected and left out of every consume (`MemoryCore::ConsumeDirty`,
-  `ConsumeDirtyIn`, `RouteMemory::ConsumeNow` and `ConsumeIn`).
-- Record serves an operation's stream ranges from a copy (`copyKnownBuffer`, `serveKnownBuffers`,
-  `copiedInput`, `drawInput`) without page states or digests; F5 batches the copies per run.
-- Tracked memory consumed by the lane at the start of each submission, not in `Submit`
-  (decision 15).
-- Expect: record consume and known-buffer share from 24 % towards 3 %; submit 7 ms to under 2 ms;
-  write faults 796 to under 150 a frame; pictures of 007 and FF unchanged.
+**C2a. Guarded read lists** (4.2). Read lists for SRT walks with control flow, on with
+`APS5_RECODE_READ_LISTS`; `APS5_RECODE_GUARDED_READ_LISTS=0` restores the refusal.
+- Each block's condition becomes a guard output; the leaves a guard depends on are key words, so
+  a hit takes the same branches. Learning walks the blocks as the SRT tape does (a condition that
+  is not cleanly evaluable keeps both successors); only the active blocks' sources, images and
+  flat slots are read and patched, inactive outputs keep their learned zero.
+- Census: guarded lists, guard changes. Tests in `agc_unified_read_list`.
+- Expect: read-list ineligible stages 2,425 towards 650 a frame (image tables only); lane plan
+  hits up for the stages without image tables.
 
-**F2. Structural key and runs** (4.2). `APS5_RECODE_STRUCT_KEY`.
-- `DecodeState` computes the key and splits data words into the patch; `Operation` carries both;
-  runs are cut at sync points.
-- Expect: key and run hit rates near the r1653-sega census (98 % of operations, 372 runs a
-  frame); decode at or under 1.5 us an operation.
+**C2b. Image tables in draw stages** (4.5). The GPU image table for draw stages
+(`APS5_RECODE_GPU_IMAGE_TABLE_STAGES=all`, built in F8a, never run), and the table's churn:
+- A record change refreshes the entry in place (0 refreshes in place at the beach: every recheck
+  retires, 36 % of misses follow a record change).
+- Entries are evicted for age only under pressure (28,634 unused evictions in 155 frames with 11k
+  of 32k slots live; 64 % of misses are new or evicted keys).
+- Publication without breaking a render pass (421 pass breaks in 155 frames).
+- Expect: image-table ineligible stages towards 0; table misses 26 towards 3 a frame; no pass
+  breaks; the picture unchanged (a miss samples zero for one batch). Draws' CPU image tables leave
+  the record thread (13 % of it) and the lane (about a third of it) even before plans hit.
 
-**F3. Read lists** (4.2). `APS5_RECODE_READ_LISTS`.
-- When a capture is learned, compile each stage's reads into a read list (pointer word, offset,
-  width, address or key). On a later capture of the same structure, run the read list: key words
-  equal means a hit with new addresses (no template change, no program build); a key word changed
-  means a full capture.
-- Expect: builder time per operation 23 us towards 5; capture misses 1,050 towards 100 a frame;
-  lane waits at the pending limit towards 0.
+**C2c. Indirect draws in plans** (4.2, 4.5). Indirect draws and dispatches take lane plans: the
+argument address is a patch word, the arguments stay on the GPU (the draw or dispatch reads them
+from the mirror), and base vertex and instance reach the shader without a CPU read. Find first
+what the full path reads from the arguments on the CPU today (`LanePlans::Gate` refuses every
+indirect draw).
+- Expect: "GPU-written" lane misses (16.5 %) towards 0.
 
-**F4. Lane replay** (4.2). `APS5_RECODE_REPLAY`.
-- Plans keyed by structural key; a hit emits a replay item from the lane and skips builders and
-  commit; misses and verification frames (`APS5_RECODE_REPLAY_VERIFY`) take the builders. Words
-  the GPU wrote stay with the shader; operations whose key words the GPU wrote take the full path
-  until F8's GPU-side T# table.
-- Expect: lane 2.5 us a replayed operation, 6 ms a frame; plan hits at least 95 % of operations;
-  verification mismatches 0.
+**C2d. Record plans by run content** (4.4). Record plans are keyed by run ordinal; runs equal the
+run at the same ordinal of the frame before only 55 % of the time, any run of it 98.5 %. Key the
+record plan by the run's structural keys, so a run that moved still replays.
+- Expect: with C2a to C2c, tape full hits towards the lane hit rate; record towards 2 us an
+  operation plus 10 us a run.
 
-**F5. Record replay** (4.4). `APS5_RECODE_RECORD_REPLAY`.
-- Run prologue with the stream copy batch and the generation checks, per-operation patch and emit
-  of the learned command sequence, epilogue with merged write notes; per-operation fallback;
-  verification frames as in 4.2.
-- Expect: record 2 us an operation plus 10 us a run, 8 ms a frame. With F3 and F4 this is where
-  the frame moves: about 20 ms a frame, then set by the GPU and the game's own thread.
-
-**F6. Our work on the game's threads** (4.8).
-- Host writes (`GuestCopyOut` through `GuestArenaBeginHostWrite`, `MemoryCore::PrepareHostWrite`,
-  `GuestMemory::PrepareHostWrite`) without the memory core mutex, the `WindowsMappings` lock or a
-  `VirtualQuery` per call; a cache for `sceAgcCreateInterpolantMapping`.
-- Expect: our HLE on the render thread 12 ms towards 3 ms a frame
-  (`APS5_SAMPLE_NAMED_THREAD=RenderThread`).
-
-**F7. GPU at 14 ms a frame** (4.6).
-- The largest dispatches: `845afc0d3193` (vector loads, bounds checks hoisted, fewer selects and
-  conversions), `46bc8ad89620` (fused multiply-add, opt-in until the 007 loading crash is
-  explained in the fix phase), `898de76ccde7`; then the copies caused by hand-overs and
-  write-backs, then detiles.
-- Expect: GPU busy 19 towards 14 ms a frame.
-
-**F8. GPU results the game reads, and GPU-written tables** (4.3, 4.5).
-- The GPU-side T# table (`archive\notes\DESIGN-B-PORT.md`) for tables a dispatch writes, so
-  replay covers those operations.
-- Readback ahead keyed by the fence: pages the CPU read after a fence in recent frames land before
-  that fence is released; a census of the faults on GPU-owned pages (pages, threads, fences).
-- Expect: plan hits on dispatches from 75 % towards 95 %; GPU-owned faults towards 0 a frame.
-
-**F9. No idle spinning** (decision 23).
-- Encoder, builders and lanes block after a short spin.
-- Expect: idle threads' CPU near their work; no frame loss.
+**C2e. Cycle 1 costs that do not pay at the beach** (4.3, 4.5). From the sampled all-on run:
+- Stream memory with no region in use still checks every operation (`StreamMemory::PointedRegions`,
+  `guardStream`, `PageTable::StreamOrCandidateIn`: about 3.3 % of the record thread). Skip the
+  checks while no region is promoted or a candidate.
+- The GPU image table's per-operation work (`DeviceTable::Prepare` 4.6 % and `Directory::Bind`
+  1.6 % of the record thread, `Primer::Note` 1.4 % of the lane): find what each prepare repeats
+  for an unchanged table and do it once per batch or per change.
+- Expect: all on no slower than all off where plans miss (record 26.3 towards 21 us an operation
+  before C2a to C2d pay).
 
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
 staging-shadow and host-import fallbacks for known buffers (old C13 item 2); the 6-10 route unit
-tests that fail on purpose-built surfaces (old C13 item 3); GPU device faults (about 1 run in 10).
+tests that fail on purpose-built surfaces (old C13 item 3); GPU device faults (about 1 run in 10);
+the 007 fire plume and smoke missing at the beach (on and off alike). Candidates for cycle 3:
+write faults at the beach (870 a frame, handler 23.8 ms a frame on game threads, off the frame's
+path today) through write watching (`MEM_WRITE_WATCH`, `GetWriteWatch`, already in
+`WindowsMappings`) instead of page protection, or stream memory that also serves mirror reads;
+record parks on cold pipeline builds at loads (the 007 loading crash, 1 of the 2 all-on retime
+runs); fused multiply-add on by default.
 
 ### 6.2 After 007: the other titles (phase G)
 
@@ -592,7 +621,7 @@ draws, mesh strips with primitive restart, emulated barycentrics on the mesh pat
 
 | Phase | Covers | Targets (never a gate) |
 |---|---|---|
-| F | Cycle 1 (section 6.1) at the 007 beach | Lane 2.5 us a replayed operation and 6 ms a frame; record 2 us an operation plus 10 us a run, 8 ms a frame; builders misses only; GPU 14 ms a frame; our HLE on the render thread 3 ms a frame; fence waits under 5 ms a frame; 16.7 ms a frame |
+| F | Cycles 1 and 2 (section 6.1) at the 007 beach | Lane 2.5 us a replayed operation and 6 ms a frame; record 2 us an operation plus 10 us a run, 8 ms a frame; builders misses only; GPU 14 ms a frame; our HLE on the render thread 3 ms a frame; fence waits under 5 ms a frame; 16.7 ms a frame |
 | G | Section 6.2 | Each title at 16.7 ms or its own cap; footprint per decision 12 |
 | RT | Section 6.3 (`kind: after`) | None set |
 | U | Section 6.3b (`kind: after`) | None set |
@@ -606,15 +635,21 @@ work, `next` names what follows. Step names start with their id (`F1 ...`).
   about 8 ms, GPU 14 ms, our HLE on the game's thread about 3 ms; frame about 15-17 ms, set by the
   GPU. The replay costs per operation are estimates from `archive\notes\DESIGN-REPLAY.md` and
   `archive\notes\DESIGN-RECORD-TAPE.md` (lane 2-2.5 us, record 1-2 us plus run overhead), not measurements.
+  Cycle 1 could not measure them: its plans hit too rarely (6.1).
 - Risks:
-  - Plan hit rates below the census (images changing per frame keep plans partial: dispatches 75 %
-    full before the GPU-side T# table).
+  - Plan hit rates below the census. Measured in cycle 1: the lane replayed 3.3 % of operations
+    and the record tape fully hit 0.3 % of draws and 1.3 % of dispatches, against 98 % of
+    operations that repeat their structure. Cycle 2 closes the gaps found (control flow, image
+    tables, indirect draws, run order). Until plans hit, their costs are paid for nothing (all on
+    63.7 against 56.2 ms a frame).
   - Stream classification: a shader that reaches stream memory through an address the CPU did not
-    resolve. F0's census and the demotion rule cover it; FF is the known case to test.
+    resolve. F0's census and the demotion rule cover it; FF is the known case to test. At the 007
+    beach no region qualified at all (section 10).
   - Replay correctness: decisions learned once and replayed. The verification frames are the
     guard.
   - The GPU: 14 ms needs about 5 ms off today's 19, and the largest single saving found so far
-    (fused multiply-add) is blocked by a crash.
+    (fused multiply-add) waits until cold pipeline builds stop parking the record thread at loads
+    (the 007 loading crash, section 10).
   - Yōtei's operation count needs more than one lane and one record thread.
 - It cannot make a title faster than its own guest threads (007: 6.7 ms of game code on the render
   thread) or its own shader work.
@@ -660,6 +695,14 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 
 | Fact | Value | Source |
 |---|---|---|
+| Cycle 1 retime, 007 beach (r1729, second runs) | all off: p50 56.2 ms (175-178 frames per 10 s), GPU busy 62.9 % (nvidia-smi); all on: 63.7 ms (155-157), 66.2 %. All off against all on, a frame: resolve 55-60 against 62-66 ms (28.7-31.6 against 33.5-35.8 us an operation), record 40.2 against 50.4 ms (21.0 against 26.3 us), host copy 34.8 against 42.1 ms, write faults 754 against 870 (handler 18.0 against 23.8 ms), GPU-owned faults 31 against 5.4; encoder 85-88 against 54-55 % of a core, render thread 89-90 against 96-97 %; peaks private 17.4 against 17.6 GB, VRAM 7.2 against 7.8 GB. All on adds the structural-key decode stage, 5.2 ms (1.2 us x 4,234) | `rt1-off-b`, `rt1-on-b`, 2026-12-10 |
+| Cycle 1 replay census at the beach (all on, r1729) | lane replay 3.3 % of draws and dispatches (63 a frame, 12.5 us each in the stage counter); lane misses: no plan 79 %, GPU-written (indirect draws) 16.5 %, a read-list key word changed about 4 %; 2,425 of 3,280 stages a frame have no read list (since start: control flow 112,503, image tables 42,144); record tape full hits: draws 0.3 %, dispatches 1.3 % (tape misses "no lane plan" 98.4 % and 93 %); record replay 30 operations a frame at 17.8 us, emit 12 at 13.7 us | `rt1-on-b`, `c1-all-m` |
+| GPU image table at the beach (cycle 1, compute stages only) | 26.2 misses a frame (a miss samples zero for one batch): 36 % after a record change, 64 % new or evicted keys, 0 refreshed in place; per 10 s 28,634 evictions of unused entries and 421 render-pass breaks for publication; `DeviceTable::Prepare` 4.6 % and `Directory::Bind` 1.6 % of the record thread, `Primer::Note` 1.4 % of the lane | `rt1-on-b`, `rt1-on-sample` |
+| Stream memory at the beach (cycle 1) | 0 eligible regions: candidates refused for mirror reads (V# words embedded in the command-buffer ring), table or image reads and computed addresses; its checks (`StreamMemory::PointedRegions`, `guardStream`, `PageTable::StreamOrCandidateIn`) still take about 3.3 % of the record thread | `rt1-on-b`, `rt1-on-sample` |
+| Sampled all-on beach (r1729; p50 98.1 ms with the sampler) | record thread the bottleneck, about 83 % busy: draws 51 %, dispatches 22 %, CPU image tables of draws (`bindTableImages`) 13.3 %; lane: image tables about a third (`PatchImageTables` 16 %, `TableResolutions::Find` 17 %), the decode stage is packet decoding (`DecodeState` 0.8 %); builders idle 72 %; the game's render thread spins on the TSC while it waits for our fences | `rt1-on-sample` |
+| Beach device loss (cycle 1, r1728) | vector loads with stream memory and fast host writes lost the device 3 of 3 times, 190-310 s into the run. A V# embedded in the command-buffer ring was CpuClean while the mirror held an older lap of the ring: the busy-page rearm checked for a racing store with the epoch's cached hash result, so a store between the consume's hash and the protect was dropped, and vector loads turned the stale V# into a runaway loop. Fixed `45a4ace749` (r1729): that set and all on ran 475 s clean, 33,947 racing stores caught. Driver stores and device writes that settled dirty pages without upload were fixed with it; latent at the beach (0 such pages) | `c1-vsf-a` to `-d`, `c1-all-m` |
+| 007 loading crash | RenderThread `+0x17bd927` / `+0x17bdb56`: the game waits at most 2 s for the fence of a GPU-written virtual-texture feedback list, then reads it anyway; when our record thread is parked on cold pipeline builds at the beach load (35-40 s in `c1-watch-a`), the list is a new allocation whose copy we have not recorded, and the game walks old memory. 3 of 6 beach loads with cold pipelines in the cycle 1 test phase and 1 of 2 all-on retime runs; about 1 in 10 warm | disassembly, `c1-watch-a`, `c1-watch-b`, 2026-12-10 |
+| Cold pipelines per switch set | a new codegen switch combination compiles about 160 compute pipelines cold (the 6-7 MB modules about 50 s each); recode draws use a heap set, which upstream's pipeline-library fast link refuses, so every new draw pipeline is a full driver compile; the warm compiles persist in the driver's own cache, not in the app's pipeline file | `c1-all-i`, `c1-watch-a` |
 | 007 beach frame, revision 3 | 57 ms (174-175 frames per 10 s), GPU 33.7 % busy, about 1,900 operations (1,330 draws, 570 dispatches), 43 submissions | r1719-render, 2026-12-09 |
 | 007 render thread at the beach | 89-91 % CPU. Per frame: fence waits 37.7 ms (mid-frame 19.4, frame pacing 18.3), game code 6.7 ms, our HLE 12 ms (`GuestCopyOut` 4.3, `sceAgcCreateInterpolantMapping` 2.9, write faults 1.5, other 3.5) | r1719-render, named sampler, 2,562 samples over 41 s |
 | `GuestCopyOut` on the render thread | memory core mutex wait (`MemoryCoreHold`) 26 %, `WindowsMappings` lock in `BeginHostWrite` 30 %, `VirtualQuery` on every call 18 %, the rest small | r1719-render, same samples |
