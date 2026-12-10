@@ -963,6 +963,8 @@ void testOrderedCheck(const Fixture& served) {
     for (auto& [words, record] : records.records) ++records.generations[record.get()];
     const auto calls = records.calls;
     Expect(directory.Check(2u, binder) == 0u && records.calls == calls, "ordered: the frame check rebound keys bound in stream order");
+    static_cast<void>(directory.Check(2u, binder, true));
+    Expect(records.calls > calls, "ordered: overflow check did not rebind stale ordered keys");
 }
 
 void testBindBenchmark(const Fixture& served) {

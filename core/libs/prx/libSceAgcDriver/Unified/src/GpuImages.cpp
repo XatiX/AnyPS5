@@ -1130,10 +1130,10 @@ std::size_t Directory::retireStale(const std::vector<Key>& stale, std::uint64_t 
     return dropped;
 }
 
-std::size_t Directory::Check(std::uint64_t serial, const Binder& binder) {
+std::size_t Directory::Check(std::uint64_t serial, const Binder& binder, bool includeOrdered) {
     std::vector<Key> stale;
     for (auto& [key, entry] : entries) {
-        if (entry.ordered) continue;
+        if (entry.ordered && !includeOrdered) continue;
         if (checkEntry(key, entry, serial, binder, false, PassCause::Check) == Recheck::Failed) stale.push_back(key);
     }
     return retireStale(stale, serial, binder);
@@ -1298,10 +1298,12 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
         static_cast<void>(directory.Prime(SharedPrimer(), PrimeBudget));
         if (!changed.empty() || changedOverflowed) directory.NoteRecordChanges();
         pendingCheck = pendingCheck || frame != checkedStamp || changedOverflowed;
+        pendingOverflow = pendingOverflow || changedOverflowed;
         if (pendingCheck && !held) {
             pendingCheck = false;
+            const bool overflow = std::exchange(pendingOverflow, false);
             checkedStamp = frame;
-            static_cast<void>(directory.Check(open, binder));
+            static_cast<void>(directory.Check(open, binder, overflow));
             if (!changed.empty()) static_cast<void>(directory.CheckChanged(changed, open, binder));
         } else if (!changed.empty()) {
             static_cast<void>(directory.CheckChanged(changed, open, binder));
@@ -1356,11 +1358,12 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     const auto frame = directory.Now();
     if (mapped && !rebuilt) {
         bool streamRing = false;
+        const bool inFlight = recorder.CompletedThrough() + 1u < batch;
         std::array<std::uint32_t, 3> ringFields{};
         std::ranges::sort(inserted);
         std::vector<std::uint32_t> streamed;
         for (const auto bucket : changed) {
-            if (std::ranges::binary_search(inserted, bucket)) {
+            if (!inFlight && std::ranges::binary_search(inserted, bucket)) {
                 writeBucket(bucket);
                 ++counts.directBuckets;
             } else {
@@ -1391,7 +1394,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
             }
             const auto ringAddress = ring->DeviceAddress();
             ringFields = {static_cast<std::uint32_t>(ringAddress), static_cast<std::uint32_t>(ringAddress >> 32u), ringCapacity};
-            streamRing = recorder.CompletedThrough() + 1u < batch;
+            streamRing = inFlight;
             if (!streamRing) writeHeader(Abi::HeaderRingLow, ringFields);
             const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
             writeHeader(Abi::HeaderFrameStamp, stamp);

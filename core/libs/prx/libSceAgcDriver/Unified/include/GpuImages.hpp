@@ -236,7 +236,7 @@ public:
     std::size_t BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events);
     [[nodiscard]] bool SetCurrent(const KeySet& set, std::uint64_t events);
     std::size_t Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
-    std::size_t Check(std::uint64_t serial, const Binder& binder = {});
+    std::size_t Check(std::uint64_t serial, const Binder& binder = {}, bool includeOrdered = false);
     std::size_t CheckChanged(std::span<const void* const> sources, std::uint64_t serial, const Binder& binder);
     std::size_t Release(std::uint64_t completedThrough);
     void NoteMisses(std::span<const Graphics::DeviceImageMiss> misses);
@@ -394,6 +394,7 @@ private:
     bool headerReady = false;
     bool pendingClear = false;
     bool pendingCheck = false;
+    bool pendingOverflow = false;
     std::vector<std::uint32_t> pendingUsed;
     std::uint64_t pendingUsedLayout = 0;
     bool pendingUsedReady = false;

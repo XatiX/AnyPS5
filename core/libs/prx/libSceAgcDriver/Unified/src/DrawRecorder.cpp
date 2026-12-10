@@ -10862,6 +10862,11 @@ private:
                     out.source = record.get();
                     out.address = record->key.address;
                     out.bytes = record->key.bytes;
+                } else if (Images::DepthRecordsOn()) {
+                    const auto depthGeneration = Images::Depths().Generation();
+                    out.current = [depthGeneration, heap = Resolve::HeapDevice()] {
+                        return Images::Depths().Generation() == depthGeneration && Resolve::HeapDevice() == heap;
+                    };
                 }
             } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
                 refusal = "image";
