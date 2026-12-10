@@ -354,18 +354,21 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
             value.slot = result.slot;
             value.samplerSlot = result.samplerSlot;
         }
-        const auto insertion = keys.Insert(key, value);
+        auto insertion = keys.Insert(key, value);
+        if (insertion == Graphics::DeviceImageKeys::Insertion::Full && purge() != 0u) insertion = keys.Insert(key, value);
         if (insertion == Graphics::DeviceImageKeys::Insertion::Full) {
             ++counts.full;
             clearSeen = true;
             continue;
         }
-        if (insertion == Graphics::DeviceImageKeys::Insertion::Updated) ++counts.updates;
+        if (dead.erase(key) != 0u) ++counts.revived;
+        else if (insertion == Graphics::DeviceImageKeys::Insertion::Updated) ++counts.updates;
         else ++counts.inserts;
         if (const auto previous = retired.find(key); previous != retired.end()) {
             ++counts.reinserts;
             retired.erase(previous);
         }
+        indexSource(key, result.source);
         entries[key] = {std::move(result), requests, now};
         ++bound;
     }
@@ -373,33 +376,68 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
     return bound;
 }
 
+void Directory::indexSource(const Key& key, const void* source) {
+    if (source != nullptr) bySource[source].push_back(key);
+}
+
+void Directory::unindexSource(const Key& key, const void* source) {
+    if (source == nullptr) return;
+    const auto found = bySource.find(source);
+    if (found == bySource.end()) return;
+    auto& bound = found->second;
+    bound.erase(std::remove(bound.begin(), bound.end(), key), bound.end());
+    if (bound.empty()) bySource.erase(found);
+}
+
+std::size_t Directory::retireKeys(std::span<const Key> dropped, std::uint64_t serial) {
+    Graphics::DeviceImageValue gone;
+    gone.samplerSlot = DeadSamplerSlot;
+    std::size_t count = 0;
+    for (const auto& key : dropped) {
+        auto found = entries.find(key);
+        if (found == entries.end()) continue;
+        static_cast<void>(keys.Insert(key, gone));
+        dead.insert(key);
+        unindexSource(key, found->second.bound.source);
+        held.push_back({serial, std::move(found->second.bound)});
+        entries.erase(found);
+        ++count;
+    }
+    if (count != 0u) clearSeen = true;
+    return count;
+}
+
 std::size_t Directory::retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial) {
     std::vector<Key> dropped;
     for (const auto& [key, entry] : entries) {
         if (drop(key)) dropped.push_back(key);
     }
-    if (dropped.empty()) return 0u;
-    std::unordered_set<Key, KeyHash> gone(dropped.begin(), dropped.end());
-    static_cast<void>(keys.Retain([&](const Key& key) { return !gone.contains(key); }));
-    for (const auto& key : dropped) {
-        auto found = entries.find(key);
-        held.push_back({serial, std::move(found->second.bound)});
-        entries.erase(found);
-    }
-    clearSeen = true;
-    return dropped.size();
+    return retireKeys(dropped, serial);
 }
 
 std::size_t Directory::Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial) {
     std::vector<Key> dropped;
-    const auto count = retire([&](const Key& key) {
-        if (!drop(key)) return false;
-        dropped.push_back(key);
-        return true;
-    }, serial);
+    for (const auto& [key, entry] : entries) {
+        if (drop(key)) dropped.push_back(key);
+    }
+    const auto count = retireKeys(dropped, serial);
     for (const auto& key : dropped) ++retired[key];
     counts.retires += count;
     return count;
+}
+
+std::size_t Directory::purge() {
+    if (dead.empty()) return 0u;
+    const auto dropped = keys.Retain([&](const Key& key) { return !dead.contains(key); });
+    dead.clear();
+    compactedFrame = now;
+    ++counts.compactions;
+    return dropped;
+}
+
+std::size_t Directory::Compact() {
+    if (dead.empty() || now < compactedFrame + UnusedFrames || dead.size() * 4u < keys.Entries()) return 0u;
+    return purge();
 }
 
 std::size_t Directory::evictOldest(std::size_t target) {
@@ -441,45 +479,76 @@ std::size_t Directory::NoteUsed(std::span<const std::uint32_t> used, std::uint64
     return read;
 }
 
-std::size_t Directory::Check(std::uint64_t serial, const Binder& binder) {
-    std::vector<Key> stale;
-    for (auto& [key, entry] : entries) {
-        if (!entry.bound.current || entry.bound.current()) continue;
-        if (!binder) {
-            stale.push_back(key);
-            continue;
-        }
-        Bound fresh;
-        std::string refusal;
-        if (!binder(entry.requests, fresh, refusal)) {
-            stale.push_back(key);
-            continue;
-        }
-        if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
-            if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
-            entry.bound = std::move(fresh);
-            ++counts.refreshes;
-            continue;
-        }
+bool Directory::checkEntry(const Key& key, Entry& entry, std::uint64_t serial, const Binder& binder) {
+    if (!entry.bound.current || entry.bound.current()) return true;
+    if (!binder) return false;
+    Bound fresh;
+    std::string refusal;
+    if (!binder(entry.requests, fresh, refusal)) {
+        if (now >= entry.lastUsed + RecentFrames) return false;
+        auto creating = entry.requests;
+        creating.creates = true;
+        if (!binder(creating, fresh, refusal)) return false;
+        ++counts.recreated;
+    }
+    const auto oldSource = entry.bound.source;
+    if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
+        if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
+        entry.bound = std::move(fresh);
+        ++counts.refreshes;
+    } else {
         Graphics::DeviceImageValue value;
         value.slot = fresh.slot;
         value.mode = entry.requests.mode;
         value.samplerSlot = fresh.samplerSlot;
-        if (keys.Insert(key, value) == Graphics::DeviceImageKeys::Insertion::Full) {
-            stale.push_back(key);
-            continue;
-        }
+        if (keys.Insert(key, value) == Graphics::DeviceImageKeys::Insertion::Full) return false;
         held.push_back({serial, std::move(entry.bound)});
         entry.bound = std::move(fresh);
         ++counts.updates;
     }
+    if (entry.bound.source != oldSource) {
+        unindexSource(key, oldSource);
+        indexSource(key, entry.bound.source);
+    }
+    return true;
+}
+
+std::size_t Directory::retireStale(const std::vector<Key>& stale, std::uint64_t serial, const Binder& binder) {
     if (stale.empty()) return 0u;
-    std::unordered_set<Key, KeyHash> drop(stale.begin(), stale.end());
-    const auto dropped = Retire([&](const Key& key) { return drop.contains(key); }, serial);
+    const auto dropped = retireKeys(stale, serial);
+    for (const auto& key : stale) ++retired[key];
+    counts.retires += dropped;
     if (!binder) {
         for (const auto& key : stale) Want(key);
     }
     return dropped;
+}
+
+std::size_t Directory::Check(std::uint64_t serial, const Binder& binder) {
+    std::vector<Key> stale;
+    for (auto& [key, entry] : entries) {
+        if (!checkEntry(key, entry, serial, binder)) stale.push_back(key);
+    }
+    return retireStale(stale, serial, binder);
+}
+
+std::size_t Directory::CheckChanged(std::span<const void* const> sources, std::uint64_t serial, const Binder& binder) {
+    std::vector<const void*> changed(sources.begin(), sources.end());
+    std::ranges::sort(changed);
+    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+    std::vector<Key> candidates;
+    for (const auto* source : changed) {
+        const auto found = bySource.find(source);
+        if (found != bySource.end()) candidates.insert(candidates.end(), found->second.begin(), found->second.end());
+    }
+    std::vector<Key> stale;
+    for (const auto& key : candidates) {
+        const auto found = entries.find(key);
+        if (found == entries.end()) continue;
+        ++counts.rechecked;
+        if (!checkEntry(key, found->second, serial, binder)) stale.push_back(key);
+    }
+    return retireStale(stale, serial, binder);
 }
 
 std::size_t Directory::Release(std::uint64_t completedThrough) {
@@ -542,7 +611,7 @@ void DeviceTable::NoteEligible(bool readList, bool plan) {
     if (plan) plans.fetch_add(1u, std::memory_order_relaxed);
 }
 
-bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, PrepareNotes& notes, std::string& reason) {
+bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason) {
     std::unique_lock lock(mutex);
     try {
         const auto open = recorder.OpenSerial();
@@ -568,11 +637,14 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             directory.NoteMisses(misses);
         }
         static_cast<void>(directory.Prime(SharedPrimer(), PrimeBudget));
-        if (frame != checkedStamp) {
+        if (frame != checkedStamp || changedOverflowed) {
             checkedStamp = frame;
             static_cast<void>(directory.Check(open, binder));
+        } else if (!changed.empty()) {
+            static_cast<void>(directory.CheckChanged(changed, open, binder));
         }
         static_cast<void>(directory.Evict());
+        static_cast<void>(directory.Compact());
         const auto before = directory.Totals();
         static_cast<void>(directory.Bind(binder, BindBudget));
         const auto& after = directory.Totals();
@@ -741,6 +813,7 @@ Counts DeviceTable::Totals() const {
     counts.plans = plans.load(std::memory_order_relaxed);
     counts.primerWords = SharedPrimer().End();
     counts.live = directory.Live();
+    counts.dead = directory.Dead();
     counts.pending = directory.Pending();
     return counts;
 }
@@ -764,8 +837,8 @@ std::string CensusLine(std::uint64_t frame) {
     const auto frames = frame > lastFrame ? frame - lastFrame : 1u;
     const auto delta = [](std::uint64_t value, std::uint64_t before) { return static_cast<unsigned long long>(value >= before ? value - before : value); };
     char text[1536];
-    std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu refreshed in place, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu without a record, %llu full, %llu evicted (unused %llu, pressure %llu), used stamps read %llu (%llu readbacks, %llu stale), %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped), %llu ring drains, %llu primed of %llu T#s (%llu skipped above half the cap), %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
-        static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.refreshes, last.refreshes), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.unheld, last.unheld), delta(now.full, last.full), delta(now.evictedUnused + now.evictedPressure, last.evictedUnused + last.evictedPressure), delta(now.evictedUnused, last.evictedUnused), delta(now.evictedPressure, last.evictedPressure), delta(now.stampsRead, last.stampsRead), delta(now.usedReads, last.usedReads), delta(now.staleReads, last.staleReads), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.primeSkips, last.primeSkips), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
+    std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu refreshed in place, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu without a record, %llu full, %llu evicted (unused %llu, pressure %llu), %llu dead in place (%llu revived, %llu compactions), %llu rechecked after record changes (%llu with a new record), used stamps read %llu (%llu readbacks, %llu stale), %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped), %llu ring drains, %llu primed of %llu T#s (%llu skipped above half the cap), %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
+        static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.refreshes, last.refreshes), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.unheld, last.unheld), delta(now.full, last.full), delta(now.evictedUnused + now.evictedPressure, last.evictedUnused + last.evictedPressure), delta(now.evictedUnused, last.evictedUnused), delta(now.evictedPressure, last.evictedPressure), static_cast<unsigned long long>(now.dead), delta(now.revived, last.revived), delta(now.compactions, last.compactions), delta(now.rechecked, last.rechecked), delta(now.recreated, last.recreated), delta(now.stampsRead, last.stampsRead), delta(now.usedReads, last.usedReads), delta(now.staleReads, last.staleReads), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.primeSkips, last.primeSkips), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
     last = now;
     lastFrame = frame;
     return text;

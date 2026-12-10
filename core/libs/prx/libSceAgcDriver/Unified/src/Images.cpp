@@ -783,6 +783,24 @@ std::string SurfaceTable::changeOf(const Surface& surface) const {
     return "unchanged";
 }
 
+namespace {
+
+constexpr std::size_t ChangedSurfaceBound = 65536u;
+
+struct ChangedSurfaceLog {
+    std::atomic<bool> on{false};
+    std::mutex mutex;
+    std::vector<const void*> surfaces;
+    bool overflowed = false;
+};
+
+ChangedSurfaceLog& changedSurfaceLog() {
+    static ChangedSurfaceLog log;
+    return log;
+}
+
+}
+
 std::uint64_t NextGeneration() {
     static std::atomic<std::uint64_t> next{1};
     return next.fetch_add(1, std::memory_order_relaxed);
@@ -790,6 +808,29 @@ std::uint64_t NextGeneration() {
 
 void RaiseGeneration(Surface& surface) {
     surface.generation = NextGeneration();
+    auto& log = changedSurfaceLog();
+    if (!log.on.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(log.mutex);
+    if (log.surfaces.size() >= ChangedSurfaceBound) {
+        log.surfaces.clear();
+        log.overflowed = true;
+    }
+    log.surfaces.push_back(&surface);
+}
+
+void LogChangedSurfaces(bool on) {
+    auto& log = changedSurfaceLog();
+    std::lock_guard lock(log.mutex);
+    log.on.store(on, std::memory_order_relaxed);
+    log.surfaces.clear();
+    log.overflowed = false;
+}
+
+std::vector<const void*> TakeChangedSurfaces(bool& overflowed) {
+    auto& log = changedSurfaceLog();
+    std::lock_guard lock(log.mutex);
+    overflowed = std::exchange(log.overflowed, false);
+    return std::exchange(log.surfaces, {});
 }
 
 Occupancy::Occupancy() : bits(new std::atomic<std::uint64_t>[Words]()) {}

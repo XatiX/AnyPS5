@@ -42,6 +42,8 @@ inline constexpr std::size_t PrimeBudget = 1024u;
 inline constexpr std::uint32_t RefusedFault = 1u;
 inline constexpr std::uint64_t UnusedFrames = 64u;
 inline constexpr std::uint64_t UsedReadFrames = 8u;
+inline constexpr std::uint64_t RecentFrames = 2u * UsedReadFrames;
+inline constexpr std::uint32_t DeadSamplerSlot = 0xffffffffu;
 
 struct Settings {
     bool enabled = false;
@@ -73,6 +75,7 @@ struct Bound {
     std::shared_ptr<const void> owner;
     std::shared_ptr<const void> samplerOwner;
     std::function<bool()> current;
+    const void* source = nullptr;
 };
 
 struct Counts {
@@ -91,6 +94,10 @@ struct Counts {
     std::uint64_t stampsRead = 0;
     std::uint64_t usedReads = 0;
     std::uint64_t staleReads = 0;
+    std::uint64_t revived = 0;
+    std::uint64_t compactions = 0;
+    std::uint64_t rechecked = 0;
+    std::uint64_t recreated = 0;
     std::uint64_t misses = 0;
     std::uint64_t dropped = 0;
     std::uint64_t drains = 0;
@@ -106,6 +113,7 @@ struct Counts {
     std::uint64_t readLists = 0;
     std::uint64_t plans = 0;
     std::uint64_t live = 0;
+    std::uint64_t dead = 0;
     std::uint64_t pending = 0;
 };
 
@@ -141,17 +149,20 @@ public:
     void Want(const Key& key, bool missed = false);
     void Register(std::span<const Use> uses);
     [[nodiscard]] std::size_t Wanted() const { return wanted.size(); }
-    [[nodiscard]] bool Present(const Key& key) const { return keys.Find(key).has_value(); }
-    [[nodiscard]] std::optional<Graphics::DeviceImageValue> Find(const Key& key) const { return keys.Find(key); }
+    [[nodiscard]] bool Present(const Key& key) const { return entries.contains(key); }
+    [[nodiscard]] std::optional<Graphics::DeviceImageValue> Find(const Key& key) const { return entries.contains(key) ? keys.Find(key) : std::nullopt; }
     [[nodiscard]] std::optional<std::uint64_t> LastUsed(const Key& key) const;
     std::size_t Prime(const Primer& primer, std::size_t budget);
     std::size_t Bind(const Binder& binder, std::size_t budget);
     std::size_t Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
     std::size_t Check(std::uint64_t serial, const Binder& binder = {});
+    std::size_t CheckChanged(std::span<const void* const> sources, std::uint64_t serial, const Binder& binder);
     std::size_t Release(std::uint64_t completedThrough);
     void NoteMisses(std::span<const Graphics::DeviceImageMiss> misses);
     std::size_t NoteUsed(std::span<const std::uint32_t> used, std::uint64_t layout);
     std::size_t Evict();
+    std::size_t Compact();
+    [[nodiscard]] std::size_t Dead() const { return dead.size(); }
     [[nodiscard]] Graphics::DeviceImageKeys& Keys() { return keys; }
     [[nodiscard]] const Graphics::DeviceImageKeys& Keys() const { return keys; }
     [[nodiscard]] std::size_t Capacity() const { return keys.MaxEntries(); }
@@ -181,10 +192,18 @@ private:
     };
 
     std::size_t retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
+    std::size_t retireKeys(std::span<const Key> dropped, std::uint64_t serial);
+    std::size_t retireStale(const std::vector<Key>& stale, std::uint64_t serial, const Binder& binder);
+    bool checkEntry(const Key& key, Entry& entry, std::uint64_t serial, const Binder& binder);
+    void indexSource(const Key& key, const void* source);
+    void unindexSource(const Key& key, const void* source);
     std::size_t evictOldest(std::size_t target);
+    std::size_t purge();
 
     Graphics::DeviceImageKeys keys;
     std::unordered_map<Key, Entry, KeyHash> entries;
+    std::unordered_set<Key, KeyHash> dead;
+    std::unordered_map<const void*, std::vector<Key>> bySource;
     std::unordered_map<Key, std::uint32_t, KeyHash> retired;
     std::deque<Held> held;
     std::deque<Key> wanted;
@@ -196,6 +215,7 @@ private:
     std::uint64_t openSerial = 0;
     std::uint64_t primeFrame = ~std::uint64_t{0};
     std::size_t primedThisFrame = 0;
+    std::uint64_t compactedFrame = 0;
     bool clearSeen = false;
     Counts counts;
 };
@@ -217,7 +237,7 @@ public:
     [[nodiscard]] std::uint64_t HeaderBuffer() const;
     [[nodiscard]] std::uint64_t HeaderBytes() const;
     void Register(std::span<const Use> uses);
-    [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, PrepareNotes& notes, std::string& reason);
+    [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason);
     void Served();
     void NoteEligible(bool readList, bool plan);
     [[nodiscard]] Counts Totals() const;

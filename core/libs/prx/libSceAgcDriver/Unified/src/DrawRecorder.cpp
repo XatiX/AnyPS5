@@ -10774,6 +10774,7 @@ private:
                         const auto surface = held.lock();
                         return surface != nullptr && Images::Current(*surface, generation) && Resolve::HeapDevice() == heap;
                     };
+                    out.source = record.get();
                 }
             } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
                 refusal = "image";
@@ -10794,7 +10795,9 @@ private:
         if (planned.tape) flushRunNotes(RecordPlans::Flush::Images);
         GpuImages::PrepareNotes notes;
         const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal); };
-        if (!table->Prepare(*context.recorder, binder, notes, reason)) return false;
+        bool overflowed = false;
+        const auto changed = Images::TakeChangedSurfaces(overflowed);
+        if (!table->Prepare(*context.recorder, binder, changed, overflowed, notes, reason)) return false;
         table->Served();
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
         if (notes.unbound != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageUnbound, 0u, "a missed T# stays a miss until it binds");
