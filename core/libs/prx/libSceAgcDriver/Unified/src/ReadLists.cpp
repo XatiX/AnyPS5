@@ -7,6 +7,8 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,8 +49,10 @@ public:
 
     bool Run() {
         if (graph.userWords > MaxUserWords) return refuse("user data past 64 words");
-        for (const auto& output : graph.outputs) {
+        for (std::uint32_t position = 0; position < graph.outputs.size(); ++position) {
+            const auto& output = graph.outputs[position];
             if (output.node >= graph.nodes.size()) return refuse("output outside the graph");
+            if (output.role == Role::Guard) continue;
             const auto& node = graph.nodes[output.node];
             if (!isLeaf(node.op)) {
                 generic(output.node, 0);
@@ -56,8 +60,13 @@ public:
             }
             const auto leaf = leafFor(output.node, 0);
             if (leaf == NoLeaf) return false;
-            outputUse(leaf, output);
+            outputUse(leaf, output, position);
         }
+        guardWalk = true;
+        for (const auto& output : graph.outputs) {
+            if (output.role == Role::Guard) generic(output.node, 0);
+        }
+        guardWalk = false;
         return refusal == nullptr;
     }
 
@@ -71,6 +80,8 @@ public:
     std::vector<Patch> patches;
 
 private:
+    bool guardWalk = false;
+
     bool refuse(const char* why) {
         if (refusal == nullptr) refusal = why;
         return false;
@@ -100,7 +111,7 @@ private:
         use.mask |= mask;
     }
 
-    void outputUse(std::uint16_t leaf, const GraphOutput& output) {
+    void outputUse(std::uint16_t leaf, const GraphOutput& output, std::uint32_t position) {
         auto& use = uses[leaf];
         use.used = true;
         switch (output.role) {
@@ -121,10 +132,11 @@ private:
                     use.key = true;
                 }
                 break;
-            case Role::Sampler: use.key = true; break;
+            case Role::Sampler:
+            case Role::Guard: use.key = true; break;
             case Role::Flat: break;
         }
-        if (output.role != Role::Image && output.role != Role::Sampler) patches.push_back({output.role, output.index, output.dword, leaf});
+        if (output.role != Role::Image && output.role != Role::Sampler && output.role != Role::Guard) patches.push_back({output.role, output.index, output.dword, leaf, position});
     }
 
     void generic(std::uint32_t index, std::uint32_t depth) {
@@ -141,7 +153,9 @@ private:
         genericSeen[index] = 1u;
         const auto& node = graph.nodes[index];
         switch (node.op) {
-            case NodeOp::Fail: refuse("a failing tape node"); return;
+            case NodeOp::Fail:
+                if (!guardWalk) refuse("a failing tape node");
+                return;
             case NodeOp::Const: return;
             case NodeOp::UserData: {
                 const auto leaf = userLeaf(node.immediate);
@@ -151,7 +165,10 @@ private:
             case NodeOp::Read:
             case NodeOp::ReadConstBuffer: {
                 read(index, depth + 1u);
-                if (leafOfNode[index] != NoLeaf) uses[leafOfNode[index]].key = true;
+                if (leafOfNode[index] != NoLeaf) {
+                    uses[leafOfNode[index]].used = true;
+                    uses[leafOfNode[index]].key = true;
+                }
                 return;
             }
             default:
@@ -244,9 +261,19 @@ std::uint64_t mixHash(std::uint64_t hash, std::uint64_t value) {
     return hash;
 }
 
+float float32(std::uint64_t bits) {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(bits));
+}
+
+std::uint64_t float32Bits(float value) {
+    return std::bit_cast<std::uint32_t>(value);
+}
+
 class Evaluator {
 public:
-    Evaluator(const ReadGraph& graph, std::span<const std::uint32_t> userData) : graph(graph), userData(userData), values(graph.nodes.size(), 0u), states(graph.nodes.size(), 0u) {}
+    using ReadHook = bool (*)(void* context, std::uint32_t node, std::uint64_t& value);
+
+    Evaluator(const ReadGraph& graph, std::span<const std::uint32_t> userData, ReadHook hook = nullptr, void* context = nullptr) : graph(graph), userData(userData), hook(hook), context(context), values(graph.nodes.size(), 0u), states(graph.nodes.size(), 0u) {}
 
     void Set(std::uint32_t index, std::uint64_t value) {
         values[index] = value;
@@ -261,7 +288,7 @@ public:
         }
         if (states[index] == 2u) return false;
         std::uint64_t value = 0;
-        if (!compute(graph.nodes[index], value, depth)) {
+        if (!compute(index, graph.nodes[index], value, depth)) {
             states[index] = 2u;
             return false;
         }
@@ -271,7 +298,7 @@ public:
     }
 
 private:
-    bool compute(const GraphNode& node, std::uint64_t& result, std::uint32_t depth) {
+    bool compute(std::uint32_t at, const GraphNode& node, std::uint64_t& result, std::uint32_t depth) {
         switch (node.op) {
             case NodeOp::Const: result = node.immediate; return true;
             case NodeOp::UserData:
@@ -279,9 +306,51 @@ private:
                 result = userData[static_cast<std::size_t>(node.immediate)];
                 return true;
             case NodeOp::Read:
-            case NodeOp::ReadConstBuffer:
+            case NodeOp::ReadConstBuffer: return hook != nullptr && hook(context, at, result);
             case NodeOp::Fail:
             case NodeOp::Opaque: return false;
+            case NodeOp::LogicalAnd:
+            case NodeOp::LogicalOr: {
+                if (node.argumentCount < 2u) return false;
+                const bool decisive = node.op == NodeOp::LogicalOr;
+                std::uint64_t first = 0;
+                std::uint64_t second = 0;
+                const bool firstEvaluated = Value(node.arguments[0], first, depth + 1u);
+                if (firstEvaluated && (first != 0u) == decisive) {
+                    result = decisive ? 1u : 0u;
+                    return true;
+                }
+                const bool secondEvaluated = Value(node.arguments[1], second, depth + 1u);
+                if (secondEvaluated && (second != 0u) == decisive) {
+                    result = decisive ? 1u : 0u;
+                    return true;
+                }
+                if (!firstEvaluated || !secondEvaluated) return false;
+                result = decisive ? 0u : 1u;
+                return true;
+            }
+            case NodeOp::ULess32:
+            case NodeOp::UGreater32: {
+                if (node.argumentCount < 2u) return false;
+                const bool greater = node.op == NodeOp::UGreater32;
+                std::uint64_t first = 0;
+                std::uint64_t second = 0;
+                const bool firstEvaluated = Value(node.arguments[0], first, depth + 1u);
+                if (firstEvaluated && static_cast<std::uint32_t>(first) == (greater ? 0u : 0xffffffffu)) {
+                    result = 0u;
+                    return true;
+                }
+                const bool secondEvaluated = Value(node.arguments[1], second, depth + 1u);
+                if (secondEvaluated && static_cast<std::uint32_t>(second) == (greater ? 0xffffffffu : 0u)) {
+                    result = 0u;
+                    return true;
+                }
+                if (!firstEvaluated || !secondEvaluated) return false;
+                const auto lhs = static_cast<std::uint32_t>(greater ? second : first);
+                const auto rhs = static_cast<std::uint32_t>(greater ? first : second);
+                result = lhs < rhs ? 1u : 0u;
+                return true;
+            }
             default: break;
         }
         std::array<std::uint64_t, 5> operand{};
@@ -291,6 +360,59 @@ private:
         const auto a = operand[0];
         const auto b = operand[1];
         const auto c = operand[2];
+        const auto d = operand[3];
+        switch (node.op) {
+            case NodeOp::ConvertF32U32: result = float32Bits(static_cast<float>(static_cast<std::uint32_t>(a))); return true;
+            case NodeOp::ConvertU32F32: {
+                const auto value = float32(a);
+                if (!std::isfinite(value) || value < 0.0f || static_cast<double>(value) > 4294967295.0) return false;
+                result = static_cast<std::uint32_t>(value);
+                return true;
+            }
+            case NodeOp::FMul32: result = float32Bits(float32(a) * float32(b)); return true;
+            case NodeOp::FTrunc32: result = float32Bits(std::trunc(float32(a))); return true;
+            case NodeOp::FIsNan32: result = std::isnan(float32(a)) ? 1u : 0u; return true;
+            case NodeOp::FOrdLessEqual32: result = float32(a) <= float32(b) ? 1u : 0u; return true;
+            case NodeOp::FOrdGreaterEqual32: result = float32(a) >= float32(b) ? 1u : 0u; return true;
+            case NodeOp::FUnordLessEqual32: result = !(float32(a) > float32(b)) ? 1u : 0u; return true;
+            case NodeOp::FUnordGreaterEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
+            case NodeOp::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
+            case NodeOp::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
+            case NodeOp::Sar32: result = static_cast<std::uint32_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) >> (b & 31u)); return true;
+            case NodeOp::Sar64: result = static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(a) >> (b & 63u)); return true;
+            case NodeOp::SExtract: {
+                const auto offset = static_cast<std::uint32_t>(b);
+                const auto width = static_cast<std::uint32_t>(c);
+                if (offset > 32u || width > 32u - offset) return false;
+                if (width == 0u) {
+                    result = 0;
+                    return true;
+                }
+                const auto mask = width == 32u ? 0xffffffffu : (std::uint32_t{1} << width) - 1u;
+                auto bits = (static_cast<std::uint32_t>(a) >> offset) & mask;
+                if (width < 32u && (bits & (std::uint32_t{1} << (width - 1u))) != 0u) bits |= ~mask;
+                result = bits;
+                return true;
+            }
+            case NodeOp::Insert: {
+                const auto offset = static_cast<std::uint32_t>(c);
+                const auto width = static_cast<std::uint32_t>(d);
+                if (offset > 32u || width > 32u - offset) return false;
+                if (width == 0u) {
+                    result = static_cast<std::uint32_t>(a);
+                    return true;
+                }
+                const auto mask = width == 32u ? 0xffffffffu : ((std::uint32_t{1} << width) - 1u) << offset;
+                result = (static_cast<std::uint32_t>(a) & ~mask) | ((static_cast<std::uint32_t>(b) << offset) & mask);
+                return true;
+            }
+            case NodeOp::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
+            case NodeOp::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
+            case NodeOp::SLess32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; return true;
+            case NodeOp::LogicalXor: result = (a != 0u) != (b != 0u) ? 1u : 0u; return true;
+            case NodeOp::LogicalNot: result = a == 0u ? 1u : 0u; return true;
+            default: break;
+        }
         switch (node.op) {
             case NodeOp::And32: result = static_cast<std::uint32_t>(a & b); return true;
             case NodeOp::And64: result = a & b; return true;
@@ -329,6 +451,8 @@ private:
 
     const ReadGraph& graph;
     std::span<const std::uint32_t> userData;
+    ReadHook hook = nullptr;
+    void* context = nullptr;
     std::vector<std::uint64_t> values;
     std::vector<std::uint8_t> states;
 };
@@ -398,6 +522,30 @@ NodeOp opOf(ShaderRecompiler::Detail::SrtTape::Op op) {
         case Op::ConstructU64: return NodeOp::ConstructU64;
         case Op::BitFieldUExtract: return NodeOp::UExtract;
         case Op::Select: return NodeOp::Select;
+        case Op::ConvertF32U32: return NodeOp::ConvertF32U32;
+        case Op::ConvertU32F32: return NodeOp::ConvertU32F32;
+        case Op::FPMul32: return NodeOp::FMul32;
+        case Op::FPTrunc32: return NodeOp::FTrunc32;
+        case Op::FPIsNan32: return NodeOp::FIsNan32;
+        case Op::FPOrdLessThanEqual32: return NodeOp::FOrdLessEqual32;
+        case Op::FPOrdGreaterThanEqual32: return NodeOp::FOrdGreaterEqual32;
+        case Op::FPUnordLessThanEqual32: return NodeOp::FUnordLessEqual32;
+        case Op::FPUnordGreaterThanEqual32: return NodeOp::FUnordGreaterEqual32;
+        case Op::SMin32: return NodeOp::SMin32;
+        case Op::UMin32: return NodeOp::UMin32;
+        case Op::ShiftRightArithmetic32: return NodeOp::Sar32;
+        case Op::ShiftRightArithmetic64: return NodeOp::Sar64;
+        case Op::BitFieldSExtract: return NodeOp::SExtract;
+        case Op::BitFieldInsert: return NodeOp::Insert;
+        case Op::IEqual32: return NodeOp::IEqual32;
+        case Op::INotEqual32: return NodeOp::INotEqual32;
+        case Op::SLessThan32: return NodeOp::SLess32;
+        case Op::ULessThan32: return NodeOp::ULess32;
+        case Op::UGreaterThan32: return NodeOp::UGreater32;
+        case Op::LogicalAnd: return NodeOp::LogicalAnd;
+        case Op::LogicalOr: return NodeOp::LogicalOr;
+        case Op::LogicalXor: return NodeOp::LogicalXor;
+        case Op::LogicalNot: return NodeOp::LogicalNot;
         default: return NodeOp::Opaque;
     }
 }
@@ -477,6 +625,217 @@ ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t lea
     return ReadStatus::Ok;
 }
 
+bool guardedReadLists() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_GUARDED_READ_LISTS");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+bool outputZero(const ShaderRecompiler::ResourceSnapshot& snapshot, const GraphOutput& output) {
+    const auto zero = [&](const std::vector<ShaderRecompiler::DescriptorValue>& values) { return output.index < values.size() && output.dword < values[output.index].dwords.size() && values[output.index].dwords[output.dword] == 0u; };
+    switch (output.role) {
+        case Role::Buffer: return zero(snapshot.buffers);
+        case Role::KnownBuffer:
+        case Role::KnownPointer: return zero(snapshot.knownBuffers);
+        case Role::Image: return zero(snapshot.images);
+        case Role::Sampler: return zero(snapshot.samplers);
+        case Role::Flat: return output.index < snapshot.flattenedSrt.size() && snapshot.flattenedSrt[output.index] == 0u;
+        case Role::Guard: return true;
+    }
+    return true;
+}
+
+enum class Learned : std::uint8_t { Unknown, Busy, Done, Null, Failed };
+
+class Learner {
+public:
+    Learner(const Shape& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, ReadList& list)
+        : evaluator(shape.graph, userData, &Learner::hook, this), states(shape.reads.size(), Learned::Unknown), reasons(shape.reads.size(), nullptr), entries(shape.reads.size()), shape(shape), graph(shape.graph), memory(memory), list(list) {}
+
+    Learned Learn(std::size_t index) {
+        if (states[index] == Learned::Busy) {
+            reasons[index] = "a read that depends on itself";
+            return Learned::Failed;
+        }
+        if (states[index] != Learned::Unknown) return states[index];
+        states[index] = Learned::Busy;
+        const char* reason = nullptr;
+        const auto state = learn(index, reason);
+        states[index] = state;
+        reasons[index] = reason;
+        return state;
+    }
+
+    Evaluator evaluator;
+    std::vector<Learned> states;
+    std::vector<const char*> reasons;
+    std::vector<ListRead> entries;
+    std::uint32_t nullRoots = 0;
+
+private:
+    static bool hook(void* context, std::uint32_t node, std::uint64_t& value) {
+        auto& self = *static_cast<Learner*>(context);
+        if (node >= self.shape.leafOfNode.size()) return false;
+        const auto leaf = self.shape.leafOfNode[node];
+        if (leaf == NoLeaf || leaf < self.graph.userWords) return false;
+        return self.leafValue(leaf, node, value);
+    }
+
+    bool leafValue(std::uint16_t leaf, std::uint32_t node, std::uint64_t& value) {
+        if (leaf == NoLeaf) return evaluator.Value(node, value);
+        if (leaf >= graph.userWords) {
+            const auto state = Learn(leaf - graph.userWords);
+            if (state != Learned::Done && state != Learned::Null) return false;
+        }
+        value = list.learned[leaf];
+        return true;
+    }
+
+    Learned learn(std::size_t index, const char*& reason) {
+        const auto& read = shape.reads[index];
+        const auto& node = graph.nodes[read.node];
+        auto& entry = entries[index];
+        entry.lo = read.lo;
+        entry.hi = read.hi;
+        entry.loAdds = read.loAdds;
+        entry.loAdd = read.loAdd;
+        entry.loMask = read.loMask;
+        entry.hiMask = read.hiMask;
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+        if (!leafValue(read.lo, read.loNode, lo) || !leafValue(read.hi, read.hiNode, hi)) {
+            reason = "an address part the list cannot evaluate";
+            return Learned::Failed;
+        }
+        if (read.lo == NoLeaf) entry.loConst = lo;
+        if (read.hi == NoLeaf) entry.hiConst = hi;
+        if (read.loAdds) {
+            const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) + read.loAdd;
+            if (sum > 0xffffffffull) {
+                reason = "a based read past 4 GiB";
+                return Learned::Failed;
+            }
+            lo = sum;
+        }
+        lo = static_cast<std::uint32_t>(lo) & read.loMask;
+        if (read.hi != NoLeaf) hi &= read.hiMask;
+        const auto base = ((hi << 32u) | static_cast<std::uint32_t>(lo)) & AddressMask;
+        std::uint64_t offsetValue = 0;
+        if (!evaluator.Value(node.arguments[2], offsetValue)) {
+            reason = "a read offset the list cannot evaluate";
+            return Learned::Failed;
+        }
+        std::uint64_t address = 0;
+        std::uint32_t value = 0;
+        bool performs = true;
+        if (read.buffer) {
+            std::uint64_t records = 0;
+            if (!evaluator.Value(node.arguments[3], records)) {
+                reason = "a buffer size the list cannot evaluate";
+                return Learned::Failed;
+            }
+            const auto byteOffset = node.immediate + static_cast<std::uint32_t>(offsetValue);
+            const auto aligned = byteOffset & ~std::uint64_t{3};
+            const auto stride = (static_cast<std::uint32_t>(hi) >> 16u) & 0x3fffu;
+            const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
+            entry.offset = static_cast<std::int64_t>(byteOffset);
+            if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
+                entry.mode = ReadMode::BufferOutside;
+                performs = false;
+            } else {
+                entry.mode = ReadMode::BufferWord;
+                address = ((base & ~std::uint64_t{3}) + byteOffset) & ~std::uint64_t{3};
+            }
+        } else {
+            entry.mode = ReadMode::Word;
+            const auto immediate = static_cast<std::int64_t>(node.immediate);
+            entry.offset = (immediate & ~std::int64_t{3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(offsetValue) & ~3u);
+            if (!signedAddress(base & ~std::uint64_t{3}, entry.offset, address)) {
+                reason = "a read address out of range";
+                return Learned::Failed;
+            }
+        }
+        entry.learnedAddress = address;
+        if (performs) {
+            if (base == 0u) {
+                reason = "a read from a null root";
+                if (node.loaded) return Learned::Failed;
+                ++nullRoots;
+                list.learned[graph.userWords + index] = 0u;
+                return Learned::Null;
+            }
+            if (!learnedWord(memory, address, value)) {
+                reason = "a read the capture did not make";
+                return Learned::Failed;
+            }
+        }
+        list.learned[graph.userWords + index] = value;
+        return Learned::Done;
+    }
+
+    const Shape& shape;
+    const ReadGraph& graph;
+    std::span<const ShaderRecompiler::MemoryRegion> memory;
+    ReadList& list;
+};
+
+const char* walkBlocks(const ReadGraph& graph, Learner& learner, std::vector<std::uint8_t>& active, std::vector<std::uint8_t>& visited) {
+    if (graph.flatGates > active.size() || graph.imageGates > graph.flatGates || graph.imageGates + graph.imageSources.size() > graph.flatGates || graph.requiredBlocks.size() > graph.imageGates) return "control flow out of step";
+    for (const auto& block : graph.blocks) {
+        for (const auto gate : block.gates) {
+            if (gate >= active.size()) return "control flow out of step";
+            active[gate] = 0u;
+        }
+    }
+    std::vector<std::uint32_t> pending{0u};
+    while (!pending.empty()) {
+        const auto index = pending.back();
+        pending.pop_back();
+        if (index >= visited.size()) return "a successor outside the blocks";
+        if (visited[index] != 0u) continue;
+        visited[index] = 1u;
+        const auto& block = graph.blocks[index];
+        for (const auto gate : block.gates) active[gate] = 1u;
+        std::uint64_t condition = 0;
+        const auto nullRootsBefore = learner.nullRoots;
+        bool clean = block.condition != NoNode && learner.evaluator.Value(block.condition, condition);
+        if (learner.nullRoots != nullRootsBefore) clean = false;
+        if (clean) {
+            if (block.successors.size() < 2u) return "a guard without two successors";
+            pending.push_back(block.successors[static_cast<std::uint32_t>(condition) != 0u ? 0u : 1u]);
+        } else {
+            pending.insert(pending.end(), block.successors.begin(), block.successors.end());
+        }
+    }
+    bool guarded = false;
+    for (std::size_t source = 0; source < graph.requiredBlocks.size(); ++source) {
+        const auto& blocks = graph.requiredBlocks[source];
+        if (blocks.empty()) continue;
+        guarded = true;
+        for (const auto block : blocks) {
+            if (block >= visited.size()) return "a source guard outside the blocks";
+            if (visited[block] == 0u) active[source] = 0u;
+        }
+    }
+    if (guarded) {
+        for (std::size_t image = 0; image < graph.imageSources.size(); ++image) {
+            const auto source = graph.imageSources[image];
+            if (source >= graph.imageGates) return "an image source outside the sources";
+            if (source < graph.requiredBlocks.size() && !graph.requiredBlocks[source].empty() && active[source] == 0u) active[graph.imageGates + image] = 0u;
+        }
+    }
+    if (AllBranches()) {
+        for (const auto& block : graph.blocks) {
+            for (const auto gate : block.gates) {
+                if (gate < graph.flatGates) active[gate] = 1u;
+            }
+        }
+    }
+    return nullptr;
+}
+
 }
 
 Mode CurrentMode() {
@@ -490,6 +849,21 @@ Mode CurrentMode() {
         return Mode::On;
     }();
     return mode;
+}
+
+namespace {
+
+std::atomic<bool> allBranches{false};
+
+}
+
+void SetAllBranches(bool enabled) {
+    allBranches.store(enabled, std::memory_order_relaxed);
+}
+
+bool AllBranches() {
+    static const bool forced = std::getenv("APS5_RECODE_SRT_ALL_BRANCHES") != nullptr;
+    return forced || allBranches.load(std::memory_order_relaxed);
 }
 
 std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
@@ -522,6 +896,28 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
         }
         if (leaf < shape->graph.userWords && shape->kinds[leaf] != LeafKind::Pass) shape->userChecks.push_back(static_cast<std::uint16_t>(leaf));
     }
+    const auto& nodes = shape->graph.nodes;
+    std::vector<std::uint32_t> pending;
+    for (const auto& output : shape->graph.outputs) {
+        if (output.role == Role::Guard) pending.push_back(output.node);
+    }
+    if (!pending.empty()) {
+        shape->guardLeaves.assign(leaves, 0u);
+        std::vector<std::uint8_t> seen(nodes.size(), 0u);
+        while (!pending.empty()) {
+            const auto index = pending.back();
+            pending.pop_back();
+            if (index >= nodes.size() || seen[index] != 0u) continue;
+            seen[index] = 1u;
+            const auto& node = nodes[index];
+            if (node.op == NodeOp::UserData) {
+                if (node.immediate < shape->graph.userWords) shape->guardLeaves[static_cast<std::size_t>(node.immediate)] = 1u;
+                continue;
+            }
+            if (isRead(node.op) && shape->leafOfNode[index] != NoLeaf) shape->guardLeaves[shape->leafOfNode[index]] = 1u;
+            for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) pending.push_back(node.arguments[argument]);
+        }
+    }
     return shape;
 }
 
@@ -542,92 +938,54 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
     list->learned.assign(graph.userWords + shape->reads.size(), 0u);
     std::copy_n(userData.begin(), graph.userWords, list->learned.begin());
     list->reads.reserve(shape->reads.size());
-    Evaluator evaluator(graph, userData);
-    const auto sourceValue = [&](std::uint16_t leaf, std::uint32_t node, std::uint64_t& value) {
-        if (leaf != NoLeaf) {
-            value = list->learned[leaf];
-            return true;
+    Learner learner(*shape, userData, memory, *list);
+    const bool guarded = !graph.blocks.empty();
+    std::vector<std::uint8_t> active(graph.gates, 1u);
+    std::vector<std::uint8_t> visited(graph.blocks.size(), 0u);
+    if (guarded) {
+        if (const auto* why = walkBlocks(graph, learner, active, visited); why != nullptr) {
+            refusal = why;
+            return nullptr;
         }
-        return evaluator.Value(node, value);
-    };
+    }
+    const auto open = [&](std::uint32_t gate) { return gate >= active.size() || active[gate] != 0u; };
+    const auto outputActive = [&](const GraphOutput& output) { return output.role != Role::Guard && open(output.gate) && open(output.alsoGate); };
+    std::vector<std::uint8_t> needed(shape->reads.size(), guarded ? 0u : 1u);
+    if (guarded) {
+        std::vector<std::uint8_t> seen(graph.nodes.size(), 0u);
+        std::vector<std::uint32_t> pending;
+        for (const auto& output : graph.outputs) {
+            if (outputActive(output)) pending.push_back(output.node);
+        }
+        while (!pending.empty()) {
+            const auto index = pending.back();
+            pending.pop_back();
+            if (index >= graph.nodes.size() || seen[index] != 0u) continue;
+            seen[index] = 1u;
+            const auto& node = graph.nodes[index];
+            if (isRead(node.op) && shape->leafOfNode[index] != NoLeaf && shape->leafOfNode[index] >= graph.userWords) needed[shape->leafOfNode[index] - graph.userWords] = 1u;
+            for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) pending.push_back(node.arguments[argument]);
+        }
+    }
     for (std::size_t index = 0; index < shape->reads.size(); ++index) {
-        const auto& read = shape->reads[index];
-        const auto& node = graph.nodes[read.node];
-        ListRead entry;
-        entry.lo = read.lo;
-        entry.hi = read.hi;
-        entry.loAdds = read.loAdds;
-        entry.loAdd = read.loAdd;
-        entry.loMask = read.loMask;
-        entry.hiMask = read.hiMask;
-        std::uint64_t lo = 0;
-        std::uint64_t hi = 0;
-        if (!sourceValue(read.lo, read.loNode, lo) || !sourceValue(read.hi, read.hiNode, hi)) {
-            refusal = "an address part the list cannot evaluate";
-            return nullptr;
-        }
-        if (read.lo == NoLeaf) entry.loConst = lo;
-        if (read.hi == NoLeaf) entry.hiConst = hi;
-        if (read.loAdds) {
-            const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo)) + read.loAdd;
-            if (sum > 0xffffffffull) {
-                refusal = "a based read past 4 GiB";
+        if (needed[index] != 0u) {
+            if (learner.Learn(index) != Learned::Done) {
+                refusal = learner.reasons[index] != nullptr ? learner.reasons[index] : "a read the list cannot learn";
                 return nullptr;
             }
-            lo = sum;
-        }
-        lo = static_cast<std::uint32_t>(lo) & read.loMask;
-        if (read.hi != NoLeaf) hi &= read.hiMask;
-        const auto base = ((hi << 32u) | static_cast<std::uint32_t>(lo)) & AddressMask;
-        std::uint64_t offsetValue = 0;
-        if (!evaluator.Value(node.arguments[2], offsetValue)) {
-            refusal = "a read offset the list cannot evaluate";
-            return nullptr;
-        }
-        std::uint64_t address = 0;
-        std::uint32_t value = 0;
-        bool performs = true;
-        if (read.buffer) {
-            std::uint64_t records = 0;
-            if (!evaluator.Value(node.arguments[3], records)) {
-                refusal = "a buffer size the list cannot evaluate";
-                return nullptr;
-            }
-            const auto byteOffset = node.immediate + static_cast<std::uint32_t>(offsetValue);
-            const auto aligned = byteOffset & ~std::uint64_t{3};
-            const auto stride = (static_cast<std::uint32_t>(hi) >> 16u) & 0x3fffu;
-            const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
-            entry.offset = static_cast<std::int64_t>(byteOffset);
-            if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
-                entry.mode = ReadMode::BufferOutside;
-                performs = false;
-            } else {
-                entry.mode = ReadMode::BufferWord;
-                address = ((base & ~std::uint64_t{3}) + byteOffset) & ~std::uint64_t{3};
-            }
+            list->reads.push_back(learner.entries[index]);
+        } else if (learner.states[index] == Learned::Done) {
+            list->reads.push_back(learner.entries[index]);
         } else {
-            entry.mode = ReadMode::Word;
-            const auto immediate = static_cast<std::int64_t>(node.immediate);
-            entry.offset = (immediate & ~std::int64_t{3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(offsetValue) & ~3u);
-            if (!signedAddress(base & ~std::uint64_t{3}, entry.offset, address)) {
-                refusal = "a read address out of range";
-                return nullptr;
-            }
+            ListRead skipped;
+            skipped.mode = ReadMode::Skipped;
+            list->learned[graph.userWords + index] = 0u;
+            list->reads.push_back(skipped);
         }
-        if (performs) {
-            if (base == 0u) {
-                refusal = "a read from a null root";
-                return nullptr;
-            }
-            if (!learnedWord(memory, address, value)) {
-                refusal = "a read the capture did not make";
-                return nullptr;
-            }
-        }
-        entry.learnedAddress = address;
-        list->learned[graph.userWords + index] = value;
-        evaluator.Set(read.node, value);
-        list->reads.push_back(entry);
+    }
+    list->patches.reserve(shape->patches.size());
+    for (const auto& patch : shape->patches) {
+        if (patch.output < graph.outputs.size() && outputActive(graph.outputs[patch.output])) list->patches.push_back(patch);
     }
     if (snapshot != nullptr) {
         if (snapshot->userData.size() < graph.userWords) {
@@ -640,9 +998,15 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
                 return nullptr;
             }
         }
-        for (const auto& patch : shape->patches) {
+        for (const auto& patch : list->patches) {
             if (!outputMatches(*snapshot, patch, list->learned[patch.leaf])) {
                 refusal = "an output the list does not reproduce";
+                return nullptr;
+            }
+        }
+        for (const auto& output : graph.outputs) {
+            if (guarded && output.role != Role::Guard && !outputActive(output) && !outputZero(*snapshot, output)) {
+                refusal = "a guarded output the capture evaluated";
                 return nullptr;
             }
         }
@@ -668,6 +1032,11 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     const auto* kinds = shape.kinds.data();
     const auto* masks = shape.keyMasks.data();
     bool changed = false;
+    state.guardChanged = false;
+    const auto miss = [&](std::uint16_t leaf, Outcome outcome) {
+        if (outcome == Outcome::KeyChanged && leaf < shape.guardLeaves.size()) state.guardChanged = shape.guardLeaves[leaf] != 0u;
+        return outcome;
+    };
     for (std::uint32_t word = 0; word < users; ++word) {
         values[word] = userData[word];
         changed = changed || userData[word] != learned[word];
@@ -684,7 +1053,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         return Outcome::Hit;
     };
     for (const auto leaf : shape.userChecks) {
-        if (const auto outcome = check(leaf, values[leaf]); outcome != Outcome::Hit) return outcome;
+        if (const auto outcome = check(leaf, values[leaf]); outcome != Outcome::Hit) return miss(leaf, outcome);
     }
     const auto count = list.reads.size();
     const auto* reads = list.reads.data();
@@ -700,7 +1069,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         const auto base = ((hi << 32u) | lo) & AddressMask;
         std::uint64_t address = 0;
         std::uint32_t value = 0;
-        if (read.mode != ReadMode::BufferOutside) {
+        if (read.mode < ReadMode::BufferOutside) {
             if (read.mode == ReadMode::BufferWord) {
                 address = ((base & ~std::uint64_t{3}) + static_cast<std::uint64_t>(read.offset)) & ~std::uint64_t{3};
             } else if (!signedAddress(base & ~std::uint64_t{3}, read.offset, address)) {
@@ -718,7 +1087,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         values[leaf] = value;
         if (value != learned[leaf]) {
             changed = true;
-            if (const auto outcome = check(leaf, value); outcome != Outcome::Hit) return outcome;
+            if (const auto outcome = check(leaf, value); outcome != Outcome::Hit) return miss(leaf, outcome);
         }
     }
     state.changed = changed;
@@ -728,7 +1097,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
 void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::ResourceSnapshot& snapshot) {
     const auto users = std::min<std::size_t>(list.userWords, snapshot.userData.size());
     std::copy_n(state.values.begin(), users, snapshot.userData.begin());
-    for (const auto& patch : list.shape->patches) {
+    for (const auto& patch : list.patches) {
         const auto value = state.values[patch.leaf];
         if (patch.role == Role::Flat) {
             if (patch.index < snapshot.flattenedSrt.size()) snapshot.flattenedSrt[patch.index] = value;
@@ -740,7 +1109,7 @@ void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::Resour
 
 void AppendReads(const ReadList& list, const RunState& state, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads) {
     for (std::size_t index = 0; index < list.reads.size(); ++index) {
-        if (list.reads[index].mode == ReadMode::BufferOutside) continue;
+        if (list.reads[index].mode >= ReadMode::BufferOutside) continue;
         const auto address = state.addresses[index];
         if (!reads.empty() && reads.back().first + reads.back().second == address) {
             reads.back().second += sizeof(std::uint32_t);
@@ -763,7 +1132,7 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         refusal = "incomplete SRT plan";
         return graph;
     }
-    if (!plan.controlFlow.empty()) {
+    if (!plan.controlFlow.empty() && !guardedReadLists()) {
         refusal = "control flow";
         return graph;
     }
@@ -789,6 +1158,7 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         const auto& from = nodes[index];
         auto& to = graph.nodes[index];
         to.op = opOf(from.op);
+        to.loaded = from.loaded;
         to.component = from.component;
         to.argumentCount = from.argumentCount;
         to.baseWord = from.baseWord;
@@ -815,6 +1185,9 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         return graph;
     }
     const auto& sourceDwords = tape->SourceDwords();
+    const bool guarded = !plan.controlFlow.empty();
+    const auto sourceGates = static_cast<std::uint32_t>(plan.descriptorSources.size());
+    const auto flatGates = sourceGates + static_cast<std::uint32_t>(info.images.size());
     for (std::size_t position = 0; position < plan.materializationSources.size(); ++position) {
         const auto sourceIndex = plan.materializationSources[position];
         if (sourceIndex >= plan.descriptorSources.size() || sourceIndex >= sourceDwords.size()) {
@@ -836,6 +1209,11 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         } else {
             output.index = static_cast<std::uint32_t>(position - knownFirst);
             output.role = info.knownBuffers[output.index].Pointer() ? Role::KnownPointer : Role::KnownBuffer;
+        }
+        if (guarded) {
+            output.gate = sourceIndex;
+            if (output.role == Role::Image) output.alsoGate = sourceGates + output.index;
+            if (output.role == Role::KnownBuffer || output.role == Role::KnownPointer) output.alsoGate = info.knownBuffers[output.index].source;
         }
         for (std::uint32_t dword = 0; dword < source.dwordCount && dword < 8u; ++dword) {
             const auto node = sourceDwords[sourceIndex][dword];
@@ -861,7 +1239,60 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
             graph.nodes.clear();
             return graph;
         }
-        graph.outputs.push_back({Role::Flat, plan.srtReads[slot].flatOffset, 0u, flatRoots[slot]});
+        const auto flatOffset = plan.srtReads[slot].flatOffset;
+        if (guarded && flatOffset >= plan.srtReads.size()) {
+            refusal = "a flat slot outside the guarded slots";
+            graph.nodes.clear();
+            return graph;
+        }
+        graph.outputs.push_back({Role::Flat, flatOffset, 0u, flatRoots[slot], guarded ? flatGates + flatOffset : NoGate, NoGate});
+    }
+    if (guarded) {
+        const auto& conditions = tape->ConditionRoots();
+        if (conditions.size() != plan.controlFlow.size()) {
+            refusal = "conditions out of step";
+            graph.nodes.clear();
+            return graph;
+        }
+        graph.imageGates = sourceGates;
+        graph.flatGates = flatGates;
+        graph.gates = flatGates + static_cast<std::uint32_t>(plan.srtReads.size());
+        graph.blocks.resize(plan.controlFlow.size());
+        for (std::size_t index = 0; index < plan.controlFlow.size(); ++index) {
+            const auto& from = plan.controlFlow[index];
+            auto& to = graph.blocks[index];
+            const auto condition = conditions[index];
+            if (condition != Tape::NoNode && condition >= nodes.size()) {
+                refusal = "a condition outside the tape";
+                graph.nodes.clear();
+                return graph;
+            }
+            to.condition = from.condition != nullptr && condition != Tape::NoNode ? condition : NoNode;
+            to.successors = from.successors;
+            bool inside = true;
+            for (const auto source : from.sources) {
+                inside = inside && source < flatGates;
+                to.gates.push_back(source);
+            }
+            for (const auto image : from.images) {
+                inside = inside && image < info.images.size();
+                to.gates.push_back(sourceGates + image);
+            }
+            for (const auto slot : from.flatSlots) {
+                inside = inside && slot < plan.srtReads.size();
+                to.gates.push_back(flatGates + slot);
+            }
+            if (!inside) {
+                refusal = "control flow out of step";
+                graph.nodes.clear();
+                return graph;
+            }
+            if (to.condition != NoNode) graph.outputs.push_back({Role::Guard, static_cast<std::uint32_t>(index), 0u, to.condition, NoGate, NoGate});
+        }
+        graph.requiredBlocks.resize(plan.descriptorSources.size());
+        for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) graph.requiredBlocks[source] = plan.descriptorSources[source].requiredBlocks;
+        graph.imageSources.reserve(info.images.size());
+        for (const auto& image : info.images) graph.imageSources.push_back(image.source);
     }
     return graph;
 }
@@ -1022,9 +1453,9 @@ std::string CensusLine(std::uint64_t frame) {
     const double per = frames == 0u ? 1.0 : static_cast<double>(frames);
     const auto at = [&](Count count) { return static_cast<double>(spent[static_cast<std::size_t>(count)]) / per; };
     const auto stages = spent[static_cast<std::size_t>(Count::Stages)];
-    char text[1024];
-    std::snprintf(text, sizeof(text), "[recode-read-lists] %s, a frame over %llu frames: stages %.0f, hits %.0f (new addresses %.0f); misses: no list %.0f, key word changed %.0f, image address moved %.0f, GPU-owned read %.0f, unreadable %.0f, allocations moved %.0f, ineligible %.0f; compiles %.0f, refused %.0f; list %.2f us a stage, %.2f ms a frame; verify compared %llu, mismatches %llu (since start); ineligible:%s; refused:%s\n",
-                  CurrentMode() == Mode::Verify ? "verify" : "on", static_cast<unsigned long long>(frames), at(Count::Stages), at(Count::Hits), at(Count::PatchedHits), at(Count::NoList), at(Count::KeyChanged), at(Count::ImageMoved), at(Count::GpuOwned), at(Count::Unreadable), at(Count::Allocations), at(Count::Ineligible), at(Count::Compiles), at(Count::CompileRefused),
+    char text[1280];
+    std::snprintf(text, sizeof(text), "[recode-read-lists] %s, a frame over %llu frames: stages %.0f, hits %.0f (new addresses %.0f); misses: no list %.0f, key word changed %.0f (guard changed %.0f), image address moved %.0f, GPU-owned read %.0f, unreadable %.0f, allocations moved %.0f, ineligible %.0f; compiles %.0f (guarded %.0f), refused %.0f; list %.2f us a stage, %.2f ms a frame; verify compared %llu, mismatches %llu (since start); ineligible:%s; refused:%s\n",
+                  CurrentMode() == Mode::Verify ? "verify" : "on", static_cast<unsigned long long>(frames), at(Count::Stages), at(Count::Hits), at(Count::PatchedHits), at(Count::NoList), at(Count::KeyChanged), at(Count::GuardChanged), at(Count::ImageMoved), at(Count::GpuOwned), at(Count::Unreadable), at(Count::Allocations), at(Count::Ineligible), at(Count::Compiles), at(Count::Guarded), at(Count::CompileRefused),
                   stages == 0u ? 0.0 : static_cast<double>(nanoseconds) / static_cast<double>(stages) / 1000.0, static_cast<double>(nanoseconds) / per / 1.0e6, static_cast<unsigned long long>(comparedTotal), static_cast<unsigned long long>(mismatchesTotal), ineligible.c_str(), refused.c_str());
     return text;
 }

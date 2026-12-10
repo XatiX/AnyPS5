@@ -118,7 +118,15 @@ public:
         for (const auto argument : arguments) node.arguments[node.argumentCount++] = argument;
         return Add(node);
     }
+    std::uint32_t Binary(NodeOp op, std::uint32_t left, std::uint32_t right) {
+        GraphNode node;
+        node.op = op;
+        node.argumentCount = 2;
+        node.arguments = {left, right, 0u, 0u, 0u};
+        return Add(node);
+    }
     void Output(Role role, std::uint32_t index, std::uint32_t dword, std::uint32_t node) { graph.outputs.push_back({role, index, dword, node}); }
+    void Gated(Role role, std::uint32_t index, std::uint32_t dword, std::uint32_t node, std::uint32_t gate) { graph.outputs.push_back({role, index, dword, node, gate, NoGate}); }
 
     ReadGraph graph;
 };
@@ -493,6 +501,285 @@ void testEquivalenceWithCapture() {
     }
 }
 
+struct BranchLayout {
+    Page table;
+    Page taken;
+    Page untaken;
+    Page moved;
+    std::array<std::uint32_t, 4> userData{};
+
+    void Point(std::uint32_t index, const Page& to) {
+        table.words[index] = Low(&to);
+        table.words[index + 1u] = High(&to);
+    }
+};
+
+void FillBranch(BranchLayout& layout, std::uint32_t mode) {
+    layout.userData = {Low(&layout.table), High(&layout.table), 0u, 0u};
+    layout.table.words[0] = mode;
+    layout.Point(2, layout.taken);
+    layout.Point(4, layout.untaken);
+    layout.taken.words[0] = 0x10000000u;
+    layout.taken.words[1] = 0x00200012u;
+    layout.taken.words[2] = 0x100u;
+    layout.taken.words[3] = 0x31016facu;
+    layout.untaken.words[0] = 0x50000000u;
+    layout.untaken.words[1] = 0x00200056u;
+    layout.untaken.words[2] = 0x200u;
+    layout.untaken.words[3] = 0x31016facu;
+}
+
+ReadGraph BranchGraph(bool evaluable) {
+    Graph graph(4);
+    const auto mode = graph.Based(0, graph.User(1), 0);
+    const auto tested = evaluable ? mode : graph.Binary(NodeOp::IAdd32, graph.Add(GraphNode{}), mode);
+    const auto condition = graph.Binary(NodeOp::IEqual32, tested, graph.Const(0));
+    const auto firstLow = graph.Based(0, graph.User(1), 8);
+    const auto firstHigh = graph.Based(0, graph.User(1), 12);
+    const auto secondLow = graph.Based(0, graph.User(1), 16);
+    const auto secondHigh = graph.Based(0, graph.User(1), 20);
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Gated(Role::Buffer, 0, dword, graph.Read(firstLow, firstHigh, dword * 4), 0u);
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Gated(Role::Buffer, 1, dword, graph.Read(secondLow, secondHigh, dword * 4), 1u);
+    graph.Output(Role::Guard, 0, 0, condition);
+    auto& read = graph.graph;
+    read.blocks = {{condition, {1u, 2u}, {}}, {NoNode, {3u}, {1u}}, {NoNode, {3u}, {0u}}, {NoNode, {}, {}}};
+    read.gates = 2;
+    read.imageGates = 2;
+    read.flatGates = 2;
+    read.requiredBlocks.resize(2);
+    return read;
+}
+
+struct GuardReader {
+    std::uint64_t forbiddenLow = 0;
+    std::uint64_t forbiddenHigh = 0;
+    std::uint32_t reads = 0;
+    std::uint32_t forbidden = 0;
+};
+
+ReadStatus GuardRead(void* context, std::uint64_t address, std::uint64_t, std::uint32_t& value) {
+    auto& reader = *static_cast<GuardReader*>(context);
+    ++reader.reads;
+    if (address >= reader.forbiddenLow && address < reader.forbiddenHigh) {
+        ++reader.forbidden;
+        return ReadStatus::Unreadable;
+    }
+    std::memcpy(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(value));
+    return ReadStatus::Ok;
+}
+
+std::size_t SkippedReads(const ReadList& list) {
+    return static_cast<std::size_t>(std::ranges::count_if(list.reads, [](const ListRead& read) { return read.mode == ReadMode::Skipped; }));
+}
+
+ShaderRecompiler::ResourceSnapshot BranchSnapshot(const BranchLayout& layout) {
+    ShaderRecompiler::ResourceSnapshot snapshot;
+    snapshot.userData.assign(layout.userData.begin(), layout.userData.end());
+    snapshot.buffers.resize(2);
+    for (auto& buffer : snapshot.buffers) buffer.dwordCount = 4;
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) snapshot.buffers[0].dwords[dword] = layout.taken.words[dword];
+    return snapshot;
+}
+
+void testGuardedBranch() {
+    auto layout = std::make_unique<BranchLayout>();
+    FillBranch(*layout, 5u);
+    const std::array<ShaderRecompiler::MemoryRegion, 2> memory{Region(layout->table), Region(layout->taken)};
+    const auto list = Learn(BranchGraph(true), layout->userData, memory, "guarded");
+    if (list == nullptr) return;
+    Expect(std::ranges::count(list->shape->guardLeaves, std::uint8_t{1}) == 3, "guarded: the condition word and its two pointer words feed a guard");
+    Expect(SkippedReads(*list) == 6u, "guarded: the untaken branch's six reads are not made, got " + std::to_string(SkippedReads(*list)));
+    Expect(list->patches.size() == 4u && std::ranges::all_of(list->patches, [](const Patch& patch) { return patch.index == 0u; }), "guarded: only the taken source is patched");
+    GuardReader counted{Address(&layout->untaken), Address(&layout->untaken) + sizeof(Page)};
+    const Reader reader{&GuardRead, &counted};
+    RunState state;
+    ExpectOutcome(Run(*list, layout->userData, reader, state), Outcome::Hit, "guarded: same memory");
+    Expect(counted.forbidden == 0u, "guarded: a hit read the untaken branch's source");
+    layout->moved = layout->taken;
+    layout->moved.words[0] = 0x20000000u;
+    layout->Point(2, layout->moved);
+    layout->table.words[4] = Low(&layout->untaken) + 0x800u;
+    ExpectOutcome(Run(*list, layout->userData, reader, state), Outcome::Hit, "guarded: moved source and a garbage untaken pointer");
+    Expect(state.changed && counted.forbidden == 0u, "guarded: the moved source is a change and the untaken pointer was not followed");
+    auto snapshot = BranchSnapshot(*layout);
+    Apply(*list, state, snapshot);
+    Expect(snapshot.buffers[0].dwords[0] == 0x20000000u && snapshot.buffers[1].dwords[0] == 0u, "guarded: the taken source patched and the untaken one left zero");
+    layout->table.words[0] = 0u;
+    ExpectOutcome(Run(*list, layout->userData, reader, state), Outcome::KeyChanged, "guarded: the condition word flipped");
+    Expect(state.guardChanged, "guarded: the flip is counted as a guard change");
+    layout->table.words[0] = 5u;
+    layout->Point(2, layout->taken);
+    layout->Point(4, layout->untaken);
+    ExpectOutcome(Run(*list, layout->userData, reader, state), Outcome::Hit, "guarded: restored");
+    Expect(!state.guardChanged, "guarded: a hit is not a guard change");
+    layout->taken.words[2] = 0x300u;
+    ExpectOutcome(Run(*list, layout->userData, reader, state), Outcome::KeyChanged, "guarded: a key word of the taken source");
+    Expect(!state.guardChanged, "guarded: a source key word is not a guard change");
+    layout->taken.words[2] = 0x100u;
+
+    const char* refusal = nullptr;
+    const auto shape = Classify(BranchGraph(true), refusal);
+    auto own = BranchSnapshot(*layout);
+    Expect(shape != nullptr && Compile(shape, layout->userData, memory, &own, refusal) != nullptr, std::string("guarded: the capture's own outputs compile: ") + (refusal != nullptr ? refusal : ""));
+    own.buffers[1].dwords[0] = 1u;
+    Expect(shape != nullptr && Compile(shape, layout->userData, memory, &own, refusal) == nullptr && refusal != nullptr && std::string_view(refusal) == "a guarded output the capture evaluated", "guarded: an untaken output the capture evaluated is refused");
+
+    FillBranch(*layout, 0u);
+    const std::array<ShaderRecompiler::MemoryRegion, 2> other{Region(layout->table), Region(layout->untaken)};
+    const auto flipped = Learn(BranchGraph(true), layout->userData, other, "guarded, other branch");
+    if (flipped != nullptr) {
+        Expect(flipped->patches.size() == 4u && std::ranges::all_of(flipped->patches, [](const Patch& patch) { return patch.index == 1u; }), "guarded, other branch: only the second source is patched");
+        Expect(flipped->signature != list->signature, "guarded, other branch: the two branches learn different signatures");
+    }
+
+    SetAllBranches(true);
+    FillBranch(*layout, 5u);
+    Expect(shape != nullptr && Compile(shape, layout->userData, memory, nullptr, refusal) == nullptr, "guarded: every branch evaluated needs the untaken source's reads");
+    SetAllBranches(false);
+}
+
+void testGuardNotEvaluable() {
+    auto layout = std::make_unique<BranchLayout>();
+    FillBranch(*layout, 5u);
+    const char* refusal = nullptr;
+    const auto shape = Classify(BranchGraph(false), refusal);
+    Expect(shape != nullptr, std::string("not evaluable: a failing node under a guard is classified: ") + (refusal != nullptr ? refusal : ""));
+    if (shape == nullptr) return;
+    const std::array<ShaderRecompiler::MemoryRegion, 2> partial{Region(layout->table), Region(layout->taken)};
+    Expect(Compile(shape, layout->userData, partial, nullptr, refusal) == nullptr && refusal != nullptr && std::string_view(refusal) == "a read the capture did not make", "not evaluable: both successors stay active and need the second source");
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->table), Region(layout->taken), Region(layout->untaken)};
+    const auto list = Compile(shape, layout->userData, memory, nullptr, refusal);
+    Expect(list != nullptr, std::string("not evaluable: compile refused: ") + (refusal != nullptr ? refusal : "?"));
+    if (list == nullptr) return;
+    Expect(list->patches.size() == 8u, "not evaluable: both sources are patched");
+    GuardReader counted{Address(&layout->untaken), Address(&layout->untaken) + sizeof(Page)};
+    RunState state;
+    ExpectOutcome(Run(*list, layout->userData, Reader{&GuardRead, &counted}, state), Outcome::Unreadable, "not evaluable: the second source is read");
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::Hit, "not evaluable: same memory");
+}
+
+struct GuardedCapture {
+    Page srt;
+    Page spare;
+    Page output;
+};
+
+void testGuardedEquivalenceWithCapture() {
+    constexpr std::uint32_t Format8888UNorm = 56;
+    constexpr std::uint32_t Type2D = 9;
+    struct alignas(256) Texture {
+        std::array<std::uint8_t, 256> bytes{};
+    };
+    static Texture texture;
+    const auto base = Address(texture.bytes.data());
+    const std::array<std::uint32_t, 8> valid{static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
+    const std::vector<std::uint32_t> code{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    const std::array<std::uint32_t, 4> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    auto memory = std::make_unique<GuardedCapture>();
+    for (const std::uint32_t mode : {1u, 0u}) {
+        const std::string name = std::string("guarded capture, mode ") + std::to_string(mode);
+        std::array<std::uint32_t, 16> userData{Low(&memory->srt), High(&memory->srt)};
+        const auto place = [&](const Page& output, std::uint32_t at) {
+            memory->srt.words.fill(0u);
+            if (mode != 0u) std::copy(valid.begin(), valid.end(), memory->srt.words.begin());
+            else memory->srt.words[0] = 0x12345678u;
+            const std::array<std::uint32_t, 4> outputV{Low(&output) + at, High(&output) & 0xffffu, 128u, 0x31016facu};
+            std::copy(outputV.begin(), outputV.end(), memory->srt.words.begin() + 16);
+            memory->srt.words[20] = mode;
+        };
+        place(memory->output, 0u);
+        std::array<ShaderRecompiler::MemoryRegion, 1> codeRegion{{{Address(code.data()), std::as_bytes(std::span(code))}}};
+        ShaderRecompiler::RecompileRequest request{};
+        request.shader = {ShaderRecompiler::ShaderStage::Compute, Address(code.data()), code, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.context.memory = codeRegion;
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+        request.target.fragmentShaderBarycentricEnabled = false;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = false;
+        const auto capture = [&] {
+            ShaderRecompiler::SrtRuntime runtime{};
+            runtime.userData = userData;
+            runtime.readMemory = &HostRead;
+            runtime.readSpecializationMemory = &HostRead;
+            return ShaderRecompiler::CaptureResources(request, runtime);
+        };
+        std::shared_ptr<const ShaderRecompiler::ResourceCapture> learned;
+        try {
+            learned = capture();
+        } catch (const std::exception& error) {
+            Expect(false, name + ": capture threw: " + error.what());
+            continue;
+        }
+        Expect(learned->plan != nullptr && !learned->plan->controlFlow.empty(), name + ": the fixture plans no control flow");
+        Expect(Ineligible(learned->snapshot) == nullptr, name + ": the capture is ineligible");
+        const char* refusal = nullptr;
+        const auto shape = ShapeFor(learned->plan, static_cast<std::uint32_t>(learned->snapshot.userData.size()), refusal);
+        Expect(shape != nullptr && !shape->graph.blocks.empty(), name + ": shape refused: " + (refusal != nullptr ? refusal : "no blocks"));
+        if (shape == nullptr) continue;
+        const std::array<ShaderRecompiler::MemoryRegion, 1> regions{Region(memory->srt)};
+        const auto list = Compile(shape, learned->snapshot.userData, regions, &learned->snapshot, refusal);
+        Expect(list != nullptr, name + ": compile refused: " + (refusal != nullptr ? refusal : "?"));
+        if (list == nullptr) continue;
+        Expect((SkippedReads(*list) != 0u) == (mode == 0u), name + ": the image's reads are skipped exactly when its branch is not taken");
+        const auto compare = [&](const char* step, Outcome wanted) {
+            RunState state;
+            const auto outcome = RunGuest(*list, userData, state);
+            ExpectOutcome(outcome, wanted, name + ", " + step);
+            const auto full = capture();
+            if (outcome != Outcome::Hit) {
+                Expect(!DifferenceOf(learned->snapshot, full->snapshot).empty(), name + ", " + step + ": a miss where the full capture changed nothing");
+                return;
+            }
+            auto patched = learned->snapshot;
+            Apply(*list, state, patched);
+            const auto difference = DifferenceOf(patched, full->snapshot);
+            Expect(difference.empty(), name + ", " + step + ": read-list result differs from the full capture in " + difference);
+        };
+        compare("same memory", Outcome::Hit);
+        place(memory->spare, 64u);
+        compare("output moved", Outcome::Hit);
+        if (mode == 0u) {
+            memory->srt.words[0] = 0x9abcdef0u;
+            memory->srt.words[1] = 0xffffffffu;
+            compare("untaken image words changed", Outcome::Hit);
+        }
+        memory->srt.words[20] = mode == 0u ? 1u : 0u;
+        if (mode == 0u) std::copy(valid.begin(), valid.end(), memory->srt.words.begin());
+        compare("branch flipped", Outcome::KeyChanged);
+    }
+}
+
+void benchmarkGuarded() {
+    auto layout = std::make_unique<BranchLayout>();
+    FillBranch(*layout, 5u);
+    const std::array<ShaderRecompiler::MemoryRegion, 2> memory{Region(layout->table), Region(layout->taken)};
+    const auto list = Learn(BranchGraph(true), layout->userData, memory, "guarded benchmark");
+    if (list == nullptr) return;
+    RunState state;
+    constexpr int Rounds = 200000;
+    const auto measure = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        int hits = 0;
+        for (int round = 0; round < Rounds; ++round) hits += RunGuest(*list, layout->userData, state) == Outcome::Hit ? 1 : 0;
+        Expect(hits == Rounds, "guarded benchmark: every round hits");
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / Rounds;
+    };
+    static_cast<void>(measure());
+    const auto nanoseconds = measure();
+    std::printf("[read-list-bench] guarded: %zu reads (%zu skipped), %zu user words checked: %.0f ns a stage\n", list->reads.size(), SkippedReads(*list), list->shape->userChecks.size(), nanoseconds);
+    Expect(nanoseconds < 20000.0, "guarded benchmark: a stage's read list runs in under 20 us");
+}
+
 void benchmark() {
     std::vector<std::unique_ptr<Page>> pages;
     for (int index = 0; index < 4; ++index) pages.push_back(std::make_unique<Page>());
@@ -539,7 +826,11 @@ int main() {
     testRefusals();
     testConstantBuffer();
     testEquivalenceWithCapture();
+    testGuardedBranch();
+    testGuardNotEvaluable();
+    testGuardedEquivalenceWithCapture();
     benchmark();
+    benchmarkGuarded();
     if (failures != 0) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

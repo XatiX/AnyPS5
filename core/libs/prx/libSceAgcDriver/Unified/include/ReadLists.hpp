@@ -17,6 +17,9 @@ enum class Mode : std::uint8_t { Off, On, Verify };
 
 [[nodiscard]] Mode CurrentMode();
 
+void SetAllBranches(bool enabled);
+[[nodiscard]] bool AllBranches();
+
 enum class NodeOp : std::uint8_t {
     Fail,
     Const,
@@ -44,10 +47,38 @@ enum class NodeOp : std::uint8_t {
     UExtract,
     Select,
     Opaque,
+    ConvertF32U32,
+    ConvertU32F32,
+    FMul32,
+    FTrunc32,
+    FIsNan32,
+    FOrdLessEqual32,
+    FOrdGreaterEqual32,
+    FUnordLessEqual32,
+    FUnordGreaterEqual32,
+    SMin32,
+    UMin32,
+    Sar32,
+    Sar64,
+    SExtract,
+    Insert,
+    IEqual32,
+    INotEqual32,
+    SLess32,
+    ULess32,
+    UGreater32,
+    LogicalAnd,
+    LogicalOr,
+    LogicalXor,
+    LogicalNot,
 };
+
+inline constexpr std::uint32_t NoNode = 0xffffffffu;
+inline constexpr std::uint32_t NoGate = 0xffffffffu;
 
 struct GraphNode {
     NodeOp op = NodeOp::Fail;
+    bool loaded = false;
     std::uint8_t component = 0;
     std::uint8_t argumentCount = 0;
     std::int32_t baseWord = -1;
@@ -57,19 +88,33 @@ struct GraphNode {
     std::uint64_t immediate = 0;
 };
 
-enum class Role : std::uint8_t { Buffer, KnownBuffer, KnownPointer, Image, Sampler, Flat };
+enum class Role : std::uint8_t { Buffer, KnownBuffer, KnownPointer, Image, Sampler, Flat, Guard };
 
 struct GraphOutput {
     Role role = Role::Buffer;
     std::uint32_t index = 0;
     std::uint32_t dword = 0;
     std::uint32_t node = 0;
+    std::uint32_t gate = NoGate;
+    std::uint32_t alsoGate = NoGate;
+};
+
+struct GraphBlock {
+    std::uint32_t condition = NoNode;
+    std::vector<std::uint32_t> successors;
+    std::vector<std::uint32_t> gates;
 };
 
 struct ReadGraph {
     std::vector<GraphNode> nodes;
     std::vector<GraphOutput> outputs;
     std::uint32_t userWords = 0;
+    std::vector<GraphBlock> blocks;
+    std::uint32_t gates = 0;
+    std::uint32_t imageGates = 0;
+    std::uint32_t flatGates = 0;
+    std::vector<std::vector<std::uint32_t>> requiredBlocks;
+    std::vector<std::uint32_t> imageSources;
 };
 
 enum class LeafKind : std::uint8_t { Pass, Key, Address, Image };
@@ -97,6 +142,7 @@ struct Patch {
     std::uint32_t index = 0;
     std::uint32_t dword = 0;
     std::uint16_t leaf = 0;
+    std::uint32_t output = 0;
 };
 
 struct Shape {
@@ -107,11 +153,12 @@ struct Shape {
     std::vector<std::uint32_t> keyMasks;
     std::vector<Patch> patches;
     std::vector<std::uint16_t> userChecks;
+    std::vector<std::uint8_t> guardLeaves;
 };
 
 [[nodiscard]] std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal);
 
-enum class ReadMode : std::uint8_t { Word, BufferWord, BufferOutside };
+enum class ReadMode : std::uint8_t { Word, BufferWord, BufferOutside, Skipped };
 
 struct ListRead {
     std::uint16_t lo = NoLeaf;
@@ -131,6 +178,7 @@ struct ReadList {
     std::shared_ptr<const Shape> shape;
     std::uint32_t userWords = 0;
     std::vector<ListRead> reads;
+    std::vector<Patch> patches;
     std::vector<std::uint32_t> learned;
     std::uint64_t signature = 0;
     std::shared_ptr<const ShaderRecompiler::CompiledVariant> variant;
@@ -158,6 +206,7 @@ struct RunState {
     std::array<std::uint32_t, MaxLeaves> values{};
     std::array<std::uint64_t, MaxReads> addresses{};
     bool changed = false;
+    bool guardChanged = false;
 };
 
 [[nodiscard]] Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state);
@@ -205,6 +254,8 @@ enum class Count : std::uint8_t {
     CompileRefused,
     VerifyCompared,
     VerifyMismatches,
+    Guarded,
+    GuardChanged,
     Total,
 };
 

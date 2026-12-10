@@ -1020,6 +1020,7 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
     ReadLists::Note(ReadLists::Count::Stages);
     const auto found = ReadLists::Lookup(key);
     auto miss = ReadLists::Count::NoList;
+    bool guardChanged = false;
     ReadLists::GuestPageCache cache;
     const auto reader = ReadLists::GuestReader(&cache);
     for (std::size_t index = 0; index < found.count; ++index) {
@@ -1037,9 +1038,11 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
                 return true;
             }
             cause = ReadLists::CountOf(outcome);
+            guardChanged = guardChanged || (outcome == ReadLists::Outcome::KeyChanged && hit.state.guardChanged);
         }
         if (readListMissRank(cause) > readListMissRank(miss)) miss = cause;
     }
+    if (miss == ReadLists::Count::KeyChanged && guardChanged) ReadLists::Note(ReadLists::Count::GuardChanged);
     finish(miss);
     return false;
 }
@@ -1128,6 +1131,7 @@ std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageK
     list->registeredImages = !capture->snapshot.registeredImages.empty();
     list->allocationsGeneration = capture->snapshot.imageAllocationGeneration;
     ReadLists::Note(ReadLists::Count::Compiles);
+    if (!shape->graph.blocks.empty()) ReadLists::Note(ReadLists::Count::Guarded);
     if (gpuTables) {
         if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(true, false);
     }

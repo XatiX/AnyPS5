@@ -54,6 +54,7 @@ public:
     const std::vector<Node>& NodeList() const { return nodes; }
     const std::vector<std::array<std::uint32_t, 8>>& SourceDwords() const { return sourceDwords; }
     const std::vector<std::uint32_t>& FlatRoots() const { return flatRoots; }
+    const std::vector<std::uint32_t>& ConditionRoots() const { return conditionRoots; }
 
 private:
     friend class SrtTapeCompiler;

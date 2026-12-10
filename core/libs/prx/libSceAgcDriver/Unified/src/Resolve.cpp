@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
@@ -3115,7 +3116,10 @@ bool Active() {
     static const bool enabled = [] {
         const auto* value = RouteValue("APS5_RECODE_DRAW");
         const bool on = value != nullptr && (value[0] == '1' || std::string_view(value) == "record");
-        if (on && std::getenv("APS5_RECODE_SRT_PRUNED_BRANCHES") == nullptr) ShaderRecompiler::SetSrtAllBranches(true);
+        if (on && std::getenv("APS5_RECODE_SRT_PRUNED_BRANCHES") == nullptr) {
+            ShaderRecompiler::SetSrtAllBranches(true);
+            ReadLists::SetAllBranches(true);
+        }
         return on;
     }();
     return enabled;
