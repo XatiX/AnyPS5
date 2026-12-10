@@ -663,6 +663,18 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 **C6c. 64 KiB/window copied-byte floor for `StreamIdleFrames`**.
 - Require `StreamIdleMinBytes` (64 KiB) of stream copies before resetting the 64-frame idle timer, so tiny 0.1 KiB/frame copies don't hold a 2 MiB stream window and 1,900/frame gate checks open indefinitely.
 
+**Cycle 6 outcome** (`e879a73362`, retimed 10 Dec at `r1749`, 0 crashes / 0 device losses across all 5 runs on attempt 1/3).
+- `retime-cycle.ps1` now auto-selects the latest `rNNNN` and `"rt-$Libs"` prefix.
+- All on (`rt-r1749-on-b`): frame p50 improved **60.1 -> 59.1 ms** (p90 **69.0 -> 67.9 ms**), GPU busy **69.2 % -> 61.2 %** (below all-off `65.2 %`), `resolve` **63.6 -> 60.2 ms**, write faults **823.5 -> 771.9/frame** (handler **26.7 -> 24.6 ms**), `record replay` **11.57 -> 9.33 ms**, `record emit` **8.02 -> 6.31 ms**, private commit **16,276 MiB**, VRAM **8,417 MiB**. Stream memory remained active on 2 regions (`0x3501800000` 32.0 KiB/frame, `0x3501a00000` 196.2 KiB/frame; 388 copies / 228.2 KiB in 0.0 us).
+
+### Cycle 7 (selected by measured fault and record-path impact)
+
+**C7a. Default `APS5_RECODE_GROW_FAULTS` on** (`APS5_RECODE_GROW_FAULTS=0` off, `MemoryCore.cpp`).
+- `growsFaults()` opens the rest of a 64 KiB chunk (or up to 1 MiB sampled-image source) on a fault next to an already-opened hashed page, cutting write faults and the 24.6 ms/frame fault handler on game threads.
+
+**C7b. Skip empty `tableReaper().Enqueue` in `bindTableImages`** (`DrawRecorder.cpp`).
+- Avoid enqueueing an empty `RetiredBatch` on every `bindTableImages` call when `records`, `owners`, `bounds`, and `tables` are all empty.
+
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
@@ -782,6 +794,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 6 retime, 007 beach (`r1749`, `e879a73362`, second runs) | all off (`rt-r1749-off-b`): p50 54.6 ms, p90 60.8 ms (180-181 frames/10 s), GPU busy 65.2 %, resolve 53.21 ms (31.5 us x 1,690), record 39.61 ms (23.5 us x 1,686), host copy 34.54 ms, peaks private 17,363 MiB, VRAM 7,826 MiB. All on (`rt-r1749-on-b` / `rt-r1749-on-sample`): p50 59.1 / 57.4 ms, p90 67.9 / 68.9 ms (168-169 / 99-172 frames/10 s), GPU busy 61.2 / 64.7 %, resolve 60.25 / 60.86 ms, record 44.55 / 44.14 ms, host copy 48.30 / 47.77 ms, write faults 771.9 (handler 24.63 ms), GPU-owned faults 3.88, peaks private 16,276 / 16,303 MiB, VRAM 8,417 / 8,470 MiB; decode 5.14 ms, read list 1.23 ms, replay 4.06 ms, record replay 9.33 ms (31.4 %, tape draws full 12.9 %, dispatches full 39.0 %, emitted 404.6/frame, `record emit` 6.31 ms); stream active on 2 regions (`0x3501800000` 32.0 KiB/frame, `0x3501a00000` 196.2 KiB/frame, 388 copies / 228.2 KiB in 0.0 us) | `rt-r1749-off-b`, `rt-r1749-on-b`, `rt-r1749-on-sample`, 2026-12-10 |
 |---|---|---|
 | Cycle 5 retime, 007 beach (`r1748`, `1ad7f03ccb`, second runs) | all off (`rt5-off-b`): p50 57.9 ms, p90 64.5 ms (168-171 frames/10 s), GPU busy 64.5 %, resolve 57.44 ms, record 41.08 ms, host copy 36.25 ms, peaks private 17.32 GB, VRAM 7.96 GB. All on (`rt5-on-b`): p50 60.1 ms, p90 69.0 ms (163-166 frames/10 s), GPU busy 69.2 % (-15.2 % vs Cycle 4), resolve 63.59 ms, record 45.12 ms, host copy 47.66 ms (-16.7 ms vs Cycle 4), write faults 823.5 (handler 26.7 ms), GPU-owned faults 3.87, peaks private 16.45 GB, VRAM 8.61 GB; lane replay 45.8 %, tape draws full 27.1 %, dispatches full 37.6 %, emitted 581.7/frame (`record emit` 8.02 ms / 13.8 us); GPU image table (compute only): 30.6 misses/frame, 167 ring drains, 3 pass breaks | `rt5-off-b`, `rt5-on-b`, 2026-12-10 |
 | Sampled Cycle 5 all-on beach (`rt5-on-sample`, 145-185 s) | `rc record` 70.0 % `Runner::Step` (`draw` 43.9 %, `recordWithSlots` 23.8 %; self: `bindTableImages` 2.3 %, `recordWithSlots` 1.1 %, `bindGpuImage` 1.0 %, `PointedRegions` 1.0 %, `ChangedSincePrecise` 1.0 %) | `rt5-on-sample`, 2026-12-10 |
