@@ -4959,6 +4959,21 @@ private:
         return RecordPlans::DrawValue(parameters.indexed, false, parameters.indexSize, parameters.indexCount, parameters.instanceCount, parameters.firstVertex, parameters.firstInstance);
     }
 
+    static RecordPlans::IndirectRules indirectRulesOf(const Pm4::DrawParameters& parameters, RecordPlans::Indirect indirect, bool checked) {
+        RecordPlans::IndirectRules rules;
+        rules.indirect = indirect;
+        if (!parameters.indirect.has_value()) return rules;
+        using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+        const auto& args = *parameters.indirect;
+        rules.indexed = parameters.indexed;
+        rules.checked = checked;
+        rules.recordBytes = args.recordBytes;
+        rules.stride = args.stride;
+        rules.vertexConstant = args.vertexRule == Rule::Constant;
+        rules.instanceConstant = args.instanceRule == Rule::Constant;
+        return rules;
+    }
+
     void predictDraw(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const RecordPlans::Plan& plan) {
         auto& known = tapeKnownSpans;
         known.clear();
@@ -5002,14 +5017,18 @@ private:
 
     void endTape(const Resolve::ResolvedDraw& work, bool recorded) {
         const auto kind = planned.dispatch ? RecordPlans::Kind::Dispatch : RecordPlans::Kind::Draw;
+        const auto indirect = planned.dispatch ? RecordPlans::Indirect::None : planned.indirect.indirect;
         if (planned.tape && recorded && planned.tapeMiss == RecordPlans::Miss::None) {
-            RecordPlans::NoteHit(kind, planned.partial ? RecordPlans::Hit::Partial : RecordPlans::Hit::Full);
+            const auto hit = planned.partial ? RecordPlans::Hit::Partial : RecordPlans::Hit::Full;
+            RecordPlans::NoteHit(kind, hit);
+            if (indirect != RecordPlans::Indirect::None) RecordPlans::NoteIndirect(indirect, hit);
             return;
         }
         if (planned.tape) flushRunNotes(RecordPlans::Flush::Fallback);
         auto miss = planned.tapeMiss != RecordPlans::Miss::None ? planned.tapeMiss : planned.miss;
         if (miss == RecordPlans::Miss::None) miss = RecordPlans::Miss::Ineligible;
         RecordPlans::NoteHit(kind, RecordPlans::Hit::Miss, miss);
+        if (indirect != RecordPlans::Indirect::None) RecordPlans::NoteIndirect(indirect, RecordPlans::Hit::Miss, miss);
         static_cast<void>(work);
     }
 
@@ -5294,6 +5313,10 @@ private:
         return {RecordPlans::Source::Patched, slot, value};
     }
 
+    void listCommand(RecordPlans::Op op, std::span<const RecordPlans::Operand> operands) {
+        if (planned.listing && !emitList.Add(op, operands)) planned.listing = false;
+    }
+
     template <typename TIssue>
     bool issueCommand(TIssue& issue, RecordPlans::Op op, std::span<const RecordPlans::Operand> operands, std::span<const std::byte> bytes = {}) {
         if (operands.size() > emitValues.size()) return false;
@@ -5395,6 +5418,7 @@ private:
         plan.fragmentLayout = planned.fragmentLayout;
         plan.vertexHash = planned.vertexHash;
         plan.masked = std::move(planned.masked);
+        plan.indirect = planned.indirect;
         if (planned.listing && !emitList.Empty()) {
             plan.list = std::move(emitList);
             emitList.Clear();
@@ -9469,6 +9493,12 @@ private:
             }
             totals.indirect++;
         }
+        planned.indirect = indirectRulesOf(parameters, indirectClass, argumentPatch.has_value() && argumentPatch->sourceDevice != 0u);
+        if (planned.plan != nullptr && ((planned.tape && planned.replay) || planned.verify) && RecordPlans::CheckIndirect(planned.plan->indirect, planned.indirect) != RecordPlans::IndirectCheck::Holds) {
+            const bool taped = planned.tape;
+            plannedMiss(RecordPlans::Miss::IndirectClass);
+            if (taped) planned.tapeMiss = RecordPlans::Miss::IndirectClass;
+        }
         if (isMesh && !meshIndirect && (!cpuRestartTable.empty() || gpuRestartSource != 0u)) {
             const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? sizeof(std::uint32_t) * (cpuRestartTable.size() + 1u) : sizeof(std::uint32_t) * (static_cast<std::size_t>(restartIndexCount) + 1u);
             std::byte* hostBytes = nullptr;
@@ -9670,6 +9700,7 @@ private:
             planned.pass = passDecision;
             tapDecisions.Add(RecordPlans::Field::Pass, 0u, passInputs.Value());
             tapDecisions.Add(RecordPlans::Field::Pass, 1u, passDecision.Value());
+            tapDecisions.Add(RecordPlans::Field::Pass, 2u, planned.indirect.Value());
         }
         if (feedback && runNotes.Pending()) flushRunNotes(RecordPlans::Flush::PassFeedback);
         split(6);
@@ -9710,21 +9741,64 @@ private:
             }
             pipeline->Continue(recording, state, maskedState);
         } else {
+            const auto leadingPatches = planned.emitting ? planned.plan->list.Leading(RecordPlans::Op::ArgumentPatch) : 0u;
+            if (planned.emitting && leadingPatches != (argumentPatch ? 1u : 0u)) emitFallback(RecordPlans::EmitMiss::List);
             if (argumentPatch) {
                 using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
                 const auto& args = *parameters.indirect;
-                const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
-                if (argumentPatch->sourceDevice != 0u && recorder->RecordDrawArguments(commands, argumentPatch->sourceDevice, ringAddress + argumentPatch->ringOffset, rules)) totals.checkedArguments++;
-                else {
-                    PatchIndirectArguments(context, commands, args, argumentPatch->source, argumentPatch->sourceOffset, ring->Handle(), argumentPatch->ringOffset);
-                    if (minOneInstance()) {
-                        const std::uint32_t one = 1u;
-                        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                        for (std::uint32_t record = 0; record < args.count; ++record) context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, ring->Handle(), argumentPatch->ringOffset + static_cast<VkDeviceSize>(record) * args.stride + 4u, 4, &one);
-                        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                const std::array<RecordPlans::Operand, ArgumentPatchOperands> patchOperands{
+                    patchOperand(PatchArgumentPatch, handleBits(argumentPatch->source)), patchOperand(PatchArgumentPatch + 1u, argumentPatch->sourceOffset), patchOperand(PatchArgumentPatch + 2u, argumentPatch->sourceDevice), patchOperand(PatchArgumentPatch + 3u, argumentPatch->ringOffset),
+                    patchOperand(PatchArgumentPatch + 4u, args.count), patchOperand(PatchArgumentPatch + 5u, args.stride), patchOperand(PatchArgumentPatch + 6u, args.recordBytes),
+                    patchOperand(PatchArgumentPatch + 7u, args.vertexRule == Rule::Constant ? 1u : 0u), patchOperand(PatchArgumentPatch + 8u, args.vertexConstant), patchOperand(PatchArgumentPatch + 9u, args.instanceRule == Rule::Constant ? 1u : 0u), patchOperand(PatchArgumentPatch + 10u, args.instanceConstant),
+                    fixedOperand(minOneInstance() ? 1u : 0u)};
+                for (std::size_t index = 0; index + 1u < patchOperands.size(); ++index) emitPatch[PatchArgumentPatch + index] = patchOperands[index].value;
+                const auto issuePatch = [&](const RecordPlans::Issued& command) -> bool {
+                    if (command.op != RecordPlans::Op::ArgumentPatch || command.values.size() != ArgumentPatchOperands) return false;
+                    const auto values = command.values;
+                    auto patched = args;
+                    patched.count = static_cast<std::uint32_t>(values[4]);
+                    patched.stride = static_cast<std::uint32_t>(values[5]);
+                    patched.recordBytes = static_cast<std::uint32_t>(values[6]);
+                    patched.vertexRule = values[7] != 0u ? Rule::Constant : Rule::InPlace;
+                    patched.vertexConstant = static_cast<std::uint32_t>(values[8]);
+                    patched.instanceRule = values[9] != 0u ? Rule::Constant : Rule::InPlace;
+                    patched.instanceConstant = static_cast<std::uint32_t>(values[10]);
+                    const bool minOne = values[11] != 0u;
+                    const auto source = handleFrom<VkBuffer>(values[0]);
+                    const auto sourceOffset = static_cast<VkDeviceSize>(values[1]);
+                    const auto sourceDevice = static_cast<VkDeviceAddress>(values[2]);
+                    const auto ringOffset = static_cast<VkDeviceSize>(values[3]);
+                    const Graphics::Recorder::DrawArgumentRules rules{patched.count, patched.stride / 4u, patched.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), patched.vertexRule == Rule::Constant ? 1u : 0u, patched.VertexDwordOffset() / 4u, patched.vertexConstant, (patched.instanceRule == Rule::Constant ? 1u : 0u) | (minOne ? 2u : 0u), patched.InstanceDwordOffset() / 4u, patched.instanceConstant};
+                    if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + ringOffset, rules)) {
+                        totals.checkedArguments++;
+                    } else {
+                        PatchIndirectArguments(context, commands, patched, source, sourceOffset, ring->Handle(), ringOffset);
+                        if (minOne) {
+                            const std::uint32_t one = 1u;
+                            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                            for (std::uint32_t record = 0; record < patched.count; ++record) context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, ring->Handle(), ringOffset + static_cast<VkDeviceSize>(record) * patched.stride + 4u, 4, &one);
+                            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                        }
                     }
+                    totals.patchedArguments++;
+                    return true;
+                };
+                bool emittedPatch = false;
+                if (planned.emitting) {
+                    RecordPlans::FunctionSink sink(issuePatch);
+                    const auto stop = RecordPlans::EmitList(planned.plan->list, {emitBatch, emitPatch, {}}, sink, 0u, leadingPatches);
+                    if (stop == RecordPlans::EmitStop::Sink) {
+                        reason = "emitted argument patch refused";
+                        return false;
+                    }
+                    emittedPatch = stop == RecordPlans::EmitStop::None;
+                    if (emittedPatch) listCommand(RecordPlans::Op::ArgumentPatch, patchOperands);
+                    else emitFallback(RecordPlans::EmitMiss::List);
                 }
-                totals.patchedArguments++;
+                if (!emittedPatch && !issueCommand(issuePatch, RecordPlans::Op::ArgumentPatch, patchOperands)) {
+                    reason = "argument patch refused";
+                    return false;
+                }
             }
             if (meshArgumentPatch) {
                 const auto& rules = meshArgumentPatch->rules;
@@ -9814,7 +9888,7 @@ private:
             emitFallback(RecordPlans::EmitMiss::List);
         }
         const auto indexType = parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-        planned.emitShape = (std::uint64_t{1} << 40u) | static_cast<std::uint64_t>(setDynamicCounts[0]) | (static_cast<std::uint64_t>(setDynamicCounts[1]) << 8u) | (static_cast<std::uint64_t>(vertexBuffers.size()) << 16u) | (sets.split ? std::uint64_t{1} << 32u : 0u) | (indexInput ? std::uint64_t{1} << 33u : 0u) | (parameters.indirect ? std::uint64_t{1} << 34u : 0u) | (parameters.indexed ? std::uint64_t{1} << 35u : 0u);
+        planned.emitShape = (std::uint64_t{1} << 40u) | static_cast<std::uint64_t>(setDynamicCounts[0]) | (static_cast<std::uint64_t>(setDynamicCounts[1]) << 8u) | (static_cast<std::uint64_t>(vertexBuffers.size()) << 16u) | (sets.split ? std::uint64_t{1} << 32u : 0u) | (indexInput ? std::uint64_t{1} << 33u : 0u) | (parameters.indirect ? std::uint64_t{1} << 34u : 0u) | (parameters.indexed ? std::uint64_t{1} << 35u : 0u) | (argumentPatch ? std::uint64_t{1} << 36u : 0u);
         emitBatch[BatchSet0] = handleBits(descriptorSets[0]);
         emitBatch[BatchSet0 + 1u] = sets.split ? handleBits(descriptorSets[1]) : 0u;
         emitBatch[BatchHeap] = handleBits(heapSet);
@@ -9847,7 +9921,7 @@ private:
         if (planned.emitting && planned.plan->emitShape != planned.emitShape) emitFallback(RecordPlans::EmitMiss::List);
         if (planned.emitting) {
             RecordPlans::FunctionSink sink(issueDraw);
-            const auto stop = RecordPlans::EmitList(planned.plan->list, {emitBatch, emitPatch, std::span<const std::byte>(block)}, sink);
+            const auto stop = RecordPlans::EmitList(planned.plan->list, {emitBatch, emitPatch, std::span<const std::byte>(block)}, sink, planned.plan->list.Leading(RecordPlans::Op::ArgumentPatch));
             if (stop == RecordPlans::EmitStop::Sink) {
                 reason = "emitted draw command refused";
                 return false;
@@ -11561,6 +11635,7 @@ private:
         std::uint64_t keyShape = 0;
         RecordPlans::PassInputs passInputs;
         RecordPlans::PassDecision pass;
+        RecordPlans::IndirectRules indirect;
         bool listing = false;
         bool emitting = false;
         bool emitted = false;
@@ -11579,7 +11654,9 @@ private:
     static constexpr std::uint16_t PatchIndexBuffer = 80;
     static constexpr std::uint16_t PatchParameters = 83;
     static constexpr std::uint16_t PatchArguments = 88;
-    static constexpr std::size_t PatchSlots = 90;
+    static constexpr std::uint16_t PatchArgumentPatch = 90;
+    static constexpr std::size_t ArgumentPatchOperands = 12;
+    static constexpr std::size_t PatchSlots = 101;
     RecordPlans::CommandList emitList;
     std::vector<RecordPlans::Operand> emitOperands;
     std::array<std::uint64_t, BatchSlots> emitBatch{};

@@ -830,7 +830,9 @@ void testDecidePass() {
     }), false);
     Expect(!snapshot.forced && snapshot.snapshot && snapshot.indirect == Indirect::Snapshot, "a snapshotted indirect draw continues the pass");
     Expect(DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), true).forced && !DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), false).forced, "an argument patch forces the pass only when indirect draws continue it");
-    Expect(TapesIndirect(Indirect::None) && TapesIndirect(Indirect::Snapshot) && !TapesIndirect(Indirect::Patched) && !TapesIndirect(Indirect::Mirror) && !TapesIndirect(Indirect::Mesh), "only direct and snapshotted draws go on the tape");
+    Expect(TapesIndirect(Indirect::None, false) && TapesIndirect(Indirect::Snapshot, false) && !TapesIndirect(Indirect::Patched, false) && !TapesIndirect(Indirect::Mirror, false) && !TapesIndirect(Indirect::Mesh, false), "with indirect plans off only direct and snapshotted draws go on the tape");
+    Expect(TapesIndirect(Indirect::Patched, true) && TapesIndirect(Indirect::Mirror, true) && TapesIndirect(Indirect::Snapshot, true) && !TapesIndirect(Indirect::Count, true) && !TapesIndirect(Indirect::Mesh, true) && !TapesIndirect(Indirect::Prepatched, true), "with indirect plans on, patched and in-place arguments go on the tape and counted, mesh and prepatched ones do not");
+    Expect(TapesIndirect(Indirect::Mirror) == IndirectTapeEnabled() && IndirectTapeEnabled(), "indirect plans are on by default");
     Expect(with([](PassInputs& value) { value.depth = false; }).Value() != inputs.Value(), "pass inputs values differ per input");
 }
 
@@ -1032,7 +1034,8 @@ constexpr std::uint16_t VertexOffsetSlot = 48;
 constexpr std::uint16_t IndexSlot = 80;
 constexpr std::uint16_t ParameterSlot = 83;
 constexpr std::uint16_t ArgumentSlot = 88;
-constexpr std::size_t PatchCount = 90;
+constexpr std::uint16_t ArgumentPatchSlot = 90;
+constexpr std::size_t PatchCount = 101;
 
 struct DrawFrame {
     std::uint64_t layout = 0x700u;
@@ -1274,6 +1277,182 @@ void testEmitVerify() {
     Expect(store.Find(key, 3u) == nullptr && store.Poisoned(key, 2u + PoisonFrames - 1u) && !store.Poisoned(key, 2u + PoisonFrames), "an emit mismatch poisons the plan for 30 frames");
 }
 
+struct IndirectFrame {
+    Indirect indirect = Indirect::Patched;
+    std::uint64_t layout = 0x720u;
+    std::uint64_t set = 0x9200u;
+    std::uint64_t heap = 0x9900u;
+    std::vector<std::uint32_t> dynamic{0x180u};
+    std::uint64_t pushStages = 0x11u;
+    std::uint64_t indexBuffer = 0xc000u;
+    std::uint64_t indexOffset = 0x200u;
+    std::uint64_t source = 0x7100u;
+    std::uint64_t sourceOffset = 0x3000u;
+    std::uint64_t sourceDevice = 0x7f0000100000ull;
+    std::uint64_t ring = 0x7200u;
+    std::uint64_t ringOffset = 0x40u;
+    std::uint32_t count = 1u;
+    std::uint32_t stride = 20u;
+    bool vertexConstant = true;
+    std::uint32_t vertexValue = 0u;
+    std::array<std::byte, 128> block{};
+};
+
+IndirectRules rulesOf(const IndirectFrame& frame) {
+    IndirectRules rules;
+    rules.indirect = frame.indirect;
+    rules.indexed = true;
+    rules.checked = frame.indirect == Indirect::Patched && frame.sourceDevice != 0u;
+    rules.recordBytes = 20u;
+    rules.stride = frame.stride;
+    rules.vertexConstant = frame.vertexConstant;
+    return rules;
+}
+
+bool fullIndirectDraw(const IndirectFrame& frame, CommandList* list, CommandSink& prePass, CommandSink& inPass, Emitted& emitted) {
+    bool ok = true;
+    const bool patches = frame.indirect == Indirect::Patched;
+    if (patches) {
+        const std::array patch{patched(ArgumentPatchSlot, frame.source), patched(ArgumentPatchSlot + 1u, frame.sourceOffset), patched(ArgumentPatchSlot + 2u, frame.sourceDevice), patched(ArgumentPatchSlot + 3u, frame.ringOffset), patched(ArgumentPatchSlot + 4u, frame.count), patched(ArgumentPatchSlot + 5u, frame.stride), patched(ArgumentPatchSlot + 6u, 20u), patched(ArgumentPatchSlot + 7u, frame.vertexConstant ? 1u : 0u), patched(ArgumentPatchSlot + 8u, frame.vertexValue), patched(ArgumentPatchSlot + 9u, 0u), patched(ArgumentPatchSlot + 10u, 0u), fixed(0u)};
+        ok = issue(list, prePass, Op::ArgumentPatch, patch);
+        for (std::size_t index = 0; index + 1u < patch.size(); ++index) emitted.patch[ArgumentPatchSlot + index] = patch[index].value;
+    }
+    std::vector<Operand> operands{fixed(0u), fixed(frame.layout), fixed(0u), batched(SetSlot, frame.set), fixed(frame.dynamic.size())};
+    for (std::size_t index = 0; index < frame.dynamic.size(); ++index) operands.push_back(patched(static_cast<std::uint16_t>(DynamicSlot + index), frame.dynamic[index]));
+    ok = ok && issue(list, inPass, Op::Sets, operands);
+    const std::array heap{fixed(0u), fixed(frame.layout), fixed(2u), batched(HeapSlot, frame.heap), fixed(0u)};
+    ok = ok && issue(list, inPass, Op::Sets, heap);
+    const std::array push{fixed(frame.pushStages)};
+    ok = ok && issue(list, inPass, Op::Push, push, frame.block);
+    const std::array index{patched(IndexSlot, frame.indexBuffer), patched(IndexSlot + 1u, frame.indexOffset), patched(IndexSlot + 2u, 1u)};
+    ok = ok && issue(list, inPass, Op::Index, index);
+    const auto arguments = patches ? frame.ring : frame.source;
+    const auto offset = patches ? frame.ringOffset : frame.sourceOffset;
+    const std::array draw{patched(ArgumentSlot, arguments), patched(ArgumentSlot + 1u, offset), patched(ParameterSlot, frame.count), patched(ParameterSlot + 1u, frame.stride)};
+    ok = ok && issue(list, inPass, Op::DrawIndexedIndirect, draw);
+    emitted.batch[SetSlot] = frame.set;
+    emitted.batch[HeapSlot] = frame.heap;
+    for (std::size_t slot = 0; slot < frame.dynamic.size(); ++slot) emitted.patch[DynamicSlot + slot] = frame.dynamic[slot];
+    emitted.patch[IndexSlot] = frame.indexBuffer;
+    emitted.patch[IndexSlot + 1u] = frame.indexOffset;
+    emitted.patch[IndexSlot + 2u] = 1u;
+    emitted.patch[ParameterSlot] = frame.count;
+    emitted.patch[ParameterSlot + 1u] = frame.stride;
+    emitted.patch[ArgumentSlot] = arguments;
+    emitted.patch[ArgumentSlot + 1u] = offset;
+    return ok;
+}
+
+struct TapedIndirect {
+    IssuedLog prePass;
+    IssuedLog inPass;
+    EmitStop pre = EmitStop::None;
+    EmitStop draw = EmitStop::None;
+};
+
+TapedIndirect emitIndirect(const Plan& plan, const Emitted& values, const IndirectFrame& frame) {
+    TapedIndirect out;
+    const auto leading = plan.list.Leading(Op::ArgumentPatch);
+    if (leading != 0u) out.pre = EmitList(plan.list, {values.batch, values.patch, {}}, out.prePass, 0u, leading);
+    out.draw = EmitList(plan.list, {values.batch, values.patch, frame.block}, out.inPass, leading);
+    return out;
+}
+
+bool relearnIfMoved(Store& store, Plan*& plan, const IndirectFrame& frame, const std::shared_ptr<const Lane>& lane, std::uint32_t position, std::uint64_t frameNumber) {
+    if (plan != nullptr && CheckIndirect(plan->indirect, rulesOf(frame)) == IndirectCheck::Holds) return false;
+    auto learned = makePlan(lane, position, {});
+    learned.taped = true;
+    learned.indirect = rulesOf(frame);
+    learned.passInputs.indirectClass = frame.indirect;
+    learned.pass.indirect = frame.indirect;
+    IssuedLog pre;
+    IssuedLog in;
+    Emitted unused;
+    static_cast<void>(fullIndirectDraw(frame, &learned.list, pre, in, unused));
+    plan = &store.Learn(std::move(learned), frameNumber);
+    return true;
+}
+
+void testIndirectTape() {
+    IndirectFrame learnedFrame;
+    CommandList list;
+    IssuedLog learnPre;
+    IssuedLog learnIn;
+    Emitted unused;
+    Expect(fullIndirectDraw(learnedFrame, &list, learnPre, learnIn, unused), "indirect: the full path issues and learns a patched indirect draw");
+    Expect(list.Leading(Op::ArgumentPatch) == 1u && list.Uses(Op::DrawIndexedIndirect) && list.Size() == 6u, "indirect: the learned list opens with the argument patch and ends with the indexed indirect draw");
+    Expect(list.PatchSlots() == ArgumentPatchSlot + 11u, "indirect: the argument patch's operands are patched slots");
+    Plan plan;
+    plan.list = list;
+    plan.indirect = rulesOf(learnedFrame);
+    IndirectFrame moved = learnedFrame;
+    moved.sourceOffset = 0x9a40u;
+    moved.sourceDevice = 0x7f00002a0000ull;
+    moved.ringOffset = 0x1c80u;
+    moved.indexOffset = 0x880u;
+    moved.dynamic = {0x2240u};
+    moved.set = 0x9300u;
+    moved.vertexValue = 7u;
+    IssuedLog fullPre;
+    IssuedLog fullIn;
+    Emitted values;
+    Expect(fullIndirectDraw(moved, nullptr, fullPre, fullIn, values), "indirect: the full path issues the moved patched draw");
+    Expect(CheckIndirect(plan.indirect, rulesOf(moved)) == IndirectCheck::Holds, "indirect: moved arguments, ring offset and constants keep the class and rules");
+    auto taped = emitIndirect(plan, values, moved);
+    Expect(taped.pre == EmitStop::None && taped.draw == EmitStop::None, "indirect: the taped patch pass and draw emit");
+    Expect(DifferenceIn(fullPre, taped.prePass) == nullptr && DifferenceIn(fullIn, taped.inPass) == nullptr, "indirect: the taped patch pass and draw equal the full path with moved arguments, ring offset and constants");
+    Expect(taped.prePass.entries.size() == 1u && taped.prePass.values[1] == 0x9a40u && taped.prePass.values[3] == 0x1c80u && taped.inPass.values[taped.inPass.entries.back().first + 1u] == 0x1c80u, "indirect: the patch pass reads the moved source and the draw reads the new ring offset");
+    IndirectFrame mirror = learnedFrame;
+    mirror.indirect = Indirect::Mirror;
+    CommandList mirrorList;
+    IssuedLog mirrorPre;
+    IssuedLog mirrorIn;
+    Expect(fullIndirectDraw(mirror, &mirrorList, mirrorPre, mirrorIn, unused) && mirrorList.Leading(Op::ArgumentPatch) == 0u && mirrorPre.entries.empty(), "indirect: an in-place draw learns no patch pass");
+    Plan mirrorPlan;
+    mirrorPlan.list = mirrorList;
+    mirrorPlan.indirect = rulesOf(mirror);
+    IndirectFrame mirrorMoved = mirror;
+    mirrorMoved.sourceOffset = 0x5f00u;
+    mirrorMoved.source = 0x7180u;
+    IssuedLog mirrorFullPre;
+    IssuedLog mirrorFullIn;
+    Emitted mirrorValues;
+    static_cast<void>(fullIndirectDraw(mirrorMoved, nullptr, mirrorFullPre, mirrorFullIn, mirrorValues));
+    const auto mirrorTaped = emitIndirect(mirrorPlan, mirrorValues, mirrorMoved);
+    Expect(mirrorTaped.prePass.entries.empty() && mirrorTaped.draw == EmitStop::None && DifferenceIn(mirrorFullIn, mirrorTaped.inPass) == nullptr, "indirect: a taped in-place draw reads its moved mirror buffer and offset");
+    Expect(CheckIndirect(plan.indirect, rulesOf(mirror)) == IndirectCheck::Class, "indirect: patched to in-place is a class change");
+    auto copied = learnedFrame;
+    copied.sourceDevice = 0u;
+    Expect(CheckIndirect(plan.indirect, rulesOf(copied)) == IndirectCheck::Rules, "indirect: a patch pass without a device source changes the rules");
+    auto inPlace = learnedFrame;
+    inPlace.vertexConstant = false;
+    Expect(CheckIndirect(plan.indirect, rulesOf(inPlace)) == IndirectCheck::Rules, "indirect: another vertex rule changes the rules");
+    IssuedLog expectedPatched;
+    static_cast<void>(EmitList(plan.list, {mirrorValues.batch, mirrorValues.patch, mirrorMoved.block}, expectedPatched));
+    const auto* differs = DifferenceIn(expectedPatched, mirrorFullIn);
+    Expect(differs != nullptr && std::string_view(differs) == "command 0: descriptor sets where argument patch was emitted", std::string("indirect: verify names the missing patch pass, got ") + (differs != nullptr ? differs : "nothing"));
+    Store store;
+    auto lane = std::make_shared<const Lane>();
+    Plan* held = nullptr;
+    Expect(relearnIfMoved(store, held, learnedFrame, lane, 5u, 1u) && held != nullptr && held->list.Leading(Op::ArgumentPatch) == 1u, "indirect: the first patched draw learns its plan");
+    Expect(!relearnIfMoved(store, held, moved, lane, 5u, 2u), "indirect: a moved patched draw keeps its plan");
+    Expect(relearnIfMoved(store, held, mirrorMoved, lane, 5u, 3u) && held != nullptr && held->indirect.indirect == Indirect::Mirror && held->list.Leading(Op::ArgumentPatch) == 0u, "indirect: a class change falls back and relearns the in-place list");
+    const auto relearned = emitIndirect(*held, mirrorValues, mirrorMoved);
+    Expect(relearned.draw == EmitStop::None && DifferenceIn(mirrorFullIn, relearned.inPass) == nullptr, "indirect: the relearned plan emits the in-place draw as the full path does");
+    Expect(store.Find(held->key, 4u) == held, "indirect: the relearned plan replaces the old one under the same key");
+    const auto mirrorFull = CountedIndirect(Indirect::Mirror, Hit::Full);
+    const auto patchedPartial = CountedIndirect(Indirect::Patched, Hit::Partial);
+    const auto countIneligible = CountedIndirectIneligible(Indirect::Count);
+    NoteIndirect(Indirect::Mirror, Hit::Full);
+    NoteIndirect(Indirect::Patched, Hit::Partial);
+    NoteIndirect(Indirect::Count, Hit::Miss, Miss::Ineligible);
+    NoteIndirect(Indirect::Count, Hit::Miss, Miss::IndirectClass);
+    Expect(CountedIndirect(Indirect::Mirror, Hit::Full) == mirrorFull + 1u && CountedIndirect(Indirect::Patched, Hit::Partial) == patchedPartial + 1u && CountedIndirectIneligible(Indirect::Count) == countIneligible + 1u, "indirect: the census counts hits per argument class and ineligible draws");
+    const auto line = CensusLine();
+    Expect(line.find("; indirect draws snapshot full") != std::string::npos && line.find("mirror full 1") != std::string::npos && line.find("count full 0, partial 0, ineligible 1, missed 1") != std::string::npos && line.find("mesh full") != std::string::npos, "indirect: [recode-record-replay] lists indirect draws by class, got " + line);
+    Expect(MissName(Miss::IndirectClass) == "indirect class" && IndirectName(Indirect::Patched) == "patched", "indirect: the class miss and class names");
+}
+
 void testEmitFallbacks() {
     EmitState state;
     Expect(CheckEmit(state) == EmitMiss::None, "a full hit with every check holding emits");
@@ -1468,6 +1647,7 @@ int main() {
     testEmitMatchesFullPath();
     testEmitStops();
     testEmitVerify();
+    testIndirectTape();
     testEmitFallbacks();
     testEmitOff();
     microBenchmark();

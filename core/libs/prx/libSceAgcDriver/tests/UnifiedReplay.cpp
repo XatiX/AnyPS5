@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -401,10 +402,10 @@ void testGpuWritten() {
     draw.structure.patchCount = 3u;
     ExpectMiss(Plans::Gate(draw, 3u), Plans::Miss::None, "gpu: a direct draw passes the gate");
     draw.draw.indirect = true;
-    ExpectMiss(Plans::Gate(draw, 3u), Plans::Miss::GpuWritten, "gpu: an indirect draw's base vertex and instance are written by the GPU");
+    ExpectMiss(Plans::Gate(draw, 3u, false), Plans::Miss::GpuWritten, "gpu: with indirect plans off an indirect draw is refused");
     draw.draw.indirect = false;
     draw.kind = OpKind::DrawIndirect;
-    ExpectMiss(Plans::Gate(draw, 3u), Plans::Miss::GpuWritten, "gpu: an indirect draw kind");
+    ExpectMiss(Plans::Gate(draw, 3u, false), Plans::Miss::GpuWritten, "gpu: with indirect plans off an indirect draw kind is refused");
     auto& written = MemoryCore::Get().Written();
     const auto address = Address(&s.third.words[4]);
     static_cast<void>(written.Note(address, 16u, 1u));
@@ -1064,6 +1065,110 @@ void testTargetOverlaps() {
     Expect(pattern.empty(), "overlap: the moved draw has no overlap");
 }
 
+std::uint64_t IndirectKey(const AgcDriver::QueueState& queue, std::span<const std::uint32_t> packet, std::vector<PatchWord>& patch) {
+    auto keys = std::make_unique<StructKeys>();
+    Operation operation;
+    operation.kind = OpKind::DrawIndirect;
+    keys->Draw(operation, packet, queue);
+    const auto words = keys->Patch(operation);
+    patch.assign(words.begin(), words.end());
+    return operation.structure.key;
+}
+
+std::optional<DrawFacts> IndirectFacts(const AgcDriver::QueueState& queue, std::span<const std::uint32_t> packet) {
+    try {
+        const auto draw = AgcDriver::Pm4::ResolveDraw(packet, queue);
+        DrawFacts facts{draw.indexAddress, draw.indexCount, draw.indexSize, draw.instanceCount, draw.flags, draw.firstVertex, draw.firstInstance, draw.indexed, draw.indirect.has_value()};
+        if (draw.indirect) {
+            facts.indirectAddress = draw.indirect->arguments;
+            facts.indirectBytes = draw.indirect->RangeBytes();
+            if (draw.indirect->countIndirect) facts.countAddress = draw.indirect->countAddress;
+        }
+        return facts;
+    } catch (const std::exception& error) {
+        Expect(false, std::string("indirect: the draw packet does not resolve: ") + error.what());
+        return std::nullopt;
+    }
+}
+
+void testIndirectDraws() {
+    Operation gated;
+    gated.kind = OpKind::DrawIndirect;
+    gated.draw.indirect = true;
+    gated.structure.key = Key;
+    gated.structure.patchCount = 3u;
+    Expect(Plans::IsIndirectDraw(gated), "indirect: an indirect draw kind is an indirect draw");
+    ExpectMiss(Plans::Gate(gated, 3u, false), Plans::Miss::GpuWritten, "indirect: with indirect plans off an indirect draw is refused as GPU-written");
+    ExpectMiss(Plans::Gate(gated, 3u, true), Plans::Miss::None, "indirect: with indirect plans on an indirect draw passes the gate");
+    ExpectMiss(Plans::Gate(gated, 3u), Plans::Miss::None, "indirect: indirect plans are on by default");
+    auto scene = MakeScene();
+    if (scene == nullptr) return;
+    auto& s = *scene;
+    TargetBlocks blocks;
+    const Targets at{blocks.At(0), blocks.At(1), blocks.At(2), blocks.At(3)};
+    auto arguments = std::make_unique<std::array<Page, 2>>();
+    auto queue = TargetQueue(at);
+    queue.drawIndirectBase = Address(&(*arguments)[0]);
+    const std::array<std::uint32_t, 5> learnedPacket{0xc0032400u, 0x40u, 0u, 0u, 2u};
+    const auto state = Decoded(queue);
+    const auto facts = IndirectFacts(queue, learnedPacket);
+    Expect(state.has_value(), "indirect: the learning registers decode");
+    if (!state.has_value() || !facts.has_value()) return;
+    Expect(facts->indirect && facts->indirectAddress == queue.drawIndirectBase + 0x40u && facts->indirectBytes == 16u && facts->countAddress == 0u, "indirect: the draw's argument range is its base plus the packet offset, one 16-byte record");
+    s.operation.kind = OpKind::DrawIndirect;
+    s.operation.draw = *facts;
+    s.operation.structure.key = IndirectKey(queue, learnedPacket, s.patch);
+    s.operation.structure.patchCount = static_cast<std::uint32_t>(s.patch.size());
+    ExpectMiss(Plans::Gate(s.operation, s.patch.size()), Plans::Miss::None, "indirect: the decoded indirect draw passes the gate");
+    auto& plan = *s.plan;
+    plan.key = s.operation.structure.key;
+    plan.dispatch = false;
+    plan.compute.reset();
+    plan.patchCount = static_cast<std::uint32_t>(s.patch.size());
+    Plans::LearnPatch(plan, s.patch);
+    plan.targetUses.clear();
+    TargetUses(*state, plan.targetUses);
+    plan.state = std::make_shared<const AgcDriver::Graphics::State>(*state);
+    plan.overlaps.clear();
+    ResolvedDraw learned;
+    auto check = Plans::Check::Count;
+    ExpectMiss(Plans::Replay(plan, s.Live(), learned, check), Plans::Miss::None, "indirect: the learning draw replays");
+    Plans::OverlapPattern(learned, plan.overlaps);
+    const auto learnedArguments = facts->indirectAddress;
+    Expect(!learned.uses.empty() && learned.uses[0] == GuestUse{learnedArguments, 16u, false} && learned.complete, "indirect: the argument range is the draw's first use");
+    for (const auto& [position, word] : plan.compared) Expect(word.Source() != PatchSource::Packet && word.Source() != PatchSource::Scalar, "indirect: no argument offset or base word is compared");
+    const std::array<std::uint32_t, 5> movedPacket{0xc0032400u, 0x180u, 0u, 0u, 2u};
+    queue.drawIndirectBase = Address(&(*arguments)[1]);
+    const auto learnedPatch = s.patch;
+    Expect(IndirectKey(queue, movedPacket, s.patch) == plan.key, "indirect: a moved argument base and offset keep the structural key");
+    Expect(s.patch != learnedPatch, "indirect: the moved argument base and offset are patch words");
+    const auto movedFacts = IndirectFacts(queue, movedPacket);
+    if (!movedFacts.has_value()) return;
+    s.operation.draw = *movedFacts;
+    ResolvedDraw replayed;
+    ExpectMiss(Plans::Replay(plan, s.Live(), replayed, check), Plans::Miss::None, "indirect: the plan replays with a moved argument address");
+    const auto movedArguments = movedFacts->indirectAddress;
+    Expect(Uses(replayed, movedArguments, 16u) && !Uses(replayed, learnedArguments, 16u), "indirect: the replay reads the moved argument range");
+    ResolvedDraw full{s.operation, {}, {}, true};
+    full.uses.push_back({movedFacts->indirectAddress, movedFacts->indirectBytes, false});
+    full.uses.insert(full.uses.end(), learned.uses.begin() + 1, learned.uses.end());
+    full.decodeReads = learned.decodeReads;
+    full.targetBegin = learned.targetBegin;
+    full.targetEnd = learned.targetEnd;
+    full.imageBegin = learned.imageBegin;
+    full.stages = learned.stages;
+    full.state = learned.state;
+    full.layout = learned.layout;
+    const auto difference = Plans::Difference(replayed, full);
+    Expect(difference.empty(), "indirect: the replay differs from the full resolve's argument range and learned remainder in " + difference);
+    for (auto& page : *arguments) page.words.fill(0xdeadbeefu);
+    ResolvedDraw rewritten;
+    ExpectMiss(Plans::Replay(plan, s.Live(), rewritten, check), Plans::Miss::None, "indirect: new argument words replay");
+    Expect(Plans::Difference(replayed, rewritten).empty(), "indirect: the resolve does not depend on the argument words");
+    const auto rewrittenFacts = IndirectFacts(queue, movedPacket);
+    Expect(rewrittenFacts.has_value() && rewrittenFacts->indirectAddress == movedFacts->indirectAddress && rewrittenFacts->indirectBytes == movedFacts->indirectBytes && rewrittenFacts->instanceCount == movedFacts->instanceCount && rewrittenFacts->indexCount == movedFacts->indexCount, "indirect: the decoded draw facts do not read the argument words");
+}
+
 void benchmarkTargets() {
     auto scene = MakeScene();
     if (scene == nullptr) return;
@@ -1145,6 +1250,7 @@ int main() {
     testEquivalenceWithBuilders();
     testMovedTargets();
     testTargetOverlaps();
+    testIndirectDraws();
     benchmark();
     benchmarkTargets();
     if (failures != 0) {

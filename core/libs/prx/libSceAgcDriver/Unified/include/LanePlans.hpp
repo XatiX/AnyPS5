@@ -65,6 +65,9 @@ enum class Count : std::uint8_t {
     VerifyCompared,
     VerifyMismatches,
     TargetsMoved,
+    IndirectLearned,
+    IndirectReplayed,
+    IndirectMissed,
     Count,
 };
 
@@ -79,6 +82,8 @@ inline constexpr std::size_t TargetBases = 37;
 inline constexpr std::uint32_t AddressKeyBits = 0xffu;
 
 [[nodiscard]] bool Enabled();
+[[nodiscard]] bool IndirectEnabled();
+[[nodiscard]] bool IsIndirectDraw(const Operation& operation);
 [[nodiscard]] std::uint32_t VerifyEvery();
 [[nodiscard]] bool VerifyFrame(std::uint64_t frame);
 [[nodiscard]] std::uint64_t Frame();
@@ -183,7 +188,7 @@ struct Live {
 [[nodiscard]] bool IsTargetAddress(std::uint32_t contextOffset);
 void LearnPatch(Plan& plan, std::span<const PatchWord> patch);
 void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& pattern);
-[[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords);
+[[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = IndirectEnabled());
 [[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved = nullptr);
 [[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
 [[nodiscard]] std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full);

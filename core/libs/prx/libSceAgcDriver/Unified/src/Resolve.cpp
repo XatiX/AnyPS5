@@ -1748,6 +1748,7 @@ private:
         }
         if (miss == Plans::Miss::Check && check != Plans::Check::Count) Plans::NoteCheck(check);
         if (attempt.learn) attempt.patch.assign(patch.begin(), patch.end());
+        if (miss != Plans::Miss::GpuWritten && Plans::IsIndirectDraw(operation)) Plans::Note(miss == Plans::Miss::None ? Plans::Count::IndirectReplayed : Plans::Count::IndirectMissed);
         Plans::Note(miss);
         StageCosts::Note(StageCosts::Stage::Replay, elapsed(started), miss == Plans::Miss::None ? 1u : 0u);
         return attempt;
@@ -1891,6 +1892,7 @@ private:
         plan->layout = draw.layout;
         plan->bytes = Plans::EstimateBytes(*plan);
         Plans::Note(Plans::Count::Learned);
+        if (Plans::IsIndirectDraw(job.operation)) Plans::Note(Plans::Count::IndirectLearned);
         Plans::Store(std::move(plan), frame);
     }
 

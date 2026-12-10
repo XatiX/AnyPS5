@@ -23,6 +23,7 @@ constexpr std::size_t PassChecks = static_cast<std::size_t>(PassCheck::Count);
 constexpr std::size_t RunChecks = static_cast<std::size_t>(RunCheck::Count);
 constexpr std::size_t EmitMisses = static_cast<std::size_t>(EmitMiss::Count);
 constexpr std::size_t Pieces = static_cast<std::size_t>(Piece::Count);
+constexpr std::size_t IndirectHits = IndirectClasses * Hits;
 
 struct Counters {
     std::array<std::atomic<std::uint64_t>, Kinds> emits{};
@@ -39,6 +40,10 @@ struct Counters {
     std::array<std::atomic<std::uint64_t>, Flushes> flushes{};
     std::array<std::atomic<std::uint64_t>, PassChecks> passFailures{};
     std::array<std::atomic<std::uint64_t>, RunChecks> runChecks{};
+    std::array<std::atomic<std::uint64_t>, IndirectHits> indirectHits{};
+    std::array<std::atomic<std::uint64_t>, IndirectClasses> indirectIneligible{};
+    std::array<std::uint64_t, IndirectHits> reportedIndirectHits{};
+    std::array<std::uint64_t, IndirectClasses> reportedIndirectIneligible{};
     std::mutex reportMutex;
     std::array<std::uint64_t, Misses> reportedMisses{};
     std::array<std::uint64_t, Misses> reportedRunMisses{};
@@ -691,8 +696,41 @@ std::string_view PassCheckName(PassCheck check) {
     return "?";
 }
 
-bool TapesIndirect(Indirect indirect) {
-    return indirect == Indirect::None || indirect == Indirect::Snapshot;
+bool IndirectTapeEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_INDIRECT_PLANS");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+bool TapesIndirect(Indirect indirect, bool gpuWritten) {
+    if (indirect == Indirect::None || indirect == Indirect::Snapshot) return true;
+    return gpuWritten && (indirect == Indirect::Mirror || indirect == Indirect::Patched);
+}
+
+std::string_view IndirectName(Indirect indirect) {
+    switch (indirect) {
+        case Indirect::None: return "direct";
+        case Indirect::Snapshot: return "snapshot";
+        case Indirect::Prepatched: return "prepatched";
+        case Indirect::Patched: return "patched";
+        case Indirect::Mirror: return "mirror";
+        case Indirect::Count: return "count";
+        case Indirect::Mesh: return "mesh";
+    }
+    return "?";
+}
+
+std::uint64_t IndirectRules::Value() const {
+    auto hash = mix(0x696e646972656374ull, static_cast<std::uint64_t>(indirect));
+    hash = mix(hash, (indexed ? 1u : 0u) | (checked ? 2u : 0u) | (vertexConstant ? 4u : 0u) | (instanceConstant ? 8u : 0u));
+    return mix(hash, (static_cast<std::uint64_t>(recordBytes) << 32u) | stride);
+}
+
+IndirectCheck CheckIndirect(const IndirectRules& learned, const IndirectRules& now) {
+    if (learned.indirect != now.indirect) return IndirectCheck::Class;
+    return learned == now ? IndirectCheck::Holds : IndirectCheck::Rules;
 }
 
 std::uint64_t PassInputs::Value() const {
@@ -756,19 +794,29 @@ bool CommandList::Uses(Op op) const {
     return std::ranges::any_of(commands, [&](const Encoded& command) { return command.op == op; });
 }
 
+std::size_t CommandList::Leading(Op op) const {
+    std::size_t count = 0;
+    while (count < commands.size() && commands[count].op == op) ++count;
+    return count;
+}
+
 std::span<const Operand> CommandList::OperandsOf(const Encoded& command) const {
     if (command.first + command.count > operands.size()) return {};
     return std::span<const Operand>(operands).subspan(command.first, command.count);
 }
 
-EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink) {
-    if (list.Empty()) return EmitStop::Empty;
-    for (const auto& operand : list.operands) {
-        if (operand.source == Source::Batch && operand.slot >= values.batch.size()) return EmitStop::Batch;
-        if (operand.source == Source::Patched && operand.slot >= values.patch.size()) return EmitStop::Patch;
+EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink, std::size_t first, std::size_t end) {
+    end = std::min(end, list.commands.size());
+    if (list.Empty() || first >= end) return EmitStop::Empty;
+    const auto commands = std::span<const Encoded>(list.commands).subspan(first, end - first);
+    for (const auto& command : commands) {
+        for (const auto& operand : list.OperandsOf(command)) {
+            if (operand.source == Source::Batch && operand.slot >= values.batch.size()) return EmitStop::Batch;
+            if (operand.source == Source::Patched && operand.slot >= values.patch.size()) return EmitStop::Patch;
+        }
     }
     std::array<std::uint64_t, EmitOperands> resolved{};
-    for (const auto& command : list.commands) {
+    for (const auto& command : commands) {
         const auto operands = list.OperandsOf(command);
         if (operands.size() != command.count) return EmitStop::Patch;
         for (std::size_t index = 0; index < operands.size(); ++index) {
@@ -806,6 +854,7 @@ std::string_view OpName(Op op) {
         case Op::DrawIndexedIndirect: return "indexed indirect draw";
         case Op::Dispatch: return "dispatch";
         case Op::DispatchIndirect: return "indirect dispatch";
+        case Op::ArgumentPatch: return "argument patch";
         case Op::Count: break;
     }
     return "?";
@@ -1154,6 +1203,24 @@ void NoteHit(Kind kind, Hit hit, Miss miss) {
     if (hit == Hit::Miss) all.kindMisses[static_cast<std::size_t>(kind) * Misses + static_cast<std::size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
 }
 
+void NoteIndirect(Indirect indirect, Hit hit, Miss miss) {
+    const auto at = static_cast<std::size_t>(indirect);
+    if (at >= IndirectClasses) return;
+    auto& all = counters();
+    all.indirectHits[at * Hits + static_cast<std::size_t>(hit)].fetch_add(1, std::memory_order_relaxed);
+    if (hit == Hit::Miss && miss == Miss::Ineligible) all.indirectIneligible[at].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t CountedIndirect(Indirect indirect, Hit hit) {
+    const auto at = static_cast<std::size_t>(indirect);
+    return at < IndirectClasses ? counters().indirectHits[at * Hits + static_cast<std::size_t>(hit)].load(std::memory_order_relaxed) : 0u;
+}
+
+std::uint64_t CountedIndirectIneligible(Indirect indirect) {
+    const auto at = static_cast<std::size_t>(indirect);
+    return at < IndirectClasses ? counters().indirectIneligible[at].load(std::memory_order_relaxed) : 0u;
+}
+
 void NoteFlush(Flush cause) {
     counters().flushes[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
 }
@@ -1214,6 +1281,7 @@ std::string_view MissName(Miss miss) {
         case Miss::Records: return "record generation";
         case Miss::RunCheck: return "run check";
         case Miss::Targets: return "pass targets";
+        case Miss::IndirectClass: return "indirect class";
         case Miss::Count: break;
     }
     return "?";
@@ -1232,7 +1300,11 @@ void ResetCounts() {
     for (auto& value : all.emits) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.emitMisses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.pieces) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.indirectHits) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.indirectIneligible) value.store(0, std::memory_order_relaxed);
     std::lock_guard lock(all.reportMutex);
+    all.reportedIndirectHits.fill(0);
+    all.reportedIndirectIneligible.fill(0);
     all.reportedEmits.fill(0);
     all.reportedEmitMisses.fill(0);
     all.reportedPieces.fill(0);
@@ -1384,8 +1456,25 @@ std::string CensusLine() {
             anyCause = true;
         }
         if (anyCause) line += ")";
-        std::snprintf(text, sizeof(text), ", draws on pass targets %llu, pass inputs changed %llu", get(Count::PassDraws), get(Count::PassInputsChanged));
+        std::snprintf(text, sizeof(text), ", draws on pass targets %llu, pass inputs changed %llu; indirect draws", get(Count::PassDraws), get(Count::PassInputsChanged));
         line += text;
+        bool firstClass = true;
+        for (const auto indirect : {Indirect::Snapshot, Indirect::Mirror, Indirect::Patched, Indirect::Count, Indirect::Mesh, Indirect::Prepatched}) {
+            const auto at = static_cast<std::size_t>(indirect);
+            std::array<std::uint64_t, Hits> classHits{};
+            for (std::size_t hit = 0; hit < Hits; ++hit) {
+                const auto now = all.indirectHits[at * Hits + hit].load(std::memory_order_relaxed);
+                classHits[hit] = now - all.reportedIndirectHits[at * Hits + hit];
+                all.reportedIndirectHits[at * Hits + hit] = now;
+            }
+            const auto ineligibleNow = all.indirectIneligible[at].load(std::memory_order_relaxed);
+            const auto ineligible = std::min(ineligibleNow - all.reportedIndirectIneligible[at], classHits[static_cast<std::size_t>(Hit::Miss)]);
+            all.reportedIndirectIneligible[at] += ineligible;
+            if (indirect == Indirect::Prepatched && classHits[0] + classHits[1] + classHits[2] == 0u) continue;
+            std::snprintf(text, sizeof(text), "%s %s full %llu, partial %llu, ineligible %llu, missed %llu", firstClass ? "" : ";", IndirectName(indirect).data(), static_cast<unsigned long long>(classHits[static_cast<std::size_t>(Hit::Full)]), static_cast<unsigned long long>(classHits[static_cast<std::size_t>(Hit::Partial)]), static_cast<unsigned long long>(ineligible), static_cast<unsigned long long>(classHits[static_cast<std::size_t>(Hit::Miss)] - ineligible));
+            line += text;
+            firstClass = false;
+        }
     }
     if (EmitEnabled()) {
         const auto delta = [](auto& now, auto& reported, std::size_t index) {

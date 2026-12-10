@@ -453,9 +453,21 @@ Miss MissOf(ReadLists::Outcome outcome) {
     }
 }
 
-Miss Gate(const Operation& operation, std::size_t patchWords) {
+bool IndirectEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_INDIRECT_PLANS");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+bool IsIndirectDraw(const Operation& operation) {
+    return IsDraw(operation.kind) && (operation.draw.indirect || operation.kind == OpKind::DrawIndirect);
+}
+
+Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans) {
     if (!IsDraw(operation.kind) && !IsDispatch(operation.kind)) return Miss::Sync;
-    if (IsDraw(operation.kind) && (operation.draw.indirect || operation.kind == OpKind::DrawIndirect)) return Miss::GpuWritten;
+    if (!indirectPlans && IsIndirectDraw(operation)) return Miss::GpuWritten;
     if (!operation.structure.Present() || patchWords == 0u || patchWords != operation.structure.patchCount) return Miss::Unplanned;
     return Miss::None;
 }
@@ -718,6 +730,8 @@ std::string CensusText() {
         checked(Check::Patch), checked(Check::TargetBits), checked(Check::TargetMemory), checked(Check::Program), checked(Check::UserData), checked(Check::Vertex), checked(Check::PartialThreads), checked(Check::Images), checked(Check::Owners), checked(Check::Slots), checked(Check::Threw), at(Miss::TargetOverlap), at(Miss::GpuWritten), at(Miss::Poisoned), at(Miss::VerifyFrame), at(Miss::Unplanned), at(Miss::Sync),
         counted(Count::Learned), counted(Count::Refused), counted(Count::Evicted), counted(Count::Poisoned), PlanCount(), static_cast<double>(PlanBytes()) / 1048576.0, counted(Count::VerifyCompared), counted(Count::VerifyMismatches));
     std::string line = text;
+    std::snprintf(text, sizeof(text), "; indirect draws planned %llu, replayed %llu, missed %llu", counted(Count::IndirectLearned), counted(Count::IndirectReplayed), counted(Count::IndirectMissed));
+    line += text;
     std::vector<std::pair<std::uint64_t, std::string>> reasons;
     {
         std::lock_guard lock(all.reasonMutex);

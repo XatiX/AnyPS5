@@ -39,6 +39,7 @@ enum class Miss : std::uint8_t {
     Records,
     RunCheck,
     Targets,
+    IndirectClass,
     Count,
 };
 
@@ -222,7 +223,31 @@ enum class PassCheck : std::uint8_t { None, Slots, Format, Samples, ViewClass, S
 
 enum class Indirect : std::uint8_t { None, Snapshot, Prepatched, Patched, Mirror, Count, Mesh };
 
-[[nodiscard]] bool TapesIndirect(Indirect indirect);
+inline constexpr std::size_t IndirectClasses = static_cast<std::size_t>(Indirect::Mesh) + 1u;
+
+[[nodiscard]] bool IndirectTapeEnabled();
+[[nodiscard]] bool TapesIndirect(Indirect indirect, bool gpuWritten = IndirectTapeEnabled());
+[[nodiscard]] std::string_view IndirectName(Indirect indirect);
+
+struct IndirectRules {
+    Indirect indirect = Indirect::None;
+    bool indexed = false;
+    bool checked = false;
+    std::uint32_t recordBytes = 0;
+    std::uint32_t stride = 0;
+    bool vertexConstant = false;
+    bool instanceConstant = false;
+
+    bool operator==(const IndirectRules&) const = default;
+    [[nodiscard]] std::uint64_t Value() const;
+};
+
+enum class IndirectCheck : std::uint8_t { Holds, Class, Rules };
+
+[[nodiscard]] IndirectCheck CheckIndirect(const IndirectRules& learned, const IndirectRules& now);
+void NoteIndirect(Indirect indirect, Hit hit, Miss miss = Miss::None);
+[[nodiscard]] std::uint64_t CountedIndirect(Indirect indirect, Hit hit);
+[[nodiscard]] std::uint64_t CountedIndirectIneligible(Indirect indirect);
 
 struct PassInputs {
     bool merges = false;
@@ -258,7 +283,7 @@ struct PassDecision {
 
 inline constexpr std::size_t EmitOperands = 96;
 
-enum class Op : std::uint8_t { Pass, Pipeline, Sets, Push, Vertex, Index, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect, Dispatch, DispatchIndirect, Count };
+enum class Op : std::uint8_t { Pass, Pipeline, Sets, Push, Vertex, Index, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect, Dispatch, DispatchIndirect, ArgumentPatch, Count };
 enum class Source : std::uint8_t { Plan, Batch, Patched };
 
 struct Operand {
@@ -308,6 +333,7 @@ public:
     [[nodiscard]] std::uint32_t BatchSlots() const;
     [[nodiscard]] std::uint32_t PatchSlots() const;
     [[nodiscard]] bool Uses(Op op) const;
+    [[nodiscard]] std::size_t Leading(Op op) const;
     [[nodiscard]] std::span<const Operand> OperandsOf(const Encoded& command) const;
 
     std::vector<Encoded> commands;
@@ -322,7 +348,7 @@ struct EmitValues {
 
 enum class EmitStop : std::uint8_t { None, Empty, Batch, Patch, Sink };
 
-[[nodiscard]] EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink);
+[[nodiscard]] EmitStop EmitList(const CommandList& list, const EmitValues& values, CommandSink& sink, std::size_t first = 0, std::size_t end = ~std::size_t{0});
 
 class IssuedLog final : public CommandSink {
 public:
@@ -449,6 +475,7 @@ struct Plan {
     std::uint64_t keyShape = 0;
     PassInputs passInputs;
     PassDecision pass;
+    IndirectRules indirect;
     CommandList list;
     std::uint64_t emitShape = 0;
     std::vector<std::pair<std::uint32_t, KnownPath>> knownPaths;
