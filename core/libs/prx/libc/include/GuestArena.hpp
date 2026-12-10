@@ -70,6 +70,8 @@ void GuestArenaSetGpuFaultSiteHook_nid_no_patch(void (*hook)(std::uintptr_t site
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
+bool GuestArenaOwned_nid_no_patch(std::uintptr_t source, std::size_t bytes);
+bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
 bool GuestArenaRecoverRead_nid_no_patch(_EXCEPTION_POINTERS* exception);
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes);
 bool GuestArenaRecoverWrite_nid_no_patch(_EXCEPTION_POINTERS* exception);
@@ -130,6 +132,8 @@ void GuestArenaHostWriteCounts_nid_no_patch(std::uint64_t* values, std::size_t c
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr);
+std::uint64_t GuestArenaAliasSerial_nid_no_patch();
 
 }
 
