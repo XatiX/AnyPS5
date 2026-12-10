@@ -9501,6 +9501,7 @@ private:
         if (planned.plan != nullptr && ((planned.tape && planned.replay) || planned.verify) && RecordPlans::CheckIndirect(planned.plan->indirect, planned.indirect) != RecordPlans::IndirectCheck::Holds) {
             const bool taped = planned.tape;
             plannedMiss(RecordPlans::Miss::IndirectClass);
+            passReady = false;
             if (taped) planned.tapeMiss = RecordPlans::Miss::IndirectClass;
         }
         if (isMesh && !meshIndirect && (!cpuRestartTable.empty() || gpuRestartSource != 0u)) {
@@ -9631,7 +9632,7 @@ private:
         }
         split(5);
         std::uint64_t keyShape = 0;
-        if (tapeDraw) keyShape = passReady ? planned.plan->keyShape : Graphics::DrawRenderPassKey(context, state, {});
+        if (tapeDraw) keyShape = (passReady && planned.plan != nullptr) ? planned.plan->keyShape : Graphics::DrawRenderPassKey(context, state, {});
         planned.keyShape = keyShape;
         std::optional<std::uint64_t> passKey;
         if (passReady) passKey = tapePass.Key(keyShape);
