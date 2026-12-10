@@ -157,6 +157,7 @@ public:
     static constexpr std::size_t StreamPages = StreamRegionBytes / PageBytes;
     static constexpr std::uint32_t StreamWrites = 6;
     static constexpr std::uint32_t StreamIdleFrames = 64;
+    static constexpr std::uint64_t StreamIdleMinBytes = 64u * 1024u;
     void SetStreamMemory(bool next, bool promote = true) {
         streams = next;
         streamPromote = promote;
@@ -222,7 +223,7 @@ private:
         std::array<std::uint8_t, 2> droppedCount{};
         std::array<std::uint32_t, 2> streamFrame{};
         std::array<std::uint32_t, 2> streamLastCopyFrame{};
-        std::array<std::atomic<bool>, 2> streamUsed{};
+        std::array<std::atomic<std::uint64_t>, 2> streamIdleBytes{};
         std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
 

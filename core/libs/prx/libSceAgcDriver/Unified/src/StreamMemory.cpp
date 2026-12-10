@@ -137,11 +137,18 @@ void PointedRegions(const PageTable& pages, std::span<const std::uint32_t> words
     if (!pages.AnyStreamOrCandidate()) return;
     const auto [low, high] = pages.StreamWindow();
     if (low >= high) return;
+    const auto loHi = static_cast<std::uint32_t>(low >> 32u);
+    const auto hiHi = static_cast<std::uint32_t>((high - 1u) >> 32u);
     for (std::size_t index = 0; index + 1u < words.size(); ++index) {
+        const auto highWord = words[index + 1u];
+        if (hiHi <= 0xffffu) {
+            const auto masked = highWord & 0xffffu;
+            if (masked < loHi || masked > hiHi) continue;
+        }
         const auto lowWord = static_cast<std::uint64_t>(words[index]);
-        const auto highWord = static_cast<std::uint64_t>(words[index + 1u]);
-        const auto pointer = lowWord | (highWord << 32u);
-        const auto base = lowWord | ((highWord & 0xffffu) << 32u);
+        const auto highWide = static_cast<std::uint64_t>(highWord);
+        const auto pointer = lowWord | (highWide << 32u);
+        const auto base = lowWord | ((highWide & 0xffffu) << 32u);
         if (pointer >= low && pointer < high) pointedAt(pages, pointer, found);
         if (base != pointer && base >= low && base < high) pointedAt(pages, base, found);
     }

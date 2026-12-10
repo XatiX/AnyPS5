@@ -374,16 +374,17 @@ void testIdleStreamRegionDemotesAfterQuietFrames() {
     }
     Expect(table.AnyStream(), "idle: region stays promoted before StreamIdleFrames");
 
-    table.NoteStreamCopy(Base + 0x100, 64);
+    table.NoteStreamCopy(Base + 0x100, PageTable::StreamIdleMinBytes);
     table.AdvanceFrame();
     static_cast<void>(table.PromoteStream());
-    Expect(table.AnyStream(), "idle: active NoteStreamCopy resets idle timer");
+    Expect(table.AnyStream(), "idle: active NoteStreamCopy >= StreamIdleMinBytes resets idle timer");
 
     for (std::uint32_t frame = 0; frame < PageTable::StreamIdleFrames; ++frame) {
+        table.NoteStreamCopy(Base + 0x100, 64);
         table.AdvanceFrame();
         static_cast<void>(table.PromoteStream());
     }
-    Expect(!table.AnyStream() && !table.AnyStreamOrCandidate(), "idle: region demotes after StreamIdleFrames without copies");
+    Expect(!table.AnyStream() && !table.AnyStreamOrCandidate(), "idle: region demotes after StreamIdleFrames when copied bytes stay below floor");
     const auto [low, high] = table.StreamWindow();
     Expect(low >= high, "idle: StreamWindow collapses after idle demotion");
     Expect(table.StreamDemotedPending(), "idle: demoted region waits for consume");

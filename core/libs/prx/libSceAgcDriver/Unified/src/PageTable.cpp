@@ -1391,7 +1391,7 @@ void PageTable::blockStream(std::uint64_t address, std::uint64_t bytes, StreamRe
         if (reason == StreamReason::Unmapped) {
             region->streamHistory[half] = 0;
             region->streamLastCopyFrame[half] = 0;
-            region->streamUsed[half].store(false, std::memory_order_relaxed);
+            region->streamIdleBytes[half].store(0, std::memory_order_relaxed);
             region->blocked &= static_cast<std::uint8_t>(~bit);
             region->seenCandidate &= static_cast<std::uint8_t>(~bit);
             region->droppedCount[half] = 0;
@@ -1489,7 +1489,7 @@ std::vector<ProtectionChange> PageTable::PromoteStream() {
         }
         region->stream.fetch_or(bit, std::memory_order_acq_rel);
         streamHalves.fetch_add(1, std::memory_order_acq_rel);
-        region->streamUsed[half].store(false, std::memory_order_relaxed);
+        region->streamIdleBytes[half].store(0, std::memory_order_relaxed);
         region->streamLastCopyFrame[half] = frameEpoch;
         activeStreamBases.push_back(base);
         ++streamCensus.promoted;
@@ -1516,7 +1516,8 @@ std::vector<ProtectionChange> PageTable::PromoteStream() {
             const auto half = slot / StreamPages;
             const auto bit = static_cast<std::uint8_t>(1u << half);
             if ((region->stream.load(std::memory_order_acquire) & bit) == 0u) continue;
-            if (region->streamUsed[half].exchange(false, std::memory_order_relaxed)) {
+            if (region->streamIdleBytes[half].load(std::memory_order_relaxed) >= StreamIdleMinBytes) {
+                region->streamIdleBytes[half].store(0, std::memory_order_relaxed);
                 region->streamLastCopyFrame[half] = frameEpoch;
                 continue;
             }
@@ -1586,7 +1587,7 @@ void PageTable::NoteStreamCopy(std::uint64_t address, std::uint64_t bytes) {
     auto* region = tracked(page);
     if (region != nullptr) {
         const auto half = slotOf(page) / StreamPages;
-        region->streamUsed[half].store(true, std::memory_order_relaxed);
+        region->streamIdleBytes[half].fetch_add(bytes, std::memory_order_relaxed);
         region->streamCopied[half].fetch_add(bytes, std::memory_order_relaxed);
     }
 }
