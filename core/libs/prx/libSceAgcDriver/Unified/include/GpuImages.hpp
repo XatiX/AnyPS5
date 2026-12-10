@@ -360,6 +360,7 @@ public:
     [[nodiscard]] std::uint64_t HeaderBuffer() const;
     [[nodiscard]] std::uint64_t HeaderBytes() const;
     void Register(std::span<const Use> uses);
+    void PrepareBatch(Graphics::Recorder& recorder);
     [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason);
     void Served();
     void NoteEligible(bool readList, bool plan);
@@ -371,6 +372,8 @@ public:
 private:
     struct Rings;
     bool publish(Graphics::Recorder& recorder, bool& published);
+    std::array<std::uint32_t, 3> assignRing(Graphics::Recorder& recorder, std::uint64_t batch);
+    void recordTableBarrier(void* commands, bool before) const;
     void writeBucket(std::uint32_t bucket);
     void writeHeader(std::uint32_t first, std::span<const std::uint32_t> fields);
     std::shared_ptr<Graphics::Buffer> tableBuffer(std::size_t bytes) const;
@@ -391,10 +394,12 @@ private:
     std::uint32_t tableBuckets = 0;
     std::uint64_t tableLayout = 0;
     bool mapped = false;
+    bool coalesce = true;
     bool headerReady = false;
     bool pendingClear = false;
     bool pendingCheck = false;
     bool pendingOverflow = false;
+    std::vector<const void*> pendingChanged;
     std::vector<std::uint32_t> pendingUsed;
     std::uint64_t pendingUsedLayout = 0;
     bool pendingUsedReady = false;
@@ -405,6 +410,7 @@ private:
     bool prepareOnce = true;
     std::uint64_t preparedFrame = ~std::uint64_t{0};
     std::uint64_t checkedStamp = ~std::uint64_t{0};
+    std::atomic<std::uint64_t> preparedBatch{0};
     std::atomic<std::uint64_t> missesSeen{0};
     std::atomic<std::uint64_t> served{0};
     std::atomic<std::uint64_t> readLists{0};
@@ -413,6 +419,7 @@ private:
 
 void Install(DeviceTable* table);
 [[nodiscard]] DeviceTable* Installed();
+[[nodiscard]] bool CoalesceEnabled();
 [[nodiscard]] std::string CensusLine(std::uint64_t frame);
 void MaybeReport();
 

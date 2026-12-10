@@ -390,6 +390,8 @@ bool PrepareOnceEnabled() {
     return on;
 }
 
+constexpr VkPipelineStageFlags TableShaderStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+
 bool Lowers(const Settings& settings, ShaderRecompiler::ShaderStage stage, std::uint64_t programHash) {
     if (!settings.enabled) return false;
     if (stage != ShaderRecompiler::ShaderStage::Compute && !settings.graphics) return false;
@@ -1187,7 +1189,7 @@ void Directory::NoteMisses(std::span<const Graphics::DeviceImageMiss> misses) {
     }
 }
 
-DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), prepareOnce(PrepareOnceEnabled()) {
+DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), coalesce(CoalesceEnabled()), prepareOnce(PrepareOnceEnabled()) {
     if (!context.bufferDeviceAddress) throw std::runtime_error("the device image table needs buffer device addresses");
     if (ringCapacity == 0u || ringCapacity > (1u << 20u)) throw std::runtime_error("the device image miss ring capacity must be 1 to 1048576 records");
     seenSlots = std::max<std::uint32_t>(MinSeenSlots, std::bit_ceil(ringCapacity * 4u));
@@ -1257,7 +1259,8 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
         const auto open = recorder.OpenSerial();
         const auto frame = ResidencyService::Get().Frame();
         const auto events = Events::Shared().Serial();
-        if (prepareOnce && headerReady && !republish && ring != nullptr && ringBatch == open && frame == preparedFrame && !pendingCheck && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u) {
+        const bool passOpen = recorder.RenderPassOpen();
+        if (prepareOnce && headerReady && !republish && ring != nullptr && ringBatch == open && frame == preparedFrame && !pendingCheck && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u) {
             bool allCurrent = true;
             for (const auto& stage : ordered) {
                 if (stage.keys != nullptr && !directory.SetCurrent(*stage.keys, events)) {
@@ -1271,7 +1274,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
                 return true;
             }
         }
-        const bool held = mapped && recorder.RenderPassOpen();
+        const bool held = (mapped || coalesce) && passOpen;
         auto& counts = directory.Mutable();
         directory.Advance(frame, open);
         directory.Release(recorder.CompletedThrough());
@@ -1304,9 +1307,27 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             const bool overflow = std::exchange(pendingOverflow, false);
             checkedStamp = frame;
             static_cast<void>(directory.Check(open, binder, overflow));
-            if (!changed.empty()) static_cast<void>(directory.CheckChanged(changed, open, binder));
-        } else if (!changed.empty()) {
-            static_cast<void>(directory.CheckChanged(changed, open, binder));
+            if (!pendingChanged.empty() || !changed.empty()) {
+                pendingChanged.insert(pendingChanged.end(), changed.begin(), changed.end());
+                static_cast<void>(directory.CheckChanged(pendingChanged, open, binder));
+                pendingChanged.clear();
+            }
+        } else if (!held && (!pendingChanged.empty() || !changed.empty())) {
+            pendingChanged.insert(pendingChanged.end(), changed.begin(), changed.end());
+            static_cast<void>(directory.CheckChanged(pendingChanged, open, binder));
+            pendingChanged.clear();
+        } else if (held && !changed.empty()) {
+            if (coalesce) {
+                if (pendingChanged.size() + changed.size() > 4096u) {
+                    pendingChanged.clear();
+                    pendingOverflow = true;
+                    pendingCheck = true;
+                } else {
+                    pendingChanged.insert(pendingChanged.end(), changed.begin(), changed.end());
+                }
+            } else {
+                static_cast<void>(directory.CheckChanged(changed, open, binder));
+            }
         }
         if (pendingCheck) ++counts.deferred;
         for (const auto& stage : ordered) {
@@ -1316,7 +1337,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             static_cast<void>(directory.Evict());
             static_cast<void>(directory.Compact());
         }
-        static_cast<void>(directory.Bind(binder, BindBudget));
+        if (!held || !coalesce) static_cast<void>(directory.Bind(binder, BindBudget));
         const auto& after = directory.Totals();
         notes.refused = after.refusals - before.refusals;
         notes.unbound = after.unbound - before.unbound;
@@ -1334,6 +1355,71 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
     lock.unlock();
     MaybeReport();
     return true;
+}
+
+std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorder, std::uint64_t batch) {
+    {
+        std::lock_guard ringLock(rings->mutex);
+        if (!rings->free.empty()) {
+            ring = std::move(rings->free.back());
+            rings->free.pop_back();
+        } else {
+            ring = std::make_shared<Graphics::Buffer>(context, ringWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        }
+    }
+    std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
+    ringBatch = batch;
+    preparedBatch.store(batch, std::memory_order_release);
+    recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
+    recorder.OweHostRead();
+    if (discardBatch != batch) {
+        recorder.OnDiscard([this] {
+            std::lock_guard discardLock(mutex);
+            republish = true;
+            preparedBatch.store(0u, std::memory_order_release);
+        });
+        discardBatch = batch;
+    }
+    const auto ringAddress = ring->DeviceAddress();
+    return {static_cast<std::uint32_t>(ringAddress), static_cast<std::uint32_t>(ringAddress >> 32u), ringCapacity};
+}
+
+void DeviceTable::recordTableBarrier(void* commands, bool before) const {
+    auto commandBuffer = static_cast<VkCommandBuffer>(commands);
+    if (before) {
+        const auto srcStage = coalesce ? (TableShaderStages | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        Graphics::RecordMemoryBarrier(context, commandBuffer, srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        return;
+    }
+    const auto dstStage = coalesce ? TableShaderStages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    Graphics::RecordMemoryBarrier(context, commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+void DeviceTable::PrepareBatch(Graphics::Recorder& recorder) {
+    if (!coalesce || recorder.RenderPassOpen()) return;
+    const auto batch = recorder.OpenSerial();
+    if (preparedBatch.load(std::memory_order_acquire) == batch) return;
+    std::lock_guard lock(mutex);
+    if (!headerReady || republish || ringBatch == batch || recorder.RenderPassOpen()) return;
+    const auto ringFields = assignRing(recorder, batch);
+    const auto frame = ResidencyService::Get().Frame();
+    const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
+    const bool inFlight = recorder.CompletedThrough() + 1u < batch;
+    if (!inFlight && mapped) {
+        writeHeader(Abi::HeaderRingLow, ringFields);
+        writeHeader(Abi::HeaderFrameStamp, stamp);
+    } else {
+        auto commands = recorder.Commands();
+        recordTableBarrier(commands, true);
+        context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), Abi::HeaderRingLow * sizeof(std::uint32_t), sizeof(ringFields), ringFields.data());
+        ++directory.Mutable().streamedRings;
+        if (mapped) writeHeader(Abi::HeaderFrameStamp, stamp);
+        else context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), Abi::HeaderFrameStamp * sizeof(std::uint32_t), sizeof(stamp), stamp.data());
+        recordTableBarrier(commands, false);
+    }
+    recorder.Keep(table);
+    recorder.Keep(ring);
+    recorder.Keep(used);
 }
 
 bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
@@ -1372,28 +1458,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         }
         changed = std::move(streamed);
         if (assign) {
-            {
-                std::lock_guard ringLock(rings->mutex);
-                if (!rings->free.empty()) {
-                    ring = std::move(rings->free.back());
-                    rings->free.pop_back();
-                } else {
-                    ring = std::make_shared<Graphics::Buffer>(context, ringWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-                }
-            }
-            std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
-            ringBatch = batch;
-            recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
-            recorder.OweHostRead();
-            if (discardBatch != batch) {
-                recorder.OnDiscard([this] {
-                    std::lock_guard discardLock(mutex);
-                    republish = true;
-                });
-                discardBatch = batch;
-            }
-            const auto ringAddress = ring->DeviceAddress();
-            ringFields = {static_cast<std::uint32_t>(ringAddress), static_cast<std::uint32_t>(ringAddress >> 32u), ringCapacity};
+            ringFields = assignRing(recorder, batch);
             streamRing = inFlight;
             if (!streamRing) writeHeader(Abi::HeaderRingLow, ringFields);
             const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
@@ -1416,7 +1481,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
             ++counts.passBreakCauses[static_cast<std::size_t>(cause)];
         }
         VkCommandBuffer commands = recorder.Commands();
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recordTableBarrier(commands, true);
         if (streamRing) {
             context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), Abi::HeaderRingLow * sizeof(std::uint32_t), sizeof(ringFields), ringFields.data());
             ++counts.streamedRings;
@@ -1445,7 +1510,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         recorder.Keep(table);
         recorder.Keep(ring);
         recorder.Keep(used);
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        recordTableBarrier(commands, false);
         return true;
     }
     if (!assign && !rebuilt && changed.empty() && !clear) return true;
@@ -1460,10 +1525,11 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         recorder.OnDiscard([this] {
             std::lock_guard discardLock(mutex);
             republish = true;
+            preparedBatch.store(0u, std::memory_order_release);
         });
         discardBatch = batch;
     }
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    recordTableBarrier(commands, true);
     if (assign && !rebuilt && used != nullptr && frame >= usedCopyFrame + UsedReadFrames) {
         auto readback = std::make_shared<Graphics::Buffer>(context, used->Size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const VkBufferCopy region{0, 0, used->Size()};
@@ -1512,19 +1578,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     }
     if (assign || grown || (mapped && rebuilt)) {
         if (assign) {
-            {
-                std::lock_guard ringLock(rings->mutex);
-                if (!rings->free.empty()) {
-                    ring = std::move(rings->free.back());
-                    rings->free.pop_back();
-                } else {
-                    ring = std::make_shared<Graphics::Buffer>(context, ringWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-                }
-            }
-            std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
-            ringBatch = batch;
-            recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
-            recorder.OweHostRead();
+            static_cast<void>(assignRing(recorder, batch));
         }
         std::array<std::uint32_t, Abi::HeaderWords> fields{};
         const auto tableAddress = table->DeviceAddress();
@@ -1554,7 +1608,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     recorder.Keep(table);
     recorder.Keep(ring);
     recorder.Keep(used);
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    recordTableBarrier(commands, false);
     return true;
 }
 
@@ -1610,6 +1664,14 @@ void Install(DeviceTable* table) {
 
 DeviceTable* Installed() {
     return installed().load(std::memory_order_acquire);
+}
+
+bool CoalesceEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_COALESCE");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
 }
 
 std::string CensusLine(std::uint64_t frame) {

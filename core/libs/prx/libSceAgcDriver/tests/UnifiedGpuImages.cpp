@@ -965,6 +965,7 @@ void testOrderedCheck(const Fixture& served) {
     Expect(directory.Check(2u, binder) == 0u && records.calls == calls, "ordered: the frame check rebound keys bound in stream order");
     static_cast<void>(directory.Check(2u, binder, true));
     Expect(records.calls > calls, "ordered: overflow check did not rebind stale ordered keys");
+    Expect(GpuImages::CoalesceEnabled(), "coalesce: expected default on");
 }
 
 void testBindBenchmark(const Fixture& served) {

@@ -9668,7 +9668,7 @@ private:
         for (const auto& resident : residents) attachments.push_back({resident->Image(), true});
         Graphics::PassAccess access{passReads, passWrites, stageStorageImages, attachments};
         const bool storesImages = std::ranges::any_of(stageStorageImages, [](const std::pair<VkImage, bool>& image) { return image.second; });
-        access.anyReads = pageTableHandle != VK_NULL_HANDLE;
+        access.anyReads = pageTableHandle != VK_NULL_HANDLE || (GpuImages::CoalesceEnabled() && gpuImagesProgram(draw) != nullptr);
         access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [](const Resolve::ResolvedStage& stage) { return Graphics::ShaderStoresThroughAddresses(stage.program.result->spirv); });
         const bool feedback = RecordPlans::PassFeedback(recorder->RenderPassOpen(), passReads, passTargets);
         if (feedback) totals.passFeedback++;
@@ -9714,6 +9714,7 @@ private:
             Graphics::RecordMemoryBarrier(context, marked, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             markHang(context, *recorder, marked, stages.empty() ? 0u : Downgrades::ProgramHash(stages.back().program.codeAddress), 0u, draw);
         }
+        if (auto* table = GpuImages::Installed(); table != nullptr && !recorder->RenderPassOpen()) table->PrepareBatch(*recorder);
         const auto start = recorder->StartDrawPass(key, forced, fenced, access);
         split(7);
         if (recorder->OpenBatchSerial() != serial) totals.batchMoves++;
@@ -10902,7 +10903,7 @@ private:
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
         if (notes.unbound != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageUnbound, 0u, "a missed T# stays a miss until it binds");
         if (notes.full != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageTableFull, 0u, "the GPU image table is full");
-        if (!dispatch && !context.recorder->RenderPassOpen()) {
+        if (!dispatch && !GpuImages::CoalesceEnabled() && !context.recorder->RenderPassOpen()) {
             Graphics::RecordMemoryBarrier(context, context.recorder->Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         }
         return true;
