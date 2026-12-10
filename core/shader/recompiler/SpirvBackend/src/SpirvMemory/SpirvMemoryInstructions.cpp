@@ -1761,6 +1761,31 @@ void EmitReadConstBuffer(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const auto& mem = ctx.Memory(inst);
     if (mem.planningOnly) return;
     if (mem.kind != ResourceKind::ScalarBuffer) ctx.Fail(inst, "must read a scalar buffer resource");
+    auto& state = ctx.state;
+    const auto extract = [&](std::uint32_t vector, std::uint32_t component) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, vector, component);
+        return value;
+    };
+    if (const auto grouped = state.bdaGroupedLoads.find(&inst); grouped != state.bdaGroupedLoads.end()) {
+        ctx.Define(inst, extract(grouped->second.first, grouped->second.second));
+        return;
+    }
+    if (RuntimeScalarBufferLoadsGroup(ctx, inst)) {
+        const auto members = AdjacentBdaLoads(state, inst, mem);
+        const bool alike = std::ranges::all_of(members, [&](const auto& member) {
+            const auto& other = ctx.Memory(*member.first);
+            return other.gpuDescriptor == mem.gpuDescriptor && other.knownBuffer == mem.knownBuffer && other.resource == mem.resource && other.dataBits == mem.dataBits;
+        });
+        if (!members.empty() && alike) {
+            std::array<const IrValue*, 4> loads{&inst, nullptr, nullptr, nullptr};
+            for (const auto& member : members) loads[member.second] = member.first;
+            const auto all = EmitRuntimeScalarBufferLoads(ctx, loads);
+            for (const auto& member : members) state.bdaGroupedLoads[member.first] = {all, member.second};
+            ctx.Define(inst, extract(all, 0u));
+            return;
+        }
+    }
     ctx.Define(inst, EmitRuntimeScalarBufferLoad(ctx, inst));
 }
 

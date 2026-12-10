@@ -4048,6 +4048,82 @@ void verifyImageTableKeys() {
     std::cout << "image table heap mode: " << heapTables << " table image arrays in set " << RuntimeAbi::DirectHeapSet << "; the map stays a per-draw binding\n";
 }
 
+struct VectorLoadCounts {
+    std::uint32_t vectorLoads = 0;
+    std::uint32_t scalarLoads = 0;
+    std::uint32_t selects = 0;
+    std::uint32_t conversions = 0;
+};
+
+VectorLoadCounts CountVectorLoads(std::span<const std::uint32_t> words) {
+    std::set<std::uint32_t> vectors;
+    std::set<std::uint32_t> pointers;
+    VectorLoadCounts counts;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        require(count != 0u && count <= words.size() - cursor, "vector loads: truncated SPIR-V instruction");
+        const auto op = words[cursor] & 0xffffu;
+        if (op == spv::OpTypeVector && count == 4u) vectors.insert(words[cursor + 1]);
+        if (op == spv::OpConvertUToPtr && count == 4u) pointers.insert(words[cursor + 2]);
+        if (op == spv::OpLoad && count >= 4u && pointers.contains(words[cursor + 3])) ++(vectors.contains(words[cursor + 1]) ? counts.vectorLoads : counts.scalarLoads);
+        if (op == spv::OpSelect) ++counts.selects;
+        if (op == spv::OpUConvert) ++counts.conversions;
+        cursor += count;
+    }
+    return counts;
+}
+
+void verifyVectorLoads() {
+    using namespace ShaderRecompiler;
+    alignas(4096) static TableGuest guest;
+    guest.materials = {{{1u, 2u, 3u, 4u}, {5u, 6u, 7u, 8u}, {9u, 10u, 11u, 12u}}};
+    FillTableSrt(guest, guest.heap.data(), 32u, 3u);
+    guest.srt[16] = 20u;
+    const auto userData = TableUserData(guest);
+    const std::vector<std::uint32_t> scalarCode{
+        0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0xf4000500u, 0xfa000040u, 0xbf8cc07fu,
+        0xf4280406u, 0xfa000000u, 0xf4240586u, 0x28000000u, 0xbf8cc07fu,
+        0x7e000210u, 0x7e020211u, 0x7e040212u, 0x7e060213u, 0x4a000016u, 0x4a020217u,
+        0xe0780000u, 0x80070000u, 0xbf810000u,
+    };
+    const std::vector<std::uint32_t> vectorCode{
+        0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0xbf8cc07fu,
+        0x34080082u, 0xe0381000u, 0x80030404u, 0xbf8c3f70u,
+        0xe0780000u, 0x80070400u, 0xbf810000u,
+    };
+    for (const auto* code : {&scalarCode, &vectorCode}) {
+        const bool scalar = code == &scalarCode;
+        const auto request = [&](bool vectorLoads) {
+            auto built = TableRequest(*code, userData);
+            built.target.directResources = true;
+            built.target.bdaAbiVersion = BdaAbi::MirrorVersion;
+            built.target.vectorLoads = vectorLoads;
+            return built;
+        };
+        const auto compile = [&](bool vectorLoads) { return CompileTable(request(vectorLoads)); };
+        const auto plain = compile(false);
+        const auto vector = compile(true);
+        require(!plain.capture->snapshot.knownBuffers.empty() && !vector.capture->snapshot.knownBuffers.empty(), "vector loads: the material V# was not captured as a known buffer");
+        require(plain.key != vector.key, "vector loads: the switch does not reach the shader disk cache key");
+        std::vector<std::uint64_t> plainKey;
+        std::vector<std::uint64_t> vectorKey;
+        RecompileCacheKey::Build(request(false), plainKey);
+        RecompileCacheKey::Build(request(true), vectorKey);
+        require(plainKey != vectorKey, "vector loads: the switch does not reach the recompile cache key");
+        const auto before = CountVectorLoads(plain.result->spirv);
+        const auto after = CountVectorLoads(vector.result->spirv);
+        require(before.vectorLoads == 0u, "vector loads: the default compile emitted a vector load");
+        require(after.vectorLoads >= (scalar ? 2u : 1u), "vector loads: the known buffer's adjacent dwords were not read with one vector load");
+        require(after.scalarLoads < before.scalarLoads, "vector loads: the vector compile kept every per-dword load");
+        if (scalar) require(after.selects < before.selects && after.conversions < before.conversions, "vector loads: the grouped scalar buffer loads still decode the V# per dword");
+        require(compile(true).result->spirv == vector.result->spirv, "vector loads: the vector compile is not deterministic");
+        std::cout << "vector loads (" << (scalar ? "s_buffer_load" : "buffer_load") << "): vector loads " << before.vectorLoads << " -> " << after.vectorLoads << ", dword loads " << before.scalarLoads << " -> " << after.scalarLoads << ", selects " << before.selects << " -> " << after.selects << ", UConvert " << before.conversions << " -> " << after.conversions << '\n';
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+        static_cast<void>(ValidateAndOptimizeSpirv(vector.result->spirv, 0x00401000u, 0x00010300u));
+#endif
+    }
+}
+
 struct CountingMemory {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
@@ -14499,6 +14575,7 @@ int main(int argc, char** argv) {
         verifySrtTape();
         verifyTargetFeatureKey();
         verifyImageTableKeys();
+        verifyVectorLoads();
         verifyImageTables();
         verifyImageTableKeyBounds();
         verifySpecializedModuleRelease();

@@ -389,6 +389,7 @@ private:
         append(key, value.spannedWaves);
         append(key, value.spannedAnySubgroup);
         if (value.fusedFma) key.push_back(0x46464d41u);
+        if (value.vectorLoads) key.push_back(0x56454354u);
         append(key, value.windowSelects);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
