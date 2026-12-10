@@ -813,7 +813,7 @@ GpuTake PageTable::TakeForGpu(std::uint64_t address, std::uint64_t size, bool ta
     return take;
 }
 
-std::vector<ProtectionChange> PageTable::MarkDeviceWritten(std::uint64_t address, std::uint64_t size) {
+std::vector<ProtectionChange> PageTable::MarkDeviceWritten(std::uint64_t address, std::uint64_t size, std::vector<std::uint64_t>* settledDirty) {
     std::lock_guard lock(mutex);
     blockStream(address, size, StreamReason::DriverStore);
     std::vector<ProtectionChange> changes;
@@ -825,6 +825,7 @@ std::vector<ProtectionChange> PageTable::MarkDeviceWritten(std::uint64_t address
         const auto state = region->states[slot].load(std::memory_order_acquire);
         if (state != PageState::CpuClean && state != PageState::CpuDirty) continue;
         if (state == PageState::CpuDirty) {
+            if (settledDirty != nullptr) settledDirty->push_back(page);
             unlist(page);
             region->busyUntil[slot] = 0;
             forget(*region, slot);

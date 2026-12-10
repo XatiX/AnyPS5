@@ -327,6 +327,19 @@ bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash
     return false;
 }
 
+bool MemoryCore::changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd) {
+    if (!pageReadableCached(page * PageBytes, okBegin, okEnd)) return false;
+    const auto hash = PageHash(page);
+    auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
+    const bool cached = page != 0u && fast.page == page;
+    auto entry = busyHashes.find(page);
+    if (cached ? fast.hash == hash : entry != busyHashes.end() && entry->second == hash) return false;
+    if (cached) fast.hash = hash;
+    if (entry != busyHashes.end()) entry->second = hash;
+    else busyHashes.emplace(page, hash);
+    return true;
+}
+
 std::string MemoryCore::ConsumeReport() {
     std::array<double, 8> stages{};
     for (std::size_t index = 0; index < stages.size(); ++index) stages[index] = static_cast<double>(consumeStageNanoseconds[index].exchange(0, std::memory_order_relaxed)) / 1e6;
@@ -398,7 +411,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     }
     stage(3);
     for (const auto page : unchanged) {
-        if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !rehash(page, false, okBegin, okEnd)) continue;
+        if (pages.StateOf(page * PageBytes) != PageState::CpuClean || !changedSinceHashed(page, okBegin, okEnd)) continue;
         ranges.push_back({page * PageBytes, PageBytes});
         rearmedChanged.fetch_add(1, std::memory_order_relaxed);
     }
@@ -852,17 +865,41 @@ void MemoryCore::CollectWrites(std::uint64_t address, std::uint64_t size, PageTa
     });
 }
 
-void MemoryCore::NoteDriverWrite(std::uint64_t address, std::uint64_t size) {
-    if (size == 0) return;
+std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::uint64_t size, std::uint64_t storedAddress, std::uint64_t storedSize) {
+    std::vector<DirtyRange> cpuBytes;
+    if (size == 0) return cpuBytes;
+    std::vector<std::uint64_t> settledDirty;
+    std::vector<std::uint64_t> reopened;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> notCpu;
+    if (storedSize != 0) notCpu.emplace_back(storedAddress, storedAddress + storedSize);
     MemoryCoreHold lock(mutex);
     if (written.Any(address, size)) {
+        for (const auto& range : written.In(address, size)) notCpu.emplace_back(range.begin, range.end);
         written.Discard(address, size);
         for (auto page = address & ~(PageBytes - 1); page < address + size; page += PageBytes) {
-            if (pages.StateOf(page) == PageState::GpuOwned) openWithPreImage(page);
+            if (pages.StateOf(page) != PageState::GpuOwned) continue;
+            openWithPreImage(page);
+            reopened.push_back(page / PageBytes);
         }
     }
-    protector.Apply(pages.MarkDeviceWritten(address, size));
+    protector.Apply(pages.MarkDeviceWritten(address, size, &settledDirty));
     driverPagesSettled.fetch_add((size + PageBytes - 1) / PageBytes, std::memory_order_relaxed);
+    if (settledDirty.empty()) return cpuBytes;
+    std::ranges::sort(notCpu);
+    for (const auto page : settledDirty) {
+        if (std::ranges::find(reopened, page) != reopened.end()) continue;
+        driverDirtyPages.fetch_add(1, std::memory_order_relaxed);
+        auto cursor = page * PageBytes;
+        const auto end = cursor + PageBytes;
+        for (const auto& [from, to] : notCpu) {
+            if (to <= cursor || from >= end) continue;
+            if (from > cursor) cpuBytes.push_back({cursor, from - cursor});
+            cursor = std::max(cursor, to);
+            if (cursor >= end) break;
+        }
+        if (cursor < end) cpuBytes.push_back({cursor, end - cursor});
+    }
+    return cpuBytes;
 }
 
 MemoryCoreCounts MemoryCore::Counts() const {
@@ -883,6 +920,7 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.quietRetakes = quietRetakes.load(std::memory_order_relaxed);
     counts.landedBytes = landedBytes.load(std::memory_order_relaxed);
     counts.driverPagesSettled = driverPagesSettled.load(std::memory_order_relaxed);
+    counts.driverDirtyPages = driverDirtyPages.load(std::memory_order_relaxed);
     counts.rearmedChanged = rearmedChanged.load(std::memory_order_relaxed);
     counts.ownedPages = ownedPages.load(std::memory_order_relaxed);
     counts.openBytes = openBytes.load(std::memory_order_relaxed);

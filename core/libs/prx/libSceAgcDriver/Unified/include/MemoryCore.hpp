@@ -32,6 +32,7 @@ struct MemoryCoreCounts {
     std::uint64_t staleFaults = 0;
     std::uint64_t landedBytes = 0;
     std::uint64_t driverPagesSettled = 0;
+    std::uint64_t driverDirtyPages = 0;
     std::uint64_t rearmedChanged = 0;
     std::uint64_t ownedPages = 0;
     std::uint64_t openBytes = 0;
@@ -205,7 +206,7 @@ public:
     bool OpenCleanForImport(std::uint64_t address, std::uint64_t size);
     void LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view = nullptr);
     void CollectWrites(std::uint64_t address, std::uint64_t size, PageTable::WrittenRun written, void* context);
-    void NoteDriverWrite(std::uint64_t address, std::uint64_t size);
+    std::vector<DirtyRange> NoteDriverWrite(std::uint64_t address, std::uint64_t size, std::uint64_t storedAddress, std::uint64_t storedSize);
     void SetHost(MemoryHost* next);
     [[nodiscard]] std::uint64_t CompletedSerial() const {
         auto* current = host.load(std::memory_order_acquire);
@@ -282,6 +283,7 @@ private:
     bool rehash(std::uint64_t page, bool proven);
     bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1);
     bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash);
+    bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     bool resolveOwnedFault(std::uint64_t address, bool write);
@@ -368,6 +370,7 @@ private:
     std::atomic<std::uint64_t> keptGpuPages{0};
     std::atomic<std::uint64_t> uploadedBesideGpuBytes{0};
     std::atomic<std::uint64_t> driverPagesSettled{0};
+    std::atomic<std::uint64_t> driverDirtyPages{0};
     std::atomic<std::uint64_t> rearmedChanged{0};
     std::atomic<std::uint64_t> ownedPages{0};
     std::atomic<std::uint64_t> openBytes{0};

@@ -261,6 +261,46 @@ void testLibcFastPath() {
     core.Unregister(base, 4 * PageBytes);
     release(base);
 }
+
+void testBusyPageRearmSeesWritesOfItsHashEpoch() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(4);
+    core.Register(base, 4 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    auto* bytes = reinterpret_cast<volatile std::uint8_t*>(base + PageBytes);
+    for (std::uint8_t round = 1; round <= 3; ++round) {
+        core.BumpConsumeEpoch();
+        bytes[0x100] = round;
+        Expect(consumedPage(core.ConsumeDirty(), base + PageBytes), "each write before the page turns busy is consumed");
+    }
+    Expect(core.Pages().StateOf(base + PageBytes) == PageState::CpuDirty && protectionAt(base + PageBytes) == PAGE_READWRITE, "a page written on three consumes in a row stays open as busy");
+    bytes[0x200] = 0xab;
+    bool seen = false;
+    for (int round = 0; round < 8 && core.Pages().StateOf(base + PageBytes) != PageState::CpuClean; ++round) seen = consumedPage(core.ConsumeDirty(), base + PageBytes) || seen;
+    Expect(core.Pages().StateOf(base + PageBytes) == PageState::CpuClean && protectionAt(base + PageBytes) == PAGE_READONLY, "a busy page left unchanged is armed again");
+    Expect(seen, "a write to a busy page in the consume epoch that hashed it is consumed when the page is armed again");
+    core.Unregister(base, 4 * PageBytes);
+    release(base);
+}
+
+void testDeviceWritesKeepOtherCpuBytes() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(16);
+    core.Register(base, 16 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto page = base + PageBytes;
+    *reinterpret_cast<volatile std::uint8_t*>(page + 0x800) = 0x5a;
+    Expect(core.Pages().StateOf(page) == PageState::CpuDirty, "the CPU write opens the page");
+    const auto kept = core.NoteDriverWrite(page, PageBytes, page + 0x40, 8);
+    Expect(core.Pages().StateOf(page) == PageState::CpuClean && protectionAt(page) == PAGE_READONLY, "the device write settles the page");
+    Expect(kept == std::vector<DirtyRange>{{page, 0x40}, {page + 0x48, PageBytes - 0x48}}, "the settled page's CPU bytes around the stored ones are returned for upload");
+    Expect(core.NoteDriverWrite(page, PageBytes, page + 0x40, 8).empty(), "a device write over clean pages returns nothing");
+    *reinterpret_cast<volatile std::uint8_t*>(base + 5 * PageBytes) = 1;
+    Expect(core.NoteDriverWrite(base, 16 * PageBytes, page + 0x40, 8) == std::vector<DirtyRange>{{base + 5 * PageBytes, PageBytes}}, "a dirty page beside the stored bytes is returned whole");
+    Expect(!consumedPage(core.ConsumeDirty(), base + 5 * PageBytes), "a settled page is not consumed again");
+    core.Unregister(base, 16 * PageBytes);
+    release(base);
+}
 #endif
 
 }
@@ -275,6 +315,8 @@ int main() {
     testGpuOwnedAndSharedPagesTakeTheSlowPath();
     testLibcFastPath();
     testFastWritesRaceFaultsAndConsumes();
+    testBusyPageRearmSeesWritesOfItsHashEpoch();
+    testDeviceWritesKeepOtherCpuBytes();
     benchmarkHostWrites();
     core.Uninstall();
 #endif

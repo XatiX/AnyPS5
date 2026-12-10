@@ -112,7 +112,7 @@ public:
     void AdvanceFrame();
     std::vector<ProtectionChange> MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     GpuTake TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty = true);
-    std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size);
+    std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size, std::vector<std::uint64_t>* settledDirty = nullptr);
     std::vector<DirtyRange> GpuOwnedIn(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool NoGpuOwnedIn(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool CleanIn(std::uint64_t address, std::uint64_t size) const;
