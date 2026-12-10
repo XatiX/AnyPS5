@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -302,10 +303,13 @@ void testLifecycle(const Fixture& served) {
     slots.refuse = true;
     ++slots.generation;
     static_cast<void>(directory.Check(10u, {}));
-    Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 0u && directory.Totals().unbound >= liveBefore && directory.TakeClearSeen(), "unbound: deferred keys were inserted or the seen table was kept");
+    Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 0u && directory.Totals().unheld >= liveBefore && directory.Totals().unbound == 0u && directory.TakeClearSeen(), "unheld: keys wanted again after a retirement were inserted, counted as unbound, or the seen table was kept");
+    Expect(directory.Totals().inserts == inserts, "unheld: a key without a record was inserted without a slot");
+    std::vector<AgcDriver::Graphics::DeviceImageMiss> misses{{key, 0x40u}};
+    directory.NoteMisses(misses);
+    Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 0u && directory.Totals().unbound == 1u && directory.TakeClearSeen(), "unbound: a missed key the binder deferred was inserted or the seen table was kept");
     Expect(directory.Totals().inserts == inserts, "unbound: a deferred key was inserted without a slot");
     slots.refuse = false;
-    std::vector<AgcDriver::Graphics::DeviceImageMiss> misses{{key, 0x40u}};
     directory.NoteMisses(misses);
     Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 1u && directory.Present(key), "unbound: the key reported again by the shader was not bound");
 
@@ -315,6 +319,110 @@ void testLifecycle(const Fixture& served) {
     static_cast<void>(directory.Bind(slots.Binder(), GpuImages::BindBudget));
     const auto refusedValue = directory.Find(refusedKey);
     Expect(refusedValue.has_value() && refusedValue->fault == GpuImages::RefusedFault && directory.Totals().refusals == 1u, "refused: a key without an interface was not inserted with a fault");
+}
+
+struct StableSlots {
+    std::uint32_t next = 1;
+    std::uint32_t generation = 0;
+    std::uint64_t calls = 0;
+    std::uint64_t creating = 0;
+    bool refuse = false;
+    std::map<std::array<std::uint32_t, 8>, std::pair<std::uint32_t, std::shared_ptr<const void>>> assigned;
+
+    GpuImages::Directory::Binder Binder() {
+        return [this](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) {
+            ++calls;
+            if (requests.creates) ++creating;
+            if (refuse) {
+                refusal = "no record";
+                return false;
+            }
+            auto& slot = assigned[requests.image.words];
+            if (slot.second == nullptr) {
+                slot.first = next++;
+                slot.second = std::make_shared<int>(static_cast<int>(slot.first));
+            }
+            out.slot = slot.first;
+            out.samplerSlot = requests.sampled ? 7u : 0u;
+            out.owner = slot.second;
+            const auto at = generation;
+            out.current = [this, at] { return generation == at; };
+            return true;
+        };
+    }
+
+    std::weak_ptr<const void> Move(std::uint32_t slot) {
+        for (auto& [words, held] : assigned) {
+            if (held.first != slot) continue;
+            std::weak_ptr<const void> old = held.second;
+            held.first = next++;
+            held.second = std::make_shared<int>(static_cast<int>(held.first));
+            return old;
+        }
+        return {};
+    }
+};
+
+void testChurn(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    GpuImages::Primer primer(64u);
+    for (const auto& record : served.guest.heap) primer.Note(record);
+    GpuImages::Directory directory(64u, 256u);
+    directory.Register(uses);
+    static_cast<void>(directory.Prime(primer, GpuImages::PrimeBudget));
+    StableSlots slots;
+    const auto binder = slots.Binder();
+    const auto live = directory.Bind(binder, GpuImages::BindBudget);
+    Expect(live != 0u && directory.Live() == live, "churn: the primed keys were not bound");
+    Expect(slots.creating == 0u, "churn: a primed key asked the binder to create a record");
+    static_cast<void>(directory.Keys().TakeChanged());
+    static_cast<void>(directory.TakeClearSeen());
+
+    auto calls = slots.calls;
+    Expect(directory.Check(3u, binder) == 0u && slots.calls == calls, "churn: an unchanged entry was bound again by the frame check, " + std::to_string(slots.calls - calls) + " binder calls");
+
+    const auto before = directory.Totals();
+    ++slots.generation;
+    calls = slots.calls;
+    const auto retired = directory.Check(4u, binder);
+    const auto& after = directory.Totals();
+    Expect(retired == 0u && after.retires == before.retires && after.inserts == before.inserts && after.reinserts == before.reinserts, "churn: a record generation change with the same slot retired or re-inserted entries, " + std::to_string(after.retires - before.retires) + " retired");
+    Expect(directory.Live() == live && directory.Wanted() == 0u && directory.Pending() == 0u, "churn: a generation change with the same slot dropped entries, wanted keys again or held bindings");
+    Expect(after.refreshes - before.refreshes == live && after.updates == before.updates, "churn: the entries were not refreshed in place");
+    Expect(slots.calls - calls == live && slots.creating == 0u, "churn: the frame check did not look each changed entry up once, or asked to create a record");
+    Expect(directory.Keys().TakeChanged().empty() && !directory.TakeClearSeen(), "churn: a refresh in place rewrote table buckets or cleared the seen table");
+    calls = slots.calls;
+    static_cast<void>(directory.Check(5u, binder));
+    Expect(slots.calls == calls, "churn: a refreshed entry was looked up again without a change");
+
+    const auto key = KeyOf(served, 0u, uses[0]);
+    const auto found = directory.Find(key);
+    Expect(found.has_value(), "moved: the first record's key is not live");
+    if (!found.has_value()) return;
+    const auto oldSlot = found->slot;
+    const auto oldOwner = slots.Move(oldSlot);
+    const auto beforeMove = directory.Totals();
+    ++slots.generation;
+    Expect(directory.Check(6u, binder) == 0u, "moved: a moved image retired its entry instead of rebinding it");
+    const auto moved = directory.Find(key);
+    const auto& afterMove = directory.Totals();
+    const auto updated = afterMove.updates - beforeMove.updates;
+    Expect(moved.has_value() && moved->slot != oldSlot && updated != 0u && afterMove.retires == beforeMove.retires, "moved: the moved image's entry kept its old slot");
+    Expect(directory.Pending() == updated && !oldOwner.expired(), "moved: the old binding was not held until completion");
+    Expect(!directory.Keys().TakeChanged().empty(), "moved: the rebound entry did not rewrite its bucket");
+    Expect(directory.Release(5u) == 0u && !oldOwner.expired(), "moved: the old binding was released before its serial completed");
+    Expect(directory.Release(6u) == updated && directory.Pending() == 0u && oldOwner.expired(), "moved: the old binding outlived completion");
+    Expect(slots.creating == 0u, "moved: rebinding asked the binder to create a record");
+
+    slots.refuse = true;
+    ++slots.generation;
+    Expect(directory.Check(7u, binder) == live && directory.Live() == 0u && directory.Wanted() == 0u && directory.TakeClearSeen(), "gone: entries without a record were not retired, were wanted again, or kept the seen table");
+    Expect(directory.Release(7u) == live && directory.Pending() == 0u, "gone: retired bindings were not released at completion");
+    slots.refuse = false;
+    std::vector<AgcDriver::Graphics::DeviceImageMiss> misses{{key, 0x40u}};
+    directory.NoteMisses(misses);
+    Expect(directory.Bind(binder, GpuImages::BindBudget) == 1u && directory.Present(key) && slots.creating == 1u, "gone: a key the shader missed was not bound with creation allowed");
 }
 
 void testRequests(const Fixture& served) {
@@ -342,6 +450,7 @@ int main() {
         testReadListEligibility(*served, *cpu);
         testRequests(*served);
         testLifecycle(*served);
+        testChurn(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;
@@ -350,6 +459,6 @@ int main() {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;
     }
-    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert passed\n");
+    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding passed\n");
     return 0;
 }
