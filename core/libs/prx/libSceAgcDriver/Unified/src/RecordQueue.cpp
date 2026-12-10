@@ -109,6 +109,17 @@ bool RecordQueue::TryForEachLeading(const std::function<bool(const Item&)>& visi
     return true;
 }
 
+std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const {
+    std::lock_guard lock(mutex);
+    if (skip >= items.size()) return 0u;
+    const auto end = skip + std::min(limit, items.size() - skip);
+    for (auto at = skip; at < end; ++at) {
+        const auto& item = items[at];
+        if (IsDraw(item.operation.kind) && item.resolved != nullptr && item.colorMetadataPass == nullptr) out.push_back(item.resolved);
+    }
+    return end - skip;
+}
+
 std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     std::unique_lock lock(mutex);
     if (items.empty() && !closed) {

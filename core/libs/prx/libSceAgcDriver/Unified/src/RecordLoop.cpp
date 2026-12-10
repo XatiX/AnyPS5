@@ -803,9 +803,10 @@ public:
             if (device != nullptr && parked->resolved != nullptr) {
                 const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContext(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved);
                 if (pending) {
+                    prebuildDrawsAhead(*device);
                     if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
                         parkedWarned = now;
-                        std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for a %s pipeline build (parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), IsDraw(operation.kind) ? "draw" : "dispatch", static_cast<unsigned long long>(operation.submission));
+                        std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for a %s pipeline build (parked on the shared record thread, submission %llu; %zu queued operations looked at, %llu draws behind it found building)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), IsDraw(operation.kind) ? "draw" : "dispatch", static_cast<unsigned long long>(operation.submission), aheadScanned, static_cast<unsigned long long>(aheadPending));
                     }
                     return false;
                 }
@@ -1185,6 +1186,32 @@ private:
         return item.resolved != nullptr && !item.resolved->stages.empty() ? item.resolved->stages.back().program.codeAddress : 0u;
     }
 
+    static bool prebuildsAhead() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("APS5_RECODE_PREBUILD_AHEAD");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        return enabled;
+    }
+
+    void startAhead(VulkanDevice& device) {
+        aheadScanned = 0;
+        aheadPending = 0;
+        prebuildDrawsAhead(device);
+    }
+
+    void prebuildDrawsAhead(VulkanDevice& device) {
+        if (!prebuildsAhead()) return;
+        constexpr std::size_t aheadLimit = 512;
+        thread_local std::vector<std::shared_ptr<const Resolve::ResolvedDraw>> ahead;
+        ahead.clear();
+        aheadScanned += QueueFor(queue).CollectLeadingDraws(aheadScanned, aheadLimit, ahead);
+        for (const auto& next : ahead) {
+            if (Record::RecordDrawPipelinePending(device.graphicsContext(), *next)) ++aheadPending;
+        }
+        ahead.clear();
+    }
+
     void draw(VulkanDevice& device, const Item& item) {
         if (item.colorMetadataPass) {
             std::lock_guard lock(RecordMutex());
@@ -1217,6 +1244,7 @@ private:
             if (Record::RecordDrawPipelinePending(device.graphicsContext(), *item.resolved)) {
                 parkNext = true;
                 parkedForPipeline = true;
+                startAhead(device);
                 return;
             }
         } else {
@@ -1292,6 +1320,7 @@ private:
         if (parkable && Record::RecordDispatchPipelinePending(context, device, *item.resolved)) {
             parkNext = true;
             parkedForPipeline = true;
+            startAhead(device);
             return;
         }
         stage("dispatch precheck");
@@ -1772,6 +1801,8 @@ private:
     std::optional<Item> parked;
     std::shared_ptr<std::atomic<bool>> renderingDone;
     bool parkedForPipeline = false;
+    std::size_t aheadScanned = 0;
+    std::uint64_t aheadPending = 0;
     TickClock::time_point parkedSince{};
     bool stallGateOpen = false;
     TickClock::time_point parkedWarned{};
