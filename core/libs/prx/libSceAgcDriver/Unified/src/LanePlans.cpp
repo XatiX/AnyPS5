@@ -293,7 +293,11 @@ void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& patter
 }
 
 bool Enabled() {
-    static const bool on = set(std::getenv("APS5_RECODE_REPLAY")) || set(std::getenv("APS5_RECODE_RECORD_REPLAY"));
+    static const bool on = [] {
+        const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
+        const bool rrOn = recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
+        return rrOn || set(std::getenv("APS5_RECODE_REPLAY"));
+    }();
     return on;
 }
 

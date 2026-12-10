@@ -364,7 +364,8 @@ std::string Line(const Census& census) {
 bool Enabled() {
     auto state = readbackState().load(std::memory_order_acquire);
     if (state < 0) {
-        state = switchOn("APS5_RECODE_READBACK_AHEAD") ? 1 : 0;
+        const char* value = std::getenv("APS5_RECODE_READBACK_AHEAD");
+        state = (value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0) ? 1 : 0;
         readbackState().store(state, std::memory_order_release);
     }
     return state == 1;

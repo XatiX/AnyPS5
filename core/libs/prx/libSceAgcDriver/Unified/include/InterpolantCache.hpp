@@ -65,7 +65,8 @@ inline bool Enabled() {
     static const bool on = [] {
         const char* cache = std::getenv("APS5_RECODE_INTERPOLANT_CACHE");
         if (cache != nullptr && *cache != '\0') return std::strcmp(cache, "0") != 0;
-        return switchedOn("APS5_RECODE_FAST_HOST_WRITES");
+        const char* fast = std::getenv("APS5_RECODE_FAST_HOST_WRITES");
+        return fast == nullptr || *fast == '\0' || std::strcmp(fast, "0") != 0;
     }();
     return on;
 }

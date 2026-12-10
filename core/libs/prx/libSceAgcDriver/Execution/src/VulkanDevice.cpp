@@ -1871,7 +1871,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->fusedExactArithmetic = driver.driverID == VK_DRIVER_ID_MOLTENVK;
         state->fusedFma = (driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY) && std::getenv("APS5_RECODE_FUSED_FMA") != nullptr;
         const char* vectorLoads = std::getenv("APS5_RECODE_VECTOR_LOADS");
-        state->vectorLoads = vectorLoads != nullptr && vectorLoads[0] == '1' && vectorLoads[1] == '\0';
+        state->vectorLoads = vectorLoads == nullptr || *vectorLoads == '\0' || std::strcmp(vectorLoads, "0") != 0;
         state->tessellationPipelineCache = TessellationPipelineCacheUsable(driver.driverID);
         state->orderedInterlockEpilogs = OrderedInterlockEpilogs(driver.driverID, state->properties.driverVersion);
         state->indexedIndirectPatches = IndexedIndirectPatchesUsable(driver.driverID);

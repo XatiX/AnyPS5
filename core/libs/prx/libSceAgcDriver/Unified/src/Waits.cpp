@@ -44,7 +44,7 @@ std::atomic<int> forced{-1};
 bool fromEnvironment() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_BLOCKING_WAITS");
-        return value != nullptr && std::strcmp(value, "1") == 0;
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return on;
 }

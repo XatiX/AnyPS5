@@ -67,7 +67,7 @@ void pointedAt(const PageTable& pages, std::uint64_t value, std::vector<std::uin
 bool Enabled() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_STREAM_MEMORY");
-        return value != nullptr && std::strcmp(value, "0") != 0 && std::strcmp(value, "census") != 0 && Record::DrawActive();
+        return (value == nullptr || *value == '\0' || (std::strcmp(value, "0") != 0 && std::strcmp(value, "census") != 0)) && Record::DrawActive();
     }();
     return on;
 }
@@ -75,7 +75,7 @@ bool Enabled() {
 bool Census() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_STREAM_MEMORY");
-        return value != nullptr && std::strcmp(value, "0") != 0 && !Enabled();
+        return value != nullptr && std::strcmp(value, "census") == 0;
     }();
     return on;
 }

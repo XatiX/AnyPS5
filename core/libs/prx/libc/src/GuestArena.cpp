@@ -51,7 +51,7 @@ std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::
 bool fastHostWrites() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_FAST_HOST_WRITES");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return on;
 }

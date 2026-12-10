@@ -93,7 +93,10 @@ std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
 }
 
 bool Enabled() {
-    static const bool on = set(std::getenv("APS5_RECODE_RECORD_REPLAY"));
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_RECORD_REPLAY");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
     return on;
 }
 

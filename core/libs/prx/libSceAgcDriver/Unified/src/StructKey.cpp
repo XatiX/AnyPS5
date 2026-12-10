@@ -148,7 +148,9 @@ namespace StructKey {
 bool Enabled() {
     static const bool on = [] {
         const auto set = [](const char* value) { return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0; };
-        return set(std::getenv("APS5_RECODE_STRUCT_KEY")) || set(std::getenv("APS5_RECODE_REPLAY")) || set(std::getenv("APS5_RECODE_RECORD_REPLAY"));
+        const char* recordReplay = std::getenv("APS5_RECODE_RECORD_REPLAY");
+        const bool rrOn = recordReplay == nullptr || *recordReplay == '\0' || std::strcmp(recordReplay, "0") != 0;
+        return rrOn || set(std::getenv("APS5_RECODE_STRUCT_KEY")) || set(std::getenv("APS5_RECODE_REPLAY"));
     }();
     return on;
 }
