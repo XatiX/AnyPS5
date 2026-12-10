@@ -405,9 +405,12 @@ void testPreClearMatchesScans() {
     }
     TableFixture fixture;
     auto written = fixture.Make(0x50000000u, 0x4000u);
+    static_cast<void>(fixture.table.Seed(written));
     fixture.table.MarkGpuWritten(*written);
     SpanIndex depth;
-    Expect(!PreClear(fixture.table, depth, Ranges{{0x5000c000u, 16u}}, {}), "a read in an occupied block takes the partial path");
+    Expect(PreClear(fixture.table, depth, Ranges{{0x5000c000u, 16u}}, {}), "a non-overlapping read in an occupied block stays on the full path");
+    Expect(!PreClear(fixture.table, depth, Ranges{{0x50001000u, 16u}}, {}), "a read over a stale written record takes the partial path");
+    Expect(!PreClear(fixture.table, depth, {}, Ranges{{0x50001000u, 16u}}), "a write over a gpuNewer record takes the partial path");
     Expect(!fixture.table.StaleOverlappingIn(Ranges{{0x50001000u, 16u}}).empty(), "the partial path's scan finds the written record");
     depth.Assign({{0x60000000u, 0x60100000u}});
     Expect(!PreClear(fixture.table, depth, {}, Ranges{{0x600ff000u, 0x2000u}}), "a write over a depth record takes the partial path");
@@ -831,7 +834,7 @@ void testDecidePass() {
     Expect(!snapshot.forced && snapshot.snapshot && snapshot.indirect == Indirect::Snapshot, "a snapshotted indirect draw continues the pass");
     Expect(DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), true).forced && !DecidePass(with([](PassInputs& value) { value.argumentPatch = true; }), false).forced, "an argument patch forces the pass only when indirect draws continue it");
     Expect(TapesIndirect(Indirect::None, false) && TapesIndirect(Indirect::Snapshot, false) && !TapesIndirect(Indirect::Patched, false) && !TapesIndirect(Indirect::Mirror, false) && !TapesIndirect(Indirect::Mesh, false), "with indirect plans off only direct and snapshotted draws go on the tape");
-    Expect(TapesIndirect(Indirect::Patched, true) && TapesIndirect(Indirect::Mirror, true) && TapesIndirect(Indirect::Snapshot, true) && !TapesIndirect(Indirect::Count, true) && !TapesIndirect(Indirect::Mesh, true) && !TapesIndirect(Indirect::Prepatched, true), "with indirect plans on, patched and in-place arguments go on the tape and counted, mesh and prepatched ones do not");
+    Expect(TapesIndirect(Indirect::Patched, true) && TapesIndirect(Indirect::Mirror, true) && TapesIndirect(Indirect::Prepatched, true) && TapesIndirect(Indirect::Snapshot, true) && !TapesIndirect(Indirect::Count, true) && !TapesIndirect(Indirect::Mesh, true), "with indirect plans and precise checks on, patched, mirror, prepatched and snapshot arguments go on the tape");
     Expect(TapesIndirect(Indirect::Mirror) == IndirectTapeEnabled() && IndirectTapeEnabled(), "indirect plans are on by default");
     Expect(with([](PassInputs& value) { value.depth = false; }).Value() != inputs.Value(), "pass inputs values differ per input");
 }
@@ -955,10 +958,14 @@ void testTargetsClear() {
     pass.Open(PassId{2u, 1u, 1u, 0u, 0u, 0u}, passFacts(1u, 10u, 1u));
     Expect(pass.TargetsClearFor(table, targets, own), "the pass caches a clear target check");
     auto stranger = fixture.Make(0xe0024000u, 0x1000u, 77u);
-    Expect(!TargetsClear(table, Ranges{{0xe0020000u, 0x8000u}}, own), "another record in a target block is not clear");
+    Expect(TargetsClear(table, Ranges{{0xe0028000u, 0x4000u}}, own), "a non-overlapping range in the same block stays clear");
+    Expect(!TargetsClear(table, Ranges{{0xe0020000u, 0x8000u}}, own), "another record overlapping a target range is not clear");
     Expect(!pass.TargetsClearFor(table, Ranges{{0xe0000000u, 0x28000u}}, own), "a record created inside the pass reruns the cached check and takes the partial path");
     SpanIndex depth;
-    Expect(!PreClear(table, depth, {}, Ranges{{0xe0024000u, 0x100u}}), "the partial path's pre-check sees the occupied block");
+    Expect(PreClear(table, depth, {}, Ranges{{0xe0024000u, 0x100u}}), "a non-gpuNewer record keeps the pre-check clear");
+    static_cast<void>(table.Seed(stranger));
+    table.MarkGpuWritten(*stranger);
+    Expect(!PreClear(table, depth, {}, Ranges{{0xe0024000u, 0x100u}}), "the partial path's pre-check sees the gpuNewer record");
     table.Retire(stranger, "test");
     Expect(pass.TargetsClearFor(table, Ranges{{0xe0000000u, 0x28000u}}, own), "retiring the stranger clears the target blocks again");
 }

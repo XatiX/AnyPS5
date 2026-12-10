@@ -646,7 +646,11 @@ bool SpanIndex::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
 }
 
 bool PreClear(const Images::SurfaceTable& table, const SpanIndex& depth, GuestRanges readers, GuestRanges writers) {
-    if (table.OccupiedIn(readers) || table.OccupiedIn(writers)) return false;
+    if (PreciseTapeChecksEnabled()) {
+        if ((table.OccupiedIn(readers) && !table.StaleOverlappingIn(readers).empty()) || (table.OccupiedIn(writers) && !table.GpuNewerOverlappingIn(writers).empty())) return false;
+    } else if (table.OccupiedIn(readers) || table.OccupiedIn(writers)) {
+        return false;
+    }
     if (depth.Empty()) return true;
     const auto touches = [&](GuestRanges ranges) { return std::ranges::any_of(ranges, [&](const auto& range) { return depth.Overlaps(range.first, range.second); }); };
     return !touches(readers) && !touches(writers);
@@ -735,9 +739,17 @@ bool IndirectTapeEnabled() {
     return on;
 }
 
+bool PreciseTapeChecksEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_PRECISE_TAPE_CHECKS");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 bool TapesIndirect(Indirect indirect, bool gpuWritten) {
     if (indirect == Indirect::None || indirect == Indirect::Snapshot) return true;
-    return gpuWritten && (indirect == Indirect::Mirror || indirect == Indirect::Patched);
+    return gpuWritten && (indirect == Indirect::Mirror || indirect == Indirect::Patched || (PreciseTapeChecksEnabled() && indirect == Indirect::Prepatched));
 }
 
 std::string_view IndirectName(Indirect indirect) {
@@ -1096,11 +1108,12 @@ bool PassFeedback(bool passOpen, std::span<const std::pair<std::uint64_t, std::u
 }
 
 bool TargetsClear(const Images::SurfaceTable& table, GuestRanges targets, std::span<const Images::Surface* const> own) {
+    const bool precise = PreciseTapeChecksEnabled();
     for (const auto& [address, bytes] : targets) {
         if (bytes == 0u || !table.Occupied(address, bytes)) continue;
-        const auto first = address / Images::OccupancyBlockBytes * Images::OccupancyBlockBytes;
-        const auto last = (address + bytes - 1u) / Images::OccupancyBlockBytes * Images::OccupancyBlockBytes + Images::OccupancyBlockBytes;
-        for (const auto& record : table.Overlapping(first, last - first)) {
+        const auto first = precise ? address : address / Images::OccupancyBlockBytes * Images::OccupancyBlockBytes;
+        const auto span = precise ? bytes : (address + bytes - 1u) / Images::OccupancyBlockBytes * Images::OccupancyBlockBytes + Images::OccupancyBlockBytes - first;
+        for (const auto& record : table.Overlapping(first, span)) {
             if (record == nullptr || record->retired) continue;
             if (std::ranges::find(own, record.get()) == own.end()) return false;
         }

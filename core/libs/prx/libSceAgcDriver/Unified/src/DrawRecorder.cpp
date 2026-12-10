@@ -4753,6 +4753,7 @@ private:
         if (table == nullptr || context.recorder == nullptr || !ownsImages()) return true;
         if (shadowsGhosts() && !shadowGhosts.empty()) return false;
         tapeUseRanges(work, false);
+        if (RecordPlans::PreciseTapeChecksEnabled()) std::erase_if(tapeWritersScratch, [](const auto& range) { return wideWrite(range.second); });
         if (!Images::DepthRecordsOn()) {
             if (tapeRun.depthGeneration != ~std::uint64_t{0}) {
                 tapeRun.depthGeneration = ~std::uint64_t{0};

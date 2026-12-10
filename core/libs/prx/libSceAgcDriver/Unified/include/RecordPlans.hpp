@@ -232,6 +232,7 @@ enum class Indirect : std::uint8_t { None, Snapshot, Prepatched, Patched, Mirror
 inline constexpr std::size_t IndirectClasses = static_cast<std::size_t>(Indirect::Mesh) + 1u;
 
 [[nodiscard]] bool IndirectTapeEnabled();
+[[nodiscard]] bool PreciseTapeChecksEnabled();
 [[nodiscard]] bool TapesIndirect(Indirect indirect, bool gpuWritten = IndirectTapeEnabled());
 [[nodiscard]] std::string_view IndirectName(Indirect indirect);
 
