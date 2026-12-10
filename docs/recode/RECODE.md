@@ -690,6 +690,18 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 **C8c. Lazily-built flat prefix-max vector `flatSpans` in `MetadataClears::noteWriteLocked`** (`MetadataClears.hpp`/`MetadataClears.cpp`).
 - Replace the `std::map::lower_bound({from, 0u})` walk in `noteWriteLocked` with a cached `flatSpans` vector + `prefixMaxEnd` binary search (`noteWriteLocked` was `0.9%` self of `rc record`).
 
+**Cycle 8 outcome** (`4b8cc8928a` + fix `d4943f3676`, retimed 10 Dec at `r1752`).
+- `C8b` (`flatByAddress`) regressed `Overlapping` to `12.7%` + `shared_ptr` churn (`p50 86.3 ms`) and was reverted in `d4943f3676` in favor of an `occupancy.Occupied` prefilter while keeping `C8a` (`StaleOverlappingIn` `1.1% -> 0.5%`) and `C8c` (`MetadataClears::noteWriteLocked` `0.9% -> 0.5%`).
+- `rt-r1752` (`on-a` `p50 58.3 ms`, `on-b` `63.7 ms`, `on-sample` `62.0 ms`, 0 crashes / 0 device losses) recovered cleanly. All 7 proven perf switches were also defaulted ON in `b9b2c78ba1`.
+
+### Cycle 9 (selected by sampled record-thread hotspots and per-frame heap churn)
+
+**C9a. O(1) tail/containment fast path in `GuestRangeSet::Insert`** (`PassHazards.cpp`; `1.1%` self of `rc record`).
+- Fast-path empty/tail-append/tail-merge before `std::lower_bound`, and skip `ranges.erase` on single-element updates.
+
+**C9b. Zero-allocation flat open-addressed `PrefixSet` and skip unused ordinal vectors in `RecordPlans::Runs::Note`** (`RecordPlans.hpp`/`RecordPlans.cpp`; `1.0%` self of `rc record`).
+- Replace `std::unordered_set<std::uint64_t>` prefix sets with a flat open-addressed `PrefixSet` swapped per frame, and skip `state.current` / `ordinalBroken` tracking when `byContent` is true.
+
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
@@ -809,6 +821,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 8 retime, 007 beach (`r1752`, `d4943f3676`, 3-run on-only) | `rt-r1752-on-a`: p50 58.3 ms, p90 67.5 ms (166/156/171), GPU busy 65.4 %, resolve 46.21 ms, record 43.71 ms, host copy 46.51 ms, write faults 275.9, peaks private 16,502 MiB, VRAM 8,768 MiB. `rt-r1752-on-b`: p50 63.7 ms, p90 72.7 ms (155/154/156), GPU busy 66.4 %, resolve 52.15 ms, record 47.55 ms, host copy 48.65 ms, write faults 437.2, lane replay 46.2 %, record replay 12.36 ms, `record emit` 8.61 ms, peaks private 15,945 MiB, VRAM 8,666 MiB. `rt-r1752-on-sample`: p50 62.0 ms, p90 72.4 ms, GPU busy 65.8 %, resolve 51.03 ms, record 49.60 ms, host copy 46.72 ms, write faults 390.0 | `rt-r1752-on-a`, `rt-r1752-on-b`, `rt-r1752-on-sample`, 2026-12-10 |
 |---|---|---|
 | Cycle 7 retime, 007 beach (`r1750`, `49e0ed0ff7`, second runs) | all off (`rt-r1750-off-b`): p50 61.2 ms, p90 66.2 ms (161/161/161 frames/10 s), GPU busy 64.9 %, resolve 67.36 ms (35.2 us x 1,915), record 42.32 ms (22.1 us x 1,919), host copy 37.43 ms, write faults 357.0 (handler 24.78 ms), GPU-owned faults 31.86, peaks private 17,049 MiB, VRAM 7,813 MiB. All on (`rt-r1750-on-b` / `rt-r1750-on-sample`): p50 58.1 / 57.9 ms, p90 66.9 / 68.1 ms (171/171/170 / 169/169/171 frames/10 s), GPU busy 66.0 / 64.5 %, resolve 54.66 / 52.39 ms, record 43.58 / 43.87 ms, host copy 45.99 / 44.84 ms, write faults 348.7 / 329.1 (handler 26.04 / 22.66 ms), GPU-owned faults 3.69 / 3.76, peaks private 16,614 / 16,338 MiB, VRAM 8,504 / 8,539 MiB; lane replay 46.9 %, record replay 11.34 ms (13.7 us x 826), `record emit` 8.11 ms (13.5 us x 602) | `rt-r1750-off-b`, `rt-r1750-on-b`, `rt-r1750-on-sample`, 2026-12-10 |
 | Sampled Cycle 7 all-on beach (`rt-r1750-on-sample`, 145-185 s) | `rc record` 91.1 % `Runner::Step` (`draw` 49.1 %, `recordWithSlots` 33.4 %; top self: `bindGpuImage` 1.6 %, `recordWithSlots` 1.6 %, `ChangedSincePrecise` 1.6 %, `ChangeLog::Note` 1.4 %, `bindTableImages` 1.4 %, `ServeOwned` 1.1 %, `serveKnownBuffers` 1.1 %, `StaleOverlappingIn` 1.1 %, `GuestRangeSet::Insert` 1.1 %, `commit` 1.1 %, `Overlapping` 1.0 %, `RecordPlans::Runs::Note` 1.0 %, `MetadataClears::noteWriteLocked` 0.9 %) | `rt-r1750-on-sample`, 2026-12-10 |
