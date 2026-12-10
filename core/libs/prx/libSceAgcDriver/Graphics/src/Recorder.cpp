@@ -3957,7 +3957,7 @@ void Recorder::readSamples(Batch& batch) {
 }
 
 std::string Recorder::StampProgress(std::uint64_t serial) {
-    std::lock_guard lock(stampedMutex);
+    std::lock_guard lock(stampProgressMutex);
     const auto found = stamped.find(serial);
     if (found == stamped.end()) return " (no GPU stamps: APS5_PROFILE_GPU)";
     std::string line;
@@ -3976,7 +3976,7 @@ std::string Recorder::StampProgress(std::uint64_t serial) {
 
 void Recorder::readGpuTiming(Batch& batch) {
     {
-        std::lock_guard lock(stampedMutex);
+        std::lock_guard lock(stampProgressMutex);
         stamped.erase(batch.serial);
     }
     if (batch.queries == VK_NULL_HANDLE || batch.timedKeys.empty()) return;
@@ -5564,7 +5564,7 @@ void Recorder::Submit() {
         progressWatcher->Submitted(batch->serial);
     }
     if (GpuTimingEnabled() && batch->queries != VK_NULL_HANDLE && !batch->timedKeys.empty()) {
-        std::lock_guard lock(stampedMutex);
+        std::lock_guard lock(stampProgressMutex);
         stamped[batch->serial] = {batch->queries, batch->timedKeys};
     }
     inFlight.push_back(std::move(batch));

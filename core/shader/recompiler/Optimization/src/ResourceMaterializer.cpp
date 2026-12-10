@@ -3032,7 +3032,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                 } else if (codeOffsets[newCode] != ~0u) {
                     newMapped = codeOffsets[newCode];
                 } else {
-                    const auto words = gcnTableImageWords(after.words[newCode]);
+                    const auto words = gcnTableImageWords(after.words[newCode], GcnGuestShaders());
                     if ((words.availableDwordMask & (1u << 3u)) == 0u) {
                         refusal = "new value null or outside";
                         return nullptr;
@@ -3040,7 +3040,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                     if (nullImageDescriptor(image, words)) {
                         newMapped = Abi::NullCode;
                     } else {
-                        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
+                        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource, GcnGuestShaders());
                         if ((decoded & DecodeFailed) != 0u) {
                             newMapped = findOrAddPoison(words, static_cast<PoisonReason>(decoded & ~DecodeFailed));
                         } else {
@@ -3148,7 +3148,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
             const bool wasNull = offset == Abi::NullCode;
             const bool wasPoison = !wasNull && ((offset & Abi::PoisonFlag) != 0u || (out->map.at(offset + Abi::ImageRecordFlags) & Abi::PoisonFlag) != 0u);
             const bool hadNoRecord = wasNull || wasPoison;
-            const auto words = gcnTableImageWords(after.words[code]);
+            const auto words = gcnTableImageWords(after.words[code], GcnGuestShaders());
             if ((words.availableDwordMask & (1u << 3u)) == 0u) {
                 refusal = "new value null or outside";
                 return nullptr;
@@ -3165,7 +3165,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::PatchImageTable
                 }
                 continue;
             }
-            const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
+            const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource, GcnGuestShaders());
             if ((decoded & DecodeFailed) != 0u) {
                 patchPoison(code, offset, hadNoRecord, words, static_cast<PoisonReason>(decoded & ~DecodeFailed));
                 continue;

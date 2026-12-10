@@ -1232,7 +1232,7 @@ private:
         VkQueryPool pool = VK_NULL_HANDLE;
         std::vector<std::uint64_t> keys;
     };
-    std::mutex stampedMutex;
+    std::mutex stampProgressMutex;
     std::map<std::uint64_t, StampedBatch> stamped;
     std::exception_ptr validationFailure;
     // Batches popped from inFlight whose completions have not run yet: their writes stay in the
