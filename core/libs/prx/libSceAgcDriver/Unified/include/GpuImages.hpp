@@ -42,7 +42,6 @@ inline constexpr std::size_t PrimeBudget = 1024u;
 inline constexpr std::uint32_t RefusedFault = 1u;
 inline constexpr std::uint64_t UnusedFrames = 64u;
 inline constexpr std::uint64_t UsedReadFrames = 8u;
-inline constexpr std::uint64_t RecentFrames = 2u * UsedReadFrames;
 inline constexpr std::uint32_t DeadSamplerSlot = 0xffffffffu;
 
 struct Settings {
@@ -97,7 +96,6 @@ struct Counts {
     std::uint64_t revived = 0;
     std::uint64_t compactions = 0;
     std::uint64_t rechecked = 0;
-    std::uint64_t recreated = 0;
     std::uint64_t misses = 0;
     std::uint64_t dropped = 0;
     std::uint64_t drains = 0;

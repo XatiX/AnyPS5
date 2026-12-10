@@ -416,11 +416,10 @@ void testChurn(const Fixture& served) {
     Expect(directory.Release(6u) == updated && directory.Pending() == 0u && oldOwner.expired(), "moved: the old binding outlived completion");
     Expect(slots.creating == 0u, "moved: rebinding asked the binder to create a record");
 
-    directory.Advance(100u, 7u);
     slots.refuse = true;
     ++slots.generation;
     Expect(directory.Check(7u, binder) == live && directory.Live() == 0u && directory.Wanted() == 0u && directory.TakeClearSeen(), "gone: entries without a record were not retired, were wanted again, or kept the seen table");
-    Expect(directory.Dead() == live && directory.Totals().recreated == 0u, "gone: entries unused for a while were not retired in place, or asked for a new record");
+    Expect(directory.Dead() == live && slots.creating == 0u, "gone: entries without a record were not retired in place, or asked for a new record");
     Expect(directory.Release(7u) == live && directory.Pending() == 0u, "gone: retired bindings were not released at completion");
     slots.refuse = false;
     std::vector<AgcDriver::Graphics::DeviceImageMiss> misses{{key, 0x40u}};
@@ -613,18 +612,19 @@ void testChangedRecords(const Fixture& served) {
 
     slots.Retire(source);
     const auto creating = slots.creating;
-    Expect(directory.CheckChanged(std::vector<const void*>{source}, 3u, binder) == 0u && directory.Totals().recreated - before.recreated == 1u && slots.creating - creating == 1u, "changed: recently used keys whose record went away were not bound to one new record");
-    const auto moved = directory.Find(key);
-    const void* created = slots.records[requests.image.words].get();
-    Expect(moved.has_value() && created != source && directory.Live() == live && directory.Dead() == 0u, "changed: the keys did not move to the new record");
-    calls = slots.calls;
-    Expect(directory.CheckChanged(std::vector<const void*>{source}, 3u, binder) == 0u && slots.calls == calls, "changed: keys were still indexed under the record they left");
-
-    directory.Advance(100u, 4u);
-    slots.Retire(created);
-    Expect(directory.CheckChanged(std::vector<const void*>{created}, 4u, binder) == rechecked && !directory.Present(key) && directory.Dead() == rechecked && slots.creating - creating == 1u, "changed: keys unused for a while whose record went away were not retired in place without a new record");
+    Expect(directory.CheckChanged(std::vector<const void*>{source}, 3u, binder) == rechecked && !directory.Present(key) && directory.Dead() == rechecked && slots.creating == creating, "changed: keys whose record went away were not retired in place, or a record was created for them");
     const auto dead = directory.Keys().Find(key);
     Expect(dead.has_value() && dead->samplerSlot == GpuImages::DeadSamplerSlot, "changed: the retired key's bucket was not marked dead");
+    calls = slots.calls;
+    Expect(directory.CheckChanged(std::vector<const void*>{source}, 3u, binder) == 0u && slots.calls == calls, "changed: retired keys were still indexed under their old record");
+
+    std::vector<AgcDriver::Graphics::DeviceImageMiss> misses{{key, 0x40u}};
+    directory.NoteMisses(misses);
+    Expect(directory.Bind(binder, GpuImages::BindBudget) == 1u && directory.Present(key) && slots.creating == creating + 1u && directory.Totals().revived == 1u, "changed: the missed key was not bound to a new record in its own bucket");
+    const void* created = slots.records[requests.image.words].get();
+    Expect(created != source, "changed: the missed key did not get a new record");
+    ++slots.generations[created];
+    Expect(directory.CheckChanged(std::vector<const void*>{created}, 4u, binder) == 0u && directory.Present(key) && directory.Totals().refreshes - before.refreshes == rechecked + 1u, "changed: the key was not rechecked under its new record");
 }
 
 void testPrimeBound(const Fixture& served) {
