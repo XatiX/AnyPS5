@@ -43,6 +43,19 @@ constexpr std::array<std::uint32_t, TargetAddressCount> targetAddresses = [] {
     return list;
 }();
 
+constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 37> targetPairs = [] {
+    std::array<std::pair<std::uint32_t, std::uint32_t>, 37> list{};
+    std::size_t at = 0;
+    for (const auto pair : {std::pair{0x005u, 0x01eu}, std::pair{0x012u, 0x01au}, std::pair{0x013u, 0x01bu}, std::pair{0x014u, 0x01cu}, std::pair{0x015u, 0x01du}}) list[at++] = pair;
+    for (std::uint32_t slot = 0; slot < 8u; ++slot) {
+        list[at++] = {0x318u + slot * 0xfu, 0x390u + slot};
+        list[at++] = {0x31fu + slot * 0xfu, 0x398u + slot};
+        list[at++] = {0x321u + slot * 0xfu, 0x3a0u + slot};
+        list[at++] = {0x325u + slot * 0xfu, 0x3a8u + slot};
+    }
+    return list;
+}();
+
 constexpr std::array<std::uint32_t, 12> drawPrograms{0x008u, 0x009u, 0x048u, 0x049u, 0x088u, 0x089u, 0x0c8u, 0x0c9u, 0x108u, 0x109u, 0x148u, 0x149u};
 constexpr std::array<std::uint32_t, 10> computeRegisters{0x204u, 0x205u, 0x206u, 0x207u, 0x208u, 0x209u, 0x212u, 0x213u, 0x215u, 0x228u};
 
@@ -277,13 +290,22 @@ void StructKeys::contextPart(std::uint64_t id, const QueueState& queue) {
         if (!registers.contains(offset)) continue;
         const auto value = registers.at(offset);
         part ^= contribution(offset, value);
-        layout = mix(layout, (static_cast<std::uint64_t>(offset) << 1u) | (value != 0u ? 1u : 0u));
+        layout = mix(layout, offset);
         context.words.push_back({PatchFrom(PatchSource::Context, offset), value});
+    }
+    std::uint64_t nonZero = 0;
+    const auto raw = [&](std::uint32_t offset) {
+        const auto it = registers.find(offset);
+        return it != registers.end() ? it->second : 0u;
+    };
+    for (std::size_t index = 0; index < targetPairs.size(); ++index) {
+        const auto [low, high] = targetPairs[index];
+        if (raw(low) != 0u || raw(high) != 0u) nonZero |= std::uint64_t{1} << index;
     }
     const bool depthInPlace = wideAt(registers, 0x012u, 0x01au) == wideAt(registers, 0x014u, 0x01cu);
     const bool stencilInPlace = wideAt(registers, 0x013u, 0x01bu) == wideAt(registers, 0x015u, 0x01du);
     context.part = part;
-    context.layout = mix(layout, (depthInPlace ? 1u : 0u) | (stencilInPlace ? 2u : 0u));
+    context.layout = mix(mix(layout, nonZero), (depthInPlace ? 1u : 0u) | (stencilInPlace ? 2u : 0u));
 }
 
 void StructKeys::drawShaderPart(std::uint64_t id, const QueueState& queue) {
