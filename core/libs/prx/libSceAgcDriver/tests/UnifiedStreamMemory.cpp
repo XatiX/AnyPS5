@@ -357,6 +357,55 @@ void testWindowShrinksAndGateCloses() {
     Expect(found.empty(), "window: PointedRegions skips checks when gate is closed");
 }
 
+void testIdleStreamRegionDemotesAfterQuietFrames() {
+    PageTable table;
+    table.SetStreamMemory(true);
+    table.SetStreamIdleDemote(true);
+    static_cast<void>(table.Register(Base, Half));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    static_cast<void>(promoteAfterWrites(table, Base, 6));
+    static_cast<void>(table.TakeStreamEvents());
+    Expect(table.AnyStream(), "idle: region promoted");
+
+    for (std::uint32_t frame = 0; frame + 1u < PageTable::StreamIdleFrames; ++frame) {
+        table.AdvanceFrame();
+        static_cast<void>(table.PromoteStream());
+    }
+    Expect(table.AnyStream(), "idle: region stays promoted before StreamIdleFrames");
+
+    table.NoteStreamCopy(Base + 0x100, 64);
+    table.AdvanceFrame();
+    static_cast<void>(table.PromoteStream());
+    Expect(table.AnyStream(), "idle: active NoteStreamCopy resets idle timer");
+
+    for (std::uint32_t frame = 0; frame < PageTable::StreamIdleFrames; ++frame) {
+        table.AdvanceFrame();
+        static_cast<void>(table.PromoteStream());
+    }
+    Expect(!table.AnyStream() && !table.AnyStreamOrCandidate(), "idle: region demotes after StreamIdleFrames without copies");
+    const auto [low, high] = table.StreamWindow();
+    Expect(low >= high, "idle: StreamWindow collapses after idle demotion");
+    Expect(table.StreamDemotedPending(), "idle: demoted region waits for consume");
+    static_cast<void>(table.TakeStreamDemoted());
+    Expect(hasEvent(table.TakeStreamEvents(), Base, StreamReason::Idle, true), "idle: demotion reports StreamReason::Idle");
+
+    static_cast<void>(promoteAfterWrites(table, Base, 8));
+    Expect(!table.AnyStreamOrCandidate(), "idle: demoted region stays blocked until unmap");
+    static_cast<void>(table.Unregister(Base, Half));
+    static_cast<void>(table.Register(Base, Half));
+    static_cast<void>(table.ConsumeDirty(changes));
+    static_cast<void>(promoteAfterWrites(table, Base, 6));
+    Expect(table.AnyStream(), "idle: unmap clears idle block");
+
+    table.SetStreamIdleDemote(false);
+    for (std::uint32_t frame = 0; frame < PageTable::StreamIdleFrames + 4u; ++frame) {
+        table.AdvanceFrame();
+        static_cast<void>(table.PromoteStream());
+    }
+    Expect(table.AnyStream(), "idle: disabled idle demote keeps region active");
+}
+
 }
 
 int main() {
@@ -375,6 +424,7 @@ int main() {
     testCopiesComeFromGuestBytes();
     testFinalRefusal();
     testWindowShrinksAndGateCloses();
+    testIdleStreamRegionDemotesAfterQuietFrames();
     if (failures != 0) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

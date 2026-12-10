@@ -70,7 +70,7 @@ struct UnprovenPage {
 
 inline constexpr std::uint64_t StreamRegionBytes = 0x200000;
 
-enum class StreamReason : std::uint8_t { Promoted, GpuWrite, GpuOwned, DriverStore, Unmapped, MirrorRead, ComputedAddress, BufferRead, CopyRefused, TableRead, MirrorArguments, MirrorCopy, LargeCopy, Count };
+enum class StreamReason : std::uint8_t { Promoted, GpuWrite, GpuOwned, DriverStore, Unmapped, MirrorRead, ComputedAddress, BufferRead, CopyRefused, TableRead, MirrorArguments, MirrorCopy, LargeCopy, Idle, Count };
 
 struct StreamEvent {
     std::uint64_t region = 0;
@@ -156,11 +156,13 @@ public:
     static constexpr std::size_t WholeLimitPages = 256;
     static constexpr std::size_t StreamPages = StreamRegionBytes / PageBytes;
     static constexpr std::uint32_t StreamWrites = 6;
+    static constexpr std::uint32_t StreamIdleFrames = 64;
     void SetStreamMemory(bool next, bool promote = true) {
         streams = next;
         streamPromote = promote;
     }
     void SetStreamFinalRefusal(bool enabled) { streamFinalRefusal = enabled; }
+    void SetStreamIdleDemote(bool enabled) { streamIdleDemote = enabled; }
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> StreamWindow() const { return {streamLow.load(std::memory_order_relaxed), streamHigh.load(std::memory_order_relaxed)}; }
     [[nodiscard]] StreamCensusCounts StreamCounts() const;
     [[nodiscard]] bool StreamsPromote() const { return streams && streamPromote; }
@@ -219,6 +221,8 @@ private:
         std::array<std::uint8_t, 2> streamHistory{};
         std::array<std::uint8_t, 2> droppedCount{};
         std::array<std::uint32_t, 2> streamFrame{};
+        std::array<std::uint32_t, 2> streamLastCopyFrame{};
+        std::array<std::atomic<bool>, 2> streamUsed{};
         std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
 
@@ -277,6 +281,7 @@ private:
     bool streams = false;
     bool streamPromote = true;
     bool streamFinalRefusal = true;
+    bool streamIdleDemote = true;
     std::atomic<std::uint32_t> streamHalves{0};
     std::atomic<std::uint32_t> candidateHalves{0};
     std::atomic<std::uint64_t> streamLow{~std::uint64_t{0}};

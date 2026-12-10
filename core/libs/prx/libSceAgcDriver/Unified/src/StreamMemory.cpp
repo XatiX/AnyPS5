@@ -92,6 +92,14 @@ bool FinalRefusalEnabled() {
     return on;
 }
 
+bool IdleDemoteEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_STREAM_IDLE_DEMOTE");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 void NoteGatePassed() {
     tally().gatePassed.fetch_add(1, std::memory_order_relaxed);
 }
@@ -111,6 +119,7 @@ std::string_view ReasonName(StreamReason reason) {
         case StreamReason::MirrorArguments: return "arguments from the mirror";
         case StreamReason::MirrorCopy: return "copy in the mirror";
         case StreamReason::LargeCopy: return "range past the copy limit";
+        case StreamReason::Idle: return "idle";
         default: return "unknown";
     }
 }

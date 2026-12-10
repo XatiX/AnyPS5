@@ -1390,6 +1390,8 @@ void PageTable::blockStream(std::uint64_t address, std::uint64_t bytes, StreamRe
         }
         if (reason == StreamReason::Unmapped) {
             region->streamHistory[half] = 0;
+            region->streamLastCopyFrame[half] = 0;
+            region->streamUsed[half].store(false, std::memory_order_relaxed);
             region->blocked &= static_cast<std::uint8_t>(~bit);
             region->seenCandidate &= static_cast<std::uint8_t>(~bit);
             region->droppedCount[half] = 0;
@@ -1439,7 +1441,7 @@ bool PageTable::StreamOrCandidateIn(std::uint64_t address, std::uint64_t bytes) 
 std::vector<ProtectionChange> PageTable::PromoteStream() {
     std::vector<ProtectionChange> changes;
     std::lock_guard lock(mutex);
-    if (!streams || streamCandidates.empty()) return changes;
+    if (!streams || (streamCandidates.empty() && activeStreamBases.empty())) return changes;
     drainFaults();
     std::erase_if(streamCandidates, [&](std::uint64_t base) {
         const auto first = base / PageBytes;
@@ -1487,6 +1489,8 @@ std::vector<ProtectionChange> PageTable::PromoteStream() {
         }
         region->stream.fetch_or(bit, std::memory_order_acq_rel);
         streamHalves.fetch_add(1, std::memory_order_acq_rel);
+        region->streamUsed[half].store(false, std::memory_order_relaxed);
+        region->streamLastCopyFrame[half] = frameEpoch;
         activeStreamBases.push_back(base);
         ++streamCensus.promoted;
         streamGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -1502,6 +1506,26 @@ std::vector<ProtectionChange> PageTable::PromoteStream() {
         streamEvents.push_back({base, StreamReason::Promoted, 0u});
         return drop(false);
     });
+    if (streamIdleDemote && framePaced && !activeStreamBases.empty()) {
+        const auto active = activeStreamBases;
+        for (const auto base : active) {
+            const auto first = base / PageBytes;
+            auto* region = regionOf(first, false);
+            if (region == nullptr) continue;
+            const auto slot = slotOf(first);
+            const auto half = slot / StreamPages;
+            const auto bit = static_cast<std::uint8_t>(1u << half);
+            if ((region->stream.load(std::memory_order_acquire) & bit) == 0u) continue;
+            if (region->streamUsed[half].exchange(false, std::memory_order_relaxed)) {
+                region->streamLastCopyFrame[half] = frameEpoch;
+                continue;
+            }
+            if (frameEpoch - region->streamLastCopyFrame[half] >= StreamIdleFrames) {
+                demoteHalf(*region, base, half, StreamReason::Idle);
+                region->blocked |= bit;
+            }
+        }
+    }
     recomputeStreamWindow();
     return changes;
 }
@@ -1560,7 +1584,11 @@ void PageTable::NoteStreamCopy(std::uint64_t address, std::uint64_t bytes) {
     const auto page = firstPage(address);
     if (page / RegionPages >= LeafCount * LeafRegions) return;
     auto* region = tracked(page);
-    if (region != nullptr) region->streamCopied[slotOf(page) / StreamPages].fetch_add(bytes, std::memory_order_relaxed);
+    if (region != nullptr) {
+        const auto half = slotOf(page) / StreamPages;
+        region->streamUsed[half].store(true, std::memory_order_relaxed);
+        region->streamCopied[half].fetch_add(bytes, std::memory_order_relaxed);
+    }
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PageTable::TakeStreamCopied() {

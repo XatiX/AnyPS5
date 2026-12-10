@@ -181,6 +181,7 @@ bool MemoryCore::Install() {
     pages.SetWindowed(std::getenv("APS5_RECODE_NO_BUSY_WINDOW") == nullptr);
     pages.SetStreamMemory(StreamMemory::Classifying(), StreamMemory::Enabled());
     pages.SetStreamFinalRefusal(StreamMemory::FinalRefusalEnabled());
+    pages.SetStreamIdleDemote(StreamMemory::IdleDemoteEnabled());
     FaultSites::Install();
     LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);
 #ifdef _WIN32
@@ -201,8 +202,11 @@ void MemoryCore::AdvanceFrame() {
     consumeEpoch.fetch_add(1, std::memory_order_release);
     pages.AdvanceFrame();
     if (!pages.AnyStreamOrCandidate()) return;
-    MemoryCoreHold lock(mutex);
-    protector.Apply(pages.PromoteStream());
+    {
+        MemoryCoreHold lock(mutex);
+        protector.Apply(pages.PromoteStream());
+    }
+    if (pages.StreamDemotedPending()) StreamMemory::ConsumeDemoted();
 }
 
 void MemoryCore::Uninstall() {
