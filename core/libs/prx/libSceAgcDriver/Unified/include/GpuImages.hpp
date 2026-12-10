@@ -59,6 +59,7 @@ struct KeyRequests {
     Heap::SlotRequest image;
     bool sampled = false;
     Heap::SlotRequest sampler;
+    bool creates = false;
 };
 
 [[nodiscard]] bool RequestsFor(const Key& key, KeyRequests& out, std::string& refusal);
@@ -76,10 +77,12 @@ struct Counts {
     std::uint64_t served = 0;
     std::uint64_t inserts = 0;
     std::uint64_t updates = 0;
+    std::uint64_t refreshes = 0;
     std::uint64_t retires = 0;
     std::uint64_t reinserts = 0;
     std::uint64_t refusals = 0;
     std::uint64_t unbound = 0;
+    std::uint64_t unheld = 0;
     std::uint64_t full = 0;
     std::uint64_t misses = 0;
     std::uint64_t dropped = 0;
@@ -126,7 +129,7 @@ public:
 
     explicit Directory(std::uint32_t buckets = InitialBuckets, std::uint32_t maxBuckets = MaxBuckets);
 
-    void Want(const Key& key);
+    void Want(const Key& key, bool missed = false);
     void Register(std::span<const Use> uses);
     [[nodiscard]] std::size_t Wanted() const { return wanted.size(); }
     [[nodiscard]] bool Present(const Key& key) const { return keys.Find(key).has_value(); }
@@ -167,8 +170,10 @@ private:
     std::unordered_map<Key, std::uint32_t, KeyHash> retired;
     std::deque<Held> held;
     std::deque<Key> wanted;
-    std::unordered_set<Key, KeyHash> queued;
+    std::unordered_map<Key, bool, KeyHash> queued;
     std::vector<Registered> uses;
+    std::uint64_t primedEnd = 0;
+    std::size_t primedUses = 0;
     bool clearSeen = false;
     Counts counts;
 };

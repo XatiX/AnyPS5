@@ -226,8 +226,13 @@ std::size_t Directory::KeyHash::operator()(const Key& key) const {
 
 Directory::Directory(std::uint32_t buckets, std::uint32_t maxBuckets) : keys(buckets, maxBuckets) {}
 
-void Directory::Want(const Key& key) {
-    if (entries.contains(key) || !queued.insert(key).second) return;
+void Directory::Want(const Key& key, bool missed) {
+    if (entries.contains(key)) return;
+    const auto [found, inserted] = queued.try_emplace(key, missed);
+    if (!inserted) {
+        found->second = found->second || missed;
+        return;
+    }
     wanted.push_back(key);
 }
 
@@ -239,12 +244,20 @@ void Directory::Register(std::span<const Use> registered) {
 }
 
 std::size_t Directory::Prime(const Primer& primer, std::size_t budget) {
+    const auto end = primer.End();
+    if (end == primedEnd && uses.size() == primedUses) return 0u;
     std::size_t primed = 0;
+    bool caughtUp = true;
     for (auto& registered : uses) {
-        if (budget == 0u) break;
+        if (registered.cursor >= end) continue;
+        if (budget == 0u) {
+            caughtUp = false;
+            break;
+        }
         std::uint64_t next = registered.cursor;
         const auto words = primer.Since(registered.cursor, budget, next);
         registered.cursor = next;
+        if (next < end) caughtUp = false;
         budget -= std::min(budget, words.size());
         for (const auto& descriptor : words) {
             const auto key = Bindless::MakeKey(std::span<const std::uint32_t, Abi::DescriptorWords>(descriptor.data(), Abi::DescriptorWords), registered.use.interfaceId, registered.use.samplerClass, std::span<const std::uint32_t, Abi::SamplerWords>(registered.use.sampler.data(), Abi::SamplerWords));
@@ -256,6 +269,10 @@ std::size_t Directory::Prime(const Primer& primer, std::size_t budget) {
             ++primed;
         }
     }
+    if (caughtUp) {
+        primedEnd = end;
+        primedUses = uses.size();
+    }
     counts.primed += primed;
     return primed;
 }
@@ -266,7 +283,11 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
     while (!wanted.empty() && budget != 0u) {
         const auto key = wanted.front();
         wanted.pop_front();
-        queued.erase(key);
+        bool missed = false;
+        if (const auto found = queued.find(key); found != queued.end()) {
+            missed = found->second;
+            queued.erase(found);
+        }
         --budget;
         if (entries.contains(key)) continue;
         KeyRequests requests;
@@ -276,10 +297,19 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
         bool refused = false;
         if (!RequestsFor(key, requests, refusal)) {
             refused = true;
-        } else if (!requests.settled && !binder(requests, result, refusal)) {
-            ++counts.unbound;
-            later.push_back(key);
-            continue;
+        } else {
+            requests.creates = missed;
+            const bool ready = requests.settled || binder(requests, result, refusal);
+            requests.creates = false;
+            if (!ready) {
+                if (missed) {
+                    ++counts.unbound;
+                    later.push_back(key);
+                } else {
+                    ++counts.unheld;
+                }
+                continue;
+            }
         }
         value.mode = requests.mode;
         if (refused) {
@@ -331,19 +361,23 @@ std::size_t Directory::Retire(const std::function<bool(const Key&)>& drop, std::
 std::size_t Directory::Check(std::uint64_t serial, const Binder& binder) {
     std::vector<Key> stale;
     for (auto& [key, entry] : entries) {
-        if (!entry.bound.current) continue;
-        if (!entry.bound.current()) {
+        if (!entry.bound.current || entry.bound.current()) continue;
+        if (!binder) {
             stale.push_back(key);
             continue;
         }
-        if (!binder) continue;
         Bound fresh;
         std::string refusal;
         if (!binder(entry.requests, fresh, refusal)) {
             stale.push_back(key);
             continue;
         }
-        if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) continue;
+        if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
+            if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
+            entry.bound = std::move(fresh);
+            ++counts.refreshes;
+            continue;
+        }
         Graphics::DeviceImageValue value;
         value.slot = fresh.slot;
         value.mode = entry.requests.mode;
@@ -359,7 +393,9 @@ std::size_t Directory::Check(std::uint64_t serial, const Binder& binder) {
     if (stale.empty()) return 0u;
     std::unordered_set<Key, KeyHash> drop(stale.begin(), stale.end());
     const auto dropped = Retire([&](const Key& key) { return drop.contains(key); }, serial);
-    for (const auto& key : stale) Want(key);
+    if (!binder) {
+        for (const auto& key : stale) Want(key);
+    }
     return dropped;
 }
 
@@ -379,7 +415,7 @@ std::size_t Directory::Pending() const {
 
 void Directory::NoteMisses(std::span<const Graphics::DeviceImageMiss> misses) {
     counts.misses += misses.size();
-    for (const auto& miss : misses) Want(miss.key);
+    for (const auto& miss : misses) Want(miss.key, true);
 }
 
 DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()) {
@@ -599,9 +635,9 @@ std::string CensusLine(std::uint64_t frame) {
     const auto now = table->Totals();
     const auto frames = frame > lastFrame ? frame - lastFrame : 1u;
     const auto delta = [](std::uint64_t value, std::uint64_t before) { return static_cast<unsigned long long>(value >= before ? value - before : value); };
-    char text[768];
-    std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu full, %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped), %llu ring drains, %llu primed of %llu T#s, %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
-        static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.full, last.full), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
+    char text[1024];
+    std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu refreshed in place, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu without a record, %llu full, %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped), %llu ring drains, %llu primed of %llu T#s, %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
+        static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.refreshes, last.refreshes), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.unheld, last.unheld), delta(now.full, last.full), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
     last = now;
     lastFrame = frame;
     return text;
