@@ -155,6 +155,33 @@ public:
         return covered == out.size();
     }
 
+    bool ReadMirrorRanges(std::span<const DirtyRange> ranges, std::span<std::byte> out) override {
+        if (!ResidencyService::Get().ReadsOffGpuMutex()) return MemoryHost::ReadMirrorRanges(ranges, out);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> wanted;
+        std::vector<std::size_t> offsets;
+        wanted.reserve(ranges.size());
+        offsets.reserve(ranges.size());
+        std::size_t total = 0;
+        for (const auto& range : ranges) {
+            wanted.emplace_back(range.address, range.size);
+            offsets.push_back(total);
+            total += static_cast<std::size_t>(range.size);
+        }
+        if (total > out.size()) return false;
+        const auto pieces = ResidencyService::Get().ReadBack(wanted);
+        std::size_t covered = 0;
+        for (const auto& piece : pieces) {
+            for (std::size_t index = 0; index < ranges.size(); ++index) {
+                const auto begin = std::max(piece.guest, ranges[index].address);
+                const auto end = std::min(piece.guest + piece.bytes.size(), ranges[index].address + ranges[index].size);
+                if (begin >= end) continue;
+                std::memcpy(out.data() + offsets[index] + (begin - ranges[index].address), piece.bytes.data() + (begin - piece.guest), static_cast<std::size_t>(end - begin));
+                covered += static_cast<std::size_t>(end - begin);
+            }
+        }
+        return covered == total;
+    }
+
     std::byte* View(std::uint64_t address, std::size_t bytes) override {
         return lookUpView(address, bytes);
     }

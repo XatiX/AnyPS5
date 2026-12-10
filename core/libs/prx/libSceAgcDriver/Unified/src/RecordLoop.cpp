@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -397,6 +398,12 @@ void runFlipRelease(const std::function<void()>& release) {
         Record::RefuseUnrecorded("loop flip", 0, std::string("the flip release threw: ") + error.what());
     }
     FrameTimeline::Note(FrameTimeline::Point::Released);
+}
+
+ReadbackAhead::Fence labelFence(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
+    std::uint64_t value = 0;
+    if (!bytes.empty()) std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+    return {ReadbackAhead::FenceKind::Label, opcode, address, value};
 }
 
 void deliverInterrupt(std::uint32_t queue, std::uint32_t context) {
@@ -1329,11 +1336,11 @@ private:
             const auto recorderId = context.recorder->Id();
             if (openLabelBatch != nullptr && openLabelRecorder == recorderId && openLabelSerial == serial && serial != 0u) {
                 std::lock_guard lock(openLabelBatch->mutex);
-                openLabelBatch->entries.push_back({address, inlineBytes, len, stored});
+                openLabelBatch->entries.push_back({address, inlineBytes, len, stored, storeOpcode});
                 return;
             }
             auto held = std::make_shared<LabelLandingBatch>();
-            held->entries.push_back({address, inlineBytes, len, stored});
+            held->entries.push_back({address, inlineBytes, len, stored, storeOpcode});
             if (context.recorder->AfterRecordedWork([held] {
                     Record::AfterLandings([held] {
                         std::vector<LabelLandingEntry> entries;
@@ -1341,10 +1348,17 @@ private:
                             std::lock_guard lock(held->mutex);
                             entries = std::move(held->entries);
                         }
+                        if (ReadbackAhead::Enabled()) {
+                            std::vector<ReadbackAhead::Fence> fences;
+                            fences.reserve(entries.size());
+                            for (const auto& entry : entries) fences.push_back(labelFence(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.opcode));
+                            ReadbackAhead::BeforeRelease(fences);
+                        }
                         for (const auto& entry : entries) {
                             GuestMemory::Write(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), 1);
                             dropPendingLabel(entry.address, entry.length);
                             noteLabelLanded(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.stored);
+                            ReadbackAhead::Released(labelFence(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.opcode));
                         }
                     });
                 })) {
@@ -1354,18 +1368,24 @@ private:
                 return;
             }
             openLabelBatch.reset();
-            Record::AfterLandings([address, inlineBytes, len, stored] {
+            Record::AfterLandings([address, inlineBytes, len, stored, opcode = storeOpcode] {
+                const auto fence = labelFence(address, std::span<const std::byte>(inlineBytes.data(), len), opcode);
+                ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                 GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
                 dropPendingLabel(address, len);
                 noteLabelLanded(address, std::span<const std::byte>(inlineBytes.data(), len), stored);
+                ReadbackAhead::Released(fence);
             });
             return;
         }
         openLabelBatch.reset();
         auto held = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
-        auto land = [address, held = std::move(held)] {
+        auto land = [address, held = std::move(held), opcode = storeOpcode] {
+            const auto fence = labelFence(address, *held, opcode);
+            ReadbackAhead::BeforeRelease(std::span(&fence, 1));
             GuestMemory::Write(address, *held, 1);
             dropPendingLabel(address, held->size());
+            ReadbackAhead::Released(fence);
         };
         if (context.recorder->AfterRecordedWork([land] { Record::AfterLandings(land); })) return;
         Record::AfterLandings(std::move(land));
@@ -1482,6 +1502,7 @@ private:
         if (notesParkSites() && item.operation.address != 0u) noteStoreSubmission(item.operation.address, item.operation.submission);
         if (item.words.empty()) return;
         const auto opcode = (item.words[0] >> 8u) & 0xffu;
+        storeOpcode = opcode;
         std::unique_lock lock(RecordMutex());
         const auto context = device.graphicsContext();
         if (opcode == 0x37u || opcode == 0x49u) {
@@ -1505,13 +1526,19 @@ private:
                     if (!context.recorder->AfterRecordedWork([target, interrupt, reached] {
                             const auto done = TickClock::now();
                             Record::AfterLandings([target, interrupt, reached, done] {
+                                const ReadbackAhead::Fence fence{ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0};
+                                ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                                 const auto delivered = TickClock::now();
                                 totals().interruptToDoneNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(done - reached).count()), std::memory_order_relaxed);
                                 totals().interruptDoneToDeliveredNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delivered - done).count()), std::memory_order_relaxed);
                                 totals().interruptsTimed.fetch_add(1, std::memory_order_relaxed);
                                 deliverInterrupt(target, interrupt);
+                                ReadbackAhead::Released(fence);
                             });
-                        })) deliverInterrupt(target, interrupt);
+                        })) {
+                        deliverInterrupt(target, interrupt);
+                        ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
+                    }
                     submitSoon(*context.recorder);
                 }
             }
@@ -1726,12 +1753,14 @@ private:
         std::array<std::byte, 8> bytes{};
         std::uint8_t length = 0;
         TickClock::time_point stored{};
+        std::uint32_t opcode = 0;
     };
     struct LabelLandingBatch {
         std::mutex mutex;
         std::vector<LabelLandingEntry> entries;
     };
     std::shared_ptr<LabelLandingBatch> openLabelBatch;
+    std::uint32_t storeOpcode = 0;
     std::uint64_t openLabelRecorder = 0;
     std::uint64_t openLabelSerial = 0;
     bool parkable = false;

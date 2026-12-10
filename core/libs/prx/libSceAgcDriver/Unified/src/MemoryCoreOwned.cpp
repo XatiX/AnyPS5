@@ -3,7 +3,9 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -153,6 +155,14 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
     static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
     if (hasPatientView && !alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
         mark.sequence = written.Note(address, size, serial);
+        if (ReadbackAhead::Enabled()) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!pages.GpuOwnedQuiet(address, size)) {
+                quietRetakes.fetch_add(1, std::memory_order_relaxed);
+                takeViewed(mark, address, size, takeDirty);
+                return mark;
+            }
+        }
         const auto end = address + size;
         const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
         const auto lastWhole = end & ~(PageBytes - 1);
@@ -225,6 +235,7 @@ void MemoryCore::dropEarlierWrites(GpuWriteMark& mark, const std::vector<Written
 
 void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
+    if (ReadbackAhead::Enabled()) std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
         const auto end = address + size;
         const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
@@ -954,6 +965,81 @@ void MemoryCore::ApplyLandAhead(std::span<const std::uint64_t> due, std::span<co
         ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
         hotLandedPages.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64_t> blocks, std::uint64_t blockBytes, std::uint64_t budgetBytes) {
+    BlockLanding landing;
+    auto* current = host.load(std::memory_order_acquire);
+    if (current == nullptr || blocks.empty() || blockBytes < PageBytes) return landing;
+    const auto completed = current->Completed();
+    std::vector<std::uint64_t> due;
+    {
+        MemoryCoreHold lock(mutex);
+        for (const auto block : blocks) {
+            if ((due.size() + 1u) * PageBytes > budgetBytes) {
+                ++landing.overBudget;
+                continue;
+            }
+            const auto first = pageOf(block);
+            for (auto page = first; page < first + blockBytes && (due.size() + 1u) * PageBytes <= budgetBytes; page += PageBytes) {
+                if (pages.StateOf(page) != PageState::GpuOwned || !written.Any(page, PageBytes) || written.Pending(page, PageBytes) > completed) continue;
+                due.push_back(page);
+            }
+        }
+    }
+    if (due.empty()) return landing;
+    std::ranges::sort(due);
+    due.erase(std::unique(due.begin(), due.end()), due.end());
+    constexpr std::uint64_t RunPages = 256;
+    std::vector<DirtyRange> ranges;
+    for (const auto page : due) {
+        if (!ranges.empty() && ranges.back().address + ranges.back().size == page && ranges.back().size < RunPages * PageBytes) ranges.back().size += PageBytes;
+        else ranges.push_back({page, PageBytes});
+    }
+    std::vector<std::byte> mirror(due.size() * PageBytes);
+    const auto readStarted = std::chrono::steady_clock::now();
+    const bool read = current->ReadMirrorRanges(ranges, mirror);
+    ThreadReadBackNanoseconds() += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count());
+    if (!read) return landing;
+    MemoryCoreHold lock(mutex);
+    std::vector<ProtectionChange> changes;
+    std::vector<std::uint64_t> landed;
+    std::size_t offset = 0;
+    for (const auto& range : ranges) {
+        for (auto page = range.address; page < range.address + range.size; page += PageBytes, offset += PageBytes) {
+            if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > completed) continue;
+            auto* view = current->View(page, PageBytes);
+            if (view == nullptr) continue;
+            Downgrades::WatchTouch("a GPU-owned page landing ahead of its fence", page, PageBytes);
+            std::memcpy(view, mirror.data() + offset, PageBytes);
+            written.Take(page, PageBytes, completed);
+            const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+            changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
+            landed.push_back(page);
+        }
+    }
+    protector.Apply(changes);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::vector<ProtectionChange> closed;
+    for (const auto page : landed) {
+        if (written.Pending(page, PageBytes) <= completed) {
+            const auto block = page & ~(blockBytes - 1u);
+            if (landing.blocks.empty() || landing.blocks.back() != block) landing.blocks.push_back(block);
+            landing.bytes += PageBytes;
+            continue;
+        }
+        const auto owned = pages.MarkGpuOwned(page, PageBytes);
+        closed.insert(closed.end(), owned.begin(), owned.end());
+        ++landing.reowned;
+    }
+    if (!closed.empty()) {
+        readableGen.fetch_add(1, std::memory_order_release);
+        protector.Apply(closed);
+    }
+    ownedLandedBytes.fetch_add(landing.bytes, std::memory_order_relaxed);
+    aheadLandedPages.fetch_add(landing.bytes / PageBytes, std::memory_order_relaxed);
+    aheadReowned.fetch_add(landing.reowned, std::memory_order_relaxed);
+    return landing;
 }
 
 void MemoryCore::LandAhead() {

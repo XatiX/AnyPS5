@@ -11866,6 +11866,8 @@ HostCopies& hostCopies() {
     return copies;
 }
 
+thread_local bool onHostCopyThread = false;
+
 bool usesHostCopyThread() {
     static const bool uses = [] {
         const char* value = std::getenv("APS5_RECODE_HOST_COPY_THREAD");
@@ -11876,6 +11878,7 @@ bool usesHostCopyThread() {
 
 void hostCopyLoop() {
     AgcDriver::DriverDetail::NameDriverThread("rc host copy");
+    onHostCopyThread = true;
     StartHostCopySampler();
     auto& copies = hostCopies();
     std::deque<HostCopyItem> batch;
@@ -12094,6 +12097,10 @@ void AfterLandings(std::function<void()> action) {
     }
     batchLandings().pending.fetch_add(1, std::memory_order_acq_rel);
     queueHostCopy(std::move(action));
+}
+
+bool OnHostCopyThread() {
+    return onHostCopyThread;
 }
 
 void DrainHostCopies() {

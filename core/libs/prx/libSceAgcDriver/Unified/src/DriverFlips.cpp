@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
 #include <cstdio>
@@ -43,14 +44,17 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
         if (working) finishFlipWork(work, workSerial);
         beginFlipReady(handle);
         bool queued = false;
+        const Unified::ReadbackAhead::Fence fence{Unified::ReadbackAhead::FenceKind::Flip, 0, queueId, 0};
         {
             std::lock_guard recordLock(Unified::Loop::RecordMutex());
             const auto localDevice = device.Load();
-            queued = localDevice != nullptr && localDevice->AfterRecordedWork([this, flip, frame, handle] {
-                Unified::Record::AfterLandings([this, flip, frame, handle] {
-                    Unified::Releases::Queue([this, flip, frame, handle] {
+            queued = localDevice != nullptr && localDevice->AfterRecordedWork([this, flip, frame, handle, fence] {
+                Unified::Record::AfterLandings([this, flip, frame, handle, fence] {
+                    Unified::ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+                    Unified::Releases::Queue([this, flip, frame, handle, fence] {
                         flip->GpuReady(frame);
                         endFlipReady(handle);
+                        Unified::ReadbackAhead::Released(fence);
                     });
                 });
             }, false);
@@ -61,6 +65,7 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
         Unified::Releases::NoteDirect();
         flip->GpuReady(frame);
         endFlipReady(handle);
+        Unified::ReadbackAhead::Released(fence);
     });
 }
 

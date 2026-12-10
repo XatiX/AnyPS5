@@ -62,6 +62,7 @@ void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t que
 void NoteCaptureEvent(std::string line);
 void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing);
 void AfterLandings(std::function<void()> action);
+[[nodiscard]] bool OnHostCopyThread();
 void DrainHostCopies();
 [[nodiscard]] bool IdleStores();
 struct IndirectPrepatchItem {

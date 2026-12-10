@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include <algorithm>
 #include <array>
@@ -656,7 +657,11 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     if (state == PageState::GpuOwned) {
         gpuOwnedFaults.fetch_add(1, std::memory_order_relaxed);
         lock.unlock();
-        return resolveOwnedFault(address, write);
+        if (!ReadbackAhead::CensusOn()) return resolveOwnedFault(address, write);
+        const auto parkStarted = std::chrono::steady_clock::now();
+        const bool resolved = resolveOwnedFault(address, write);
+        ReadbackAhead::NoteFault(address, write, since(parkStarted));
+        return resolved;
     }
     if (!write) {
         if (host.load(std::memory_order_acquire) == nullptr || !Protector::Readable(address)) return declined(address, write, state, "a read of a page that is not readable");
@@ -873,6 +878,9 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.faultTableNanoseconds = faultTableNanoseconds.load(std::memory_order_relaxed);
     counts.faultProtectNanoseconds = faultProtectNanoseconds.load(std::memory_order_relaxed);
     counts.lockFreeWrites = lockFreeWrites.load(std::memory_order_relaxed);
+    counts.aheadLandedPages = aheadLandedPages.load(std::memory_order_relaxed);
+    counts.aheadReowned = aheadReowned.load(std::memory_order_relaxed);
+    counts.quietRetakes = quietRetakes.load(std::memory_order_relaxed);
     counts.landedBytes = landedBytes.load(std::memory_order_relaxed);
     counts.driverPagesSettled = driverPagesSettled.load(std::memory_order_relaxed);
     counts.rearmedChanged = rearmedChanged.load(std::memory_order_relaxed);

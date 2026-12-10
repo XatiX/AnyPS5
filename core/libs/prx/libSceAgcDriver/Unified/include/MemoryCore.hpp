@@ -72,6 +72,9 @@ struct MemoryCoreCounts {
     std::uint64_t faultTableNanoseconds = 0;
     std::uint64_t faultProtectNanoseconds = 0;
     std::uint64_t lockFreeWrites = 0;
+    std::uint64_t aheadLandedPages = 0;
+    std::uint64_t aheadReowned = 0;
+    std::uint64_t quietRetakes = 0;
 };
 
 struct GpuWriteMark {
@@ -114,6 +117,14 @@ public:
     virtual std::uint64_t Completed() = 0;
     virtual bool WaitFor(std::uint64_t serial) = 0;
     virtual bool ReadMirror(std::uint64_t address, std::span<std::byte> out) = 0;
+    virtual bool ReadMirrorRanges(std::span<const DirtyRange> ranges, std::span<std::byte> out) {
+        std::size_t offset = 0;
+        for (const auto& range : ranges) {
+            if (offset + range.size > out.size() || !ReadMirror(range.address, out.subspan(offset, static_cast<std::size_t>(range.size)))) return false;
+            offset += static_cast<std::size_t>(range.size);
+        }
+        return true;
+    }
     virtual std::byte* View(std::uint64_t address, std::size_t bytes) = 0;
     virtual std::byte* PatientView(std::uint64_t address, std::size_t bytes) { return View(address, bytes); }
     virtual std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) { return View(address, static_cast<std::size_t>(size)) != nullptr ? std::vector<DirtyRange>{{address, size}} : std::vector<DirtyRange>{}; }
@@ -219,6 +230,13 @@ public:
     void LandAhead();
     [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
     void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
+    struct BlockLanding {
+        std::vector<std::uint64_t> blocks;
+        std::uint64_t bytes = 0;
+        std::uint64_t overBudget = 0;
+        std::uint64_t reowned = 0;
+    };
+    BlockLanding LandAheadBlocks(std::span<const std::uint64_t> blocks, std::uint64_t blockBytes, std::uint64_t budgetBytes);
     void LandOpened();
     struct WriteBackCopy {
         std::uint64_t page = 0;
@@ -388,6 +406,9 @@ private:
     std::atomic<std::uint64_t> diffChainedBytes{0};
     std::atomic<std::uint64_t> diffForeignBytes{0};
     std::atomic<std::uint64_t> diffReports{0};
+    std::atomic<std::uint64_t> aheadLandedPages{0};
+    std::atomic<std::uint64_t> aheadReowned{0};
+    std::atomic<std::uint64_t> quietRetakes{0};
 };
 
 }
