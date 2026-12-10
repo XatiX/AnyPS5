@@ -61,6 +61,7 @@ struct Settings {
 
 [[nodiscard]] Settings ParseSettings(const char* enabled, const char* stages, const char* programs, const char* keys = nullptr);
 [[nodiscard]] const Settings& Current();
+[[nodiscard]] bool PrepareOnceEnabled();
 [[nodiscard]] bool Lowers(const Settings& settings, ShaderRecompiler::ShaderStage stage, std::uint64_t programHash);
 void Apply(ShaderRecompiler::RecompileRequest& request, std::uint64_t codeAddress);
 [[nodiscard]] bool Served(const ShaderRecompiler::RecompileResult* result, const ShaderRecompiler::CompiledShaderInfo& compiled);
@@ -167,6 +168,7 @@ struct Counts {
     std::uint64_t keysUnbound = 0;
     std::uint64_t keysFull = 0;
     std::uint64_t setsCurrent = 0;
+    std::uint64_t prepareFast = 0;
     std::uint64_t bytesRefreshed = 0;
     std::uint64_t directBuckets = 0;
     std::uint64_t streamedRings = 0;
@@ -207,6 +209,7 @@ private:
     std::size_t bound;
     std::deque<std::array<std::uint32_t, 8>> log;
     std::uint64_t first = 0;
+    std::atomic<std::uint64_t> endCount{0};
     std::unordered_set<std::array<std::uint32_t, 8>, WordsHash> seen;
 };
 
@@ -229,6 +232,7 @@ public:
     std::size_t Prime(const Primer& primer, std::size_t budget);
     std::size_t Bind(const Binder& binder, std::size_t budget);
     std::size_t BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events);
+    [[nodiscard]] bool SetCurrent(const KeySet& set, std::uint64_t events) const;
     std::size_t Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
     std::size_t Check(std::uint64_t serial, const Binder& binder = {});
     std::size_t CheckChanged(std::span<const void* const> sources, std::uint64_t serial, const Binder& binder);
@@ -358,6 +362,7 @@ public:
     [[nodiscard]] Counts Totals() const;
     [[nodiscard]] std::uint64_t Misses() const { return missesSeen.load(std::memory_order_relaxed); }
     [[nodiscard]] bool Mapped() const { return mapped; }
+    void SetPrepareOnce(bool enabled) { prepareOnce = enabled; }
 
 private:
     struct Rings;
@@ -392,6 +397,8 @@ private:
     std::uint64_t ringBatch = 0;
     std::uint64_t discardBatch = 0;
     bool republish = true;
+    bool prepareOnce = true;
+    std::uint64_t preparedFrame = ~std::uint64_t{0};
     std::uint64_t checkedStamp = ~std::uint64_t{0};
     std::atomic<std::uint64_t> missesSeen{0};
     std::atomic<std::uint64_t> served{0};

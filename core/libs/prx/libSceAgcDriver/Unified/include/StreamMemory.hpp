@@ -19,6 +19,8 @@ enum class Serve : std::uint8_t { Tracked, Copy, Demote };
 [[nodiscard]] bool Enabled();
 [[nodiscard]] bool Census();
 [[nodiscard]] bool Classifying();
+[[nodiscard]] bool FinalRefusalEnabled();
+void NoteGatePassed();
 [[nodiscard]] std::string_view ReasonName(StreamReason reason);
 [[nodiscard]] Serve ServeRead(const PageTable& pages, std::uint64_t address, std::uint64_t bytes, std::uint64_t copyLimit = CopyLimitBytes);
 [[nodiscard]] bool Covered(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t address, std::uint64_t bytes);

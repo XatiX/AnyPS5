@@ -180,6 +180,7 @@ bool MemoryCore::Install() {
     pages.SetHasher(&MemoryCore::readableHash);
     pages.SetWindowed(std::getenv("APS5_RECODE_NO_BUSY_WINDOW") == nullptr);
     pages.SetStreamMemory(StreamMemory::Classifying(), StreamMemory::Enabled());
+    pages.SetStreamFinalRefusal(StreamMemory::FinalRefusalEnabled());
     FaultSites::Install();
     LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);
 #ifdef _WIN32

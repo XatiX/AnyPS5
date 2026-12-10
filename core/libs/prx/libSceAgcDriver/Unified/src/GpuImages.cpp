@@ -359,6 +359,7 @@ struct DeviceTable::Rings {
     std::vector<std::uint32_t> used;
     std::uint64_t usedLayout = 0;
     bool usedReady = false;
+    std::atomic<bool> pending{false};
 };
 
 Settings ParseSettings(const char* enabled, const char* stages, const char* programs, const char* keys) {
@@ -373,6 +374,14 @@ Settings ParseSettings(const char* enabled, const char* stages, const char* prog
 const Settings& Current() {
     static const Settings settings = ParseSettings(std::getenv("APS5_RECODE_GPU_IMAGE_TABLE"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_STAGES"), std::getenv("APS5_RECODE_GPU_IMAGE_TABLE_PROGRAMS"), std::getenv("APS5_RECODE_GPU_IMAGE_KEYS"));
     return settings;
+}
+
+bool PrepareOnceEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_GPU_IMAGE_PREPARE_ONCE");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
 }
 
 bool Lowers(const Settings& settings, ShaderRecompiler::ShaderStage stage, std::uint64_t programHash) {
@@ -576,6 +585,16 @@ std::size_t Primer::WordsHash::operator()(const std::array<std::uint32_t, 8>& wo
 
 void Primer::Note(const std::array<std::uint32_t, 8>& words) {
     if (Heap::NullImageWords(words)) return;
+    struct CacheSlot {
+        const Primer* owner = nullptr;
+        std::array<std::uint32_t, 8> words{};
+    };
+    thread_local std::array<CacheSlot, 256> cache{};
+    const auto slot = static_cast<std::size_t>(((words[0] ^ words[1] ^ words[2] ^ words[3] ^ words[4] ^ words[5] ^ words[6] ^ words[7]) * 0x9e3779b1u) >> 24u) & 255u;
+    auto& cached = cache[slot];
+    if (cached.owner == this && cached.words == words) return;
+    cached.owner = this;
+    cached.words = words;
     std::array<std::uint32_t, 8> masked{};
     for (std::uint32_t word = 0; word < masked.size(); ++word) masked[word] = Bindless::MaskedDescriptorWord(word, words[word]);
     std::lock_guard lock(mutex);
@@ -586,11 +605,11 @@ void Primer::Note(const std::array<std::uint32_t, 8>& words) {
         log.pop_front();
         ++first;
     }
+    endCount.store(first + log.size(), std::memory_order_release);
 }
 
 std::uint64_t Primer::End() const {
-    std::lock_guard lock(mutex);
-    return first + log.size();
+    return endCount.load(std::memory_order_acquire);
 }
 
 std::uint64_t Primer::Begin() const {
@@ -957,6 +976,12 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
     return outcome;
 }
 
+bool Directory::SetCurrent(const KeySet& set, std::uint64_t events) const {
+    if (set.keys.empty()) return true;
+    const auto known = checkedSets.find(set.id);
+    return known != checkedSets.end() && known->second.epoch == epoch && known->second.events == events;
+}
+
 std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events) {
     if (set.keys.empty()) return 0u;
     if (const auto known = checkedSets.find(set.id); known != checkedSets.end() && known->second.epoch == epoch && known->second.events == events) {
@@ -1138,7 +1163,7 @@ void Directory::NoteMisses(std::span<const Graphics::DeviceImageMiss> misses) {
     }
 }
 
-DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()) {
+DeviceTable::DeviceTable(const Graphics::Context& context, std::uint32_t ringCapacity) : context(context), ringCapacity(ringCapacity), rings(std::make_shared<Rings>()), prepareOnce(PrepareOnceEnabled()) {
     if (!context.bufferDeviceAddress) throw std::runtime_error("the device image table needs buffer device addresses");
     if (ringCapacity == 0u || ringCapacity > (1u << 20u)) throw std::runtime_error("the device image miss ring capacity must be 1 to 1048576 records");
     seenSlots = std::max<std::uint32_t>(MinSeenSlots, std::bit_ceil(ringCapacity * 4u));
@@ -1207,12 +1232,27 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
     try {
         const auto open = recorder.OpenSerial();
         const auto frame = ResidencyService::Get().Frame();
+        const auto events = Events::Shared().Serial();
+        if (prepareOnce && headerReady && !republish && ring != nullptr && ringBatch == open && frame == preparedFrame && !pendingCheck && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u) {
+            bool allCurrent = true;
+            for (const auto& stage : ordered) {
+                if (stage.keys != nullptr && !directory.SetCurrent(*stage.keys, events)) {
+                    allCurrent = false;
+                    break;
+                }
+            }
+            if (allCurrent) {
+                ++directory.Mutable().prepareFast;
+                notes = {};
+                return true;
+            }
+        }
         const bool held = mapped && recorder.RenderPassOpen();
         auto& counts = directory.Mutable();
         directory.Advance(frame, open);
         directory.Release(recorder.CompletedThrough());
         std::vector<Graphics::DeviceImageMiss> misses;
-        {
+        if (rings->pending.load(std::memory_order_acquire)) {
             std::lock_guard ringLock(rings->mutex);
             misses = Graphics::DistinctDeviceImageMisses(std::exchange(rings->misses, {}));
             if (std::exchange(rings->usedReady, false)) {
@@ -1220,6 +1260,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
                 pendingUsedLayout = rings->usedLayout;
                 pendingUsedReady = true;
             }
+            rings->pending.store(rings->clearSeen, std::memory_order_release);
         }
         const auto before = directory.Totals();
         if (pendingUsedReady && !held) {
@@ -1242,7 +1283,6 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             static_cast<void>(directory.CheckChanged(changed, open, binder));
         }
         if (pendingCheck) ++counts.deferred;
-        const auto events = Events::Shared().Serial();
         for (const auto& stage : ordered) {
             if (stage.keys != nullptr) static_cast<void>(directory.BindInOrder(*stage.keys, stage.binder, open, events));
         }
@@ -1260,6 +1300,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             reason = "device image table publish failed";
             return false;
         }
+        preparedFrame = frame;
     } catch (const std::exception& error) {
         reason = std::string("device image table: ") + error.what();
         return false;
@@ -1500,6 +1541,7 @@ void DeviceTable::drain(const std::shared_ptr<Rings>& rings, const std::shared_p
     rings->written += decoded.written;
     rings->dropped += decoded.dropped;
     rings->misses.insert(rings->misses.end(), decoded.misses.begin(), decoded.misses.end());
+    if (!rings->misses.empty() || rings->clearSeen) rings->pending.store(true, std::memory_order_release);
     rings->free.push_back(drained);
 }
 
@@ -1512,6 +1554,7 @@ void DeviceTable::readUsed(const std::shared_ptr<Rings>& rings, const std::share
     rings->used = std::move(stamps);
     rings->usedLayout = layout;
     rings->usedReady = true;
+    rings->pending.store(true, std::memory_order_release);
 }
 
 Counts DeviceTable::Totals() const {
@@ -1558,8 +1601,8 @@ std::string CensusLine(std::uint64_t frame) {
     std::string line = text;
     const auto cause = [&](PassCause which) { return delta(now.passBreakCauses[static_cast<std::size_t>(which)], last.passBreakCauses[static_cast<std::size_t>(which)]); };
     const auto skipped = [&](TableSkip which) { return delta(now.forming.skipped[static_cast<std::size_t>(which)], last.forming.skipped[static_cast<std::size_t>(which)]); };
-    std::snprintf(text, sizeof(text), "; keys in stream order %llu checked (%llu current, %llu sets current as a whole, %llu refreshed in place, %llu rebound to a new slot, %llu inserted, %llu unbound, %llu full, %llu record bytes refreshed), %llu key sets formed (%llu from the memo), tables read %llu (%llu keys), tables skipped: GPU-written %llu, too large %llu, shape %llu, unreadable %llu, table samplers %llu; %llu buckets written through the mapping, %llu miss ring switches in the stream (earlier batches in flight), %llu checks deferred while a pass is open; pass breaks by cause: insert %llu, batch %llu, rebuild %llu, slot change %llu, check %llu, evict %llu, miss %llu, seen clear %llu, readback %llu; misses after record changes %llu, after evictions %llu, new %llu",
-        delta(now.keysChecked, last.keysChecked), delta(now.keysCurrent, last.keysCurrent), delta(now.setsCurrent, last.setsCurrent), delta(now.keysRefreshed, last.keysRefreshed), delta(now.keysRebound, last.keysRebound), delta(now.keysInserted, last.keysInserted), delta(now.keysUnbound, last.keysUnbound), delta(now.keysFull, last.keysFull), delta(now.bytesRefreshed, last.bytesRefreshed), delta(now.forming.sets, last.forming.sets), delta(now.forming.memoHits, last.forming.memoHits), delta(now.forming.tables, last.forming.tables), delta(now.forming.keys, last.forming.keys), skipped(TableSkip::GpuWritten), skipped(TableSkip::TooLarge), skipped(TableSkip::Shape), skipped(TableSkip::Unreadable), skipped(TableSkip::TableSampler), delta(now.directBuckets, last.directBuckets), delta(now.streamedRings, last.streamedRings), delta(now.deferred, last.deferred), cause(PassCause::Insert), cause(PassCause::Batch), cause(PassCause::Rebuild), cause(PassCause::SlotChange), cause(PassCause::Check), cause(PassCause::Evict), cause(PassCause::Miss), cause(PassCause::Clear), cause(PassCause::Readback), delta(now.missesChanged, last.missesChanged), delta(now.missesEvicted, last.missesEvicted), delta(now.missesOther, last.missesOther));
+    std::snprintf(text, sizeof(text), "; keys in stream order %llu checked (%llu current, %llu sets current as a whole, %llu prepare fast, %llu refreshed in place, %llu rebound to a new slot, %llu inserted, %llu unbound, %llu full, %llu record bytes refreshed), %llu key sets formed (%llu from the memo), tables read %llu (%llu keys), tables skipped: GPU-written %llu, too large %llu, shape %llu, unreadable %llu, table samplers %llu; %llu buckets written through the mapping, %llu miss ring switches in the stream (earlier batches in flight), %llu checks deferred while a pass is open; pass breaks by cause: insert %llu, batch %llu, rebuild %llu, slot change %llu, check %llu, evict %llu, miss %llu, seen clear %llu, readback %llu; misses after record changes %llu, after evictions %llu, new %llu",
+        delta(now.keysChecked, last.keysChecked), delta(now.keysCurrent, last.keysCurrent), delta(now.setsCurrent, last.setsCurrent), delta(now.prepareFast, last.prepareFast), delta(now.keysRefreshed, last.keysRefreshed), delta(now.keysRebound, last.keysRebound), delta(now.keysInserted, last.keysInserted), delta(now.keysUnbound, last.keysUnbound), delta(now.keysFull, last.keysFull), delta(now.bytesRefreshed, last.bytesRefreshed), delta(now.forming.sets, last.forming.sets), delta(now.forming.memoHits, last.forming.memoHits), delta(now.forming.tables, last.forming.tables), delta(now.forming.keys, last.forming.keys), skipped(TableSkip::GpuWritten), skipped(TableSkip::TooLarge), skipped(TableSkip::Shape), skipped(TableSkip::Unreadable), skipped(TableSkip::TableSampler), delta(now.directBuckets, last.directBuckets), delta(now.streamedRings, last.streamedRings), delta(now.deferred, last.deferred), cause(PassCause::Insert), cause(PassCause::Batch), cause(PassCause::Rebuild), cause(PassCause::SlotChange), cause(PassCause::Check), cause(PassCause::Evict), cause(PassCause::Miss), cause(PassCause::Clear), cause(PassCause::Readback), delta(now.missesChanged, last.missesChanged), delta(now.missesEvicted, last.missesEvicted), delta(now.missesOther, last.missesOther));
     line += text;
     last = now;
     lastFrame = frame;

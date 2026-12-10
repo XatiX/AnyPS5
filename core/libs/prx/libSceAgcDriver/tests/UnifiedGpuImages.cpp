@@ -989,6 +989,51 @@ void testBindBenchmark(const Fixture& served) {
     Expect(perKey < 400.0, "benchmark: a current key took " + std::to_string(perKey) + " ns");
 }
 
+void testPrepareOnceSetCurrentAndPrimer(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    GpuImages::KeySet set;
+    set.id = 88u;
+    for (std::uint32_t index = 0; index < 8u; ++index) {
+        auto key = KeyOf(served, index % Records, uses[index % uses.size()]);
+        key[0] += index * 0x10u;
+        set.keys.push_back(GpuImages::Hashed(key));
+    }
+    GpuImages::Directory directory(1024u, 1024u);
+    directory.Advance(1u, 1u);
+    StableSlots slots;
+    const auto binder = slots.Binder();
+    Expect(!directory.SetCurrent(set, 1u), "prepare once: set is not current before binding");
+    static_cast<void>(directory.BindInOrder(set, binder, 1u, 1u));
+    Expect(directory.SetCurrent(set, 1u), "prepare once: set is current after binding");
+    Expect(!directory.SetCurrent(set, 2u), "prepare once: event serial change invalidates set");
+    static_cast<void>(directory.BindInOrder(set, binder, 1u, 2u));
+    Expect(directory.SetCurrent(set, 2u), "prepare once: set is current at new event serial");
+    directory.NoteRecordChanges();
+    Expect(!directory.SetCurrent(set, 2u), "prepare once: record change invalidates set");
+    static_cast<void>(directory.BindInOrder(set, binder, 1u, 2u));
+    Expect(directory.SetCurrent(set, 2u), "prepare once: set is current again after rebind");
+
+    GpuImages::Primer primer;
+    const std::array<std::uint32_t, 8> desc{0x12340001u, 0x2000u, 0x3000u, 0x4000u, 0u, 0u, 0u, 0u};
+    primer.Note(desc);
+    const auto endAfterFirst = primer.End();
+    primer.Note(desc);
+    Expect(primer.End() == endAfterFirst, "prepare once: repeated descriptor hits primer cache");
+
+    constexpr std::uint64_t Ops = 100000u;
+    std::uint64_t hits = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (std::uint64_t op = 0; op < Ops; ++op) {
+        primer.Note(desc);
+        if (directory.SetCurrent(set, 2u)) ++hits;
+    }
+    const auto nsPerOp = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()) / static_cast<double>(Ops);
+    Expect(hits == Ops, "prepare once: all benchmark ops stayed current");
+    std::printf("gpu image prepare-once micro-benchmark: %.1f ns per unchanged operation (Primer::Note + Directory::SetCurrent)\n", nsPerOp);
+    Expect(nsPerOp < 200.0, "prepare once: unchanged op took " + std::to_string(nsPerOp) + " ns");
+}
+
 }
 
 int main() {
@@ -1013,6 +1058,7 @@ int main() {
         testStreamOrder(*served);
         testOrderedCheck(*served);
         testBindBenchmark(*served);
+        testPrepareOnceSetCurrentAndPrimer(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;

@@ -79,6 +79,16 @@ struct StreamEvent {
     bool stream = true;
 };
 
+struct StreamCensusCounts {
+    std::uint64_t candidatesCreated = 0;
+    std::uint64_t candidatesRecreated = 0;
+    std::uint64_t promoted = 0;
+    std::uint64_t droppedStale = 0;
+    std::uint64_t droppedShort = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(StreamReason::Count)> blockedByReason{};
+    std::uint64_t windowBytes = 0;
+};
+
 std::uint64_t& StreamProgram();
 
 struct GpuTake {
@@ -150,6 +160,9 @@ public:
         streams = next;
         streamPromote = promote;
     }
+    void SetStreamFinalRefusal(bool enabled) { streamFinalRefusal = enabled; }
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> StreamWindow() const { return {streamLow.load(std::memory_order_relaxed), streamHigh.load(std::memory_order_relaxed)}; }
+    [[nodiscard]] StreamCensusCounts StreamCounts() const;
     [[nodiscard]] bool StreamsPromote() const { return streams && streamPromote; }
     [[nodiscard]] bool StreamsOn() const { return streams; }
     [[nodiscard]] bool AnyStream() const { return streamHalves.load(std::memory_order_acquire) != 0u; }
@@ -202,7 +215,9 @@ private:
         std::atomic<std::uint8_t> stream{0};
         std::atomic<std::uint8_t> candidate{0};
         std::uint8_t blocked = 0;
+        std::uint8_t seenCandidate = 0;
         std::array<std::uint8_t, 2> streamHistory{};
+        std::array<std::uint8_t, 2> droppedCount{};
         std::array<std::uint32_t, 2> streamFrame{};
         std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
@@ -226,6 +241,7 @@ private:
     void noteStreamWrite(Region& region, std::uint64_t page);
     void blockStream(std::uint64_t address, std::uint64_t bytes, StreamReason reason);
     void demoteHalf(Region& region, std::uint64_t base, std::size_t half, StreamReason reason);
+    void recomputeStreamWindow();
     void drainFaults();
     void list(std::uint64_t page);
     void unlist(std::uint64_t page);
@@ -260,6 +276,7 @@ private:
     bool windowed = false;
     bool streams = false;
     bool streamPromote = true;
+    bool streamFinalRefusal = true;
     std::atomic<std::uint32_t> streamHalves{0};
     std::atomic<std::uint32_t> candidateHalves{0};
     std::atomic<std::uint64_t> streamLow{~std::uint64_t{0}};
@@ -268,8 +285,10 @@ private:
     std::atomic<std::uint64_t> blockedCandidates{0};
     std::atomic<std::uint64_t> streamGeneration{0};
     std::vector<std::uint64_t> streamCandidates;
+    std::vector<std::uint64_t> activeStreamBases;
     std::vector<DirtyRange> streamDemoted;
     std::vector<StreamEvent> streamEvents;
+    StreamCensusCounts streamCensus;
     PageTableCounts counts;
 };
 

@@ -104,6 +104,7 @@ struct Surface {
 [[nodiscard]] std::uint64_t NextGeneration();
 void RaiseGeneration(Surface& surface);
 void LogChangedSurfaces(bool on);
+[[nodiscard]] bool HasChangedSurfaces();
 [[nodiscard]] std::vector<const void*> TakeChangedSurfaces(bool& overflowed);
 
 [[nodiscard]] inline bool Current(const Surface& surface, std::uint64_t learned) {

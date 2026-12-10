@@ -789,6 +789,7 @@ constexpr std::size_t ChangedSurfaceBound = 65536u;
 
 struct ChangedSurfaceLog {
     std::atomic<bool> on{false};
+    std::atomic<bool> pending{false};
     std::mutex mutex;
     std::vector<const void*> surfaces;
     bool overflowed = false;
@@ -816,6 +817,7 @@ void RaiseGeneration(Surface& surface) {
         log.overflowed = true;
     }
     log.surfaces.push_back(&surface);
+    log.pending.store(true, std::memory_order_release);
 }
 
 void LogChangedSurfaces(bool on) {
@@ -824,12 +826,22 @@ void LogChangedSurfaces(bool on) {
     log.on.store(on, std::memory_order_relaxed);
     log.surfaces.clear();
     log.overflowed = false;
+    log.pending.store(false, std::memory_order_release);
+}
+
+bool HasChangedSurfaces() {
+    return changedSurfaceLog().pending.load(std::memory_order_acquire);
 }
 
 std::vector<const void*> TakeChangedSurfaces(bool& overflowed) {
     auto& log = changedSurfaceLog();
+    if (!log.pending.load(std::memory_order_acquire)) {
+        overflowed = false;
+        return {};
+    }
     std::lock_guard lock(log.mutex);
     overflowed = std::exchange(log.overflowed, false);
+    log.pending.store(false, std::memory_order_release);
     return std::exchange(log.surfaces, {});
 }
 

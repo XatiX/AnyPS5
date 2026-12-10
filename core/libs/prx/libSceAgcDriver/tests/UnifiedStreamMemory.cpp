@@ -289,6 +289,74 @@ void testCopiesComeFromGuestBytes() {
     Expect(copied == latest, "the copy holds the guest bytes of the latest write");
 }
 
+void testFinalRefusal() {
+    PageTable table;
+    table.SetStreamMemory(true);
+    table.SetStreamFinalRefusal(true);
+    static_cast<void>(table.Register(Base, 2 * Half));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    for (int i = 0; i < 6; ++i) writeFrame(table, Base);
+    Expect(table.AnyStreamOrCandidate(), "final refusal: first candidate created");
+    table.AdvanceFrame();
+    table.AdvanceFrame();
+    static_cast<void>(table.PromoteStream());
+    Expect(!table.AnyStreamOrCandidate() && table.StreamCounts().droppedStale == 1u, "final refusal: first stale drop clears candidate");
+    for (int i = 0; i < 6; ++i) writeFrame(table, Base);
+    Expect(table.AnyStreamOrCandidate() && table.StreamCounts().candidatesRecreated == 1u, "final refusal: second candidate allowed");
+    table.AdvanceFrame();
+    table.AdvanceFrame();
+    static_cast<void>(table.PromoteStream());
+    Expect(!table.AnyStreamOrCandidate() && table.StreamCounts().droppedStale == 2u, "final refusal: second stale drop blocks candidate");
+    for (int i = 0; i < 6; ++i) writeFrame(table, Base);
+    Expect(!table.AnyStreamOrCandidate() && table.StreamCounts().candidatesRecreated == 1u, "final refusal: blocked half does not become a candidate again");
+    table.DemoteStream(Base, Half, StreamReason::Unmapped);
+    for (int i = 0; i < 6; ++i) writeFrame(table, Base);
+    Expect(table.AnyStreamOrCandidate(), "final refusal: unmap clears final refusal");
+
+    PageTable offTable;
+    offTable.SetStreamMemory(true);
+    offTable.SetStreamFinalRefusal(false);
+    static_cast<void>(offTable.Register(Base, 2 * Half));
+    static_cast<void>(offTable.ConsumeDirty(changes));
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < 6; ++i) writeFrame(offTable, Base);
+        Expect(offTable.AnyStreamOrCandidate(), "final refusal off: candidate created in round");
+        offTable.AdvanceFrame();
+        offTable.AdvanceFrame();
+        static_cast<void>(offTable.PromoteStream());
+    }
+}
+
+void testWindowShrinksAndGateCloses() {
+    PageTable table;
+    table.SetStreamMemory(true);
+    const auto farBase = Base + 16 * Half;
+    static_cast<void>(table.Register(Base, Half));
+    static_cast<void>(table.Register(farBase, Half));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    for (int i = 0; i < 6; ++i) {
+        table.AdvanceFrame();
+        std::vector<ProtectionChange> step;
+        static_cast<void>(table.HandleWrite(Base, step));
+        static_cast<void>(table.HandleWrite(farBase, step));
+        static_cast<void>(table.ConsumeDirty(step));
+    }
+    const auto [wideLow, wideHigh] = table.StreamWindow();
+    Expect(wideLow == Base && wideHigh == farBase + Half, "window: covers both distant candidates");
+    table.DemoteStream(farBase, Half, StreamReason::TableRead);
+    const auto [shrunkLow, shrunkHigh] = table.StreamWindow();
+    Expect(shrunkLow == Base && shrunkHigh == Base + Half, "window: shrinks after far candidate is refused");
+    table.DemoteStream(Base, Half, StreamReason::TableRead);
+    const auto [emptyLow, emptyHigh] = table.StreamWindow();
+    Expect(!table.AnyStreamOrCandidate() && emptyLow >= emptyHigh, "window: gate closes after all candidates are refused");
+    std::vector<std::uint64_t> found;
+    const std::array<std::uint32_t, 4> words{static_cast<std::uint32_t>(Base), static_cast<std::uint32_t>(Base >> 32u), 0u, 0u};
+    StreamMemory::PointedRegions(table, words, found);
+    Expect(found.empty(), "window: PointedRegions skips checks when gate is closed");
+}
+
 }
 
 int main() {
@@ -305,6 +373,8 @@ int main() {
     testPointersIntoStreamMemoryAreFound();
     testServeDecisions();
     testCopiesComeFromGuestBytes();
+    testFinalRefusal();
+    testWindowShrinksAndGateCloses();
     if (failures != 0) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

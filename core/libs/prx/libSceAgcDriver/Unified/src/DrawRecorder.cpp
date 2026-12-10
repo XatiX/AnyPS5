@@ -6258,6 +6258,9 @@ private:
         if (!classifying) return;
         auto& pages = MemoryCore::Get().Pages();
         if (!pages.AnyStreamOrCandidate()) return;
+        const auto [windowLow, windowHigh] = pages.StreamWindow();
+        if (windowLow >= windowHigh) return;
+        StreamMemory::NoteGatePassed();
         const StreamMemory::ProgramScope scope(operation.stages.empty() ? 0u : operation.stages.back().program.codeAddress);
         auto& allowed = streamAllowedScratch;
         auto& pointed = streamPointedScratch;
@@ -6291,7 +6294,7 @@ private:
         const auto decodeEnd = fixed + static_cast<std::size_t>(std::ranges::count_if(operation.decodeReads, [](const auto& read) { return read.first != 0u && read.second != 0u; }));
         for (std::size_t index = 0; index < operation.uses.size(); ++index) {
             const auto& use = operation.uses[index];
-            if (use.size == 0u || !pages.StreamOrCandidateIn(use.address, use.size)) continue;
+            if (use.size == 0u || use.address >= windowHigh || use.address + use.size <= windowLow || !pages.StreamOrCandidateIn(use.address, use.size)) continue;
             auto reason = StreamReason::Count;
             if (use.write || (index >= operation.targetBegin && index < operation.targetEnd)) {
                 reason = StreamReason::GpuWrite;
@@ -10876,14 +10879,16 @@ private:
         if (planned.tape) flushRunNotes(RecordPlans::Flush::Images);
         GpuImages::PrepareNotes notes;
         const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal); };
-        std::vector<GpuImages::OrderedKeys> ordered;
+        std::array<GpuImages::OrderedKeys, 8> ordered{};
+        std::size_t orderedCount = 0;
         for (const auto& stage : work.stages) {
             if (stage.program.gpuKeys == nullptr || stage.program.result == nullptr || !stage.program.result->bindlessHeap) continue;
-            ordered.push_back({stage.program.gpuKeys.get(), [&, served = &stage.program](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *served, requests, out, refusal); }});
+            if (orderedCount >= ordered.size()) break;
+            ordered[orderedCount++] = {stage.program.gpuKeys.get(), [&, served = &stage.program](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *served, requests, out, refusal); }};
         }
         bool overflowed = false;
-        const auto changed = Images::TakeChangedSurfaces(overflowed);
-        if (!table->Prepare(*context.recorder, binder, ordered, changed, overflowed, notes, reason)) return false;
+        const auto changed = Images::HasChangedSurfaces() ? Images::TakeChangedSurfaces(overflowed) : std::vector<const void*>{};
+        if (!table->Prepare(*context.recorder, binder, std::span<const GpuImages::OrderedKeys>(ordered.data(), orderedCount), changed, overflowed, notes, reason)) return false;
         if (notes.refreshed != 0u) drainSurfaces(context, *context.recorder);
         table->Served();
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");

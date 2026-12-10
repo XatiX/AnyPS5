@@ -21,6 +21,7 @@ struct Tally {
     std::atomic<std::uint64_t> copies{0};
     std::atomic<std::uint64_t> bytes{0};
     std::atomic<std::uint64_t> nanoseconds{0};
+    std::atomic<std::uint64_t> gatePassed{0};
 };
 
 Tally& tally() {
@@ -36,6 +37,7 @@ struct CensusTotals {
     std::uint64_t promoted = 0;
     std::uint64_t demoted = 0;
     std::uint64_t blocked = 0;
+    StreamCensusCounts streamCounts;
 };
 
 CensusTotals& census() {
@@ -82,6 +84,18 @@ bool Classifying() {
     return Enabled() || Census();
 }
 
+bool FinalRefusalEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_STREAM_FINAL_REFUSAL");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+void NoteGatePassed() {
+    tally().gatePassed.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::string_view ReasonName(StreamReason reason) {
     switch (reason) {
         case StreamReason::Promoted: return "promoted";
@@ -112,13 +126,15 @@ bool Covered(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std
 
 void PointedRegions(const PageTable& pages, std::span<const std::uint32_t> words, std::vector<std::uint64_t>& found) {
     if (!pages.AnyStreamOrCandidate()) return;
+    const auto [low, high] = pages.StreamWindow();
+    if (low >= high) return;
     for (std::size_t index = 0; index + 1u < words.size(); ++index) {
-        const auto low = static_cast<std::uint64_t>(words[index]);
-        const auto high = static_cast<std::uint64_t>(words[index + 1u]);
-        const auto pointer = low | (high << 32u);
-        const auto base = low | ((high & 0xffffu) << 32u);
-        pointedAt(pages, pointer, found);
-        if (base != pointer) pointedAt(pages, base, found);
+        const auto lowWord = static_cast<std::uint64_t>(words[index]);
+        const auto highWord = static_cast<std::uint64_t>(words[index + 1u]);
+        const auto pointer = lowWord | (highWord << 32u);
+        const auto base = lowWord | ((highWord & 0xffffu) << 32u);
+        if (pointer >= low && pointer < high) pointedAt(pages, pointer, found);
+        if (base != pointer && base >= low && base < high) pointedAt(pages, base, found);
     }
 }
 
@@ -195,6 +211,8 @@ std::string CensusLine() {
     const auto copies = counts.copies.exchange(0, std::memory_order_relaxed);
     const auto bytes = counts.bytes.exchange(0, std::memory_order_relaxed);
     const auto nanoseconds = counts.nanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto gatePassed = counts.gatePassed.exchange(0, std::memory_order_relaxed);
+    const auto streamCounts = pages.StreamCounts();
     auto& held = census();
     std::lock_guard lock(held.mutex);
     const auto frames = frameCount > held.frames ? frameCount - held.frames : 0u;
@@ -215,15 +233,29 @@ std::string CensusLine() {
     held.promoted += promoted;
     held.demoted += demoted;
     const auto blocked = pages.StreamBlockedCandidates();
+    const auto created = streamCounts.candidatesCreated - held.streamCounts.candidatesCreated;
+    const auto recreated = streamCounts.candidatesRecreated - held.streamCounts.candidatesRecreated;
+    const auto stale = streamCounts.droppedStale - held.streamCounts.droppedStale;
+    const auto shortHistory = streamCounts.droppedShort - held.streamCounts.droppedShort;
+    const auto countPromoted = streamCounts.promoted - held.streamCounts.promoted;
     char text[512];
-    std::snprintf(text, sizeof(text), "[recode-stream-census] %s, %llu frames; %zu stream regions, %zu eligible (%llu promoted, %llu demoted in this interval; %llu and %llu in all), candidates refused %llu (%llu in this interval); per frame: copies %.1f, %.1f KiB in %.1f us, write faults %.1f, consumed pages %.1f (tracked memory only)",
+    std::snprintf(text, sizeof(text), "[recode-stream-census] %s, %llu frames; %zu stream regions, %zu eligible (%llu promoted, %llu demoted in this interval; %llu and %llu in all), candidates refused %llu (%llu in this interval); per frame: copies %.1f, %.1f KiB in %.1f us, write faults %.1f, consumed pages %.1f (tracked memory only); candidates %.1f (recreated %.1f), gate %.1f, window %.1f MiB, outcomes promoted %llu stale %llu short %llu",
         Enabled() ? "on" : "census only", static_cast<unsigned long long>(frames), streams.size(), eligible.size(), static_cast<unsigned long long>(promoted), static_cast<unsigned long long>(demoted), static_cast<unsigned long long>(held.promoted), static_cast<unsigned long long>(held.demoted), static_cast<unsigned long long>(blocked), static_cast<unsigned long long>(blocked - held.blocked),
-        each(static_cast<double>(copies)), each(static_cast<double>(bytes)) / 1024.0, each(static_cast<double>(nanoseconds)) / 1000.0, each(static_cast<double>(writeFaults - held.writeFaults)), each(static_cast<double>(consumedPages - held.consumedPages)));
+        each(static_cast<double>(copies)), each(static_cast<double>(bytes)) / 1024.0, each(static_cast<double>(nanoseconds)) / 1000.0, each(static_cast<double>(writeFaults - held.writeFaults)), each(static_cast<double>(consumedPages - held.consumedPages)),
+        each(static_cast<double>(created)), each(static_cast<double>(recreated)), each(static_cast<double>(gatePassed)), static_cast<double>(streamCounts.windowBytes) / (1024.0 * 1024.0),
+        static_cast<unsigned long long>(countPromoted), static_cast<unsigned long long>(stale), static_cast<unsigned long long>(shortHistory));
     std::string line = text;
+    for (std::size_t reason = 0; reason < static_cast<std::size_t>(StreamReason::Count); ++reason) {
+        const auto delta = streamCounts.blockedByReason[reason] - held.streamCounts.blockedByReason[reason];
+        if (delta == 0u) continue;
+        std::snprintf(text, sizeof(text), " %s %llu", ReasonName(static_cast<StreamReason>(reason)).data(), static_cast<unsigned long long>(delta));
+        line += text;
+    }
     held.frames = frameCount;
     held.writeFaults = writeFaults;
     held.consumedPages = consumedPages;
     held.blocked = blocked;
+    held.streamCounts = streamCounts;
     line += "; regions";
     std::size_t shown = 0;
     for (const auto& span : streams) {
