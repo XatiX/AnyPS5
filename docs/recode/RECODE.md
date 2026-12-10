@@ -647,6 +647,22 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - Reclaim the +22 % GPU busy (+27.6 ms `host copy` wait) caused by GPU image-table hash probes in graphics pixel/vertex shaders while keeping compute stages on the GPU image table.
 - Expect: GPU busy drops from ~84 % back toward ~63 %, `host copy` drops from ~64 ms toward ~36 ms, and all-on frame time beats all-off (`56.4 ms`).
 
+**Cycle 5 outcome** (C5a opt-in heap pipeline library `b34ea2856c`/`1ad7f03ccb` + C5b compute-only GPU image table default `9133b84c47`, retimed 10 Dec at `r1748`).
+- **C5b** cut GPU busy from **84.4 % -> 69.2 %**, `host copy` from **64.3 -> 47.7 ms**, and frame p50 from **66.3 -> 60.1 ms** (against `57.9 ms` all off).
+- **Trade-off**: without graphics stages on the GPU image table, 831 stages/frame fell out of read lists (`image tables`), dropping lane replay 72.1 % -> 45.8 % and tape full draws 54.5 % -> 27.1 %, while `TableImages` lifted private commit to 16.4 GB and VRAM to 8.6 GB.
+- Note: C5c (skipping non-storage-writing draws during cold pipeline builds) caused `read invalid at 0x0` device loss in `rt5-off-a` (`r1747`) and was reverted in `1ad7f03ccb`.
+
+### Cycle 6 (selected by measured frame-time impact)
+
+**C6a. Gate `consumeOnLane` on active `StreamMemory` regions** (`APS5_RECODE_STREAM_CONSUME_ON_DEMAND=0` off).
+- `StreamMemory::Enabled()` currently forces `consumeOnLane` unconditionally even when 0 stream regions exist, raising write faults (`ENVIRONMENT.md`). Only consume on the lane when `AnyStream()` is true (or `APS5_RECODE_CONSUME_ON_LANE` is set).
+
+**C6b. Fast high-word prefilter in `StreamMemory::PointedRegions`**.
+- Reject non-pointer word pairs in a single 32-bit masked high-word range check before forming 64-bit addresses (`PointedRegions` was 1.0 % self of `rc record` in `rt5-on-sample`).
+
+**C6c. 64 KiB/window copied-byte floor for `StreamIdleFrames`**.
+- Require `StreamIdleMinBytes` (64 KiB) of stream copies before resetting the 64-frame idle timer, so tiny 0.1 KiB/frame copies don't hold a 2 MiB stream window and 1,900/frame gate checks open indefinitely.
+
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
@@ -767,6 +783,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 
 | Fact | Value | Source |
 |---|---|---|
+| Cycle 5 retime, 007 beach (`r1748`, `1ad7f03ccb`, second runs) | all off (`rt5-off-b`): p50 57.9 ms, p90 64.5 ms (168-171 frames/10 s), GPU busy 64.5 %, resolve 57.44 ms, record 41.08 ms, host copy 36.25 ms, peaks private 17.32 GB, VRAM 7.96 GB. All on (`rt5-on-b`): p50 60.1 ms, p90 69.0 ms (163-166 frames/10 s), GPU busy 69.2 % (-15.2 % vs Cycle 4), resolve 63.59 ms, record 45.12 ms, host copy 47.66 ms (-16.7 ms vs Cycle 4), write faults 823.5 (handler 26.7 ms), GPU-owned faults 3.87, peaks private 16.45 GB, VRAM 8.61 GB; lane replay 45.8 %, tape draws full 27.1 %, dispatches full 37.6 %, emitted 581.7/frame (`record emit` 8.02 ms / 13.8 us); GPU image table (compute only): 30.6 misses/frame, 167 ring drains, 3 pass breaks | `rt5-off-b`, `rt5-on-b`, 2026-12-10 |
+| Sampled Cycle 5 all-on beach (`rt5-on-sample`, 145-185 s) | `rc record` 70.0 % `Runner::Step` (`draw` 43.9 %, `recordWithSlots` 23.8 %; self: `bindTableImages` 2.3 %, `recordWithSlots` 1.1 %, `bindGpuImage` 1.0 %, `PointedRegions` 1.0 %, `ChangedSincePrecise` 1.0 %) | `rt5-on-sample`, 2026-12-10 |
 | Cycle 4 retime, 007 beach (`r1745`, `7e9fece5a5`, second runs) | all off (`rt4-off-b`): p50 56.4 ms, p90 64.2 ms (173-175 frames/10 s), GPU busy 62.5 %, resolve 59.67 ms (32.0 us x 1,866), record 39.63 ms (21.3 us x 1,861), host copy 36.67 ms, peaks private 16.96 GB, VRAM 7.78 GB. All on (`rt4-on-b` / `rt4-on-sample`): p50 66.3 / 63.8 ms, p90 79.4 / 76.2 ms (147-156 frames/10 s), GPU busy 84.4 / 84.0 %, resolve 73.57 / 72.78 ms, record 42.15 / 39.35 ms (22.0 / 20.6 us), host copy 64.32 / 60.30 ms, write faults 892.6 / 839.1 (handler 39.3 / 38.3 ms), GPU-owned faults 3.9, peaks private 13.83 / 13.38 GB (-3.1 to -3.6 GB), VRAM 6.53 / 6.60 GB (-1.2 GB). All on adds decode 4.90-5.29 ms, read list 0.87-0.94 ms, replay 9.87-10.39 ms, record replay 17.71-19.74 ms (61.3 %), record emit 11.60-13.07 ms (14.1-15.2 us x 823-861); GPU image ring drains/switches dropped 6,388 / 6,282 -> 147 / 147 | `rt4-off-b`, `rt4-on-b`, `rt4-on-sample`, 2026-12-10 |
 | Sampled Cycle 4 all-on beach (`rt4-on-sample`, 145-185 s, p50 63.8 ms) | `rc record` 72.0 % `Runner::Step` (`draw` 36.8 %, `recordWithSlots` 33.3 %, `dispatch` 28.2 %); `digestKnownBytes`, `ChangeLog::noteBucket`, and `guardStream` all eliminated from top-12 self profile (`ChangeLog::Note` 1.4 %, `ChangedSincePrecise` 1.2 %) | `rt4-on-sample`, 2026-12-10 |
 | Cycle 3 retime, 007 beach (`r1744`, `76a7d1e425`, second runs) | all off (`rt3-off-b`): p50 61.4 ms, p90 66.5 ms (155-163 frames/10 s), GPU busy 64.4 %; all on (`rt3-on-a` / `rt3-on-b` / `rt3-on-sample`): p50 68.0 / 69.5 / 64.3 ms, p90 80.9 / 89.1 / 77.8 ms, GPU busy 82.6 / 83.1 / 83.0 %. All off against all on, a frame: resolve 60.52 against 57.50 / 46.63 / 58.52 ms, record 44.60 against 42.43 / 50.18 / 43.02 ms, host copy 35.12 against 60.18 / 61.85 / 60.64 ms, write faults 772.3 against 852.9 / 889.2 / 858.0 (handler 20.6 against 31.4 / 25.0 / 30.9 ms), GPU-owned faults 31.4 against 3.6-3.8; peaks private 17.4 against 13.2-13.3 GB (-4.1 GB), VRAM 7.9 against 6.3-6.5 GB (-1.4 GB). All on adds decode 4.96-5.24 ms, read list 0.80-0.86 ms, replay 10.53-11.47 ms (72.1 %), record replay 20.96-24.15 ms (64.7 %), record emit 14.12-16.98 ms (15.5-18.0 us x 894-944) | `rt3-off-b`, `rt3-on-a`, `rt3-on-b`, `rt3-on-sample`, 2026-12-10 |
