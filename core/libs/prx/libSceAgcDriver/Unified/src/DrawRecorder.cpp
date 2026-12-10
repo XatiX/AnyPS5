@@ -9802,7 +9802,7 @@ private:
             }
             if (meshArgumentPatch) {
                 const auto& rules = meshArgumentPatch->rules;
-                const std::array<std::uint32_t, 8> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored};
+                const std::array<std::uint32_t, 10> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored, rules.maxLayers, rules.layerStride};
                 if (!recorder->RecordMeshArguments(commands, meshArgumentPatch->source, meshArgumentPatch->destination, words)) {
                     reason = "mesh indirect argument dispatch failed";
                     return false;
