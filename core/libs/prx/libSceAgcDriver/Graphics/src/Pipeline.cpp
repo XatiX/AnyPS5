@@ -842,8 +842,13 @@ bool shadesPerSample(const ShaderRecompiler::RecompileResult& program) {
 
 bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State& state, const VertexInputLayout& input, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, bool narrow) {
     using Stage = ShaderRecompiler::ShaderStage;
-    if (!context.graphicsPipelineLibrary || resources.heap != VK_NULL_HANDLE || state.rasterizerDiscard || context.pipelineExecutableInfo || BindlessHeapStages(shaders) != 0u || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders)) return false;
+    static const bool heapLibrary = [] {
+        const char* value = std::getenv("APS5_RECODE_HEAP_PIPELINE_LIBRARY");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    if (!context.graphicsPipelineLibrary || (!heapLibrary && resources.heap != VK_NULL_HANDLE) || state.rasterizerDiscard || context.pipelineExecutableInfo || BindlessHeapStages(shaders) != 0u || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders)) return false;
     keys = {};
+    const bool splitLayout = resources.split && resources.heap == VK_NULL_HANDLE;
     for (const auto& shader : shaders) {
         const auto identity = shader.program->Identity();
         if (shader.stage == Stage::Geometry || identity.Empty()) return false;
@@ -854,7 +859,7 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
         appendKey(key, KeyedPushOffset(shader));
         appendKey(key, state.meshLayerBase);
         appendKey(key, state.meshLayerCount);
-        if (resources.split) {
+        if (splitLayout) {
             auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
             for (const auto& binding : shader.program->bindings) {
                 Require(binding.descriptorSet < 2u, "split pipeline library descriptor set exceeds two slots");
@@ -862,7 +867,7 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
             }
         }
     }
-    if (resources.split) {
+    if (splitLayout) {
         const auto unused = 3u & ~(keys.preRasterizationSets | keys.fragmentSets);
         keys.preRasterizationSets |= unused & 1u;
         keys.fragmentSets |= unused & 2u;
@@ -938,9 +943,19 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
         appendKey(*key, context.storageImageMultisample);
         appendKey(*key, context.shaderStencilExport);
     }
-    if (!resources.split) {
+    if (!splitLayout) {
         appendKey(keys.layout, pushStagesOf(context));
+        appendKey(keys.layout, resources.heap != VK_NULL_HANDLE);
+        if (resources.heap != VK_NULL_HANDLE) {
+            appendKey(keys.layout, reinterpret_cast<std::uintptr_t>(resources.heap));
+            appendKey(keys.layout, resources.split);
+        }
+        appendKey(keys.layout, resources.mainKey.size());
         for (const auto word : resources.mainKey) appendKey(keys.layout, word);
+        if (resources.heap != VK_NULL_HANDLE && resources.split) {
+            appendKey(keys.layout, resources.fragmentKey.size());
+            for (const auto word : resources.fragmentKey) appendKey(keys.layout, word);
+        }
         keys.preRasterizationLayout = keys.fragmentLayout = keys.layout;
         return true;
     }

@@ -201,11 +201,11 @@ void testSettings() {
     Expect(!off.enabled && !GpuImages::Lowers(off, ShaderStage::Compute, 0x1234u), "settings: unset lowers nothing");
     Expect(!off.keys, "settings: keys are formed without the table");
     const auto standard = GpuImages::ParseSettings("1", nullptr, nullptr);
-    Expect(GpuImages::Lowers(standard, ShaderStage::Compute, 0x1234u) && GpuImages::Lowers(standard, ShaderStage::Fragment, 0x1234u) && GpuImages::Lowers(standard, ShaderStage::Vertex, 0x1234u), "settings: the table does not lower every stage by default");
-    Expect(!GpuImages::Lowers(standard, ShaderStage::Mesh, 0x1234u), "settings: the default lowers mesh stages");
-    Expect(standard.keys, "settings: stream-order keys are not on by default with the table");
+    Expect(GpuImages::Lowers(standard, ShaderStage::Compute, 0x1234u) && !GpuImages::Lowers(standard, ShaderStage::Fragment, 0x1234u) && !GpuImages::Lowers(standard, ShaderStage::Vertex, 0x1234u), "settings: the default lowers compute stages only");
+    Expect(!GpuImages::Lowers(standard, ShaderStage::Mesh, 0x1234u), "settings: the default never lowers mesh stages");
+    Expect(standard.keys, "settings: stream-order keys are on by default with the table");
     const auto compute = GpuImages::ParseSettings("1", "compute", nullptr);
-    Expect(GpuImages::Lowers(compute, ShaderStage::Compute, 0x1234u) && !GpuImages::Lowers(compute, ShaderStage::Fragment, 0x1234u), "settings: stages=compute does not keep cycle 1's compute-only lowering");
+    Expect(GpuImages::Lowers(compute, ShaderStage::Compute, 0x1234u) && !GpuImages::Lowers(compute, ShaderStage::Fragment, 0x1234u), "settings: stages=compute keeps compute-only lowering");
     const auto all = GpuImages::ParseSettings("1", "all", nullptr);
     Expect(GpuImages::Lowers(all, ShaderStage::Fragment, 0x1234u) && !GpuImages::Lowers(all, ShaderStage::Mesh, 0x1234u), "settings: all lowers graphics but never mesh");
     const auto keyless = GpuImages::ParseSettings("1", nullptr, nullptr, "0");
