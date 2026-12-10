@@ -4715,6 +4715,7 @@ private:
             return;
         }
         const auto check = RecordPlans::CheckRun(plan.stamp, tapeRun.stamp);
+        if (check != RecordPlans::RunCheck::None) RecordPlans::NoteRunCheck(check);
         if (check == RecordPlans::RunCheck::Diagnostics) {
             planned.tapeMiss = RecordPlans::Miss::RunCheck;
             return;

@@ -20,6 +20,7 @@ constexpr std::size_t Flushes = static_cast<std::size_t>(Flush::Count);
 constexpr std::size_t KindHits = Kinds * Hits;
 constexpr std::size_t KindMisses = Kinds * Misses;
 constexpr std::size_t PassChecks = static_cast<std::size_t>(PassCheck::Count);
+constexpr std::size_t RunChecks = static_cast<std::size_t>(RunCheck::Count);
 constexpr std::size_t EmitMisses = static_cast<std::size_t>(EmitMiss::Count);
 constexpr std::size_t Pieces = static_cast<std::size_t>(Piece::Count);
 
@@ -37,6 +38,7 @@ struct Counters {
     std::array<std::atomic<std::uint64_t>, KindMisses> kindMisses{};
     std::array<std::atomic<std::uint64_t>, Flushes> flushes{};
     std::array<std::atomic<std::uint64_t>, PassChecks> passFailures{};
+    std::array<std::atomic<std::uint64_t>, RunChecks> runChecks{};
     std::mutex reportMutex;
     std::array<std::uint64_t, Misses> reportedMisses{};
     std::array<std::uint64_t, Misses> reportedRunMisses{};
@@ -45,6 +47,7 @@ struct Counters {
     std::array<std::uint64_t, KindMisses> reportedKindMisses{};
     std::array<std::uint64_t, Flushes> reportedFlushes{};
     std::array<std::uint64_t, PassChecks> reportedPassFailures{};
+    std::array<std::uint64_t, RunChecks> reportedRunChecks{};
     std::uint64_t reportedFrame = 0;
 };
 
@@ -127,6 +130,14 @@ bool KnownPathsCurrent(const RunStamp& learned, const RunStamp& now) {
 
 bool RunCut(const RunStamp& opened, const RunStamp& now) {
     return opened.consumeEpoch != now.consumeEpoch || opened.residencyFrame != now.residencyFrame || opened.heap != now.heap || opened.tapeEpoch != now.tapeEpoch;
+}
+
+void NoteRunCheck(RunCheck check) {
+    counters().runChecks[static_cast<std::size_t>(check)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Counted(RunCheck check) {
+    return counters().runChecks[static_cast<std::size_t>(check)].load(std::memory_order_relaxed);
 }
 
 std::string_view RunCheckName(RunCheck check) {
@@ -1219,6 +1230,7 @@ void ResetCounts() {
     for (auto& value : all.kindMisses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.flushes) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.passFailures) value.store(0, std::memory_order_relaxed);
+    for (auto& value : all.runChecks) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.emits) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.emitMisses) value.store(0, std::memory_order_relaxed);
     for (auto& value : all.pieces) value.store(0, std::memory_order_relaxed);
@@ -1233,6 +1245,7 @@ void ResetCounts() {
     all.reportedKindMisses.fill(0);
     all.reportedFlushes.fill(0);
     all.reportedPassFailures.fill(0);
+    all.reportedRunChecks.fill(0);
     all.reportedFrame = 0;
 }
 
@@ -1279,6 +1292,12 @@ std::string CensusLine() {
         const auto now = all.passFailures[index].load(std::memory_order_relaxed);
         passFailures[index] = now - all.reportedPassFailures[index];
         all.reportedPassFailures[index] = now;
+    }
+    std::array<std::uint64_t, RunChecks> runChecks{};
+    for (std::size_t index = 0; index < RunChecks; ++index) {
+        const auto now = all.runChecks[index].load(std::memory_order_relaxed);
+        runChecks[index] = now - all.reportedRunChecks[index];
+        all.reportedRunChecks[index] = now;
     }
     const auto frame = Frame();
     const auto frameCount = frame > all.reportedFrame ? frame - all.reportedFrame : 0u;
@@ -1346,6 +1365,15 @@ std::string CensusLine() {
             anyFlush = true;
         }
         if (!anyFlush) line += " none";
+        line += "; run checks failed";
+        bool anyCheck = false;
+        for (std::size_t index = 1; index < RunChecks; ++index) {
+            if (runChecks[index] == 0u) continue;
+            std::snprintf(text, sizeof(text), "%s %s %llu", anyCheck ? "," : "", RunCheckName(static_cast<RunCheck>(index)).data(), static_cast<unsigned long long>(runChecks[index]));
+            line += text;
+            anyCheck = true;
+        }
+        if (!anyCheck) line += " none";
         std::uint64_t failed = 0;
         for (const auto value : passFailures) failed += value;
         std::snprintf(text, sizeof(text), "; passes checked %llu, failed %llu", get(Count::PassesChecked), static_cast<unsigned long long>(failed));

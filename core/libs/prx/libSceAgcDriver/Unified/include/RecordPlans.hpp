@@ -159,6 +159,8 @@ enum class RunCheck : std::uint8_t { None, Diagnostics, Metadata, Heap, TapeEpoc
 [[nodiscard]] bool KnownPathsCurrent(const RunStamp& learned, const RunStamp& now);
 [[nodiscard]] bool RunCut(const RunStamp& opened, const RunStamp& now);
 [[nodiscard]] std::string_view RunCheckName(RunCheck check);
+void NoteRunCheck(RunCheck check);
+[[nodiscard]] std::uint64_t Counted(RunCheck check);
 
 struct LearnedRecord {
     std::weak_ptr<Images::Surface> record;

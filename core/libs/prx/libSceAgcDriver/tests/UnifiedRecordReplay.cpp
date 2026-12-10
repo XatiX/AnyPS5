@@ -556,6 +556,12 @@ void testRunChecks() {
     now.residencyFrame = 7u;
     Expect(RunCut(learned, now), "a new residency frame cuts the run");
     Expect(!RunCut(learned, learned), "an unchanged run is not cut");
+    const auto metadataBefore = Counted(RunCheck::Metadata);
+    const auto heapBefore = Counted(RunCheck::Heap);
+    NoteRunCheck(RunCheck::Metadata);
+    NoteRunCheck(RunCheck::Metadata);
+    Expect(Counted(RunCheck::Metadata) == metadataBefore + 2u && Counted(RunCheck::Heap) == heapBefore, "failed run checks are counted by cause");
+    Expect(RunCheckName(RunCheck::Metadata) == "metadata clears" && RunCheckName(RunCheck::TapeEpoch) == "tape epoch", "run check causes are named for the census");
 }
 
 Decisions tappedDispatch(const std::array<std::pair<std::uint64_t, std::uint64_t>, 3>& known, const std::array<std::uint32_t, 3>& groups, std::uint64_t pipeline) {
