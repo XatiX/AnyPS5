@@ -4672,7 +4672,6 @@ private:
         stamp.residencyFrame = residency.Frame();
         stamp.consumeEpoch = MemoryCore::Get().ConsumeEpoch();
         stamp.allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-        stamp.metadataPending = metadataClears != nullptr && metadataClears->AnyPending();
         stamp.diagnostics = tapeDiagnostics();
         return stamp;
     }
@@ -4690,7 +4689,6 @@ private:
         if (tapeRun.open && tapeRun.queue == queue && tapeRun.run == run) {
             const auto consumeEpoch = MemoryCore::Get().ConsumeEpoch();
             const auto residencyFrame = ResidencyService::Get().Frame();
-            tapeRun.stamp.metadataPending = metadataClears != nullptr && metadataClears->AnyPending();
             if (consumeEpoch == tapeRun.stamp.consumeEpoch && residencyFrame == tapeRun.stamp.residencyFrame) return;
             flushRunNotes(RecordPlans::Flush::Frame);
             tapeRun.stamp = tapeStamp();

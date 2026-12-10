@@ -118,7 +118,6 @@ void BumpTapeEpoch() {
 
 RunCheck CheckRun(const RunStamp& learned, const RunStamp& now) {
     if (now.diagnostics) return RunCheck::Diagnostics;
-    if (now.metadataPending) return RunCheck::Metadata;
     if (learned.heap != now.heap) return RunCheck::Heap;
     if (learned.tapeEpoch != now.tapeEpoch) return RunCheck::TapeEpoch;
     return RunCheck::None;
@@ -144,7 +143,6 @@ std::string_view RunCheckName(RunCheck check) {
     switch (check) {
         case RunCheck::None: return "none";
         case RunCheck::Diagnostics: return "diagnostics";
-        case RunCheck::Metadata: return "metadata clears";
         case RunCheck::Heap: return "heap";
         case RunCheck::TapeEpoch: return "tape epoch";
         case RunCheck::Count: break;

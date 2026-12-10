@@ -147,13 +147,12 @@ struct RunStamp {
     std::uint64_t residencyFrame = 0;
     std::uint64_t consumeEpoch = 0;
     std::uint64_t allocations = 0;
-    bool metadataPending = false;
     bool diagnostics = false;
 
     bool operator==(const RunStamp&) const = default;
 };
 
-enum class RunCheck : std::uint8_t { None, Diagnostics, Metadata, Heap, TapeEpoch, Count };
+enum class RunCheck : std::uint8_t { None, Diagnostics, Heap, TapeEpoch, Count };
 
 [[nodiscard]] RunCheck CheckRun(const RunStamp& learned, const RunStamp& now);
 [[nodiscard]] bool KnownPathsCurrent(const RunStamp& learned, const RunStamp& now);
