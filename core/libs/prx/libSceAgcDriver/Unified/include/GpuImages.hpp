@@ -97,6 +97,9 @@ struct Counts {
     std::uint64_t compactions = 0;
     std::uint64_t rechecked = 0;
     std::uint64_t misses = 0;
+    std::uint64_t missesLive = 0;
+    std::uint64_t missesChanged = 0;
+    std::uint64_t missesOther = 0;
     std::uint64_t dropped = 0;
     std::uint64_t drains = 0;
     std::uint64_t released = 0;
