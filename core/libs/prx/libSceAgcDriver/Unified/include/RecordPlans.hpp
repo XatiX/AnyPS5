@@ -532,11 +532,63 @@ public:
     void Close();
 
 private:
+    struct PrefixSet {
+        std::vector<std::uint64_t> slots;
+        std::size_t count = 0;
+
+        void Clear() {
+            if (count != 0u) {
+                std::fill(slots.begin(), slots.end(), std::uint64_t{0});
+                count = 0;
+            }
+        }
+        [[nodiscard]] std::size_t Size() const { return count; }
+        [[nodiscard]] bool Contains(std::uint64_t key) const {
+            if (count == 0u || slots.empty()) return false;
+            const auto k = key == 0u ? 1u : key;
+            const auto mask = slots.size() - 1u;
+            auto idx = static_cast<std::size_t>(k) & mask;
+            while (true) {
+                const auto cur = slots[idx];
+                if (cur == k) return true;
+                if (cur == 0u) return false;
+                idx = (idx + 1u) & mask;
+            }
+        }
+        void Insert(std::uint64_t key) {
+            const auto k = key == 0u ? 1u : key;
+            if (slots.empty() || (count + 1u) * 2u > slots.size()) {
+                const auto nextCap = slots.empty() ? std::size_t{4096} : slots.size() * 2u;
+                std::vector<std::uint64_t> next(nextCap, 0u);
+                const auto mask = nextCap - 1u;
+                for (const auto existing : slots) {
+                    if (existing == 0u) continue;
+                    auto idx = static_cast<std::size_t>(existing) & mask;
+                    while (next[idx] != 0u) idx = (idx + 1u) & mask;
+                    next[idx] = existing;
+                }
+                slots.swap(next);
+            }
+            const auto mask = slots.size() - 1u;
+            auto idx = static_cast<std::size_t>(k) & mask;
+            while (true) {
+                const auto cur = slots[idx];
+                if (cur == k) return;
+                if (cur == 0u) {
+                    slots[idx] = k;
+                    ++count;
+                    return;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        }
+    };
+
     struct Queue {
         std::vector<std::vector<std::uint64_t>> previous;
         std::vector<std::vector<std::uint64_t>> current;
-        std::unordered_set<std::uint64_t> previousPrefixes;
-        std::unordered_set<std::uint64_t> currentPrefixes;
+        PrefixSet previousPrefixes;
+        PrefixSet currentPrefixes;
         std::uint64_t run = ~std::uint64_t{0};
         std::uint64_t prefix = 0;
         std::uint32_t ordinal = 0;

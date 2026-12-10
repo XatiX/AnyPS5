@@ -5,6 +5,19 @@ namespace AgcDriver::Graphics {
 
 void GuestRangeSet::Insert(std::uint64_t begin, std::uint64_t end) {
     if (begin >= end) return;
+    if (ranges.empty()) {
+        ranges.emplace_back(begin, end);
+        return;
+    }
+    auto& back = ranges.back();
+    if (begin > back.second) {
+        ranges.emplace_back(begin, end);
+        return;
+    }
+    if (begin >= back.first) {
+        if (end > back.second) back.second = end;
+        return;
+    }
     auto first = std::lower_bound(ranges.begin(), ranges.end(), begin, [](const auto& range, std::uint64_t value) { return range.second < value; });
     auto last = first;
     while (last != ranges.end() && last->first <= end) {
@@ -17,7 +30,7 @@ void GuestRangeSet::Insert(std::uint64_t begin, std::uint64_t end) {
         return;
     }
     *first = {begin, end};
-    ranges.erase(first + 1, last);
+    if (first + 1 != last) ranges.erase(first + 1, last);
 }
 
 bool GuestRangeSet::Overlaps(std::uint64_t begin, std::uint64_t end) const {

@@ -404,10 +404,12 @@ Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ord
         const bool newFrame = state.run != ~std::uint64_t{0} && run != state.run && ordinal <= state.ordinal;
         if (state.open) close(state);
         if (newFrame) {
-            state.previous = std::move(state.current);
-            state.current.clear();
-            state.previousPrefixes = std::move(state.currentPrefixes);
-            state.currentPrefixes.clear();
+            if (!byContent) {
+                state.previous = std::move(state.current);
+                state.current.clear();
+            }
+            std::swap(state.previousPrefixes, state.currentPrefixes);
+            state.currentPrefixes.Clear();
         }
         state.open = true;
         state.run = run;
@@ -421,16 +423,18 @@ Runs::Place Runs::Note(std::uint32_t queue, std::uint64_t run, std::uint32_t ord
         place.starts = true;
     }
     state.prefix = mix(mix(state.prefix, position), key);
-    if (state.currentPrefixes.size() < PrefixCap) state.currentPrefixes.insert(state.prefix);
-    if (ordinal < 16384u && position < 4096u) {
-        if (state.current.size() <= ordinal) state.current.resize(static_cast<std::size_t>(ordinal) + 1u);
-        auto& keys = state.current[ordinal];
-        if (keys.size() <= position) keys.resize(static_cast<std::size_t>(position) + 1u, 0u);
-        keys[position] = key;
+    if (state.currentPrefixes.Size() < PrefixCap) state.currentPrefixes.Insert(state.prefix);
+    if (!byContent) {
+        if (ordinal < 16384u && position < 4096u) {
+            if (state.current.size() <= ordinal) state.current.resize(static_cast<std::size_t>(ordinal) + 1u);
+            auto& keys = state.current[ordinal];
+            if (keys.size() <= position) keys.resize(static_cast<std::size_t>(position) + 1u, 0u);
+            keys[position] = key;
+        }
+        const bool ordinalSame = ordinal < state.previous.size() && position < state.previous[ordinal].size() && state.previous[ordinal][position] == key;
+        if (!ordinalSame) state.ordinalBroken = true;
     }
-    const bool ordinalSame = ordinal < state.previous.size() && position < state.previous[ordinal].size() && state.previous[ordinal][position] == key;
-    if (!ordinalSame) state.ordinalBroken = true;
-    const bool contentSame = state.previousPrefixes.contains(state.prefix);
+    const bool contentSame = state.previousPrefixes.Contains(state.prefix);
     if (!contentSame) {
         state.broken = true;
         if (byContent) RecordPlans::Note(Count::PrefixMisses);
@@ -459,7 +463,7 @@ void Runs::close(Queue& queue) {
     queue.open = false;
     if (queue.work == 0u) return;
     if (!queue.broken) RecordPlans::Note(Count::RunsMatchedContent);
-    if (!queue.ordinalBroken) RecordPlans::Note(Count::RunsMatchedOrdinal);
+    if (!byContent && !queue.ordinalBroken) RecordPlans::Note(Count::RunsMatchedOrdinal);
     RecordPlans::Note(Count::RunOperations, queue.work);
     RecordPlans::Note(queue.work <= 1u ? Count::RunLength1 : queue.work <= 4u ? Count::RunLength4 : queue.work <= 16u ? Count::RunLength16 : queue.work <= 64u ? Count::RunLength64 : Count::RunLengthMore);
     if (queue.replayed == queue.work) {
