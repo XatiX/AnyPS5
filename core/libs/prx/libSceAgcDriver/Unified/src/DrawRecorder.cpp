@@ -6681,7 +6681,9 @@ private:
         auto& entry = *entryPtr;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
-        tableReaper().Enqueue(std::move(retiredBatch));
+        if (!retiredBatch.records.empty() || !retiredBatch.owners.empty() || !retiredBatch.bounds.empty() || !retiredBatch.tables.empty()) {
+            tableReaper().Enqueue(std::move(retiredBatch));
+        }
         totals.tableSplit[0] += elapsed(tMark);
         tMark = TickClock::now();
         static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;

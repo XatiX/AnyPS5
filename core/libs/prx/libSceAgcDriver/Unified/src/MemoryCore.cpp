@@ -142,7 +142,7 @@ bool lockFreeFaults() {
 bool growsFaults() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_GROW_FAULTS");
-        return value != nullptr && std::string_view(value) != "0";
+        return value == nullptr || *value == '\0' || std::string_view(value) != "0";
     }();
     return on;
 }
