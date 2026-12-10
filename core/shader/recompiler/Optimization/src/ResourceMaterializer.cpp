@@ -3143,6 +3143,26 @@ bool ResourceMaterializer::UsesBindlessImages(const ShaderInfo& info, IrShaderSt
     return false;
 }
 
+bool ResourceMaterializer::BindlessServesTables(const ShaderInfo& info, IrShaderStage stage) {
+    bool tables = false;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (info.images[resource].table == NoTable) continue;
+        if (!BindlessImage(info, stage, resource)) return false;
+        tables = true;
+    }
+    for (std::uint32_t sampler = 0; sampler < info.samplers.size(); ++sampler) {
+        if (info.samplers[sampler].table == NoTable) continue;
+        bool paired = false;
+        for (const auto& pair : info.sampledPairs) {
+            if (pair.sampler != sampler) continue;
+            if (!BindlessImage(info, stage, pair.image)) return false;
+            paired = true;
+        }
+        if (!paired) return false;
+    }
+    return tables;
+}
+
 bool ResourceMaterializer::RequiresPointSampler(const ImageResource& mode) {
     return requiresPointSampler(mode);
 }
@@ -4029,7 +4049,8 @@ void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtR
             try {
                 materializeSnapshot(plan, runtime, walker, nextSnapshot, activeSources);
                 const auto afterSnapshot = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
-                TableSnapshotter(plan, runtime, walker, activeSources, nextSnapshot.tables).Run();
+                if (!runtime.gpuImageTables || !BindlessServesTables(plan.info, plan.stage)) TableSnapshotter(plan, runtime, walker, activeSources, nextSnapshot.tables).Run();
+                else nextSnapshot.tables = ImageTableSnapshot{};
                 const auto afterTables = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
                 const auto afterImageGeneration = runtime.imageViewGeneration != nullptr ? runtime.imageViewGeneration(runtime.userContext) : 0u;
                 for (const auto& table : nextSnapshot.tables.tables) {

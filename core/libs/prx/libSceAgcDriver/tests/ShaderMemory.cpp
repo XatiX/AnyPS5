@@ -7525,6 +7525,84 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+std::vector<std::uint32_t> HeapSetBindings(const ShaderRecompiler::SharedSpirv& code) {
+    std::vector<std::uint32_t> inSet;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> bindings;
+    for (std::size_t word = 5; word < code.size();) {
+        const auto count = code[word] >> 16u;
+        if ((code[word] & 0xffffu) == spv::OpDecorate && count == 4u) {
+            if (code[word + 2] == spv::DecorationDescriptorSet && code[word + 3] == ShaderRecompiler::RuntimeAbi::DirectHeapSet) inSet.push_back(code[word + 1]);
+            if (code[word + 2] == spv::DecorationBinding) bindings.emplace_back(code[word + 1], code[word + 3]);
+        }
+        word += count == 0u ? 1u : count;
+    }
+    std::vector<std::uint32_t> out;
+    for (const auto& [id, binding] : bindings)
+        if (std::ranges::find(inSet, id) != inSet.end()) out.push_back(binding);
+    std::ranges::sort(out);
+    return out;
+}
+
+void verifyGpuImageTables() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Records = 64;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    for (std::uint32_t record = 0; record < Records; ++record) heap[record] = TableT(textures[record & 1u].bytes.data(), TableFormat8888UNorm, TableType2D, 1u + record % 3u);
+    FillTableSrt(guest, heap.data(), 32u, Records);
+    const auto userData = TableUserData(guest);
+    const auto capture = [&](const RecompileRequest& request, CountingMemory& memory) {
+        SrtRuntime runtime;
+        runtime.userData = request.context.userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        runtime.userContext = &memory;
+        runtime.readMemory = &CountingRead;
+        runtime.readSpecializationMemory = &CountingRead;
+        runtime.accessible = &CountingAccessible;
+        return CaptureResources(request, runtime);
+    };
+    const auto heapBegin = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data()));
+    const auto heapEnd = heapBegin + Records * 32u;
+
+    auto cpuRequest = TableRequest(TableWholeCode, userData);
+    cpuRequest.target.directResources = true;
+    CountingMemory cpuReads{heapBegin, heapEnd};
+    const auto cpu = capture(cpuRequest, cpuReads);
+    require(cpuReads.wordReads == Records * 8u && cpu->snapshot.tables.tables.size() == 1u, "gpu image tables: the CPU path did not read every table record");
+
+    auto gpuRequest = cpuRequest;
+    gpuRequest.target.bindlessImages = true;
+    CountingMemory gpuReads{heapBegin, heapEnd};
+    const auto gpu = capture(gpuRequest, gpuReads);
+    require(gpuReads.wordReads == 0u && gpuReads.bulkWords == 0u && gpu->snapshot.tables.tables.empty(), "gpu image tables: the served stage read table records on the CPU");
+    require(ResourceMaterializer::BindlessServesTables(gpu->plan->info, gpu->plan->stage), "gpu image tables: the served stage's tables are not all bindless");
+
+    auto upstreamRequest = TableRequest(TableWholeCode, userData);
+    upstreamRequest.target.bindlessImages = true;
+    CountingMemory upstreamReads{heapBegin, heapEnd};
+    const auto upstream = capture(upstreamRequest, upstreamReads);
+    require(upstreamReads.wordReads == Records * 8u && upstream->snapshot.tables.tables.size() == 1u, "gpu image tables: bindless lowering without direct resources stopped reading the table");
+
+    const auto served = CompileTable(gpuRequest);
+    require(served.result && served.result->bindlessHeap && served.result->directHeap, "gpu image tables: the served stage was not lowered to the direct heap");
+    require(served.capture->snapshot.tables.tables.empty(), "gpu image tables: the shader memory capture snapshotted the table");
+    const auto servedBindings = HeapSetBindings(served.result->spirv);
+    require(std::ranges::find(servedBindings, RuntimeAbi::DirectHeapImageTableBinding) != servedBindings.end(), "gpu image tables: the device table header is not at the direct heap's table binding");
+    require(std::ranges::all_of(servedBindings, [](std::uint32_t binding) { return binding >= RuntimeAbi::DirectHeapBindingBase && binding <= RuntimeAbi::DirectHeapImageTableBinding; }), "gpu image tables: a bindless resource sits outside the direct heap bindings");
+    require(std::ranges::find(servedBindings, RuntimeAbi::DirectHeapBindingBase + RuntimeAbi::DirectHeapBindingCount - 1u) != servedBindings.end(), "gpu image tables: the samplers are not at the direct heap's sampler binding");
+
+    const auto bindlessOnly = CompileTable(upstreamRequest);
+    const auto upstreamBindings = HeapSetBindings(bindlessOnly.result->spirv);
+    require(bindlessOnly.result->bindlessHeap && !upstreamBindings.empty() && std::ranges::all_of(upstreamBindings, [](std::uint32_t binding) { return binding < RuntimeAbi::DirectHeapBindingBase; }), "gpu image tables: the upstream bindless form moved its bindings");
+
+    const auto direct = CompileTable(cpuRequest);
+    require(!direct.result->bindlessHeap && direct.key != served.key, "gpu image tables: the served stage shares the CPU path's disk cache key");
+    const auto directAgain = CompileTable(cpuRequest);
+    require(directAgain.key == direct.key && directAgain.result->spirv == direct.result->spirv, "gpu image tables: the switch-off module is not reproducible");
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -14470,6 +14548,11 @@ int main(int argc, char** argv) {
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
             std::cout << "Image table keys, maps, records and registration passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-image-tables") {
+            verifyGpuImageTables();
+            std::cout << "GPU image tables: served stages read no table records, bind the direct heap and key apart\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-view-churn") {

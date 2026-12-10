@@ -15,6 +15,7 @@ inline constexpr std::uint32_t FragmentDescriptorSet = 1u;
 inline constexpr std::uint32_t DirectHeapSet = 4u;
 inline constexpr std::uint32_t DirectHeapBindingBase = 1000u;
 inline constexpr std::uint32_t DirectHeapBindingCount = 58u;
+inline constexpr std::uint32_t DirectHeapImageTableBinding = DirectHeapBindingBase + DirectHeapBindingCount;
 inline constexpr std::uint32_t StageCount = 4u;
 inline constexpr std::uint32_t PushConstantDwords = 32u;
 inline constexpr std::uint32_t FirstImageBinding = 1u;
