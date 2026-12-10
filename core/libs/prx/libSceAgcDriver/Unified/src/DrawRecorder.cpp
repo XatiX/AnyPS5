@@ -10860,6 +10860,8 @@ private:
                         return surfaces->RefreshIfChanged(surface);
                     };
                     out.source = record.get();
+                    out.address = record->key.address;
+                    out.bytes = record->key.bytes;
                 }
             } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
                 refusal = "image";

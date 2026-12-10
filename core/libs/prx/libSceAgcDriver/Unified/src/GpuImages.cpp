@@ -325,7 +325,7 @@ MemoTable& keyMemos() {
 
 bool memoCurrent(const KeyMemo& memo, std::uint64_t serial) {
     auto& core = MemoryCore::Get();
-    if (memo.serial == 0u || core.Pages().HasPendingFaults()) return false;
+    if (memo.serial == 0u) return false;
     const auto& written = core.Written();
     const auto& events = Events::Shared();
     for (const auto& [address, bytes] : memo.ranges) {
@@ -976,15 +976,19 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
     return outcome;
 }
 
-bool Directory::SetCurrent(const KeySet& set, std::uint64_t events) const {
+bool Directory::SetCurrent(const KeySet& set, std::uint64_t events) {
     if (set.keys.empty()) return true;
     const auto known = checkedSets.find(set.id);
-    return known != checkedSets.end() && known->second.epoch == epoch && known->second.events == events;
+    if (known == checkedSets.end() || known->second.epoch != epoch) return false;
+    if (known->second.events == events) return true;
+    if (known->second.hasUnrangedRefresh || Events::Shared().RegionsChangedSince(known->second.regions, known->second.events)) return false;
+    known->second.events = events;
+    return true;
 }
 
 std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events) {
     if (set.keys.empty()) return 0u;
-    if (const auto known = checkedSets.find(set.id); known != checkedSets.end() && known->second.epoch == epoch && known->second.events == events) {
+    if (SetCurrent(set, events)) {
         ++counts.setsCurrent;
         counts.keysChecked += set.keys.size();
         counts.keysCurrent += set.keys.size();
@@ -1089,7 +1093,21 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
     }
     if (settled) {
         if (checkedSets.size() >= CheckedSets) checkedSets.clear();
-        checkedSets[set.id] = {epoch, events};
+        std::vector<std::uint32_t> regions;
+        bool hasUnrangedRefresh = false;
+        for (const auto& streamKey : set.keys) {
+            const auto found = entries.find(Probe{&streamKey.key, streamKey.hash});
+            if (found == entries.end() || !found->second.bound.refresh) continue;
+            if (found->second.bound.bytes != 0u) Events::ChangeLog::AppendRegions(found->second.bound.address, found->second.bound.bytes, regions);
+            else hasUnrangedRefresh = true;
+        }
+        if (hasUnrangedRefresh) {
+            regions.clear();
+        } else {
+            std::ranges::sort(regions);
+            regions.erase(std::unique(regions.begin(), regions.end()), regions.end());
+        }
+        checkedSets[set.id] = {epoch, events, std::move(regions), hasUnrangedRefresh};
     }
     return changed;
 }

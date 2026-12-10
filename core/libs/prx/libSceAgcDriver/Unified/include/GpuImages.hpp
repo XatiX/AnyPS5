@@ -131,6 +131,8 @@ struct Bound {
     std::function<bool()> current;
     std::function<bool()> refresh;
     const void* source = nullptr;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
 };
 
 enum class PassCause : std::uint32_t { Insert, Batch, Rebuild, SlotChange, Check, Evict, Miss, Clear, Readback, Count };
@@ -232,7 +234,7 @@ public:
     std::size_t Prime(const Primer& primer, std::size_t budget);
     std::size_t Bind(const Binder& binder, std::size_t budget);
     std::size_t BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events);
-    [[nodiscard]] bool SetCurrent(const KeySet& set, std::uint64_t events) const;
+    [[nodiscard]] bool SetCurrent(const KeySet& set, std::uint64_t events);
     std::size_t Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
     std::size_t Check(std::uint64_t serial, const Binder& binder = {});
     std::size_t CheckChanged(std::span<const void* const> sources, std::uint64_t serial, const Binder& binder);
@@ -283,6 +285,8 @@ private:
     struct CheckedSet {
         std::uint64_t epoch = 0;
         std::uint64_t events = 0;
+        std::vector<std::uint32_t> regions;
+        bool hasUnrangedRefresh = false;
     };
     enum class Recheck : std::uint8_t { Current, Refreshed, Updated, Failed };
     struct Held {

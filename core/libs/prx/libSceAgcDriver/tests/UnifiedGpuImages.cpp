@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
@@ -1001,18 +1002,30 @@ void testPrepareOnceSetCurrentAndPrimer(const Fixture& served) {
     }
     GpuImages::Directory directory(1024u, 1024u);
     directory.Advance(1u, 1u);
-    StableSlots slots;
-    const auto binder = slots.Binder();
-    Expect(!directory.SetCurrent(set, 1u), "prepare once: set is not current before binding");
-    static_cast<void>(directory.BindInOrder(set, binder, 1u, 1u));
-    Expect(directory.SetCurrent(set, 1u), "prepare once: set is current after binding");
-    Expect(!directory.SetCurrent(set, 2u), "prepare once: event serial change invalidates set");
-    static_cast<void>(directory.BindInOrder(set, binder, 1u, 2u));
-    Expect(directory.SetCurrent(set, 2u), "prepare once: set is current at new event serial");
+    const std::uint64_t boundAddress = 0x100000000ull;
+    const std::uint64_t otherAddress = 0x200000000ull;
+    const GpuImages::Directory::Binder rangedBinder = [&](const GpuImages::KeyRequests&, GpuImages::Bound& out, std::string&) {
+        out.slot = 1u;
+        out.samplerSlot = 1u;
+        out.address = boundAddress;
+        out.bytes = 4096u;
+        out.refresh = [] { return false; };
+        return true;
+    };
+    const auto initialSerial = Events::Shared().Serial();
+    Expect(!directory.SetCurrent(set, initialSerial), "prepare once: set is not current before binding");
+    static_cast<void>(directory.BindInOrder(set, rangedBinder, 1u, initialSerial));
+    Expect(directory.SetCurrent(set, initialSerial), "prepare once: set is current after binding");
+    const auto unrelatedSerial = Events::Shared().Note(otherAddress, 4096u);
+    Expect(directory.SetCurrent(set, unrelatedSerial), "prepare once: unrelated write keeps set current");
+    const auto touchedSerial = Events::Shared().Note(boundAddress, 4096u);
+    Expect(!directory.SetCurrent(set, touchedSerial), "prepare once: write to bound range invalidates set");
+    static_cast<void>(directory.BindInOrder(set, rangedBinder, 1u, touchedSerial));
+    Expect(directory.SetCurrent(set, touchedSerial), "prepare once: set is current at new event serial");
     directory.NoteRecordChanges();
-    Expect(!directory.SetCurrent(set, 2u), "prepare once: record change invalidates set");
-    static_cast<void>(directory.BindInOrder(set, binder, 1u, 2u));
-    Expect(directory.SetCurrent(set, 2u), "prepare once: set is current again after rebind");
+    Expect(!directory.SetCurrent(set, touchedSerial), "prepare once: record change invalidates set");
+    static_cast<void>(directory.BindInOrder(set, rangedBinder, 1u, touchedSerial));
+    Expect(directory.SetCurrent(set, touchedSerial), "prepare once: set is current again after rebind");
 
     GpuImages::Primer primer;
     const std::array<std::uint32_t, 8> desc{0x12340001u, 0x2000u, 0x3000u, 0x4000u, 0u, 0u, 0u, 0u};
@@ -1026,7 +1039,7 @@ void testPrepareOnceSetCurrentAndPrimer(const Fixture& served) {
     const auto start = std::chrono::steady_clock::now();
     for (std::uint64_t op = 0; op < Ops; ++op) {
         primer.Note(desc);
-        if (directory.SetCurrent(set, 2u)) ++hits;
+        if (directory.SetCurrent(set, touchedSerial)) ++hits;
     }
     const auto nsPerOp = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()) / static_cast<double>(Ops);
     Expect(hits == Ops, "prepare once: all benchmark ops stayed current");
