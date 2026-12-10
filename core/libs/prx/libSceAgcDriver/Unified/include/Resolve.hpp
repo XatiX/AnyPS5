@@ -96,6 +96,8 @@ void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool SampledRecordsAll();
 [[nodiscard]] bool SampledRecordFor(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot);
+[[nodiscard]] bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
+[[nodiscard]] bool BindSamplerSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
 
 }
 

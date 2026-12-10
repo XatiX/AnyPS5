@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
@@ -750,7 +751,7 @@ void AppendReads(const ReadList& list, const RunState& state, std::vector<std::p
     }
 }
 
-ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint32_t userWords, const char*& refusal) {
+ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint32_t userWords, const char*& refusal, bool gpuTables) {
     refusal = nullptr;
     ReadGraph graph;
     graph.userWords = userWords;
@@ -771,7 +772,8 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         return graph;
     }
     const auto& info = plan.info;
-    if (std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; }) || std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; })) {
+    const bool tables = std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; }) || std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; });
+    if (tables && (!gpuTables || !ShaderRecompiler::ResourceMaterializer::BindlessServesTables(info, plan.stage))) {
         refusal = "image or sampler tables";
         return graph;
     }
@@ -795,9 +797,17 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
         to.arguments = from.arguments;
         to.immediate = from.immediate;
     }
+    std::vector<std::uint32_t> directImages;
+    std::vector<std::uint32_t> directSamplers;
+    for (std::uint32_t image = 0; image < info.images.size(); ++image) {
+        if (info.images[image].table == ShaderRecompiler::NoTable) directImages.push_back(image);
+    }
+    for (std::uint32_t sampler = 0; sampler < info.samplers.size(); ++sampler) {
+        if (info.samplers[sampler].table == ShaderRecompiler::NoTable) directSamplers.push_back(sampler);
+    }
     const auto buffers = info.buffers.size();
-    const auto images = info.images.size();
-    const auto samplers = info.samplers.size();
+    const auto images = directImages.size();
+    const auto samplers = directSamplers.size();
     const auto knownFirst = buffers + images + samplers;
     if (plan.materializationSources.size() != knownFirst + info.knownBuffers.size()) {
         refusal = "materialization sources out of step";
@@ -819,10 +829,10 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
             output.index = static_cast<std::uint32_t>(position);
         } else if (position < buffers + images) {
             output.role = Role::Image;
-            output.index = static_cast<std::uint32_t>(position - buffers);
+            output.index = directImages[position - buffers];
         } else if (position < knownFirst) {
             output.role = Role::Sampler;
-            output.index = static_cast<std::uint32_t>(position - buffers - images);
+            output.index = directSamplers[position - buffers - images];
         } else {
             output.index = static_cast<std::uint32_t>(position - knownFirst);
             output.role = info.knownBuffers[output.index].Pointer() ? Role::KnownPointer : Role::KnownBuffer;
@@ -856,7 +866,7 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
     return graph;
 }
 
-std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, std::uint32_t userWords, const char*& refusal) {
+std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, std::uint32_t userWords, const char*& refusal, bool gpuTables) {
     refusal = nullptr;
     if (plan == nullptr) {
         refusal = "no resource plan";
@@ -865,21 +875,22 @@ std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompil
     struct Slot {
         std::shared_ptr<const ShaderRecompiler::IrResourcePlan> plan;
         std::uint32_t userWords = 0;
+        bool gpuTables = false;
         std::shared_ptr<const Shape> shape;
         const char* refusal = nullptr;
     };
     constexpr std::size_t Slots = 256;
     thread_local std::vector<Slot> slots(Slots);
     const auto key = reinterpret_cast<std::uintptr_t>(plan.get());
-    auto& slot = slots[((key >> 4u) ^ (key >> 13u) ^ userWords) % Slots];
-    if (slot.plan == plan && slot.userWords == userWords) {
+    auto& slot = slots[((key >> 4u) ^ (key >> 13u) ^ userWords ^ (gpuTables ? 1u : 0u)) % Slots];
+    if (slot.plan == plan && slot.userWords == userWords && slot.gpuTables == gpuTables) {
         refusal = slot.refusal;
         return slot.shape;
     }
-    auto graph = GraphFromPlan(*plan, userWords, refusal);
+    auto graph = GraphFromPlan(*plan, userWords, refusal, gpuTables);
     std::shared_ptr<const Shape> shape;
     if (refusal == nullptr) shape = Classify(std::move(graph), refusal);
-    slot = {plan, userWords, shape, refusal};
+    slot = {plan, userWords, gpuTables, shape, refusal};
     return shape;
 }
 

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Programs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
@@ -19,6 +20,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
@@ -1112,7 +1114,8 @@ std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageK
     if (stage.shape == nullptr || !stage.shape->refillable) return refuse("template not refillable", false);
     if (const auto* reason = ReadLists::Ineligible(capture->snapshot); reason != nullptr) return refuse(reason, false);
     const char* refusal = nullptr;
-    const auto shape = ReadLists::ShapeFor(capture->plan, static_cast<std::uint32_t>(capture->snapshot.userData.size()), refusal);
+    const bool gpuTables = stage.variant != nullptr && capture->snapshot.tables.tables.empty() && GpuImages::Served(stage.result.get(), stage.variant->info);
+    const auto shape = ReadLists::ShapeFor(capture->plan, static_cast<std::uint32_t>(capture->snapshot.userData.size()), refusal, gpuTables);
     if (shape == nullptr) return refuse(refusal, false);
     auto list = ReadLists::Compile(shape, capture->snapshot.userData, memory, &capture->snapshot, refusal);
     if (list == nullptr) return refuse(refusal, true);
@@ -1125,6 +1128,9 @@ std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageK
     list->registeredImages = !capture->snapshot.registeredImages.empty();
     list->allocationsGeneration = capture->snapshot.imageAllocationGeneration;
     ReadLists::Note(ReadLists::Count::Compiles);
+    if (gpuTables) {
+        if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(true, false);
+    }
     std::shared_ptr<const ReadLists::ReadList> learned = std::move(list);
     ReadLists::Store(key, learned);
     return learned;
@@ -1168,17 +1174,19 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             table.stageCounts[outcome].fetch_add(1, std::memory_order_relaxed);
         }
     } outcomeTimer;
+    GpuImages::Apply(request, snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
     const auto source = prepareShader(request, snapshot, codeOffset, probe.Active());
     lap(PhaseVariant);
     if (source == nullptr || source->artifact == nullptr) {
         reason = "compiled variant not reachable";
         return false;
     }
-    if (!tablesRouted() && usesSamplerTables(source->artifact->info.info)) {
+    const bool gpuTables = source->artifact->artifact.bindlessHeap && ShaderRecompiler::ResourceMaterializer::BindlessServesTables(source->artifact->info.info, source->artifact->info.stage);
+    if (!tablesRouted() && !gpuTables && usesSamplerTables(source->artifact->info.info)) {
         reason = "sampler tables";
         return false;
     }
-    if (!tablesRouted() && usesImageTables(source->artifact->info.info)) {
+    if (!tablesRouted() && !gpuTables && usesImageTables(source->artifact->info.info)) {
         reason = "image tables";
         return false;
     }

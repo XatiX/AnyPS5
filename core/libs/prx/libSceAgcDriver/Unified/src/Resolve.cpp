@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
@@ -30,6 +31,7 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanHeap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "ImageTableAbi.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
@@ -57,6 +59,18 @@
 namespace AgcDriver::Unified::Resolve {
 
 namespace {
+
+std::shared_ptr<const Tables::Mirror> servedTableMap() {
+    static const auto map = [] {
+        auto mirror = std::make_shared<Tables::Mirror>();
+        mirror->id = ~std::uint64_t{0} - 1u;
+        mirror->lineage = mirror->id;
+        const std::vector<std::uint32_t> header(ShaderRecompiler::ImageTableAbi::HeaderWords, 0u);
+        mirror->map = Tables::MirrorMap(header, {});
+        return std::shared_ptr<const Tables::Mirror>(std::move(mirror));
+    }();
+    return map;
+}
 
 constexpr std::uint32_t StorageShapes = 7u;
 constexpr std::uint32_t Image1DShape = 0u;
@@ -1095,6 +1109,8 @@ public:
         fastLayouts.fill({});
         fastStages.fill({});
         heap.reset();
+        GpuImages::Install(nullptr);
+        gpuImages.reset();
         table.reset();
         memo.reset();
         hasRefill.store(false, std::memory_order_release);
@@ -1113,7 +1129,15 @@ public:
                 std::fprintf(stderr, "[recode-resolve] descriptor heap unsupported: indexing %d, runtime arrays %d, partially bound %d, sampled update after bind %d\n", context->descriptorIndexing, context->runtimeDescriptorArray, context->partiallyBound, context->sampledImageUpdateAfterBind);
                 return;
             }
-            heap = std::make_unique<Heap::VulkanHeapDevice>(*context);
+            if (GpuImages::Current().enabled) {
+                try {
+                    gpuImages = std::make_unique<GpuImages::DeviceTable>(*context);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[recode-gpu-images] device image table unavailable: %s\n", error.what());
+                }
+            }
+            heap = std::make_unique<Heap::VulkanHeapDevice>(*context, gpuImages != nullptr ? gpuImages->HeaderBuffer() : 0u, gpuImages != nullptr ? gpuImages->HeaderBytes() : 0u);
+            GpuImages::Install(gpuImages.get());
             table = std::make_unique<Heap::SlotTable>(*heap, heap->SampledSlotCount(), heap->SamplerSlotCount(), heap->StorageSlotCount());
             memo = std::make_unique<Heap::Memo>(Events::Shared(), Events::Images());
             refill = std::make_unique<Heap::Refill>(*table, *memo, [this](const Heap::SlotRequest& request) { return image(request); }, [this](const Heap::SlotRequest& request) { return sampler(request); });
@@ -1438,6 +1462,24 @@ public:
     bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot) {
         if (table == nullptr || view == 0u || owner == nullptr) return false;
         slot = table->ImageSlot(request.kind, {view, layout, std::move(owner)});
+        return slot != Heap::NoSlot;
+    }
+
+    bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner) {
+        if (table == nullptr) return false;
+        const auto resolved = image(request);
+        if (!resolved.has_value() || resolved->deferred || resolved->image.owner == nullptr) return false;
+        slot = table->ImageSlot(request.kind, resolved->image);
+        owner = resolved->image.owner;
+        return slot != Heap::NoSlot;
+    }
+
+    bool BindSamplerSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner) {
+        if (table == nullptr) return false;
+        const auto resolved = sampler(request);
+        if (!resolved.has_value() || resolved->keep == nullptr) return false;
+        slot = table->SamplerSlot(resolved->sampler, resolved->keep);
+        owner = resolved->keep;
         return slot != Heap::NoSlot;
     }
 
@@ -2255,7 +2297,10 @@ private:
                     }
                     imageUses.insert(imageUses.end(), entry.imageUses.begin(), entry.imageUses.end());
                     counts.slots += resolved.slots.size();
-                    if (entry.hasTableMap) {
+                    if (entry.gpuServed) {
+                        if (entry.hasTableMap) resolved.tableMap = servedTableMap();
+                        counts.tableStages++;
+                    } else if (entry.hasTableMap) {
                         const auto partStarted = std::chrono::steady_clock::now();
                         const auto tablePlaceholders = refill->Counts().placeholders;
                         const auto mirrorsBefore = mirror->Counts();
@@ -2275,8 +2320,11 @@ private:
                     }
                     if (learned != nullptr) {
                         Plans::StageLearn learn;
-                        learn.refusal = entry.hasTableMap ? "image tables" : nullptr;
+                        learn.refusal = entry.hasTableMap && !entry.gpuServed ? "image tables" : nullptr;
                         learn.plannable = learn.refusal == nullptr;
+                        if (entry.gpuServed && learn.plannable) {
+                            if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(false, true);
+                        }
                         learn.stamps = entry.stamps;
                         learn.storageWrittenVersion = entry.storageWrittenVersion;
                         learn.owners = entry.owners;
@@ -2376,7 +2424,12 @@ private:
             counts.slots += resolved.slots.size();
             const bool hasTableMap = std::ranges::any_of(resolved.program.result->bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
             std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolvedTables;
-            if (hasTableMap) {
+            const bool gpuServed = resolved.program.capture != nullptr && resolved.program.variant != nullptr && resolved.program.capture->snapshot.tables.tables.empty() && GpuImages::Served(resolved.program.result.get(), resolved.program.variant->info);
+            if (gpuServed) {
+                if (hasTableMap) resolved.tableMap = servedTableMap();
+                counts.tableStages++;
+                if (auto* table = GpuImages::Installed(); table != nullptr) table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
+            } else if (hasTableMap) {
                 if (!resolved.program.result->directHeap) {
                     refuse(counts, "image tables outside heap mode");
                     noteSlots(counts, slotsStarted);
@@ -2440,8 +2493,11 @@ private:
                 Plans::StageLearn learn;
                 const bool placeholders = refill->Counts().placeholders != stagePlaceholdersBefore;
                 const bool writtenStorage = std::ranges::any_of(requests, [](const Heap::SlotRequest& request) { return (request.flags & (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) == (Heap::RequestFlag::Storage | Heap::RequestFlag::Written); });
-                learn.refusal = !canFastStage ? "stage not memoizable" : hasTableMap ? "image tables" : placeholders ? "placeholders" : writtenStorage ? "written storage image" : nullptr;
+                learn.refusal = !canFastStage ? "stage not memoizable" : hasTableMap && !gpuServed ? "image tables" : placeholders ? "placeholders" : writtenStorage ? "written storage image" : nullptr;
                 learn.plannable = learn.refusal == nullptr;
+                if (gpuServed && learn.plannable) {
+                    if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(false, true);
+                }
                 learn.stamps = beforeStamps;
                 learn.storageWrittenVersion = beforeStorageVer;
                 for (const auto& owner : resolved.owners) learn.owners.push_back(owner);
@@ -2475,6 +2531,7 @@ private:
                     entry.resultPtr = resolved.program.result.get();
                     entry.allowStorage = allowStorage;
                     entry.hasTableMap = hasTableMap;
+                    entry.gpuServed = gpuServed;
                     entry.stamps = beforeStamps;
                     entry.storageWrittenVersion = beforeStorageVer;
                     entry.bufferUses.assign(draw.uses.begin() + static_cast<std::ptrdiff_t>(beforeStageUses), draw.uses.end());
@@ -2962,6 +3019,7 @@ private:
     ShaderRecompiler::SpirvTarget computeWave32;
     ShaderRecompiler::SpirvTarget computeWave64;
     bool fixedSlots = false;
+    std::unique_ptr<GpuImages::DeviceTable> gpuImages;
     std::unique_ptr<Heap::VulkanHeapDevice> heap;
     std::atomic<const Heap::VulkanHeapDevice*> published{nullptr};
     std::unique_ptr<Images::VulkanSurfaceDevice> surfaceDevice;
@@ -3008,6 +3066,7 @@ private:
         const ShaderRecompiler::RecompileResult* resultPtr = nullptr;
         bool allowStorage = false;
         bool hasTableMap = false;
+        bool gpuServed = false;
         Heap::Stamps stamps{};
         std::uint64_t storageWrittenVersion = 0;
         std::vector<GuestUse> bufferUses;
@@ -3283,6 +3342,14 @@ bool StorageRecordShape(const Heap::SlotRequest& request) {
 
 bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot) {
     return shared().BindViewSlot(request, view, layout, std::move(owner), slot);
+}
+
+bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner) {
+    return shared().BindImageSlot(request, slot, owner);
+}
+
+bool BindSamplerSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner) {
+    return shared().BindSamplerSlot(request, slot, owner);
 }
 
 }

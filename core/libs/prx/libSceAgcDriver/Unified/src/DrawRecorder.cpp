@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
@@ -6342,7 +6343,12 @@ private:
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
         }
         totals.dispatchSplit[0] += elapsed(dMark);
-        if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
+        if (!prepareGpuImages(context, dispatch, true, reason)) return false;
+        if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) {
+            const bool recorded = recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
+            if (recorded) finishGpuImages(context, dispatch);
+            return recorded;
+        }
         dMark = TickClock::now();
         if (stageOverridesScratch.size() < 1u) stageOverridesScratch.resize(1u);
         stageOverridesScratch[0].tableMap.reset();
@@ -6373,7 +6379,9 @@ private:
         totals.hotSplit[5] += elapsed(hMark);
         if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
         totals.dispatchSplit[1] += elapsed(dMark);
-        return recordBound(context, dispatch, dispatch.stages, groups, written, reason);
+        const bool recorded = recordBound(context, dispatch, dispatch.stages, groups, written, reason);
+        if (recorded) finishGpuImages(context, dispatch);
+        return recorded;
     }
 
     bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason) {
@@ -8790,6 +8798,7 @@ private:
             return false;
         }
         if (!attach(context, reason) || !precheck(draw, parameters, nullptr, reason)) return false;
+        if (!prepareGpuImages(context, draw, false, reason)) return false;
         const auto& state = *draw.state;
         const bool isMesh = state.stages.mesh.has_value();
         const bool meshIndirect = isMesh && parameters.indirect.has_value();
@@ -10723,6 +10732,63 @@ private:
             }
         } catch (const std::exception&) {
         }
+    }
+
+    static const Resolve::StageProgram* gpuImagesProgram(const Resolve::ResolvedDraw& work) {
+        if (GpuImages::Installed() == nullptr) return nullptr;
+        for (const auto& stage : work.stages) {
+            if (stage.program.result != nullptr && stage.program.result->bindlessHeap) return &stage.program;
+        }
+        return nullptr;
+    }
+
+    bool bindGpuImage(const Context& context, const Resolve::StageProgram& program, const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) {
+        if ((requests.image.flags & Heap::RequestFlag::Inactive) == 0u) {
+            std::shared_ptr<const void> owner;
+            std::shared_ptr<Images::Surface> record;
+            const Heap::DeferredImage deferred{0u, requests.image};
+            if (ownsImages() && ownedSampledSlot(context, program, deferred, out.slot, &owner, &record)) {
+                out.owner = std::move(owner);
+                if (record != nullptr) {
+                    const auto generation = record->generation;
+                    out.current = [held = std::weak_ptr<Images::Surface>(record), generation] {
+                        const auto surface = held.lock();
+                        return surface != nullptr && Images::Current(*surface, generation);
+                    };
+                }
+            } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
+                refusal = "image";
+                return false;
+            }
+        }
+        if (requests.sampled && !Resolve::BindSamplerSlot(requests.sampler, out.samplerSlot, out.samplerOwner)) {
+            refusal = "sampler";
+            return false;
+        }
+        return true;
+    }
+
+    bool prepareGpuImages(const Context& context, const Resolve::ResolvedDraw& work, bool dispatch, std::string& reason) {
+        const auto* program = gpuImagesProgram(work);
+        if (program == nullptr || context.recorder == nullptr) return true;
+        auto* table = GpuImages::Installed();
+        if (planned.tape) flushRunNotes(RecordPlans::Flush::Images);
+        GpuImages::PrepareNotes notes;
+        const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal); };
+        if (!table->Prepare(*context.recorder, binder, notes, reason)) return false;
+        table->Served();
+        if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
+        if (notes.unbound != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageUnbound, 0u, "a missed T# stays a miss until it binds");
+        if (notes.full != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageTableFull, 0u, "the GPU image table is full");
+        if (dispatch || !context.recorder->RenderPassOpen()) {
+            Graphics::RecordMemoryBarrier(context, context.recorder->Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        }
+        return true;
+    }
+
+    void finishGpuImages(const Context& context, const Resolve::ResolvedDraw& work) {
+        if (gpuImagesProgram(work) == nullptr || context.recorder == nullptr || context.recorder->RenderPassOpen()) return;
+        Graphics::RecordMemoryBarrier(context, context.recorder->Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u);
     }
 
     bool bindOwnedSampled(const Context& context, const Resolve::ResolvedStage& stage, std::vector<std::uint32_t>& slots, const Heap::DeferredImage& deferred, const SampledHoist* hoist = nullptr) {

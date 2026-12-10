@@ -164,8 +164,8 @@ struct RunState {
 void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::ResourceSnapshot& snapshot);
 void AppendReads(const ReadList& list, const RunState& state, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads);
 
-[[nodiscard]] ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint32_t userWords, const char*& refusal);
-[[nodiscard]] std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, std::uint32_t userWords, const char*& refusal);
+[[nodiscard]] ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint32_t userWords, const char*& refusal, bool gpuTables = false);
+[[nodiscard]] std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan, std::uint32_t userWords, const char*& refusal, bool gpuTables = false);
 [[nodiscard]] const char* Ineligible(const ShaderRecompiler::ResourceSnapshot& snapshot);
 
 [[nodiscard]] Reader GuestReader(void* pageCache);
