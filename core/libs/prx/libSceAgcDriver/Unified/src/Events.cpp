@@ -18,9 +18,8 @@ std::uint64_t ThreadNotes() {
 }
 
 std::size_t StripedCount::Stripe() noexcept {
-    static std::atomic<std::size_t> next{0};
-    thread_local const std::size_t stripe = next.fetch_add(1, std::memory_order_relaxed) % Stripes;
-    return stripe;
+    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    return static_cast<std::size_t>(((frame >> 20u) * 0x9e3779b97f4a7c15ull) >> 40u) % Stripes;
 }
 
 std::uint64_t StripedCount::Sum() const noexcept {
@@ -48,11 +47,14 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
     };
     if (!recent) return coarse();
     const auto end = address + bytes;
-    std::lock_guard lock(recentMutex);
-    const auto count = std::min<std::uint64_t>(recentNext, RecentCount);
+    const auto next = recentNext.load(std::memory_order_acquire);
+    const auto count = std::min<std::uint64_t>(next, RecentCount);
     std::uint32_t older = 0;
+    RecentEntry entry;
     for (std::uint64_t step = 1; step <= count; ++step) {
-        const auto& entry = recent[(recentNext - step) & (RecentCount - 1)];
+        const auto read = readRecent(next - step, entry);
+        if (read == RecentRead::Busy) continue;
+        if (read == RecentRead::Overwritten) return coarse();
         if (entry.epoch <= stamp) {
             if (++older == 64u) return false;
             continue;
@@ -62,18 +64,21 @@ bool ChangeLog::ChangedSincePrecise(std::uint64_t address, std::uint64_t bytes, 
         if (changedOwner != nullptr) *changedOwner = entry.owner;
         return true;
     }
-    if (recentNext <= RecentCount) return false;
+    if (next <= RecentCount) return false;
     return coarse();
 }
 
 bool ChangeLog::ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
     if (!recent || bytes == 0u) return false;
     const auto end = address + bytes;
-    std::lock_guard lock(recentMutex);
-    const auto count = std::min<std::uint64_t>(recentNext, RecentCount);
+    const auto next = recentNext.load(std::memory_order_acquire);
+    const auto count = std::min<std::uint64_t>(next, RecentCount);
     std::uint32_t older = 0;
+    RecentEntry entry;
     for (std::uint64_t step = 1; step <= count; ++step) {
-        const auto& entry = recent[(recentNext - step) & (RecentCount - 1)];
+        const auto read = readRecent(next - step, entry);
+        if (read == RecentRead::Busy) continue;
+        if (read == RecentRead::Overwritten) return false;
         if (entry.epoch <= stamp) {
             if (++older == 64u) return true;
             continue;
@@ -82,7 +87,7 @@ bool ChangeLog::ChangedRangesSince(std::uint64_t address, std::uint64_t bytes, s
         if (entry.begin >= end || entry.end <= address || (owner != 0u && entry.owner == owner)) continue;
         ranges.emplace_back(std::max(entry.begin, address), std::min(entry.end, end));
     }
-    return recentNext <= RecentCount;
+    return next <= RecentCount;
 }
 
 const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
@@ -132,9 +137,15 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
         for (auto index = first; index < end; ++index) sources[bucketOf(index * BucketBytes)].store(source != nullptr ? source : "untagged", std::memory_order_relaxed);
     }
     if (recent) {
-        std::lock_guard lock(recentMutex);
-        recent[recentNext & (RecentCount - 1)] = {address, address + bytes, epoch, owner};
-        ++recentNext;
+        const auto index = recentNext.fetch_add(1, std::memory_order_acq_rel);
+        auto& entry = recent[index & (RecentCount - 1)];
+        entry.sequence.store(index * 2u + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        entry.begin.store(address, std::memory_order_relaxed);
+        entry.end.store(address + bytes, std::memory_order_relaxed);
+        entry.epoch.store(epoch, std::memory_order_relaxed);
+        entry.owner.store(owner, std::memory_order_relaxed);
+        entry.sequence.store(index * 2u + 2u, std::memory_order_release);
     }
     for (auto index = first; index < end;) {
         if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
@@ -159,6 +170,19 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
         }
     }
     return epoch;
+}
+
+ChangeLog::RecentRead ChangeLog::readRecent(std::uint64_t index, RecentEntry& out) const {
+    const auto& entry = recent[index & (RecentCount - 1)];
+    const auto expected = index * 2u + 2u;
+    const auto before = entry.sequence.load(std::memory_order_acquire);
+    if (before > expected) return RecentRead::Overwritten;
+    if (before != expected) return RecentRead::Busy;
+    out = {entry.begin.load(std::memory_order_relaxed), entry.end.load(std::memory_order_relaxed), entry.epoch.load(std::memory_order_relaxed), entry.owner.load(std::memory_order_relaxed)};
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const auto after = entry.sequence.load(std::memory_order_relaxed);
+    if (after == expected) return RecentRead::Read;
+    return after > expected ? RecentRead::Overwritten : RecentRead::Busy;
 }
 
 ChangeLog::Seen ChangeLog::read(const Bucket& bucket) const {
@@ -230,6 +254,36 @@ bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t by
     for (auto index = first; index <= last; ++index) {
         if (blocks[blockOf(index)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) return true;
         if (buckets[bucketOf(index * BucketBytes)].epochWithoutOwner.load(std::memory_order_acquire) > stamp) return true;
+    }
+    return false;
+}
+
+std::uint64_t ChangeLog::NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source) {
+    const auto epoch = Note(address, bytes, 0, source);
+    if (bytes == 0) return epoch;
+    const auto first = address / BucketBytes;
+    const auto last = (address + bytes - 1) / BucketBytes;
+    const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
+    for (auto index = first; index < end;) {
+        if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
+            blocks[blockOf(index)].epochCpu.store(epoch, std::memory_order_release);
+            index += BucketsPerBlock;
+            continue;
+        }
+        buckets[bucketOf(index * BucketBytes)].epochCpu.store(epoch, std::memory_order_release);
+        ++index;
+    }
+    return epoch;
+}
+
+bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
+    if (bytes == 0) return false;
+    const auto first = address / BucketBytes;
+    const auto last = (address + bytes - 1) / BucketBytes;
+    if (last - first + 1 >= BucketCount) return true;
+    for (auto index = first; index <= last; ++index) {
+        if (blocks[blockOf(index)].epochCpu.load(std::memory_order_acquire) > stamp) return true;
+        if (buckets[bucketOf(index * BucketBytes)].epochCpu.load(std::memory_order_acquire) > stamp) return true;
     }
     return false;
 }

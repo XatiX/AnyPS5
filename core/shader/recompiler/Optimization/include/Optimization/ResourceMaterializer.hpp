@@ -99,6 +99,7 @@ public:
     static bool BindlessCandidate(const ImageResource& image, IrShaderStage stage);
     static bool BindlessImage(const ShaderInfo& info, IrShaderStage stage, std::uint32_t resource);
     static bool UsesBindlessImages(const ShaderInfo& info, IrShaderStage stage);
+    static bool BindlessServesTables(const ShaderInfo& info, IrShaderStage stage);
     static bool RequiresPointSampler(const ImageResource& mode);
     static std::uint64_t BindlessInterfaceId(const ImageResource& image, std::span<const ImageResource> modes);
     static std::uint64_t RegisterBindlessInterface(const ImageResource& image, std::span<const ImageResource> modes);

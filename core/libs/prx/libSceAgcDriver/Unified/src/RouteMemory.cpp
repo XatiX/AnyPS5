@@ -274,13 +274,21 @@ std::string WriteAuditLine() {
 
 namespace {
 
-void coreNoteWritten(std::uintptr_t address, std::size_t bytes) {
-    MemoryCore::Get().NoteDriverWrite(address, bytes);
+void noteDeviceWrite(std::uint64_t address, std::uint64_t bytes, std::uint64_t storedAddress, std::uint64_t storedBytes) {
+    const auto cpuBytes = MemoryCore::Get().NoteDriverWrite(address, bytes, storedAddress, storedBytes);
+    if (!cpuBytes.empty() && Mirror::WritesEnabled()) ResidencyService::Get().NoteDirty(cpuBytes);
     MetadataWatch::CheckWrite(address, bytes, true, 0u);
     if (Images::DepthRecordsOn() && Images::Depths().NoteHtileWrites(address, bytes) != 0u) {
         static std::atomic<bool> told{false};
         if (!told.exchange(true)) std::fprintf(stderr, "[recode-depth] first driver write over a depth record's HTILE: 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
     }
+}
+
+void coreNoteWritten(std::uintptr_t address, std::size_t bytes) {
+    constexpr std::uint64_t writeBlockBytes = 65536;
+    const auto first = static_cast<std::uint64_t>(address) & ~(writeBlockBytes - 1);
+    const auto stop = (static_cast<std::uint64_t>(address) + bytes + writeBlockBytes - 1) & ~(writeBlockBytes - 1);
+    noteDeviceWrite(first, stop - first, address, bytes);
 }
 
 const GuestMemory::CoreWriteHooks coreWriteHooks{coreCoversWrites, coreCollectWrites, coreNoteWritten};
@@ -364,7 +372,10 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
         auto& kept = found->second;
         if (last <= kept.to && kept.removals == removals) {
             bool current = kept.frame == frame;
-            if (!current && keepsAcrossFrames && kept.generation == generation && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed) {
+            static const bool requeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY") != nullptr;
+            static const bool countsRequeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY_COUNT") != nullptr;
+            if (!current && keepsAcrossFrames && kept.generation == generation && countsRequeries && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) != kept.committed) totals.ownedRequeryMisses.fetch_add(1, std::memory_order_relaxed);
+            if (!current && keepsAcrossFrames && kept.generation == generation && (!requeries || GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed)) {
                 kept.frame = frame;
                 totals.ownedKept.fetch_add(1, std::memory_order_relaxed);
                 current = true;
@@ -461,7 +472,7 @@ void NoteDriverStore(std::uint64_t address, std::uint64_t bytes) {
         const std::array written{std::pair{address, address + bytes}};
         NoteGpuWrites(written);
     }
-    coreNoteWritten(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes));
+    noteDeviceWrite(address, bytes, address, bytes);
     static const bool uploads = std::getenv("APS5_RECODE_DRIVER_STORE_UPLOADS") == nullptr || std::string_view(std::getenv("APS5_RECODE_DRIVER_STORE_UPLOADS")) != "0";
     if (uploads && Mirror::WritesEnabled()) {
         const std::array stored{DirtyRange{address, bytes}};

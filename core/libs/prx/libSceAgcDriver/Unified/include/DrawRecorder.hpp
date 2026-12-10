@@ -62,6 +62,7 @@ void NoteExistingPacket(std::span<const std::uint32_t> packet, std::uint32_t que
 void NoteCaptureEvent(std::string line);
 void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing);
 void AfterLandings(std::function<void()> action);
+[[nodiscard]] bool OnHostCopyThread();
 void DrainHostCopies();
 [[nodiscard]] bool IdleStores();
 struct IndirectPrepatchItem {
@@ -73,6 +74,10 @@ void PrepatchIndirectArguments(const Graphics::Context& context, std::span<const
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);
+void NoteRecordFrame();
+[[nodiscard]] bool RunNotesPending();
+void NoteLoopItem(std::uint32_t queue, std::uint64_t run, bool operation);
+void FlushRunNotes();
 bool RecordDispatchPrecheck(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason);
 bool RecordDispatchPipelinePending(const Graphics::Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch);
 bool RecordDispatch(const Graphics::Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason);

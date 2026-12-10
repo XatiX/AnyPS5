@@ -44,7 +44,7 @@ public:
     void Forget(std::uint64_t target);
     void NoteWrite(std::uint64_t address, std::uint64_t size);
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
-    [[nodiscard]] bool AnyPending() const noexcept { return pendingMask.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] bool AnyPending() const noexcept { return pendingCount.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] bool Pending(std::uint64_t target, std::uint64_t bytes) const;
     bool Apply(Graphics::Recorder& recorder, std::uint64_t target, VulkanSurface& surface, std::string& reason);
     [[nodiscard]] MetadataCounts TakeCounts();
@@ -65,7 +65,7 @@ private:
         bool cmaskPending = false;
     };
 
-    static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 58u); }
+    static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
     void detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
@@ -94,7 +94,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
     std::shared_ptr<std::atomic<std::uint64_t>> mixedKeys = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::vector<std::uint64_t> pendingTargets;
-    std::atomic<std::uint64_t> pendingMask{0};
+    std::array<std::atomic<std::uint64_t>, 16> pendingMask{};
     std::atomic<std::uint32_t> pendingCount{0};
 };
 

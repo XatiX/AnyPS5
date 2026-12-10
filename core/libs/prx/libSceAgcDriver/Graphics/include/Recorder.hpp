@@ -678,6 +678,10 @@ public:
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
+    using BatchEndHook = void (*)(Recorder& recorder, const Context& context, VkCommandBuffer commands, std::uint64_t serial);
+    static void SetBatchEndHook(BatchEndHook hook);
+    using ProgressHook = void (*)();
+    static void SetProgressHook(ProgressHook hook);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }
@@ -879,6 +883,7 @@ private:
         AgcDriver::FaultToken lastToken = 0;
         std::uint64_t traceId = 0;
         bool submitted = false;
+        bool recycleCommands = true;
         bool guestWork = false;
         std::atomic<bool> submitStarted{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
@@ -1214,6 +1219,7 @@ private:
     std::shared_ptr<Buffer> drawUpload;
     VkDeviceSize drawUploadUsed = 0;
     std::vector<VkFence> spare;
+    std::vector<VkCommandBuffer> spareCommands;
     std::vector<VkQueryPool> sparePools;
     mutable AgcDriver::Mutex completedMutex;
     std::array<Completed, CompletedRingSize> completed;

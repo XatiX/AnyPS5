@@ -906,6 +906,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
+    targetOptions.fusedFma = request.target.fusedFma;
+    targetOptions.vectorLoads = request.target.vectorLoads;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.robustBufferAccess2 = request.target.robustBufferAccess2;
     targetOptions.exactRobustLoads = request.target.exactRobustLoads;
@@ -1757,6 +1759,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     } else {
         result.spirv = artifact.spirv;
     }
+    if (artifact.bindlessHeap && request.target.directResources && snapshot.tables.tables.empty() && ResourceMaterializer::BindlessServesTables(variant.info.info, variant.info.stage)) skipImageTables = true;
     const auto resolved = skipImageTables ? nullptr : ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId);
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), resolved.get(), skipImageTables);
@@ -2683,9 +2686,10 @@ namespace {
 
 // The capture's materialization; with pure flat slots in the plan the walk's read addresses are
 // traced into the capture (ResourceCapture::readTrace).
-void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime) {
+void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, const RecompileRequest& request) {
     const auto& plan = *capture.plan;
     SrtRuntime traced = runtime;
+    traced.gpuImageTables = BindlessLowering(request) && request.target.directResources;
     traced.userDataUse = &capture.userDataUse;
     if (std::none_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; })) {
         ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
@@ -2740,7 +2744,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
         capture->plan = makeResourcePlan(request);
     }
     if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-    materializeCapture(*capture, runtime);
+    materializeCapture(*capture, runtime, request);
     return capture;
 }
 
@@ -2828,7 +2832,7 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, request);
         return capture;
     });
 }
@@ -3009,7 +3013,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();
         if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, request);
         return capture;
     });
 }

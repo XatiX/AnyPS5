@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Reports.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -21,6 +22,7 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include <atomic>
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include <chrono>
@@ -44,6 +46,7 @@ namespace AgcDriver::Unified::Intake {
 namespace {
 
 void consumeDecoded(const Operation& operation, const DecodeState& state) {
+    if (operation.kind == OpKind::Flip) FrameTimeline::Note(FrameTimeline::Point::LaneFlip);
     if (Record::VerifyActive()) Record::SharedVerifier().NoteDecoded(operation, state);
     if (Record::DrawActive()) Record::SharedHandoff().Offer(operation, state);
     if (Resolve::Active()) Resolve::Consume(operation, state);
@@ -121,18 +124,22 @@ std::shared_ptr<DriverDetail::Submission> Copy(const DriverDetail::Submission& s
 }
 
 void Submit(const DriverDetail::Submission& submission) {
+    const FrameTimeline::SubmitCost submitCost;
     const bool decoding = Active() || RouteMemory::DrawScope() || recording();
     if (submission.suspend && decoding) Lanes().NoteSuspend();
     if (submission.suspend || submission.commands.empty()) return;
+    FrameTimeline::NoteSubmission(!submission.flips.empty());
+    FrameTimeline::NoteSubmitted(submission.serial);
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
     } else if (RouteMemory::Active()) {
-        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
+        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr || StreamMemory::Enabled();
         if (decoding && onLane) {
             static const bool hooked = [] {
                 Lanes().SetPrepare([](bool frameEnd) {
                     RouteMemory::ConsumeNow();
                     if (frameEnd) RouteMemory::AdvanceFrame();
+                    StreamMemory::NoteSubmission();
                 });
                 return true;
             }();
@@ -141,7 +148,9 @@ void Submit(const DriverDetail::Submission& submission) {
             Reports::Report();
             return;
         }
+        const auto consumeStarted = FrameTimeline::Now();
         RouteMemory::ConsumeNow();
+        FrameTimeline::NoteConsume(consumeStarted);
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
     }
     if (decoding) Lanes().Push(Copy(submission));

@@ -3,11 +3,13 @@
 
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Operation.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Templates.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "CompiledVariant.hpp"
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +39,8 @@ struct StageProgram {
     ShaderRecompiler::TemplateWords words;
     std::vector<ShaderRecompiler::VertexAttribute> vertexAttributes;
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
+    std::shared_ptr<const ReadLists::ReadList> readList;
+    std::uint64_t vertexKey = 0;
 };
 
 enum ProgramPhase : std::size_t {
@@ -56,13 +60,21 @@ struct ProgramSet {
     std::array<std::uint64_t, PhaseCount> nanoseconds{};
     std::uint32_t templateMismatches = 0;
     const char* templateMismatch = nullptr;
+    std::shared_ptr<const DriverDetail::ShaderSnapshot> computeSnapshot;
+    std::optional<ShaderRecompiler::ShaderComputeStageInfo> compute;
 };
 
 [[nodiscard]] ShaderRecompiler::SpirvTarget HeapTarget(const ShaderRecompiler::SpirvTarget& device);
 [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> KnownBufferSpan(const ShaderRecompiler::KnownBuffer& known, const ShaderRecompiler::DescriptorValue& value);
+[[nodiscard]] std::pair<std::uint64_t, std::uint64_t> KnownWriteSpan(const ShaderRecompiler::KnownBuffer& known, const ShaderRecompiler::DescriptorValue& value, std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decode, std::string& reason);
+void NoteLaneFlip();
 [[nodiscard]] bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramSet& out, std::string& reason);
 [[nodiscard]] bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts, ProgramSet& out, std::string& reason);
+[[nodiscard]] std::string ProgramSetDifference(const ProgramSet& left, const ProgramSet& right);
+void TakeReadList(const ReadLists::ReadList& list, const ReadLists::RunState& state, StageProgram& stage, std::vector<std::pair<std::uint64_t, std::uint64_t>>& decodeReads);
+[[nodiscard]] std::uint64_t VertexFormatHash(const ShaderRecompiler::ShaderVertexStageInfo& vertex);
+void ApplyPartialThreads(ShaderRecompiler::ShaderComputeStageInfo& compute, const DispatchFacts& facts, const Registers& shader);
 
 }
 

@@ -15,14 +15,19 @@ std::shared_ptr<const ShaderRecompiler::ResultTemplate> TemplateTable::Find(std:
     return found->second.shape;
 }
 
-void TemplateTable::Store(std::uint64_t key, std::shared_ptr<const ShaderRecompiler::ResultTemplate> entry) {
+std::shared_ptr<const ShaderRecompiler::ResultTemplate> TemplateTable::Store(std::uint64_t key, std::shared_ptr<const ShaderRecompiler::ResultTemplate> entry, bool replace) {
     std::lock_guard lock(mutex);
-    const auto bytes = ShaderRecompiler::ResultTemplateBytes(*entry);
     auto& slot = entries[key];
+    if (!replace && slot.shape != nullptr) {
+        slot.used = ++clock;
+        return slot.shape;
+    }
+    const auto bytes = ShaderRecompiler::ResultTemplateBytes(*entry);
     heldBytes -= slot.bytes;
-    slot = {std::move(entry), bytes, ++clock};
+    slot = {entry, bytes, ++clock};
     heldBytes += bytes;
     if (budget != 0 && heldBytes > budget) evict();
+    return entry;
 }
 
 void TemplateTable::CountBuild(bool rebuild) {

@@ -117,6 +117,8 @@ struct SpirvEmitterState {
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
     bool independentLane = false;
+    bool fusedFma = false;
+    bool vectorLoads = false;
     bool spannedWave = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;

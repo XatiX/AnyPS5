@@ -21,7 +21,7 @@ public:
     explicit TemplateTable(std::uint64_t budgetBytes);
 
     [[nodiscard]] std::shared_ptr<const ShaderRecompiler::ResultTemplate> Find(std::uint64_t key);
-    void Store(std::uint64_t key, std::shared_ptr<const ShaderRecompiler::ResultTemplate> entry);
+    std::shared_ptr<const ShaderRecompiler::ResultTemplate> Store(std::uint64_t key, std::shared_ptr<const ShaderRecompiler::ResultTemplate> entry, bool replace);
     [[nodiscard]] std::uint64_t HeldBytes() const;
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] Counts TakeCounts();

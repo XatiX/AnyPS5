@@ -60,6 +60,58 @@ struct DispatchFacts {
     std::uint64_t indirectAddress = 0;
 };
 
+enum class PatchSource : std::uint32_t {
+    Packet,
+    Scalar,
+    Context,
+    Shader,
+    UserConfig,
+    Field,
+};
+
+enum class PatchScalar : std::uint32_t {
+    IndexBaseLow,
+    IndexBaseHigh,
+    DrawIndirectBaseLow,
+    DrawIndirectBaseHigh,
+    DispatchIndirectBaseLow,
+    DispatchIndirectBaseHigh,
+    IndexBufferSize,
+    InstanceCount,
+};
+
+enum class PatchField : std::uint32_t {
+    AddressLow,
+    AddressHigh,
+    ValueLow,
+    ValueHigh,
+};
+
+[[nodiscard]] constexpr std::uint32_t PatchFrom(PatchSource source, std::uint32_t index) {
+    return (static_cast<std::uint32_t>(source) << 16u) | (index & 0xffffu);
+}
+
+struct PatchWord {
+    std::uint32_t source = 0;
+    std::uint32_t value = 0;
+
+    [[nodiscard]] PatchSource Source() const { return static_cast<PatchSource>(source >> 16u); }
+    [[nodiscard]] std::uint32_t Index() const { return source & 0xffffu; }
+    bool operator==(const PatchWord&) const = default;
+};
+
+struct StructureFacts {
+    std::uint64_t key = 0;
+    std::uint64_t run = 0;
+    std::uint32_t ordinal = 0;
+    std::uint32_t position = 0;
+    std::uint64_t patchFirst = 0;
+    std::uint32_t patchCount = 0;
+    bool closesRun = false;
+
+    [[nodiscard]] bool Present() const { return key != 0; }
+};
+
 struct Operation {
     OpKind kind = OpKind::Marker;
     std::uint8_t opcode = 0;
@@ -79,6 +131,7 @@ struct Operation {
     std::uint64_t key = 0;
     DrawFacts draw;
     DispatchFacts dispatch;
+    StructureFacts structure;
 };
 
 [[nodiscard]] constexpr bool IsDraw(OpKind kind) {

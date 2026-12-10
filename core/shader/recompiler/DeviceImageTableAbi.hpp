@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::DeviceImageTableAbi {
 
-inline constexpr std::uint32_t Version = 2;
+inline constexpr std::uint32_t Version = 3;
 
 inline constexpr std::uint32_t DescriptorWords = 8;
 inline constexpr std::uint32_t InterfaceWord = 8;
@@ -36,6 +36,9 @@ inline constexpr std::uint32_t HeaderRingCapacity = 6;
 inline constexpr std::uint32_t HeaderSeenLow = 7;
 inline constexpr std::uint32_t HeaderSeenHigh = 8;
 inline constexpr std::uint32_t HeaderSeenSlots = 9;
+inline constexpr std::uint32_t HeaderUsedLow = 10;
+inline constexpr std::uint32_t HeaderUsedHigh = 11;
+inline constexpr std::uint32_t HeaderFrameStamp = 12;
 inline constexpr std::uint32_t HeaderWords = 16;
 inline constexpr std::uint32_t SeenProbeSteps = 8;
 inline constexpr std::uint32_t SeenTagSeed = 0x811c9dc5u;
@@ -117,6 +120,16 @@ constexpr std::uint32_t SeenTag(const Key& key) {
     auto tag = SeenTagSeed;
     for (const auto word : key) tag = (tag ^ word) * SeenTagPrime;
     return tag | 1u;
+}
+
+constexpr std::uint32_t FrameStamp(std::uint64_t frame) {
+    const auto stamp = static_cast<std::uint32_t>(frame + 1u);
+    return stamp == 0u ? 1u : stamp;
+}
+
+constexpr std::uint64_t StampedFrame(std::uint32_t stamp, std::uint64_t now) {
+    const auto age = static_cast<std::uint64_t>(FrameStamp(now) - stamp);
+    return age > now ? 0u : now - age;
 }
 
 constexpr bool NullDescriptor(std::uint32_t word0, std::uint32_t word1) {

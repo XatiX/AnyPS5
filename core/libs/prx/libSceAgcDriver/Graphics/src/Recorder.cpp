@@ -75,6 +75,8 @@ namespace AgcDriver::Graphics {
 namespace {
 
 Recorder* activeRecorder = nullptr;
+std::atomic<Recorder::BatchEndHook> batchEndHook{nullptr};
+std::atomic<Recorder::ProgressHook> progressHook{nullptr};
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
 
 bool DrawProfiled() {
@@ -1489,6 +1491,7 @@ struct Recorder::ProgressWatcher {
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
                 KernelWakeSleepers_nid_no_patch();
+                if (const auto hook = progressHook.load(std::memory_order_acquire); hook != nullptr) hook();
             }
         });
     }
@@ -1628,6 +1631,8 @@ Recorder::~Recorder() {
     if (storePageGatherLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, storePageGatherLayout, nullptr);
     for (const auto fence : spare) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
     spare.clear();
+    if (!spareCommands.empty()) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, static_cast<std::uint32_t>(spareCommands.size()), spareCommands.data());
+    spareCommands.clear();
     for (const auto pool : sparePools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
     sparePools.clear();
     // Sync() above waited for every batch, so no submission still signals the timeline.
@@ -1872,6 +1877,14 @@ CommandState& Recorder::GraphicsState() {
 
 Recorder* Recorder::Active() {
     return activeRecorder;
+}
+
+void Recorder::SetBatchEndHook(BatchEndHook hook) {
+    batchEndHook.store(hook, std::memory_order_release);
+}
+
+void Recorder::SetProgressHook(ProgressHook hook) {
+    progressHook.store(hook, std::memory_order_release);
 }
 
 void Recorder::Activate() {
@@ -2402,7 +2415,12 @@ void Recorder::ensureOpen() {
             allocation.commandPool = context.pool;
             allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             allocation.commandBufferCount = 1;
-            Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &batch->commands), "vkAllocateCommandBuffers recorder");
+            if (!spareCommands.empty()) {
+                batch->commands = spareCommands.back();
+                spareCommands.pop_back();
+            } else {
+                Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &batch->commands), "vkAllocateCommandBuffers recorder");
+            }
             if (!fenceless) {
                 if (!spare.empty()) {
                     batch->fence = spare.back();
@@ -5336,6 +5354,7 @@ void Recorder::Submit() {
         recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
+    if (const auto hook = batchEndHook.load(std::memory_order_acquire); hook != nullptr) hook(*this, context, open->commands, submissions + 1);
     EndGpuTiming(open->batchTiming);
     if (!GpuTimingEnabled()) reportBarriers();
     if (FlipReadCheck()) {
@@ -6005,6 +6024,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
         }
         if (result != VK_SUCCESS) {
+            batch->recycleCommands = false;
             release(*batch);
             Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
         }
@@ -6179,6 +6199,14 @@ void Recorder::release(Batch& batch) noexcept {
     batch.segments = VK_NULL_HANDLE;
     batch.segmentPool.reset();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    static const bool recycles = std::getenv("APS5_RECODE_NO_COMMAND_BUFFER_RECYCLE") == nullptr;
+    if (batch.commands != VK_NULL_HANDLE && recycles && batch.recycleCommands && spareCommands.size() < 64) {
+        try {
+            spareCommands.push_back(batch.commands);
+            batch.commands = VK_NULL_HANDLE;
+        } catch (const std::bad_alloc&) {
+        }
+    }
     if (batch.commands != VK_NULL_HANDLE) {
         context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &batch.commands);
         if (profile) commandBuffersFreed.fetch_add(1, std::memory_order_relaxed);

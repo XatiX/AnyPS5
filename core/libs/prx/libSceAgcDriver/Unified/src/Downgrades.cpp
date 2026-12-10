@@ -141,6 +141,13 @@ std::string_view KindName(Kind kind) {
         case Kind::MetadataClearRefused: return "metadata-clear-refused";
         case Kind::HtileClearRefused: return "htile-clear-refused";
         case Kind::ExistingPacket: return "existing-packet";
+        case Kind::StreamDemoted: return "stream-demoted";
+        case Kind::ReadListMismatch: return "read-list-mismatch";
+        case Kind::ReplayMismatch: return "replay-mismatch";
+        case Kind::RecordReplayMismatch: return "record-replay-mismatch";
+        case Kind::GpuImageRefused: return "gpu-image-refused";
+        case Kind::GpuImageUnbound: return "gpu-image-unbound";
+        case Kind::GpuImageTableFull: return "gpu-image-table-full";
         default: return "unknown";
     }
 }
@@ -161,8 +168,14 @@ Severity SeverityOf(Kind kind) {
         case Kind::DepthSeedRefused:
         case Kind::IndirectCountRefused:
         case Kind::MetadataClearRefused:
-        case Kind::HtileClearRefused: return Severity::Severe;
+        case Kind::HtileClearRefused:
+        case Kind::ReadListMismatch: return Severity::Severe;
+        case Kind::ReplayMismatch:
+        case Kind::RecordReplayMismatch: return Severity::Severe;
         case Kind::ExistingPacket: return Severity::Fallback;
+        case Kind::GpuImageRefused:
+        case Kind::GpuImageTableFull: return Severity::Fallback;
+        case Kind::GpuImageUnbound: return Severity::Warn;
         case Kind::ExistingPath:
         case Kind::StorageRecordMissing:
         case Kind::UpstreamSampled:
@@ -171,7 +184,8 @@ Severity SeverityOf(Kind kind) {
         case Kind::UpstreamDepth: return Severity::Fallback;
         case Kind::KnownNull:
         case Kind::TableStorageRejected:
-        case Kind::KnownPrefix: return Severity::Warn;
+        case Kind::KnownPrefix:
+        case Kind::StreamDemoted: return Severity::Warn;
         default: return Severity::Info;
     }
 }
@@ -386,6 +400,73 @@ void NoteCompile(std::uint64_t codeAddress, std::uint64_t nanoseconds) {
 void NoteBuild(std::uint64_t codeAddress, std::uint64_t nanoseconds, std::uint64_t spirvBytes, std::uint64_t module, std::uint64_t layout) {
     if (!Active()) return;
     ledger().NoteBuild(ProgramHash(codeAddress), nanoseconds, spirvBytes, module, layout);
+}
+
+namespace {
+
+struct CostRow {
+    std::uint64_t count[2] = {};
+    std::uint64_t nanoseconds[2] = {};
+    std::uint64_t parts[12] = {};
+};
+
+std::uint64_t costSeconds() {
+    static const std::uint64_t seconds = [] {
+        const char* text = std::getenv("APS5_RECODE_PROGRAM_COSTS");
+        return text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
+    }();
+    return seconds;
+}
+
+std::uint64_t costNow() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+}
+
+std::uint64_t CostStart() {
+    return costSeconds() != 0 ? costNow() : 0;
+}
+
+void NoteCost(std::uint64_t codeAddress, Cost cost, std::uint64_t started, const std::uint64_t* parts, std::size_t partCount) {
+    if (started == 0) return;
+    static std::mutex costMutex;
+    static std::unordered_map<std::uint64_t, CostRow> rows;
+    static std::uint64_t due = 0;
+    const auto now = costNow();
+    const auto hash = ProgramHash(codeAddress);
+    std::lock_guard lock(costMutex);
+    auto& row = rows[hash];
+    const auto index = static_cast<std::size_t>(cost);
+    row.count[index]++;
+    row.nanoseconds[index] += now - started;
+    for (std::size_t part = 0; part < partCount && part < 12; ++part) row.parts[part] += parts[part];
+    if (due == 0) due = now + costSeconds() * 1000000000ull;
+    if (now < due) return;
+    due = now + costSeconds() * 1000000000ull;
+    std::vector<std::pair<std::uint64_t, CostRow>> sorted(rows.begin(), rows.end());
+    rows.clear();
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.second.nanoseconds[0] + left.second.nanoseconds[1] > right.second.nanoseconds[0] + right.second.nanoseconds[1]; });
+    CostRow total;
+    for (const auto& [program, entry] : sorted) {
+        for (std::size_t at = 0; at < 2; ++at) {
+            total.count[at] += entry.count[at];
+            total.nanoseconds[at] += entry.nanoseconds[at];
+        }
+    }
+    std::fprintf(stderr, "[recode-program-costs] %zu programs in %llu s: resolve %llu operations %.1f ms, record %llu operations %.1f ms\n", sorted.size(), static_cast<unsigned long long>(costSeconds()), static_cast<unsigned long long>(total.count[0]),
+                 static_cast<double>(total.nanoseconds[0]) / 1e6, static_cast<unsigned long long>(total.count[1]), static_cast<double>(total.nanoseconds[1]) / 1e6);
+    for (std::size_t at = 0; at < sorted.size() && at < 24; ++at) {
+        const auto& entry = sorted[at].second;
+        std::fprintf(stderr, "[recode-program-costs] %016llx resolve %llu x %.1f us = %.1f ms, record %llu x %.1f us = %.1f ms\n", static_cast<unsigned long long>(sorted[at].first), static_cast<unsigned long long>(entry.count[0]),
+                     entry.count[0] != 0 ? static_cast<double>(entry.nanoseconds[0]) / 1e3 / static_cast<double>(entry.count[0]) : 0.0, static_cast<double>(entry.nanoseconds[0]) / 1e6, static_cast<unsigned long long>(entry.count[1]),
+                     entry.count[1] != 0 ? static_cast<double>(entry.nanoseconds[1]) / 1e3 / static_cast<double>(entry.count[1]) : 0.0, static_cast<double>(entry.nanoseconds[1]) / 1e6);
+        if (at < 24 && entry.count[1] != 0 && entry.parts[1] != 0) {
+            const auto each = [&](std::size_t part) { return static_cast<double>(entry.parts[part]) / 1e3 / static_cast<double>(entry.count[1]); };
+            std::fprintf(stderr, "[recode-program-costs] %016llx draw us: before the draw %.1f, inputs %.1f, targets and pipeline %.1f, open batch %.1f, input copies and sets %.1f, push and draw inputs %.1f, uploads and stores %.1f, pass access %.1f, start pass %.1f, binds and draw %.1f; passes begun %llu, %llu of them after a read of a target\n",
+                         static_cast<unsigned long long>(sorted[at].first), each(9), each(0), each(1), each(2), each(3), each(4), each(5), each(6), each(7), each(8), static_cast<unsigned long long>(entry.parts[10]), static_cast<unsigned long long>(entry.parts[11]));
+        }
+    }
 }
 
 void NoteGroups(std::uint64_t codeAddress, std::uint64_t groups) {

@@ -7,9 +7,11 @@
 #include "prx/libSceAgcDriver/Unified/include/OperationGuard.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SnapshotRing.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
+#include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -59,9 +61,19 @@ using UseSink = std::function<void(std::span<const GuestUse> uses)>;
 
 class DecodeState {
 public:
-    explicit DecodeState(std::uint32_t queue) : queueId(queue) {}
+    explicit DecodeState(std::uint32_t queue) : queueId(queue) {
+        if (StructKey::Enabled()) EnableStructure();
+    }
 
     void RetireBefore(const SnapshotIds& ids);
+    void EnableStructure() {
+        if (structure == nullptr) structure = std::make_unique<StructKeys>();
+    }
+    void Stamp(Operation& operation) {
+        if (structure != nullptr) structure->Other(operation);
+    }
+    [[nodiscard]] const StructKeys* Structure() const { return structure.get(); }
+    [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const { return structure != nullptr ? structure->Patch(operation) : std::span<const PatchWord>{}; }
     void SetResolve(bool enabled) { resolve = enabled; }
     void SetUses(UseSink sink) { uses = std::move(sink); }
     void ResetQueueState() {
@@ -103,6 +115,7 @@ private:
     UseSink uses;
     std::vector<GuestUse> useBuffer;
     std::vector<OperationGuard> guards;
+    std::unique_ptr<StructKeys> structure;
     std::uint64_t targetContext = ~std::uint64_t{0};
     std::uint64_t sequence = 0;
     DecodeCounts counts;

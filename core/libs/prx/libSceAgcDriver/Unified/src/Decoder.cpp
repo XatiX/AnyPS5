@@ -109,7 +109,7 @@ private:
         const auto opcode = (header >> 8u) & 0xffu;
         const bool predicatedPacket = Pm4::Predicated(header) && state.state.predication.operation != 0;
         const bool conditional = cursor < conditionalUntil || predicatedPacket;
-        current = {cursor, opcode, conditional};
+        current = {cursor, opcode, conditional, packet};
         if (!ranges.empty()) std::erase_if(ranges, [cursor](const OperationGuard& guard) { return guard.end <= cursor; });
         state.guards.assign(ranges.begin(), ranges.end());
         if (predicatedPacket) state.guards.push_back(predicationGuard(cursor, cursor + packet.size()));
@@ -249,6 +249,11 @@ private:
             resolvedKey.reset();
         }
         if (IsDispatch(kind)) operation.dispatch = pendingDispatch;
+        if (state.structure != nullptr) {
+            if (IsDraw(kind)) state.structure->Draw(operation, current.packet, state.state);
+            else if (IsDispatch(kind)) state.structure->Dispatch(operation, current.packet, state.state);
+            else state.structure->Other(operation);
+        }
         ++state.counts.operations;
         if (current.conditional) ++state.counts.conditional;
         sink.Emit(operation);
@@ -432,6 +437,7 @@ private:
         std::size_t cursor = 0;
         std::uint32_t opcode = 0;
         bool conditional = false;
+        std::span<const std::uint32_t> packet;
     };
 
     const DriverDetail::Submission& submission;

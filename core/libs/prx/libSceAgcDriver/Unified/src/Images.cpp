@@ -341,6 +341,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     surface->key = key;
     surface->device = std::move(created);
     surface->used = ++clock;
+    surface->generation = NextGeneration();
     surfaces.emplace(key, surface);
     indexSurface(surface);
     heldBytes += key.bytes;
@@ -369,6 +370,7 @@ void SurfaceTable::evict() {
         }
         watchLife("evicted", *found->second);
         found->second->retired = true;
+        RaiseGeneration(*found->second);
         retiredSurfaces.push_back(found->second);
         const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
         retiredLog.emplace_back(serial, found->second.get());
@@ -475,12 +477,36 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
     return nullptr;
 }
 
+bool SurfaceTable::talliesRecreations() {
+    static const bool enabled = std::getenv("APS5_RECODE_RECREATE_REASONS") != nullptr;
+    return enabled;
+}
+
 void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<DeviceSurface>& created) {
     const auto retiredBefore = recentlyRetired.find(key);
     if (retiredBefore == recentlyRetired.end()) return;
     counts.recreatedSameKey++;
-    if (const auto previous = retiredBefore->second.lock(); previous != nullptr && previous == created) counts.recreatedSameDevice++;
+    const bool sameDevice = [&] {
+        const auto previous = retiredBefore->second.lock();
+        return previous != nullptr && previous == created;
+    }();
+    if (sameDevice) counts.recreatedSameDevice++;
     recentlyRetired.erase(retiredBefore);
+    if (!talliesRecreations()) return;
+    if (const auto why = recentlyRetiredWhy.find(key); why != recentlyRetiredWhy.end()) {
+        recreatedWhy[why->second + (sameDevice ? " (same device)" : "") + " " + std::to_string(key.width) + "x" + std::to_string(key.height) + " format " + std::to_string(key.format)]++;
+        recentlyRetiredWhy.erase(why);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - recreatedReported < std::chrono::seconds(10)) return;
+    recreatedReported = now;
+    std::vector<std::pair<std::uint64_t, std::string>> top;
+    for (const auto& [why, count] : recreatedWhy) top.emplace_back(count, why);
+    std::ranges::sort(top, std::greater<>());
+    std::string line = "[recode-recreated] records made again at a recently retired key, by why it was retired:";
+    for (std::size_t index = 0; index < top.size() && index < 16u; ++index) line += " [" + std::to_string(top[index].first) + "x " + top[index].second + "]";
+    std::fprintf(stderr, "%s\n", line.c_str());
+    recreatedWhy.clear();
 }
 
 std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
@@ -551,11 +577,14 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     surface->key = key;
     surface->device = std::move(created);
     surface->used = ++clock;
+    surface->generation = NextGeneration();
     surfaces.emplace(key, surface);
     indexSurface(surface);
     heldBytes += key.bytes;
     watchLife("created", *surface);
     counts.created++;
+    createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, key.address);
+    if (createdLog.size() > RetiredLogEntries) createdLog.pop_front();
     if (budget != 0u && heldBytes > budget) evict();
     if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return surface;
@@ -754,7 +783,129 @@ std::string SurfaceTable::changeOf(const Surface& surface) const {
     return "unchanged";
 }
 
+namespace {
+
+constexpr std::size_t ChangedSurfaceBound = 65536u;
+
+struct ChangedSurfaceLog {
+    std::atomic<bool> on{false};
+    std::mutex mutex;
+    std::vector<const void*> surfaces;
+    bool overflowed = false;
+};
+
+ChangedSurfaceLog& changedSurfaceLog() {
+    static ChangedSurfaceLog log;
+    return log;
+}
+
+}
+
+std::uint64_t NextGeneration() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+void RaiseGeneration(Surface& surface) {
+    surface.generation = NextGeneration();
+    auto& log = changedSurfaceLog();
+    if (!log.on.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(log.mutex);
+    if (log.surfaces.size() >= ChangedSurfaceBound) {
+        log.surfaces.clear();
+        log.overflowed = true;
+    }
+    log.surfaces.push_back(&surface);
+}
+
+void LogChangedSurfaces(bool on) {
+    auto& log = changedSurfaceLog();
+    std::lock_guard lock(log.mutex);
+    log.on.store(on, std::memory_order_relaxed);
+    log.surfaces.clear();
+    log.overflowed = false;
+}
+
+std::vector<const void*> TakeChangedSurfaces(bool& overflowed) {
+    auto& log = changedSurfaceLog();
+    std::lock_guard lock(log.mutex);
+    overflowed = std::exchange(log.overflowed, false);
+    return std::exchange(log.surfaces, {});
+}
+
+Occupancy::Occupancy() : bits(new std::atomic<std::uint64_t>[Words]()) {}
+
+void Occupancy::set(std::uint64_t block, bool on) {
+    if (block < OccupancyFlatBlocks) {
+        const auto mask = std::uint64_t{1} << (block % 64u);
+        if (on) bits[static_cast<std::size_t>(block / 64u)].fetch_or(mask, std::memory_order_release);
+        else bits[static_cast<std::size_t>(block / 64u)].fetch_and(~mask, std::memory_order_release);
+        return;
+    }
+    std::lock_guard lock(highMutex);
+    if (on) high[block] = 1u;
+    else high.erase(block);
+    highCount.store(high.size(), std::memory_order_release);
+}
+
+void Occupancy::Add(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return;
+    const auto first = address / OccupancyBlockBytes;
+    const auto last = (address + bytes - 1u) / OccupancyBlockBytes;
+    for (auto block = first; block <= last; ++block) {
+        if (counts[block]++ != 0u) continue;
+        set(block, true);
+        blocks.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void Occupancy::Remove(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return;
+    const auto first = address / OccupancyBlockBytes;
+    const auto last = (address + bytes - 1u) / OccupancyBlockBytes;
+    for (auto block = first; block <= last; ++block) {
+        const auto found = counts.find(block);
+        if (found == counts.end()) continue;
+        if (--found->second != 0u) continue;
+        counts.erase(found);
+        set(block, false);
+        blocks.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+bool Occupancy::Occupied(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u || blocks.load(std::memory_order_relaxed) == 0u) return false;
+    const auto first = address / OccupancyBlockBytes;
+    const auto last = address + bytes - 1u < address ? ~std::uint64_t{0} / OccupancyBlockBytes : (address + bytes - 1u) / OccupancyBlockBytes;
+    auto block = first;
+    while (block <= last && block < OccupancyFlatBlocks) {
+        const auto word = bits[static_cast<std::size_t>(block / 64u)].load(std::memory_order_acquire);
+        const auto from = block % 64u;
+        const auto span = std::min<std::uint64_t>(64u - from, last - block + 1u);
+        const auto mask = (span == 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << span) - 1u)) << from;
+        if ((word & mask) != 0u) return true;
+        block += span;
+    }
+    if (block > last || highCount.load(std::memory_order_acquire) == 0u) return false;
+    std::lock_guard lock(highMutex);
+    if (last - block >= high.size()) {
+        for (const auto& [held, count] : high) {
+            if (held >= block && held <= last) return true;
+        }
+        return false;
+    }
+    for (; block <= last; ++block) {
+        if (high.contains(block)) return true;
+    }
+    return false;
+}
+
+bool SurfaceTable::OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    return std::ranges::any_of(ranges, [&](const auto& range) { return occupancy.Occupied(range.first, range.second); });
+}
+
 void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {
+    occupancy.Add(surface->key.address, surface->key.bytes);
     if (surface->key.bytes > IndexedSurfaceBytes) {
         large.push_back(surface);
         return;
@@ -764,6 +915,7 @@ void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {
 }
 
 void SurfaceTable::unindexSurface(const Surface& surface) {
+    occupancy.Remove(surface.key.address, surface.key.bytes);
     std::erase_if(large, [&](const std::shared_ptr<Surface>& held) { return held.get() == &surface; });
     const auto [first, last] = byAddress.equal_range(surface.key.address);
     for (auto at = first; at != last; ++at) {
@@ -802,6 +954,11 @@ bool SurfaceTable::Holds(std::uint64_t address, std::uint64_t bytes) const {
     return visitOverlapping(address, bytes, [](const std::shared_ptr<Surface>&) { return true; });
 }
 
+bool SurfaceTable::HoldsSeededBacking(const SurfaceKey& key) const {
+    std::lock_guard lock(mutex);
+    return visitOverlapping(key.address, key.bytes, [&](const std::shared_ptr<Surface>& surface) { return surface->seeded && !surface->retired && SameBacking(surface->key, key); });
+}
+
 void SurfaceTable::NoteRefused(std::string_view reason) {
     std::lock_guard lock(mutex);
     refusedImages++;
@@ -824,14 +981,33 @@ bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface
     return true;
 }
 
+bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const {
+    std::lock_guard lock(mutex);
+    const auto latest = creations.load(std::memory_order_acquire);
+    if (cursor >= latest) return true;
+    if (createdLog.empty() || createdLog.front().first > cursor + 1u) {
+        cursor = latest;
+        return false;
+    }
+    const auto from = std::partition_point(createdLog.begin(), createdLog.end(), [&](const auto& entry) { return entry.first <= cursor; });
+    for (auto entry = from; entry != createdLog.end(); ++entry) addresses.push_back(entry->second);
+    cursor = latest;
+    return true;
+}
+
 void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* why) {
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->retired) return;
     watchLife("retired", *surface, why);
     surface->retired = true;
     surface->gpuNewer = false;
-    if (recentlyRetired.size() >= 8192u) recentlyRetired.clear();
+    RaiseGeneration(*surface);
+    if (recentlyRetired.size() >= 8192u) {
+        recentlyRetired.clear();
+        recentlyRetiredWhy.clear();
+    }
     recentlyRetired[surface->key] = surface->device;
+    if (talliesRecreations()) recentlyRetiredWhy[surface->key] = why != nullptr ? why : "unnamed";
     retiredSurfaces.push_back(surface);
     const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
     retiredLog.emplace_back(serial, surface.get());
@@ -883,6 +1059,7 @@ std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surf
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->seeded) return surface;
     surface->seeded = true;
+    RaiseGeneration(*surface);
     if (surface->state == State::Pending && !surface->gpuNewer) {
         work.push_back(surface);
         hasWork.store(true, std::memory_order_release);

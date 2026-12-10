@@ -32,8 +32,10 @@ struct RuntimeDescriptor {
 };
 
 struct RuntimeAddress {
-    std::uint32_t guest;
-    std::uint32_t inBounds;
+    std::uint32_t guest = 0;
+    std::uint32_t inBounds = 0;
+    std::uint32_t byte = 0;
+    std::uint32_t offset = 0;
 };
 
 std::uint32_t field(SpirvEmitterState& state, std::uint32_t word, std::uint32_t offset, std::uint32_t count) {
@@ -213,7 +215,7 @@ RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instru
     auto inBounds = Select(state, boolean, equal(state, mode, constant(0u)), structured, indexInBounds);
     inBounds = Select(state, boolean, less(mode, constant(2u)), inBounds, Select(state, boolean, equal(state, mode, constant(2u)), nonzero(state, resource.records), raw));
     inBounds = both(state, resource.valid, both(state, nonzero(state, field(state, resource.word3, 12u, 7u)), inBounds));
-    return {byte, inBounds};
+    return {byte, inBounds, byte, offset};
 }
 
 RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t componentOffset, std::uint32_t bytes) {
@@ -221,8 +223,8 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     const auto offset = Binary(state, spv::OpIAdd, TypeU32(state), resource.offset != 0u ? resource.offset : context.Arg(instruction, 2u), ConstantU32(state, resource.offset != 0u ? componentOffset : context.Memory(instruction).offset + componentOffset));
     const auto bytesAddress = byteAddress(context, instruction, resource, offset, ConstantU32(state, bytes));
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
-    if (KnownBdaBuffer(state, context.Memory(instruction))) return {Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
-    return {AddBdaAddress(context, instruction, resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds};
+    if (KnownBdaBuffer(state, context.Memory(instruction))) return {Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds, bytesAddress.byte, bytesAddress.offset};
+    return {AddBdaAddress(context, instruction, resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds, bytesAddress.byte, bytesAddress.offset};
 }
 
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
@@ -267,18 +269,18 @@ std::uint32_t directWordIndex(SpirvEmitterState& state, const MemoryResourceAcce
     return EmitAddU32(state, relative, base);
 }
 
-std::array<std::uint32_t, 4> knownBufferRead(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t base, std::uint32_t guest, std::uint32_t bits, std::uint32_t dwords, std::uint32_t used, const std::function<std::array<std::uint32_t, 4>()>& lookup) {
+std::array<std::uint32_t, 4> knownBufferRead(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t base, std::uint32_t guest, std::uint32_t bits, std::uint32_t dwords, std::uint32_t used, const std::function<std::array<std::uint32_t, 4>()>& lookup, std::uint32_t byte = 0u) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
     if (!memory.gpuDescriptor) return lookup();
     const auto anchor = KnownBdaAnchor(state, memory);
     if (!anchor) return lookup();
-    const auto relative = Unary(state, spv::OpUConvert, TypeU32(state), Binary(state, spv::OpISub, TypeScalarU64(state), guest, base));
+    const auto relative = byte != 0u && state.vectorLoads ? byte : Unary(state, spv::OpUConvert, TypeU32(state), Binary(state, spv::OpISub, TypeScalarU64(state), guest, base));
     return EmitKnownOrLookup(state, instruction, *anchor, relative, 0, bits, dwords, used, lookup);
 }
 
-std::uint32_t readKnown(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t base, std::uint32_t guest, std::uint32_t bits) {
-    return knownBufferRead(context, instruction, base, guest, bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(context, instruction, guest, bits)}; })[0];
+std::uint32_t readKnown(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t base, std::uint32_t guest, std::uint32_t bits, std::uint32_t byte = 0u) {
+    return knownBufferRead(context, instruction, base, guest, bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(context, instruction, guest, bits)}; }, byte)[0];
 }
 
 std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t bits, std::uint32_t enable = 0u, std::uint32_t boundedEnable = 0u) {
@@ -512,7 +514,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
         values[component] = EmitValueOrZeroIfCondition(state, both(state, inBounds, required[component]), [&] {
             const auto bits = info.componentBits[component];
             const auto loadBits = info.packedBitfield ? 32u : bits;
-            auto raw = memory.gpuDescriptor ? readKnown(context, instruction, resource.base, addresses[component].guest, loadBits) : readBuffer(context, instruction, addresses[component].guest, loadBits);
+            auto raw = memory.gpuDescriptor ? readKnown(context, instruction, resource.base, addresses[component].guest, loadBits, addresses[component].byte) : readBuffer(context, instruction, addresses[component].guest, loadBits);
             if (bits != 32u) {
                 const auto signedType = IsSignedFormatComponent(info.type);
                 const auto type = signedType ? TypeI32(state) : u32;
@@ -1170,16 +1172,23 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
         const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u));
         if (memory.formatted) return EmitValueOrDefaultIfCondition(state, resource.valid, type, zero, [&] { return formattedDispatch(context, instruction, resource, components, false, 0u); });
         const bool spanRead = memory.gpuDescriptor && memory.dataBits == 32u && components > 1u && !BdaByteReadsForced();
+        const bool endsOnly = spanRead && state.vectorLoads && KnownBdaBuffer(state, memory);
         std::array<RuntimeAddress, 4> spanAddresses{};
+        const auto spanAddress = [&](std::uint32_t component) {
+            if (spanAddresses[component].guest == 0u) spanAddresses[component] = address(context, instruction, resource, component * 4u, 4u);
+            return spanAddresses[component];
+        };
         if (spanRead) {
-            for (std::uint32_t component = 0; component < components; ++component) spanAddresses[component] = address(context, instruction, resource, component * 4u, 4u);
+            for (std::uint32_t component = 0; component < components; ++component) {
+                if (!endsOnly || component == 0u || component + 1u == components) static_cast<void>(spanAddress(component));
+            }
         }
         const auto readComponents = [&] {
             std::array<std::uint32_t, 4> values{};
             for (std::uint32_t component = 0; component < components; ++component) {
-                const auto access = spanRead ? spanAddresses[component] : address(context, instruction, resource, component * 4u, memory.dataBits / 8u);
-                if (memory.gpuDescriptor && StraightKnownBdaRead(state, instruction, memory, memory.dataBits)) values[component] = Select(state, TypeU32(state), access.inBounds, readKnown(context, instruction, resource.base, access.guest, memory.dataBits), ConstantU32(state, 0u));
-                else values[component] = memory.gpuDescriptor ? EmitValueOrZeroIfCondition(state, access.inBounds, [&] { return readKnown(context, instruction, resource.base, access.guest, memory.dataBits); })
+                const auto access = spanRead ? spanAddress(component) : address(context, instruction, resource, component * 4u, memory.dataBits / 8u);
+                if (memory.gpuDescriptor && StraightKnownBdaRead(state, instruction, memory, memory.dataBits)) values[component] = Select(state, TypeU32(state), access.inBounds, readKnown(context, instruction, resource.base, access.guest, memory.dataBits, access.byte), ConstantU32(state, 0u));
+                else values[component] = memory.gpuDescriptor ? EmitValueOrZeroIfCondition(state, access.inBounds, [&] { return readKnown(context, instruction, resource.base, access.guest, memory.dataBits, access.byte); })
                                                          : memory.dataBits == 16u ? readBufferHalf(context, instruction, access.guest, access.inBounds)
                                                                                   : readBuffer(context, instruction, access.guest, memory.dataBits, access.inBounds);
             }
@@ -1187,12 +1196,19 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
         };
         if (spanRead) {
             auto contiguous = spanAddresses[0].inBounds;
-            for (std::uint32_t component = 1; component < components; ++component) {
-                const auto next = Binary(state, spv::OpIAdd, TypeScalarU64(state), spanAddresses[0].guest, BdaConstant(state, component * 4u));
-                contiguous = both(state, contiguous, both(state, spanAddresses[component].inBounds, equal(state, spanAddresses[component].guest, next)));
+            if (endsOnly) {
+                const auto last = components - 1u;
+                const auto next = Binary(state, spv::OpIAdd, TypeScalarU64(state), spanAddresses[0].guest, BdaConstant(state, last * 4u));
+                contiguous = both(state, both(state, contiguous, spanAddresses[last].inBounds), equal(state, spanAddresses[last].guest, next));
+                contiguous = both(state, contiguous, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), spanAddresses[last].offset, spanAddresses[0].offset));
+            } else {
+                for (std::uint32_t component = 1; component < components; ++component) {
+                    const auto next = Binary(state, spv::OpIAdd, TypeScalarU64(state), spanAddresses[0].guest, BdaConstant(state, component * 4u));
+                    contiguous = both(state, contiguous, both(state, spanAddresses[component].inBounds, equal(state, spanAddresses[component].guest, next)));
+                }
             }
             return EmitValueIfElse(state, contiguous, type, [&] {
-                return composite(state, components, knownBufferRead(context, instruction, resource.base, spanAddresses[0].guest, 32u, components, 0u, [&] { return EmitBdaDwordReads(context, instruction, spanAddresses[0].guest, 0u, components, true); }));
+                return composite(state, components, knownBufferRead(context, instruction, resource.base, spanAddresses[0].guest, 32u, components, 0u, [&] { return EmitBdaDwordReads(context, instruction, spanAddresses[0].guest, 0u, components, true); }, spanAddresses[0].byte));
             }, readComponents);
         }
         const auto pair = coherentPair(context, instruction, resource, components);
@@ -1263,8 +1279,73 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
         const auto whole = both(state, equal(state, misalignment, ConstantU32(state, 0u)), equal(state, tail, ConstantU32(state, 0u)));
         return readBuffer(context, instruction, byte, 32u, inBounds, Select(state, TypeBool(state), whole, noCarry, inBounds));
     }
-    if (StraightKnownBdaRead(state, instruction, context.Memory(instruction), 32u)) return Select(state, TypeU32(state), inBounds, readKnown(context, instruction, resource.base, Binary(state, spv::OpIAdd, u64, resource.base, offset), 32u), ConstantU32(state, 0u));
-    return EmitValueOrZeroIfCondition(state, inBounds, [&] { return readKnown(context, instruction, resource.base, AddBdaAddress(context, instruction, resource.base, offset, false), 32u); });
+    if (StraightKnownBdaRead(state, instruction, context.Memory(instruction), 32u)) return Select(state, TypeU32(state), inBounds, readKnown(context, instruction, resource.base, Binary(state, spv::OpIAdd, u64, resource.base, offset), 32u, byte), ConstantU32(state, 0u));
+    return EmitValueOrZeroIfCondition(state, inBounds, [&] { return readKnown(context, instruction, resource.base, AddBdaAddress(context, instruction, resource.base, offset, false), 32u, byte); });
+}
+
+bool RuntimeScalarBufferLoadsGroup(SpirvValueEmitContext& context, const IrValue& instruction) {
+    auto& state = context.state;
+    const auto& memory = context.Memory(instruction);
+    return state.vectorLoads && memory.gpuDescriptor && StraightKnownBdaRead(state, instruction, memory, 32u) && std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) != state.supportedCapabilities.end();
+}
+
+std::uint32_t EmitRuntimeScalarBufferLoads(SpirvValueEmitContext& context, const std::array<const IrValue*, 4>& loads) {
+    auto& state = context.state;
+    const auto& instruction = *loads[0];
+    const auto& memory = context.Memory(instruction);
+    state.module.EmitCapability(spv::CapabilityInt64);
+    const auto resource = descriptor(context, instruction, 0u);
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    const auto large = Binary(state, spv::OpUGreaterThanEqual, boolean, size, BdaConstant(state, std::uint64_t{1u} << 32u));
+    const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
+    const auto limit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
+    const auto argument = context.Arg(instruction, 1u);
+    std::array<std::uint32_t, 4> bytes{};
+    std::array<std::uint32_t, 4> inBounds{};
+    std::uint32_t first = 4u;
+    std::uint32_t last = 0u;
+    for (std::uint32_t dword = 0; dword < loads.size(); ++dword) {
+        if (loads[dword] == nullptr) continue;
+        first = std::min(first, dword);
+        last = dword;
+        const auto address = EmitAddU32(state, argument, ConstantU32(state, context.Memory(*loads[dword]).offset));
+        const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, boolean, address, argument);
+        bytes[dword] = EmitAndConstant(state, address, ~3u);
+        const auto word = Binary(state, spv::OpShiftRightLogical, u32, bytes[dword], ConstantU32(state, 2u));
+        inBounds[dword] = both(state, noCarry, both(state, resource.valid, Binary(state, spv::OpULessThan, boolean, word, limit)));
+    }
+    const auto anchor = KnownBdaAnchor(state, memory);
+    if (!anchor) context.Fail(instruction, "grouped scalar buffer loads need a known buffer");
+    std::uint32_t translated = 0u;
+    const auto whole = both(state, both(state, inBounds[first], inBounds[last]), KnownBdaRangeHolds(state, *anchor, bytes[first], (last - first + 1u) * 4u, translated));
+    const auto vector = TypeU32Vector(state, 4u);
+    const auto gather = [&](const std::array<std::uint32_t, 4>& values) {
+        const auto zero = ConstantU32(state, 0u);
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, vector, result, values[0] != 0u ? values[0] : zero, values[1] != 0u ? values[1] : zero, values[2] != 0u ? values[2] : zero, values[3] != 0u ? values[3] : zero);
+        return result;
+    };
+    return EmitValueIfElse(state, whole, vector, [&] {
+        const auto loaded = LoadKnownBdaVector(state, *anchor, translated, last - first + 1u);
+        std::array<std::uint32_t, 4> values{};
+        for (std::uint32_t dword = first; dword <= last; ++dword) {
+            if (loads[dword] == nullptr) continue;
+            values[dword] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, values[dword], loaded, dword - first);
+        }
+        return gather(values);
+    }, [&] {
+        std::array<std::uint32_t, 4> values{};
+        for (std::uint32_t dword = first; dword <= last; ++dword) {
+            if (loads[dword] == nullptr) continue;
+            const auto guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, bytes[dword]));
+            values[dword] = Select(state, u32, inBounds[dword], readKnown(context, *loads[dword], resource.base, guest, 32u, bytes[dword]), ConstantU32(state, 0u));
+        }
+        return gather(values);
+    });
 }
 
 static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t bits, bool split, std::uint32_t active, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& operation) {

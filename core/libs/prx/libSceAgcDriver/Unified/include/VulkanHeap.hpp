@@ -8,7 +8,7 @@ namespace AgcDriver::Unified::Heap {
 
 class VulkanHeapDevice final : public HeapDevice {
 public:
-    explicit VulkanHeapDevice(const Graphics::Context& context);
+    explicit VulkanHeapDevice(const Graphics::Context& context, std::uint64_t imageTableHeader = 0, std::uint64_t imageTableHeaderBytes = 0);
     ~VulkanHeapDevice() override;
     VulkanHeapDevice(const VulkanHeapDevice&) = delete;
     VulkanHeapDevice& operator=(const VulkanHeapDevice&) = delete;

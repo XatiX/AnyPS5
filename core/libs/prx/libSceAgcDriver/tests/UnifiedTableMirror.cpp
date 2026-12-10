@@ -316,10 +316,46 @@ void testElementIndexAtAddressAndChanged() {
     Expect(found.size() == 1u && found[0] == 1u, "6-arg Changed reports only the touched element");
 }
 
+void testElementIndexUpdateFollowsMovedElements() {
+    Events::ChangeLog shared;
+    Events::ChangeLog images;
+    Tables::ElementIndex index;
+    std::vector<Heap::Span> memory;
+    for (std::uint64_t element = 0; element < 32u; ++element) memory.push_back({0x100000000ull + element * 0x10000u, 0x1000u});
+    index.Build(memory);
+    memory[5] = {0x180000000ull, 0x2000u};
+    const std::vector<std::size_t> positions{5u};
+    index.Update(memory, positions);
+    std::vector<std::uint32_t> found;
+    index.AtAddress(0x180000000ull, found);
+    Expect(found.size() == 1u && found[0] == 5u, "AtAddress finds a moved element at its new address");
+    found.clear();
+    index.AtAddress(0x100050000ull, found);
+    Expect(found.empty(), "AtAddress no longer finds a moved element at its old address");
+    const auto sharedStamp = shared.Serial();
+    const auto imagesStamp = images.Serial();
+    static_cast<void>(shared.Note(0x180001000ull, 0x10u));
+    std::vector<std::uint32_t> candidates;
+    found.clear();
+    index.Changed(shared, sharedStamp, images, imagesStamp, found, candidates);
+    Expect(found.size() == 1u && found[0] == 5u, "Changed reports a moved element written at its new address");
+    const auto secondStamp = shared.Serial();
+    static_cast<void>(shared.Note(0x100050000ull, 0x10u));
+    found.clear();
+    index.Changed(shared, secondStamp, images, imagesStamp, found, candidates);
+    Expect(found.empty(), "Changed ignores a write to a moved element's old address");
+    static_cast<void>(shared.Note(0x100060000ull, 0x10u));
+    const auto thirdStamp = secondStamp;
+    found.clear();
+    index.Changed(shared, thirdStamp, images, imagesStamp, found, candidates);
+    Expect(found.size() == 1u && found[0] == 6u, "Changed still reports unmoved elements");
+}
+
 }
 
 int main() {
     testElementIndexAtAddressAndChanged();
+    testElementIndexUpdateFollowsMovedElements();
     testReleasedTablesAreDropped();
     testBoundedSpansMergeSmallestGaps();
     testQuietRegionsSkipSpanQueries();

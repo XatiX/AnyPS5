@@ -67,6 +67,7 @@ struct ResolvedDraw {
     std::shared_ptr<const Graphics::State> state;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> decodeReads;
     mutable std::vector<std::uint64_t> readHashes;
+    std::shared_ptr<const void> lanePlan;
 };
 
 [[nodiscard]] std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes);
@@ -80,6 +81,8 @@ void Consume(const Operation& operation, const DecodeState& state);
 void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ResolvedWriterWaits();
 [[nodiscard]] std::string Line();
+[[nodiscard]] std::string LaneLine();
+[[nodiscard]] std::string LaneStageLine(std::uint32_t queue);
 [[nodiscard]] std::string TakeRefusal();
 [[nodiscard]] std::chrono::milliseconds HandoffWait();
 [[nodiscard]] PacketTable<ResolvedDraw>& ResolvedDraws();
@@ -93,6 +96,8 @@ void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool SampledRecordsAll();
 [[nodiscard]] bool SampledRecordFor(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot);
+[[nodiscard]] bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
+[[nodiscard]] bool BindSamplerSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
 
 }
 

@@ -4,13 +4,16 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ShaderRecompiler {
 
@@ -643,11 +646,47 @@ bool BdaKnownReadsBranch() {
     return branch;
 }
 
+std::uint32_t LoadBdaVector(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t base, std::uint32_t count) {
+    const auto type = TypeU32Vector(state, count);
+    const auto pointer = state.module.AllocateId();
+    state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, type), pointer, base);
+    const auto loaded = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, type, loaded, pointer, BdaAccessMask(false), 4u);
+    if (anchor.alwaysServed) state.stableLoads.push_back(loaded);
+    return loaded;
+}
+
+std::uint32_t ExtractU32(SpirvEmitterState& state, std::uint32_t vector, std::uint32_t component) {
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, vector, component);
+    return value;
+}
+
+std::uint32_t SelectU32Vector(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t vector, std::uint32_t count) {
+    const auto type = TypeU32Vector(state, count);
+    const auto zero = ConstantU32(state, 0u);
+    const std::array<std::uint32_t, 4> zeros{zero, zero, zero, zero};
+    const auto none = state.module.Constant(spv::OpConstantComposite, type, std::span<const std::uint32_t>(zeros.data(), count));
+    if (state.spirvVersion >= 0x00010400u) return Select(state, type, condition, vector, none);
+    std::vector<std::uint32_t> words{spv::OpCompositeConstruct, TypeBoolVector(state, count), state.module.AllocateId()};
+    words.insert(words.end(), count, condition);
+    state.module.AddFunction(words);
+    return Select(state, type, words[2], vector, none);
+}
+
 std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t inside, std::uint32_t translated, std::uint32_t first, std::uint32_t last, std::uint32_t used, std::array<std::uint32_t, 4> values, bool aligned = false) {
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto address = Select(state, u64, inside, translated, anchor.device);
     const auto base = Binary(state, spv::OpBitwiseAnd, u64, address, BdaConstant(state, ~std::uint64_t{3u}));
+    if (aligned && state.vectorLoads && last > first) {
+        const auto count = last - first + 1u;
+        const auto kept = SelectU32Vector(state, inside, LoadBdaVector(state, anchor, base, count), count);
+        for (std::uint32_t dword = first; dword <= last; ++dword) {
+            if ((used & (1u << dword)) != 0u) values[dword] = ExtractU32(state, kept, dword - first);
+        }
+        return values;
+    }
     if (aligned) {
         for (std::uint32_t dword = first; dword <= last; ++dword) {
             if ((used & (1u << dword)) == 0u) continue;
@@ -667,6 +706,10 @@ std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const
     const auto back = Binary(state, spv::OpISub, u32, ConstantU32(state, 31u), shift);
     const auto span = last - first + 1u;
     std::array<std::uint32_t, 5> words{};
+    if (state.vectorLoads && span > 1u) {
+        const auto loaded = LoadBdaVector(state, anchor, base, span);
+        for (std::uint32_t index = 0; index < span; ++index) words[index] = ExtractU32(state, loaded, index);
+    }
     const auto word = [&](std::uint32_t index) {
         if (words[index] != 0u) return words[index];
         auto element = index == 0u ? base : Binary(state, spv::OpIAdd, u64, base, BdaConstant(state, index * 4u));
@@ -691,6 +734,15 @@ std::array<std::uint32_t, 4> EmitStraightBdaRead(SpirvEmitterState& state, const
     return values;
 }
 
+}
+
+std::uint32_t KnownBdaRangeHolds(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::uint32_t bytes, std::uint32_t& translated) {
+    return BdaAnchorHolds(state, anchor, low, 0, bytes, translated);
+}
+
+std::uint32_t LoadKnownBdaVector(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t translated, std::uint32_t count) {
+    const auto base = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), translated, BdaConstant(state, ~std::uint64_t{3u}));
+    return LoadBdaVector(state, anchor, base, count);
 }
 
 bool KnownBdaBuffer(const SpirvEmitterState& state, const MemoryInfo& memory) {

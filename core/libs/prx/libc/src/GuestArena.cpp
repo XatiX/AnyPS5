@@ -4,7 +4,9 @@
 #include "prx/libc/include/HostRegionIndex.hpp"
 #include "prx/libc/include/WindowsMappings.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -43,6 +45,20 @@ namespace {
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteHook{nullptr};
+std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteFastHook{nullptr};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::Count)> hostWriteCounts{};
+
+bool fastHostWrites() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_FAST_HOST_WRITES");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+void countHostWrite(HostWriteCount kind, std::uint64_t value = 1) {
+    hostWriteCounts[static_cast<std::size_t>(kind)].fetch_add(value, std::memory_order_relaxed);
+}
 std::atomic<std::uint8_t* (*)(std::uintptr_t, std::size_t)> viewResolver{nullptr};
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
@@ -759,6 +775,92 @@ bool OwnedByGuest(std::uintptr_t address, std::size_t bytes) {
     return arena.Contains(reinterpret_cast<const void*>(address), bytes) && !arena.OverlapsHostRegion(address, bytes);
 }
 
+bool ownStack(std::uintptr_t address, std::size_t bytes) {
+    const auto* block = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto low = reinterpret_cast<std::uintptr_t>(block->StackLimit);
+    const auto high = reinterpret_cast<std::uintptr_t>(block->StackBase);
+    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    return frame >= low && frame < high && address >= frame && address < high && bytes <= high - address;
+}
+
+struct StackWrites {
+    std::array<std::pair<std::uintptr_t, std::uintptr_t>, 8> open{};
+    std::size_t count = 0;
+};
+
+thread_local StackWrites stackWrites;
+thread_local std::uint32_t hostWriteTick = 0;
+
+std::uint64_t hostWriteClock() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool beginFastHostWrite(void* pointer, std::size_t bytes) {
+    const bool sampled = (++hostWriteTick & 7u) == 0u;
+    const auto started = sampled ? hostWriteClock() : 0u;
+    const auto finish = [&](HostWriteCount kind, bool open) {
+        countHostWrite(kind);
+        if (sampled) {
+            countHostWrite(HostWriteCount::SampledBegins);
+            countHostWrite(HostWriteCount::BeginNanoseconds, hostWriteClock() - started);
+        }
+        return open;
+    };
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    countHostWrite(HostWriteCount::Calls);
+    if (ownStack(address, bytes)) {
+        auto& stack = stackWrites;
+        if (stack.count < stack.open.size()) {
+            if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(address, bytes);
+            stack.open[stack.count++] = {address, address + bytes};
+            return finish(HostWriteCount::Stack, true);
+        }
+        countHostWrite(HostWriteCount::SlowStackDepth);
+    }
+    bool fast = true;
+    if (const auto prepare = gpuHostWriteHook.load(std::memory_order_acquire); prepare != nullptr) {
+        const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
+        if (quick == nullptr || !quick(address, bytes)) {
+            fast = false;
+            countHostWrite(HostWriteCount::SlowCore);
+            prepare(address, bytes);
+        }
+    }
+    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(address, bytes);
+    GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+    auto& mappings = WindowsMappings::Get();
+    if (mappings.TryBeginPlainHostWrite(address, bytes)) return finish(fast ? HostWriteCount::Plain : HostWriteCount::Slow, true);
+    countHostWrite(HostWriteCount::SlowMappings);
+    if (mappings.BeginHostWrite(address, bytes)) return finish(HostWriteCount::Slow, true);
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    return finish(HostWriteCount::Slow, false);
+}
+
+bool endFastHostWrite(void* pointer, std::size_t bytes) {
+    const bool sampled = (++hostWriteTick & 7u) == 0u;
+    const auto started = sampled ? hostWriteClock() : 0u;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto end = address + bytes;
+    bool ended = false;
+    auto& stack = stackWrites;
+    for (auto index = stack.count; index > 0; --index) {
+        if (stack.open[index - 1] != std::pair{address, end}) continue;
+        stack.open[index - 1] = stack.open[stack.count - 1];
+        --stack.count;
+        ended = true;
+        break;
+    }
+    if (!ended && WindowsMappings::Get().EndPlainHostWrite(address, bytes)) {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        ended = true;
+    }
+    if (ended && sampled) {
+        countHostWrite(HostWriteCount::SampledEnds);
+        countHostWrite(HostWriteCount::EndNanoseconds, hostWriteClock() - started);
+    }
+    return ended;
+}
+
 }
 
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
@@ -773,7 +875,7 @@ bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expe
 }
 
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
-    return OwnedByGuest(destination, bytes) && GuardedStore(destination, source, bytes) == 0;
+    return (OwnedByGuest(destination, bytes) || (fastHostWrites() && ownStack(destination, bytes))) && GuardedStore(destination, source, bytes) == 0;
 }
 
 bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
@@ -1221,7 +1323,22 @@ void GuestArenaSetGpuHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t addr
     gpuHostWriteHook.store(hook, std::memory_order_release);
 }
 
+void GuestArenaSetGpuHostWriteFastHook_nid_no_patch(bool (*hook)(std::uintptr_t address, std::size_t bytes)) {
+    gpuHostWriteFastHook.store(hook, std::memory_order_release);
+}
+
+bool GuestArenaFastHostWrites_nid_no_patch() {
+    return fastHostWrites();
+}
+
+void GuestArenaHostWriteCounts_nid_no_patch(std::uint64_t* values, std::size_t count) {
+    for (std::size_t index = 0; index < count && index < hostWriteCounts.size(); ++index) values[index] = hostWriteCounts[index].load(std::memory_order_relaxed);
+}
+
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes != 0 && pointer != nullptr && bytes <= UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(pointer) && fastHostWrites()) return beginFastHostWrite(pointer, bytes);
+#endif
     if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #ifdef __APPLE__
@@ -1266,6 +1383,7 @@ void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
 
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
+    if (bytes != 0 && fastHostWrites() && endFastHostWrite(pointer, bytes)) return;
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #endif
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);

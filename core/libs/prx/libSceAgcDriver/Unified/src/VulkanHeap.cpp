@@ -31,7 +31,7 @@ bool VulkanHeapDevice::Supported(const Graphics::Context& context) {
     return context.descriptorIndexing && context.runtimeDescriptorArray && context.partiallyBound && context.sampledImageUpdateAfterBind;
 }
 
-VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context) : context(context) {
+VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context, std::uint64_t imageTableHeader, std::uint64_t imageTableHeaderBytes) : context(context) {
     if (!Supported(context)) throw std::runtime_error("descriptor heap: the device lacks update-after-bind descriptor indexing");
     const auto& limits = context.descriptorIndexingLimits;
     sampledSlots = limited(SampledSlots, limits.maxDescriptorSetUpdateAfterBindSampledImages, SampledKinds);
@@ -45,7 +45,11 @@ VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context) : context(c
         if (count != 0u) bindings.push_back({Abi::DirectHeapBindingBase + kind, typeOf(kind), count, stages, nullptr});
     }
     bindings.push_back({Abi::DirectHeapBindingBase + SamplerKind, VK_DESCRIPTOR_TYPE_SAMPLER, samplerSlots, stages, nullptr});
-    const std::vector<VkDescriptorBindingFlags> flags(bindings.size(), bindingFlags);
+    std::vector<VkDescriptorBindingFlags> flags(bindings.size(), bindingFlags);
+    if (imageTableHeader != 0u) {
+        bindings.push_back({Abi::DirectHeapImageTableBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, stages, nullptr});
+        flags.push_back(0u);
+    }
     VkDescriptorSetLayoutBindingFlagsCreateInfo flagInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     flagInfo.bindingCount = static_cast<std::uint32_t>(flags.size());
     flagInfo.pBindingFlags = flags.data();
@@ -55,6 +59,7 @@ VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context) : context(c
     layoutInfo.pBindings = bindings.data();
     std::vector<VkDescriptorPoolSize> sizes{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sampledSlots * SampledKinds}, {VK_DESCRIPTOR_TYPE_SAMPLER, samplerSlots}};
     if (storageSlots != 0u) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, storageSlots * StorageKinds});
+    if (imageTableHeader != 0u) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u});
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.maxSets = 1u;
@@ -71,6 +76,16 @@ VulkanHeapDevice::VulkanHeapDevice(const Graphics::Context& context) : context(c
     } catch (...) {
         release();
         throw;
+    }
+    if (imageTableHeader != 0u) {
+        const VkDescriptorBufferInfo info{reinterpret_cast<VkBuffer>(imageTableHeader), 0u, imageTableHeaderBytes};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = Abi::DirectHeapImageTableBinding;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &info;
+        context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, 1u, &write, 0u, nullptr);
     }
     if (context.nullDescriptors || context.placeholderImages == nullptr) return;
     for (auto kind = FirstImageKind; kind <= LastStorageKind; ++kind) {

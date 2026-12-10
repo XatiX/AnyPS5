@@ -193,6 +193,7 @@ public:
     [[nodiscard]] std::shared_ptr<DepthRecord> LayerAt(std::uint64_t address, std::uint32_t layer);
     [[nodiscard]] std::vector<PendingGather> Gathers(std::uint64_t drawingDepth);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
+    std::uint64_t ExtentSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> OverlappingAspectsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;

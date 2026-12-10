@@ -171,6 +171,7 @@ private:
     mutable std::array<std::atomic<std::uint64_t>, 65536> mappedChunkCache{};
     mutable std::atomic<std::uint64_t> mappedCacheUnbinds{0};
     mutable std::atomic<std::uint64_t> mappedCacheDetaches{0};
+    mutable std::atomic<std::uint64_t> windowDevice{0};
 };
 
 }

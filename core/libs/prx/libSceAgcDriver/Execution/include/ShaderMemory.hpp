@@ -32,6 +32,21 @@ namespace AgcDriver {
 // raw, without the hook. Debug aid: APS5_NO_WORDWISE_CAPTURE=1 fetches every page whole.
 class ShaderMemory {
 public:
+    struct ThreadCosts {
+        std::uint64_t slowReads = 0;
+        std::uint64_t slowNanoseconds = 0;
+        std::uint64_t prepareNanoseconds = 0;
+        std::uint64_t pages = 0;
+        std::uint64_t spanNanoseconds = 0;
+        std::uint64_t guardNanoseconds = 0;
+        std::uint64_t flushNanoseconds = 0;
+        std::uint64_t mirrorNanoseconds = 0;
+    };
+    static ThreadCosts& ThreadCostsOf() {
+        thread_local ThreadCosts costs;
+        return costs;
+    }
+    static bool TimesThreadCosts();
     // The driver's answer for a range: nothing recorded writes it; recorded work writes it and the
     // read must go through the flush hook; recorded work writes it but leaves it unchanged, so the
     // bytes are read raw; VerifyRaw reads raw and through the hook, counting a difference;

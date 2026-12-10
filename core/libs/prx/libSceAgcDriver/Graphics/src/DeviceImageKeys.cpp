@@ -53,6 +53,18 @@ std::optional<DeviceImageValue> DeviceImageKeys::Find(const Key& key) const {
     return std::nullopt;
 }
 
+std::optional<std::uint32_t> DeviceImageKeys::BucketOf(const Key& key) const {
+    const auto mask = Buckets() - 1u;
+    const auto home = Abi::Hash(key) & mask;
+    for (std::uint32_t step = 0; step < Abi::ProbeSteps; ++step) {
+        const auto bucket = (home + step) & mask;
+        const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
+        if (at[Abi::StateWord] != Abi::LiveState) return std::nullopt;
+        if (std::equal(key.begin(), key.end(), at)) return bucket;
+    }
+    return std::nullopt;
+}
+
 std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& keep) {
     std::vector<std::uint32_t> kept(words.size(), 0u);
     std::uint32_t dropped = 0;
@@ -78,6 +90,7 @@ std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& kee
     if (dropped == 0u) return 0u;
     words = std::move(kept);
     entries = live;
+    ++layout;
     rebuilt = true;
     changed.clear();
     return dropped;
@@ -102,6 +115,7 @@ bool DeviceImageKeys::grow() {
         }
         if (!complete) continue;
         words = std::move(moved);
+        ++layout;
         rebuilt = true;
         changed.clear();
         return true;
@@ -140,6 +154,7 @@ DeviceImageKeys::Insertion DeviceImageKeys::Insert(const Key& key, const DeviceI
 void DeviceImageKeys::Clear() {
     std::fill(words.begin(), words.end(), 0u);
     entries = 0;
+    ++layout;
     rebuilt = true;
     changed.clear();
 }

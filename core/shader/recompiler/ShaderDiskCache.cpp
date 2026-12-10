@@ -870,6 +870,8 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(known.source);
         out.Value(known.pointerBytes);
         out.Value(known.written);
+        out.Value(known.writeBegin);
+        out.Value(known.writeEnd);
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -996,6 +998,8 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(known.source);
         in.Value(known.pointerBytes);
         in.Value(known.written);
+        in.Value(known.writeBegin);
+        in.Value(known.writeEnd);
     });
     reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);

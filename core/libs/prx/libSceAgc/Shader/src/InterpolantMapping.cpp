@@ -9,6 +9,7 @@
 #include "SceShaders.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Unified/include/InterpolantCache.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderUtils.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 
@@ -65,6 +66,7 @@ std::uint32_t ApplyInterpolantDefaultValue0100(std::uint32_t value, std::uint32_
 }
 
 int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader* gs, const Shader* ps, CreateInterpolantValueFn createValue, bool fillIdentityTail) {
+    if (const auto cached = AgcDriver::Unified::InterpolantCache::Map(regs, gs, ps, createValue, fillIdentityTail)) return *cached;
     if (regs == nullptr) {
         throw std::runtime_error(std::string(fn) + ": regs is null");
     }

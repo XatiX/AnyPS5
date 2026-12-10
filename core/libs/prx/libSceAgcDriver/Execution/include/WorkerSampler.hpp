@@ -9,6 +9,7 @@ void StartWorkerSampler(std::uint32_t queue = 0);
 void StartCommitterSampler();
 void StartLaneSampler(std::uint32_t queue);
 void StartLoopSampler(std::uint32_t queue);
+void StartBuilderSampler();
 void StartHostCopySampler();
 void StartThreadsSampler();
 void StopWorkerSampler();

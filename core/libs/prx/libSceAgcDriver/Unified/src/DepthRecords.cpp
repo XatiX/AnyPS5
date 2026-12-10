@@ -447,6 +447,15 @@ bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
     return !orders.empty();
 }
 
+std::uint64_t DepthRecords::ExtentSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const {
+    std::lock_guard lock(mutex);
+    indexExtents();
+    out.clear();
+    out.reserve(extents.size());
+    for (const auto& extent : extents) out.emplace_back(extent.begin, extent.end);
+    return generation.load(std::memory_order_acquire);
+}
+
 HtileState ReadHtile(std::uint64_t address, std::uint64_t bytes, bool depthOnly, bool stencil, float clearDepth) {
     if (address == 0u || bytes < 4u) return HtileState::Unknown;
     for (auto page = address & ~(PageBytes - 1u); page < address + bytes;) {

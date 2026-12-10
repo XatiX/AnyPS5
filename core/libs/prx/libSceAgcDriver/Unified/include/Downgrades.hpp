@@ -40,6 +40,13 @@ enum class Kind : std::uint32_t {
     MetadataClearRefused,
     HtileClearRefused,
     ExistingPacket,
+    StreamDemoted,
+    ReadListMismatch,
+    ReplayMismatch,
+    RecordReplayMismatch,
+    GpuImageRefused,
+    GpuImageUnbound,
+    GpuImageTableFull,
     Count,
 };
 
@@ -94,6 +101,9 @@ private:
 [[nodiscard]] bool Excluded(std::uint64_t codeAddress);
 void NoteWork(std::uint64_t codeAddress, Work work, std::uint64_t groups = 0);
 void NoteGroups(std::uint64_t codeAddress, std::uint64_t groups);
+enum class Cost : std::uint32_t { Resolve, Record };
+[[nodiscard]] std::uint64_t CostStart();
+void NoteCost(std::uint64_t codeAddress, Cost cost, std::uint64_t started, const std::uint64_t* parts = nullptr, std::size_t partCount = 0);
 void NoteDrawWork(std::uint64_t firstCode, std::uint64_t lastCode, std::uint64_t elements, bool indirect);
 void NoteFrame();
 void NoteCompile(std::uint64_t codeAddress, std::uint64_t nanoseconds);

@@ -1447,13 +1447,15 @@ private:
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
         const ColumnKey key{records.base, records.size, records.records, records.keys, column.stride, column.addend, column.offset, column.dwordCount, column.maxKey, column.foldedAddend, column.foldedCarry, column.address, column.sampler};
         if (memoized && Reuse(key, column, records, false)) return;
+        std::shared_ptr<const ColumnMemo> stamped;
         if (memoized && !column.address && records.size != 0u && runtime.stampWrites != nullptr) {
             const auto span = std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u);
             stamp = runtime.stampWrites(runtime.userContext, records.base, span);
         } else if (memoized && column.address && runtime.stampWrites != nullptr) {
             if (sharedColumnMemoEnabled()) {
-                if (const auto found = sharedColumnMemos().find(key); found != nullptr && found->read->low < found->read->high) {
+                if (auto found = sharedColumnMemos().find(key); found != nullptr && found->read->low < found->read->high) {
                     stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
+                    stamped = std::move(found);
                 }
             } else {
                 const auto& memos = ColumnMemos();
@@ -1461,7 +1463,7 @@ private:
                 if (found != memos.end() && found->read->low < found->read->high) stamp = runtime.stampWrites(runtime.userContext, found->read->low, found->read->high - found->read->low);
             }
         }
-        if (memoized && Reuse(key, column, records, true)) return;
+        if (memoized && Reuse(key, column, records, true, stamped)) return;
         unread();
         constexpr auto Unread = std::numeric_limits<std::uint32_t>::max();
         std::vector<std::uint32_t> whole(records.keys, Unread);
@@ -1648,9 +1650,9 @@ private:
         if (column.address && memo.low < memo.high) tables.ranges.emplace_back(memo.low, memo.high - memo.low);
     }
 
-    bool Reuse(const ColumnKey& key, const TableColumn& column, ColumnRecords& records, bool compare) {
+    bool Reuse(const ColumnKey& key, const TableColumn& column, ColumnRecords& records, bool compare, const std::shared_ptr<const ColumnMemo>& stamped = nullptr) {
         if (sharedColumnMemoEnabled()) {
-            const auto found = sharedColumnMemos().find(key);
+            const auto found = stamped != nullptr ? stamped : sharedColumnMemos().find(key);
             if (found == nullptr) return false;
             auto& counters = tableCounters();
             auto& totals = tableReuseTotals();
@@ -3141,6 +3143,26 @@ bool ResourceMaterializer::UsesBindlessImages(const ShaderInfo& info, IrShaderSt
     return false;
 }
 
+bool ResourceMaterializer::BindlessServesTables(const ShaderInfo& info, IrShaderStage stage) {
+    bool tables = false;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (info.images[resource].table == NoTable) continue;
+        if (!BindlessImage(info, stage, resource)) return false;
+        tables = true;
+    }
+    for (std::uint32_t sampler = 0; sampler < info.samplers.size(); ++sampler) {
+        if (info.samplers[sampler].table == NoTable) continue;
+        bool paired = false;
+        for (const auto& pair : info.sampledPairs) {
+            if (pair.sampler != sampler) continue;
+            if (!BindlessImage(info, stage, pair.image)) return false;
+            paired = true;
+        }
+        if (!paired) return false;
+    }
+    return tables;
+}
+
 bool ResourceMaterializer::RequiresPointSampler(const ImageResource& mode) {
     return requiresPointSampler(mode);
 }
@@ -4027,7 +4049,8 @@ void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtR
             try {
                 materializeSnapshot(plan, runtime, walker, nextSnapshot, activeSources);
                 const auto afterSnapshot = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
-                TableSnapshotter(plan, runtime, walker, activeSources, nextSnapshot.tables).Run();
+                if (!runtime.gpuImageTables || !BindlessServesTables(plan.info, plan.stage)) TableSnapshotter(plan, runtime, walker, activeSources, nextSnapshot.tables).Run();
+                else nextSnapshot.tables = ImageTableSnapshot{};
                 const auto afterTables = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
                 const auto afterImageGeneration = runtime.imageViewGeneration != nullptr ? runtime.imageViewGeneration(runtime.userContext) : 0u;
                 for (const auto& table : nextSnapshot.tables.tables) {

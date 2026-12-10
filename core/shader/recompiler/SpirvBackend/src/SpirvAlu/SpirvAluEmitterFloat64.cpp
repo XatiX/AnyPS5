@@ -1316,31 +1316,41 @@ std::uint32_t InterpolateFast(SpirvEmitterState& state, std::uint32_t delta, std
     const auto zeroBase = zero(base);
     fast = all(fast, any(zeroBase, within(exponent(base), 24u, 251u)));
     fast = all(fast, any(any(zeroDelta, zeroCoordinate), within(Binary(state, spv::OpIAdd, u32, exponentDelta, exponentCoordinate), 174u, 377u)));
-    const auto split = [&](std::uint32_t value) {
-        const auto spread = ExactF32(state, spv::OpFMul, value, ConstantF32(state, 0x45800800u));
-        const auto high = ExactF32(state, spv::OpFSub, spread, ExactF32(state, spv::OpFSub, spread, value));
-        return std::array{high, ExactF32(state, spv::OpFSub, value, high)};
-    };
-    const auto splitDelta = split(delta);
-    const auto splitCoordinate = split(coordinate);
-    const auto product = ExactF32(state, spv::OpFMul, delta, coordinate);
-    auto productError = ExactF32(state, spv::OpFSub, ExactF32(state, spv::OpFMul, splitDelta[0], splitCoordinate[0]), product);
-    productError = ExactF32(state, spv::OpFAdd, productError, ExactF32(state, spv::OpFMul, splitDelta[0], splitCoordinate[1]));
-    productError = ExactF32(state, spv::OpFAdd, productError, ExactF32(state, spv::OpFMul, splitDelta[1], splitCoordinate[0]));
-    productError = ExactF32(state, spv::OpFAdd, productError, ExactF32(state, spv::OpFMul, splitDelta[1], splitCoordinate[1]));
-    const auto upper = TwoSumF32(state, base, product);
-    const auto lower = TwoSumF32(state, upper[1], productError);
-    const auto nearestBits = bits(lower[0]);
-    const auto errorBits = bits(lower[1]);
-    const auto inexact = test(spv::OpINotEqual, op(spv::OpBitwiseAnd, errorBits, 0x7fffffffu), 0u);
-    const auto even = test(spv::OpIEqual, op(spv::OpBitwiseAnd, nearestBits, 1u), 0u);
-    const auto sameSign = test(spv::OpIEqual, op(spv::OpBitwiseAnd, Binary(state, spv::OpBitwiseXor, u32, nearestBits, errorBits), 0x80000000u), 0u);
-    const auto odd = Binary(state, spv::OpIAdd, u32, nearestBits, Select(state, u32, sameSign, ConstantU32(state, 1u), ConstantU32(state, 0xffffffffu)));
-    const auto roundedToOdd = Unary(state, spv::OpBitcast, f32, Select(state, u32, all(inexact, even), odd, nearestBits));
-    const auto total = TwoSumF32(state, upper[0], roundedToOdd);
+    std::uint32_t roundedBits = 0u;
+    std::uint32_t exact = 0u;
+    if (state.fusedFma) {
+        const auto fused = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32, fused, GlslStd450(state), GLSLstd450Fma, delta, coordinate, base});
+        roundedBits = bits(fused);
+        exact = ConstantBool(state, false);
+    } else {
+        const auto split = [&](std::uint32_t value) {
+            const auto spread = ExactF32(state, spv::OpFMul, value, ConstantF32(state, 0x45800800u));
+            const auto high = ExactF32(state, spv::OpFSub, spread, ExactF32(state, spv::OpFSub, spread, value));
+            return std::array{high, ExactF32(state, spv::OpFSub, value, high)};
+        };
+        const auto splitDelta = split(delta);
+        const auto splitCoordinate = split(coordinate);
+        const auto product = ExactF32(state, spv::OpFMul, delta, coordinate);
+        auto productError = ExactF32(state, spv::OpFSub, ExactF32(state, spv::OpFMul, splitDelta[0], splitCoordinate[0]), product);
+        productError = ExactF32(state, spv::OpFAdd, productError, ExactF32(state, spv::OpFMul, splitDelta[0], splitCoordinate[1]));
+        productError = ExactF32(state, spv::OpFAdd, productError, ExactF32(state, spv::OpFMul, splitDelta[1], splitCoordinate[0]));
+        productError = ExactF32(state, spv::OpFAdd, productError, ExactF32(state, spv::OpFMul, splitDelta[1], splitCoordinate[1]));
+        const auto upper = TwoSumF32(state, base, product);
+        const auto lower = TwoSumF32(state, upper[1], productError);
+        const auto nearestBits = bits(lower[0]);
+        const auto errorBits = bits(lower[1]);
+        const auto inexact = test(spv::OpINotEqual, op(spv::OpBitwiseAnd, errorBits, 0x7fffffffu), 0u);
+        const auto even = test(spv::OpIEqual, op(spv::OpBitwiseAnd, nearestBits, 1u), 0u);
+        const auto sameSign = test(spv::OpIEqual, op(spv::OpBitwiseAnd, Binary(state, spv::OpBitwiseXor, u32, nearestBits, errorBits), 0x80000000u), 0u);
+        const auto odd = Binary(state, spv::OpIAdd, u32, nearestBits, Select(state, u32, sameSign, ConstantU32(state, 1u), ConstantU32(state, 0xffffffffu)));
+        const auto roundedToOdd = Unary(state, spv::OpBitcast, f32, Select(state, u32, all(inexact, even), odd, nearestBits));
+        const auto total = TwoSumF32(state, upper[0], roundedToOdd);
+        roundedBits = bits(total[0]);
+        exact = all(Unary(state, spv::OpLogicalNot, boolean, inexact), test(spv::OpIEqual, op(spv::OpBitwiseAnd, bits(total[1]), 0x7fffffffu), 0u));
+    }
     const auto signs = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpBitwiseXor, u32, bits(delta), bits(coordinate)), bits(base));
     const auto zeroSign = Select(state, u32, all(any(zeroDelta, zeroCoordinate), zeroBase), op(spv::OpBitwiseAnd, signs, 0x80000000u), ConstantU32(state, 0u));
-    const auto roundedBits = bits(total[0]);
     const auto resultBits = Select(state, u32, test(spv::OpIEqual, op(spv::OpBitwiseAnd, roundedBits, 0x7fffffffu), 0u), zeroSign, roundedBits);
     if (!halfResult) return Unary(state, spv::OpBitcast, f32, resultBits);
     const auto magnitude = op(spv::OpBitwiseAnd, resultBits, 0x7fffffffu);
@@ -1351,7 +1361,6 @@ std::uint32_t InterpolateFast(SpirvEmitterState& state, std::uint32_t delta, std
     const auto normalMidpoint = test(spv::OpIEqual, op(spv::OpBitwiseAnd, resultBits, 0x1fffu), 0x1000u);
     const auto subnormalMidpoint = test(spv::OpIEqual, op(spv::OpBitwiseAnd, rest, 0x7fffffffu), 0x33000000u);
     const auto midpoint = Select(state, boolean, subnormal, subnormalMidpoint, normalMidpoint);
-    const auto exact = all(Unary(state, spv::OpLogicalNot, boolean, inexact), test(spv::OpIEqual, op(spv::OpBitwiseAnd, bits(total[1]), 0x7fffffffu), 0u));
     fast = all(fast, all(test(spv::OpULessThan, magnitude, 0x477ff000u), any(Unary(state, spv::OpLogicalNot, boolean, midpoint), exact)));
     const auto increment = Binary(state, spv::OpIAdd, u32, op(spv::OpBitwiseAnd, op(spv::OpShiftRightLogical, resultBits, 13u), 1u), ConstantU32(state, 0x0fffu));
     const auto normal = op(spv::OpBitwiseAnd, Binary(state, spv::OpIAdd, u32, resultBits, increment), 0xffffe000u);

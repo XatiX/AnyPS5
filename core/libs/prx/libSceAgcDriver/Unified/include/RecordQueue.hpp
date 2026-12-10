@@ -56,6 +56,8 @@ public:
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
     [[nodiscard]] std::optional<Item> TryPop();
     void ForEachLeading(const std::function<bool(const Item&)>& visitor) const;
+    bool TryForEachLeading(const std::function<bool(const Item&)>& visitor) const;
+    std::size_t CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const;
     void Close();
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::optional<std::uint64_t> FrontSubmission() const;

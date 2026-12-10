@@ -30,6 +30,8 @@ struct SpirvTargetOptions {
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
+    bool fusedFma = false;
+    bool vectorLoads = false;
     bool windowSelects = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;

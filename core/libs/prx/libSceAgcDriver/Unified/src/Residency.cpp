@@ -464,6 +464,7 @@ void Residency::TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, s
 }
 
 std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t size) {
+    static const bool countsUnbinds = std::getenv("APS5_RECODE_UNBOUND_REMOVALS_UNBIND") != nullptr;
     std::lock_guard lock(mutex);
     const auto end = size > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + size;
     std::size_t removed = 0;
@@ -473,7 +474,7 @@ std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t 
             continue;
         }
         ++removals;
-        unbinds.fetch_add(1, std::memory_order_acq_rel);
+        if (countsUnbinds) unbinds.fetch_add(1, std::memory_order_acq_rel);
         it = ranges.erase(it);
         ++removed;
     }

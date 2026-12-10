@@ -42,6 +42,7 @@ struct Totals {
     std::atomic<std::uint64_t> ownedServes{0};
     std::atomic<std::uint64_t> ownedWalks{0};
     std::atomic<std::uint64_t> ownedKept{0};
+    std::atomic<std::uint64_t> ownedRequeryMisses{0};
     std::atomic<std::uint64_t> ownedWalkNanoseconds{0};
     std::atomic<std::uint64_t> ownedRecords{0};
     std::atomic<std::uint64_t> ownedRecordNanoseconds{0};

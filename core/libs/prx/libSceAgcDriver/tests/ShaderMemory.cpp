@@ -34,6 +34,7 @@
 #include "CacheKey.hpp"
 #include "CompiledVariant.hpp"
 #include "BdaAbi.hpp"
+#include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #if defined(ANYPS5_UNIFIED)
@@ -4086,6 +4087,82 @@ void verifyImageTableKeys() {
     std::cout << "image table heap mode: " << heapTables << " table image arrays in set " << RuntimeAbi::DirectHeapSet << "; the map stays a per-draw binding\n";
 }
 
+struct VectorLoadCounts {
+    std::uint32_t vectorLoads = 0;
+    std::uint32_t scalarLoads = 0;
+    std::uint32_t selects = 0;
+    std::uint32_t conversions = 0;
+};
+
+VectorLoadCounts CountVectorLoads(std::span<const std::uint32_t> words) {
+    std::set<std::uint32_t> vectors;
+    std::set<std::uint32_t> pointers;
+    VectorLoadCounts counts;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        require(count != 0u && count <= words.size() - cursor, "vector loads: truncated SPIR-V instruction");
+        const auto op = words[cursor] & 0xffffu;
+        if (op == spv::OpTypeVector && count == 4u) vectors.insert(words[cursor + 1]);
+        if (op == spv::OpConvertUToPtr && count == 4u) pointers.insert(words[cursor + 2]);
+        if (op == spv::OpLoad && count >= 4u && pointers.contains(words[cursor + 3])) ++(vectors.contains(words[cursor + 1]) ? counts.vectorLoads : counts.scalarLoads);
+        if (op == spv::OpSelect) ++counts.selects;
+        if (op == spv::OpUConvert) ++counts.conversions;
+        cursor += count;
+    }
+    return counts;
+}
+
+void verifyVectorLoads() {
+    using namespace ShaderRecompiler;
+    alignas(4096) static TableGuest guest;
+    guest.materials = {{{1u, 2u, 3u, 4u}, {5u, 6u, 7u, 8u}, {9u, 10u, 11u, 12u}}};
+    FillTableSrt(guest, guest.heap.data(), 32u, 3u);
+    guest.srt[16] = 20u;
+    const auto userData = TableUserData(guest);
+    const std::vector<std::uint32_t> scalarCode{
+        0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0xf4000500u, 0xfa000040u, 0xbf8cc07fu,
+        0xf4280406u, 0xfa000000u, 0xf4240586u, 0x28000000u, 0xbf8cc07fu,
+        0x7e000210u, 0x7e020211u, 0x7e040212u, 0x7e060213u, 0x4a000016u, 0x4a020217u,
+        0xe0780000u, 0x80070000u, 0xbf810000u,
+    };
+    const std::vector<std::uint32_t> vectorCode{
+        0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0xbf8cc07fu,
+        0x34080082u, 0xe0381000u, 0x80030404u, 0xbf8c3f70u,
+        0xe0780000u, 0x80070400u, 0xbf810000u,
+    };
+    for (const auto* code : {&scalarCode, &vectorCode}) {
+        const bool scalar = code == &scalarCode;
+        const auto request = [&](bool vectorLoads) {
+            auto built = TableRequest(*code, userData);
+            built.target.directResources = true;
+            built.target.bdaAbiVersion = BdaAbi::MirrorVersion;
+            built.target.vectorLoads = vectorLoads;
+            return built;
+        };
+        const auto compile = [&](bool vectorLoads) { return CompileTable(request(vectorLoads)); };
+        const auto plain = compile(false);
+        const auto vector = compile(true);
+        require(!plain.capture->snapshot.knownBuffers.empty() && !vector.capture->snapshot.knownBuffers.empty(), "vector loads: the material V# was not captured as a known buffer");
+        require(plain.key != vector.key, "vector loads: the switch does not reach the shader disk cache key");
+        std::vector<std::uint64_t> plainKey;
+        std::vector<std::uint64_t> vectorKey;
+        RecompileCacheKey::Build(request(false), plainKey);
+        RecompileCacheKey::Build(request(true), vectorKey);
+        require(plainKey != vectorKey, "vector loads: the switch does not reach the recompile cache key");
+        const auto before = CountVectorLoads(plain.result->spirv);
+        const auto after = CountVectorLoads(vector.result->spirv);
+        require(before.vectorLoads == 0u, "vector loads: the default compile emitted a vector load");
+        require(after.vectorLoads >= (scalar ? 2u : 1u), "vector loads: the known buffer's adjacent dwords were not read with one vector load");
+        require(after.scalarLoads < before.scalarLoads, "vector loads: the vector compile kept every per-dword load");
+        if (scalar) require(after.selects < before.selects && after.conversions < before.conversions, "vector loads: the grouped scalar buffer loads still decode the V# per dword");
+        require(compile(true).result->spirv == vector.result->spirv, "vector loads: the vector compile is not deterministic");
+        std::cout << "vector loads (" << (scalar ? "s_buffer_load" : "buffer_load") << "): vector loads " << before.vectorLoads << " -> " << after.vectorLoads << ", dword loads " << before.scalarLoads << " -> " << after.scalarLoads << ", selects " << before.selects << " -> " << after.selects << ", UConvert " << before.conversions << " -> " << after.conversions << '\n';
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+        static_cast<void>(ValidateAndOptimizeSpirv(vector.result->spirv, 0x00401000u, 0x00010300u));
+#endif
+    }
+}
+
 struct CountingMemory {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
@@ -7485,6 +7562,128 @@ void verifySplitWaterfallImageTable() {
         other.shader.codeAddress = 0x3b000u + addend * 0x100u;
         expectFailure([&] { static_cast<void>(GetResourcePlan(other)); }, "GetImageResource dword 0 is not a valid runtime value", "split waterfall image table: a second half outside the record was accepted");
     }
+}
+
+std::vector<std::uint32_t> HeapSetBindings(const ShaderRecompiler::SharedSpirv& code) {
+    std::vector<std::uint32_t> inSet;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> bindings;
+    for (std::size_t word = 5; word < code.size();) {
+        const auto count = code[word] >> 16u;
+        if ((code[word] & 0xffffu) == spv::OpDecorate && count == 4u) {
+            if (code[word + 2] == spv::DecorationDescriptorSet && code[word + 3] == ShaderRecompiler::RuntimeAbi::DirectHeapSet) inSet.push_back(code[word + 1]);
+            if (code[word + 2] == spv::DecorationBinding) bindings.emplace_back(code[word + 1], code[word + 3]);
+        }
+        word += count == 0u ? 1u : count;
+    }
+    std::vector<std::uint32_t> out;
+    for (const auto& [id, binding] : bindings)
+        if (std::ranges::find(inSet, id) != inSet.end()) out.push_back(binding);
+    std::ranges::sort(out);
+    return out;
+}
+
+struct TableHeaderUse {
+    std::set<std::uint32_t> words;
+    std::uint32_t stores = 0;
+};
+
+TableHeaderUse TableHeaderWords(const ShaderRecompiler::SharedSpirv& code) {
+    std::set<std::uint32_t> inSet;
+    std::set<std::uint32_t> header;
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::set<std::uint32_t> physicalTypes;
+    std::set<std::uint32_t> physical;
+    for (std::size_t word = 5; word < code.size();) {
+        const auto count = code[word] >> 16u;
+        const auto op = code[word] & 0xffffu;
+        if (op == spv::OpDecorate && count == 4u && code[word + 2] == spv::DecorationDescriptorSet && code[word + 3] == ShaderRecompiler::RuntimeAbi::DirectHeapSet) inSet.insert(code[word + 1]);
+        if (op == spv::OpDecorate && count == 4u && code[word + 2] == spv::DecorationBinding && code[word + 3] == ShaderRecompiler::RuntimeAbi::DirectHeapImageTableBinding) header.insert(code[word + 1]);
+        if (op == spv::OpConstant && count == 4u) constants[code[word + 2]] = code[word + 3];
+        if (op == spv::OpTypePointer && count == 4u && code[word + 2] == spv::StorageClassPhysicalStorageBuffer) physicalTypes.insert(code[word + 1]);
+        if (op == spv::OpConvertUToPtr && count == 4u && physicalTypes.contains(code[word + 1])) physical.insert(code[word + 2]);
+        word += count == 0u ? 1u : count;
+    }
+    TableHeaderUse use;
+    for (std::size_t word = 5; word < code.size();) {
+        const auto count = code[word] >> 16u;
+        const auto op = code[word] & 0xffffu;
+        if (op == spv::OpAccessChain && count == 6u && header.contains(code[word + 3]) && inSet.contains(code[word + 3])) {
+            if (const auto found = constants.find(code[word + 5]); found != constants.end()) use.words.insert(found->second);
+        }
+        if (op == spv::OpStore && count >= 3u && physical.contains(code[word + 1])) ++use.stores;
+        word += count == 0u ? 1u : count;
+    }
+    return use;
+}
+
+void verifyGpuImageTables() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Records = 64;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    for (std::uint32_t record = 0; record < Records; ++record) heap[record] = TableT(textures[record & 1u].bytes.data(), TableFormat8888UNorm, TableType2D, 1u + record % 3u);
+    FillTableSrt(guest, heap.data(), 32u, Records);
+    const auto userData = TableUserData(guest);
+    const auto capture = [&](const RecompileRequest& request, CountingMemory& memory) {
+        SrtRuntime runtime;
+        runtime.userData = request.context.userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        runtime.userContext = &memory;
+        runtime.readMemory = &CountingRead;
+        runtime.readSpecializationMemory = &CountingRead;
+        runtime.accessible = &CountingAccessible;
+        return CaptureResources(request, runtime);
+    };
+    const auto heapBegin = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data()));
+    const auto heapEnd = heapBegin + Records * 32u;
+
+    auto cpuRequest = TableRequest(TableWholeCode, userData);
+    cpuRequest.target.directResources = true;
+    CountingMemory cpuReads{heapBegin, heapEnd};
+    const auto cpu = capture(cpuRequest, cpuReads);
+    require(cpuReads.wordReads == Records * 8u && cpu->snapshot.tables.tables.size() == 1u, "gpu image tables: the CPU path did not read every table record");
+
+    auto gpuRequest = cpuRequest;
+    gpuRequest.target.bindlessImages = true;
+    CountingMemory gpuReads{heapBegin, heapEnd};
+    const auto gpu = capture(gpuRequest, gpuReads);
+    require(gpuReads.wordReads == 0u && gpuReads.bulkWords == 0u && gpu->snapshot.tables.tables.empty(), "gpu image tables: the served stage read table records on the CPU");
+    require(ResourceMaterializer::BindlessServesTables(gpu->plan->info, gpu->plan->stage), "gpu image tables: the served stage's tables are not all bindless");
+
+    auto upstreamRequest = TableRequest(TableWholeCode, userData);
+    upstreamRequest.target.bindlessImages = true;
+    CountingMemory upstreamReads{heapBegin, heapEnd};
+    const auto upstream = capture(upstreamRequest, upstreamReads);
+    require(upstreamReads.wordReads == Records * 8u && upstream->snapshot.tables.tables.size() == 1u, "gpu image tables: bindless lowering without direct resources stopped reading the table");
+
+    const auto served = CompileTable(gpuRequest);
+    require(served.result && served.result->bindlessHeap && served.result->directHeap, "gpu image tables: the served stage was not lowered to the direct heap");
+    require(served.capture->snapshot.tables.tables.empty(), "gpu image tables: the shader memory capture snapshotted the table");
+    const auto servedBindings = HeapSetBindings(served.result->spirv);
+    require(std::ranges::find(servedBindings, RuntimeAbi::DirectHeapImageTableBinding) != servedBindings.end(), "gpu image tables: the device table header is not at the direct heap's table binding");
+    require(std::ranges::all_of(servedBindings, [](std::uint32_t binding) { return binding >= RuntimeAbi::DirectHeapBindingBase && binding <= RuntimeAbi::DirectHeapImageTableBinding; }), "gpu image tables: a bindless resource sits outside the direct heap bindings");
+    require(std::ranges::find(servedBindings, RuntimeAbi::DirectHeapBindingBase + RuntimeAbi::DirectHeapBindingCount - 1u) != servedBindings.end(), "gpu image tables: the samplers are not at the direct heap's sampler binding");
+    namespace Device = DeviceImageTableAbi;
+    const auto headerUse = TableHeaderWords(served.result->spirv);
+    require(headerUse.words.contains(Device::HeaderTableLow) && headerUse.words.contains(Device::HeaderMask), "gpu image tables: the lookup does not read the table address and mask from the header");
+    require(headerUse.words.contains(Device::HeaderUsedLow) && headerUse.words.contains(Device::HeaderUsedHigh) && headerUse.words.contains(Device::HeaderFrameStamp), "gpu image tables: the lookup does not read the used array address and frame stamp from the header");
+    require(headerUse.stores != 0u, "gpu image tables: the lookup stores nothing through the header's addresses");
+    std::vector<std::uint64_t> servedKey;
+    std::vector<std::uint64_t> directKey;
+    RecompileCacheKey::Build(gpuRequest, servedKey);
+    RecompileCacheKey::Build(cpuRequest, directKey);
+    require(servedKey.size() == directKey.size() + 1u && std::ranges::search(servedKey, std::array<std::uint64_t, 2>{1u, Device::Version}).begin() != servedKey.end(), "gpu image tables: the recompile key does not carry the device table ABI version");
+
+    const auto bindlessOnly = CompileTable(upstreamRequest);
+    const auto upstreamBindings = HeapSetBindings(bindlessOnly.result->spirv);
+    require(bindlessOnly.result->bindlessHeap && !upstreamBindings.empty() && std::ranges::all_of(upstreamBindings, [](std::uint32_t binding) { return binding < RuntimeAbi::DirectHeapBindingBase; }), "gpu image tables: the upstream bindless form moved its bindings");
+
+    const auto direct = CompileTable(cpuRequest);
+    require(!direct.result->bindlessHeap && direct.key != served.key, "gpu image tables: the served stage shares the CPU path's disk cache key");
+    const auto directAgain = CompileTable(cpuRequest);
+    require(directAgain.key == direct.key && directAgain.result->spirv == direct.result->spirv, "gpu image tables: the switch-off module is not reproducible");
 }
 
 void verifyBindlessHeapLowering() {
@@ -14438,6 +14637,11 @@ int main(int argc, char** argv) {
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-image-tables") {
+            verifyGpuImageTables();
+            std::cout << "GPU image tables: served stages read no table records, bind the direct heap and key apart\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-view-churn") {
             verifyRegisteredViewsUnderUnrelatedChurn();
             std::cout << "Registered image views stay current while unrelated allocations change\n";
@@ -14541,6 +14745,7 @@ int main(int argc, char** argv) {
         verifySrtTape();
         verifyTargetFeatureKey();
         verifyImageTableKeys();
+        verifyVectorLoads();
         verifyImageTables();
         verifyImageTableKeyBounds();
         verifySpecializedModuleRelease();

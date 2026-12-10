@@ -26,6 +26,11 @@ VkBuffer bufferOf(std::uint64_t handle) {
     return reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(handle));
 }
 
+bool lockFreeMapped() {
+    static const bool on = std::getenv("APS5_RECODE_LOCKED_MAPPED") == nullptr;
+    return on;
+}
+
 namespace Abi = ShaderRecompiler::BdaAbi;
 
 constexpr std::size_t ImportSpacesKept = 8;
@@ -183,6 +188,7 @@ void ResidencyService::Detach() {
     takenUploadsScratch.clear();
     takenBytesScratch.Clear(0);
     context.reset();
+    windowDevice.store(0, std::memory_order_release);
     detaches.fetch_add(1, std::memory_order_relaxed);
     attached.store(false, std::memory_order_release);
     std::fprintf(stderr, "[recode-residency] detached from the replaced device; %zu ranges queued for the next device\n", queued.size());
@@ -834,12 +840,48 @@ std::uint64_t ResidencyService::TranslateMapped(std::uint64_t address, std::uint
 
 std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint64_t address, std::uint64_t size) const {
     if (!Attached() || size == 0) return {0u, 0u};
+    const auto windowStart = MirrorGuestBase();
+    if (address < windowStart || address + size > MirrorWindowEnd()) return {0u, 0u};
+    if (lockFreeMapped()) {
+        const auto unbinds = Residency::Unbinds();
+        const auto detachGen = detaches.load(std::memory_order_acquire);
+        const auto device = windowDevice.load(std::memory_order_acquire);
+        if (device != 0u && unbinds == mappedCacheUnbinds.load(std::memory_order_acquire) && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
+            bool allHit = true;
+            for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
+                const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
+                if (mappedChunkCache[slot].load(std::memory_order_acquire) != (page | 1u)) {
+                    allHit = false;
+                    break;
+                }
+            }
+            if (allHit && Residency::Unbinds() == unbinds) {
+                NoteUse(address, size);
+                return {device + (address - windowStart), size};
+            }
+        }
+    }
     std::lock_guard lock(mutex);
-    if (address < MirrorGuestBase() || address + size > MirrorWindowEnd()) return {0u, 0u};
     NoteUse(address, size);
     const auto held = ledger->HeldPrefix(address, size);
     if (held == 0u) return {0u, 0u};
-    return {ledger->MirrorAddress(address), held};
+    const auto mirror = ledger->MirrorAddress(address);
+    if (lockFreeMapped() && held == size && mirror != 0u) {
+        const auto curUnbinds = Residency::Unbinds();
+        const auto curDetaches = detaches.load(std::memory_order_acquire);
+        if (curUnbinds != mappedCacheUnbinds.load(std::memory_order_relaxed) || curDetaches != mappedCacheDetaches.load(std::memory_order_relaxed)) {
+            clearMappedCache();
+            mappedCacheUnbinds.store(curUnbinds, std::memory_order_release);
+            mappedCacheDetaches.store(curDetaches, std::memory_order_release);
+        }
+        windowDevice.store(mirror - (address - windowStart), std::memory_order_release);
+        for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
+            const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
+            if (mappedChunkCache[slot].load(std::memory_order_relaxed) == (page | 1u)) continue;
+            if (ledger->Translate(page, ChunkBytes)) mappedChunkCache[slot].store(page | 1u, std::memory_order_release);
+        }
+    }
+    return {mirror, held};
 }
 
 std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
@@ -1104,11 +1146,11 @@ std::string ResidencyService::Line() const {
     std::uint64_t stagingHeld = 0;
     for (const auto& buffer : stagingPool) stagingHeld += buffer->Bytes().size();
     char line[768];
-    std::snprintf(line, sizeof(line), "[recode-residency] ranges %llu, pools %llu, bound %llu MiB of %llu MiB budget, chunks bound %llu, evicted %llu, refused %llu; uploads dirty %llu (%llu MiB) full %llu (%llu MiB) not resident %llu MiB; recorded %llu (%llu MiB); staging %llu created, %llu reused, %llu held (%llu MiB); served %llu, serves refused %llu, allocation ranges %llu, spans covered across ranges %llu (%llu gap ranges)\n",
+    std::snprintf(line, sizeof(line), "[recode-residency] ranges %llu, pools %llu, bound %llu MiB of %llu MiB budget, chunks bound %llu, evicted %llu, refused %llu; uploads dirty %llu (%llu MiB) full %llu (%llu MiB) not resident %llu MiB; recorded %llu (%llu MiB); staging %llu created, %llu reused, %llu held (%llu MiB); served %llu, serves refused %llu, allocation ranges %llu, spans covered across ranges %llu (%llu gap ranges), ranges removed %llu\n",
         static_cast<unsigned long long>(ledgerCounts.ranges), static_cast<unsigned long long>(ledgerCounts.pools), static_cast<unsigned long long>(ledgerCounts.boundBytes >> 20), static_cast<unsigned long long>(ledgerCounts.budget >> 20),
         static_cast<unsigned long long>(ledgerCounts.bound), static_cast<unsigned long long>(ledgerCounts.evicted), static_cast<unsigned long long>(ledgerCounts.refused),
         static_cast<unsigned long long>(uploadCounts.dirtyUploads), static_cast<unsigned long long>(uploadCounts.dirtyBytes >> 20), static_cast<unsigned long long>(uploadCounts.fullUploads), static_cast<unsigned long long>(uploadCounts.fullBytes >> 20), static_cast<unsigned long long>(uploadCounts.skippedBytes >> 20),
-        static_cast<unsigned long long>(recordedUploads), static_cast<unsigned long long>(recordedBytes >> 20), static_cast<unsigned long long>(stagingCreated), static_cast<unsigned long long>(stagingReused), static_cast<unsigned long long>(stagingPool.size()), static_cast<unsigned long long>(stagingHeld >> 20), static_cast<unsigned long long>(served.size()), static_cast<unsigned long long>(serveRefusals), static_cast<unsigned long long>(ownerRanges), static_cast<unsigned long long>(coveredSpans), static_cast<unsigned long long>(ledgerCounts.gapRanges));
+        static_cast<unsigned long long>(recordedUploads), static_cast<unsigned long long>(recordedBytes >> 20), static_cast<unsigned long long>(stagingCreated), static_cast<unsigned long long>(stagingReused), static_cast<unsigned long long>(stagingPool.size()), static_cast<unsigned long long>(stagingHeld >> 20), static_cast<unsigned long long>(served.size()), static_cast<unsigned long long>(serveRefusals), static_cast<unsigned long long>(ownerRanges), static_cast<unsigned long long>(coveredSpans), static_cast<unsigned long long>(ledgerCounts.gapRanges), static_cast<unsigned long long>(ledgerCounts.removals));
     if (!mirrorTable) return line;
     char table[512];
     std::snprintf(table, sizeof(table), "[recode-mirror] window 0x%llx bytes, import spaces %llu; fault pages served %llu, already bound %llu, refused %llu; read backs %llu (%llu KiB), not resident %llu KiB\n", static_cast<unsigned long long>(MirrorWindow()),

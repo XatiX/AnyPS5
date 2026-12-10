@@ -34,6 +34,8 @@ struct SharedBackingRun {
 using SharedBackingRunsResolver = bool (*)(std::uintptr_t address, std::size_t bytes, int* file, SharedBackingRun* runs, std::size_t capacity, std::size_t* count);
 #endif
 
+enum class HostWriteCount : std::size_t { Calls, Stack, Plain, Slow, SlowCore, SlowMappings, SlowStackDepth, SampledBegins, BeginNanoseconds, SampledEnds, EndNanoseconds, Count };
+
 extern "C" {
 
 bool GuestArenaAvailable_nid_postfix();
@@ -122,6 +124,9 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetGpuHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
+void GuestArenaSetGpuHostWriteFastHook_nid_no_patch(bool (*hook)(std::uintptr_t address, std::size_t bytes));
+bool GuestArenaFastHostWrites_nid_no_patch();
+void GuestArenaHostWriteCounts_nid_no_patch(std::uint64_t* values, std::size_t count);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);

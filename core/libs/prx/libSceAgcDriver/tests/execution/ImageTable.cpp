@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "Recompiler.hpp"
+#include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "VulkanTestDevice.hpp"
@@ -27,6 +28,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <set>
 #include <span>
@@ -650,6 +652,15 @@ void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
         if (store || atomic) ++stores;
     });
     Require(stores != 0u, "bindless heap: the lowered module writes no miss ring or seen table through the heap header's addresses");
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::set<std::uint32_t> headerWords;
+    ForEachSpirvInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpConstant && instruction.size() == 4u) constants[instruction[2]] = instruction[3];
+        if (opcode != spv::OpAccessChain || instruction.size() != 6u || !heapVariables.contains(instruction[3])) return;
+        if (const auto found = constants.find(instruction[5]); found != constants.end()) headerWords.insert(found->second);
+    });
+    namespace Device = ShaderRecompiler::DeviceImageTableAbi;
+    Require(headerWords.contains(Device::HeaderUsedLow) && headerWords.contains(Device::HeaderUsedHigh) && headerWords.contains(Device::HeaderFrameStamp), "bindless heap: the lookup does not read the used array address and frame stamp from the heap header");
     Require(!AgcDriver::Graphics::SpirvStoresThroughAddresses(words), "bindless heap: the guest store scan counts the stores the emitter writes through the heap header's addresses");
     std::vector<std::uint32_t> moved(words.begin(), words.end());
     std::uint32_t rebound = 0;
