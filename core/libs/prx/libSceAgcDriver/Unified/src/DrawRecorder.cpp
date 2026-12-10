@@ -4485,7 +4485,10 @@ private:
     std::optional<std::uint64_t> streamCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed) {
         const auto started = TickClock::now();
         const auto offset = ringCopy(address, bytes, serial, completed);
-        if (offset.has_value()) StreamMemory::NoteCopy(address, bytes, elapsed(started));
+        if (offset.has_value()) {
+            StreamMemory::NoteCopy(address, bytes, elapsed(started));
+            if (planned.tapping) noteTapCopy(ringAddress + *offset, bytes, tapDigest(address, bytes));
+        }
         return offset;
     }
 
@@ -4640,6 +4643,7 @@ private:
         if (planned.tapping) {
             tapDecisions.Clear();
             predictedDecisions.Clear();
+            tapCopyDigests.fill({});
         }
         beginEmit();
         if (!planned.tape) flushRunNotes(RecordPlans::Flush::Fallback);
@@ -4822,13 +4826,26 @@ private:
         return RecordPlans::BytesValue(std::as_bytes(slots));
     }
 
+    static std::size_t tapCopySlot(std::uint64_t device) {
+        return static_cast<std::size_t>(((device >> 4u) * 11400714819323198485ull) >> 58u);
+    }
+
+    void noteTapCopy(std::uint64_t device, std::uint64_t bytes, std::pair<std::uint64_t, std::uint64_t> digest) {
+        if (!planned.tapping) return;
+        tapCopyDigests[tapCopySlot(device)] = {device, std::min<std::uint64_t>(bytes, RecordPlans::CopyHashBytes), digest};
+    }
+
+    std::pair<std::uint64_t, std::uint64_t> tapDigest(std::uint64_t address, std::uint64_t bytes) const {
+        return digestKnownBytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(std::min<std::uint64_t>(bytes, RecordPlans::CopyHashBytes)));
+    }
+
     void tapCopy(std::uint32_t index, std::uint64_t address, std::uint64_t device, std::uint64_t bytes) {
-        if (ring == nullptr || ringAddress == 0u || device < ringAddress || device >= ringAddress + RingBytes || bytes == 0u) return;
-        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>({bytes, RecordPlans::CopyHashBytes, ringAddress + RingBytes - device}));
-        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), length, false)) return;
-        const auto copied = std::span<const std::byte>(ring->Bytes().data() + (device - ringAddress), length);
-        const auto guest = std::span<const std::byte>(reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(address)), length);
-        if (RecordPlans::BytesValue(copied) != RecordPlans::BytesValue(guest)) tapDecisions.Add(RecordPlans::Field::Copies, index, RecordPlans::SpanValue(address, bytes));
+        if (ringAddress == 0u || device < ringAddress || device >= ringAddress + RingBytes || bytes == 0u) return;
+        const auto length = std::min<std::uint64_t>(bytes, RecordPlans::CopyHashBytes);
+        const auto& copied = tapCopyDigests[tapCopySlot(device)];
+        if (copied.device != device || copied.length != length) return;
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(length), false)) return;
+        if (tapDigest(address, bytes) != copied.digest) tapDecisions.Add(RecordPlans::Field::Copies, index, RecordPlans::SpanValue(address, bytes));
     }
 
     static bool insideRecords(const std::vector<RecordPlans::LearnedRecord>& records, std::uint64_t address, std::uint64_t bytes) {
@@ -5308,15 +5325,14 @@ private:
         return true;
     }
 
-    std::uint64_t normalBlock(const Resolve::ResolvedStage& stage, std::size_t stageIndex, std::uint32_t binding, std::uint64_t offset, std::uint64_t bytes, bool dry) {
+    std::uint64_t normalBlock(const Resolve::ResolvedStage& stage, std::size_t stageIndex, std::uint32_t binding, bool dry) {
         auto& block = emitScratch;
-        block.assign(static_cast<std::size_t>(bytes), std::byte{0});
+        block.assign(writeSetBytes.size(), std::byte{0});
         if (dry) {
             const auto words = wordsOf(stageWords(stageIndex, stage), stage.program, binding);
             std::memcpy(block.data(), words.data(), std::min<std::size_t>(words.size_bytes(), block.size()));
         } else {
-            if (ring == nullptr || offset + bytes > ring->Bytes().size()) return 0u;
-            std::memcpy(block.data(), ring->Bytes().data() + offset, block.size());
+            std::memcpy(block.data(), writeSetBytes.data(), block.size());
         }
         if (shaderDataBinding(stage, binding) && stage.program.variant != nullptr) {
             const auto& layout = stage.program.variant->info.bindings;
@@ -5331,11 +5347,10 @@ private:
         return RecordPlans::BytesValue(block);
     }
 
-    void noteEmitBlock(std::span<const Resolve::ResolvedStage> stages, const Bindings::Binding& binding, std::uint32_t slot, std::uint32_t offset) {
+    void noteEmitBlock(std::span<const Resolve::ResolvedStage> stages, const Bindings::Binding& binding, std::uint32_t slot) {
         if (!planned.verify || !planned.listing || slot >= emitRingNormals.size() || binding.stage >= stages.size()) return;
-        const auto bytes = writeSetBytes.size();
-        emitRingNormals[slot] = normalBlock(stages[binding.stage], binding.stage, binding.index, offset, bytes, false);
-        emitDryNormals[slot] = normalBlock(stages[binding.stage], binding.stage, binding.index, offset, bytes, true);
+        emitRingNormals[slot] = normalBlock(stages[binding.stage], binding.stage, binding.index, false);
+        emitDryNormals[slot] = normalBlock(stages[binding.stage], binding.stage, binding.index, true);
     }
 
     const char* verifyEmit() {
@@ -5427,6 +5442,7 @@ private:
             if (cached.serial == serial && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u &&
                 (cached.sharedStamp == currentShared || (cached.sharedStamp != 0u && !events.ChangedSince(address, bytes, cached.sharedStamp)))) {
                 cached.sharedStamp = currentShared;
+                if (cached.hasDigest) noteTapCopy(cached.deviceAddress, bytes, {cached.digestLo, cached.digestHi});
                 return cached.deviceAddress;
             }
         }
@@ -5439,6 +5455,7 @@ private:
                 dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
                 hasDirtyDigest = true;
                 if (dirtyDigest.first == cached.digestLo && dirtyDigest.second == cached.digestHi) {
+                    noteTapCopy(cached.deviceAddress, bytes, dirtyDigest);
                     return cached.deviceAddress;
                 }
             }
@@ -5465,8 +5482,10 @@ private:
             copiedKnownCache[cacheSlot] = {serial, currentShared, address, bytes, ringAddress + *offset, 0u, 0u, false};
         } else if (knownCopyMemoEnabled() && bytes <= 4096u) {
             if (!hasDirtyDigest) dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
+            hasDirtyDigest = true;
             copiedKnownCache[cacheSlot] = {serial, 0u, address, bytes, ringAddress + *offset, dirtyDigest.first, dirtyDigest.second, true};
         }
+        if (planned.tapping) noteTapCopy(ringAddress + *offset, bytes, hasDirtyDigest && bytes <= RecordPlans::CopyHashBytes ? dirtyDigest : tapDigest(address, bytes));
         return ringAddress + *offset;
     }
 
@@ -7947,7 +7966,7 @@ private:
                     setWritten = false;
                     break;
                 }
-                noteEmitBlock(stages, binding, dynamicOffsetCount, dynamicOffsets[dynamicOffsetCount]);
+                noteEmitBlock(stages, binding, dynamicOffsetCount);
                 ++dynamicOffsetCount;
             }
         }
@@ -9176,7 +9195,7 @@ private:
                         emitFallback(RecordPlans::EmitMiss::RingFull);
                         return false;
                     }
-                    noteEmitBlock(stages, binding, set * 8u + setDynamicCounts[set], setDynamicOffsets[set][setDynamicCounts[set]]);
+                    noteEmitBlock(stages, binding, set * 8u + setDynamicCounts[set]);
                     ++setDynamicCounts[set];
                 }
             }
@@ -11218,6 +11237,12 @@ private:
         bool hasDigest = false;
     };
     std::array<CopiedKnownEntry, 2048> copiedKnownCache{};
+    struct TapCopyDigest {
+        std::uint64_t device = 0;
+        std::uint64_t length = 0;
+        std::pair<std::uint64_t, std::uint64_t> digest{};
+    };
+    std::array<TapCopyDigest, 64> tapCopyDigests{};
     struct ReadableRangeEntry {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
