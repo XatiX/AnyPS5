@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include <cstdlib>
 #include <utility>
 
@@ -28,6 +29,7 @@ bool Refill::Fill(std::span<const SlotRequest> requests, std::vector<std::uint32
             continue;
         }
         const bool isSampler = (request.flags & RequestFlag::Sampler) != 0u;
+        if (!isSampler && (request.flags & (RequestFlag::Inactive | RequestFlag::Storage)) == 0u) GpuImages::NoteDescriptor(request.words);
         if (deferred != nullptr && !isSampler && deferTest && (request.flags & RequestFlag::Inactive) == 0u) {
             if (const auto span = deferTest(request)) {
                 deferred->push_back({static_cast<std::uint32_t>(slots.size()), request});
@@ -63,6 +65,7 @@ bool Refill::Fill(std::span<const SlotRequest> requests, std::vector<std::uint32
 
 std::uint32_t Refill::FillOne(const SlotRequest& request, std::string& reason, Span& memory, std::shared_ptr<const void>& owner, bool* deferred) {
     if (deferred != nullptr) *deferred = false;
+    if ((request.flags & (RequestFlag::Sampler | RequestFlag::Inactive | RequestFlag::Storage)) == 0u) GpuImages::NoteDescriptor(request.words);
     const auto slot = (request.flags & RequestFlag::Sampler) != 0u ? sampler(request, reason) : image(request, reason, memory, owner);
     if (slot == NoSlot) counts.failures++;
     if (slot == DeferSlot) {

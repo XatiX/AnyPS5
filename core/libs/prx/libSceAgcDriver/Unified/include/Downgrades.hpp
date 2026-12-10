@@ -44,6 +44,9 @@ enum class Kind : std::uint32_t {
     ReadListMismatch,
     ReplayMismatch,
     RecordReplayMismatch,
+    GpuImageRefused,
+    GpuImageUnbound,
+    GpuImageTableFull,
     Count,
 };
 
