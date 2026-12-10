@@ -1063,7 +1063,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layoutInfo.flags = pixelLds || meshWindow || heap || !resources.split ? 0 : VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
         layoutInfo.setLayoutCount = heap ? 5u : meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
-        heapStages = BindlessHeapStages(shaders);
+        heapStages = heap ? 0u : BindlessHeapStages(shaders);
         if (heapStages != 0u) {
             Require(!meshWindow, "a draw that reads the bindless heap cannot also bind the mesh window");
             Require(!heap, "a draw that reads the bindless heap cannot also use the direct heap");
