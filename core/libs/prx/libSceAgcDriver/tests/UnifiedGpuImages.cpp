@@ -425,6 +425,110 @@ void testChurn(const Fixture& served) {
     Expect(directory.Bind(binder, GpuImages::BindBudget) == 1u && directory.Present(key) && slots.creating == 1u, "gone: a key the shader missed was not bound with creation allowed");
 }
 
+Abi::Key RefusedKey(const Abi::Key& base, std::uint32_t index) {
+    auto key = base;
+    key[Abi::InterfaceWord] ^= 0x5a5a5a5au + index;
+    key[Abi::InterfaceWord + 1u] ^= 0xa5a5a5a5u;
+    return key;
+}
+
+void InsertMissed(GpuImages::Directory& directory, const Abi::Key& key, const GpuImages::Directory::Binder& binder) {
+    std::vector<AgcDriver::Graphics::DeviceImageMiss> misses{{key, 0x40u}};
+    directory.NoteMisses(misses);
+    static_cast<void>(directory.Bind(binder, GpuImages::BindBudget));
+}
+
+std::vector<std::uint32_t> UsedStamps(const GpuImages::Directory& directory, std::span<const Abi::Key> stamped, std::uint64_t frame) {
+    std::vector<std::uint32_t> used(directory.Keys().Buckets(), 0u);
+    for (const auto& key : stamped) {
+        if (const auto bucket = directory.Keys().BucketOf(key); bucket.has_value()) used[*bucket] = Abi::FrameStamp(frame);
+    }
+    return used;
+}
+
+void testEviction(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    const auto valid = KeyOf(served, 0u, uses[0]);
+    Slots slots;
+    const auto binder = slots.Binder();
+
+    GpuImages::Directory aged(16u, 256u);
+    aged.Advance(10u, 1u);
+    std::vector<Abi::Key> keys;
+    for (std::uint32_t index = 0; index < 10u; ++index) keys.push_back(RefusedKey(valid, index));
+    for (std::uint32_t index = 0; index < 6u; ++index) InsertMissed(aged, keys[index], binder);
+    const auto smallLayout = aged.Keys().Layout();
+    const auto smallUsed = UsedStamps(aged, std::span(keys).first(6u), 12u);
+    for (std::uint32_t index = 6; index < 10u; ++index) InsertMissed(aged, keys[index], binder);
+    Expect(aged.Live() == 10u && aged.Keys().Buckets() > 16u && aged.Keys().Layout() != smallLayout, "eviction: the ten keys did not grow the table");
+    Expect(aged.LastUsed(keys[0]) == std::optional<std::uint64_t>(10u), "eviction: an inserted key does not carry its insert frame");
+    aged.Advance(80u, 2u);
+    Expect(aged.NoteUsed(smallUsed, smallLayout) == 0u && aged.Totals().staleReads == 1u && aged.Live() == 10u && aged.Totals().evictedUnused == 0u, "stamps: a readback of the layout before the growth was applied");
+    const auto stamps = UsedStamps(aged, std::span(keys).first(5u), 78u);
+    Expect(aged.NoteUsed(stamps, aged.Keys().Layout()) == 5u && aged.Totals().stampsRead == 5u && aged.Totals().usedReads == 1u, "stamps: the readback after the growth did not map to the five stamped keys");
+    Expect(aged.LastUsed(keys[0]) == std::optional<std::uint64_t>(78u) && aged.LastUsed(keys[4]) == std::optional<std::uint64_t>(78u), "stamps: a stamped key's last use is not the stamped frame");
+    Expect(aged.Live() == 5u && aged.Totals().evictedUnused == 5u && aged.Totals().retires == 0u && !aged.Present(keys[5]) && aged.Present(keys[0]), "eviction: the keys unused for 64 frames were not the ones evicted");
+    Expect(aged.Pending() == 5u && aged.Release(1u) == 0u && aged.Release(2u) == 5u, "eviction: evicted bindings were not held until their serial completed");
+    aged.Advance(150u, 3u);
+    InsertMissed(aged, keys[0], binder);
+    Expect(aged.LastUsed(keys[0]) == std::optional<std::uint64_t>(150u), "eviction: a miss on a live key did not mark it used");
+
+    GpuImages::Directory pressed(16u, 16u);
+    Expect(pressed.Capacity() == 8u, "pressure: the cap is not half the maximum buckets");
+    for (std::uint32_t index = 0; index < 7u; ++index) {
+        pressed.Advance(index + 1u, index + 1u);
+        InsertMissed(pressed, keys[index], binder);
+    }
+    Expect(pressed.Live() == 7u && pressed.Evict() == 3u && pressed.Live() == 4u && pressed.Totals().evictedPressure == 3u, "pressure: a table above three quarters of its cap was not cut to half");
+    Expect(!pressed.Present(keys[0]) && !pressed.Present(keys[2]) && pressed.Present(keys[3]) && pressed.Present(keys[6]), "pressure: the evicted keys were not the least recently used");
+    Expect(pressed.Evict() == 0u, "pressure: a table at half its cap was evicted again");
+
+    GpuImages::Directory full(16u, 16u);
+    for (std::uint32_t index = 0; index < 8u; ++index) {
+        full.Advance(index + 1u, index + 1u);
+        InsertMissed(full, keys[index], binder);
+    }
+    Expect(full.Live() == 8u, "full: the table did not fill to its cap");
+    const auto calls = slots.calls;
+    full.Want(valid);
+    Expect(full.Bind(binder, GpuImages::BindBudget) == 0u && slots.calls == calls && !full.Present(valid) && full.Totals().primeSkips == 1u, "full: a primed key over the cap was bound");
+    full.Advance(20u, 20u);
+    InsertMissed(full, valid, binder);
+    Expect(slots.calls == calls + 1u && full.Present(valid) && full.Totals().full == 0u, "full: a missed key over the cap was not bound once after an eviction");
+    Expect(full.Totals().evictedPressure == 4u && full.Live() == 5u && !full.Present(keys[0]) && full.Present(keys[7]), "full: the missed key did not evict the least recently used half");
+}
+
+void testPrimeBound(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    GpuImages::Primer primer(64u);
+    for (const auto& record : served.guest.heap) primer.Note(record);
+    const auto everything = 6u * uses.size();
+    GpuImages::Directory directory(64u, 256u);
+    directory.Register(uses);
+    directory.Advance(1u, 1u);
+    const auto first = directory.Prime(primer, 4u);
+    Expect(first != 0u && first <= 4u, "prime: the first frame primed nothing or more than its budget");
+    Expect(directory.Prime(primer, 4u) == 0u, "prime: a second prime in the same frame exceeded the frame's budget");
+    std::size_t total = first;
+    for (std::uint64_t frame = 2; frame < 40u && total < everything; ++frame) {
+        directory.Advance(frame, frame);
+        const auto primed = directory.Prime(primer, 4u);
+        Expect(primed <= 4u, "prime: a frame primed more than its budget");
+        total += primed;
+    }
+    Expect(total == everything, "prime: the budgeted frames did not prime every key in the end");
+
+    GpuImages::Directory small(16u, 16u);
+    small.Register(uses);
+    small.Advance(1u, 1u);
+    const auto capped = small.Prime(primer, GpuImages::PrimeBudget);
+    Expect(capped <= small.Capacity() / 2u && small.Wanted() <= small.Capacity() / 2u, "prime: priming went past half the cap");
+    small.Advance(2u, 2u);
+    Expect(small.Prime(primer, GpuImages::PrimeBudget) == 0u || small.Wanted() <= small.Capacity() / 2u, "prime: a later frame primed past half the cap");
+}
+
 void testRequests(const Fixture& served) {
     const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
     if (uses.empty()) return;
@@ -451,6 +555,8 @@ int main() {
         testRequests(*served);
         testLifecycle(*served);
         testChurn(*served);
+        testEviction(*served);
+        testPrimeBound(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;
@@ -459,6 +565,6 @@ int main() {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;
     }
-    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding passed\n");
+    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding, eviction by age and pressure, stamp readback, priming bound passed\n");
     return 0;
 }

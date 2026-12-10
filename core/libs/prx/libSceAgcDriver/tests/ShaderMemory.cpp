@@ -34,6 +34,7 @@
 #include "CacheKey.hpp"
 #include "CompiledVariant.hpp"
 #include "BdaAbi.hpp"
+#include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #if defined(ANYPS5_UNIFIED)
@@ -7543,6 +7544,40 @@ std::vector<std::uint32_t> HeapSetBindings(const ShaderRecompiler::SharedSpirv& 
     return out;
 }
 
+struct TableHeaderUse {
+    std::set<std::uint32_t> words;
+    std::uint32_t stores = 0;
+};
+
+TableHeaderUse TableHeaderWords(const ShaderRecompiler::SharedSpirv& code) {
+    std::set<std::uint32_t> inSet;
+    std::set<std::uint32_t> header;
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::set<std::uint32_t> physicalTypes;
+    std::set<std::uint32_t> physical;
+    for (std::size_t word = 5; word < code.size();) {
+        const auto count = code[word] >> 16u;
+        const auto op = code[word] & 0xffffu;
+        if (op == spv::OpDecorate && count == 4u && code[word + 2] == spv::DecorationDescriptorSet && code[word + 3] == ShaderRecompiler::RuntimeAbi::DirectHeapSet) inSet.insert(code[word + 1]);
+        if (op == spv::OpDecorate && count == 4u && code[word + 2] == spv::DecorationBinding && code[word + 3] == ShaderRecompiler::RuntimeAbi::DirectHeapImageTableBinding) header.insert(code[word + 1]);
+        if (op == spv::OpConstant && count == 4u) constants[code[word + 2]] = code[word + 3];
+        if (op == spv::OpTypePointer && count == 4u && code[word + 2] == spv::StorageClassPhysicalStorageBuffer) physicalTypes.insert(code[word + 1]);
+        if (op == spv::OpConvertUToPtr && count == 4u && physicalTypes.contains(code[word + 1])) physical.insert(code[word + 2]);
+        word += count == 0u ? 1u : count;
+    }
+    TableHeaderUse use;
+    for (std::size_t word = 5; word < code.size();) {
+        const auto count = code[word] >> 16u;
+        const auto op = code[word] & 0xffffu;
+        if (op == spv::OpAccessChain && count == 6u && header.contains(code[word + 3]) && inSet.contains(code[word + 3])) {
+            if (const auto found = constants.find(code[word + 5]); found != constants.end()) use.words.insert(found->second);
+        }
+        if (op == spv::OpStore && count >= 3u && physical.contains(code[word + 1])) ++use.stores;
+        word += count == 0u ? 1u : count;
+    }
+    return use;
+}
+
 void verifyGpuImageTables() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Records = 64;
@@ -7592,6 +7627,16 @@ void verifyGpuImageTables() {
     require(std::ranges::find(servedBindings, RuntimeAbi::DirectHeapImageTableBinding) != servedBindings.end(), "gpu image tables: the device table header is not at the direct heap's table binding");
     require(std::ranges::all_of(servedBindings, [](std::uint32_t binding) { return binding >= RuntimeAbi::DirectHeapBindingBase && binding <= RuntimeAbi::DirectHeapImageTableBinding; }), "gpu image tables: a bindless resource sits outside the direct heap bindings");
     require(std::ranges::find(servedBindings, RuntimeAbi::DirectHeapBindingBase + RuntimeAbi::DirectHeapBindingCount - 1u) != servedBindings.end(), "gpu image tables: the samplers are not at the direct heap's sampler binding");
+    namespace Device = DeviceImageTableAbi;
+    const auto headerUse = TableHeaderWords(served.result->spirv);
+    require(headerUse.words.contains(Device::HeaderTableLow) && headerUse.words.contains(Device::HeaderMask), "gpu image tables: the lookup does not read the table address and mask from the header");
+    require(headerUse.words.contains(Device::HeaderUsedLow) && headerUse.words.contains(Device::HeaderUsedHigh) && headerUse.words.contains(Device::HeaderFrameStamp), "gpu image tables: the lookup does not read the used array address and frame stamp from the header");
+    require(headerUse.stores != 0u, "gpu image tables: the lookup stores nothing through the header's addresses");
+    std::vector<std::uint64_t> servedKey;
+    std::vector<std::uint64_t> directKey;
+    RecompileCacheKey::Build(gpuRequest, servedKey);
+    RecompileCacheKey::Build(cpuRequest, directKey);
+    require(servedKey.size() == directKey.size() + 1u && std::ranges::search(servedKey, std::array<std::uint64_t, 2>{1u, Device::Version}).begin() != servedKey.end(), "gpu image tables: the recompile key does not carry the device table ABI version");
 
     const auto bindlessOnly = CompileTable(upstreamRequest);
     const auto upstreamBindings = HeapSetBindings(bindlessOnly.result->spirv);

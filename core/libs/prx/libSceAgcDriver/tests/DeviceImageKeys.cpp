@@ -126,6 +126,30 @@ void testLoadAndFull() {
     Expect(keys.Insert(MakeKey(1u), {1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a cleared table takes keys again");
 }
 
+void testBuckets() {
+    DeviceImageKeys keys(16u, 256u);
+    Expect(keys.MaxEntries() == 128u, "the entry cap is half the maximum buckets");
+    const auto start = keys.Layout();
+    Expect(keys.Insert(MakeKey(1u), {1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted && keys.Layout() == start, "an insertion into a free bucket keeps the layout");
+    for (std::uint32_t seed = 2; seed <= 20; ++seed) static_cast<void>(keys.Insert(MakeKey(seed), {seed, 0u, 0u}));
+    Expect(keys.Buckets() > 16u && keys.Layout() != start, "growing the table changes its layout");
+    bool placed = true;
+    for (std::uint32_t seed = 1; seed <= 20; ++seed) {
+        const auto key = MakeKey(seed);
+        const auto bucket = keys.BucketOf(key);
+        placed = placed && bucket.has_value() && std::equal(key.begin(), key.end(), keys.Words().begin() + static_cast<std::ptrdiff_t>(*bucket) * Abi::BucketWords);
+    }
+    Expect(placed, "BucketOf names the bucket that holds each key after the growth");
+    Expect(!keys.BucketOf(MakeKey(99u)).has_value(), "BucketOf finds no bucket for an absent key");
+    const auto grown = keys.Layout();
+    Expect(keys.Retain([](const DeviceImageKeys::Key& key) { return key != MakeKey(3u); }) == 1u && keys.Layout() != grown, "retaining fewer keys changes the layout");
+    const auto retained = keys.Layout();
+    Expect(keys.Retain([](const DeviceImageKeys::Key&) { return true; }) == 0u && keys.Layout() == retained, "retaining every key keeps the layout");
+    keys.Clear();
+    Expect(keys.Layout() != retained, "clearing changes the layout");
+    Expect(Abi::FrameStamp(0u) != 0u && Abi::StampedFrame(Abi::FrameStamp(500u), 520u) == 500u && Abi::StampedFrame(Abi::FrameStamp(0xfffffffeull), 0x100000010ull) == 0xfffffffeull, "frame stamps decode to their frame, across the 32-bit wrap");
+}
+
 void testChanged() {
     DeviceImageKeys keys(64u, 64u);
     static_cast<void>(keys.TakeChanged());
@@ -270,6 +294,7 @@ int main() {
     testCollisions();
     testProbeLimit();
     testLoadAndFull();
+    testBuckets();
     testChanged();
     testRing();
     testConstruction();

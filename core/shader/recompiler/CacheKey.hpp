@@ -1,6 +1,7 @@
 #ifndef CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 #define CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 
+#include "DeviceImageTableAbi.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -413,6 +414,7 @@ private:
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
+        if (value.bindlessImages) append(key, DeviceImageTableAbi::Version);
     }
 };
 
