@@ -76,6 +76,7 @@ namespace {
 
 Recorder* activeRecorder = nullptr;
 std::atomic<Recorder::BatchEndHook> batchEndHook{nullptr};
+std::atomic<Recorder::ProgressHook> progressHook{nullptr};
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
 
 bool DrawProfiled() {
@@ -1490,6 +1491,7 @@ struct Recorder::ProgressWatcher {
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
                 KernelWakeSleepers_nid_no_patch();
+                if (const auto hook = progressHook.load(std::memory_order_acquire); hook != nullptr) hook();
             }
         });
     }
@@ -1879,6 +1881,10 @@ Recorder* Recorder::Active() {
 
 void Recorder::SetBatchEndHook(BatchEndHook hook) {
     batchEndHook.store(hook, std::memory_order_release);
+}
+
+void Recorder::SetProgressHook(ProgressHook hook) {
+    progressHook.store(hook, std::memory_order_release);
 }
 
 void Recorder::Activate() {

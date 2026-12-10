@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -578,7 +579,7 @@ public:
             std::thread([this] { run(); }).detach();
         }
         pending.push_back(std::move(batch));
-        if (pending.size() >= 256u) cv.notify_one();
+        if (pending.size() >= 256u || (blocks && pending.size() == 1u)) cv.notify_one();
     }
 
 private:
@@ -588,6 +589,7 @@ private:
             std::vector<RetiredBatch> local;
             {
                 std::unique_lock lock(mutex);
+                if (blocks) cv.wait(lock, [&] { return !pending.empty(); });
                 while (pending.empty()) cv.wait_for(lock, std::chrono::milliseconds(4));
                 local.reserve(pending.size());
                 while (!pending.empty()) {
@@ -602,6 +604,7 @@ private:
     std::condition_variable cv;
     std::deque<RetiredBatch> pending;
     bool started = false;
+    const bool blocks = Waits::Enabled();
 };
 
 TableReaper& tableReaper() {
@@ -2215,9 +2218,12 @@ void runDrawPipelineBuilds() {
             static_cast<void>(Graphics::CachedPipeline(job->context, *job->state, job->vertexInput, layouts, job->shaders, VK_IMAGE_LAYOUT_GENERAL));
         } catch (const std::exception&) {
         }
-        std::lock_guard lock(builds.mutex);
-        builds.pending.erase(job->hash);
-        builds.built.insert(job->hash);
+        {
+            std::lock_guard lock(builds.mutex);
+            builds.pending.erase(job->hash);
+            builds.built.insert(job->hash);
+        }
+        if (Waits::Enabled()) Loop::Wake();
     }
 }
 
@@ -6126,6 +6132,7 @@ private:
                 pipelinesDone.notify_all();
                 jobsReady.notify_all();
             }
+            if (Waits::Enabled()) Loop::Wake();
         }
     }
 

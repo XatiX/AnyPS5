@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -33,16 +34,32 @@ void Wake() {
     auto& signal = wakeSignal();
     signal.serial.fetch_add(1, std::memory_order_seq_cst);
     if (signal.waiters.load(std::memory_order_seq_cst) == 0u) return;
+    if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Record);
     { std::lock_guard lock(signal.mutex); }
     signal.changed.notify_all();
 }
 
 void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit) {
     auto& signal = wakeSignal();
-    std::unique_lock lock(signal.mutex);
-    signal.waiters.fetch_add(1, std::memory_order_seq_cst);
-    signal.changed.wait_for(lock, limit, [&] { return signal.serial.load(std::memory_order_seq_cst) != seen; });
-    signal.waiters.fetch_sub(1, std::memory_order_seq_cst);
+    const auto changed = [&] { return signal.serial.load(std::memory_order_seq_cst) != seen; };
+    if (!Waits::Enabled()) {
+        std::unique_lock lock(signal.mutex);
+        signal.waiters.fetch_add(1, std::memory_order_seq_cst);
+        signal.changed.wait_for(lock, limit, changed);
+        signal.waiters.fetch_sub(1, std::memory_order_seq_cst);
+        return;
+    }
+    if (Waits::Spin(Waits::Kind::Record, changed)) return;
+    const auto sleptAt = Waits::Now();
+    bool woken = true;
+    {
+        std::unique_lock lock(signal.mutex);
+        signal.waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (limit == std::chrono::microseconds::max()) signal.changed.wait(lock, changed);
+        else woken = signal.changed.wait_for(lock, limit, changed);
+        signal.waiters.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    Waits::NoteSleep(Waits::Kind::Record, sleptAt, !woken);
 }
 
 void RecordQueue::syncFrontLocked() {

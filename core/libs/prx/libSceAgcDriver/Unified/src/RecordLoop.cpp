@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -329,7 +330,7 @@ void noteLabelChange() {
     auto& changes = labelChanges();
     changes.serial.fetch_add(1);
     static const bool wakesShared = std::getenv("APS5_RECODE_SHARED_WAKE_ON_WORK_ONLY") == nullptr;
-    if (wakesShared) Wake();
+    if (wakesShared || Waits::Enabled()) Wake();
     if (changes.waiters.load() == 0u) return;
     {
         std::lock_guard lock(changes.mutex);
@@ -502,6 +503,7 @@ bool runGpuSectionOnLoop(void (*run)(void*), void* context) {
     if (!sections.changed.wait_for(lock, SectionClaimLimit, [&] { return sections.pending == nullptr; })) return refuse();
     sections.pending = &section;
     sections.waiting.store(true, std::memory_order_release);
+    if (Waits::Enabled()) Wake();
     if (!sections.changed.wait_for(lock, SectionClaimLimit, [&] { return sections.pending != &section; })) {
         sections.pending = nullptr;
         sections.waiting.store(false, std::memory_order_relaxed);
@@ -756,6 +758,10 @@ public:
         return parked.has_value();
     }
 
+    [[nodiscard]] bool LockMissed() const {
+        return lockMissed;
+    }
+
     [[nodiscard]] bool AwaitsOwnWork() const {
         if (!parked) return false;
         if (parkedForPipeline || parked->operation.kind == OpKind::RenderingWait) return true;
@@ -943,6 +949,7 @@ private:
     }
 
     void settleIdle() {
+        lockMissed = false;
         if (Record::RunNotesPending()) Record::FlushRunNotes();
         reportIdle();
         honourSubmitRequest();
@@ -951,7 +958,10 @@ private:
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
         std::unique_lock lock(RecordMutex(), std::try_to_lock);
-        if (!lock.owns_lock()) return;
+        if (!lock.owns_lock()) {
+            lockMissed = true;
+            return;
+        }
         auto* recorder = device->graphicsContext().recorder;
         if (recorder == nullptr || recorder->Idle()) return;
         recorder->Submit();
@@ -1725,6 +1735,7 @@ private:
     std::uint64_t openLabelRecorder = 0;
     std::uint64_t openLabelSerial = 0;
     bool parkable = false;
+    bool lockMissed = false;
     bool parkNext = false;
     bool parkedPending = false;
     std::int64_t parkedSteady = 0;
@@ -1757,6 +1768,8 @@ constexpr auto TokenHoldLimit = std::chrono::milliseconds(2);
 constexpr auto ParkedProbeInterval = std::chrono::microseconds(250);
 constexpr auto ParkedStallLimit = std::chrono::milliseconds(20);
 constexpr auto IdleSleep = std::chrono::microseconds(1000);
+constexpr auto SafetySleep = std::chrono::microseconds(100000);
+constexpr auto ShortestSleep = std::chrono::microseconds(50);
 
 struct SharedThread {
     std::mutex mutex;
@@ -1783,6 +1796,29 @@ bool submitsOnPark() {
     return submits;
 }
 
+std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool anyParked, bool anyGuest, TickClock::time_point now, TickClock::time_point lastParkedSubmit) {
+    auto limit = SafetySleep;
+    auto reason = Waits::Timed::Safety;
+    const auto pick = [&](std::chrono::microseconds candidate, Waits::Timed why) {
+        if (candidate >= limit) return;
+        limit = candidate;
+        reason = why;
+    };
+    if (anyGuest) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::GuestLabel);
+    if (anyParked) {
+        const auto since = std::chrono::duration_cast<std::chrono::microseconds>(now - lastParkedSubmit);
+        pick(since < waitSubmitInterval() ? waitSubmitInterval() - since : ShortestSleep, Waits::Timed::ParkedSubmit);
+    }
+    for (const auto* runner : held) {
+        if (!runner->Parked() && runner->LockMissed()) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::LockBusy);
+    }
+    if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
+        if (const auto* recorder = device->graphicsContext().recorder; recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
+    }
+    Waits::NoteTimed(reason);
+    return std::max(limit, ShortestSleep);
+}
+
 void runSharedThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc record");
     CommandEncoder::AttachThisThread();
@@ -1803,6 +1839,8 @@ void runSharedThread() {
     };
     auto now = TickClock::now();
     std::uint32_t opsSinceClock = 0;
+    const bool blocks = Waits::Enabled();
+    if (blocks) Graphics::Recorder::SetProgressHook(&Wake);
     for (;;) {
         if (const auto now = shared.registered.load(std::memory_order_acquire); now != seenRegistered) {
             std::lock_guard lock(shared.mutex);
@@ -1815,6 +1853,7 @@ void runSharedThread() {
         bool anyParked = false;
         bool allParked = !held.empty();
         bool anyAwaitsOwn = false;
+        bool anyGuest = false;
         for (auto* runner : held) {
             if (!runner->Parked()) {
                 allParked = false;
@@ -1827,6 +1866,7 @@ void runSharedThread() {
             } else {
                 anyParked = true;
                 if (runner->AwaitsOwnWork()) anyAwaitsOwn = true;
+                else anyGuest = true;
             }
         }
         Runner* chosen = nullptr;
@@ -1875,6 +1915,7 @@ void runSharedThread() {
             for (auto* runner : held) runner->Report();
             std::fprintf(stderr, "[recode-record-thread] stalls with every queue parked that released a held flip: %llu\n", static_cast<unsigned long long>(shared.stallReleases.load()));
             std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()));
+            if (blocks) std::fprintf(stderr, "%s\n", Waits::CensusLine().c_str());
         }
         if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
             if (ran || !allParked || anyAwaitsOwn || chosen != nullptr) {
@@ -1894,6 +1935,10 @@ void runSharedThread() {
             if (!runner->Parked()) runner->Idle();
         }
         shared.idles.fetch_add(1, std::memory_order_relaxed);
+        if (blocks) {
+            WaitForWake(wakeSeen, blockingSleep(held, anyParked, anyGuest, now, lastParkedSubmit));
+            continue;
+        }
         WaitForWake(wakeSeen, anyParked ? std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval) : IdleSleep);
     }
 }
@@ -2081,6 +2126,7 @@ void RequestSubmit(std::uint64_t serial) {
     auto current = requested.load(std::memory_order_acquire);
     while (current < serial && !requested.compare_exchange_weak(current, serial, std::memory_order_acq_rel)) {
     }
+    if (Waits::Enabled()) Wake();
 }
 
 void PrintRecentWaits() {

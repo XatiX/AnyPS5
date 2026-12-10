@@ -680,6 +680,8 @@ public:
     static Recorder* Active();
     using BatchEndHook = void (*)(Recorder& recorder, const Context& context, VkCommandBuffer commands, std::uint64_t serial);
     static void SetBatchEndHook(BatchEndHook hook);
+    using ProgressHook = void (*)();
+    static void SetProgressHook(ProgressHook hook);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }

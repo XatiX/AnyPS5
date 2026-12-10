@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 
 #include <array>
 #include <atomic>
@@ -210,17 +211,42 @@ void runRecords(std::uint64_t until) {
         if (header.kind != WrapKind) replayRecord(header, record + sizeof(Header));
         at += header.size;
         queue.tail.store(at, std::memory_order_seq_cst);
-        if (queue.draining.load(std::memory_order_seq_cst) != 0u) queue.tail.notify_all();
+        if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
+            if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
+            queue.tail.notify_all();
+        }
     }
     stats().replayNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);
+}
+
+void notifyEncoder(Ring& queue) {
+    if (!queue.sleeping.load(std::memory_order_seq_cst)) return;
+    if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
+    queue.head.notify_one();
+}
+
+void sleepEncoder(Ring& queue) {
+    const auto tail = queue.tail.load(std::memory_order_relaxed);
+    if (Waits::Spin(Waits::Kind::Encoder, [&] { return queue.head.load(std::memory_order_acquire) != tail; })) return;
+    const auto sleptAt = Waits::Now();
+    queue.sleeping.store(true, std::memory_order_seq_cst);
+    const auto head = queue.head.load(std::memory_order_seq_cst);
+    if (head == tail) queue.head.wait(head, std::memory_order_seq_cst);
+    queue.sleeping.store(false, std::memory_order_seq_cst);
+    Waits::NoteSleep(Waits::Kind::Encoder, sleptAt);
 }
 
 void encoderThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc encoder");
     auto& queue = ring();
+    const bool blocks = Waits::Enabled();
     for (;;) {
         auto head = queue.head.load(std::memory_order_acquire);
         if (head == queue.tail.load(std::memory_order_relaxed)) {
+            if (blocks) {
+                sleepEncoder(queue);
+                continue;
+            }
             for (int spin = 0; spin < 2000 && head == queue.tail.load(std::memory_order_relaxed); ++spin) {
                 std::this_thread::yield();
                 head = queue.head.load(std::memory_order_acquire);
@@ -249,13 +275,24 @@ void startEncoder() {
     });
 }
 
-void waitForRoom() {
-    if (!batchMode()) {
+void waitForRoom(std::uint64_t seen) {
+    if (batchMode()) {
+        std::lock_guard lock(poolMutex());
+        runRecords(ring().head.load(std::memory_order_seq_cst));
+        return;
+    }
+    if (!Waits::Enabled()) {
         std::this_thread::yield();
         return;
     }
-    std::lock_guard lock(poolMutex());
-    runRecords(ring().head.load(std::memory_order_seq_cst));
+    auto& queue = ring();
+    if (Waits::Spin(Waits::Kind::EncoderRoom, [&] { return queue.tail.load(std::memory_order_acquire) != seen; })) return;
+    const auto sleptAt = Waits::Now();
+    queue.draining.fetch_add(1, std::memory_order_seq_cst);
+    notifyEncoder(queue);
+    queue.tail.wait(seen, std::memory_order_seq_cst);
+    queue.draining.fetch_sub(1, std::memory_order_seq_cst);
+    Waits::NoteSleep(Waits::Kind::EncoderRoom, sleptAt);
 }
 
 std::byte* reserve(std::size_t payload, std::uint32_t kind) {
@@ -265,14 +302,14 @@ std::byte* reserve(std::size_t payload, std::uint32_t kind) {
     const auto offset = head % RingBytes;
     if (offset + size > RingBytes) {
         const auto rest = RingBytes - offset;
-        while (head + rest - queue.tail.load(std::memory_order_acquire) > RingBytes) waitForRoom();
+        for (auto tail = queue.tail.load(std::memory_order_acquire); head + rest - tail > RingBytes; tail = queue.tail.load(std::memory_order_acquire)) waitForRoom(tail);
         Header wrap{static_cast<std::uint32_t>(rest), WrapKind, 0};
         std::memcpy(queue.data.get() + offset, &wrap, sizeof(Header));
         head += rest;
         queue.head.store(head, std::memory_order_seq_cst);
-        if (queue.sleeping.load(std::memory_order_seq_cst)) queue.head.notify_one();
+        notifyEncoder(queue);
     }
-    while (head + size - queue.tail.load(std::memory_order_acquire) > RingBytes) waitForRoom();
+    for (auto tail = queue.tail.load(std::memory_order_acquire); head + size - tail > RingBytes; tail = queue.tail.load(std::memory_order_acquire)) waitForRoom(tail);
     auto* record = queue.data.get() + (head % RingBytes);
     Header header{static_cast<std::uint32_t>(size), kind, 0};
     std::memcpy(record, &header, sizeof(Header));
@@ -292,7 +329,7 @@ void commit() {
         return;
     }
     queue.head.store(head, std::memory_order_seq_cst);
-    if (queue.sleeping.load(std::memory_order_seq_cst)) queue.head.notify_one();
+    notifyEncoder(queue);
 }
 
 template<typename Pfn>
@@ -1163,7 +1200,7 @@ void Drain() {
     const auto started = TickClock::now();
     queue.draining.fetch_add(1, std::memory_order_seq_cst);
     for (auto tail = queue.tail.load(std::memory_order_seq_cst); tail < head; tail = queue.tail.load(std::memory_order_seq_cst)) {
-        if (queue.sleeping.load(std::memory_order_seq_cst)) queue.head.notify_one();
+        notifyEncoder(queue);
         stats().drainWaits.fetch_add(1, std::memory_order_relaxed);
         queue.tail.wait(tail, std::memory_order_seq_cst);
     }
