@@ -6345,9 +6345,7 @@ private:
         totals.dispatchSplit[0] += elapsed(dMark);
         if (!prepareGpuImages(context, dispatch, true, reason)) return false;
         if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) {
-            const bool recorded = recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
-            if (recorded) finishGpuImages(context, dispatch);
-            return recorded;
+            return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
         }
         dMark = TickClock::now();
         if (stageOverridesScratch.size() < 1u) stageOverridesScratch.resize(1u);
@@ -6379,9 +6377,7 @@ private:
         totals.hotSplit[5] += elapsed(hMark);
         if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
         totals.dispatchSplit[1] += elapsed(dMark);
-        const bool recorded = recordBound(context, dispatch, dispatch.stages, groups, written, reason);
-        if (recorded) finishGpuImages(context, dispatch);
-        return recorded;
+        return recordBound(context, dispatch, dispatch.stages, groups, written, reason);
     }
 
     bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason) {
@@ -8021,6 +8017,7 @@ private:
             }
             if (indirect) runAccessScratch.push_back({dispatch.operation.dispatch.indirectAddress, dispatch.operation.dispatch.indirectAddress + 3u * sizeof(std::uint32_t), Graphics::Recorder::RunAccessBuffer});
             if (!written.empty()) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+            if (gpuImagesProgram(dispatch) != nullptr) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessBuffer});
             mergeRunAccesses(runAccessScratch);
         }
         const bool runWasOpen = runs && recorder->RunOpen();
@@ -10747,13 +10744,17 @@ private:
             std::shared_ptr<const void> owner;
             std::shared_ptr<Images::Surface> record;
             const Heap::DeferredImage deferred{0u, requests.image};
-            if (ownsImages() && ownedSampledSlot(context, program, deferred, out.slot, &owner, &record)) {
+            if (ownsImages()) {
+                if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, nullptr, requests.creates)) {
+                    refusal = "no record";
+                    return false;
+                }
                 out.owner = std::move(owner);
                 if (record != nullptr) {
                     const auto generation = record->generation;
-                    out.current = [held = std::weak_ptr<Images::Surface>(record), generation] {
+                    out.current = [held = std::weak_ptr<Images::Surface>(record), generation, heap = Resolve::HeapDevice()] {
                         const auto surface = held.lock();
-                        return surface != nullptr && Images::Current(*surface, generation);
+                        return surface != nullptr && Images::Current(*surface, generation) && Resolve::HeapDevice() == heap;
                     };
                 }
             } else if (!Resolve::BindImageSlot(requests.image, out.slot, out.owner)) {
@@ -10780,15 +10781,10 @@ private:
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
         if (notes.unbound != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageUnbound, 0u, "a missed T# stays a miss until it binds");
         if (notes.full != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageTableFull, 0u, "the GPU image table is full");
-        if (dispatch || !context.recorder->RenderPassOpen()) {
+        if (!dispatch && !context.recorder->RenderPassOpen()) {
             Graphics::RecordMemoryBarrier(context, context.recorder->Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         }
         return true;
-    }
-
-    void finishGpuImages(const Context& context, const Resolve::ResolvedDraw& work) {
-        if (gpuImagesProgram(work) == nullptr || context.recorder == nullptr || context.recorder->RenderPassOpen()) return;
-        Graphics::RecordMemoryBarrier(context, context.recorder->Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u);
     }
 
     bool bindOwnedSampled(const Context& context, const Resolve::ResolvedStage& stage, std::vector<std::uint32_t>& slots, const Heap::DeferredImage& deferred, const SampledHoist* hoist = nullptr) {
@@ -10809,7 +10805,23 @@ private:
         return false;
     }
 
-    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr) {
+    std::shared_ptr<Images::Surface> heldRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t& layer) {
+        const auto overlapping = table.Overlapping(key.address, key.bytes);
+        for (const auto& record : overlapping) {
+            if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
+            table.Touch(*record);
+            if (refreshesRecords() && table.RefreshIfChanged(record)) {
+                totals.recordsRefreshed++;
+                if (context.recorder != nullptr) drainSurfaces(context, *context.recorder);
+            }
+            return record;
+        }
+        auto containing = layersOfRecord(overlapping, key, layer);
+        if (containing != nullptr) table.Touch(*containing);
+        return containing;
+    }
+
+    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true) {
         const auto codeAddress = program.codeAddress;
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return false;
@@ -10949,7 +10961,7 @@ private:
         if (!Resolve::SampledRecordsAll() && !table->Holds(surface.address, surface.bytes)) return false;
         if (Images::DepthRecordsOn()) {
             const auto layers = key->view.lastArray + 1u;
-            if (gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u && surface.bytes != 0u && surface.bytes % layers == 0u && surface.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kZ64KBX) && (surface.format == 7u || surface.format == 20u || surface.format == 22u)) {
+            if (creates && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u && surface.bytes != 0u && surface.bytes % layers == 0u && surface.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kZ64KBX) && (surface.format == 7u || surface.format == 20u || surface.format == 22u)) {
                 std::vector<std::shared_ptr<Images::DepthRecord>> sources;
                 if (auto array = Images::Depths().ArrayAt(context, surface.address, layers, surface.width, surface.height, surface.bytes / layers, sources)) {
                     std::uint32_t arraySlot = 0;
@@ -10968,7 +10980,7 @@ private:
             if (auto depth = Images::Depths().At(surface.address, stencilPlane); depth != nullptr && depthSampleCompatible(depth->Key(), surface, stencilPlane)) {
                 if (depthSampledLines < 64u && seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray) + "-" + std::to_string(layers) + " by " + std::to_string(Downgrades::ProgramHash(codeAddress))).second && ++depthSampledLines != 0u) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
                 const bool arrayKind = deferred.request.kind >= ShaderRecompiler::RuntimeAbi::FirstImageBinding && (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u == 3u;
-                if (!stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
+                if (creates && !stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
                     std::vector<std::shared_ptr<Images::DepthRecord>> sources;
                     if (auto array = Images::Depths().ArrayAt(context, surface.address, layers, sources)) {
                         std::uint32_t arraySlot = 0;
@@ -11023,7 +11035,8 @@ private:
         std::uint32_t layer = 0;
         Absorbed absorbed;
         askOrigin = "sampled";
-        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain);
+        auto record = creates ? ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain) : heldRecord(context, *table, surface, layer);
+        if (record == nullptr && !creates) return false;
         if (record == nullptr && why.empty()) {
             layer = 0;
             record = table->Create(surface, deferred.request.words, why);
