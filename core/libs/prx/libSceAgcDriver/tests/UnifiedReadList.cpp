@@ -529,7 +529,7 @@ void FillBranch(BranchLayout& layout, std::uint32_t mode) {
     layout.untaken.words[3] = 0x31016facu;
 }
 
-ReadGraph BranchGraph(bool evaluable) {
+ReadGraph BranchGraph(bool evaluable, bool allBranches = false, bool gatedFlat = false) {
     Graph graph(4);
     const auto mode = graph.Based(0, graph.User(1), 0);
     const auto tested = evaluable ? mode : graph.Binary(NodeOp::IAdd32, graph.Add(GraphNode{}), mode);
@@ -540,13 +540,16 @@ ReadGraph BranchGraph(bool evaluable) {
     const auto secondHigh = graph.Based(0, graph.User(1), 20);
     for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Gated(Role::Buffer, 0, dword, graph.Read(firstLow, firstHigh, dword * 4), 0u);
     for (std::uint32_t dword = 0; dword < 4u; ++dword) graph.Gated(Role::Buffer, 1, dword, graph.Read(secondLow, secondHigh, dword * 4), 1u);
+    if (gatedFlat) graph.Gated(Role::Flat, 0, 0, graph.User(2), 2u);
     graph.Output(Role::Guard, 0, 0, condition);
     auto& read = graph.graph;
     read.blocks = {{condition, {1u, 2u}, {}}, {NoNode, {3u}, {1u}}, {NoNode, {3u}, {0u}}, {NoNode, {}, {}}};
-    read.gates = 2;
+    if (gatedFlat) read.blocks[2].gates.push_back(2u);
+    read.gates = gatedFlat ? 3 : 2;
     read.imageGates = 2;
     read.flatGates = 2;
     read.requiredBlocks.resize(2);
+    read.allBranches = allBranches;
     return read;
 }
 
@@ -632,10 +635,38 @@ void testGuardedBranch() {
         Expect(flipped->signature != list->signature, "guarded, other branch: the two branches learn different signatures");
     }
 
-    SetAllBranches(true);
     FillBranch(*layout, 5u);
-    Expect(shape != nullptr && Compile(shape, layout->userData, memory, nullptr, refusal) == nullptr, "guarded: every branch evaluated needs the untaken source's reads");
-    SetAllBranches(false);
+    const auto every = Classify(BranchGraph(true, true), refusal);
+    Expect(every != nullptr && Compile(every, layout->userData, memory, nullptr, refusal) == nullptr, "guarded: every branch evaluated needs the untaken source's reads");
+}
+
+void testAllBranchesGuards() {
+    auto layout = std::make_unique<BranchLayout>();
+    FillBranch(*layout, 5u);
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->table), Region(layout->taken), Region(layout->untaken)};
+    const auto ungated = Learn(BranchGraph(true, true), layout->userData, memory, "every branch, no gated flat slot");
+    if (ungated != nullptr) {
+        Expect(ungated->shape->guardLeaves.empty(), "every branch, no gated flat slot: the guards decide nothing and key no word");
+        Expect(ungated->patches.size() == 8u, "every branch, no gated flat slot: both sources are patched");
+        RunState state;
+        layout->table.words[0] = 0u;
+        ExpectOutcome(RunGuest(*ungated, layout->userData, state), Outcome::Hit, "every branch, no gated flat slot: a flipped condition word");
+        layout->table.words[0] = 5u;
+    }
+    const auto gated = Learn(BranchGraph(true, true, true), layout->userData, memory, "every branch, gated flat slot");
+    if (gated != nullptr) {
+        Expect(!gated->shape->guardLeaves.empty(), "every branch, gated flat slot: the guard keys its words");
+        Expect(gated->patches.size() == 9u, "every branch, gated flat slot: both sources and the taken flat slot are patched");
+        RunState state;
+        ExpectOutcome(RunGuest(*gated, layout->userData, state), Outcome::Hit, "every branch, gated flat slot: same memory");
+        layout->table.words[0] = 0u;
+        ExpectOutcome(RunGuest(*gated, layout->userData, state), Outcome::KeyChanged, "every branch, gated flat slot: a flipped condition word");
+        Expect(state.guardChanged, "every branch, gated flat slot: the flip is a guard change");
+        layout->table.words[0] = 5u;
+    }
+    FillBranch(*layout, 0u);
+    const auto untakenFlat = Learn(BranchGraph(true, true, true), layout->userData, memory, "every branch, gated flat slot not taken");
+    if (untakenFlat != nullptr) Expect(untakenFlat->patches.size() == 8u, "every branch, gated flat slot not taken: the flat slot is not patched");
 }
 
 void testGuardNotEvaluable() {
@@ -828,6 +859,7 @@ int main() {
     testEquivalenceWithCapture();
     testGuardedBranch();
     testGuardNotEvaluable();
+    testAllBranchesGuards();
     testGuardedEquivalenceWithCapture();
     benchmark();
     benchmarkGuarded();

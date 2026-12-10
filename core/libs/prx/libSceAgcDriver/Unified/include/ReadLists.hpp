@@ -115,6 +115,7 @@ struct ReadGraph {
     std::uint32_t flatGates = 0;
     std::vector<std::vector<std::uint32_t>> requiredBlocks;
     std::vector<std::uint32_t> imageSources;
+    bool allBranches = false;
 };
 
 enum class LeafKind : std::uint8_t { Pass, Key, Address, Image };

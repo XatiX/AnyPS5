@@ -43,6 +43,31 @@ struct LeafUse {
     std::uint32_t mask = 0;
 };
 
+bool guardsDecide(const ReadGraph& graph) {
+    if (!graph.allBranches) return true;
+    std::vector<std::uint8_t> reopened(graph.gates, 0u);
+    for (const auto& block : graph.blocks) {
+        for (const auto gate : block.gates) {
+            if (gate >= graph.flatGates) return true;
+            if (gate < reopened.size()) reopened[gate] = 1u;
+        }
+    }
+    bool required = false;
+    for (std::size_t source = 0; source < graph.requiredBlocks.size(); ++source) {
+        if (graph.requiredBlocks[source].empty()) continue;
+        required = true;
+        if (source >= reopened.size() || reopened[source] == 0u) return true;
+    }
+    if (!required) return false;
+    for (std::size_t image = 0; image < graph.imageSources.size(); ++image) {
+        const auto source = graph.imageSources[image];
+        if (source >= graph.requiredBlocks.size() || graph.requiredBlocks[source].empty()) continue;
+        const auto gate = graph.imageGates + image;
+        if (gate >= reopened.size() || reopened[gate] == 0u) return true;
+    }
+    return false;
+}
+
 class Classifier {
 public:
     explicit Classifier(const ReadGraph& graph) : graph(graph), genericSeen(graph.nodes.size(), 0u), readSeen(graph.nodes.size(), 0u), leafOfNode(graph.nodes.size(), NoLeaf), uses(graph.userWords) {}
@@ -62,6 +87,7 @@ public:
             if (leaf == NoLeaf) return false;
             outputUse(leaf, output, position);
         }
+        if (!guardsDecide(graph)) return refusal == nullptr;
         guardWalk = true;
         for (const auto& output : graph.outputs) {
             if (output.role == Role::Guard) generic(output.node, 0);
@@ -826,7 +852,7 @@ const char* walkBlocks(const ReadGraph& graph, Learner& learner, std::vector<std
             if (source < graph.requiredBlocks.size() && !graph.requiredBlocks[source].empty() && active[source] == 0u) active[graph.imageGates + image] = 0u;
         }
     }
-    if (AllBranches()) {
+    if (graph.allBranches) {
         for (const auto& block : graph.blocks) {
             for (const auto gate : block.gates) {
                 if (gate < graph.flatGates) active[gate] = 1u;
@@ -899,7 +925,7 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
     const auto& nodes = shape->graph.nodes;
     std::vector<std::uint32_t> pending;
     for (const auto& output : shape->graph.outputs) {
-        if (output.role == Role::Guard) pending.push_back(output.node);
+        if (output.role == Role::Guard && guardsDecide(shape->graph)) pending.push_back(output.node);
     }
     if (!pending.empty()) {
         shape->guardLeaves.assign(leaves, 0u);
@@ -1254,6 +1280,7 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
             graph.nodes.clear();
             return graph;
         }
+        graph.allBranches = AllBranches();
         graph.imageGates = sourceGates;
         graph.flatGates = flatGates;
         graph.gates = flatGates + static_cast<std::uint32_t>(plan.srtReads.size());
@@ -1307,21 +1334,23 @@ std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompil
         std::shared_ptr<const ShaderRecompiler::IrResourcePlan> plan;
         std::uint32_t userWords = 0;
         bool gpuTables = false;
+        bool allBranches = false;
         std::shared_ptr<const Shape> shape;
         const char* refusal = nullptr;
     };
     constexpr std::size_t Slots = 256;
     thread_local std::vector<Slot> slots(Slots);
     const auto key = reinterpret_cast<std::uintptr_t>(plan.get());
+    const bool allBranches = AllBranches();
     auto& slot = slots[((key >> 4u) ^ (key >> 13u) ^ userWords ^ (gpuTables ? 1u : 0u)) % Slots];
-    if (slot.plan == plan && slot.userWords == userWords && slot.gpuTables == gpuTables) {
+    if (slot.plan == plan && slot.userWords == userWords && slot.gpuTables == gpuTables && slot.allBranches == allBranches) {
         refusal = slot.refusal;
         return slot.shape;
     }
     auto graph = GraphFromPlan(*plan, userWords, refusal, gpuTables);
     std::shared_ptr<const Shape> shape;
     if (refusal == nullptr) shape = Classify(std::move(graph), refusal);
-    slot = {plan, userWords, gpuTables, shape, refusal};
+    slot = {plan, userWords, gpuTables, allBranches, shape, refusal};
     return shape;
 }
 
