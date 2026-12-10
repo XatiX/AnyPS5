@@ -418,7 +418,7 @@ void DeviceTable::NoteEligible(bool readList, bool plan) {
 }
 
 bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, PrepareNotes& notes, std::string& reason) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     try {
         const auto open = recorder.OpenSerial();
         directory.Release(recorder.CompletedThrough());
@@ -451,6 +451,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
         reason = std::string("device image table: ") + error.what();
         return false;
     }
+    lock.unlock();
     MaybeReport();
     return true;
 }
