@@ -854,8 +854,13 @@ void testGpuWrittenTable(const Fixture& served) {
     auto large = HostOf(served);
     GpuImages::FormNotes largeNotes;
     const auto none = FormOn(served, large, largeNotes);
-    guest.srt[2] = saved;
     Expect(none != nullptr && none->keys.empty() && largeNotes.skipped[static_cast<std::size_t>(GpuImages::TableSkip::TooLarge)] == 1u && large.reads < 64u, "too large: a table past the CPU path's key limit was read");
+    guest.srt[2] = 512u;
+    auto medium = HostOf(served);
+    GpuImages::FormNotes mediumNotes;
+    const auto skipped = FormOn(served, medium, mediumNotes);
+    guest.srt[2] = saved;
+    Expect(skipped != nullptr && skipped->keys.empty() && mediumNotes.skipped[static_cast<std::size_t>(GpuImages::TableSkip::TooLarge)] == 1u && medium.reads < 64u, "too large: a table past the stream-order key cap was read");
 }
 
 struct OrderedRecords {

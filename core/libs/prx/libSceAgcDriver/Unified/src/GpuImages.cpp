@@ -218,6 +218,8 @@ void readColumn(const ColumnRef& ref, const TableSource& source, FormNotes& note
         size = stride == 0u ? ref.heap[2] : static_cast<std::uint64_t>(stride) * ref.heap[2];
         records = Table::ScalarBufferRecords(column.addend, column.stride, column.offset, size);
     }
+    constexpr std::uint32_t MaxStreamTableRecords = 256u;
+    constexpr std::uint32_t MaxStreamTableKeys = 512u;
     records = std::min(records, Table::KeyRecords(column.maxKey, column.stride));
     std::vector<std::uint32_t> chosen;
     if (ref.narrowed) {
@@ -230,8 +232,12 @@ void readColumn(const ColumnRef& ref, const TableSource& source, FormNotes& note
         }
         std::ranges::sort(chosen);
         chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+        if (chosen.size() > MaxStreamTableRecords || static_cast<std::uint64_t>(chosen.size()) * ref.uses.size() > MaxStreamTableKeys) {
+            noteSkip(notes, TableSkip::TooLarge);
+            return;
+        }
     } else {
-        if (records > Table::MaxKeys) {
+        if (records > MaxStreamTableRecords || static_cast<std::uint64_t>(records) * ref.uses.size() > MaxStreamTableKeys) {
             noteSkip(notes, TableSkip::TooLarge);
             return;
         }
