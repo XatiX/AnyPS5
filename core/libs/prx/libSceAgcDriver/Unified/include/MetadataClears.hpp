@@ -80,6 +80,14 @@ private:
     mutable std::mutex mutex;
     std::map<std::uint64_t, Target> targets;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> spans;
+    struct FlatSpan {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t prefixMaxEnd = 0;
+        std::uint64_t tag = 0;
+    };
+    std::vector<FlatSpan> flatSpans;
+    bool flatSpansDirty = false;
     std::uint64_t longestSpan = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
     std::size_t earlyNext = 0;

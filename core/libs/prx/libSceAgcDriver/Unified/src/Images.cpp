@@ -656,25 +656,25 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlappingIn(std::span
     if (staleFlatDirty) {
         staleFlat.clear();
         staleFlat.reserve(stale.size());
+        std::uint64_t maxEnd = 0u;
         for (const auto& [addr, surface] : stale) {
-            staleFlat.push_back({addr, surface->key.address + surface->key.bytes, surface});
+            const auto sEnd = addr <= std::numeric_limits<std::uint64_t>::max() - surface->key.bytes ? addr + surface->key.bytes : std::numeric_limits<std::uint64_t>::max();
+            maxEnd = std::max(maxEnd, sEnd);
+            staleFlat.push_back({addr, sEnd, maxEnd, surface});
         }
         staleFlatDirty = false;
     }
     if (staleFlat.empty()) return found;
     const std::uint64_t staleMin = staleFlat.front().begin;
-    const std::uint64_t staleLast = staleFlat.back().begin;
-    const std::uint64_t staleMaxEnd = staleLast <= std::numeric_limits<std::uint64_t>::max() - staleSpan ? staleLast + staleSpan : std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t staleMaxEnd = staleFlat.back().prefixMaxEnd;
     const bool smallFlat = staleFlat.size() <= 32u;
     for (const auto& [address, bytes] : ranges) {
         if (bytes == 0u) continue;
         const auto end = address <= std::numeric_limits<std::uint64_t>::max() - bytes ? address + bytes : std::numeric_limits<std::uint64_t>::max();
         if (end <= staleMin || address >= staleMaxEnd) continue;
-        auto it = staleFlat.begin();
-        if (!smallFlat) {
-            const auto bound = address > staleSpan ? address - staleSpan : 0u;
-            it = std::lower_bound(staleFlat.begin(), staleFlat.end(), bound, [](const StaleSpan& span, std::uint64_t value) { return span.begin < value; });
-        }
+        auto it = smallFlat
+            ? staleFlat.begin()
+            : std::upper_bound(staleFlat.begin(), staleFlat.end(), address, [](std::uint64_t value, const StaleSpan& span) { return value < span.prefixMaxEnd; });
         for (; it != staleFlat.end() && it->begin < end; ++it) {
             if (it->end > address && std::ranges::none_of(found, [&](const auto& held) { return held.get() == it->surface.get(); })) found.push_back(it->surface);
         }
@@ -923,6 +923,7 @@ void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {
         return;
     }
     byAddress.emplace(surface->key.address, surface);
+    flatByAddressDirty = true;
     widest = std::max(widest, surface->key.bytes);
 }
 
@@ -933,6 +934,7 @@ void SurfaceTable::unindexSurface(const Surface& surface) {
     for (auto at = first; at != last; ++at) {
         if (at->second.get() != &surface) continue;
         byAddress.erase(at);
+        flatByAddressDirty = true;
         break;
     }
     Events::Images().Note(surface.key.address, surface.key.bytes, Events::ImageSetOwner);
@@ -944,9 +946,24 @@ bool SurfaceTable::visitOverlapping(std::uint64_t address, std::uint64_t bytes, 
     for (const auto& surface : large) {
         if (surface->key.address < end && address < surface->key.address + surface->key.bytes && visit(surface)) return true;
     }
-    for (auto at = byAddress.lower_bound(address > widest ? address - widest : 0u); at != byAddress.end() && at->first < end; ++at) {
-        const auto& key = at->second->key;
-        if (address < key.address + key.bytes && visit(at->second)) return true;
+    if (flatByAddressDirty) {
+        flatByAddress.clear();
+        flatByAddress.reserve(byAddress.size());
+        std::uint64_t maxEnd = 0u;
+        for (const auto& [addr, surface] : byAddress) {
+            const auto sEnd = addr <= std::numeric_limits<std::uint64_t>::max() - surface->key.bytes ? addr + surface->key.bytes : std::numeric_limits<std::uint64_t>::max();
+            maxEnd = std::max(maxEnd, sEnd);
+            flatByAddress.push_back({addr, sEnd, maxEnd, surface});
+        }
+        flatByAddressDirty = false;
+    }
+    if (!flatByAddress.empty() && end > flatByAddress.front().begin && address < flatByAddress.back().prefixMaxEnd) {
+        auto it = flatByAddress.size() <= 32u
+            ? flatByAddress.begin()
+            : std::upper_bound(flatByAddress.begin(), flatByAddress.end(), address, [](std::uint64_t value, const AddressSpan& span) { return value < span.prefixMaxEnd; });
+        for (; it != flatByAddress.end() && it->begin < end; ++it) {
+            if (address < it->end && visit(it->surface)) return true;
+        }
     }
     return false;
 }

@@ -121,8 +121,14 @@ void MetadataClears::forgetLocked(std::uint64_t address) {
     const auto found = targets.find(address);
     if (found == targets.end()) return;
     auto& target = found->second;
-    if (target.dcc != 0u) spans.erase({target.dcc, address * 2u});
-    if (target.cmask != 0u) spans.erase({target.cmask, address * 2u + 1u});
+    if (target.dcc != 0u) {
+        spans.erase({target.dcc, address * 2u});
+        flatSpansDirty = true;
+    }
+    if (target.cmask != 0u) {
+        spans.erase({target.cmask, address * 2u + 1u});
+        flatSpansDirty = true;
+    }
     setPending(address, target, false, false);
     targets.erase(found);
 }
@@ -136,6 +142,7 @@ void MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
     }
     for (const auto& key : stale) {
         spans.erase(key);
+        flatSpansDirty = true;
         const auto found = targets.find(key.second / 2u);
         if (found == targets.end()) continue;
         auto& other = found->second;
@@ -163,8 +170,14 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
         if (color.cmaskFastClear) detachOthersLocked(color.address, color.cmaskAddress, color.cmaskBytes);
     }
     auto& target = targets[color.address];
-    if (target.dcc != 0u) spans.erase({target.dcc, color.address * 2u});
-    if (target.cmask != 0u) spans.erase({target.cmask, color.address * 2u + 1u});
+    if (target.dcc != 0u) {
+        spans.erase({target.dcc, color.address * 2u});
+        flatSpansDirty = true;
+    }
+    if (target.cmask != 0u) {
+        spans.erase({target.cmask, color.address * 2u + 1u});
+        flatSpansDirty = true;
+    }
     const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
     if (target.bytes != color.bytes || target.dcc != color.dccAddress) setPending(color.address, target, false, target.cmaskPending);
     if (target.bytes != color.bytes || target.cmask != cmask) setPending(color.address, target, target.dccPending, false);
@@ -199,10 +212,12 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     if (target.dcc != 0u) {
         spans[{target.dcc, color.address * 2u}] = target.dcc + target.dccKeys;
         longestSpan = std::max(longestSpan, target.dccKeys);
+        flatSpansDirty = true;
     }
     if (target.cmask != 0u) {
         spans[{target.cmask, color.address * 2u + 1u}] = target.cmask + target.cmaskBytes;
         longestSpan = std::max(longestSpan, target.cmaskBytes);
+        flatSpansDirty = true;
     }
 }
 
@@ -223,20 +238,35 @@ void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::ui
 void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) {
     static const bool scans = std::getenv("APS5_RECODE_METADATA_WRITE_SCAN") != nullptr;
     if (!scans) {
-        const auto from = address > longestSpan ? address - longestSpan : 0u;
+        if (flatSpansDirty) {
+            flatSpans.clear();
+            flatSpans.reserve(spans.size());
+            std::uint64_t maxEnd = 0u;
+            for (const auto& [key, spanEnd] : spans) {
+                maxEnd = std::max(maxEnd, spanEnd);
+                flatSpans.push_back({key.first, spanEnd, maxEnd, key.second});
+            }
+            flatSpansDirty = false;
+        }
         bool matched = false;
-        for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < address + size; ++span) {
-            if (span->second <= address) continue;
-            const auto found = targets.find(span->first.second / 2u);
-            if (found == targets.end()) continue;
-            matched = true;
-            auto& target = found->second;
-            if ((span->first.second & 1u) != 0u) {
-                if (!target.cmaskPending) counts.pendingCmask++;
-                setPending(found->first, target, target.dccPending, true);
-            } else {
-                if (!target.dccPending) counts.pendingDcc++;
-                setPending(found->first, target, true, target.cmaskPending);
+        const auto end = address <= std::numeric_limits<std::uint64_t>::max() - size ? address + size : std::numeric_limits<std::uint64_t>::max();
+        if (!flatSpans.empty() && end > flatSpans.front().begin && address < flatSpans.back().prefixMaxEnd) {
+            auto it = flatSpans.size() <= 32u
+                ? flatSpans.begin()
+                : std::upper_bound(flatSpans.begin(), flatSpans.end(), address, [](std::uint64_t value, const FlatSpan& span) { return value < span.prefixMaxEnd; });
+            for (; it != flatSpans.end() && it->begin < end; ++it) {
+                if (it->end <= address) continue;
+                const auto found = targets.find(it->tag / 2u);
+                if (found == targets.end()) continue;
+                matched = true;
+                auto& target = found->second;
+                if ((it->tag & 1u) != 0u) {
+                    if (!target.cmaskPending) counts.pendingCmask++;
+                    setPending(found->first, target, target.dccPending, true);
+                } else {
+                    if (!target.dccPending) counts.pendingDcc++;
+                    setPending(found->first, target, true, target.cmaskPending);
+                }
             }
         }
         if (!matched && keepsEarlyWrites()) {
