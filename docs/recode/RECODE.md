@@ -594,6 +594,37 @@ record plan by the run's structural keys, so a run that moved still replays.
 - Expect: all on no slower than all off where plans miss (record 26.3 towards 21 us an operation
   before C2a to C2d pay).
 
+**Cycle 2 closed (2026-12-10, libs `r1743`, commit `c5a551ea2b`).** Lane replay hit rate rose from
+3.3 % to 72.1 %, record replay from 0 % to 63.7 % of operations, private commit dropped 17.1 ->
+13.2 GB (-3.9 GB) and VRAM 7.9 -> 6.5 GB (-1.4 GB), and GPU-owned faults dropped 32.0 -> 3.6 per
+frame. Frame p50 stayed 63.9 ms against 60.7 ms all off because GPU busy rose 64.3 % -> 83.8 %
+(+14.5 ms GPU/frame, dragging `host copy` 35.6 -> 59.8 ms and `RenderThread` to 46.1 % fence spin)
+from ~97 `ALL_COMMANDS` GPU image table publication barriers/frame and 2,019 render-pass breaks per
+10 s, while 55.8 % of tape draws and 16.7 % (`Prepatched` indirect draws) stayed on the partial path
+(`record` 42.8 ms).
+
+### Cycle 3 (selected by measured frame-time impact)
+
+**C3a. Eliminate GPU image table publication barriers and pass breaks** (4.5).
+- `#1` frame-time bottleneck: GPU busy 64.3 % -> 83.8 % (+14.5 ms GPU/frame); 14,947 publications
+  (~97/frame, each bracketed by `ALL_COMMANDS_BIT` barriers) and 2,019 render-pass breaks per 10 s
+  (912 `batch`, 688 `miss`, 414 `check`).
+- Narrow publication barriers (`TRANSFER_BIT` -> shader stage/read only, no `ALL_COMMANDS_BIT`
+  stalls), coalesce/batch publications outside render passes, double-buffer/version miss-ring
+  switches so `batch` breaks drop toward 0, and A/B test `APS5_RECODE_GPU_IMAGE_TABLE_STAGES=compute`
+  vs `all` GPU cost.
+- Expect: GPU busy back toward 64-68 %, `host copy` 59.8 -> ~35 ms, `RenderThread` fence spin down.
+
+**C3b. Promote partial tape draws (55.8 %) and prepatched indirect draws (16.7 %) to full record-tape emission** (4.4).
+- `#1` CPU bottleneck: `record` 42.8 ms (target < 15 ms). Put `Prepatched` indirect draws on the
+  tape and lift the blockers keeping 55.8 % of draws and 35.7 % of dispatches on the partial path.
+- Expect: full tape emission from 52.6 ops/frame toward >1,000 ops/frame; `record` 42.8 -> <20 ms.
+
+**C3c. Cut beach write faults (904/frame, 33.1 ms handler) via `MEM_WRITE_WATCH` (`GetWriteWatch`) and skip unpaid stream-memory gates** (4.3).
+- Skip `StreamMemory` per-op checks cleanly when 0 eligible regions exist, and move dirty-page
+  tracking off page-protection faults onto `MEM_WRITE_WATCH` (`WindowsMappings`).
+- Expect: write faults from ~900/frame toward <150/frame and game-thread fault handler 33.1 -> <5 ms.
+
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry
 (`archive\notes\PICTURE-FAULTS.md`); Yōtei indirect argument records clobbered (old C13 item 1);
@@ -714,6 +745,10 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 
 | Fact | Value | Source |
 |---|---|---|
+| Cycle 2 retime, 007 beach (`r1743`, `c5a551ea2b`, second runs) | all off (`rt2-off-1743-b`): p50 60.7 ms, p90 65.9 ms (161-165 frames/10 s), GPU busy 64.3 % (nvidia-smi); all on (`rt2-1743-on-b`): p50 63.9 ms, p90 75.3 ms (154-157 frames/10 s), GPU busy 83.8 %. All off against all on, a frame: resolve 59.4 against 63.3 ms (31.2 us x 1,901 against 117.5 us x 539), record 43.7 against 42.8 ms (23.0 against 22.2 us), host copy 35.6 against 59.8 ms, write faults 881 against 904 (handler 21.4 against 33.1 ms), GPU-owned faults 32.0 against 3.6; RenderThread 88-89 against 97 %, record 83-85 against 68-69 %, encoder 84-85 against 50-53 %, lane 37-40 against 47-49 %, builders 36-40 against 15-19 %; peaks private 17.1 against 13.2 GB (-3.9 GB), VRAM 7.9 against 6.5 GB (-1.4 GB). All on adds decode 4.86 ms, read list 0.79 ms, replay 10.53 ms (7.6 us x 1,392), record replay 20.53 ms (16.7 us x 1,230), record emit 1.33 ms | `rt2-off-1743-b`, `rt2-1743-on-b`, 2026-12-10 |
+| Cycle 2 replay & GPU image table census (`r1743`, `rt2-1743-on-b`) | lane replay 72.1 % of draws and dispatches (214,441 of 297,402; 40,768 indirect draws replayed); record replay 63.7 % of operations (1,230/frame), tape draws full 1.0 % / partial 55.8 % / ineligible 16.7 % (34,085 prepatched indirect draws ineligible), dispatches full 6.5 % / partial 35.7 %, emitted 52.6/frame; GPU image table: 109,672 stages served, 49.8 misses/frame (5,384 after record changes, 1,034 new), 4,323 slots live, 0 evicted, 14,947 publications (~97/frame, each with `ALL_COMMANDS` barriers), 2,019 render-pass breaks (912 batch, 688 miss, 414 check), 5,516 streamed ring switches, 10,004 keys checked in stream order (9,631 current, 94,725 prepare fast); stream memory: 0 eligible regions at the beach | `rt2-1743-on-b`, 2026-12-10 |
+| Sampled Cycle 2 all-on beach (`rt2-1743-on-sample`, 145-185 s, p50 63.2 ms) | record thread (`loop`) 20.7 % idle (`WaitForWake` 13.4 %) and 79.2 % `Runner::Step` (`draw` 43.2 % [`recordWithSlots` 31.9 %, `recordBound` 11.0 %, `bindDeferredImages` 7.5 %, `writeWordsToRing` 7.5 %, `prepareGpuImages` 5.3 %], `dispatch` 28.4 %; self: `ChangeLog::noteBucket`/`Note`/`ChangedSincePrecise` 4.6 %, `digestKnownBytes` 1.5 %, `guardStream` 1.0 %); lane ~58 % idle; builders 85.9 % idle (`SrtTape::Run` 23.1 %, `CopyGuestBytes` 21.4 %); `RenderThread` 46.1 % `sceKernelReadTsc` fence spin, 46.0 % game code, 3.2 % guest write faults | `rt2-1743-on-sample`, 2026-12-10 |
+| Cycle 2 device loss fix (`c5a551ea2b`, `r1743`) | `DeviceTable::publish` wrote newly-inserted buckets through the CPU mapping (`writeBucket`) while earlier batches were in flight, exposing `UPDATE_AFTER_BIND` descriptor slots updated after those batches were submitted and causing 6/6 `read invalid at 0x86.../0x87...` faults. Streaming inserts when `CompletedThrough() + 1 < batch` eliminated the fault (0 device losses across `c2-all-k` 240 s and all `rt2-*-1743-*` runs) | `c2-all-k`, `rt2-*-1743-*`, 2026-12-10 |
 | Cycle 1 retime, 007 beach (r1729, second runs) | all off: p50 56.2 ms (175-178 frames per 10 s), GPU busy 62.9 % (nvidia-smi); all on: 63.7 ms (155-157), 66.2 %. All off against all on, a frame: resolve 55-60 against 62-66 ms (28.7-31.6 against 33.5-35.8 us an operation), record 40.2 against 50.4 ms (21.0 against 26.3 us), host copy 34.8 against 42.1 ms, write faults 754 against 870 (handler 18.0 against 23.8 ms), GPU-owned faults 31 against 5.4; encoder 85-88 against 54-55 % of a core, render thread 89-90 against 96-97 %; peaks private 17.4 against 17.6 GB, VRAM 7.2 against 7.8 GB. All on adds the structural-key decode stage, 5.2 ms (1.2 us x 4,234) | `rt1-off-b`, `rt1-on-b`, 2026-12-10 |
 | Cycle 1 replay census at the beach (all on, r1729) | lane replay 3.3 % of draws and dispatches (63 a frame, 12.5 us each in the stage counter); lane misses: no plan 79 %, GPU-written (indirect draws) 16.5 %, a read-list key word changed about 4 %; 2,425 of 3,280 stages a frame have no read list (since start: control flow 112,503, image tables 42,144); record tape full hits: draws 0.3 %, dispatches 1.3 % (tape misses "no lane plan" 98.4 % and 93 %); record replay 30 operations a frame at 17.8 us, emit 12 at 13.7 us | `rt1-on-b`, `c1-all-m` |
 | GPU image table at the beach (cycle 1, compute stages only) | 26.2 misses a frame (a miss samples zero for one batch): 36 % after a record change, 64 % new or evicted keys, 0 refreshed in place; per 10 s 28,634 evictions of unused entries and 421 render-pass breaks for publication; `DeviceTable::Prepare` 4.6 % and `Directory::Bind` 1.6 % of the record thread, `Primer::Note` 1.4 % of the lane | `rt1-on-b`, `rt1-on-sample` |
