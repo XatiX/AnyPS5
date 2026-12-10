@@ -257,14 +257,6 @@ private:
     std::unordered_map<std::string, std::uint64_t> recreatedWhy;
     std::chrono::steady_clock::time_point recreatedReported = std::chrono::steady_clock::now();
     std::multimap<std::uint64_t, std::shared_ptr<Surface>> byAddress;
-    struct AddressSpan {
-        std::uint64_t begin = 0;
-        std::uint64_t end = 0;
-        std::uint64_t prefixMaxEnd = 0;
-        std::shared_ptr<Surface> surface;
-    };
-    mutable std::vector<AddressSpan> flatByAddress;
-    mutable bool flatByAddressDirty = false;
     std::vector<std::shared_ptr<Surface>> large;
     std::uint64_t widest = 0;
     Occupancy occupancy;

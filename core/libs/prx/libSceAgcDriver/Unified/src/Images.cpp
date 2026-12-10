@@ -923,7 +923,6 @@ void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {
         return;
     }
     byAddress.emplace(surface->key.address, surface);
-    flatByAddressDirty = true;
     widest = std::max(widest, surface->key.bytes);
 }
 
@@ -934,7 +933,6 @@ void SurfaceTable::unindexSurface(const Surface& surface) {
     for (auto at = first; at != last; ++at) {
         if (at->second.get() != &surface) continue;
         byAddress.erase(at);
-        flatByAddressDirty = true;
         break;
     }
     Events::Images().Note(surface.key.address, surface.key.bytes, Events::ImageSetOwner);
@@ -942,28 +940,14 @@ void SurfaceTable::unindexSurface(const Surface& surface) {
 
 template<typename TVisit>
 bool SurfaceTable::visitOverlapping(std::uint64_t address, std::uint64_t bytes, TVisit&& visit) const {
+    if (!occupancy.Occupied(address, bytes)) return false;
     const auto end = address + bytes;
     for (const auto& surface : large) {
         if (surface->key.address < end && address < surface->key.address + surface->key.bytes && visit(surface)) return true;
     }
-    if (flatByAddressDirty) {
-        flatByAddress.clear();
-        flatByAddress.reserve(byAddress.size());
-        std::uint64_t maxEnd = 0u;
-        for (const auto& [addr, surface] : byAddress) {
-            const auto sEnd = addr <= std::numeric_limits<std::uint64_t>::max() - surface->key.bytes ? addr + surface->key.bytes : std::numeric_limits<std::uint64_t>::max();
-            maxEnd = std::max(maxEnd, sEnd);
-            flatByAddress.push_back({addr, sEnd, maxEnd, surface});
-        }
-        flatByAddressDirty = false;
-    }
-    if (!flatByAddress.empty() && end > flatByAddress.front().begin && address < flatByAddress.back().prefixMaxEnd) {
-        auto it = flatByAddress.size() <= 32u
-            ? flatByAddress.begin()
-            : std::upper_bound(flatByAddress.begin(), flatByAddress.end(), address, [](std::uint64_t value, const AddressSpan& span) { return value < span.prefixMaxEnd; });
-        for (; it != flatByAddress.end() && it->begin < end; ++it) {
-            if (address < it->end && visit(it->surface)) return true;
-        }
+    for (auto at = byAddress.lower_bound(address > widest ? address - widest : 0u); at != byAddress.end() && at->first < end; ++at) {
+        const auto& key = at->second->key;
+        if (address < key.address + key.bytes && visit(at->second)) return true;
     }
     return false;
 }
