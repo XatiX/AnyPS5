@@ -843,7 +843,7 @@ bool shadesPerSample(const ShaderRecompiler::RecompileResult& program) {
 bool heapPipelineLibraryEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_RECODE_HEAP_PIPELINE_LIBRARY");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }

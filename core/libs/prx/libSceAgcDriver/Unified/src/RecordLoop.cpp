@@ -1238,21 +1238,10 @@ private:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
-            for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
-                if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
-            }
-            return false;
-        };
         stage("building a draw pipeline");
         static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
-        static const bool asyncDraws = [] {
-            const char* value = std::getenv("APS5_RECODE_ASYNC_DRAW_PIPELINES");
-            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-        }();
         if (parkable && !buildsInline) {
             if (Record::RecordDrawPipelinePending(device.graphicsContext(), *item.resolved)) {
-                if (asyncDraws && !hasNonTargetWrite(*item.resolved)) return;
                 parkNext = true;
                 parkedForPipeline = true;
                 startAhead(device);
@@ -1264,6 +1253,12 @@ private:
         std::lock_guard lock(RecordMutex());
         stage("recording a draw");
         if (Record::NeedsIndirectPrepatch(device.graphicsContext(), *item.resolved, *item.parameters)) {
+            const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
+                for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
+                    if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
+                }
+                return false;
+            };
             const auto samePassTargets = [](const Graphics::State& a, const Graphics::State& b) {
                 if (a.colors.size() != b.colors.size() || a.depth.has_value() != b.depth.has_value()) return false;
                 for (std::size_t index = 0; index < a.colors.size(); ++index) {
