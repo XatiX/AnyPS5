@@ -661,7 +661,34 @@ void testNoFaultsInChecksOnlyTheTargetRange() {
     Expect(table.NoFaultsIn(Base, 4 * PageBytes), "all pages are fault-free again after consume");
 }
 
+void testWriteWatchTracking() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    table.Register(Base, 4 * PageBytes);
+    table.ConsumeDirty(changes);
+    Expect(!table.AnyWatched() && table.QuietIn(Base, 4 * PageBytes), "watched: clean pages start unwatched and quiet");
+    table.MarkWatched(Base, 3 * PageBytes, 10u);
+    Expect(table.AnyWatched() && table.HasWatchedIn(Base, PageBytes) && !table.HasWatchedIn(Base + 3 * PageBytes, PageBytes), "watched: MarkWatched sets bitmap only on target pages");
+    Expect(!table.QuietIn(Base, PageBytes) && !table.CleanIn(Base, PageBytes), "watched: QuietIn and CleanIn return false on watched pages");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> watchedSpan{{{Base, 2 * PageBytes}}};
+    Expect(!table.NoDirtyIn(watchedSpan, 512u), "watched: NoDirtyIn returns false when watched pages overlap");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> cleanSpan{{{Base + 3 * PageBytes, PageBytes}}};
+    Expect(table.NoDirtyIn(cleanSpan, 512u), "watched: NoDirtyIn stays true for unwatched clean pages");
+    Expect(table.WatchedRuns() == std::vector<DirtyRange>{{Base, 3 * PageBytes}}, "watched: WatchedRuns coalesces contiguous pages");
+    Expect(table.WatchedRunsIn(watchedSpan) == std::vector<DirtyRange>{{Base, 2 * PageBytes}}, "watched: WatchedRunsIn clips to requested spans");
+    table.NoteWatchedWrite(Base / PageBytes, 30u);
+    const auto demoted = table.DemoteIdleWatched(45u, 32u);
+    Expect(demoted == std::vector<ProtectionChange>{{Base + PageBytes, 2 * PageBytes, Protection::ReadOnly}}, "watched: DemoteIdleWatched arms only idle watched pages");
+    Expect(table.HasWatchedIn(Base, PageBytes) && !table.HasWatchedIn(Base + PageBytes, 2 * PageBytes), "watched: recently written page stays watched");
+    static_cast<void>(table.TakeForGpu(Base, PageBytes, true));
+    Expect(!table.AnyWatched(), "watched: TakeForGpu clears watched bit on state transition");
+    table.MarkWatched(Base + 3 * PageBytes, PageBytes, 50u);
+    static_cast<void>(table.Unregister(Base + 3 * PageBytes, PageBytes));
+    Expect(!table.AnyWatched(), "watched: Unregister clears watched bit");
+}
+
 int main() {
+    testWriteWatchTracking();
     testNoFaultsInChecksOnlyTheTargetRange();
     testBusyPagesAreHashedOncePerFrame();
     testFaultOpensItsChunk();

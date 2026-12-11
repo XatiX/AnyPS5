@@ -1044,6 +1044,14 @@ bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t byt
     return WindowsMappings::Get().TrackProtect(address, bytes, static_cast<std::uint8_t>(protection), held);
 }
 
+bool GuestArenaCoreWatchReset_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().CoreWatchReset(address, bytes);
+}
+
+bool GuestArenaCoreWatchPoll_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
+    return WindowsMappings::Get().CoreWatchPoll(address, bytes, pages, count, clear);
+}
+
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) return;
     WindowsMappings::Get().Pin(reinterpret_cast<std::uintptr_t>(pointer), bytes);

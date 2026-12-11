@@ -377,41 +377,51 @@ public:
 
     bool TrackProtect(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
         std::lock_guard lock(mutex);
+        return trackProtectLocked(address, bytes, cap, held);
+    }
+
+    bool CoreWatchReset(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0) return true;
+        std::lock_guard lock(mutex);
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
-        if (cap == CapNone) {
-            coreCaps.erase(coreCaps.lower_bound(start), coreCaps.lower_bound(end));
-        } else {
-            auto hint = coreCaps.lower_bound(start);
-            for (auto page = start; page < end; page += subpageBytes) hint = std::next(coreCaps.insert_or_assign(hint, page, cap));
-        }
-        bool done = true;
-        bool kept = false;
         for (auto cursor = start; cursor < end;) {
-            const auto base = cursor & ~(pageBytes - 1);
-            const auto found = views.find(base);
-            if (found == views.end()) {
-                const auto next = views.lower_bound(base + pageBytes);
-                const auto stop = next == views.end() ? end : std::min(end, next->first);
-                done = protectCommitted(cursor, stop - cursor, capped(PAGE_READWRITE, cap)) && done;
-                cursor = stop;
-                continue;
-            }
-            const auto& view = found->second;
-            const auto stop = std::min(end, base + pageBytes);
-            for (auto from = cursor; from < stop;) {
-                const auto applied = capped(intended(base, view, from), cap);
-                auto to = from + subpageBytes;
-                while (to < stop && capped(intended(base, view, to), cap) == applied) to += subpageBytes;
-                if (cap == CapNone && !writable(applied)) kept = true;
-                DWORD previous;
-                done = VirtualProtect(reinterpret_cast<void*>(from), to - from, applied, &previous) != 0 && done;
-                from = to;
-            }
+            const auto spanEnd = zeroSpanEnd(cursor);
+            if (spanEnd <= cursor) return false;
+            cursor = std::min(end, spanEnd);
+        }
+        bool held = false;
+        if (!trackProtectLocked(address, bytes, CapNone, &held) || held) return false;
+        for (auto cursor = start; cursor < end;) {
+            const auto spanEnd = zeroSpanEnd(cursor);
+            if (spanEnd <= cursor) return false;
+            const auto stop = std::min(end, spanEnd);
+            if (!resetWrites(cursor, stop)) return false;
             cursor = stop;
         }
-        if (held != nullptr) *held = kept;
-        return done;
+        return true;
+    }
+
+    bool CoreWatchPoll(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
+        if (count == nullptr) return false;
+        const std::size_t capacity = *count;
+        *count = 0;
+        if (bytes == 0) return true;
+        std::lock_guard lock(mutex);
+        const auto start = address & ~(subpageBytes - 1);
+        const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
+        for (auto cursor = start; cursor < end;) {
+            const auto spanEnd = zeroSpanEnd(cursor);
+            if (spanEnd <= cursor) return false;
+            const auto stop = std::min(end, spanEnd);
+            if (*count >= capacity) return false;
+            ULONG_PTR available = capacity - *count;
+            DWORD granularity = 0;
+            if (watchWrites(clear ? WRITE_WATCH_FLAG_RESET : 0, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) return false;
+            *count += available;
+            cursor = stop;
+        }
+        return true;
     }
 
     std::size_t CoreCapped(std::uintptr_t address, std::size_t bytes) {
@@ -1402,6 +1412,44 @@ private:
         std::sort(pages, pages + *count);
         if ((flags & WRITE_WATCH_FLAG_RESET) != 0) forgetOwnedPending(first, end);
         return result;
+    }
+
+    bool trackProtectLocked(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
+        const auto start = address & ~(subpageBytes - 1);
+        const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
+        if (cap == CapNone) {
+            coreCaps.erase(coreCaps.lower_bound(start), coreCaps.lower_bound(end));
+        } else {
+            auto hint = coreCaps.lower_bound(start);
+            for (auto page = start; page < end; page += subpageBytes) hint = std::next(coreCaps.insert_or_assign(hint, page, cap));
+        }
+        bool done = true;
+        bool kept = false;
+        for (auto cursor = start; cursor < end;) {
+            const auto base = cursor & ~(pageBytes - 1);
+            const auto found = views.find(base);
+            if (found == views.end()) {
+                const auto next = views.lower_bound(base + pageBytes);
+                const auto stop = next == views.end() ? end : std::min(end, next->first);
+                done = protectCommitted(cursor, stop - cursor, capped(PAGE_READWRITE, cap)) && done;
+                cursor = stop;
+                continue;
+            }
+            const auto& view = found->second;
+            const auto stop = std::min(end, base + pageBytes);
+            for (auto from = cursor; from < stop;) {
+                const auto applied = capped(intended(base, view, from), cap);
+                auto to = from + subpageBytes;
+                while (to < stop && capped(intended(base, view, to), cap) == applied) to += subpageBytes;
+                if (cap == CapNone && !writable(applied)) kept = true;
+                DWORD previous;
+                done = VirtualProtect(reinterpret_cast<void*>(from), to - from, applied, &previous) != 0 && done;
+                from = to;
+            }
+            cursor = stop;
+        }
+        if (held != nullptr) *held = kept;
+        return done;
     }
 
     void updateResidentNoAccess(std::uintptr_t start, std::uintptr_t end, DWORD protection) {

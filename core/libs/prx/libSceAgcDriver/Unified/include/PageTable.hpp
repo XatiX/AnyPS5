@@ -139,6 +139,14 @@ public:
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
+    void MarkWatched(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
+    void ClearWatched(std::uint64_t address, std::uint64_t size);
+    void NoteWatchedWrite(std::uint64_t page, std::uint64_t frame);
+    [[nodiscard]] bool AnyWatched() const { return totalWatchedPages.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] bool HasWatchedIn(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::vector<DirtyRange> WatchedRuns() const;
+    [[nodiscard]] std::vector<DirtyRange> WatchedRunsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) const;
+    std::vector<ProtectionChange> DemoteIdleWatched(std::uint64_t frame, std::uint64_t idleFrames);
     [[nodiscard]] std::size_t DirtyPages() const;
     [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0; }
     [[nodiscard]] PageTableCounts Counts() const;
@@ -203,11 +211,14 @@ private:
         std::array<std::uint32_t, RegionPages> busyUntil{};
         std::array<std::uint32_t, RegionPages> lastConsume{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> listed{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> watched{};
+        std::array<std::uint64_t, RegionPages> watchedLastWrite{};
         std::array<std::uint64_t, RegionPages / 64> unreported{};
         std::array<std::uint64_t, RegionPages / 64> written{};
         std::array<std::uint64_t, RegionPages / 64> device{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
         std::atomic<std::uint32_t> dirtyPages{0};
+        std::atomic<std::uint32_t> watchedPages{0};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::atomic<std::uint32_t> untrackedPages{RegionPages};
@@ -259,6 +270,8 @@ private:
     std::vector<std::pair<std::uint64_t, std::unique_ptr<Region>>> regions;
     std::unordered_map<std::uint64_t, Region*> farRegions;
     std::atomic<std::uint64_t> pendingFaults{0};
+    std::atomic<std::uint64_t> totalWatchedPages{0};
+    mutable std::vector<std::uint64_t> watchedRegions;
     std::atomic<std::uint64_t> gpuOwnedCount{0};
     std::atomic<bool> anyGpuWritten{false};
     Hasher hasher = nullptr;

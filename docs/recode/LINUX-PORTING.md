@@ -41,6 +41,19 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 - **Linux equivalent / tuning:**
   - Already functional. If `ConsumeDirtyIn` shows `/proc/self/maps` parsing overhead on Linux, consider caching VMA generations, `PROCMAP_QUERY` ioctl (Linux 6.11+), or `mincore()` for residency checks.
 
+### 1.4 `MEM_WRITE_WATCH` Core Dirty Tracking (`APS5_RECODE_WRITE_WATCH`)
+
+- **Files:**
+  - `core/libs/prx/libc/include/WindowsMappings.hpp` (`CoreWatchReset`, `CoreWatchPoll`)
+  - `core/libs/prx/libc/src/GuestArena.cpp` (`GuestArenaCoreWatchReset_nid_no_patch`, `GuestArenaCoreWatchPoll_nid_no_patch`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`writeWatchEnabled`, `pollWatchedRuns`, `tryPromoteToWatch`)
+- **What Windows does:**
+  - Promotes `Protection::ReadOnly` re-arm changes on private `MEM_WRITE_WATCH` guest pages into `PageTable` watched bits (`ResetWriteWatch`), and polls modified pages via `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` in `ConsumeDirty` / `ConsumeDirtyIn` / `TakeForGpu` / `CollectWrites`, eliminating `VirtualProtect` + page-fault traps on those pages.
+- **What Linux does today:**
+  - `writeWatchEnabled()` returns `false` on non-Windows (`GuestArenaCoreWatchReset_nid_no_patch` / `CoreWatchPoll` are `#ifdef _WIN32`-only), so Linux stays cleanly on `mprotect` + `SIGSEGV` page-fault tracking.
+- **Linux equivalent needed:**
+  - Soft-dirty PTEs (`/proc/self/pagemap` + `/proc/self/clear_refs`) or `uffd-wp` (`userfaultfd` write-protect / `PAGEMAP_SCAN` ioctl on Linux 6.7+) if `mprotect` fault overhead becomes a bottleneck on Linux.
+
 ---
 
 ## 2. Diagnostics, Profiling & Telemetry Gaps (Windows-only today)

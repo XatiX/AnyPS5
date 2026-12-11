@@ -286,6 +286,8 @@ private:
     bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
+    void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
+    void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool resolveOwnedFault(std::uint64_t address, bool write);
     bool resolvePage(std::uint64_t page, bool write);
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
@@ -412,6 +414,7 @@ private:
     std::atomic<std::uint64_t> aheadLandedPages{0};
     std::atomic<std::uint64_t> aheadReowned{0};
     std::atomic<std::uint64_t> quietRetakes{0};
+    std::atomic<std::uint64_t> watchFrame{1};
 };
 
 }

@@ -147,6 +147,18 @@ bool growsFaults() {
     return on;
 }
 
+bool writeWatchEnabled() {
+    static const bool on = [] {
+#ifdef _WIN32
+        const char* value = std::getenv("APS5_RECODE_WRITE_WATCH");
+        return (value == nullptr || *value == '\0' || std::string_view(value) != "0") && GuestArena::GuestArenaWriteWatched_nid_postfix();
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
 std::uint64_t since(std::chrono::steady_clock::time_point start) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 }
@@ -198,9 +210,14 @@ bool MemoryCore::Install() {
 }
 
 void MemoryCore::AdvanceFrame() {
+    const auto frame = watchFrame.fetch_add(1, std::memory_order_relaxed) + 1u;
     readableGen.fetch_add(1, std::memory_order_release);
     consumeEpoch.fetch_add(1, std::memory_order_release);
     pages.AdvanceFrame();
+    if ((frame & 7u) == 0u && pages.AnyWatched()) {
+        MemoryCoreHold lock(mutex);
+        protector.Apply(pages.DemoteIdleWatched(frame, 32u));
+    }
     if (!pages.AnyStreamOrCandidate()) return;
     {
         MemoryCoreHold lock(mutex);
@@ -388,6 +405,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
         consumeStageNanoseconds[index].fetch_add(now - stageStarted, std::memory_order_relaxed);
         stageStarted = now;
     };
+    std::vector<DirtyRange> watchedRanges;
+    std::vector<ProtectionChange> fallbackRearm;
+    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRuns(), watchedRanges, fallbackRearm);
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
     const PageTable::WriteCheck written = [this, &hashed, &unchanged, &okBegin, &okEnd](std::uint64_t page, bool proven) {
@@ -405,8 +425,11 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     };
     auto ranges = hashBusy ? pages.ConsumeDirty(changes, written) : pages.ConsumeDirty(changes);
     stage(1);
+    tryPromoteToWatch(changes);
+    if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());
     protector.Apply(changes);
     reopenRacedDirty(changes);
+    if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());
     stage(2);
     okBegin = okEnd = 0;
     for (const auto& [page, hash] : pages.TakeRearmedUnproven()) {
@@ -503,15 +526,21 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
             for (std::size_t k = 0; k < batchIndices.size(); ++k) batchReadable[batchIndices[k]] = batchOut[k];
         }
     };
+    std::vector<DirtyRange> watchedRanges;
+    std::vector<ProtectionChange> fallbackRearm;
+    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
     const PageTable::WriteCheck written = [this, &okBegin, &okEnd, &batchReadable, &pageCursor](std::uint64_t page, bool proven) {
         const int hint = pageCursor < batchReadable.size() && batchReadable[pageCursor] != 2u ? static_cast<int>(batchReadable[pageCursor]) : -1;
         return rehash(page, proven, okBegin, okEnd, hint);
     };
     auto ranges = pages.ConsumeDirtyIn(spans, changes, written, prepare, &pageCursor);
-    if (changes.empty() && ranges.empty()) return {};
-    tallyDirtyRegions(ranges, true);
+    if (changes.empty() && ranges.empty() && watchedRanges.empty() && fallbackRearm.empty()) return {};
+    tryPromoteToWatch(changes);
+    if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());
     protector.Apply(changes);
     reopenRacedDirty(changes);
+    if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());
+    tallyDirtyRegions(ranges, true);
     for (const auto& range : ranges) {
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
         Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
@@ -631,8 +660,77 @@ void MemoryCore::keepSharedPreImage(std::uint64_t page) {
     std::memcpy(image.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page)), PageBytes);
 }
 
+void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm) {
+    if (runs.empty()) return;
+#ifdef _WIN32
+    thread_local std::vector<void*> pageBuf;
+    const auto frame = watchFrame.load(std::memory_order_relaxed);
+    for (const auto& run : runs) {
+        const auto maxPages = static_cast<std::size_t>(run.size / PageBytes);
+        if (maxPages == 0u) continue;
+        if (pageBuf.size() < maxPages) pageBuf.resize(maxPages);
+        std::size_t count = maxPages;
+        if (!GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(run.address, run.size, pageBuf.data(), &count, true)) {
+            dirtyRanges.push_back(run);
+            pages.ClearWatched(run.address, run.size);
+            fallbackRearm.push_back({run.address, run.size, Protection::ReadOnly});
+            continue;
+        }
+        if (count == 0u) continue;
+        std::sort(pageBuf.begin(), pageBuf.begin() + static_cast<std::ptrdiff_t>(count));
+        std::uint64_t runBegin = 0;
+        std::uint64_t runEnd = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto pageAddr = reinterpret_cast<std::uintptr_t>(pageBuf[index]) & ~(PageBytes - 1u);
+            pages.NoteWatchedWrite(pageAddr / PageBytes, frame);
+            if (runEnd == 0u) {
+                runBegin = pageAddr;
+                runEnd = pageAddr + PageBytes;
+            } else if (pageAddr == runEnd) {
+                runEnd += PageBytes;
+            } else if (pageAddr > runEnd) {
+                dirtyRanges.push_back({runBegin, runEnd - runBegin});
+                runBegin = pageAddr;
+                runEnd = pageAddr + PageBytes;
+            }
+        }
+        if (runEnd > runBegin) dirtyRanges.push_back({runBegin, runEnd - runBegin});
+    }
+#else
+    static_cast<void>(runs);
+    static_cast<void>(dirtyRanges);
+    static_cast<void>(fallbackRearm);
+#endif
+}
+
+void MemoryCore::tryPromoteToWatch(std::vector<ProtectionChange>& changes) {
+    if (!writeWatchEnabled() || changes.empty()) return;
+#ifdef _WIN32
+    const auto frame = watchFrame.load(std::memory_order_relaxed);
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < changes.size(); ++index) {
+        const auto& change = changes[index];
+        if (change.protection == Protection::ReadOnly && change.size != 0u && GuestArena::GuestArenaCoreWatchReset_nid_no_patch(change.address, change.size)) {
+            pages.MarkWatched(change.address, change.size, frame);
+            continue;
+        }
+        if (kept != index) changes[kept] = change;
+        ++kept;
+    }
+    changes.resize(kept);
+#else
+    static_cast<void>(changes);
+#endif
+}
+
 void MemoryCore::MarkGpuOwned(std::uint64_t address, std::uint64_t size) {
     MemoryCoreHold lock(mutex);
+    if (pages.HasWatchedIn(address, size)) {
+        std::vector<DirtyRange> watchedRanges;
+        std::vector<ProtectionChange> fallbackRearm;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
+        pollWatchedRuns(pages.WatchedRunsIn(span), watchedRanges, fallbackRearm);
+    }
     readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.MarkGpuOwned(address, size));
 }
@@ -855,6 +953,45 @@ void MemoryCore::LandGpuWrite(std::uint64_t address, std::span<const std::byte> 
 
 void MemoryCore::CollectWrites(std::uint64_t address, std::uint64_t size, PageTable::WrittenRun written, void* context) {
     std::lock_guard lock(collectMutex);
+#ifdef _WIN32
+    if (pages.HasWatchedIn(address, size)) {
+        std::vector<DirtyRange> watchedRuns;
+        {
+            MemoryCoreHold memLock(mutex);
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
+            watchedRuns = pages.WatchedRunsIn(span);
+        }
+        thread_local std::vector<void*> pageBuf;
+        for (const auto& run : watchedRuns) {
+            const auto maxPages = static_cast<std::size_t>(run.size / PageBytes);
+            if (maxPages == 0u) continue;
+            if (pageBuf.size() < maxPages) pageBuf.resize(maxPages);
+            std::size_t count = maxPages;
+            if (!GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(run.address, run.size, pageBuf.data(), &count, false)) {
+                written(context, static_cast<std::uintptr_t>(run.address), static_cast<std::uintptr_t>(run.address + run.size));
+                continue;
+            }
+            if (count == 0u) continue;
+            std::sort(pageBuf.begin(), pageBuf.begin() + static_cast<std::ptrdiff_t>(count));
+            std::uint64_t runBegin = 0;
+            std::uint64_t runEnd = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto pageAddr = reinterpret_cast<std::uintptr_t>(pageBuf[index]) & ~(PageBytes - 1u);
+                if (runEnd == 0u) {
+                    runBegin = pageAddr;
+                    runEnd = pageAddr + PageBytes;
+                } else if (pageAddr == runEnd) {
+                    runEnd += PageBytes;
+                } else if (pageAddr > runEnd) {
+                    written(context, static_cast<std::uintptr_t>(runBegin), static_cast<std::uintptr_t>(runEnd));
+                    runBegin = pageAddr;
+                    runEnd = pageAddr + PageBytes;
+                }
+            }
+            if (runEnd > runBegin) written(context, static_cast<std::uintptr_t>(runBegin), static_cast<std::uintptr_t>(runEnd));
+        }
+    }
+#endif
     pages.Collect(address, size, written, context, [this](std::uint64_t page, bool proven) {
         if (!Protector::Readable(page * PageBytes)) {
             unreadableHashes.fetch_add(1, std::memory_order_relaxed);
@@ -878,6 +1015,12 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
     std::vector<std::pair<std::uint64_t, std::uint64_t>> notCpu;
     if (storedSize != 0) notCpu.emplace_back(storedAddress, storedAddress + storedSize);
     MemoryCoreHold lock(mutex);
+    if (pages.HasWatchedIn(address, size)) {
+        std::vector<DirtyRange> watchedRanges;
+        std::vector<ProtectionChange> fallbackRearm;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
+        pollWatchedRuns(pages.WatchedRunsIn(span), watchedRanges, fallbackRearm);
+    }
     if (written.Any(address, size)) {
         for (const auto& range : written.In(address, size)) notCpu.emplace_back(range.begin, range.end);
         written.Discard(address, size);

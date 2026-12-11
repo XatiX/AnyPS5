@@ -254,6 +254,15 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
         return;
     }
     MemoryCoreHold lock(mutex);
+    std::vector<DirtyRange> watchedRanges;
+    if (pages.HasWatchedIn(address, size)) {
+        std::vector<ProtectionChange> fallbackRearm;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
+        pollWatchedRuns(pages.WatchedRunsIn(span), watchedRanges, fallbackRearm);
+        if (takeDirty) {
+            for (const auto& range : watchedRanges) Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+        }
+    }
     auto take = pages.TakeForGpu(address, size, takeDirty);
     if (!take.changes.empty()) readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(take.changes);
@@ -267,6 +276,7 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
     mark.owned.insert(mark.owned.end(), take.owned.begin(), take.owned.end());
     mark.open.insert(mark.open.end(), take.open.begin(), take.open.end());
     mark.upload.insert(mark.upload.end(), take.dirty.begin(), take.dirty.end());
+    if (takeDirty && !watchedRanges.empty()) mark.upload.insert(mark.upload.end(), watchedRanges.begin(), watchedRanges.end());
 }
 
 void MemoryCore::leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current) {
