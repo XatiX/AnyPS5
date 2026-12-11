@@ -784,10 +784,25 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `C12a` (`2a81a8648a`, `WaitOnAddress` stage wakes) stalled during beach load in `rt-r1757-on-a` 3/3 times (`[recode-resolve-after-record]`) and was reverted in `fad7a3a5ec`.
 - `C12b` (`3ddcf67eef`, `r1758`) passed 36/36 `ctest`, kept `check_conventions.py` at 84 findings, and reached beach on `on-a` (p50 **59.0 ms**, p90 **70.4 ms**, `168/168/158`) and `on-b` (p50 **58.7 ms**, p90 **70.7 ms**, `169/169/170`, `resolve 57.00 ms`, `record 40.88 ms`, write faults `291.4`, 0 crashes / 0 device losses); `on-sample` stayed on the main menu 3/3 cleanly (`25.1-25.5 ms`).
 
-### Cycle 13 (`VK_KHR_shader_subgroup_uniform_control_flow` for compute shaders)
+### Cycle 13 (table rebind sampled-memo fast-path & SIMD `PageTable::NoDirtyIn`/`NoFaultsIn`)
 
-**C13a. Subgroup uniform control flow on compute shaders** (`VulkanDevice.cpp`, `SpirvModuleSetup.cpp`, `APS5_RECODE_SUBGROUP_UNIFORM=0` off).
-- Probe `VK_KHR_shader_subgroup_uniform_control_flow` in `VulkanDevice.cpp`, log `[recode-caps] subgroupUniformControlFlow=0/1`, enable the device extension and `SPV_KHR_subgroup_uniform_control_flow`, and emit `OpExtension "SPV_KHR_subgroup_uniform_control_flow"` + `OpExecutionMode SubgroupUniformControlFlowKHR` on compute shaders in `SpirvModuleSetup.cpp`.
+**C13a (reverted).** `VK_KHR_shader_subgroup_uniform_control_flow` (`eabc42c452`) was retimed at `r1759` and reverted in `2b819183c3` after triggering `FirstLight007.exe+0x17bd927` loading crashes (3 crashes in 6 attempts) with no GPU busy reduction.
+
+**C13 (shipped, `fc77f5c36e`).** `DrawRecorder.cpp` & `PageTable.cpp`:
+- Extract `trySampledMemoHit` from `ownedSampledSlot` and check it BEFORE `overwrittenShapeKept` in `prepareGpuImages` so table rebind memo hits skip `Images::KeyOf` + `overwrittenShapes` lookup.
+- Add runtime AVX2 `CpuCacheProfile::AnyBitSet64` scans to `PageTable::NoDirtyIn` and `PageTable::NoFaultsIn`.
+
+**Cycle 13 outcome** (`fc77f5c36e`, retimed 11 Dec at `r1760`, 3/3 runs passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1760`: `on-a` p50 **59.0 ms** / p90 **70.9 ms** (`168/170/169`, GPU `65.4%`, `record 40.30 ms`, `host copy 50.43 ms`), `on-b` p50 **58.4 ms** / p90 **70.4 ms** (`168/173/159`, GPU `63.7%`, `record 44.30 ms`, `host copy 50.75 ms`), `on-sample` p50 **58.6 ms** / p90 **68.9 ms** (`171/172/170`, GPU `63.4%`, `record 42.53 ms`, `host copy 50.30 ms`).
+- `rebind(hit)` cut >2x from **147.8 ms -> 62.3–66.4 ms**, `table(rebind)` **290.6 -> 208.8–223.8 ms**, `deferred images` **657.0 -> 585.5 ms**, `dirtyCheck` **33.8 -> 26.9 ms**.
+
+### Cycle 14 (hoisted `faultHandle`/dynamic bindings, single `KeyOf` on rebind miss, unordered tally maps)
+
+**C14a.** Hoist `faultHandle` across sets in `tryReuseStaticSet` and `writeSet`, and reuse collected dynamic `Words` bindings when `tryReuseStaticSet` succeeds instead of rescanning `draw.layout.bindings` (`DrawRecorder.cpp`).
+
+**C14b.** Switch `shapeHandOvers`, `writeBacksByAsk`, and `sampledCreations` from `std::map` to `std::unordered_map`, and format `writeBacksByAsk` keys into a stack `char[256]` buffer (`DrawRecorder.cpp`).
+
+**C14c.** Share a single `Images::KeyOf` decode between `overwrittenShapeKept` and `ownedSampledSlot` on table rebind misses (`DrawRecorder.cpp`).
 
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
