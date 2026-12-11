@@ -2066,7 +2066,7 @@ std::atomic<std::uint64_t>& inputConsumes() {
     return count;
 }
 
-std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source) {
+std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, std::uint64_t submission = 0u) {
     source = InputSource::Refused;
     if (!mirrorMode()) return std::nullopt;
     auto& pages = MemoryCore::Get().Pages();
@@ -2139,11 +2139,30 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     if (dirty) {
         if (globalConsume) {
             RouteMemory::ConsumeNow();
+            inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
+            static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+            struct InputConsumeEntry {
+                std::uint64_t address = 0;
+                std::uint64_t bytes = 0;
+                std::uint64_t epoch = 0;
+                std::uint64_t submission = 0;
+            };
+            thread_local std::array<InputConsumeEntry, 2048> consumeCache{};
+            const std::size_t consumeSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (consumeCache.size() - 1u);
+            auto& cEntry = consumeCache[consumeSlot];
+            const auto epoch = !rehashEveryDraw ? MemoryCore::Get().ConsumeEpoch() : 0u;
+            if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFaultsIn(address, bytes, 32768u)) {
+                source = InputSource::Mirrored;
+                return input;
+            }
             const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
-            static_cast<void>(RouteMemory::ConsumeIn(range));
+            const auto consumed = RouteMemory::ConsumeIn(range);
+            inputConsumes().fetch_add(1, std::memory_order_relaxed);
+            if (!rehashEveryDraw && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u)) && pages.NoFaultsIn(address, bytes, 32768u)) {
+                cEntry = {address, bytes, consumed == 0u ? epoch : 0u, submission};
+            }
         }
-        inputConsumes().fetch_add(1, std::memory_order_relaxed);
     }
     source = InputSource::Mirrored;
     return input;
@@ -3724,11 +3743,10 @@ private:
             spanEntry = {address, bytes, removals, spanAddress};
         }
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
-        const bool pageAligned = (noteAddress & (PageBytes - 1u)) == 0u && (noteBytes & (PageBytes - 1u)) == 0u;
         auto& entry = notedWriteCache[static_cast<std::size_t>(((noteAddress * 11400714819323198485ull) ^ (noteBytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
         if (!notesEvery && entry.address == noteAddress && entry.bytes == noteBytes) {
             const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && pageAligned && MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes);
+            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes);
             if (stillGpuOnly || stillOwned) {
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += noteBytes;
@@ -3740,7 +3758,7 @@ private:
         if (!notesEvery) {
             if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
                 entry = {noteAddress, noteBytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
-            } else if (pageAligned) {
+            } else if (MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes)) {
                 entry = {noteAddress, noteBytes, serial, 0u, false};
             }
         }
@@ -5449,15 +5467,45 @@ private:
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto path = RecordPlans::LearnedKnownPath(*planned.plan, base | index);
             if (!path.has_value()) return KnownEmit::Failed;
-            if (*path != RecordPlans::KnownPath::Zero && *path != RecordPlans::KnownPath::Copied && *path != RecordPlans::KnownPath::Stream) return KnownEmit::Derive;
+            if (*path != RecordPlans::KnownPath::Zero && *path != RecordPlans::KnownPath::Copied && *path != RecordPlans::KnownPath::Stream && *path != RecordPlans::KnownPath::Mapped && *path != RecordPlans::KnownPath::Owned) return KnownEmit::Derive;
             if (index < learnedPaths.size()) learnedPaths[index] = *path;
         }
         auto& pages = MemoryCore::Get().Pages();
         const bool anyStream = streamServes() && pages.AnyStream();
         const auto zero = ringAddress != 0u ? ringAddress + RingBytes : 0u;
+        const auto currentRemovals = ResidencyService::Get().Removals();
+        const auto currentFrame = ResidencyService::Get().Frame();
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto path = index < learnedPaths.size() ? learnedPaths[index] : *RecordPlans::LearnedKnownPath(*planned.plan, base | index);
             const auto& span = stage.knownBuffers[index];
+            const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
+            if (path == RecordPlans::KnownPath::Mapped) {
+                if (span.address == 0u || span.bytes == 0u || span.written) return KnownEmit::Derive;
+                std::uint64_t mapped = 0u;
+                if (span.mapped != 0u && span.removals == currentRemovals) {
+                    mapped = span.mapped;
+                } else {
+                    const auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
+                    if (mappedEntry.mapped != 0u && mappedEntry.address == span.address && mappedEntry.bytes == span.bytes && mappedEntry.removals == currentRemovals) {
+                        mapped = mappedEntry.mapped;
+                    }
+                }
+                if (mapped == 0u) return KnownEmit::Derive;
+                put(dword, static_cast<std::uint32_t>(mapped));
+                put(dword + 1u, static_cast<std::uint32_t>(mapped >> 32u));
+                put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                continue;
+            }
+            if (path == RecordPlans::KnownPath::Owned) {
+                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) return KnownEmit::Derive;
+                const auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
+                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
+                if ((span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) || pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
+                put(dword, static_cast<std::uint32_t>(ownedEntry.mapped));
+                put(dword + 1u, static_cast<std::uint32_t>(ownedEntry.mapped >> 32u));
+                put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                continue;
+            }
             RecordPlans::KnownNow now;
             now.address = span.address;
             now.bytes = span.bytes;
@@ -5486,7 +5534,6 @@ private:
             } else {
                 return KnownEmit::Failed;
             }
-            const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             put(dword, static_cast<std::uint32_t>(device));
             put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
             put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
@@ -6515,7 +6562,7 @@ private:
         }
     }
 
-    void scanStreamPointers(const PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::vector<std::uint64_t>& pointed) {
+    void scanStreamPointers(const PageTable& pages, std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, std::vector<std::uint64_t>& pointed, std::uint64_t submission = 0u) {
         auto budget = StreamMemory::ScanLimitBytes;
         const auto stamp = Events::Shared().Serial();
         const auto generation = pages.StreamGeneration();
@@ -6523,12 +6570,12 @@ private:
             if (address == 0u || size == 0u || budget == 0u) continue;
             const auto bytes = std::min(size, budget);
             auto& memo = streamScans[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 55u) & (streamScans.size() - 1u)];
-            if (memo.address == address && memo.bytes == bytes && memo.generation == generation && pages.QuietIn(address, bytes) && !Events::Shared().ChangedSince(address, bytes, memo.stamp)) continue;
+            if (memo.address == address && memo.bytes == bytes && memo.generation == generation && (pages.QuietIn(address, bytes) || (submission != 0u && memo.submission == submission && pages.NoFaultsIn(address, bytes, 32768u))) && !Events::Shared().ChangedSince(address, bytes, memo.stamp)) continue;
             if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes)) continue;
             budget -= bytes;
             const auto before = pointed.size();
             StreamMemory::PointedRegions(pages, std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), pointed);
-            if (pointed.size() == before) memo = {address, bytes, stamp, generation};
+            if (pointed.size() == before) memo = {address, bytes, stamp, generation, submission};
         }
     }
 
@@ -6597,7 +6644,7 @@ private:
             }
             if (reason != StreamReason::Count) StreamMemory::Demote(use.address, use.size, reason);
         }
-        if (pageTable) scanStreamPointers(pages, operation.decodeReads, pointed);
+        if (pageTable) scanStreamPointers(pages, operation.decodeReads, pointed, operation.operation.submission);
         for (const auto base : pointed) StreamMemory::Demote(base, StreamRegionBytes, StreamReason::ComputedAddress);
         StreamMemory::ConsumeDemoted();
     }
@@ -9323,7 +9370,7 @@ private:
                     source = InputSource::Written;
                     input = DrawInput{};
                 } else {
-                    input = drawInput(context, begin, end - begin, source);
+                    input = drawInput(context, begin, end - begin, source, draw.operation.submission);
                 }
                 if (!input) {
                     std::uint64_t committed = 0;
@@ -9575,7 +9622,7 @@ private:
             if (!input && copy.merged < unionInputsScratch.size() && unionInputsScratch[copy.merged].buffer == VK_NULL_HANDLE) {
                 emitFallback(RecordPlans::EmitMiss::InputClass);
                 InputSource source = InputSource::Refused;
-                input = drawInput(context, copy.address, copy.bytes, source);
+                input = drawInput(context, copy.address, copy.bytes, source, draw.operation.submission);
                 if (!input) {
                     reason = "vertex buffer not imported after a refused input copy";
                     return false;
@@ -9959,7 +10006,7 @@ private:
                     emitFallback(RecordPlans::EmitMiss::InputClass);
                 }
             }
-            if (!indexReplayed && bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source);
+            if (!indexReplayed && bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source, draw.operation.submission);
             static const bool clampsIndirectIndices = std::getenv("APS5_RECODE_NO_INDIRECT_INDEX_CLAMP") == nullptr;
             if (!indexInput && parameters.indirect && clampsIndirectIndices && bytes != 0u && parameters.indexSize != 0u) {
                 const auto committed = GuestMemory::CommittedRanges(parameters.indexAddress, bytes);
@@ -9967,7 +10014,7 @@ private:
                     const auto held = static_cast<std::size_t>(committed.front().second - committed.front().first) / parameters.indexSize * parameters.indexSize;
                     if (held != 0u && held < bytes) {
                         bytes = held;
-                        indexInput = drawInput(context, parameters.indexAddress, bytes, source);
+                        indexInput = drawInput(context, parameters.indexAddress, bytes, source, draw.operation.submission);
                         if (indexInput) totals.indexRangesClamped++;
                     }
                 }
@@ -11992,8 +12039,24 @@ private:
         if (canCache) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
+                if (range.second == 0u) continue;
                 const auto& entry = cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)];
-                if (((entry.epoch != 0u && entry.epoch == epoch) || (submission != 0u && entry.submission == submission)) && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second)) continue;
+                if (((entry.epoch != 0u && entry.epoch == epoch) || (submission != 0u && entry.submission == submission)) && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second, 32768u)) continue;
+                if (submission != 0u) {
+                    const auto firstPage = range.first >> 12u;
+                    const auto endPage = (range.first + range.second + 4095u) >> 12u;
+                    if (endPage > firstPage && endPage - firstPage <= 16u && pages.NoFaultsIn(range.first, range.second, 32768u)) {
+                        bool allCached = true;
+                        for (auto p = firstPage; p < endPage; ++p) {
+                            const auto& pEntry = cleanConsumePageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 52u) & (cleanConsumePageCache.size() - 1u)];
+                            if (pEntry.page != p || pEntry.submission != submission) {
+                                allCached = false;
+                                break;
+                            }
+                        }
+                        if (allCached) continue;
+                    }
+                }
                 ranges[kept++] = range;
             }
             ranges.resize(kept);
@@ -12017,8 +12080,17 @@ private:
         if (canCache && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u))) {
             const auto storedEpoch = consumed == 0u ? epoch : 0u;
             for (const auto& range : ranges) {
-                if (!pages.NoFaultsIn(range.first, range.second)) continue;
+                if (range.second == 0u || !pages.NoFaultsIn(range.first, range.second, 32768u)) continue;
                 cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, storedEpoch, submission};
+                if (submission != 0u) {
+                    const auto firstPage = range.first >> 12u;
+                    const auto endPage = (range.first + range.second + 4095u) >> 12u;
+                    if (endPage > firstPage && endPage - firstPage <= 16u) {
+                        for (auto p = firstPage; p < endPage; ++p) {
+                            cleanConsumePageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 52u) & (cleanConsumePageCache.size() - 1u)] = {p, submission};
+                        }
+                    }
+                }
             }
         }
     }
@@ -12027,6 +12099,10 @@ private:
         std::uint64_t address = 0;
         std::uint64_t size = 0;
         std::uint64_t epoch = 0;
+        std::uint64_t submission = 0;
+    };
+    struct CleanConsumePageEntry {
+        std::uint64_t page = 0;
         std::uint64_t submission = 0;
     };
     struct StoresThroughAddrEntry {
@@ -12043,6 +12119,7 @@ private:
     }
     std::array<StoresThroughAddrEntry, 256> storesThroughAddrCache{};
     std::array<CleanConsumeEntry, 8192> cleanConsumeCache{};
+    std::array<CleanConsumePageEntry, 4096> cleanConsumePageCache{};
     std::array<std::pair<std::uint64_t, std::uint32_t>, 512> knownNullNotedCache{};
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
     std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
@@ -12203,6 +12280,7 @@ private:
         std::uint64_t bytes = 0;
         std::uint64_t stamp = 0;
         std::uint64_t generation = 0;
+        std::uint64_t submission = 0;
     };
     std::array<StreamScan, 512> streamScans{};
     struct VertexInputAttrKey {
