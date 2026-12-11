@@ -1225,16 +1225,41 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
             const auto slot = slotOf(page);
             const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
             if (region != nullptr) {
-                for (auto at = slot; at < stop;) {
-                    const auto word = at / 64u;
-                    const auto bitOffset = at % 64u;
-                    const auto span = std::min<std::size_t>(stop - at, 64u - bitOffset);
-                    const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << bitOffset;
-                    const auto bits = region->listed[word].load(std::memory_order_acquire)
-                                    | region->faulted[word].load(std::memory_order_acquire)
-                                    | region->opening[word].load(std::memory_order_acquire);
+                auto at = slot;
+                if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
+                    const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+                    const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+                    const auto bits = region->listed[at / 64u].load(std::memory_order_acquire)
+                                    | region->faulted[at / 64u].load(std::memory_order_acquire)
+                                    | region->opening[at / 64u].load(std::memory_order_acquire);
                     if ((bits & mask) != 0u) return false;
                     at += span;
+                }
+                const auto fullWords = (stop - at) / 64u;
+                if (fullWords >= 4u) {
+                    const auto wordIndex = at / 64u;
+                    if (CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->listed[wordIndex]), fullWords)
+                        || CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords)
+                        || CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords)) {
+                        return false;
+                    }
+                } else {
+                    for (std::size_t w = 0; w < fullWords; ++w) {
+                        const auto wordIndex = at / 64u + w;
+                        const auto bits = region->listed[wordIndex].load(std::memory_order_acquire)
+                                        | region->faulted[wordIndex].load(std::memory_order_acquire)
+                                        | region->opening[wordIndex].load(std::memory_order_acquire);
+                        if (bits != 0u) return false;
+                    }
+                }
+                at += fullWords * 64u;
+                if (at < stop) {
+                    const auto span = stop - at;
+                    const auto mask = (std::uint64_t{1} << span) - 1u;
+                    const auto bits = region->listed[at / 64u].load(std::memory_order_acquire)
+                                    | region->faulted[at / 64u].load(std::memory_order_acquire)
+                                    | region->opening[at / 64u].load(std::memory_order_acquire);
+                    if ((bits & mask) != 0u) return false;
                 }
             }
             page += stop - slot;
@@ -1254,15 +1279,37 @@ bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint6
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
         if (region != nullptr) {
-            for (auto at = slot; at < stop;) {
-                const auto word = at / 64u;
-                const auto bitOffset = at % 64u;
-                const auto span = std::min<std::size_t>(stop - at, 64u - bitOffset);
-                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << bitOffset;
-                const auto bits = region->faulted[word].load(std::memory_order_acquire)
-                                | region->opening[word].load(std::memory_order_acquire);
+            auto at = slot;
+            if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
+                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+                const auto bits = region->faulted[at / 64u].load(std::memory_order_acquire)
+                                | region->opening[at / 64u].load(std::memory_order_acquire);
                 if ((bits & mask) != 0u) return false;
                 at += span;
+            }
+            const auto fullWords = (stop - at) / 64u;
+            if (fullWords >= 4u) {
+                const auto wordIndex = at / 64u;
+                if (CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords)
+                    || CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords)) {
+                    return false;
+                }
+            } else {
+                for (std::size_t w = 0; w < fullWords; ++w) {
+                    const auto wordIndex = at / 64u + w;
+                    const auto bits = region->faulted[wordIndex].load(std::memory_order_acquire)
+                                    | region->opening[wordIndex].load(std::memory_order_acquire);
+                    if (bits != 0u) return false;
+                }
+            }
+            at += fullWords * 64u;
+            if (at < stop) {
+                const auto span = stop - at;
+                const auto mask = (std::uint64_t{1} << span) - 1u;
+                const auto bits = region->faulted[at / 64u].load(std::memory_order_acquire)
+                                | region->opening[at / 64u].load(std::memory_order_acquire);
+                if ((bits & mask) != 0u) return false;
             }
         }
         page += stop - slot;

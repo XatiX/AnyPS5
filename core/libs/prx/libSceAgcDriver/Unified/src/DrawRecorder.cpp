@@ -7024,7 +7024,8 @@ private:
             retireOwnerBlockAt(position);
             std::uint64_t keptAddress = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
-            if (!kept && overwrittenShapeKept(deferred.request, hoist.table, keptAddress)) {
+            const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
+            if (!kept && !memoHit && overwrittenShapeKept(deferred.request, hoist.table, keptAddress)) {
                 kept = true;
                 if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
                 if (position < entry.overwritten.size()) entry.overwritten[position] = 1u;
@@ -7039,7 +7040,7 @@ private:
                 entry.records[position].reset();
                 totals.tableOverwrittenKept++;
             }
-            const bool slotOk = kept || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
+            const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false);
             totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
                 entry.bound.reset();
@@ -11037,136 +11038,146 @@ private:
         return containing;
     }
 
-    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true) {
+    bool trySampledMemoHit(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr) {
+        const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
+        if (!memoizes) return false;
+        auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
+        if (table == nullptr) return false;
+        const auto codeAddress = program.codeAddress;
+        const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
+        const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
+        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 50u) & (sampledFastPtrs.size() - 1u);
+        SampledMemo* memoEntry = nullptr;
+        if (sampledFastPtrs[fastSlot] != nullptr && sampledFastKeys[fastSlot] == memoKey) {
+            memoEntry = sampledFastPtrs[fastSlot];
+        } else if (const auto found = sampledMemos.find(memoKey); found != sampledMemos.end()) {
+            memoEntry = &found->second;
+            sampledFastKeys[fastSlot] = memoKey;
+            sampledFastPtrs[fastSlot] = memoEntry;
+        }
+        if (memoEntry == nullptr) return false;
+        if (memoEntry->depthAddress != 0u) {
+            const auto depthRecord = memoEntry->depth.lock();
+            bool depthOk = memoEntry->depths == depthGeneration;
+            if (!depthOk && depthRecord != nullptr) {
+                bool stencilPlane = false;
+                if (Images::Depths().At(memoEntry->depthAddress, stencilPlane) == depthRecord && stencilPlane == memoEntry->stencil) {
+                    memoEntry->depths = depthGeneration;
+                    depthOk = true;
+                }
+            }
+            if (depthRecord != nullptr && depthOk) {
+                const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
+                std::uint32_t slot = memoEntry->slot;
+                bool boundSlotOk = false;
+                if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
+                    boundSlotOk = true;
+                } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, VK_IMAGE_LAYOUT_GENERAL, depthRecord, slot)) {
+                    memoEntry->slot = slot;
+                    memoEntry->heap = currentHeap;
+                    boundSlotOk = true;
+                }
+                if (boundSlotOk) {
+                    boundSlot = slot;
+                    if (bound != nullptr) *bound = depthRecord;
+                    if (boundRecord != nullptr) boundRecord->reset();
+                    if (context.recorder != nullptr) {
+                        const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
+                        if (batchSerial == 0u || memoEntry->keptSerial != batchSerial) {
+                            context.recorder->Keep(depthRecord);
+                            memoEntry->keptSerial = batchSerial;
+                        }
+                    }
+                    totals.depthRecordsSampled++;
+                    totals.sampledMemoHits++;
+                    return true;
+                }
+            }
+            sampledFastPtrs[fastSlot] = nullptr;
+            sampledMemos.erase(memoKey);
+        } else {
+            const auto record = memoEntry->record.lock();
+            const auto memoView = memoEntry->view;
+            bool depthOk = memoEntry->depths == depthGeneration;
+            if (!depthOk && record != nullptr) {
+                if (!Images::Depths().Overlaps(record->key.address, record->key.bytes)) {
+                    memoEntry->depths = depthGeneration;
+                    depthOk = true;
+                }
+            }
+            if (record != nullptr && record->seeded && !record->retired && record->device != nullptr && depthOk) {
+                const auto currentFrame = hoist != nullptr ? hoist->currentFrame : ResidencyService::Get().Frame();
+                if (memoEntry->touchedFrame != currentFrame) {
+                    table->Touch(*record);
+                    memoEntry->touchedFrame = currentFrame;
+                }
+                const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().Serial();
+                const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
+                if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != currentShared) {
+                    if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
+                        memoEntry->cleanStamp = currentShared;
+                    } else if (table->RefreshIfChanged(record)) {
+                        totals.recordsRefreshed++;
+                        if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain)) drainSurfaces(context, *context.recorder);
+                        memoEntry->cleanStamp = Events::Shared().Serial();
+                    } else {
+                        memoEntry->cleanStamp = currentShared;
+                    }
+                } else if (record->gpuNewer || record->mirrorStale) {
+                    memoEntry->cleanStamp = 0u;
+                }
+                memoEntry->sharedStamp = currentShared;
+                if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress);
+                const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
+                std::uint32_t slot = memoEntry->slot;
+                bool boundSlotOk = false;
+                if (!record->retired) {
+                    if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
+                        boundSlotOk = true;
+                    } else if (Resolve::BindViewSlot(deferred.request, memoView, record->device->Layout(), record, slot)) {
+                        memoEntry->slot = slot;
+                        memoEntry->heap = currentHeap;
+                        boundSlotOk = true;
+                    }
+                }
+                if (boundSlotOk) {
+                    const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u);
+                    if (hasHooks) {
+                        if (sourcesOfProgram() != 0u) noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
+                        if (dumpsSampledEnabled() && context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress));
+                        if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
+                        if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
+                    }
+                    boundSlot = slot;
+                    if (bound != nullptr) *bound = record;
+                    if (boundRecord != nullptr) *boundRecord = record;
+                    if (context.recorder != nullptr) {
+                        const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
+                        if (batchSerial == 0u || memoEntry->keptSerial != batchSerial) {
+                            context.recorder->Keep(record);
+                            memoEntry->keptSerial = batchSerial;
+                        }
+                    }
+                    totals.recordSampled++;
+                    totals.sampledMemoHits++;
+                    return true;
+                }
+            }
+            sampledFastPtrs[fastSlot] = nullptr;
+            sampledMemos.erase(memoKey);
+        }
+        return false;
+    }
+
+    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true, bool checkMemo = true) {
         const auto codeAddress = program.codeAddress;
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return false;
+        if (checkMemo && trySampledMemoHit(context, program, deferred, boundSlot, bound, boundRecord, hoist)) return true;
         const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
         const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
         const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 50u) & (sampledFastPtrs.size() - 1u);
-        if (memoizes) {
-            SampledMemo* memoEntry = nullptr;
-            if (sampledFastPtrs[fastSlot] != nullptr && sampledFastKeys[fastSlot] == memoKey) {
-                memoEntry = sampledFastPtrs[fastSlot];
-            } else if (const auto found = sampledMemos.find(memoKey); found != sampledMemos.end()) {
-                memoEntry = &found->second;
-                sampledFastKeys[fastSlot] = memoKey;
-                sampledFastPtrs[fastSlot] = memoEntry;
-            }
-            if (memoEntry != nullptr) {
-                if (memoEntry->depthAddress != 0u) {
-                    const auto depthRecord = memoEntry->depth.lock();
-                    bool depthOk = memoEntry->depths == depthGeneration;
-                    if (!depthOk && depthRecord != nullptr) {
-                        bool stencilPlane = false;
-                        if (Images::Depths().At(memoEntry->depthAddress, stencilPlane) == depthRecord && stencilPlane == memoEntry->stencil) {
-                            memoEntry->depths = depthGeneration;
-                            depthOk = true;
-                        }
-                    }
-                    if (depthRecord != nullptr && depthOk) {
-                        const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
-                        std::uint32_t slot = memoEntry->slot;
-                        bool boundSlotOk = false;
-                        if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
-                            boundSlotOk = true;
-                        } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, VK_IMAGE_LAYOUT_GENERAL, depthRecord, slot)) {
-                            memoEntry->slot = slot;
-                            memoEntry->heap = currentHeap;
-                            boundSlotOk = true;
-                        }
-                        if (boundSlotOk) {
-                            boundSlot = slot;
-                            if (bound != nullptr) *bound = depthRecord;
-                            if (boundRecord != nullptr) boundRecord->reset();
-                            if (context.recorder != nullptr) {
-                                const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
-                                if (batchSerial == 0u || memoEntry->keptSerial != batchSerial) {
-                                    context.recorder->Keep(depthRecord);
-                                    memoEntry->keptSerial = batchSerial;
-                                }
-                            }
-                            totals.depthRecordsSampled++;
-                            totals.sampledMemoHits++;
-                            return true;
-                        }
-                    }
-                    sampledFastPtrs[fastSlot] = nullptr;
-                    sampledMemos.erase(memoKey);
-                } else {
-                    const auto record = memoEntry->record.lock();
-                    const auto memoView = memoEntry->view;
-                    bool depthOk = memoEntry->depths == depthGeneration;
-                    if (!depthOk && record != nullptr) {
-                        if (!Images::Depths().Overlaps(record->key.address, record->key.bytes)) {
-                            memoEntry->depths = depthGeneration;
-                            depthOk = true;
-                        }
-                    }
-                    if (record != nullptr && record->seeded && !record->retired && record->device != nullptr && depthOk) {
-                        const auto currentFrame = hoist != nullptr ? hoist->currentFrame : ResidencyService::Get().Frame();
-                        if (memoEntry->touchedFrame != currentFrame) {
-                            table->Touch(*record);
-                            memoEntry->touchedFrame = currentFrame;
-                        }
-                        const auto currentShared = hoist != nullptr ? hoist->currentShared : Events::Shared().Serial();
-                        const bool refreshes = hoist != nullptr ? hoist->refreshes : refreshesRecords();
-                        if (refreshes && !record->gpuNewer && !record->mirrorStale && memoEntry->sharedStamp != currentShared) {
-                            if (memoEntry->cleanStamp != 0u && !Events::Shared().ChangedSince(record->key.address, record->key.bytes, memoEntry->cleanStamp, Images::OwnerOf(*record))) {
-                                memoEntry->cleanStamp = currentShared;
-                            } else if (table->RefreshIfChanged(record)) {
-                                totals.recordsRefreshed++;
-                                if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain)) drainSurfaces(context, *context.recorder);
-                                memoEntry->cleanStamp = Events::Shared().Serial();
-                            } else {
-                                memoEntry->cleanStamp = currentShared;
-                            }
-                        } else if (record->gpuNewer || record->mirrorStale) {
-                            memoEntry->cleanStamp = 0u;
-                        }
-                        memoEntry->sharedStamp = currentShared;
-                        if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress);
-                        const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
-                        std::uint32_t slot = memoEntry->slot;
-                        bool boundSlotOk = false;
-                        if (!record->retired) {
-                            if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
-                                boundSlotOk = true;
-                            } else if (Resolve::BindViewSlot(deferred.request, memoView, record->device->Layout(), record, slot)) {
-                                memoEntry->slot = slot;
-                                memoEntry->heap = currentHeap;
-                                boundSlotOk = true;
-                            }
-                        }
-                        if (boundSlotOk) {
-                            const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u);
-                            if (hasHooks) {
-                                if (sourcesOfProgram() != 0u) noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
-                                if (dumpsSampledEnabled() && context.recorder != nullptr) maybeDumpSampled(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress));
-                                if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
-                                if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
-                            }
-                            boundSlot = slot;
-                            if (bound != nullptr) *bound = record;
-                            if (boundRecord != nullptr) *boundRecord = record;
-                            if (context.recorder != nullptr) {
-                                const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
-                                if (batchSerial == 0u || memoEntry->keptSerial != batchSerial) {
-                                    context.recorder->Keep(record);
-                                    memoEntry->keptSerial = batchSerial;
-                                }
-                            }
-                            totals.recordSampled++;
-                            totals.sampledMemoHits++;
-                            return true;
-                        }
-                    }
-                    sampledFastPtrs[fastSlot] = nullptr;
-                    sampledMemos.erase(memoKey);
-                }
-            }
-        }
         std::string why;
         const auto key = Images::KeyOf(deferred.request.words, why);
         if (!key.has_value()) {
