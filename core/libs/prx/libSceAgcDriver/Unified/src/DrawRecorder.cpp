@@ -7149,6 +7149,7 @@ private:
                 const auto beginPos = b * TableImages::OwnerBlockSize;
                 const auto endPos = std::min(beginPos + TableImages::OwnerBlockSize, entry.owners.size());
                 std::vector<std::shared_ptr<const void>> blockOwners;
+                blockOwners.reserve(endPos - beginPos);
                 for (std::size_t p = beginPos; p < endPos; ++p) {
                     if (entry.owners[p] != nullptr) blockOwners.push_back(entry.owners[p]);
                 }
@@ -7158,24 +7159,29 @@ private:
             }
             if (entry.ownerBlocks[b] != nullptr) bound->owners.push_back(entry.ownerBlocks[b]);
         }
-        if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty()) {
-            tableReaper().Enqueue(std::move(ownerBlockRetired));
-        }
         if (needsIndexBuild) entry.index.Build(entry.memory);
         else if (memoryChanged) entry.index.Update(entry.memory, rebind);
-        entry.hasUnowned = false;
         const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
-        for (std::size_t position = 0; position < ownCount; ++position) {
-            if (entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
-                entry.hasUnowned = true;
-                break;
+        if (!fresh && !rebased && !entry.hasUnowned) {
+            for (const auto position : rebind) {
+                if (position < ownCount && entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
+                    entry.hasUnowned = true;
+                    break;
+                }
+            }
+        } else {
+            entry.hasUnowned = false;
+            for (std::size_t position = 0; position < ownCount; ++position) {
+                if (entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
+                    entry.hasUnowned = true;
+                    break;
+                }
             }
         }
         entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-        if (entry.bound != nullptr) {
-            TableReaper::RetiredBatch batch;
-            batch.bound = std::move(entry.bound);
-            tableReaper().Enqueue(std::move(batch));
+        if (entry.bound != nullptr) ownerBlockRetired.bound = std::move(entry.bound);
+        if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty() || ownerBlockRetired.bound != nullptr) {
+            tableReaper().Enqueue(std::move(ownerBlockRetired));
         }
         entry.bound = bound;
         outTableMap = std::move(bound);
