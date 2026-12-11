@@ -36,11 +36,15 @@ private:
 
 class StripedCount {
 public:
-    static constexpr std::size_t Stripes = 16;
+    static constexpr std::size_t Stripes = 32;
 
     void Add() noexcept { slots[Stripe()].value.fetch_add(1, std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t Sum() const noexcept;
-    static std::size_t Stripe() noexcept;
+    static inline std::size_t Stripe() noexcept {
+        static std::atomic<std::size_t> next{0};
+        static thread_local const std::size_t cached = next.fetch_add(1, std::memory_order_relaxed) & (Stripes - 1u);
+        return cached;
+    }
 
 private:
     struct alignas(64) Slot {

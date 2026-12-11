@@ -140,7 +140,7 @@ private:
     std::uint64_t stagingReused = 0;
     std::mutex readBackStagingMutex;
     std::vector<std::unique_ptr<Graphics::Buffer>> readBackStagingPool;
-    static constexpr std::size_t MaxAsyncReadBacks = 16;
+    static constexpr std::size_t MaxAsyncReadBacks = 12;
     struct AsyncReadBackSlot {
         bool inUse = false;
         VkFence fence = VK_NULL_HANDLE;

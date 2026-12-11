@@ -12256,7 +12256,7 @@ void hostCopyLoop() {
                     }
                     const auto groupCount = j - i;
                     if (asyncReadBack && ResidencyService::Get().ReadsOffGpuMutex()) {
-                        if (inFlight.size() >= 12u) drainInFlight(false, true);
+                        if (inFlight.size() >= 8u) drainInFlight(false, true);
                         auto ahead = MemoryCore::Get().TakeLandAheadPages();
                         const auto ranges = buildLandingRanges(merged, ahead);
                         if (auto ticket = ResidencyService::Get().SubmitReadBack(ranges)) {

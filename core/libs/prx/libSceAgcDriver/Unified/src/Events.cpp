@@ -25,11 +25,6 @@ std::uint64_t ThreadNotes() {
     return threadNotes;
 }
 
-std::size_t StripedCount::Stripe() noexcept {
-    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
-    return static_cast<std::size_t>(((frame >> 20u) * 0x9e3779b97f4a7c15ull) >> 40u) % Stripes;
-}
-
 std::uint64_t StripedCount::Sum() const noexcept {
     std::uint64_t total = 0;
     for (const auto& slot : slots) total += slot.value.load(std::memory_order_relaxed);
@@ -233,6 +228,21 @@ bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::ui
     if (last - first + 1 >= BucketCount) {
         changed.Add();
         return true;
+    }
+    if (owner == 0u) {
+        for (auto index = first; index <= last; ++index) {
+            if (index == first || index % BucketsPerBlock == 0) {
+                if (blocks[blockOf(index)].epoch.load(std::memory_order_acquire) > stamp) {
+                    changed.Add();
+                    return true;
+                }
+            }
+            if (buckets[bucketOf(index * BucketBytes)].epoch.load(std::memory_order_acquire) > stamp) {
+                changed.Add();
+                return true;
+            }
+        }
+        return false;
     }
     bool exempted = false;
     for (auto index = first; index <= last; ++index) {
