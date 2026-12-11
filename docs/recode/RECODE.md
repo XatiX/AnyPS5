@@ -751,7 +751,24 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - When `canPinStages` is true, pin `rc record`, `rc lane`, and `rc encoder` onto distinct physical cores in the largest L3 domain (avoiding SMT sibling contention with each other and with the game's `RenderThread`; no-op on < 6 physical cores). Keep Linux path/stub documented in `docs\recode\LINUX-PORTING.md`.
 - In `ResidentUploads` / upload ring copies >= `ntCopyThresholdBytes` into write-combined staging memory, use runtime-dispatched non-temporal stores (`_mm256_stream_si256` / `_mm_stream_si128` + `_mm_sfence()`) so large uploads do not evict L1/L2/L3 plans; fall back to `memcpy` below threshold or without ISA support.
 
-### Planned Cycles 11–13 (hardware-adaptive GPU/CPU extensions, section 4.12)
+**Cycle 10 outcome** (`65572ef197`, retimed 11 Dec at `r1754`, 3/3 runs passed on attempt 1/3, 0 crashes, 0 device losses).
+- `C10a` (`APS5_RECODE_TABLE_REPLAY`) was tested in `c10-verify` (`APS5_RECODE_REPLAY_VERIFY=30`) and discarded (doubled `replay` `5.1 -> 10.55 ms` and `read list` `1.06 -> 2.56 ms` without cutting `record` because 007 graphics T# tables change/defer frequently).
+- Shipped `C10b` (`CpuCacheProfile` + `UnifiedCpuCacheProfile` 36/36 `ctest`), `C10c` (64 B atomic alignment in `StageCosts` & `Events`, L3-proportional `LanePlans` budget, `PREFETCHT0` in `RecordPlans::Emit`), `C10d` (adaptive physical-core pinning for `rc record`/`rc lane 0`/`rc encoder` + AVX2/SSE2 non-temporal staging uploads in `ResidencyService`), plus 4 `rc record` hotspot fixes (`Residency::TouchAll` versioned cache, direct `Target*` in `MetadataClears::FlatSpan`, hoisted `SampledHoist` in `prepareGpuImages` -> `bindGpuImage`, zero-alloc `DepthRecords::Overlaps` & early-outs).
+- `[recode-cpu-cache]` probe: `opt=1 l1d=48KiB l2=1024KiB l3=96MiB(1 domains) line=64B phys=8 log=16 smt=1 hybrid=0 nt=avx2@1024KiB pin=1 masks=0x4000/0x1000/0x400 prefetch=2 planBudget=24MiB`.
+- `rt-r1754-on-sample`: **p50 57.1 ms**, p90 **68.3 ms** (`175/175/175` presents/10 s vs `170/166/170` in `r1753`), GPU busy **63.7 %**, `record` **39.36 ms** (**-4.49 ms / -10.2 %** vs `43.85 ms`), `rc record` busy **77–80 %** (down from `85–86 %`), `libstdc++` tree walk `4.1 % -> 2.2 %`. `on-a`: p50 **57.6 ms** (`record 39.70 ms`), `on-b`: p50 **58.8 ms** (`record 39.83 ms`).
+
+### Cycle 11 (write-shape replacement, `dynamic_cast` removal, and allocation-free `OverlappingInto`)
+
+**C11a. Per-record write-shape replacement & zero-alloc `handOverShape`** (`DrawRecorder.cpp`).
+- In `ownedRecord`, retire individual `gpuNewer` records covered by a new written shape (`record->key` inside `key`) without a GPU write-back when unchanged by other writers, and pass a string literal in `handOverShape` when `WatchesRecords()` is off.
+
+**C11b. Eliminate `dynamic_cast<const Images::VulkanSurface*>`** (`Images.hpp`, `VulkanImages.hpp`, `DrawRecorder.cpp`).
+- Add virtual `NativeImageHandle()` to `Images::SurfaceDevice` (overridden by `VulkanSurface`) and replace hot `dynamic_cast`s in `bindDeferredImages` and `ownedStorage` (`479.2 ms` `storage` split).
+
+**C11c. Allocation-free `SurfaceTable::OverlappingInto`** (`Images.hpp`, `Images.cpp`, `DrawRecorder.cpp`).
+- Add `OverlappingInto` reusing a scope-cleared `thread_local` vector in `ownedRecord` and `heldRecord`.
+
+### Planned Cycles 12–13 (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
 - **Cycle 11 (Latency, copies & fault tax):**
@@ -887,6 +904,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 10 retime, 007 beach (`r1754`, `65572ef197`, 3-run on-only, empty Env) | `rt-r1754-on-a`: p50 57.6 ms, p90 71.2 ms (167/170/173), GPU busy 65.2 %, resolve 60.42 ms, record 39.70 ms, host copy 50.05 ms, peaks private 16,588 MiB, VRAM 8,495 MiB; `rt-r1754-on-b`: p50 58.8 ms, p90 70.4 ms (169/170/170), GPU busy 65.7 %, resolve 60.28 ms, record 39.83 ms, host copy 49.29 ms, peaks private 16,566 MiB, VRAM 8,752 MiB; `rt-r1754-on-sample`: p50 57.1 ms, p90 68.3 ms (175/175/175), GPU busy 63.7 %, resolve 68.78 ms, record 39.36 ms (-4.49 ms / -10.2%), host copy 49.82 ms, write faults 293.2 (handler 25.48 ms), `rc record` busy 77-80 %, `libstdc++` tree walk 2.2 %, peaks private 16,858 MiB, VRAM 8,700 MiB | `rt-r1754-on-a`, `rt-r1754-on-b`, `rt-r1754-on-sample`, 2026-12-11 |
 |---|---|---|
 | Cycle 9 retime, 007 beach (`r1753`, `61f14db99b`, 3-run on-only, empty Env) | `rt-r1753-on-a` (`on-a` retry): p50 64.9 ms, p90 74.4 ms, resolve 51.87 ms, record 49.62 ms, host copy 49.49 ms; `rt-r1753-on-b`: p50 63.4 ms, p90 69.1 ms (157/158/157), GPU busy 65.5 %, resolve 65.06 ms, record 47.91 ms, host copy 44.95 ms, peaks private 16,627 MiB, VRAM 8,480 MiB; `rt-r1753-on-sample`: p50 57.9 ms, p90 67.2 ms (170/166/170), GPU busy 62.2 %, resolve 49.07 ms, record 43.85 ms, host copy 44.89 ms, write faults 274.5 (handler 22.17 ms), peaks private 16,590 MiB, VRAM 9,128 MiB (`Runner::Step` 82.0 %, `Runs::Note` <0.5 %, `GuestRangeSet::Insert` 0.7 %) | `rt-r1753-on-a`, `rt-r1753-on-b`, `rt-r1753-on-sample`, 2026-12-10 |
 |---|---|---|
