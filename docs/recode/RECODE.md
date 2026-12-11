@@ -768,6 +768,15 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 **C11c. Allocation-free `SurfaceTable::OverlappingInto`** (`Images.hpp`, `Images.cpp`, `DrawRecorder.cpp`).
 - Add `OverlappingInto` reusing a scope-cleared `thread_local` vector in `ownedRecord` and `heldRecord`.
 
+**Cycle 11 outcome** (`29d577b252` + fix `deb25504dc`, retimed 11 Dec at `r1756`, 3/3 runs passed on attempt 1/3, 0 crashes, 0 device losses).
+- Per-record write-shape replacement in `ownedRecord` caused `VideoOut: flip queue stayed full` on `r1755` and was reverted in `deb25504dc`; kept zero-alloc `handOverShape`, `NativeImageHandle()` (`C11b`), and `OverlappingInto` (`C11c`).
+- `rt-r1756`: `on-a` p50 **57.6 ms** / p90 **66.6 ms** (`173/173/172`), `on-b` p50 **57.3 ms** (`169/174/173`), `on-sample` p50 **58.2 ms** (`171/173/170`, GPU `64.6%`, `record 40.83 ms`, `rc record` CPU busy **74–76%** down from 77–80%, `rc encoder` **48–49%** down from 51–53%, `rc lane 0` **36–39%** down from 40–41%).
+
+### Cycle 12 (native `WaitOnAddress` / `futex` stage wakes)
+
+**C12a. Native `WaitOnAddress` (Windows) / `futex` (Linux) stage wakes** (`Waits.hpp`, `Waits.cpp`, `CommandEncoder.cpp`, `Front.cpp`, `APS5_RECODE_FUTEX_WAITS=0` off).
+- Replace MinGW `libstdc++` `std::atomic::wait` / `notify_one` / `notify_all` mutex+condvar fallback in `CommandEncoder` and `Front` with OS-native `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll` on Windows and `SYS_futex` on Linux.
+
 ### Planned Cycles 12–13 (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
@@ -904,6 +913,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 11 retime, 007 beach (`r1756`, `deb25504dc`, 3-run on-only, empty Env) | `rt-r1756-on-a`: p50 57.6 ms, p90 66.6 ms (173/173/172), GPU busy 65.4 %, resolve 62.29 ms, record 40.40 ms, host copy 49.09 ms, peaks private 16,772 MiB, VRAM 8,771 MiB; `rt-r1756-on-b`: p50 57.3 ms, p90 68.6 ms (169/174/173), GPU busy 63.3 %, resolve 58.64 ms, record 41.83 ms, host copy 49.72 ms, peaks private 16,427 MiB, VRAM 8,592 MiB; `rt-r1756-on-sample`: p50 58.2 ms, p90 68.9 ms (171/173/170), GPU busy 64.6 %, resolve 60.67 ms, record 40.83 ms, host copy 48.33 ms, write faults 374.9 (handler 27.16 ms), `rc record` busy 74-76 %, `rc encoder` 48-49 %, `rc lane 0` 36-39 %, peaks private 16,801 MiB, VRAM 9,191 MiB | `rt-r1756-on-a`, `rt-r1756-on-b`, `rt-r1756-on-sample`, 2026-12-11 |
 |---|---|---|
 | Cycle 10 retime, 007 beach (`r1754`, `65572ef197`, 3-run on-only, empty Env) | `rt-r1754-on-a`: p50 57.6 ms, p90 71.2 ms (167/170/173), GPU busy 65.2 %, resolve 60.42 ms, record 39.70 ms, host copy 50.05 ms, peaks private 16,588 MiB, VRAM 8,495 MiB; `rt-r1754-on-b`: p50 58.8 ms, p90 70.4 ms (169/170/170), GPU busy 65.7 %, resolve 60.28 ms, record 39.83 ms, host copy 49.29 ms, peaks private 16,566 MiB, VRAM 8,752 MiB; `rt-r1754-on-sample`: p50 57.1 ms, p90 68.3 ms (175/175/175), GPU busy 63.7 %, resolve 68.78 ms, record 39.36 ms (-4.49 ms / -10.2%), host copy 49.82 ms, write faults 293.2 (handler 25.48 ms), `rc record` busy 77-80 %, `libstdc++` tree walk 2.2 %, peaks private 16,858 MiB, VRAM 8,700 MiB | `rt-r1754-on-a`, `rt-r1754-on-b`, `rt-r1754-on-sample`, 2026-12-11 |
 |---|---|---|
