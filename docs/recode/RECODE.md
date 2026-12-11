@@ -1009,6 +1009,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1780-on-sample` (`attempt 3/3`): **p50 50.6 ms** / **p90 58.2 ms** (`194/172/179` presents/10 s, GPU `60.9%`, `record 36.80 ms`, `host copy 7.50 ms`, private `16,888 MiB`, VRAM `8,804 MiB`).
 - **What moved (`rt-r1780-on-b` vs `rt-r1779-on-b`):** `dpre.wb` dropped **`270.1 -> 218.8 ms` (-19%)**, `dpre.ho` **`235.6 -> 197.9 ms` (-16%)**, `draw.write-backs for readers` **`185.2 -> 154.5 ms` (-16.6%)**, and `on-b` hit **50.0 ms p50** (with `on-sample` at **50.6 ms**). Next: Cycle 34 (`r1781`: bigger architectural wins — GPU active time `~30 ms` & `resolve` `58–90 ms` + remaining `rc record` `36–39 ms`).
 
+### Cycle 34 (Inline batch-end hot-page landing & 4 `rc builder` workers)
+
+**C34a.** Add `MemoryCore::TakeHotPagesForBatch(batchSerial)` + `HasHotPages()` (`MemoryCore.hpp`, `MemoryCoreOwned.cpp`), wire `TakeHotPagesForBatch` into `landWritesAfterBatch` + `scheduleLandings` (`DrawRecorder.cpp`), and raise default `APS5_RECODE_POOL_WORKERS` from `2` to `4` (`Resolve.cpp`, `ENVIRONMENT.md`).
+
+**Cycle 34 outcome** (`ca0d923a5f`, retimed 11 Dec at `r1781`, 3/3 beach runs passed, 0 crashes / 0 fatal errors).
+- `rt-r1781-on-a`: **p50 51.8 ms** / **p90 56.5 ms** (`178/169/165`, GPU `61.4%`, `record 36.82 ms`, `host copy 11.15 ms`, private `16,490 MiB`, VRAM `8,515 MiB`).
+- `rt-r1781-on-b`: **p50 51.4 ms** / **p90 56.3 ms** (`165/175/177`, GPU `60.7%`, `resolve 55.37 ms`, `record 36.81 ms`, `host copy 8.27 ms`, `record: asleep 584 ms`, private `17,063 MiB`, VRAM `8,414 MiB`).
+- `rt-r1781-on-sample`: **p50 53.2 ms** / **p90 60.0 ms** (`185/185/155`, GPU `61.7%`, `record 38.59 ms`, `host copy 9.82 ms`, private `16,497 MiB`, VRAM `8,518 MiB`).
+- **What moved & why `0x3f00000000` still parked:** `record: asleep` dropped `1,852 -> 584 ms` and `on-b` `resolve` dropped `90.08 -> 55.37 ms`, while `0x3f00000000` still parked `732` times because `OnBeforeSubmit` only runs when the batch submits (too late for `rc builder` reading `0x3f00000000` mid-batch / before submit). Next: Cycle 35 (`r1782`: investigate `RenderThread` 90–94% core bottleneck + GPU `~30 ms` active time + `rc record` `36.8 ms`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
