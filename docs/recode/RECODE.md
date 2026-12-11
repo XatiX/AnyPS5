@@ -866,6 +866,15 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C20b.** Return early in `MetadataClears::NoteTarget` when the target entry already exists with identical `bytes`, `dcc`, `dccKeys`, `cmask`, `cmaskBytes`, `format`, `elementBytes`, `alphaOnMsb`, and `clearWords` and no `earlyWrites` are pending (`MetadataClears.cpp`).
 
+**Cycle 20 outcome** (`f7b0feca08`, retimed 11 Dec at `r1767`).
+- `rt-r1767-on-a`: p50 **58.0 ms** / p90 **70.8 ms** (`176/178/148`, GPU `64.1%`, `resolve 51.33–67.00 ms`, **`record 36.86–37.80 ms` — new all-time best**, down `-2.7 to -3.8 ms` from `r1766`, `host copy 48.91–49.79 ms`, private `16,677 MiB`, VRAM `8,636 MiB`); `draw body 3424.0 ms` (`-515.6 ms / -13.1%`), `target memo` misses `21,828 -> 12,403`. (`rt-r1767-on-b` and `rt-r1767-on-sample` stayed on main menu cleanly due to auto-clicker timing.)
+
+### Cycle 21 (per-record target cache retirement & `Words` ring deduplication)
+
+**C21a.** Add `DepthRecord::MarkRetired()` / `Retired()` (`DepthRecords.hpp`/`.cpp`) and replace global `surfaceRetirements`/`depthGeneration` eviction in `crossPassTargetsFromCache` with per-entry retirement checks so unrelated surface/depth retirements do not flush all 32 cached targets (`DrawRecorder.cpp`).
+
+**C21b.** Add a 64-entry batch-local `wordsRingCache` in `DrawRecorder::writeWordsToRing` (`<= 512 B`) to reuse identical `Words` ring allocations within the same batch (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
