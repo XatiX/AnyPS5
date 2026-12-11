@@ -856,6 +856,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C19b.** Add a 256-entry `thread_local` allocation-lookup cache in `unclampedInputEnd` keyed by `GuestAllocationsGeneration` (`DrawRecorder.cpp`).
 
+**Cycle 19 outcome** (`e9e0872baf`, retimed 11 Dec at `r1766`, 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1766`: `on-a` p50 **57.6 ms** / p90 **72.8 ms** (`174/177/162`, GPU `65.0%`, `record 39.49 ms`, private `16,687 MiB`), `on-b` p50 **57.2 ms** / p90 **70.5 ms** (`154/171/175`, GPU `64.6%`, private `16,948 MiB`), `on-sample` p50 **57.9 ms** / p90 **70.8 ms** (`156/172/174`, GPU `62.9%`, `resolve 51.71 ms`, `record 40.63 ms`, `host copy 49.62 ms`, `fault handler 21.78 ms`, private `16,895 MiB`).
+- `inputs` dropped `257.0 -> 229.7 ms` (`-27.3 ms / -10.6%`; total `-104.9 ms / -31.4%` across Cycles 18–19).
+
+### Cycle 20 (cross-pass target cache & `MetadataClears::NoteTarget` fast path)
+
+**C20a.** Add a 32-entry `crossPassTargets` cache on `DrawRecorder` keyed by `fingerprint`, `surfaceRetirements`, `depthGeneration`, `colors`, and `depth`, reusing `targetRecords`, `views`, and `depthRecord` across render-pass breaks while still running `MetadataClears::NoteTarget`, `RefreshIfChanged`, `applyMetadataClear`, and `prepareDepth` (`DrawRecorder.cpp`).
+
+**C20b.** Return early in `MetadataClears::NoteTarget` when the target entry already exists with identical `bytes`, `dcc`, `dccKeys`, `cmask`, `cmaskBytes`, `format`, `elementBytes`, `alphaOnMsb`, and `clearWords` and no `earlyWrites` are pending (`MetadataClears.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
