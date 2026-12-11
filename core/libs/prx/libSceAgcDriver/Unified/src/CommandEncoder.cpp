@@ -214,7 +214,7 @@ void runRecords(std::uint64_t until) {
         queue.tail.store(at, std::memory_order_seq_cst);
         if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
             if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
-            Waits::AtomicWakeAll(queue.tail);
+            queue.tail.notify_all();
         }
     }
     stats().replayNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);
@@ -223,7 +223,7 @@ void runRecords(std::uint64_t until) {
 void notifyEncoder(Ring& queue) {
     if (!queue.sleeping.load(std::memory_order_seq_cst)) return;
     if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
-    Waits::AtomicWakeOne(queue.head);
+    queue.head.notify_one();
 }
 
 void sleepEncoder(Ring& queue) {
@@ -232,7 +232,7 @@ void sleepEncoder(Ring& queue) {
     const auto sleptAt = Waits::Now();
     queue.sleeping.store(true, std::memory_order_seq_cst);
     const auto head = queue.head.load(std::memory_order_seq_cst);
-    if (head == tail) Waits::AtomicWait(queue.head, head);
+    if (head == tail) queue.head.wait(head, std::memory_order_seq_cst);
     queue.sleeping.store(false, std::memory_order_seq_cst);
     Waits::NoteSleep(Waits::Kind::Encoder, sleptAt);
 }
@@ -256,7 +256,7 @@ void encoderThread() {
             if (head == queue.tail.load(std::memory_order_relaxed)) {
                 queue.sleeping.store(true, std::memory_order_seq_cst);
                 head = queue.head.load(std::memory_order_seq_cst);
-                if (head == queue.tail.load(std::memory_order_relaxed)) Waits::AtomicWait(queue.head, head);
+                if (head == queue.tail.load(std::memory_order_relaxed)) queue.head.wait(head, std::memory_order_seq_cst);
                 queue.sleeping.store(false, std::memory_order_seq_cst);
                 continue;
             }
@@ -292,7 +292,7 @@ void waitForRoom(std::uint64_t seen) {
     const auto sleptAt = Waits::Now();
     queue.draining.fetch_add(1, std::memory_order_seq_cst);
     notifyEncoder(queue);
-    Waits::AtomicWait(queue.tail, seen);
+    queue.tail.wait(seen, std::memory_order_seq_cst);
     queue.draining.fetch_sub(1, std::memory_order_seq_cst);
     Waits::NoteSleep(Waits::Kind::EncoderRoom, sleptAt);
 }
@@ -1204,7 +1204,7 @@ void Drain() {
     for (auto tail = queue.tail.load(std::memory_order_seq_cst); tail < head; tail = queue.tail.load(std::memory_order_seq_cst)) {
         notifyEncoder(queue);
         stats().drainWaits.fetch_add(1, std::memory_order_relaxed);
-        Waits::AtomicWait(queue.tail, tail);
+        queue.tail.wait(tail, std::memory_order_seq_cst);
     }
     queue.draining.fetch_sub(1, std::memory_order_seq_cst);
     stats().drainNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);

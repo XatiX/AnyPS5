@@ -92,7 +92,6 @@ These recode components already have Linux implementations or are OS-independent
 - **`ReadbackAhead.cpp`**: Uses `pthread_getname_np` on non-Windows.
 - **SSE4.2 CRC32C Hashing** (`MemoryCore.cpp` `PageHash`, `DrawRecorder.cpp` `digestKnownBytes`): Guarded by `#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))` with `__builtin_cpu_supports("sse4.2")`, which works on both MinGW/Clang on Windows and GCC/Clang on Linux.
 - **`CpuCacheProfile.cpp` (`APS5_RECODE_CPU_CACHE_OPT` / `CACHE_LOCALITY` / `STAGE_PIN` / `NT_UPLOAD`)**: Probes L1D/L2/L3 cache sizes and L3 domains via `GetLogicalProcessorInformationEx` on Windows and `/sys/devices/system/cpu/cpu0/cache/` + `CpuTopology::SysfsCpuSets` on Linux; CPUID ISA detection (`SSE2`, `AVX2`, `PREFETCHT0`) and non-temporal streaming copies work on both OSes.
-- **`Waits.cpp` (`APS5_RECODE_FUTEX_WAITS`)**: Uses `WaitOnAddress`/`WakeByAddressSingle`/`WakeByAddressAll` on Windows and `SYS_futex` (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`) on Linux.
 - **Core Recode Pipeline**: Structural key decode, lane replay, record tape/replay, GPU image table (`DeviceTable`/`Directory`), stream memory (`StreamMemory`), grow write faults (`growsFaults`), prefix-max interval scans (`SurfaceTable::StaleOverlappingIn`, `MetadataClears::noteWriteLocked`), and blocking wait queues (`Waits.cpp`).
 
 ---
