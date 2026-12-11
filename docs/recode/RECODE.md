@@ -922,6 +922,17 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C25a.** Add `newerFlat` (`std::vector<StaleSpan>`) and `newerFlatDirty` to `SurfaceTable` (`Images.hpp`/`.cpp`), marking dirty on `newer`/`gpuNewer`/`seeded`/`retired` mutations and replacing the O(N*M) `newer` scan in `GpuNewerOverlappingIn` with a sorted prefix-max `upper_bound` interval scan.
 
+**Cycle 25 outcome** (`7786c99e80`, retimed 11 Dec at `r1772`, 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1772-on-a` (`cold=1`): p50 **57.5 ms** / p90 **73.4 ms** (`176/168/177`, GPU `62.4%`, `resolve 51.16 ms`, `record 39.43 ms`, `host copy 49.01 ms`, private `16,614 MiB`, VRAM `8,635 MiB`).
+- `rt-r1772-on-b`: p50 **55.9 ms** / p90 **70.4 ms** (`177/179/179`, GPU `63.7%`, `resolve 55.88 ms`, `record 38.50 ms`, `host copy 48.75 ms`, private `16,834 MiB`, VRAM `8,541 MiB`).
+- `rt-r1772-on-sample`: p50 **58.6 ms** / p90 **71.2 ms** (`174/176/172`, GPU `62.7%`, `resolve 53.70 ms`, `record 40.24 ms`, `host copy 50.11 ms`, `fault handler 25.08 ms` on `489.9` write faults, private `16,691 MiB`, VRAM `8,401 MiB`); `deferred images 683.2 -> 605.4 ms`, `storage 475.6 -> 434.4 ms`, `dispatch deferred 644.7 -> 594.4 ms`, `table(rebind) 266.3 -> 193.7 ms`.
+
+### Cycle 26 (deduplicate `LearnedKnownPath` and `PageTable`/`GpuWritten` checks in `replayKnownBuffers`)
+
+**C26a.** Cache `LearnedKnownPath` in a 32-entry stack array in `replayKnownBuffers`, hoist `AnyStream()`, and propagate `pendingHint` and `knownNotOwned` into `copyKnownBuffer` (`DrawRecorder.cpp`).
+
+**C26b.** Propagate `pendingHint` from `serveKnownBuffers` into `copyKnownBuffer` when `knownPendingFromGuest()` checked `gpuPending` (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
