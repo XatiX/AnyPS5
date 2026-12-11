@@ -190,6 +190,8 @@ public:
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> StaleOverlapping(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> StaleOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> GpuNewerOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    [[nodiscard]] bool HasStaleOverlapping(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    [[nodiscard]] bool HasGpuNewerOverlapping(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] bool ChangedSinceWrite(const Surface& surface) const;
     [[nodiscard]] bool ChangedWithoutOwnerSinceWrite(const Surface& surface) const;
     [[nodiscard]] bool ChangedOnlyByLiveRecords(const Surface& surface) const;
@@ -287,6 +289,7 @@ private:
     mutable std::vector<StaleSpan> newerFlat;
     mutable bool newerFlatDirty = true;
     std::atomic<std::size_t> staleCount{0};
+    std::atomic<std::size_t> newerCount{0};
     std::uint64_t staleSpan = 0;
     TableCounts counts;
     std::uint64_t budget = 0;

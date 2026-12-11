@@ -661,7 +661,7 @@ bool SpanIndex::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
 
 bool PreClear(const Images::SurfaceTable& table, const SpanIndex& depth, GuestRanges readers, GuestRanges writers) {
     if (PreciseTapeChecksEnabled()) {
-        if ((table.OccupiedIn(readers) && !table.StaleOverlappingIn(readers).empty()) || (table.OccupiedIn(writers) && !table.GpuNewerOverlappingIn(writers).empty())) return false;
+        if ((table.OccupiedIn(readers) && table.HasStaleOverlapping(readers)) || (table.OccupiedIn(writers) && table.HasGpuNewerOverlapping(writers))) return false;
     } else if (table.OccupiedIn(readers) || table.OccupiedIn(writers)) {
         return false;
     }

@@ -433,6 +433,14 @@ void DepthRecords::indexExtents() const {
         extent.reach = reach;
     }
     extentsCurrent = true;
+    if (extents.empty()) {
+        extentMin.store(~std::uint64_t{0}, std::memory_order_release);
+        extentMax.store(0u, std::memory_order_release);
+    } else {
+        extentMin.store(extents.front().begin, std::memory_order_release);
+        extentMax.store(extents.back().reach, std::memory_order_release);
+    }
+    extentBoundsValid.store(true, std::memory_order_release);
 }
 
 void DepthRecords::overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const {
@@ -620,6 +628,15 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::Overlapping(std::uint64_
 std::vector<std::shared_ptr<DepthRecord>> DepthRecords::OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     std::vector<std::shared_ptr<DepthRecord>> found;
     if (ranges.empty()) return found;
+    if (extentBoundsValid.load(std::memory_order_acquire)) {
+        const auto lo = extentMin.load(std::memory_order_acquire);
+        const auto hi = extentMax.load(std::memory_order_acquire);
+        if (lo >= hi) return found;
+        const bool anyOverlap = std::ranges::any_of(ranges, [lo, hi](const auto& range) {
+            return range.second != 0u && range.first < hi && range.first + range.second > lo;
+        });
+        if (!anyOverlap) return found;
+    }
     std::lock_guard lock(mutex);
     indexExtents();
     if (extents.empty()) return found;
@@ -651,6 +668,15 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::OverlappingIn(std::span<
 std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> DepthRecords::OverlappingAspectsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> found;
     if (ranges.empty()) return found;
+    if (extentBoundsValid.load(std::memory_order_acquire)) {
+        const auto lo = extentMin.load(std::memory_order_acquire);
+        const auto hi = extentMax.load(std::memory_order_acquire);
+        if (lo >= hi) return found;
+        const bool anyOverlap = std::ranges::any_of(ranges, [lo, hi](const auto& range) {
+            return range.second != 0u && range.first < hi && range.first + range.second > lo;
+        });
+        if (!anyOverlap) return found;
+    }
     std::lock_guard lock(mutex);
     indexExtents();
     if (extents.empty()) return found;
@@ -698,6 +724,7 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
             record->MarkRetired();
             at = records.erase(at);
             extentsCurrent = false;
+            extentBoundsValid.store(false, std::memory_order_release);
             removed++;
             counts.retired++;
             continue;
@@ -890,6 +917,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
             at->second->MarkRetired();
             at = records.erase(at);
             extentsCurrent = false;
+            extentBoundsValid.store(false, std::memory_order_release);
             erased = true;
             continue;
         }
@@ -921,6 +949,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     records.emplace(key, created);
     if (key.stencilAddress != 0u) byStencil[key.stencilAddress].insert(key);
     extentsCurrent = false;
+    extentBoundsValid.store(false, std::memory_order_release);
     generation.fetch_add(1, std::memory_order_release);
     counts.created++;
     if (counts.created <= 16u) std::fprintf(stderr, "[recode-depth] record 0x%llx stencil 0x%llx htile 0x%llx %ux%u format %d slice %u clear %g/%u\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.stencilAddress), static_cast<unsigned long long>(key.htileAddress), key.width, key.height, static_cast<int>(key.format), key.slice, static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil));

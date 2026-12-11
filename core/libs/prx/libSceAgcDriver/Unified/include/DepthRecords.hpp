@@ -276,6 +276,9 @@ private:
     mutable std::uint64_t minHtile = ~std::uint64_t{0};
     mutable std::uint64_t maxHtile = 0;
     mutable bool extentsCurrent = false;
+    mutable std::atomic<bool> extentBoundsValid{false};
+    mutable std::atomic<std::uint64_t> extentMin{~std::uint64_t{0}};
+    mutable std::atomic<std::uint64_t> extentMax{0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyGpuHtileWrites;
     std::size_t earlyGpuHtileNext = 0;
     std::array<EarlyHtileQuick, 512> earlyGpuHtileQuick{};

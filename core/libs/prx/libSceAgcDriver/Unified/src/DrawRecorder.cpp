@@ -9006,6 +9006,7 @@ private:
             if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
         }
         triggerShadows(readerRanges, 0u);
+        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
         for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
             if (record->retired) continue;
             if (table->ChangedSinceWrite(*record)) {
@@ -9083,6 +9084,7 @@ private:
                 }
             }
         }
+        if (!table->OccupiedIn(writerRanges)) return;
         for (const auto& record : table->GpuNewerOverlappingIn(writerRanges)) {
             if (Downgrades::Active() && !work.stages.empty()) {
                 ShapeHandOverKey handOverKey;
