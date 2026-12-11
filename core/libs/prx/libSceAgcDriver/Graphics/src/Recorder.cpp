@@ -4560,6 +4560,11 @@ void Recorder::OnComplete(std::function<void()> action) {
     writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
 }
 
+void Recorder::OnBeforeSubmit(std::function<void(const Context&, VkCommandBuffer)> action) {
+    ensureOpen();
+    open->beforeSubmits.push_back(std::move(action));
+}
+
 void Recorder::OnValidated(Validation validation) {
     ensureOpen();
     open->validations.push_back(std::move(validation));
@@ -5465,6 +5470,7 @@ void Recorder::Submit() {
         recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
+    for (const auto& action : open->beforeSubmits) action(context, open->commands);
     if (const auto hook = batchEndHook.load(std::memory_order_acquire); hook != nullptr) hook(*this, context, open->commands, submissions + 1);
     EndGpuTiming(open->batchTiming);
     if (!GpuTimingEnabled()) reportBarriers();

@@ -85,6 +85,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_NT_UPLOAD` | `on` | `0` | Runtime-dispatched non-temporal (`AVX2`/`SSE2`) staging buffer uploads above the L2/L3 threshold. |
 | `APS5_RECODE_SIMD` | `on` | `0` | Runtime-dispatched AVX2 SIMD scans (`AllBytesEqual`, `AnyBitSet64`) in `PageTable`. |
 | `APS5_RECODE_WRITE_WATCH` | `on` | `0` | Windows `MEM_WRITE_WATCH` (`GetWriteWatch`) dirty tracking in `MemoryCore` instead of `VirtualProtect` page-fault storms on private guest pages. |
+| `APS5_RECODE_INLINE_READBACK` | `on` | `0` | Record mirror-to-staging readback copies inline at batch end (`OnBeforeSubmit`) instead of a post-batch `settleQueue` submit+fence wait. |
 | `APS5_RECODE_STREAM_IDLE_DEMOTE` | `on` | `0` | Demotes idle stream-memory regions after 64 quiet frames (`StreamIdleMinBytes` 64 KiB floor). |
 | `APS5_RECODE_STREAM_CONSUME_ON_DEMAND` | `on` | `0` | Gates `consumeOnLane` on active `StreamMemory` regions (`AnyStream()`). |
 | `APS5_RECODE_RECORD_PLANS_BY_CONTENT` | `on` | `0` | Keys record tape plans by run structural-key content instead of run ordinal. |

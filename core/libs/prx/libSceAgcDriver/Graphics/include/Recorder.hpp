@@ -295,6 +295,7 @@ public:
     void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
     void OweHostRead();
     void OnComplete(std::function<void()> action);
+    void OnBeforeSubmit(std::function<void(const Context&, VkCommandBuffer)> action);
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
     void OnDiscard(std::function<void()> action);
@@ -874,6 +875,7 @@ private:
         std::unordered_set<const void*> keptOwners;
         std::array<std::shared_ptr<DeviceBuffer>, static_cast<std::size_t>(UploadScratch::Count)> uploadScratch;
         std::vector<std::function<void()>> completions;
+        std::vector<std::function<void(const Context&, VkCommandBuffer)>> beforeSubmits;
         std::vector<Validation> validations;
         std::uint32_t validationCount = 0;
         std::vector<std::function<void()>> discards;

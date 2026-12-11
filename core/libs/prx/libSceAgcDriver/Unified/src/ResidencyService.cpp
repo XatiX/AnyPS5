@@ -519,7 +519,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
             }
             if (ok) {
                 Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
-                recordReadBackCopies(slot.commands, pieces, staging->Handle());
+                recordReadBackCopies(slot.commands, settleCopyFn, pieces, staging->Handle());
                 Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
                 ok = settleEndFn(slot.commands) == VK_SUCCESS;
             }
@@ -700,7 +700,7 @@ bool ResidencyService::ReadsOffGpuMutex() const {
     return Attached() && context->settleQueue != VK_NULL_HANDLE && context->settleQueueMutex != nullptr && context->settlePool != VK_NULL_HANDLE;
 }
 
-void ResidencyService::recordReadBackCopies(VkCommandBuffer commands, std::span<const PendingUpload> pieces, VkBuffer staging) {
+void ResidencyService::recordReadBackCopies(VkCommandBuffer commands, PFN_vkCmdCopyBuffer copyFn, std::span<const PendingUpload> pieces, VkBuffer staging) {
     thread_local std::vector<VkBufferCopy> regions;
     std::size_t at = 0;
     for (std::size_t i = 0; i < pieces.size();) {
@@ -711,9 +711,62 @@ void ResidencyService::recordReadBackCopies(VkCommandBuffer commands, std::span<
             at += pieces[i].bytes.size();
             ++i;
         }
-        settleCopyFn(commands, bufferOf(handle), staging, static_cast<std::uint32_t>(regions.size()), regions.data());
+        copyFn(commands, bufferOf(handle), staging, static_cast<std::uint32_t>(regions.size()), regions.data());
     }
     regions.clear();
+}
+
+std::optional<ResidencyService::InlineReadBack> ResidencyService::RecordInlineReadBack(const Graphics::Context& ctx, VkCommandBuffer commands, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (!Attached() || ranges.empty()) return std::nullopt;
+    std::vector<PendingUpload> pieces;
+    std::size_t total = 0;
+    {
+        std::lock_guard lock(mutex);
+        for (const auto& [address, bytes] : ranges) {
+            const auto end = address + bytes;
+            for (auto at = address; at < end;) {
+                const auto next = std::min(end, (at & ~(ChunkBytes - 1)) + ChunkBytes);
+                const auto span = ledger->Translate(at, next - at);
+                if (!span) {
+                    readBackMissedBytes += next - at;
+                } else if (!pieces.empty() && pieces.back().handle == span->handle && pieces.back().offset + pieces.back().bytes.size() == span->offset && pieces.back().guest + pieces.back().bytes.size() == at) {
+                    pieces.back().bytes.resize(pieces.back().bytes.size() + (next - at));
+                    total += next - at;
+                } else {
+                    pieces.push_back({span->handle, span->offset, at, std::vector<std::byte>(next - at)});
+                    total += next - at;
+                }
+                at = next;
+            }
+        }
+    }
+    if (pieces.empty()) return InlineReadBack{};
+    auto staging = acquireReadBackStaging(total);
+    if (staging == nullptr) return std::nullopt;
+    const auto copyFn = ctx.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+    if (copyFn == nullptr) {
+        releaseReadBackStaging(std::move(staging));
+        return std::nullopt;
+    }
+    Graphics::RecordMemoryBarrier(ctx, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
+    recordReadBackCopies(commands, copyFn, pieces, staging->Handle());
+    Graphics::RecordMemoryBarrier(ctx, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    return InlineReadBack{std::move(staging), std::move(pieces), total};
+}
+
+void ResidencyService::CompleteInlineReadBack(InlineReadBack& readBack) {
+    if (readBack.staging == nullptr) return;
+    readBack.staging->Invalidate();
+    const auto bytes = readBack.staging->Bytes();
+    std::size_t at = 0;
+    for (auto& piece : readBack.pieces) {
+        std::memcpy(piece.bytes.data(), bytes.data() + at, piece.bytes.size());
+        at += piece.bytes.size();
+    }
+    releaseReadBackStaging(std::move(readBack.staging));
+    std::lock_guard lock(mutex);
+    ++readBacks;
+    readBackBytes += readBack.totalBytes;
 }
 
 bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging) {
@@ -730,7 +783,7 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
     bool done = settleBeginFn(commands, &begin) == VK_SUCCESS;
     if (done) {
         Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
-        recordReadBackCopies(commands, pieces, staging);
+        recordReadBackCopies(commands, settleCopyFn, pieces, staging);
         Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         done = settleEndFn(commands) == VK_SUCCESS;
     }

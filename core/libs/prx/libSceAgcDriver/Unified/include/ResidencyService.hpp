@@ -51,9 +51,16 @@ public:
         std::vector<PendingUpload> pieces;
         std::size_t totalBytes = 0;
     };
+    struct InlineReadBack {
+        std::unique_ptr<Graphics::Buffer> staging;
+        std::vector<PendingUpload> pieces;
+        std::size_t totalBytes = 0;
+    };
     std::vector<PendingUpload> ReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     std::optional<AsyncReadBack> SubmitReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     bool PollReadBack(AsyncReadBack& ticket, bool wait);
+    std::optional<InlineReadBack> RecordInlineReadBack(const Graphics::Context& ctx, VkCommandBuffer commands, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    void CompleteInlineReadBack(InlineReadBack& readBack);
     [[nodiscard]] bool Pending() const;
     std::size_t Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
     void AdvanceFrame();
@@ -151,7 +158,7 @@ private:
     std::unique_ptr<Graphics::Buffer> acquireReadBackStaging(std::size_t total);
     void releaseReadBackStaging(std::unique_ptr<Graphics::Buffer> buffer);
     void ensureSettleFunctions(const Graphics::Context& c);
-    void recordReadBackCopies(VkCommandBuffer commands, std::span<const PendingUpload> pieces, VkBuffer staging);
+    void recordReadBackCopies(VkCommandBuffer commands, PFN_vkCmdCopyBuffer copyFn, std::span<const PendingUpload> pieces, VkBuffer staging);
     std::vector<VkFence> settleFreeFences;
     PFN_vkAllocateCommandBuffers settleAllocateFn = nullptr;
     PFN_vkBeginCommandBuffer settleBeginFn = nullptr;

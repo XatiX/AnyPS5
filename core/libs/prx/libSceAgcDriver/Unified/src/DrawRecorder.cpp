@@ -628,6 +628,9 @@ struct KnownWrite {
 struct BatchedWrites {
     std::mutex mutex;
     std::vector<KnownWrite> writes;
+    std::vector<std::uint64_t> inlineAhead;
+    std::optional<ResidencyService::InlineReadBack> inlineReadBack;
+    bool inlineRecorded = false;
 };
 
 void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedWrites> held);
@@ -12662,6 +12665,14 @@ bool usesHostCopyThread() {
     return uses;
 }
 
+bool inlineReadBackEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_INLINE_READBACK");
+        return value == nullptr || *value == '\0' || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
 void hostCopyLoop() {
     AgcDriver::DriverDetail::NameDriverThread("rc host copy");
     onHostCopyThread = true;
@@ -12720,10 +12731,22 @@ void hostCopyLoop() {
         drainInFlight(false, false);
         for (std::size_t i = 0; i < batch.size();) {
             if (batch[i].writes != nullptr) {
+                if (batch[i].writes->inlineRecorded) {
+                    auto held = std::move(batch[i].writes);
+                    try {
+                        ResidencyService::Get().CompleteInlineReadBack(*held->inlineReadBack);
+                        applyLandedPieces(held->writes, held->inlineAhead, held->inlineReadBack->pieces);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                    }
+                    retiredNow += 1u;
+                    ++i;
+                    continue;
+                }
                 if (coalesceWrites) {
                     std::size_t j = i;
                     std::vector<KnownWrite> merged;
-                    while (j < batch.size() && batch[j].writes != nullptr) {
+                    while (j < batch.size() && batch[j].writes != nullptr && !batch[j].writes->inlineRecorded) {
                         auto held = std::move(batch[j].writes);
                         std::lock_guard heldLock(held->mutex);
                         for (auto& written : held->writes) merged.push_back(std::move(written));
@@ -12844,12 +12867,29 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
     auto& landings = batchLandings();
     landings.pending.fetch_add(1, std::memory_order_acq_rel);
     landings.scheduled.fetch_add(1, std::memory_order_relaxed);
+    if (inlineReadBackEnabled()) {
+        recorder.OnBeforeSubmit([held](const Graphics::Context& ctx, VkCommandBuffer commands) {
+            std::lock_guard lock(held->mutex);
+            if (held->writes.empty()) return;
+            held->inlineAhead = MemoryCore::Get().TakeLandAheadPages();
+            const auto ranges = buildLandingRanges(held->writes, held->inlineAhead);
+            if (auto recorded = ResidencyService::Get().RecordInlineReadBack(ctx, commands, ranges)) {
+                held->inlineReadBack = std::move(*recorded);
+                held->inlineRecorded = true;
+            }
+        });
+    }
     if (usesHostCopyThread()) {
         recorder.OnComplete([held = std::move(held)]() mutable { queueHostCopyWrites(std::move(held)); });
         return;
     }
     recorder.OnComplete([held = std::move(held)] {
         runLanding([held] {
+            if (held->inlineRecorded) {
+                ResidencyService::Get().CompleteInlineReadBack(*held->inlineReadBack);
+                applyLandedPieces(held->writes, held->inlineAhead, held->inlineReadBack->pieces);
+                return;
+            }
             std::vector<KnownWrite> writes;
             {
                 std::lock_guard lock(held->mutex);
