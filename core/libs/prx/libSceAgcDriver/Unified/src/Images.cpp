@@ -952,13 +952,18 @@ bool SurfaceTable::visitOverlapping(std::uint64_t address, std::uint64_t bytes, 
     return false;
 }
 
-std::vector<std::shared_ptr<Surface>> SurfaceTable::Overlapping(std::uint64_t address, std::uint64_t bytes) const {
+void SurfaceTable::OverlappingInto(std::uint64_t address, std::uint64_t bytes, std::vector<std::shared_ptr<Surface>>& out) const {
+    out.clear();
     std::lock_guard lock(mutex);
-    std::vector<std::shared_ptr<Surface>> overlapping;
     static_cast<void>(visitOverlapping(address, bytes, [&](const std::shared_ptr<Surface>& surface) {
-        overlapping.push_back(surface);
+        out.push_back(surface);
         return false;
     }));
+}
+
+std::vector<std::shared_ptr<Surface>> SurfaceTable::Overlapping(std::uint64_t address, std::uint64_t bytes) const {
+    std::vector<std::shared_ptr<Surface>> overlapping;
+    OverlappingInto(address, bytes, overlapping);
     return overlapping;
 }
 

@@ -6527,7 +6527,9 @@ private:
                 if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(stage.program.codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), true);
                 if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), true);
                 if (storageImage != VK_NULL_HANDLE) stageStorageImages.emplace_back(storageImage, storageWritten);
-                else if (const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get())) stageStorageImages.emplace_back(vulkan->Image(), storageWritten);
+                else if (record->device != nullptr) {
+                    if (const auto handle = record->device->NativeImageHandle(); handle != 0u) stageStorageImages.emplace_back(reinterpret_cast<VkImage>(handle), storageWritten);
+                }
                 if (storageWritten) writtenRecords.push_back(std::move(record));
                 continue;
             }
@@ -10437,7 +10439,12 @@ private:
 
     std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false) {
         auto ownedMark = TickClock::now();
-        const auto overlapping = table.Overlapping(key.address, key.bytes);
+        thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
+        struct OverlapGuard {
+            std::vector<std::shared_ptr<Images::Surface>>& v;
+            ~OverlapGuard() { v.clear(); }
+        } overlapGuard{overlapping};
+        table.OverlappingInto(key.address, key.bytes, overlapping);
         totals.ownedSplit[0] += elapsed(ownedMark);
         totals.ownedCounts[0] += overlapping.size();
         ownedMark = TickClock::now();
@@ -10489,6 +10496,13 @@ private:
             std::uint32_t first = 0;
             if (absorbed != nullptr && layerRunIn(*record, key, first)) {
                 absorbed->emplace_back(record, first);
+                continue;
+            }
+            if (replaced != nullptr && !handsOverThroughMemory() && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes && !table.ChangedWithoutOwnerSinceWrite(*record)) {
+                record->handedToWrite = true;
+                table.Retire(record, "replaced by another shape");
+                totals.shapesReplaced++;
+                *replaced = true;
                 continue;
             }
             if (!record->gpuNewer && Graphics::IsBlockCompressed(key.format) && Graphics::IsBlockCompressed(record->key.format)) {
@@ -10607,9 +10621,11 @@ private:
         const bool writesBackAnyway = changed && !dropsChangedByLive && table.ChangedOnlyByLiveRecords(*record);
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (censusWatched().any.load(std::memory_order_acquire)) watchRecordEvent(changed && !writesBackAnyway ? "dropped at hand-over" : record->gpuNewer ? "written back at hand-over" : "retired at hand-over", *record, Downgrades::ProgramHash(recordingProgram), changed ? table.ChangeOf(*record) : std::string());
-        std::string outcome = std::string("handed over to another shape for a ") + askOrigin + (askWrites ? " write" : " read");
+        const bool watches = Images::WatchesRecords();
+        std::string outcome;
+        if (watches) outcome = std::string("handed over to another shape for a ") + askOrigin + (askWrites ? " write" : " read");
         if (changed && !writesBackAnyway) {
-            if (Images::WatchesRecords()) outcome += ", dropped (" + table.ChangeOf(*record) + ")";
+            if (watches) outcome += ", dropped (" + table.ChangeOf(*record) + ")";
             if (Downgrades::Active() && totals.staleShapes < 16u) {
                 const auto& held = record->key;
                 std::fprintf(stderr, "[recode-images] not written back: record 0x%llx+0x%llx %ux%u depth %u mips %u format %u dimension %u; %s\n", static_cast<unsigned long long>(held.address), static_cast<unsigned long long>(held.bytes), held.width, held.height, held.depth, held.mips, held.format, held.dimension, table.ChangeOf(*record).c_str());
@@ -10642,7 +10658,7 @@ private:
                 }
             }
         }
-        if (Images::WatchesRecords()) {
+        if (watches) {
             outcome += ", asked " + handOverAsk;
             handOverAsk.clear();
         }
@@ -10650,7 +10666,7 @@ private:
             record->handedToWrite = true;
             noteOverwrittenShape(record->key);
         }
-        table.Retire(record, outcome.c_str());
+        table.Retire(record, watches ? outcome.c_str() : "handed over to another shape");
         totals.shapesHandedOver++;
         return true;
     }
@@ -10863,7 +10879,7 @@ private:
                 storageFastPtrs.fill(nullptr);
             }
             VkImage cachedImage = VK_NULL_HANDLE;
-            if (const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get())) cachedImage = vulkan->Image();
+            if (record->device != nullptr) cachedImage = reinterpret_cast<VkImage>(record->device->NativeImageHandle());
             const auto batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
             const auto sharedNow = Events::Shared().Serial();
             const auto cleanNow = (!record->gpuNewer && !record->mirrorStale) ? sharedNow : 0u;
@@ -11008,7 +11024,12 @@ private:
     }
 
     std::shared_ptr<Images::Surface> heldRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t& layer) {
-        const auto overlapping = table.Overlapping(key.address, key.bytes);
+        thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
+        struct OverlapGuard {
+            std::vector<std::shared_ptr<Images::Surface>>& v;
+            ~OverlapGuard() { v.clear(); }
+        } overlapGuard{overlapping};
+        table.OverlappingInto(key.address, key.bytes, overlapping);
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
             table.Touch(*record);

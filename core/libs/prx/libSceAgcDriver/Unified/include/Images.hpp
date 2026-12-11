@@ -70,6 +70,7 @@ public:
     virtual ~DeviceSurface() = default;
     [[nodiscard]] virtual std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string& reason) = 0;
     [[nodiscard]] virtual std::uint32_t Layout() const = 0;
+    [[nodiscard]] virtual std::uintptr_t NativeImageHandle() const noexcept { return 0; }
     [[nodiscard]] virtual bool Matches(const Graphics::GuestTextureResource&) const { return false; }
     [[nodiscard]] virtual bool MatchesShape(const Graphics::GuestTextureResource&) const { return false; }
     virtual void Rebase(const Graphics::GuestTextureResource&) {}
@@ -196,6 +197,7 @@ public:
     bool RefreshIfChanged(const std::shared_ptr<Surface>& surface);
     void Touch(Surface& surface);
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
+    void OverlappingInto(std::uint64_t address, std::uint64_t bytes, std::vector<std::shared_ptr<Surface>>& out) const;
     void Requeue(const std::shared_ptr<Surface>& surface);
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool HoldsSeededBacking(const SurfaceKey& key) const;

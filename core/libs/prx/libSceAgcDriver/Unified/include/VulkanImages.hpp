@@ -34,6 +34,7 @@ public:
     [[nodiscard]] VkImageView AttachmentView(VkFormat viewFormat, std::uint32_t level, std::uint32_t layer, std::uint32_t layers, std::string& reason);
     [[nodiscard]] bool Attachable() const { return attachable; }
     [[nodiscard]] VkImage Image() const { return image; }
+    [[nodiscard]] std::uintptr_t NativeImageHandle() const noexcept override { return reinterpret_cast<std::uintptr_t>(image); }
     [[nodiscard]] VkFormat Format() const { return format; }
     [[nodiscard]] const Graphics::GuestTextureResource& Resource() const { return resource; }
     [[nodiscard]] const Graphics::SurfaceGeometry& Geometry() const { return geometry; }

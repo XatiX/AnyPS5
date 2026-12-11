@@ -53,7 +53,7 @@ IsaFlags probeIsa() noexcept {
     if (__get_cpuid(0, &maxLeaf, &ebx, &ecx, &edx) == 0 || maxLeaf < 1u) return flags;
     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0) {
         flags.sse2 = (edx & (1u << 26u)) != 0u;
-        flags.prefetchT0 = (edx & (1u << 25u)) != 0u; // SSE implies PREFETCHT0
+        flags.prefetchT0 = (edx & (1u << 25u)) != 0u;
         const bool osxsave = (ecx & (1u << 27u)) != 0u;
         const bool avx = (ecx & (1u << 28u)) != 0u;
         if (osxsave && avx && (xgetbv0() & 0x6u) == 0x6u && maxLeaf >= 7u) {
@@ -226,7 +226,9 @@ ProbeInput probeHost() {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-__attribute__((target("avx2"))) void streamCopyAvx2(std::byte* dst, const std::byte* src, std::size_t bytes) noexcept {
+#pragma GCC push_options
+#pragma GCC target("avx2")
+void streamCopyAvx2(std::byte* dst, const std::byte* src, std::size_t bytes) noexcept {
     const std::size_t head = (32u - (reinterpret_cast<std::uintptr_t>(dst) & 31u)) & 31u;
     if (head != 0u) {
         std::memcpy(dst, src, head);
@@ -253,6 +255,7 @@ __attribute__((target("avx2"))) void streamCopyAvx2(std::byte* dst, const std::b
     if (bytes != 0u) std::memcpy(dst, src, bytes);
     _mm_sfence();
 }
+#pragma GCC pop_options
 
 void streamCopySse2(std::byte* dst, const std::byte* src, std::size_t bytes) noexcept {
     const std::size_t head = (16u - (reinterpret_cast<std::uintptr_t>(dst) & 15u)) & 15u;
