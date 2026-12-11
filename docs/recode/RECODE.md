@@ -425,10 +425,29 @@ replaces the walk with a ray query plus acceleration structures built from the g
 under the one ledger. Evidence: GTA5 Fidelity on Kyty, 41 fps emulated against 66 native. Which of
 the five titles trace rays is not checked (phase RT).
 
+### 4.12 Hardware-adaptive GPU and CPU extensions (auto-enabled when supported)
+
+Every optional GPU extension, OS primitive, and CPU ISA/cache feature is probed once at boot, logged in `[recode-caps]` (GPU/OS) or `[recode-cpu-cache]` (CPU), **auto-enabled by default when supported**, and falls back cleanly on older hardware without crashing or regressing. Each feature keeps an `APS5_RECODE_*=0` opt-out switch for A/B timing and fault isolation.
+
+Ranked by expected frame-time impact:
+
+| Priority | Feature | Probe & Auto-Enable Condition | Fallback on Older Hardware | Switch |
+|---|---|---|---|---|
+| **Tier 1 (Cycle 11)** | **ReBAR (`DEVICE_LOCAL \| HOST_VISIBLE`) for non-sparse rings** | Non-sparse `DEVICE_LOCAL \| HOST_VISIBLE` memory type + sufficient heap budget (per-draw word ring, stream upload ring, GPU image-table pub buffer) | `HOST_VISIBLE` staging + `vkCmdCopyBuffer` | `APS5_RECODE_REBAR_RINGS=0` |
+| **Tier 1 (Cycle 11)** | **Dedicated Async Transfer Queue + `VK_KHR_timeline_semaphore`** | Distinct `VK_QUEUE_TRANSFER_BIT` family + timeline semaphore support; overlaps `ResidentUploads` and `host copy` landings (~45 ms) | Single graphics queue + binary semaphores/fences | `APS5_RECODE_ASYNC_TRANSFER=0` |
+| **Tier 1 (Cycle 11)** | **Windows `MEM_WRITE_WATCH` (`GetWriteWatch`) for tracked ranges** | Private singly-mapped `MEM_WRITE_WATCH` pages; replaces 275/frame write faults (22 ms handler + TLB shootdown IPIs) | Lock-free page-fault tracking (Linux & shared/aliased mappings) | `APS5_RECODE_WRITE_WATCH=0` |
+| **Tier 2 (Cycle 12)** | **`VK_EXT_descriptor_buffer`** | Extension + descriptor buffer properties; replaces `vkUpdateDescriptorSets` / pool churn with `memcpy` + `vkCmdSetDescriptorBufferOffsetsEXT` | `VK_EXT_descriptor_indexing` descriptor sets | `APS5_RECODE_DESCRIPTOR_BUFFER=0` |
+| **Tier 2 (Cycle 12)** | **`VK_EXT_shader_object` + `VK_EXT_extended_dynamic_state3` cold-start path** | Both extensions supported; binds individual stages on cold shaders while LTO-linked GPL (`C5a`) builds in background (avoids 35–40 s load stalls) | GPL (`C5a`) / monolithic pipelines | `APS5_RECODE_SHADER_OBJECT=0` |
+| **Tier 2 (Cycle 12)** | **Low-latency OS waits (`WaitOnAddress` / `futex`)** | `WaitOnAddress`/`WakeByAddressSingle` (Windows) or `futex` (Linux); sub-microsecond stage wakes with zero idle spin | `std::condition_variable` | `APS5_RECODE_FUTEX_WAITS=0` |
+| **Tier 3 (Cycle 13)** | **Subgroup uniformity & integer dot-product extensions** | `VK_KHR_shader_subgroup_uniform_control_flow`, `OpGroupNonUniformBroadcastFirst`, `VK_KHR_shader_integer_dot_product` | Scalar / emulated SPIR-V | `APS5_RECODE_SUBGROUP_UNIFORM=0` |
+| **Tier 3 (Cycle 13)** | **Runtime-dispatched `AVX2` / `AVX-512` SIMD** | `CpuCacheProfile` (`C10b`) ISA flags; 32–64 B/cycle dirty-page diffs, read-list key-word compares, bitset scans, streaming copies | `SSE2` / scalar | `APS5_RECODE_SIMD=0` |
+| **Tier 3 (Cycle 13)** | **2 MiB Large / Huge Pages (`MEM_LARGE_PAGES` / `MADV_HUGEPAGE`)** | OS privilege / `MADV_HUGEPAGE` available; backs `PageTable`, `LanePlans`, and `RecordPlans` arenas to cut dTLB misses | Standard 4 KiB allocations | `APS5_RECODE_LARGE_PAGES=0` |
+| **Tier 4 (Phase G)** | **GPU-driven multi-draw / indirect batching (`vkCmdDrawIndexedIndirectCount` / DGC)** | `drawIndirectCount` / `VK_EXT_device_generated_commands`; collapses repeated or GPU-written draw runs (Yōtei 6,400 ops/frame) | Per-draw `vkCmdDraw*` loop | `APS5_RECODE_MULTI_DRAW=0` |
+
 ## 5. Decisions
 
 The user can reverse any of them. Numbers 1 to 18 are from revisions 1 to 3 (full text in
-`archive\notes\RECODE-rev3.md`): 5 and the 4 KiB unit of 10 were replaced by 16, 6 by 14. Numbers 19 to 23
+`archive\notes\RECODE-rev3.md`): 5 and the 4 KiB unit of 10 were replaced by 16, 6 by 14. Numbers 19 to 24
 are revision 4.
 
 1. **Fallback per title, not per draw.**
@@ -476,6 +495,11 @@ are revision 4.
 23. **(Revision 4) No emulator thread spins while idle.** The encoder spins 2,000 yields before it
     sleeps and shows 85 % CPU for about 7 ms of work a frame; eight cores are shared with the
     game's threads.
+24. **(Revision 4) Hardware-adaptive GPU and CPU extensions auto-enable when supported (user, 2026-12-11).**
+    Every optional GPU extension, OS primitive, and CPU ISA/cache feature in 4.12 and `C10b`–`C10d`
+    is probed once at boot, enabled automatically when supported, logged in `[recode-caps]` /
+    `[recode-cpu-cache]`, and falls back cleanly on older hardware; each keeps an
+    `APS5_RECODE_*=0` opt-out switch.
 
 ## 6. Build steps
 
@@ -706,10 +730,43 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1753-on-sample`: **p50 57.9 ms**, p90 **67.2 ms** (`170/166/170`), GPU busy **62.2 %**, `resolve` **49.07 ms**, `record` **43.85 ms**, write faults **274.5/frame**.
 - In the record-loop self profile (`loop-145-185.txt`), `RecordPlans::Runs::Note` dropped out of top-30 (`1.0% -> <0.5%`), `GuestRangeSet::Insert` dropped `1.1% -> 0.7%`, and `Runner::Step` dropped `91.1% -> 82.0%`.
 
-### Cycle 10 (big structural win: graphics CPU image tables in `ReadLists` & `LanePlans`)
+### Cycle 10 (graphics CPU image tables in `ReadLists` & `LanePlans` + adaptive L1/L2/L3 CPU cache opts)
 
 **C10a. Allow CPU image-table stages in `ReadLists` and `LanePlans`** (`APS5_RECODE_TABLE_REPLAY=0` off, on by default).
 - Key non-patch `userData` words for CPU-table stages (`!gpuTables`, non-nested), track table + SRT read spans in `ReadList::tableSpans` against `Events::Shared()` and `PageTable::QuietIn`, and store `resolved.tableMap` + `tableUses` + `tableMap->owners` in `LanePlans::PlanStage` so graphics draws replay on lane & record tape without GPU image-table pixel-shader overhead.
+
+**C10b. Runtime CPU cache & ISA capability probe** (`Unified\include\CpuCacheProfile.hpp` / `.cpp`, `APS5_RECODE_CPU_CACHE_OPT=0` disables all adaptive cache opts).
+- Probes once at startup (Windows: `GetLogicalProcessorInformationEx(RelationCache)` + CPUID; Linux: `/sys/devices/system/cpu/cpu0/cache/` + CPUID) for L1D, per-core L2, per-domain L3 sizes, cache-line size, physical core count, SMT siblings, distinct L3 domains (CCD count), hybrid P/E layout via `CpuTopology::CpuSet`, and ISA flags (`AVX2`, `SSE2`, `PREFETCHT0`).
+- Logs one `[recode-cpu-cache]` line at boot and derives safe per-machine gates so older or non-X3D CPUs never regress:
+  - `canPinStages`: enabled only when physical cores >= 6 (matching `CpuTopology::ChooseReservedCore`), selecting distinct unparked highest-efficiency physical cores inside the largest L3 domain (no-op on 4-core / low-core CPUs).
+  - `ntCopyThresholdBytes`: scaled to L2/L3 size (`max(256 KiB, L2 / 2)` on <= 32 MiB L3; `max(512 KiB, L2)` on > 32 MiB / X3D L3), with ISA dispatch (`_mm256_stream_si256` if AVX2, `_mm_stream_si128` if SSE2-only, `memcpy` fallback otherwise).
+  - `prefetchDistance`: 1-2 ops ahead when `PREFETCHT0` is available, 0 otherwise.
+  - `planCacheBudgetBytes`: proportional to L3 (`clamp(L3 / 4, 4 MiB, 24 MiB)`) so smaller-L3 CPUs do not thrash L3 with cold plans.
+- Unit tests in `tests\UnifiedCpuCacheProfile.cpp` covering mocked 4-core small-L3 (no AVX2), 8-core single-CCD X3D, 16-core dual-CCD asymmetric L3, and Intel hybrid P/E topologies.
+
+**C10c. Hot-path L1/L2 locality: POD replay arenas, cache-line alignment & prefetch** (`APS5_RECODE_CACHE_LOCALITY=0` off).
+- Universal win across all CPUs (especially older/smaller-cache models): pack `ReadList` opcodes and `RecordPlans` `EmitList` streams into contiguous POD/index-based arenas (no `shared_ptr` refcount churn on the hot path, avoiding the `C8b` regression), cap hot plan retention to `planCacheBudgetBytes`, ensure `alignas(64)` separation on cross-thread hot atomics (`ChangeLog` seqlocks, `StageCosts`; `SpscRing` already has `alignas(64)`), and prefetch 1-2 ops ahead in `RecordLoop` / `Lane` replay when `prefetchDistance > 0`.
+
+**C10d. Adaptive stage core pinning & non-temporal staging uploads** (`APS5_RECODE_STAGE_PIN=0` off, `APS5_RECODE_NT_UPLOAD=0` off).
+- When `canPinStages` is true, pin `rc record`, `rc lane`, and `rc encoder` onto distinct physical cores in the largest L3 domain (avoiding SMT sibling contention with each other and with the game's `RenderThread`; no-op on < 6 physical cores). Keep Linux path/stub documented in `docs\recode\LINUX-PORTING.md`.
+- In `ResidentUploads` / upload ring copies >= `ntCopyThresholdBytes` into write-combined staging memory, use runtime-dispatched non-temporal stores (`_mm256_stream_si256` / `_mm_stream_si128` + `_mm_sfence()`) so large uploads do not evict L1/L2/L3 plans; fall back to `memcpy` below threshold or without ISA support.
+
+### Planned Cycles 11–13 (hardware-adaptive GPU/CPU extensions, section 4.12)
+
+All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
+- **Cycle 11 (Latency, copies & fault tax):**
+  - **C11a:** ReBAR (`DEVICE_LOCAL | HOST_VISIBLE`) for non-sparse per-draw, stream-upload, and GPU image-table rings (`APS5_RECODE_REBAR_RINGS=0` off).
+  - **C11b:** Dedicated async transfer queue (`VK_QUEUE_TRANSFER_BIT`) + `VK_KHR_timeline_semaphore` for `ResidentUploads` & `host copy` landings (`APS5_RECODE_ASYNC_TRANSFER=0` off).
+  - **C11c:** Windows `MEM_WRITE_WATCH` (`GetWriteWatch`) on private singly-mapped tracked ranges, falling back to lock-free faults on Linux/shared mappings (`APS5_RECODE_WRITE_WATCH=0` off).
+- **Cycle 12 (Record/encoder CPU & cold-start stalls):**
+  - **C12a:** `VK_EXT_descriptor_buffer` on the replay tape (`APS5_RECODE_DESCRIPTOR_BUFFER=0` off).
+  - **C12b:** `VK_EXT_shader_object` + `VK_EXT_extended_dynamic_state3` zero-stutter cold-start path while LTO GPL (`C5a`) builds in the background (`APS5_RECODE_SHADER_OBJECT=0` off).
+  - **C12c:** `WaitOnAddress` (Windows) / `futex` (Linux) stage wakes (`APS5_RECODE_FUTEX_WAITS=0` off).
+- **Cycle 13 (GPU 19 -> 14 ms & CPU micro-architecture):**
+  - **C13a:** Subgroup uniformity (`VK_KHR_shader_subgroup_uniform_control_flow`, `OpGroupNonUniformBroadcastFirst`, `VK_KHR_shader_integer_dot_product`; `APS5_RECODE_SUBGROUP_UNIFORM=0` off).
+  - **C13b:** Runtime-dispatched `AVX2` / `AVX-512` SIMD for diffs, key-word compares, and bitset scans (`APS5_RECODE_SIMD=0` off).
+  - **C13c:** 2 MiB Large / Huge Pages (`MEM_LARGE_PAGES` / `MADV_HUGEPAGE`) for `PageTable`, `LanePlans`, and `RecordPlans` arenas (`APS5_RECODE_LARGE_PAGES=0` off).
+- **Phase G (6.2, high-op scaling e.g. Yōtei):** GPU-driven multi-draw / indirect batching (`vkCmdDrawIndexedIndirectCount` / `VK_EXT_device_generated_commands`; `APS5_RECODE_MULTI_DRAW=0` off).
 
 **Parked until 007 is at its target** (new picture faults go into the state section of
 `CLAUDE.md`, not chased): LEGO B and C, FF A and the FF device loss at scene entry

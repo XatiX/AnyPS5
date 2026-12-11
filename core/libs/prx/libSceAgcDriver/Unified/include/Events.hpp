@@ -21,7 +21,7 @@ inline constexpr std::uint64_t RegionBytes = 0x400000;
 inline constexpr std::size_t RegionCount = std::size_t{1} << 12u;
 inline constexpr std::size_t WriterStripes = 256;
 
-class StripeLock {
+class alignas(64) StripeLock {
 public:
     void lock() noexcept {
         while (held.exchange(true, std::memory_order_acquire)) {
@@ -77,7 +77,7 @@ public:
     static void AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices);
 
 private:
-    struct Bucket {
+    struct alignas(64) Bucket {
         std::atomic<std::uint32_t> version{0};
         std::atomic<std::uint64_t> epoch{0};
         std::atomic<std::uintptr_t> owner{0};
@@ -97,12 +97,12 @@ private:
     static bool moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted);
     Seen read(const Bucket& bucket) const;
 
-    std::atomic<std::uint64_t> serial{0};
+    alignas(64) std::atomic<std::uint64_t> serial{0};
     std::unique_ptr<Bucket[]> buckets;
     std::unique_ptr<Bucket[]> blocks;
     std::unique_ptr<std::atomic<std::uint64_t>[]> regions;
     std::unique_ptr<std::atomic<const char*>[]> sources;
-    struct Recent {
+    struct alignas(64) Recent {
         std::atomic<std::uint64_t> sequence{0};
         std::atomic<std::uint64_t> begin{0};
         std::atomic<std::uint64_t> end{0};

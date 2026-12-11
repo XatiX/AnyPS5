@@ -110,6 +110,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> queued;
     std::map<std::uint64_t, std::uint64_t> served;
     std::map<std::uint64_t, std::uint64_t> imageServed;
+    std::uint64_t servedVersion = 1;
     std::uint64_t touchedFrame = 0;
     std::uint64_t imageReleases = 0;
     std::uint64_t idleReleases = 0;

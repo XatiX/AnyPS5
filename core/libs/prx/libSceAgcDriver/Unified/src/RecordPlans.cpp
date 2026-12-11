@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -316,7 +317,13 @@ const char* Difference(std::span<const Command> learned, std::span<const Command
 }
 
 void Emit(const Plan& plan, Sink& sink) {
-    for (const auto& command : plan.commands) sink.Emit(command);
+    static const std::uint32_t prefetch = CpuCacheProfile::CacheLocalityEnabled() ? CpuCacheProfile::Current().prefetchDistance : 0u;
+    const std::size_t count = plan.commands.size();
+    const auto* commands = plan.commands.data();
+    for (std::size_t index = 0; index < count; ++index) {
+        if (prefetch != 0u && index + prefetch < count) CpuCacheProfile::PrefetchRead(commands + index + prefetch);
+        sink.Emit(commands[index]);
+    }
 }
 
 Plan* Store::Find(const Key& key, std::uint64_t frame) {

@@ -91,13 +91,14 @@ These recode components already have Linux implementations or are OS-independent
 - **`BuildBudget.cpp`**: Uses `sysconf(_SC_AVPHYS_PAGES)` and `sysconf(_SC_PAGESIZE)` on non-Windows.
 - **`ReadbackAhead.cpp`**: Uses `pthread_getname_np` on non-Windows.
 - **SSE4.2 CRC32C Hashing** (`MemoryCore.cpp` `PageHash`, `DrawRecorder.cpp` `digestKnownBytes`): Guarded by `#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))` with `__builtin_cpu_supports("sse4.2")`, which works on both MinGW/Clang on Windows and GCC/Clang on Linux.
+- **`CpuCacheProfile.cpp` (`APS5_RECODE_CPU_CACHE_OPT` / `CACHE_LOCALITY` / `STAGE_PIN` / `NT_UPLOAD`)**: Probes L1D/L2/L3 cache sizes and L3 domains via `GetLogicalProcessorInformationEx` on Windows and `/sys/devices/system/cpu/cpu0/cache/` + `CpuTopology::SysfsCpuSets` on Linux; CPUID ISA detection (`SSE2`, `AVX2`, `PREFETCHT0`) and non-temporal streaming copies work on both OSes.
 - **Core Recode Pipeline**: Structural key decode, lane replay, record tape/replay, GPU image table (`DeviceTable`/`Directory`), stream memory (`StreamMemory`), grow write faults (`growsFaults`), prefix-max interval scans (`SurfaceTable::StaleOverlappingIn`, `MetadataClears::noteWriteLocked`), and blocking wait queues (`Waits.cpp`).
 
 ---
 
 ## 4. Building & Verifying on Linux
 
-1. **Unit tests** (35 recode/SRT tests, including `agc_unified_protector`, `agc_unified_host_writes_fast`, `agc_unified_gpu_owned`, `agc_unified_landing_labels`, `agc_unified_readback_ahead`):
+1. **Unit tests** (36 recode/SRT tests, including `agc_unified_cpu_cache_profile_tests`, `agc_unified_protector`, `agc_unified_host_writes_fast`, `agc_unified_gpu_owned`, `agc_unified_landing_labels`, `agc_unified_readback_ahead`):
    ```bash
    ctest --test-dir <build-dir> -R "^agc_unified|Srt" --output-on-failure
    ```

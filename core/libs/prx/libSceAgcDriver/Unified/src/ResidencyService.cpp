@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -129,6 +130,7 @@ void ResidencyService::Detach() {
     mirrorTable.reset();
     served.clear();
     imageServed.clear();
+    ++servedVersion;
     importSpaces.clear();
     cmdCopyBufferFn = nullptr;
     stagingPool.clear();
@@ -263,7 +265,7 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
         if (auto [at, added] = imageServed.try_emplace(address, end); !added) at->second = std::max(at->second, end);
     }
     const auto now = frame.load(std::memory_order_relaxed);
-    ledger->Touch(address, now);
+    ledger->MarkServed(address, now);
     for (const auto& [from, to] : committed) {
         const auto first = std::max(from, address);
         const auto last = std::min(to, end);
@@ -314,7 +316,7 @@ bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocati
             return false;
         }
     }
-    if (served.try_emplace(page, end).second) ledger->Touch(page, now);
+    if (served.try_emplace(page, end).second) ledger->MarkServed(page, now);
     ++faultPagesServed;
     return true;
 }
@@ -935,7 +937,7 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
     }
     const auto now = frame.load(std::memory_order_relaxed);
     if (touchedFrame != now) {
-        ledger->TouchAll(served, now);
+        ledger->TouchAll(served, now, servedVersion);
         touchedFrame = now;
     }
     uploads->TakeFlat(takenUploadsScratch, takenBytesScratch);
@@ -955,7 +957,7 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
     auto bytes = staging->Bytes();
     std::size_t at = 0;
     for (const auto& upload : taken) {
-        if (upload.dataSize != 0u) std::memcpy(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
+        if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
         at += upload.dataSize;
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -1116,7 +1118,7 @@ std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet,
     merge(excluded);
     const auto released = uploads->Release(quiet, excluded);
     if (released.empty()) return 0;
-    std::erase_if(served, [&](const auto& entry) { return forImages(entry.first, entry.second) && within(hulls, entry.first, entry.second); });
+    if (std::erase_if(served, [&](const auto& entry) { return forImages(entry.first, entry.second) && within(hulls, entry.first, entry.second); }) != 0u) ++servedVersion;
     std::erase_if(imageServed, [&](const auto& entry) { return !served.contains(entry.first); });
     std::uint64_t bytes = 0;
     for (const auto& span : released) bytes += span.size;

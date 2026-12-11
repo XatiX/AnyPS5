@@ -429,22 +429,34 @@ void DepthRecords::indexExtents() const {
 void DepthRecords::overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const {
     indexExtents();
     orders.clear();
+    if (extents.empty() || bytes == 0u) return;
     const auto end = address + bytes;
+    if (end <= extents.front().begin || address >= extents.back().reach) return;
     auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
     while (at != extents.begin()) {
         --at;
         if (at->reach <= address) break;
         if (at->end > address) orders.push_back(at->order);
     }
-    std::sort(orders.begin(), orders.end());
-    orders.erase(std::unique(orders.begin(), orders.end()), orders.end());
+    if (orders.size() > 1u) {
+        std::sort(orders.begin(), orders.end());
+        orders.erase(std::unique(orders.begin(), orders.end()), orders.end());
+    }
 }
 
 bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
     std::lock_guard lock(mutex);
-    std::vector<std::size_t> orders;
-    overlapping(address, bytes, orders);
-    return !orders.empty();
+    indexExtents();
+    if (extents.empty() || bytes == 0u) return false;
+    const auto end = address + bytes;
+    if (end <= extents.front().begin || address >= extents.back().reach) return false;
+    auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
+    while (at != extents.begin()) {
+        --at;
+        if (at->reach <= address) break;
+        if (at->end > address) return true;
+    }
+    return false;
 }
 
 std::uint64_t DepthRecords::ExtentSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const {
@@ -602,10 +614,12 @@ std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> DepthRe
     std::lock_guard lock(mutex);
     indexExtents();
     if (extents.empty()) return found;
-    std::vector<std::pair<std::size_t, VkImageAspectFlags>> hit;
+    thread_local std::vector<std::pair<std::size_t, VkImageAspectFlags>> hit;
+    hit.clear();
     for (const auto& [address, bytes] : ranges) {
         if (bytes == 0u) continue;
         const auto end = address + bytes;
+        if (end <= extents.front().begin || address >= extents.back().reach) continue;
         auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
         while (at != extents.begin()) {
             --at;

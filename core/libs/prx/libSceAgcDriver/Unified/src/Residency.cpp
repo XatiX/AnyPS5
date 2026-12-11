@@ -60,6 +60,9 @@ Residency::~Residency() {
     std::lock_guard lock(mutex);
     for (auto& [base, range] : ranges) release(range);
     ranges.clear();
+    cachedTouchedRanges.clear();
+    ++rangesVersion;
+    cachedRangesVersion = 0;
     for (const auto& [base, buffer] : segments) device.DestroyBuffer(buffer.handle);
     segments.clear();
     for (std::uint32_t pool = 0; pool < pools; ++pool) device.DestroyPool(pool);
@@ -156,6 +159,7 @@ bool Residency::add(std::uint64_t address, std::uint64_t size) {
     range.origin = origin;
     range.held.resize(static_cast<std::size_t>(bytes / ChunkBytes));
     ranges.emplace(address, std::move(range));
+    ++rangesVersion;
     return true;
 }
 
@@ -167,6 +171,9 @@ void Residency::Remove(std::uint64_t address) {
     ++removals;
     unbinds.fetch_add(1, std::memory_order_acq_rel);
     ranges.erase(it);
+    cachedTouchedRanges.clear();
+    ++rangesVersion;
+    cachedRangesVersion = 0;
 }
 
 std::uint64_t Residency::Removals() const {
@@ -453,14 +460,41 @@ void Residency::Touch(std::uint64_t address, std::uint64_t frame) {
     if (it != ranges.end()) it->second.lastUse = std::max(it->second.lastUse, frame);
 }
 
-void Residency::TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame) {
+void Residency::MarkServed(std::uint64_t address, std::uint64_t frame) {
     std::lock_guard lock(mutex);
+    const auto it = rangeOf(address);
+    if (it == ranges.end()) return;
+    it->second.lastUse = std::max(it->second.lastUse, frame);
+    if (cachedRangesVersion == rangesVersion && !it->second.servedCached) {
+        it->second.servedCached = true;
+        cachedTouchedRanges.push_back(&it->second);
+    }
+}
+
+void Residency::TouchAll(const std::map<std::uint64_t, std::uint64_t>& starts, std::uint64_t frame, std::uint64_t startsVersion) {
+    std::lock_guard lock(mutex);
+    if (startsVersion != 0u && startsVersion == cachedStartsVersion && rangesVersion == cachedRangesVersion) {
+        for (auto* range : cachedTouchedRanges) {
+            if (range->lastUse < frame) range->lastUse = frame;
+        }
+        return;
+    }
+    for (auto& [_, range] : ranges) range.servedCached = false;
+    cachedTouchedRanges.clear();
     auto it = ranges.begin();
     for (const auto& [address, end] : starts) {
         while (it != ranges.end() && it->second.end <= address) ++it;
         if (it == ranges.end()) break;
-        if (it->first <= address) it->second.lastUse = std::max(it->second.lastUse, frame);
+        if (it->first <= address) {
+            it->second.lastUse = std::max(it->second.lastUse, frame);
+            if (!it->second.servedCached) {
+                it->second.servedCached = true;
+                cachedTouchedRanges.push_back(&it->second);
+            }
+        }
     }
+    cachedRangesVersion = rangesVersion;
+    cachedStartsVersion = startsVersion;
 }
 
 std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t size) {
@@ -477,6 +511,11 @@ std::size_t Residency::RemoveUnboundInside(std::uint64_t address, std::uint64_t 
         if (countsUnbinds) unbinds.fetch_add(1, std::memory_order_acq_rel);
         it = ranges.erase(it);
         ++removed;
+    }
+    if (removed != 0) {
+        cachedTouchedRanges.clear();
+        ++rangesVersion;
+        cachedRangesVersion = 0;
     }
     return removed;
 }

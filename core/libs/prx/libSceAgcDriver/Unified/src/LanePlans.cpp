@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -109,7 +110,8 @@ std::size_t sweep(std::uint64_t frame, std::uint64_t frames) {
 
 bool overCap() {
     auto& all = table();
-    return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= ByteCap;
+    const std::size_t byteCap = CpuCacheProfile::CacheLocalityEnabled() ? CpuCacheProfile::Current().planCacheBudgetBytes : ByteCap;
+    return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= byteCap;
 }
 
 bool sameSnapshot(const ShaderRecompiler::ResourceSnapshot& a, const ShaderRecompiler::ResourceSnapshot& b) {

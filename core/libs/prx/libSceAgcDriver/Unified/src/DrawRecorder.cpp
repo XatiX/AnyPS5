@@ -10901,13 +10901,13 @@ private:
         return nullptr;
     }
 
-    bool bindGpuImage(const Context& context, const Resolve::StageProgram& program, const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) {
+    bool bindGpuImage(const Context& context, const Resolve::StageProgram& program, const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal, const SampledHoist* hoist = nullptr) {
         if ((requests.image.flags & Heap::RequestFlag::Inactive) == 0u) {
             std::shared_ptr<const void> owner;
             std::shared_ptr<Images::Surface> record;
             const Heap::DeferredImage deferred{0u, requests.image};
             if (ownsImages()) {
-                if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, nullptr, requests.creates)) {
+                if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, hoist, requests.creates)) {
                     refusal = "no record";
                     return false;
                 }
@@ -10950,14 +10950,30 @@ private:
         if (program == nullptr || context.recorder == nullptr) return true;
         auto* table = GpuImages::Installed();
         if (planned.tape) flushRunNotes(RecordPlans::Flush::Images);
+        SampledHoist hoist;
+        const bool hasHoist = ownsImages();
+        if (hasHoist) {
+            hoist.table = Resolve::Surfaces();
+            hoist.memoizes = memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching();
+            hoist.refreshes = refreshesRecords();
+            hoist.hasSampledHooks = sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u;
+            hoist.anyMetadataClears = metadataClears != nullptr && metadataClears->AnyPending();
+            hoist.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+            hoist.currentFrame = ResidencyService::Get().Frame();
+            hoist.currentShared = Events::Shared().Serial();
+            hoist.currentHeap = Resolve::HeapDevice();
+            hoist.batchSerial = context.recorder->OpenBatchSerial();
+            hoist.deferDrain = false;
+        }
+        const SampledHoist* hoistPtr = hasHoist ? &hoist : nullptr;
         GpuImages::PrepareNotes notes;
-        const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal); };
+        const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *program, requests, out, refusal, hoistPtr); };
         std::array<GpuImages::OrderedKeys, 8> ordered{};
         std::size_t orderedCount = 0;
         for (const auto& stage : work.stages) {
             if (stage.program.gpuKeys == nullptr || stage.program.result == nullptr || !stage.program.result->bindlessHeap) continue;
             if (orderedCount >= ordered.size()) break;
-            ordered[orderedCount++] = {stage.program.gpuKeys.get(), [&, served = &stage.program](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *served, requests, out, refusal); }};
+            ordered[orderedCount++] = {stage.program.gpuKeys.get(), [&, served = &stage.program](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) { return bindGpuImage(context, *served, requests, out, refusal, hoistPtr); }};
         }
         bool overflowed = false;
         const auto changed = Images::HasChangedSurfaces() ? Images::TakeChangedSurfaces(overflowed) : std::vector<const void*>{};

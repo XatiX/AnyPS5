@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
@@ -119,6 +120,7 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
             char name[16];
             std::snprintf(name, sizeof(name), "rc lane %x", static_cast<unsigned>(queue));
             AgcDriver::DriverDetail::NameDriverThread(name);
+            if (queue == 0u) CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Lane, name);
             StartLaneSampler(queue);
             run(created);
         });

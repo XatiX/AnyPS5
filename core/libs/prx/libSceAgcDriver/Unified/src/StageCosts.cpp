@@ -10,9 +10,13 @@ namespace {
 
 constexpr std::size_t Stages = static_cast<std::size_t>(Stage::Count);
 
+struct alignas(64) StageSlot {
+    std::atomic<std::uint64_t> nanoseconds{0};
+    std::atomic<std::uint64_t> operations{0};
+};
+
 struct Ledger {
-    std::array<std::atomic<std::uint64_t>, Stages> nanoseconds{};
-    std::array<std::atomic<std::uint64_t>, Stages> operations{};
+    std::array<StageSlot, Stages> slots{};
     std::mutex mutex;
     std::array<std::uint64_t, Stages> reportedNanoseconds{};
     std::array<std::uint64_t, Stages> reportedOperations{};
@@ -29,8 +33,8 @@ Ledger& ledger() {
 void Note(Stage stage, std::uint64_t nanoseconds, std::uint64_t operations) {
     auto& costs = ledger();
     const auto index = static_cast<std::size_t>(stage);
-    costs.nanoseconds[index].fetch_add(nanoseconds, std::memory_order_relaxed);
-    costs.operations[index].fetch_add(operations, std::memory_order_relaxed);
+    costs.slots[index].nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+    costs.slots[index].operations.fetch_add(operations, std::memory_order_relaxed);
 }
 
 std::string Line(std::uint64_t frame) {
@@ -41,8 +45,8 @@ std::string Line(std::uint64_t frame) {
     std::string line = "[recode-stages] per frame";
     char text[96];
     for (std::size_t index = 0; index < Stages; ++index) {
-        const auto nanoseconds = costs.nanoseconds[index].load(std::memory_order_relaxed);
-        const auto operations = costs.operations[index].load(std::memory_order_relaxed);
+        const auto nanoseconds = costs.slots[index].nanoseconds.load(std::memory_order_relaxed);
+        const auto operations = costs.slots[index].operations.load(std::memory_order_relaxed);
         if ((index == static_cast<std::size_t>(Stage::StreamCopy) || index == static_cast<std::size_t>(Stage::Decode) || index == static_cast<std::size_t>(Stage::ReadList) || index >= static_cast<std::size_t>(Stage::Replay)) && operations == 0u) continue;
         const auto spent = nanoseconds - costs.reportedNanoseconds[index];
         const auto count = operations - costs.reportedOperations[index];

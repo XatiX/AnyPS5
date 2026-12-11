@@ -1,0 +1,12 @@
+if(NOT ANYPS5_GPU_BACKEND STREQUAL "unified")
+    return()
+endif()
+add_test_executable(agc_unified_cpu_cache_profile_tests EXCLUDE_FROM_ALL tests/UnifiedCpuCacheProfile.cpp)
+target_include_directories(agc_unified_cpu_cache_profile_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_unified_cpu_cache_profile_tests PRIVATE libSceAgc libSceAgcDriver libc libkernel)
+set_target_properties(agc_unified_cpu_cache_profile_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_unified_cpu_cache_profile_tests)
+
+if(BUILD_TESTING)
+    agc_add_default_test(agc_unified_cpu_cache_profile_tests)
+endif()

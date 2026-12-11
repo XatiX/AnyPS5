@@ -130,6 +130,7 @@ void MetadataClears::forgetLocked(std::uint64_t address) {
         flatSpansDirty = true;
     }
     setPending(address, target, false, false);
+    flatSpansDirty = true;
     targets.erase(found);
 }
 
@@ -243,8 +244,10 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
             flatSpans.reserve(spans.size());
             std::uint64_t maxEnd = 0u;
             for (const auto& [key, spanEnd] : spans) {
+                const auto found = targets.find(key.second / 2u);
+                if (found == targets.end()) continue;
                 maxEnd = std::max(maxEnd, spanEnd);
-                flatSpans.push_back({key.first, spanEnd, maxEnd, key.second});
+                flatSpans.push_back({key.first, spanEnd, maxEnd, found->first, &found->second, (key.second & 1u) != 0u});
             }
             flatSpansDirty = false;
         }
@@ -256,16 +259,18 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
                 : std::upper_bound(flatSpans.begin(), flatSpans.end(), address, [](std::uint64_t value, const FlatSpan& span) { return value < span.prefixMaxEnd; });
             for (; it != flatSpans.end() && it->begin < end; ++it) {
                 if (it->end <= address) continue;
-                const auto found = targets.find(it->tag / 2u);
-                if (found == targets.end()) continue;
                 matched = true;
-                auto& target = found->second;
-                if ((it->tag & 1u) != 0u) {
-                    if (!target.cmaskPending) counts.pendingCmask++;
-                    setPending(found->first, target, target.dccPending, true);
+                auto& target = *it->target;
+                if (it->isCmask) {
+                    if (!target.cmaskPending) {
+                        counts.pendingCmask++;
+                        setPending(it->targetAddress, target, target.dccPending, true);
+                    }
                 } else {
-                    if (!target.dccPending) counts.pendingDcc++;
-                    setPending(found->first, target, true, target.cmaskPending);
+                    if (!target.dccPending) {
+                        counts.pendingDcc++;
+                        setPending(it->targetAddress, target, true, target.cmaskPending);
+                    }
                 }
             }
         }

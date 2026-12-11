@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
@@ -238,6 +239,7 @@ void sleepEncoder(Ring& queue) {
 
 void encoderThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc encoder");
+    CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Encoder, "rc encoder");
     auto& queue = ring();
     const bool blocks = Waits::Enabled();
     for (;;) {

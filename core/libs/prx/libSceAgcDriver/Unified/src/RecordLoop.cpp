@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
@@ -1881,6 +1882,7 @@ std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool a
 
 void runSharedThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc record");
+    CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Record, "rc record");
     CommandEncoder::AttachThisThread();
     auto& shared = sharedThread();
     StartLoopSampler(0);
