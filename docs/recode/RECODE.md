@@ -875,6 +875,18 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C21b.** Add a 64-entry batch-local `wordsRingCache` in `DrawRecorder::writeWordsToRing` (`<= 512 B`) to reuse identical `Words` ring allocations within the same batch (`DrawRecorder.cpp`).
 
+**Cycle 21 outcome** (`a37427bab7`, retimed 11 Dec at `r1768`, 3/3 passed cleanly, 0 crashes, 0 device losses).
+- `rt-r1768-on-a`: p50 **56.7 ms** / p90 **70.3 ms** (`180/178/177` — new best presents/10 s!, GPU `63.4%`, `resolve 54.88 ms`, `record 37.38 ms`, `host copy 48.99 ms`, private `17,020 MiB`, VRAM `8,655 MiB`).
+- `rt-r1768-on-b`: p50 **58.1 ms** / p90 **74.9 ms** (`175/176/176`, GPU `64.2%`, `resolve 57.13 ms`, `record 39.26 ms`, `host copy 49.56 ms`, private `17,287 MiB`, VRAM `9,190 MiB`).
+- `rt-r1768-on-sample`: p50 **56.6 ms** / p90 **71.5 ms** (`178/179/175`, GPU `64.2%`, `resolve 56.76 ms`, `record 38.84 ms`, `host copy 49.13 ms`, `fault handler 20.61 ms` on `283.9` write faults, private `16,512 MiB`, VRAM `8,660 MiB`).
+- `target memo` misses dropped `21,828 -> 12,403 -> 9,227` (`r1766 -> r1767 -> r1768`).
+
+### Cycle 22 (`PatientView` thread-local cache & flat `DepthRecords` HTILE spans)
+
+**C22a.** Add a 1,024-entry `thread_local` direct-mapped cache in `Mirror::PatientView` keyed by `(address, bytes, GuestAllocationsGeneration)` so repeat mirror view lookups skip `WindowsMappings` locking (`MirrorHost.cpp`).
+
+**C22b.** Flatten `DepthRecords` HTILE bounds into `htileSpans` with `[minHtile, maxHtile)` early-out and add a 512-entry O(1) `earlyGpuHtileQuick` deduplication cache in `recordEarlyGpuHtileWrite` (`DepthRecords.hpp`/`.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
