@@ -2055,9 +2055,23 @@ std::uint64_t unclampedInputEnd(const ShaderRecompiler::VertexAttribute& attribu
     if (!extends || !mirrorMode() || Graphics::NullVertexDescriptor(attribute)) return end;
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
     if (stride == 0u || Graphics::VertexBufferOutOfBoundsSelect(attribute) > 1u) return end;
+    struct UnclampedAllocCache {
+        std::uint64_t allocGen = 0;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+    thread_local std::array<UnclampedAllocCache, 256> cache{};
+    const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const std::size_t slot = static_cast<std::size_t>(((address >> 20u) * 11400714819323198485ull) >> 56u) & (cache.size() - 1u);
+    const auto& cached = cache[slot];
+    if (cached.allocGen == allocGen && cached.end > cached.begin && address >= cached.begin && address < cached.end) {
+        return std::max(end, std::min<std::uint64_t>(cached.end, address + Cap));
+    }
     const auto found = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
     if (!found || found->bytes == 0u || found->address > address) return end;
-    return std::max(end, std::min<std::uint64_t>(found->address + found->bytes, address + Cap));
+    const auto foundEnd = found->address + found->bytes;
+    cache[slot] = {allocGen, found->address, foundEnd};
+    return std::max(end, std::min<std::uint64_t>(foundEnd, address + Cap));
 }
 
 bool mergesInputs() {
@@ -9027,7 +9041,8 @@ private:
             splitMark = now;
         };
         const auto& attributes = stages.front().program.vertexAttributes;
-        Graphics::VertexInputLayout vertexInput;
+        Graphics::VertexInputLayout builtVertexInput;
+        const Graphics::VertexInputLayout* vertexInputPtr = &builtVertexInput;
         auto& vertexBuffers = vertexBuffersScratch;
         auto& vertexOffsets = vertexOffsetsScratch;
         auto& inputCopies = inputCopiesScratch;
@@ -9037,13 +9052,83 @@ private:
         inputCopies.clear();
         inputRanges.clear();
         if (!attributes.empty()) {
-            vertexInput = Graphics::BuildVertexInputLayout(context, attributes);
-            for (std::size_t index = 0; index < attributes.size(); ++index) {
-                const auto& attribute = attributes[index];
-                if (vertexInput.attributes[index].format != Graphics::DecodeVertexFormat(attribute).format) {
+            const bool canCacheInput = attributes.size() <= 16u;
+            std::array<VertexInputAttrKey, 16> attrKeys{};
+            std::size_t vertexSlot = 0;
+            bool vertexCacheHit = false;
+            if (canCacheInput) {
+                std::uint64_t keyHash = static_cast<std::uint64_t>(attributes.size()) * 0x9e3779b97f4a7c15ull;
+                for (std::size_t index = 0; index < attributes.size(); ++index) {
+                    const auto& attribute = attributes[index];
+                    const bool zero = Graphics::VertexFetchUsesZeroBuffer(attribute);
+                    const bool nullDesc = Graphics::NullVertexDescriptor(attribute);
+                    const std::uint32_t meta = (static_cast<std::uint32_t>(attribute.fetchIndex) & 0xffu)
+                        | ((static_cast<std::uint32_t>(attribute.components) & 0xffu) << 8u)
+                        | ((static_cast<std::uint32_t>(attribute.formatComponents) & 0xffu) << 16u)
+                        | (zero ? (1u << 24u) : 0u)
+                        | (nullDesc ? (1u << 25u) : 0u);
+                    const std::uint32_t word1High = attribute.resource.fields[1] & 0xffff0000u;
+                    const std::uint32_t word3 = attribute.resource.fields[3];
+                    attrKeys[index] = {attribute.location, meta, word1High, word3};
+                    keyHash ^= static_cast<std::uint64_t>(attribute.location) * 0xbf58476d1ce4e5b9ull
+                        ^ (static_cast<std::uint64_t>(meta) << 17u)
+                        ^ (static_cast<std::uint64_t>(word1High) << 32u)
+                        ^ word3;
+                    keyHash *= 0x100000001b3ull;
+                }
+                vertexSlot = static_cast<std::size_t>(keyHash ^ (keyHash >> 16u)) & (vertexInputCache.size() - 1u);
+                const auto& cached = vertexInputCache[vertexSlot];
+                if (cached.device == context.device && cached.count == attributes.size() && std::equal(attrKeys.begin(), attrKeys.begin() + attributes.size(), cached.keys.begin())) {
+                    bool aligned = true;
+                    for (std::size_t index = 0; index < attributes.size(); ++index) {
+                        const auto align = cached.alignments[index];
+                        if (align != 0u) {
+                            const auto addr = vertexAddress(attributes[index]);
+                            if (addr == 0u || (addr % align) != 0u) {
+                                aligned = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (aligned) {
+                        if (cached.widened) {
+                            reason = "widened vertex format";
+                            return false;
+                        }
+                        vertexInputPtr = &cached.layout;
+                        vertexCacheHit = true;
+                    }
+                }
+            }
+            if (!vertexCacheHit) {
+                builtVertexInput = Graphics::BuildVertexInputLayout(context, attributes);
+                bool widened = false;
+                for (std::size_t index = 0; index < attributes.size(); ++index) {
+                    const auto& attribute = attributes[index];
+                    if (builtVertexInput.attributes[index].format != Graphics::DecodeVertexFormat(attribute).format) {
+                        widened = true;
+                        break;
+                    }
+                }
+                if (canCacheInput) {
+                    auto& dst = vertexInputCache[vertexSlot];
+                    dst.device = context.device;
+                    dst.count = static_cast<std::uint32_t>(attributes.size());
+                    dst.widened = widened;
+                    for (std::size_t index = 0; index < attributes.size(); ++index) {
+                        dst.keys[index] = attrKeys[index];
+                        const bool zeroOrNull = (attrKeys[index].meta & (3u << 24u)) != 0u;
+                        dst.alignments[index] = zeroOrNull ? 0u : static_cast<std::uint8_t>(Graphics::DecodeVertexFormat(attributes[index]).alignment);
+                    }
+                    dst.layout = builtVertexInput;
+                }
+                if (widened) {
                     reason = "widened vertex format";
                     return false;
                 }
+            }
+            for (std::size_t index = 0; index < attributes.size(); ++index) {
+                const auto& attribute = attributes[index];
                 const auto address = vertexAddress(attribute);
                 const auto extentEnd = address + Graphics::VertexBufferExtent(attribute);
                 inputRanges.push_back({address, streamClamped(address, extentEnd, unclampedInputEnd(attribute, address, extentEnd)), 0});
@@ -9240,6 +9325,7 @@ private:
             drawingDepth = 0u;
             totals.targetDrainNanoseconds += elapsed(drainStarted);
         }
+        const auto& vertexInput = *vertexInputPtr;
         Graphics::PipelineSetLayouts sets;
         sets.split = draw.layout.split;
         sets.heap = heap->Layout();
@@ -11784,6 +11870,22 @@ private:
         std::uint64_t generation = 0;
     };
     std::array<StreamScan, 512> streamScans{};
+    struct VertexInputAttrKey {
+        std::uint32_t location = 0;
+        std::uint32_t meta = 0;
+        std::uint32_t word1High = 0;
+        std::uint32_t word3 = 0;
+        bool operator==(const VertexInputAttrKey&) const = default;
+    };
+    struct VertexInputCacheEntry {
+        VkDevice device = VK_NULL_HANDLE;
+        std::uint32_t count = 0;
+        bool widened = false;
+        std::array<VertexInputAttrKey, 16> keys{};
+        std::array<std::uint8_t, 16> alignments{};
+        Graphics::VertexInputLayout layout;
+    };
+    std::array<VertexInputCacheEntry, 512> vertexInputCache{};
     std::vector<InputRange> inputRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> inputUnionsScratch;
     std::vector<DrawInput> unionInputsScratch;
