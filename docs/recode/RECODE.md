@@ -933,6 +933,23 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C26b.** Propagate `pendingHint` from `serveKnownBuffers` into `copyKnownBuffer` when `knownPendingFromGuest()` checked `gpuPending` (`DrawRecorder.cpp`).
 
+**Cycle 26 outcome** (`187d55f418`, retimed 11 Dec at `r1773`).
+- `rt-r1773-on-a` (`cold=1`, attempt 1/3): p50 **54.5 ms** / p90 **65.7 ms** (**`183/160/183`** presents/10 s — new all-time best p50 & peak presents), GPU `64.1%`, `resolve 51.68–84.51 ms`, `record 39.75–40.84 ms`, `host copy 47.29–48.01 ms`, `fault handler 22.58 ms`, private `16,235 MiB`, VRAM `8,488 MiB`.
+- `rt-r1773-on-b` stayed on the main menu/load (`onBeach=False`, `p50 ~24 ms`) across 3/3 attempts so `on-sample` did not run.
+
+### Cycle 27 (`ReadLists` & `LanePlans` 16-way + moved-image cloning)
+
+**C27a.** Widen `LanePlans::Ways` and `ReadLists::Ways` `4 -> 16`, `LanePlans::IdleFrames` and `RecordPlans::IdleFrames` `8 -> 60`, `ReadLists::MaxReads` `256 -> 512`, and sort `Lookup` hits by recency (`LanePlans.hpp`/`.cpp`, `RecordPlans.hpp`, `ReadLists.hpp`/`.cpp`).
+
+**C27b.** Allow `Role::Image` (`dword <= 1`) patching in `ReadLists::Apply`, add `allowImageMove` + `RunState::imageMoved` and `ReadLists::CloneWithState` so `Programs::materializeStage` clones moved-image `ReadList`s for `LanePlans` instead of recompiling (`ReadLists.hpp`/`.cpp`, `Programs.cpp`, `UnifiedReadList.cpp`).
+
+**Cycle 27 outcome** (`dffe42a89f`, retimed 11 Dec at `r1774`, 3/3 beach runs passed, 0 crashes, 0 device losses).
+- `rt-r1774-on-a`: p50 **58.1 ms** / p90 **71.3 ms** (`178/167/174`, GPU `65.2%`, `resolve 54.77 ms`, `record 38.88 ms`, `host copy 49.48 ms`, private `16,751 MiB`, VRAM `8,353 MiB`).
+- `rt-r1774-on-b`: p50 **57.2 ms** / p90 **73.3 ms** (`122/128/178`, GPU `64.9%`, `resolve 47.99 ms`, `record 37.89 ms`, `host copy 48.70 ms`, private `16,780 MiB`, VRAM `8,427 MiB`).
+- `rt-r1774-on-sample`: p50 **58.7 ms** / p90 **72.5 ms** (`171/174/173`, GPU `63.9%`, `resolve 50.38 ms`, `record 40.40 ms`, `host copy 50.21 ms` [`924.3 us x 54`], `fault handler 25.03 ms`, private `17,436 MiB`, VRAM `8,561 MiB`).
+- **What moved:** `ReadLists` `image address moved` dropped **`194 -> 0/frame`**, `compiles` **`178 -> 32/frame` (-82%)**, `hits` **`635 -> 808/frame`**, `>256 reads` **`692 -> 0`**, `LanePlans` replay **`46.3% -> 49.5%`**, `read list key changed` **`7,270 -> 1,665`**, `stage without a read list` **`8,564 -> 1,655`**, `held` **`507 -> 970`**.
+- **Diagnostic finding:** `read list` lookup time rose `1.11 -> 2.02 ms`, `Ways=16` / `IdleFrames=60` added `+745 MiB` private commit (`16,691 -> 17,436 MiB`), and `p50` did not drop because `rc builder 0/1` (25–26% busy) and `rc lane 0` (39–41% busy) are already 60–75% idle — the critical path is `RenderThread` (93%), `rc record` (74–79%), `host copy` (`49–50 ms` across 54 readbacks), and GPU (`64–65%`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
