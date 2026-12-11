@@ -2716,13 +2716,14 @@ public:
             if (!mirrorPart("args")) continue;
             const auto argumentInput = mirrorInput(args.arguments, bytes);
             if (!argumentInput) continue;
-            const bool needsGpuCheck = !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
-            const auto mirrored = needsGpuCheck ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
+            const bool needsGpuPatch = (rewritten || minOneInstance() || !drawsAnyCount) && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+            const auto mirrored = needsGpuPatch ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
             const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentInput->buffer) && mirrored->offset == argumentInput->offset ? mirrored->address : 0u;
             if (!(rewritten || sourceDevice != 0u)) continue;
             const auto placed = space->Allocate(bytes, serial, completed);
             if (!placed.has_value()) break;
-            const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
+            const std::uint32_t maxWork = drawsAnyCount ? 0xffffffffu : static_cast<std::uint32_t>(RefusedIndirectDrawWork);
+            const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, maxWork, args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
             if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + *placed, rules)) {
                 totals.checkedArguments++;
             } else {
@@ -10001,8 +10002,8 @@ private:
                 else recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
                 argumentBuffer = argumentInput->buffer;
                 argumentOffset = argumentInput->offset;
-                const bool needsGpuCheck = !drawsAnyCount && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
-                const auto mirrored = needsGpuCheck ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
+                const bool needsGpuPatch = (rewritten || minOneInstance() || !drawsAnyCount) && !args.countIndirect && ringAddress != 0u && PatchableArguments(args);
+                const auto mirrored = needsGpuPatch ? ResidencyService::Get().MirrorSpan(args.arguments, bytes) : std::nullopt;
                 const VkDeviceAddress sourceDevice = mirrored.has_value() && mirrored->handle == reinterpret_cast<std::uintptr_t>(argumentBuffer) && mirrored->offset == argumentOffset ? mirrored->address : 0u;
                 if ((rewritten || sourceDevice != 0u) && bytes != 0u) {
                     const auto placed = space->Allocate(bytes, serial, completed);
@@ -10295,7 +10296,8 @@ private:
                     const auto sourceOffset = static_cast<VkDeviceSize>(values[1]);
                     const auto sourceDevice = static_cast<VkDeviceAddress>(values[2]);
                     const auto ringOffset = static_cast<VkDeviceSize>(values[3]);
-                    const Graphics::Recorder::DrawArgumentRules rules{patched.count, patched.stride / 4u, patched.recordBytes / 4u, static_cast<std::uint32_t>(RefusedIndirectDrawWork), patched.vertexRule == Rule::Constant ? 1u : 0u, patched.VertexDwordOffset() / 4u, patched.vertexConstant, (patched.instanceRule == Rule::Constant ? 1u : 0u) | (minOne ? 2u : 0u), patched.InstanceDwordOffset() / 4u, patched.instanceConstant};
+                    const std::uint32_t maxWork = indirectCountGuardEnabled() ? static_cast<std::uint32_t>(RefusedIndirectDrawWork) : 0xffffffffu;
+                    const Graphics::Recorder::DrawArgumentRules rules{patched.count, patched.stride / 4u, patched.recordBytes / 4u, maxWork, patched.vertexRule == Rule::Constant ? 1u : 0u, patched.VertexDwordOffset() / 4u, patched.vertexConstant, (patched.instanceRule == Rule::Constant ? 1u : 0u) | (minOne ? 2u : 0u), patched.InstanceDwordOffset() / 4u, patched.instanceConstant};
                     if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + ringOffset, rules)) {
                         totals.checkedArguments++;
                     } else {

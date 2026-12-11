@@ -760,6 +760,25 @@ bool PageTable::ClearUnchangedOpen(std::uint64_t address, std::uint64_t size) {
     return cleared;
 }
 
+bool PageTable::UnchangedOpenIn(std::uint64_t address, std::uint64_t size) const {
+    if (size == 0) return false;
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        const auto* region = tracked(page);
+        if (region == nullptr) return false;
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            if ((region->unchangedOpen[at / 64].load(std::memory_order_acquire) & mask) != mask) return false;
+            at += span;
+        }
+        page += stop - slot;
+    }
+    return true;
+}
+
 GpuTake PageTable::TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty) {
     GpuTake take;
     if (size == 0) return take;

@@ -882,7 +882,7 @@ bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
 }
 
 void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
-    if (size == 0 || !written.Any(address, size)) return;
+    if (size == 0 || !written.Any(address, size) || pages.UnchangedOpenIn(address, size)) return;
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
     flushes.fetch_add(1, std::memory_order_relaxed);
@@ -891,7 +891,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     const auto end = address + size;
     const bool notesWriteBack = size <= WriteBackNoteBytes;
     for (auto page = pageOf(address); page < end; page += PageBytes) {
-        if (!written.Any(page, PageBytes)) continue;
+        if (!written.Any(page, PageBytes) || pages.UnchangedOpenIn(page, PageBytes)) continue;
         const auto completed = current->Completed();
         bool owned = false;
         {

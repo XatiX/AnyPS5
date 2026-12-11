@@ -123,6 +123,7 @@ public:
     std::vector<ProtectionChange> MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     void MarkUnchangedOpen(std::uint64_t page);
     bool ClearUnchangedOpen(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool UnchangedOpenIn(std::uint64_t address, std::uint64_t size) const;
     GpuTake TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty = true);
     std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size, std::vector<std::uint64_t>* settledDirty = nullptr);
     std::vector<DirtyRange> GpuOwnedIn(std::uint64_t address, std::uint64_t size) const;
