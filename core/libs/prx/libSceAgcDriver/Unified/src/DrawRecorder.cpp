@@ -3327,6 +3327,7 @@ public:
         recordTargetMemo = {};
         crossPassTargets = {};
         crossPassTargetNext = 0;
+        wordsRingCache = {};
         tapePass.Close();
         ++recordEpoch;
         flushRunNotes(RecordPlans::Flush::Frame);
@@ -5740,12 +5741,40 @@ private:
                 if (offset + sizeof(value) <= bytes.size()) std::memcpy(bytes.data() + offset, &value, sizeof(value));
             });
         }
+        WordsRingCacheEntry* ringSlot = nullptr;
+        std::uint64_t ringHash = 0;
+        if (bytes.size() <= 512u) {
+            ringHash = static_cast<std::uint64_t>(bytes.size()) * 11400714819323198485ull;
+            std::size_t idx = 0;
+            while (idx + 8u <= bytes.size()) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, bytes.data() + idx, sizeof(word));
+                ringHash = (ringHash ^ word) * 14029467366897019727ull;
+                idx += 8u;
+            }
+            while (idx < bytes.size()) {
+                ringHash = (ringHash ^ static_cast<std::uint64_t>(bytes[idx])) * 1099511628211ull;
+                ++idx;
+            }
+            ringSlot = &wordsRingCache[(ringHash ^ (ringHash >> 16u)) & (wordsRingCache.size() - 1u)];
+            if (ringSlot->serial == serial && ringSlot->hash == ringHash && ringSlot->size == bytes.size() && std::memcmp(ringSlot->data.data(), bytes.data(), bytes.size()) == 0) {
+                outOffset = ringSlot->offset;
+                return true;
+            }
+        }
         const auto offset = ringWrite(bytes, serial, completed);
         if (!offset.has_value()) {
             reason = "ring full";
             return false;
         }
         outOffset = static_cast<std::uint32_t>(*offset);
+        if (ringSlot != nullptr) {
+            ringSlot->serial = serial;
+            ringSlot->hash = ringHash;
+            ringSlot->offset = outOffset;
+            ringSlot->size = static_cast<std::uint32_t>(bytes.size());
+            std::memcpy(ringSlot->data.data(), bytes.data(), bytes.size());
+        }
         return true;
     }
 
@@ -11682,24 +11711,27 @@ private:
         if (!recordsTargets() || !memoizesTargets() || targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords() || MetadataWatch::Active() || tracesFlips()) return false;
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return false;
-        const auto retirements = table->Retirements();
-        const auto depthGen = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
         const auto fp = crossPassTargetFingerprint(state);
         for (auto& entry : crossPassTargets) {
             if (!entry.valid) continue;
-            if (entry.surfaceRetirements != retirements || (entry.depthRecord != nullptr && entry.depthGeneration != depthGen)) {
+            if (entry.depthRecord != nullptr && entry.depthRecord->Retired()) {
+                entry = {};
+                continue;
+            }
+            bool anyRetired = false;
+            for (const auto& record : entry.targetRecords) {
+                if (record == nullptr || record->retired || !record->seeded) {
+                    anyRetired = true;
+                    break;
+                }
+            }
+            if (anyRetired) {
                 entry = {};
                 continue;
             }
             if (entry.fingerprint != fp || entry.colors.size() != state.colors.size() || entry.depth.has_value() != state.depth.has_value()) continue;
             if (!std::equal(state.colors.begin(), state.colors.end(), entry.colors.begin())) continue;
             if (state.depth && (!(*state.depth == *entry.depth) || entry.depthRecord == nullptr || !Images::DepthRecordsOn())) continue;
-            for (const auto& record : entry.targetRecords) {
-                if (record == nullptr || record->retired || !record->seeded) {
-                    entry = {};
-                    return false;
-                }
-            }
             if (entry.hasMetadata && Images::MetadataClearsOn()) {
                 if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
                 for (const auto& color : state.colors) metadataClears->NoteTarget(color);
@@ -12207,6 +12239,14 @@ private:
     RecordTargetMemo recordTargetMemo;
     std::array<CrossPassTargetMemo, 32> crossPassTargets{};
     std::size_t crossPassTargetNext = 0;
+    struct WordsRingCacheEntry {
+        std::uint64_t serial = 0;
+        std::uint64_t hash = 0;
+        std::uint32_t offset = 0;
+        std::uint32_t size = 0;
+        std::array<std::byte, 512> data{};
+    };
+    std::array<WordsRingCacheEntry, 64> wordsRingCache{};
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
     std::array<SampledMemoKey, 16384> sampledFastKeys{};
     std::array<SampledMemo*, 16384> sampledFastPtrs{};

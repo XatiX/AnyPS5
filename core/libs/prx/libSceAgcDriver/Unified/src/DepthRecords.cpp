@@ -655,6 +655,7 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
                     if (stencil->second.empty()) byStencil.erase(stencil);
                 }
             }
+            record->MarkRetired();
             at = records.erase(at);
             extentsCurrent = false;
             removed++;
@@ -846,6 +847,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
                     if (stencil->second.empty()) byStencil.erase(stencil);
                 }
             }
+            at->second->MarkRetired();
             at = records.erase(at);
             extentsCurrent = false;
             erased = true;

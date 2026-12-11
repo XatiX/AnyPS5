@@ -84,6 +84,8 @@ public:
     [[nodiscard]] std::uint64_t HtileBytes() const { return HtileBlockBytes(key.width, key.height); }
     void SetPredecessors(std::vector<std::shared_ptr<DepthRecord>> records) { predecessors = std::move(records); }
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> TakePredecessors() { return std::exchange(predecessors, {}); }
+    void MarkRetired() { retired.store(true, std::memory_order_release); }
+    [[nodiscard]] bool Retired() const { return retired.load(std::memory_order_acquire); }
 
 private:
     std::vector<std::shared_ptr<DepthRecord>> predecessors;
@@ -114,6 +116,7 @@ private:
     std::atomic<bool> htileWritten{false};
     std::atomic<bool> htileGpuWritten{false};
     std::atomic<VkImageAspectFlags> writtenAspects{0};
+    std::atomic<bool> retired{false};
     bool htileSaysCleared = false;
 };
 
