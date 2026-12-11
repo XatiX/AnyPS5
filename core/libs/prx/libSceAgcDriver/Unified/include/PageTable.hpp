@@ -140,6 +140,7 @@ public:
     [[nodiscard]] bool QuietIn(std::uint64_t address, std::uint64_t bytes) const;
     void DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount) const;
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool GpuOwnedOrUnchangedOpenQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
     void MarkWatched(std::uint64_t address, std::uint64_t size, std::uint64_t frame);

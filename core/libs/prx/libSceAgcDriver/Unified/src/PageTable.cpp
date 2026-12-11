@@ -1444,6 +1444,51 @@ bool PageTable::GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const 
     return true;
 }
 
+bool PageTable::GpuOwnedOrUnchangedOpenQuiet(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0) return false;
+    static_assert(sizeof(std::atomic<PageState>) == 1);
+    constexpr std::uint64_t allOwned = 0x0101010101010101ull * static_cast<std::uint8_t>(PageState::GpuOwned);
+    const auto end = endPage(address, bytes);
+    for (auto page = firstPage(address); page < end;) {
+        const auto* region = tracked(page);
+        if (region == nullptr) return false;
+        const auto ownedInRegion = region->gpuOwnedPages.load(std::memory_order_acquire);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        if (ownedInRegion == RegionPages && !region->hasFaults.load(std::memory_order_acquire)) {
+            page += stop - slot;
+            continue;
+        }
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            if (((region->faulted[at / 64].load(std::memory_order_acquire) | region->opening[at / 64].load(std::memory_order_acquire)) & mask) != 0u) return false;
+            at += span;
+        }
+        const auto pageOk = [&](std::size_t idx) {
+            const auto state = region->states[idx].load(std::memory_order_acquire);
+            return state == PageState::GpuOwned || (state == PageState::CpuClean && unchangedOpenPage(*region, idx));
+        };
+        auto at = slot;
+        for (; at < stop && at % 8u != 0; ++at) {
+            if (!pageOk(at)) return false;
+        }
+        for (; at + 8u <= stop; at += 8u) {
+            std::uint64_t wide = 0;
+            std::memcpy(&wide, &region->states[at], sizeof(wide));
+            if (wide == allOwned) continue;
+            for (std::size_t j = 0; j < 8u; ++j) {
+                if (!pageOk(at + j)) return false;
+            }
+        }
+        for (; at < stop; ++at) {
+            if (!pageOk(at)) return false;
+        }
+        page += stop - slot;
+    }
+    return true;
+}
+
 bool PageTable::RegionDirty(std::uint64_t address) const {
     std::lock_guard lock(mutex);
     const_cast<PageTable*>(this)->drainFaults();
