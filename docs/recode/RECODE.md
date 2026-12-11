@@ -913,6 +913,15 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C24d.** Enlarge `copiedKnownCache` from 2,048 to 8,192 entries (`DrawRecorder.cpp`).
 
+**Cycle 24 outcome** (`b1c2a6e893`, retimed 11 Dec at `r1771`, warm 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1771-on-a`: p50 **56.8 ms** / p90 **70.1 ms** (`172/177/152`, GPU `64.1%`, `resolve 78.75 ms`, `record 39.30 ms`, `host copy 49.42 ms`, private `16,848 MiB`, VRAM `9,130 MiB`).
+- `rt-r1771-on-b`: p50 **55.6 ms** / p90 **72.1 ms** (`177/180/179`, GPU `64.2%`, `resolve 47.76 ms`, `record 39.04 ms`, `host copy 48.82 ms`, private `16,951 MiB`, VRAM `8,353 MiB`).
+- `rt-r1771-on-sample`: p50 **55.4 ms** (**new all-time best!**) / p90 **71.3 ms** (`152/180/179`, GPU `62.4%`, `resolve 51.69 ms`, `record 39.20 ms`, `host copy 48.52 ms`, `fault handler 22.00 ms` on `323.1` write faults, private `17,127 MiB`, VRAM `8,491 MiB`).
+
+### Cycle 25 (flatten `SurfaceTable::GpuNewerOverlappingIn` with prefix-max interval scan)
+
+**C25a.** Add `newerFlat` (`std::vector<StaleSpan>`) and `newerFlatDirty` to `SurfaceTable` (`Images.hpp`/`.cpp`), marking dirty on `newer`/`gpuNewer`/`seeded`/`retired` mutations and replacing the O(N*M) `newer` scan in `GpuNewerOverlappingIn` with a sorted prefix-max `upper_bound` interval scan.
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
