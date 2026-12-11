@@ -999,6 +999,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1779-on-sample` (`attempt 1/3`): **p50 53.2 ms** / **p90 58.8 ms** (`162/185/186` presents/10 s, GPU `58.8%`, `resolve 55.76 ms`, `record 37.41 ms`, `host copy 9.03 ms`, private `16,635 MiB`, VRAM `8,635 MiB`).
 - **What moved:** `on-a` improved `53.0 -> 51.1 ms` (`p90 57.9 -> 56.2 ms`), `on-b` hit **all-time best `50.4 ms` p50**, and `dpre` revealed the exact `dispatch.pre` (`842.2 ms`) split: `guard 2.6 ms`, **`tape 301.9 ms`**, **`wb 270.1 ms`**, **`ho 235.6 ms`**. Next: Cycle 33 (`r1780`: cut `dispatch.pre` `tape`/`wb`/`ho` + `storage`/`deferred`).
 
+### Cycle 33 (Lock-free `dispatch.pre` fast paths in `SurfaceTable` & `DepthRecords`)
+
+**C33a.** Add zero-alloc `SurfaceTable::HasStaleOverlapping`/`HasGpuNewerOverlapping` + `newerCount` atomic gate (`Images.hpp`/`.cpp`, `RecordPlans::PreClear`), lock-free `[extentMin, extentMax)` bounds in `DepthRecords::OverlappingIn`/`OverlappingAspectsIn` (`DepthRecords.hpp`/`.cpp`), and `table->OccupiedIn` guards before `StaleOverlappingIn`/`GpuNewerOverlappingIn` in `writeBackForReaders`/`handOverForWriters` (`DrawRecorder.cpp`).
+
+**Cycle 33 outcome** (`e3152557c1`, retimed 11 Dec at `r1780`, 3/3 beach runs passed, 0 crashes / 0 fatal errors).
+- `rt-r1780-on-a` (`cold=1`, `attempt 1/3`): **p50 53.8 ms** / **p90 62.4 ms** (`76/180/115`, GPU `59.1%`, `record 37.89 ms`, `host copy 8.80 ms`, private `16,449 MiB`, VRAM `9,266 MiB`).
+- `rt-r1780-on-b` (`attempt 1/3`): **p50 50.0 ms** (**new all-time best p50, peak `196` presents/10 s!**) / **p90 58.0 ms** (`160/196/162`, GPU `59.4%`, `record 39.02 ms`, `host copy 8.09 ms`, private `17,141 MiB`, VRAM `8,670 MiB`).
+- `rt-r1780-on-sample` (`attempt 3/3`): **p50 50.6 ms** / **p90 58.2 ms** (`194/172/179` presents/10 s, GPU `60.9%`, `record 36.80 ms`, `host copy 7.50 ms`, private `16,888 MiB`, VRAM `8,804 MiB`).
+- **What moved (`rt-r1780-on-b` vs `rt-r1779-on-b`):** `dpre.wb` dropped **`270.1 -> 218.8 ms` (-19%)**, `dpre.ho` **`235.6 -> 197.9 ms` (-16%)**, `draw.write-backs for readers` **`185.2 -> 154.5 ms` (-16.6%)**, and `on-b` hit **50.0 ms p50** (with `on-sample` at **50.6 ms**). Next: Cycle 34 (`r1781`: bigger architectural wins — GPU active time `~30 ms` & `resolve` `58–90 ms` + remaining `rc record` `36–39 ms`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
