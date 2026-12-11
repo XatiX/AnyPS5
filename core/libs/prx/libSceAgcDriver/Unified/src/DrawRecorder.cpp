@@ -8481,8 +8481,11 @@ private:
         const auto commands = runs ? recorder->OverlapCommands(DispatchRunKey, {}, runAccessScratch, nullptr, joined) : recorder->Commands();
         if (joined) {
             totals.dispatchesOverlapped++;
+        } else if (runWasOpen) {
+            totals.dispatchesInConflict++;
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
         } else {
-            if (runs) (runWasOpen ? totals.dispatchesInConflict : totals.dispatchesAfterOther)++;
+            if (runs) totals.dispatchesAfterOther++;
             const bool indirectStage = indirect || runs;
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
         }

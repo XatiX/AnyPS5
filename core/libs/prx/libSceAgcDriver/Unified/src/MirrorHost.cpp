@@ -113,7 +113,15 @@ public:
         auto& gpu = GuestMemory::GpuMutex();
         if (Loop::OwnsLoop() && !Loop::RecordMutex().HeldByThisThread() && !gpu.HeldByThisThread()) {
             Loop::RequestSubmit(serial);
-            while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(500));
+            std::uint32_t spins = 0;
+            while (held->SubmittedEpoch() < serial && std::chrono::steady_clock::now() < deadline) {
+                if (spins < 64u) {
+                    ++spins;
+                    std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+            }
             if (held->SubmittedEpoch() < serial) return finish(false);
             return finish(held->WaitRecordedFor(serial, waitNanoseconds));
         }

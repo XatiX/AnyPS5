@@ -214,6 +214,12 @@ ChangeLog::Seen ChangeLog::read(const Bucket& bucket) const {
 
 bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exemptedOut) const {
     if (bytes == 0) return false;
+    if (stamp >= serial.load(std::memory_order_acquire)) {
+        queries.Add();
+        regionSkips.Add();
+        if (exemptedOut != nullptr) *exemptedOut = false;
+        return false;
+    }
     queries.Add();
     const auto firstRegion = address / RegionBytes;
     const auto lastRegion = (address + bytes - 1) / RegionBytes;
