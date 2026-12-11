@@ -632,6 +632,84 @@ struct BatchedWrites {
 
 void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedWrites> held);
 
+struct ShapeHandOverKey {
+    bool bufferWrite = false;
+    bool sameShape = false;
+    const char* origin = "";
+    std::uint64_t programHash = 0;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t heldBytes = 0;
+    std::int64_t delta = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t depth = 0;
+    std::uint32_t mips = 0;
+    std::uint32_t format = 0;
+    std::uint32_t dimension = 0;
+    std::uint32_t tileMode = 0;
+    std::uint32_t pitch = 0;
+    std::uint32_t pipeBankXor = 0;
+    std::uint32_t heldWidth = 0;
+    std::uint32_t heldHeight = 0;
+    std::uint32_t heldDepth = 0;
+    std::uint32_t heldMips = 0;
+    std::uint32_t heldFormat = 0;
+    std::uint32_t heldDimension = 0;
+    std::uint32_t heldTileMode = 0;
+    std::uint32_t heldPitch = 0;
+    std::uint32_t heldPipeBankXor = 0;
+
+    bool operator==(const ShapeHandOverKey& other) const {
+        return bufferWrite == other.bufferWrite && sameShape == other.sameShape && programHash == other.programHash && address == other.address && bytes == other.bytes && heldBytes == other.heldBytes && delta == other.delta && width == other.width && height == other.height && depth == other.depth && mips == other.mips && format == other.format && dimension == other.dimension && tileMode == other.tileMode && pitch == other.pitch && pipeBankXor == other.pipeBankXor && heldWidth == other.heldWidth && heldHeight == other.heldHeight && heldDepth == other.heldDepth && heldMips == other.heldMips && heldFormat == other.heldFormat && heldDimension == other.heldDimension && heldTileMode == other.heldTileMode && heldPitch == other.heldPitch && heldPipeBankXor == other.heldPipeBankXor && (origin == other.origin || std::strcmp(origin != nullptr ? origin : "", other.origin != nullptr ? other.origin : "") == 0);
+    }
+};
+
+struct ShapeHandOverKeyHash {
+    std::size_t operator()(const ShapeHandOverKey& key) const {
+        std::uint64_t hash = key.programHash ^ (key.address * 11400714819323198485ull) ^ (key.bytes * 14029467366897019727ull);
+        hash ^= (static_cast<std::uint64_t>(key.width) << 32u) | key.height;
+        hash ^= (static_cast<std::uint64_t>(key.heldWidth) << 32u) | key.heldHeight;
+        hash ^= (static_cast<std::uint64_t>(key.format) << 16u) | key.heldFormat;
+        hash ^= (static_cast<std::uint64_t>(key.bufferWrite) << 1u) | static_cast<std::uint64_t>(key.sameShape);
+        return static_cast<std::size_t>(hash ^ (hash >> 32u));
+    }
+};
+
+struct WriteBackAskKey {
+    bool hasAsk = false;
+    bool writes = false;
+    const char* origin = "";
+    std::uint64_t programHash = 0;
+    std::int64_t delta = 0;
+    std::uint64_t askBytes = 0;
+    std::uint64_t recBytes = 0;
+    std::uint32_t recWidth = 0;
+    std::uint32_t recHeight = 0;
+    std::uint32_t recMips = 0;
+    std::uint32_t recFormat = 0;
+    std::uint32_t askWidth = 0;
+    std::uint32_t askHeight = 0;
+    std::uint32_t askMips = 0;
+    std::uint32_t askFormat = 0;
+
+    bool operator==(const WriteBackAskKey& other) const {
+        return hasAsk == other.hasAsk && writes == other.writes && programHash == other.programHash && delta == other.delta && askBytes == other.askBytes && recBytes == other.recBytes && recWidth == other.recWidth && recHeight == other.recHeight && recMips == other.recMips && recFormat == other.recFormat && askWidth == other.askWidth && askHeight == other.askHeight && askMips == other.askMips && askFormat == other.askFormat && (origin == other.origin || std::strcmp(origin != nullptr ? origin : "", other.origin != nullptr ? other.origin : "") == 0);
+    }
+};
+
+struct WriteBackAskKeyHash {
+    std::size_t operator()(const WriteBackAskKey& key) const {
+        std::uint64_t hash = key.programHash ^ (key.recBytes * 11400714819323198485ull) ^ (key.askBytes * 14029467366897019727ull);
+        hash ^= static_cast<std::uint64_t>(key.delta);
+        hash ^= (static_cast<std::uint64_t>(key.recWidth) << 32u) | key.recHeight;
+        hash ^= (static_cast<std::uint64_t>(key.askWidth) << 32u) | key.askHeight;
+        hash ^= (static_cast<std::uint64_t>(key.recFormat) << 16u) | key.askFormat;
+        hash ^= (static_cast<std::uint64_t>(key.hasAsk) << 1u) | static_cast<std::uint64_t>(key.writes);
+        return static_cast<std::size_t>(hash ^ (hash >> 32u));
+    }
+};
+
 struct Totals {
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
@@ -704,7 +782,7 @@ struct Totals {
     std::array<std::uint64_t, 4> serveSub{};
     std::array<std::uint64_t, 4> rebindSub{};
     std::unordered_map<std::string, std::uint64_t> sampledCreations;
-    std::unordered_map<std::string, std::uint64_t> shapeHandOvers;
+    std::unordered_map<ShapeHandOverKey, std::uint64_t, ShapeHandOverKeyHash> shapeHandOvers;
     std::uint64_t shadowsMade = 0;
     std::uint64_t shadowRecordBytes = 0;
     std::uint64_t shadowOverlapBytes = 0;
@@ -795,7 +873,7 @@ struct Totals {
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
-    std::unordered_map<std::string, std::pair<std::uint64_t, std::uint64_t>> writeBacksByAsk;
+    std::unordered_map<WriteBackAskKey, std::pair<std::uint64_t, std::uint64_t>, WriteBackAskKeyHash> writeBacksByAsk;
     std::uint64_t writeBackRefusals = 0;
     std::uint64_t shapesHandedOver = 0;
     std::uint64_t shapesReplaced = 0;
@@ -3023,9 +3101,10 @@ public:
             totals.sampledCreations.clear();
         }
         if (!totals.shapeHandOvers.empty()) {
-            std::vector<std::pair<std::uint64_t, std::string>> top;
-            for (const auto& [pair, count] : totals.shapeHandOvers) top.emplace_back(count, pair);
-            std::ranges::sort(top, std::greater<>());
+            std::vector<std::pair<std::uint64_t, const ShapeHandOverKey*>> top;
+            top.reserve(totals.shapeHandOvers.size());
+            for (const auto& [key, count] : totals.shapeHandOvers) top.emplace_back(count, &key);
+            std::ranges::sort(top, [](const auto& a, const auto& b) { return a.first > b.first; });
             std::string line = "[recode-shape-handovers] records retired for another shape, most repeated:";
             if (shadowsGhosts()) {
                 const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
@@ -3036,7 +3115,19 @@ public:
                 shadowPeak = shadowGhosts.size();
                 shadowPeakBytes = 0;
             }
-            for (std::size_t index = 0; index < top.size() && index < 8u; ++index) line += " [" + std::to_string(top[index].first) + "x asked " + top[index].second + "]";
+            for (std::size_t index = 0; index < top.size() && index < 8u; ++index) {
+                const auto& key = *top[index].second;
+                char pair[320];
+                if (key.bufferWrite) {
+                    std::snprintf(pair, sizeof(pair), "buffer write 0x%llx+0x%llx by %016llx retired %ux%ux%u mips %u format %u at +0x%llx", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), static_cast<unsigned long long>(key.programHash), key.heldWidth, key.heldHeight, key.heldDepth, key.heldMips, key.heldFormat, 0ull);
+                } else {
+                    const int written = std::snprintf(pair, sizeof(pair), "%s %ux%ux%u mips %u format %u dim %u by %016llx retired %ux%ux%u mips %u format %u dim %u", key.origin != nullptr ? key.origin : "", key.width, key.height, key.depth, key.mips, key.format, key.dimension, static_cast<unsigned long long>(key.programHash), key.heldWidth, key.heldHeight, key.heldDepth, key.heldMips, key.heldFormat, key.heldDimension);
+                    if (written > 0 && static_cast<std::size_t>(written) < sizeof(pair) && key.sameShape) {
+                        std::snprintf(pair + written, sizeof(pair) - static_cast<std::size_t>(written), " (address %+lld, bytes %llu/%llu, tile %u/%u, pitch %u/%u, xor %u/%u)", static_cast<long long>(key.delta), static_cast<unsigned long long>(key.bytes), static_cast<unsigned long long>(key.heldBytes), key.tileMode, key.heldTileMode, key.pitch, key.heldPitch, key.pipeBankXor, key.heldPipeBankXor);
+                    }
+                }
+                line += " [" + std::to_string(top[index].first) + "x asked " + pair + "]";
+            }
             std::fprintf(stderr, "%s\n", line.c_str());
             totals.shapeHandOvers.clear();
         }
@@ -8896,9 +8987,17 @@ private:
         }
         for (const auto& record : table->GpuNewerOverlappingIn(writerRanges)) {
             if (Downgrades::Active() && !work.stages.empty()) {
-                char pair[256];
-                std::snprintf(pair, sizeof(pair), "buffer write 0x%llx+0x%llx by %016llx retired %ux%ux%u mips %u format %u at +0x%llx", static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), static_cast<unsigned long long>(Downgrades::ProgramHash(work.stages.back().program.codeAddress)), record->key.width, record->key.height, record->key.depth, record->key.mips, record->key.format, 0ull);
-                totals.shapeHandOvers[pair]++;
+                ShapeHandOverKey handOverKey;
+                handOverKey.bufferWrite = true;
+                handOverKey.programHash = Downgrades::ProgramHash(work.stages.back().program.codeAddress);
+                handOverKey.address = record->key.address;
+                handOverKey.bytes = record->key.bytes;
+                handOverKey.heldWidth = record->key.width;
+                handOverKey.heldHeight = record->key.height;
+                handOverKey.heldDepth = record->key.depth;
+                handOverKey.heldMips = record->key.mips;
+                handOverKey.heldFormat = record->key.format;
+                totals.shapeHandOvers[handOverKey]++;
             }
             std::string why;
             if (Images::WatchesRecords()) handOverAsk = "buffer write by " + std::to_string(Downgrades::ProgramHash(recordingProgram));
@@ -10764,14 +10863,35 @@ private:
                 std::fprintf(stderr, "[recode-images] another shape: asked 0x%llx+0x%llx %ux%u depth %u mips %u format %u tile %u dimension %u pitch %u xor %u; record 0x%llx+0x%llx %ux%u depth %u mips %u format %u tile %u dimension %u pitch %u xor %u layers %u%s\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.bytes), key.width, key.height, key.depth, key.mips, key.format, key.tileMode, key.dimension, key.pitch, key.pipeBankXor, static_cast<unsigned long long>(held.address), static_cast<unsigned long long>(held.bytes), held.width, held.height, held.depth, held.mips, held.format, held.tileMode, held.dimension, held.pitch, held.pipeBankXor, record->device != nullptr && dynamic_cast<Images::VulkanSurface*>(record->device.get()) != nullptr ? dynamic_cast<Images::VulkanSurface*>(record->device.get())->Geometry().imageLayers : 0u, record->gpuNewer ? " (GPU-written: written back)" : "");
             }
             if (Downgrades::Active()) {
-                char pair[256];
                 const auto& held = record->key;
-                const auto written = std::snprintf(pair, sizeof(pair), "%s %ux%ux%u mips %u format %u dim %u by %016llx retired %ux%ux%u mips %u format %u dim %u", askOrigin, key.width, key.height, key.depth, key.mips, key.format, key.dimension, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), held.width, held.height, held.depth, held.mips, held.format, held.dimension);
-                if (written > 0 && static_cast<std::size_t>(written) < sizeof(pair) && key.width == held.width && key.height == held.height && key.format == held.format && key.mips == held.mips) {
-                    const long long delta = static_cast<long long>(key.address) - static_cast<long long>(held.address);
-                    std::snprintf(pair + written, sizeof(pair) - static_cast<std::size_t>(written), " (address %+lld, bytes %llu/%llu, tile %u/%u, pitch %u/%u, xor %u/%u)", delta, static_cast<unsigned long long>(key.bytes), static_cast<unsigned long long>(held.bytes), key.tileMode, held.tileMode, key.pitch, held.pitch, key.pipeBankXor, held.pipeBankXor);
+                ShapeHandOverKey handOverKey;
+                handOverKey.origin = askOrigin;
+                handOverKey.programHash = Downgrades::ProgramHash(recordingProgram);
+                handOverKey.width = key.width;
+                handOverKey.height = key.height;
+                handOverKey.depth = key.depth;
+                handOverKey.mips = key.mips;
+                handOverKey.format = key.format;
+                handOverKey.dimension = key.dimension;
+                handOverKey.heldWidth = held.width;
+                handOverKey.heldHeight = held.height;
+                handOverKey.heldDepth = held.depth;
+                handOverKey.heldMips = held.mips;
+                handOverKey.heldFormat = held.format;
+                handOverKey.heldDimension = held.dimension;
+                handOverKey.sameShape = key.width == held.width && key.height == held.height && key.format == held.format && key.mips == held.mips;
+                if (handOverKey.sameShape) {
+                    handOverKey.delta = static_cast<std::int64_t>(key.address) - static_cast<std::int64_t>(held.address);
+                    handOverKey.bytes = key.bytes;
+                    handOverKey.heldBytes = held.bytes;
+                    handOverKey.tileMode = key.tileMode;
+                    handOverKey.heldTileMode = held.tileMode;
+                    handOverKey.pitch = key.pitch;
+                    handOverKey.heldPitch = held.pitch;
+                    handOverKey.pipeBankXor = key.pipeBankXor;
+                    handOverKey.heldPipeBankXor = held.pipeBankXor;
                 }
-                totals.shapeHandOvers[pair]++;
+                totals.shapeHandOvers[handOverKey]++;
             }
             if (Images::WatchesRecords()) {
                 char asked[200];
@@ -10791,11 +10911,28 @@ private:
     }
 
     std::string writeBacksByAskText() const {
-        std::vector<std::pair<std::uint64_t, std::string>> top;
-        for (const auto& [ask, tally] : totals.writeBacksByAsk) top.emplace_back(tally.second, ask + " x" + std::to_string(tally.first) + " " + std::to_string(tally.second >> 20u) + " MiB");
-        std::ranges::sort(top, std::greater<>());
+        struct Entry {
+            std::uint64_t bytes = 0;
+            std::uint64_t count = 0;
+            const WriteBackAskKey* key = nullptr;
+        };
+        std::vector<Entry> top;
+        top.reserve(totals.writeBacksByAsk.size());
+        for (const auto& [ask, tally] : totals.writeBacksByAsk) top.push_back({tally.second, tally.first, &ask});
+        std::ranges::sort(top, [](const Entry& a, const Entry& b) {
+            return a.bytes != b.bytes ? a.bytes > b.bytes : a.count > b.count;
+        });
         std::string text = "largest by ask:";
-        for (std::size_t index = 0; index < top.size() && index < 40u; ++index) text += " [" + top[index].second + "]";
+        for (std::size_t index = 0; index < top.size() && index < 40u; ++index) {
+            const auto& key = *top[index].key;
+            char askBuf[256];
+            if (!key.hasAsk) {
+                std::snprintf(askBuf, sizeof(askBuf), "%s %s of %ux%u mips %u format %u by %016llx", key.origin != nullptr ? key.origin : "", key.writes ? "write" : "read", key.recWidth, key.recHeight, key.recMips, key.recFormat, static_cast<unsigned long long>(key.programHash));
+            } else {
+                std::snprintf(askBuf, sizeof(askBuf), "%s %s of %ux%u mips %u format %u asked %ux%u mips %u format %u at +%lld bytes %llu/%llu by %016llx", key.origin != nullptr ? key.origin : "", key.writes ? "write" : "read", key.recWidth, key.recHeight, key.recMips, key.recFormat, key.askWidth, key.askHeight, key.askMips, key.askFormat, static_cast<long long>(key.delta), static_cast<unsigned long long>(key.askBytes), static_cast<unsigned long long>(key.recBytes), static_cast<unsigned long long>(key.programHash));
+            }
+            text += " [" + std::string(askBuf) + " x" + std::to_string(top[index].count) + " " + std::to_string(top[index].bytes >> 20u) + " MiB]";
+        }
         return text;
     }
 
@@ -10886,13 +11023,25 @@ private:
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
                 if (Downgrades::Active()) {
-                    char askBuf[256];
-                    if (askKey == nullptr) {
-                        std::snprintf(askBuf, sizeof(askBuf), "%s %s of %ux%u mips %u format %u by %016llx", askOrigin, askWrites ? "write" : "read", record->key.width, record->key.height, record->key.mips, record->key.format, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)));
-                    } else {
-                        std::snprintf(askBuf, sizeof(askBuf), "%s %s of %ux%u mips %u format %u asked %ux%u mips %u format %u at +%lld bytes %llu/%llu by %016llx", askOrigin, askWrites ? "write" : "read", record->key.width, record->key.height, record->key.mips, record->key.format, askKey->width, askKey->height, askKey->mips, askKey->format, static_cast<long long>(askKey->address) - static_cast<long long>(record->key.address), static_cast<unsigned long long>(askKey->bytes), static_cast<unsigned long long>(record->key.bytes), static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)));
+                    WriteBackAskKey askKeyData;
+                    askKeyData.origin = askOrigin;
+                    askKeyData.writes = askWrites;
+                    askKeyData.programHash = Downgrades::ProgramHash(recordingProgram);
+                    askKeyData.recWidth = record->key.width;
+                    askKeyData.recHeight = record->key.height;
+                    askKeyData.recMips = record->key.mips;
+                    askKeyData.recFormat = record->key.format;
+                    if (askKey != nullptr) {
+                        askKeyData.hasAsk = true;
+                        askKeyData.askWidth = askKey->width;
+                        askKeyData.askHeight = askKey->height;
+                        askKeyData.askMips = askKey->mips;
+                        askKeyData.askFormat = askKey->format;
+                        askKeyData.delta = static_cast<std::int64_t>(askKey->address) - static_cast<std::int64_t>(record->key.address);
+                        askKeyData.askBytes = askKey->bytes;
+                        askKeyData.recBytes = record->key.bytes;
                     }
-                    auto& tally = totals.writeBacksByAsk[askBuf];
+                    auto& tally = totals.writeBacksByAsk[askKeyData];
                     tally.first++;
                     tally.second += record->key.bytes;
                 }
