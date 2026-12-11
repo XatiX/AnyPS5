@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_WAITS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_WAITS_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -24,6 +25,13 @@ constexpr std::int64_t SpinNanoseconds = 15000;
 
 [[nodiscard]] bool Enabled();
 void SetEnabled(bool enabled);
+[[nodiscard]] bool FutexEnabled();
+void AtomicWait(const std::atomic<std::uint64_t>& value, std::uint64_t expected);
+void AtomicWait(const std::atomic<std::uint32_t>& value, std::uint32_t expected);
+void AtomicWakeOne(std::atomic<std::uint64_t>& value);
+void AtomicWakeOne(std::atomic<std::uint32_t>& value);
+void AtomicWakeAll(std::atomic<std::uint64_t>& value);
+void AtomicWakeAll(std::atomic<std::uint32_t>& value);
 [[nodiscard]] std::int64_t Now();
 void Pause();
 void NoteSpinHit(Kind kind);

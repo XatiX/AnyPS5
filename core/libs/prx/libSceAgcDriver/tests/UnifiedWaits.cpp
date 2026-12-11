@@ -429,6 +429,34 @@ void testIdleThreadsUseNoCpu() {
     Expect(cpu < 0.05 * wall, "sleeping consumers use under 5 % of a core over a second");
 }
 
+void testAtomicFutexWaitAndWake() {
+    std::atomic<std::uint64_t> value{0};
+    std::thread waiter([&] {
+        while (value.load(std::memory_order_seq_cst) == 0u) Waits::AtomicWait(value, 0u);
+    });
+    pauseFor(std::chrono::milliseconds(5));
+    value.store(1u, std::memory_order_seq_cst);
+    Waits::AtomicWakeOne(value);
+    waiter.join();
+
+    std::atomic<std::uint64_t> gate{0};
+    std::atomic<int> arrived{0};
+    std::thread first([&] {
+        arrived.fetch_add(1, std::memory_order_seq_cst);
+        while (gate.load(std::memory_order_seq_cst) == 0u) Waits::AtomicWait(gate, 0u);
+    });
+    std::thread second([&] {
+        arrived.fetch_add(1, std::memory_order_seq_cst);
+        while (gate.load(std::memory_order_seq_cst) == 0u) Waits::AtomicWait(gate, 0u);
+    });
+    while (arrived.load(std::memory_order_seq_cst) < 2) std::this_thread::yield();
+    pauseFor(std::chrono::milliseconds(5));
+    gate.store(1u, std::memory_order_seq_cst);
+    Waits::AtomicWakeAll(gate);
+    first.join();
+    second.join();
+}
+
 }
 
 int main() {
@@ -466,6 +494,8 @@ int main() {
     const auto record = recordLatency();
     step("idle cpu");
     testIdleThreadsUseNoCpu();
+    step("atomic futex wait/wake");
+    testAtomicFutexWaitAndWake();
     std::printf("wake latency from push to resume (asleep consumer): encoder median %.1f us p99 %.1f us; lane median %.1f us p99 %.1f us; record median %.1f us p99 %.1f us\n", encoder.median, encoder.p99, lane.median, lane.p99, record.median, record.p99);
     Expect(encoder.p99 < 20000.0 && lane.p99 < 20000.0 && record.p99 < 20000.0, "a sleeping consumer resumes within 20 ms of a push at p99");
     std::printf("%s\n", Waits::CensusLine().c_str());

@@ -84,11 +84,11 @@ std::uint64_t laneMaxPending() {
 
 void waitDecoded(std::atomic<std::uint64_t>& decoded, std::atomic<std::uint32_t>& waiters, bool blocks, const auto& done) {
     if (!blocks) {
-        for (auto seen = decoded.load(std::memory_order_acquire); !done(seen); seen = decoded.load(std::memory_order_acquire)) decoded.wait(seen, std::memory_order_acquire);
+        for (auto seen = decoded.load(std::memory_order_acquire); !done(seen); seen = decoded.load(std::memory_order_acquire)) Waits::AtomicWait(decoded, seen);
         return;
     }
     waiters.fetch_add(1, std::memory_order_seq_cst);
-    for (auto seen = decoded.load(std::memory_order_seq_cst); !done(seen); seen = decoded.load(std::memory_order_seq_cst)) decoded.wait(seen, std::memory_order_seq_cst);
+    for (auto seen = decoded.load(std::memory_order_seq_cst); !done(seen); seen = decoded.load(std::memory_order_seq_cst)) Waits::AtomicWait(decoded, seen);
     waiters.fetch_sub(1, std::memory_order_seq_cst);
 }
 
@@ -101,7 +101,7 @@ Front::~Front() {
     for (auto& [queue, lane] : lanes) {
         lane->stop.store(true, std::memory_order_release);
         lane->wake.fetch_add(1, std::memory_order_release);
-        lane->wake.notify_one();
+        Waits::AtomicWakeOne(lane->wake);
     }
     for (auto& [queue, lane] : lanes) {
         if (lane->thread.joinable()) lane->thread.join();
@@ -150,7 +150,7 @@ void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, boo
             const bool pushed = lane.input.TryPush(item);
             if (!pushed) {
                 const auto sleptAt = Waits::Now();
-                lane.room.wait(seen, std::memory_order_seq_cst);
+                Waits::AtomicWait(lane.room, seen);
                 Waits::NoteSleep(Waits::Kind::LaneRoom, sleptAt);
             }
             lane.roomWaiters.fetch_sub(1, std::memory_order_seq_cst);
@@ -160,14 +160,14 @@ void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, boo
         lane.wake.fetch_add(1, std::memory_order_seq_cst);
         if (lane.sleeping.load(std::memory_order_seq_cst)) {
             Waits::NoteWake(Waits::Kind::Lane);
-            lane.wake.notify_one();
+            Waits::AtomicWakeOne(lane.wake);
         }
         return;
     }
     while (!lane.input.TryPush(item)) std::this_thread::yield();
     lane.pushed.fetch_add(1, std::memory_order_release);
     lane.wake.fetch_add(1, std::memory_order_release);
-    lane.wake.notify_one();
+    Waits::AtomicWakeOne(lane.wake);
 }
 
 void Front::run(Lane& lane) {
@@ -177,7 +177,7 @@ void Front::run(Lane& lane) {
         const auto sleptAt = Waits::Now();
         lane.sleeping.store(true, std::memory_order_seq_cst);
         const auto seen = lane.wake.load(std::memory_order_seq_cst);
-        if (lane.input.Size() == 0u && !lane.stop.load(std::memory_order_seq_cst)) lane.wake.wait(seen, std::memory_order_seq_cst);
+        if (lane.input.Size() == 0u && !lane.stop.load(std::memory_order_seq_cst)) Waits::AtomicWait(lane.wake, seen);
         lane.sleeping.store(false, std::memory_order_seq_cst);
         Waits::NoteSleep(Waits::Kind::Lane, sleptAt);
     };
@@ -187,7 +187,7 @@ void Front::run(Lane& lane) {
         if (!next.has_value()) {
             if (lane.stop.load(std::memory_order_acquire)) return;
             if (lane.blocks) sleep();
-            else lane.wake.wait(seen, std::memory_order_acquire);
+            else Waits::AtomicWait(lane.wake, seen);
             continue;
         }
         if (lane.blocks) {
@@ -195,7 +195,7 @@ void Front::run(Lane& lane) {
             if (lane.roomWaiters.load(std::memory_order_relaxed) != 0u) {
                 lane.room.fetch_add(1, std::memory_order_seq_cst);
                 Waits::NoteWake(Waits::Kind::LaneRoom);
-                lane.room.notify_all();
+                Waits::AtomicWakeAll(lane.room);
             }
         }
         const auto start = std::chrono::steady_clock::now();
@@ -247,11 +247,11 @@ void Front::run(Lane& lane) {
         }
         if (lane.blocks) {
             lane.decoded.fetch_add(1, std::memory_order_seq_cst);
-            if (lane.decodedWaiters.load(std::memory_order_seq_cst) != 0u) lane.decoded.notify_all();
+            if (lane.decodedWaiters.load(std::memory_order_seq_cst) != 0u) Waits::AtomicWakeAll(lane.decoded);
             continue;
         }
         lane.decoded.fetch_add(1, std::memory_order_release);
-        lane.decoded.notify_all();
+        Waits::AtomicWakeAll(lane.decoded);
     }
 }
 

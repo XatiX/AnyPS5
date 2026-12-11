@@ -10,6 +10,17 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
 #endif
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <climits>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace AgcDriver::Unified::Waits {
 
@@ -78,6 +89,128 @@ bool Enabled() {
 
 void SetEnabled(bool enabled) {
     forced.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool FutexEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_FUTEX_WAITS");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+#ifdef _WIN32
+namespace {
+
+struct WaitApi {
+    using WaitFn = BOOL(WINAPI*)(volatile void*, void*, std::size_t, DWORD);
+    using WakeFn = void(WINAPI*)(void*);
+    WaitFn wait = nullptr;
+    WakeFn wakeOne = nullptr;
+    WakeFn wakeAll = nullptr;
+
+    WaitApi() noexcept {
+        HMODULE module = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (module == nullptr) return;
+        wait = reinterpret_cast<WaitFn>(GetProcAddress(module, "WaitOnAddress"));
+        wakeOne = reinterpret_cast<WakeFn>(GetProcAddress(module, "WakeByAddressSingle"));
+        wakeAll = reinterpret_cast<WakeFn>(GetProcAddress(module, "WakeByAddressAll"));
+    }
+};
+
+const WaitApi& waitApi() noexcept {
+    static const WaitApi api;
+    return api;
+}
+
+}
+#endif
+
+namespace {
+
+template <typename T>
+void atomicWaitImpl(const std::atomic<T>& value, T expected) {
+    if (FutexEnabled()) {
+#ifdef _WIN32
+        const auto& api = waitApi();
+        if (api.wait != nullptr) {
+            auto* address = const_cast<std::atomic<T>*>(&value);
+            if (value.load(std::memory_order_seq_cst) == expected) {
+                api.wait(address, &expected, sizeof(expected), INFINITE);
+            }
+            return;
+        }
+#elif defined(__linux__)
+        auto* address = reinterpret_cast<std::uint32_t*>(const_cast<std::atomic<T>*>(&value));
+        const auto low = static_cast<std::uint32_t>(expected);
+        while (value.load(std::memory_order_seq_cst) == expected) {
+            const long result = syscall(SYS_futex, address, FUTEX_WAIT_PRIVATE, low, nullptr, nullptr, 0);
+            if (result == 0 || errno != EAGAIN) break;
+        }
+        return;
+#endif
+    }
+    value.wait(expected, std::memory_order_seq_cst);
+}
+
+template <typename T>
+void atomicWakeOneImpl(std::atomic<T>& value) {
+    if (FutexEnabled()) {
+#ifdef _WIN32
+        const auto& api = waitApi();
+        if (api.wakeOne != nullptr) {
+            api.wakeOne(&value);
+            return;
+        }
+#elif defined(__linux__)
+        syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&value), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        return;
+#endif
+    }
+    value.notify_one();
+}
+
+template <typename T>
+void atomicWakeAllImpl(std::atomic<T>& value) {
+    if (FutexEnabled()) {
+#ifdef _WIN32
+        const auto& api = waitApi();
+        if (api.wakeAll != nullptr) {
+            api.wakeAll(&value);
+            return;
+        }
+#elif defined(__linux__)
+        syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&value), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+        return;
+#endif
+    }
+    value.notify_all();
+}
+
+}
+
+void AtomicWait(const std::atomic<std::uint64_t>& value, std::uint64_t expected) {
+    atomicWaitImpl(value, expected);
+}
+
+void AtomicWait(const std::atomic<std::uint32_t>& value, std::uint32_t expected) {
+    atomicWaitImpl(value, expected);
+}
+
+void AtomicWakeOne(std::atomic<std::uint64_t>& value) {
+    atomicWakeOneImpl(value);
+}
+
+void AtomicWakeOne(std::atomic<std::uint32_t>& value) {
+    atomicWakeOneImpl(value);
+}
+
+void AtomicWakeAll(std::atomic<std::uint64_t>& value) {
+    atomicWakeAllImpl(value);
+}
+
+void AtomicWakeAll(std::atomic<std::uint32_t>& value) {
+    atomicWakeAllImpl(value);
 }
 
 std::int64_t Now() {
