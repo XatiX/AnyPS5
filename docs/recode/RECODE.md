@@ -979,6 +979,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1777-on-b` (`attempt 1/3`): **p50 50.8 ms** (**new all-time best!**) / **p90 56.8 ms** (**`191/194/178`** presents/10 s = **19.4 fps**, GPU `58.9%`, `resolve 51.11 ms`, `record 39.55 ms`, `host copy 9.95 ms` [`118.6 us x 84`], `write faults 297.1`, `finishing an operation` `1,382 ms`, private `16,728 MiB`, VRAM `8,688 MiB`).
 - `rt-r1777-on-sample` stayed on the main menu/load (`onBeach=False`, `p50 ~24.3–25.6 ms`) across 3/3 attempts (0 crashes / 0 fatal errors).
 
+### Cycle 31 (Submission-scoped record fast paths & `Mapped`/`Owned` known-buffer replay)
+
+**C31a.** Add submission-scoped consume dedup in `drawInput` and page-level submission dedup + raised `NoFaultsIn` pageLimit (`32768`) in `consumeDirtyReads`, submission-scoped `StreamScan` memo in `scanStreamPointers`, unaligned same-batch `notedWriteCache` in `mirrorKnownWrite`, and `KnownPath::Mapped`/`Owned` replay in `replayKnownBuffers` (`DrawRecorder.cpp`).
+
+**Cycle 31 outcome** (`f4a40c16dc`, retimed 11 Dec at `r1778`, 3/3 beach runs passed, 0 crashes / 0 fatal errors).
+- `rt-r1778-on-a` (`cold=1`, `attempt 1/3`): **p50 53.0 ms** / **p90 57.9 ms** (`177/170/185` presents/10 s, GPU `59.4%`, `resolve 67.75 ms`, `record 37.20 ms`, `host copy 9.10 ms`, private `16,627 MiB`, VRAM `8,559 MiB`).
+- `rt-r1778-on-b` (`attempt 2/3`): **p50 51.1 ms** / **p90 55.2 ms** (**all-time best p90!** `176/126/192` presents/10 s, GPU `60.0%`, `resolve 59.12 ms`, **`record 35.82 ms`**, **`host copy 7.90 ms`**, private `17,144 MiB`, VRAM `8,602 MiB`).
+- `rt-r1778-on-sample` (`attempt 2/3`): **p50 52.9 ms** / **p90 58.1 ms** (`175/187/187` presents/10 s, GPU `59.5%`, `resolve 56.63 ms`, `record 36.98 ms`, `host copy 9.79 ms`, private `16,441 MiB`, VRAM `8,642 MiB`).
+- **What moved (`rt-r1778-on-b` vs `rt-r1777-on-b`):** `rc record` dropped **`39.55 -> 35.41–35.82 ms/frame` (-9.4% to -10.5%)**, `consumeIn` **`547.7 -> 230.2 ms` (-58%)**, `dispatch.decode and uploads` **`231.2 -> 109.4 ms` (-53%)**, `draw.uploads and stores` **`472.7 -> 320.4 ms` (-32%)**, `push and draw inputs` **`257.4 -> 163.7 ms` (-36%)**, `consumes for CPU-written mirror inputs` **`804,643 -> 661,666` (-17.8%)**, `derived on emitted known buffers` **`119,013 -> 59,907` (-50%)**, and `known.serve` **`809.8 -> 743.6 ms`**. Next: Cycle 32 (`r1779`: remaining `rc record` run-level replay for `dispatch.pre` / `deferred` / `storage` / `targets` & async pipeline / GPU work).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
