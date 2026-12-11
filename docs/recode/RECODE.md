@@ -881,9 +881,9 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1768-on-sample`: p50 **56.6 ms** / p90 **71.5 ms** (`178/179/175`, GPU `64.2%`, `resolve 56.76 ms`, `record 38.84 ms`, `host copy 49.13 ms`, `fault handler 20.61 ms` on `283.9` write faults, private `16,512 MiB`, VRAM `8,660 MiB`).
 - `target memo` misses dropped `21,828 -> 12,403 -> 9,227` (`r1766 -> r1767 -> r1768`).
 
-### Cycle 22 (`PatientView` thread-local cache & flat `DepthRecords` HTILE spans)
+### Cycle 22 (inline `DepthRecords::OverlappingIn` & flat `DepthRecords` HTILE spans)
 
-**C22a.** Add a 1,024-entry `thread_local` direct-mapped cache in `Mirror::PatientView` keyed by `(address, bytes, GuestAllocationsGeneration)` so repeat mirror view lookups skip `WindowsMappings` locking (`MirrorHost.cpp`).
+**C22a.** Inline `DepthRecords::OverlappingIn` under a single `indexExtents()` pass with hoisted `[frontBegin, backReach)` bounds and direct `seenOrders` insertion (`DepthRecords.cpp`).
 
 **C22b.** Flatten `DepthRecords` HTILE bounds into `htileSpans` with `[minHtile, maxHtile)` early-out and add a 512-entry O(1) `earlyGpuHtileQuick` deduplication cache in `recordEarlyGpuHtileWrite` (`DepthRecords.hpp`/`.cpp`).
 

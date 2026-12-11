@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -215,11 +216,18 @@ public:
     }
     void Clear() {
         std::lock_guard lock(mutex);
+        for (const auto& [_, rec] : records) rec->MarkRetired();
         records.clear();
         byStencil.clear();
         arrays.clear();
         earlyGpuHtileWrites.clear();
         earlyGpuHtileNext = 0;
+        ++earlyGpuHtileGen;
+        extents.clear();
+        ordered.clear();
+        htileSpans.clear();
+        minHtile = ~std::uint64_t{0};
+        maxHtile = 0;
         extentsCurrent = false;
         generation.fetch_add(1, std::memory_order_release);
     }
@@ -239,6 +247,18 @@ private:
         std::shared_ptr<DepthRecord> record;
     };
 
+    struct HtileSpan {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        DepthRecord* record = nullptr;
+    };
+
+    struct EarlyHtileQuick {
+        std::uint64_t gen = 0;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+
     static constexpr std::size_t EarlyGpuHtileWrites = 256;
 
     void indexExtents() const;
@@ -252,9 +272,14 @@ private:
     std::atomic<bool> hasArrays{false};
     mutable std::vector<Extent> extents;
     mutable std::vector<std::shared_ptr<DepthRecord>> ordered;
+    mutable std::vector<HtileSpan> htileSpans;
+    mutable std::uint64_t minHtile = ~std::uint64_t{0};
+    mutable std::uint64_t maxHtile = 0;
     mutable bool extentsCurrent = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyGpuHtileWrites;
     std::size_t earlyGpuHtileNext = 0;
+    std::array<EarlyHtileQuick, 512> earlyGpuHtileQuick{};
+    std::uint64_t earlyGpuHtileGen = 1;
     DepthCounts counts;
     std::atomic<std::uint64_t> generation{0};
 };

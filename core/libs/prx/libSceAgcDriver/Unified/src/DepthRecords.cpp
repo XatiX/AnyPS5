@@ -409,6 +409,9 @@ void DepthRecords::indexExtents() const {
     if (extentsCurrent) return;
     extents.clear();
     ordered.clear();
+    htileSpans.clear();
+    minHtile = ~std::uint64_t{0};
+    maxHtile = 0;
     for (const auto& [key, record] : records) {
         const auto order = ordered.size();
         ordered.push_back(record);
@@ -416,6 +419,12 @@ void DepthRecords::indexExtents() const {
         const auto stencilSize = record->StencilBytes();
         if (depthSize != 0u) extents.push_back({key.address, key.address + depthSize, 0u, order, VK_IMAGE_ASPECT_DEPTH_BIT, record});
         if (key.stencilAddress != 0u && stencilSize != 0u) extents.push_back({key.stencilAddress, key.stencilAddress + stencilSize, 0u, order, VK_IMAGE_ASPECT_STENCIL_BIT, record});
+        if (key.htileAddress != 0u) {
+            const auto htileEnd = key.htileAddress + record->HtileBytes();
+            htileSpans.push_back({key.htileAddress, htileEnd, record.get()});
+            minHtile = std::min(minHtile, key.htileAddress);
+            maxHtile = std::max(maxHtile, htileEnd);
+        }
     }
     std::sort(extents.begin(), extents.end(), [](const Extent& left, const Extent& right) { return left.begin < right.begin; });
     std::uint64_t reach = 0;
@@ -490,13 +499,17 @@ HtileState ReadHtile(std::uint64_t address, std::uint64_t bytes, bool depthOnly,
 }
 
 std::size_t DepthRecords::NoteHtileWrites(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return 0u;
     std::lock_guard lock(mutex);
+    indexExtents();
     std::size_t noted = 0;
-    for (const auto& [key, record] : records) {
-        if (key.htileAddress == 0u) continue;
-        if (address < key.htileAddress + record->HtileBytes() && key.htileAddress < address + bytes) {
-            record->NoteHtileWrite();
-            ++noted;
+    if (!htileSpans.empty() && address < maxHtile && address + bytes > minHtile) {
+        const auto end = address + bytes;
+        for (const auto& span : htileSpans) {
+            if (address < span.end && span.begin < end) {
+                span.record->NoteHtileWrite();
+                ++noted;
+            }
         }
     }
     if (noted != 0u) counts.htileWrites++;
@@ -505,25 +518,39 @@ std::size_t DepthRecords::NoteHtileWrites(std::uint64_t address, std::uint64_t b
 
 void DepthRecords::recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
-    const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
-    if (std::ranges::find(earlyGpuHtileWrites, range) != earlyGpuHtileWrites.end()) return;
-    if (earlyGpuHtileWrites.size() < EarlyGpuHtileWrites) {
-        earlyGpuHtileWrites.push_back(range);
+    const auto end = address + bytes;
+    const auto slot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (end * 14029467366897019727ull)) >> 55u) & 511u;
+    auto& quick = earlyGpuHtileQuick[slot];
+    if (quick.gen == earlyGpuHtileGen && quick.begin == address && quick.end == end) return;
+    const std::pair<std::uint64_t, std::uint64_t> range{address, end};
+    if (std::ranges::find(earlyGpuHtileWrites, range) != earlyGpuHtileWrites.end()) {
+        quick = {earlyGpuHtileGen, address, end};
         return;
     }
+    if (earlyGpuHtileWrites.size() < EarlyGpuHtileWrites) {
+        earlyGpuHtileWrites.push_back(range);
+        quick = {earlyGpuHtileGen, address, end};
+        return;
+    }
+    ++earlyGpuHtileGen;
     earlyGpuHtileWrites[earlyGpuHtileNext % EarlyGpuHtileWrites] = range;
     earlyGpuHtileNext = (earlyGpuHtileNext + 1u) % EarlyGpuHtileWrites;
+    quick = {earlyGpuHtileGen, address, end};
 }
 
 std::size_t DepthRecords::NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return 0u;
     std::lock_guard lock(mutex);
     recordEarlyGpuHtileWrite(address, bytes);
+    indexExtents();
     std::size_t noted = 0;
-    for (const auto& [key, record] : records) {
-        if (key.htileAddress == 0u) continue;
-        if (address < key.htileAddress + record->HtileBytes() && key.htileAddress < address + bytes) {
-            record->NoteGpuHtileWrite();
-            ++noted;
+    if (!htileSpans.empty() && address < maxHtile && address + bytes > minHtile) {
+        const auto end = address + bytes;
+        for (const auto& span : htileSpans) {
+            if (address < span.end && span.begin < end) {
+                span.record->NoteGpuHtileWrite();
+                ++noted;
+            }
         }
     }
     if (noted != 0u) counts.gpuHtileWrites++;
@@ -533,15 +560,17 @@ std::size_t DepthRecords::NoteGpuHtileWrites(std::uint64_t address, std::uint64_
 std::size_t DepthRecords::NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (ranges.empty()) return 0u;
     std::lock_guard lock(mutex);
+    indexExtents();
     std::size_t notedTotal = 0;
     for (const auto& [address, bytes] : ranges) {
         if (bytes == 0u) continue;
         recordEarlyGpuHtileWrite(address, bytes);
+        if (htileSpans.empty() || address >= maxHtile || address + bytes <= minHtile) continue;
         std::size_t noted = 0;
-        for (const auto& [key, record] : records) {
-            if (key.htileAddress == 0u) continue;
-            if (address < key.htileAddress + record->HtileBytes() && key.htileAddress < address + bytes) {
-                record->NoteGpuHtileWrite();
+        const auto end = address + bytes;
+        for (const auto& span : htileSpans) {
+            if (address < span.end && span.begin < end) {
+                span.record->NoteGpuHtileWrite();
                 ++noted;
             }
         }
@@ -592,17 +621,28 @@ std::vector<std::shared_ptr<DepthRecord>> DepthRecords::OverlappingIn(std::span<
     std::vector<std::shared_ptr<DepthRecord>> found;
     if (ranges.empty()) return found;
     std::lock_guard lock(mutex);
-    if (ordered.empty()) return found;
+    indexExtents();
+    if (extents.empty()) return found;
+    const auto frontBegin = extents.front().begin;
+    const auto backReach = extents.back().reach;
     thread_local std::vector<std::size_t> seenOrders;
-    thread_local std::vector<std::size_t> orders;
     seenOrders.clear();
     for (const auto& [address, bytes] : ranges) {
-        overlapping(address, bytes, orders);
-        for (const auto order : orders) seenOrders.push_back(order);
+        if (bytes == 0u) continue;
+        const auto end = address + bytes;
+        if (end <= frontBegin || address >= backReach) continue;
+        auto at = std::partition_point(extents.begin(), extents.end(), [end](const Extent& extent) { return extent.begin < end; });
+        while (at != extents.begin()) {
+            --at;
+            if (at->reach <= address) break;
+            if (at->end > address) seenOrders.push_back(at->order);
+        }
     }
     if (seenOrders.empty()) return found;
-    std::sort(seenOrders.begin(), seenOrders.end());
-    seenOrders.erase(std::unique(seenOrders.begin(), seenOrders.end()), seenOrders.end());
+    if (seenOrders.size() > 1u) {
+        std::sort(seenOrders.begin(), seenOrders.end());
+        seenOrders.erase(std::unique(seenOrders.begin(), seenOrders.end()), seenOrders.end());
+    }
     found.reserve(seenOrders.size());
     for (const auto order : seenOrders) found.push_back(ordered[order]);
     return found;
@@ -875,7 +915,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
             created->NoteGpuHtileWrite();
             counts.gpuHtileWrites++;
         }
-        std::erase_if(earlyGpuHtileWrites, [&](const auto& write) { return write.first >= htileBegin && write.second <= htileEnd; });
+        if (std::erase_if(earlyGpuHtileWrites, [&](const auto& write) { return write.first >= htileBegin && write.second <= htileEnd; }) != 0u) ++earlyGpuHtileGen;
         earlyGpuHtileNext = std::min(earlyGpuHtileNext, earlyGpuHtileWrites.size());
     }
     records.emplace(key, created);
