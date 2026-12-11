@@ -712,7 +712,6 @@ struct VulkanDevice::State {
     bool meshShader = false;
     bool fragmentShaderBarycentric = false;
     bool shaderTerminateInvocation = false;
-    bool subgroupUniformControlFlow = false;
     bool fusedExactArithmetic = false;
     bool fusedFma = false;
     bool vectorLoads = false;
@@ -1947,15 +1946,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
         state->shaderTerminateInvocation = terminateFeatures.shaderTerminateInvocation == VK_TRUE;
     }
-    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR subgroupUniformFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
-    const char* subgroupUniformEnv = std::getenv("APS5_RECODE_SUBGROUP_UNIFORM");
-    const bool subgroupUniformAllowed = subgroupUniformEnv == nullptr || std::strcmp(subgroupUniformEnv, "0") != 0;
-    if (subgroupUniformAllowed && hasExtension(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &subgroupUniformFeatures};
-        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
-        state->subgroupUniformControlFlow = subgroupUniformFeatures.shaderSubgroupUniformControlFlow == VK_TRUE;
-    }
-    std::fprintf(stderr, "[recode-caps] subgroupUniformControlFlow=%d\n", state->subgroupUniformControlFlow ? 1 : 0);
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlockFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
     if (hasExtension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &interlockFeatures};
@@ -2002,10 +1992,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (state->shaderTerminateInvocation) {
         deviceExtensions.push_back(VK_KHR_SHADER_TERMINATE_INVOCATION_EXTENSION_NAME);
         state->spirvExtensions.push_back("SPV_KHR_terminate_invocation");
-    }
-    if (state->subgroupUniformControlFlow) {
-        deviceExtensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
-        state->spirvExtensions.push_back("SPV_KHR_subgroup_uniform_control_flow");
     }
     if (state->fragmentShaderPixelInterlock) {
         deviceExtensions.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
@@ -2681,11 +2667,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         terminateFeatures.shaderTerminateInvocation = VK_TRUE;
         terminateFeatures.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &terminateFeatures;
-    }
-    if (state->subgroupUniformControlFlow) {
-        subgroupUniformFeatures.shaderSubgroupUniformControlFlow = VK_TRUE;
-        subgroupUniformFeatures.pNext = byteFeatures.pNext;
-        byteFeatures.pNext = &subgroupUniformFeatures;
     }
     if (state->fragmentShaderPixelInterlock) {
         interlockFeatures.pNext = byteFeatures.pNext;

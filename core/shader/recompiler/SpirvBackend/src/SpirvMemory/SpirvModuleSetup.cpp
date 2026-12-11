@@ -536,10 +536,6 @@ void DefineModule(SpirvEmitterState& state) {
         const auto local = WorkgroupLocalSize(state, *workgroup);
         state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeLocalSize, local[0], local[1], local[2]);
     }
-    if (StageOf(state) == IrShaderStage::Compute && std::ranges::find(state.supportedExtensions, "SPV_KHR_subgroup_uniform_control_flow") != state.supportedExtensions.end()) {
-        state.module.EmitExtension("SPV_KHR_subgroup_uniform_control_flow");
-        state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeSubgroupUniformControlFlowKHR);
-    }
     if (StageOf(state) == IrShaderStage::Pixel) {
         const auto& pixel = PixelInfo(state);
         state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeOriginUpperLeft);
