@@ -816,6 +816,17 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C15c.** Double `MaxAsyncReadBacks` (`8 -> 16`) and `hostCopyLoop` in-flight cap (`6 -> 12`) (`ResidencyService.hpp`, `DrawRecorder.cpp`).
 
+**Cycle 15 outcome** (`8205ca355b`, retimed 11 Dec at `r1762`, 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1762`: `on-a` p50 **59.7 ms** / p90 **73.7 ms** (`168/167/167`, GPU `65.2%`, `record 40.88 ms`), `on-b` p50 **93.1 ms** (commit spike `19,125 MiB`), `on-sample` p50 **58.5 ms** / p90 **70.7 ms** (`173/172/174`, GPU `62.6%`, `resolve 50.88 ms`, `record 41.09 ms`, `fault handler 21.78 ms` down from `27.45 ms` in `r1761`, `-20.7%`).
+
+### Cycle 16 (owner==0 seqlock skip in `Events::ChangedSince`, inline `thread_local StripedCount`, read-back commit cap)
+
+**C16a.** In `ChangeLog::ChangedSince`, when `owner == 0u`, skip the seqlock `read(blk)` / `read(bkt)` calls and return `true` directly on `epoch > stamp` (`Events.cpp`).
+
+**C16b.** Inline `StripedCount::Stripe()` in `Events.hpp` with a once-per-thread `thread_local` slot index across `Stripes = 32` (`Events.hpp`, `Events.cpp`).
+
+**C16c.** Tighten async read-back in-flight staging caps (`MaxAsyncReadBacks = 12`, `hostCopyLoop` in-flight cap `8`) to curb commit spikes (`ResidencyService.hpp`, `DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
