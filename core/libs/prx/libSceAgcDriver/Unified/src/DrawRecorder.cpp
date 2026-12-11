@@ -784,6 +784,7 @@ struct Totals {
     std::array<std::uint64_t, 4> knownSplit{};
     std::array<std::uint64_t, 4> serveSub{};
     std::array<std::uint64_t, 4> rebindSub{};
+    std::array<std::uint64_t, 4> dispatchPreSplit{};
     std::unordered_map<std::string, std::uint64_t> sampledCreations;
     std::unordered_map<ShapeHandOverKey, std::uint64_t, ShapeHandOverKeyHash> shapeHandOvers;
     std::uint64_t shadowsMade = 0;
@@ -2125,11 +2126,28 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         }
         StreamMemory::Demote(address, bytes, StreamReason::LargeCopy);
     }
+    static const bool consumes = std::getenv("APS5_RECODE_NO_INPUT_CONSUME") == nullptr;
+    static const bool globalConsume = std::getenv("APS5_RECODE_INPUT_CONSUME") != nullptr && std::string_view(std::getenv("APS5_RECODE_INPUT_CONSUME")) == "global";
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+    struct InputConsumeEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t submission = 0;
+    };
+    thread_local std::array<InputConsumeEntry, 2048> consumeCache{};
+    const std::size_t consumeSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (consumeCache.size() - 1u);
+    auto& cEntry = consumeCache[consumeSlot];
+    const auto epoch = !rehashEveryDraw ? MemoryCore::Get().ConsumeEpoch() : 0u;
+    if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes) {
+        if (cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFaultsIn(address, bytes, 32768u)) {
+            source = InputSource::Mirrored;
+            return input;
+        }
+    }
     static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
     const bool quiet = quietFirst && pages.QuietIn(address, bytes);
     const bool gpu = pages.GpuWrittenIn(address, bytes) || (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes);
-    static const bool consumes = std::getenv("APS5_RECODE_NO_INPUT_CONSUME") == nullptr;
-    static const bool globalConsume = std::getenv("APS5_RECODE_INPUT_CONSUME") != nullptr && std::string_view(std::getenv("APS5_RECODE_INPUT_CONSUME")) == "global";
     static const bool copiesSmall = std::getenv("APS5_RECODE_MIRROR_INPUTS_COPY_SMALL") != nullptr;
     const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
     if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
@@ -2141,17 +2159,6 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
             RouteMemory::ConsumeNow();
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
-            static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-            struct InputConsumeEntry {
-                std::uint64_t address = 0;
-                std::uint64_t bytes = 0;
-                std::uint64_t epoch = 0;
-                std::uint64_t submission = 0;
-            };
-            thread_local std::array<InputConsumeEntry, 2048> consumeCache{};
-            const std::size_t consumeSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (consumeCache.size() - 1u);
-            auto& cEntry = consumeCache[consumeSlot];
-            const auto epoch = !rehashEveryDraw ? MemoryCore::Get().ConsumeEpoch() : 0u;
             if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFaultsIn(address, bytes, 32768u)) {
                 source = InputSource::Mirrored;
                 return input;
@@ -2163,6 +2170,8 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
                 cEntry = {address, bytes, consumed == 0u ? epoch : 0u, submission};
             }
         }
+    } else if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFaultsIn(address, bytes, 32768u)) {
+        cEntry = {address, bytes, quiet ? epoch : 0u, submission};
     }
     source = InputSource::Mirrored;
     return input;
@@ -3157,7 +3166,7 @@ public:
         std::fprintf(stderr, "[recode-dispatch-split] ms: pre %.1f, deferred %.1f, sets and known %.1f, decode and uploads %.1f, dispatch %.1f, post %.1f\n", totals.dispatchSplit[0] / 1e6, totals.dispatchSplit[1] / 1e6, totals.dispatchSplit[2] / 1e6, totals.dispatchSplit[3] / 1e6, totals.dispatchSplit[4] / 1e6, totals.dispatchSplit[5] / 1e6);
         std::fprintf(stderr, "[recode-hot-split] ms: unmapped %.1f, dirtyCheck %.1f, consumeIn %.1f, uploads %.1f; dispCopy %.1f, dispTable %.1f, storage %.1f, sampled %.1f\n", totals.hotSplit[0] / 1e6, totals.hotSplit[1] / 1e6, totals.hotSplit[2] / 1e6, totals.hotSplit[3] / 1e6, totals.hotSplit[4] / 1e6, totals.hotSplit[5] / 1e6, totals.hotSplit[6] / 1e6, totals.hotSplit[7] / 1e6);
         std::fprintf(stderr, "[recode-detail-split] ms: table(retire %.1f, changed %.1f, rebind %.1f, build %.1f); known(sets %.1f, serve %.1f, copy %.1f, args %.1f)\n", totals.tableSplit[0] / 1e6, totals.tableSplit[1] / 1e6, totals.tableSplit[2] / 1e6, totals.tableSplit[3] / 1e6, totals.knownSplit[0] / 1e6, totals.knownSplit[1] / 1e6, totals.knownSplit[2] / 1e6, totals.knownSplit[3] / 1e6);
-        std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6);
+        std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f); dpre(guard %.1f, tape %.1f, wb %.1f, ho %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6, totals.dispatchPreSplit[0] / 1e6, totals.dispatchPreSplit[1] / 1e6, totals.dispatchPreSplit[2] / 1e6, totals.dispatchPreSplit[3] / 1e6);
         if (surfaceDetiler != nullptr) {
             const auto detile = surfaceDetiler->TakeCounts();
             std::fprintf(stderr, "[recode-drain-split] calls %llu, surfaces %llu (%.1f MiB), disp %llu; ms: serve %.1f, upload %.1f, direct %.1f, throughBuf %.1f; scratch %llu hits / %llu misses\n", static_cast<unsigned long long>(detile.recordCalls), static_cast<unsigned long long>(detile.surfaces), static_cast<double>(detile.bytes) / 1048576.0, static_cast<unsigned long long>(detile.dispatches), static_cast<double>(detile.serveNs) / 1e6, static_cast<double>(detile.uploadNs) / 1e6, static_cast<double>(detile.directNs) / 1e6, static_cast<double>(detile.throughBufNs) / 1e6, static_cast<unsigned long long>(detile.scratchHits), static_cast<unsigned long long>(detile.scratchMisses));
@@ -3743,7 +3752,7 @@ private:
             spanEntry = {address, bytes, removals, spanAddress};
         }
         static const bool notesEvery = std::getenv("APS5_RECODE_KNOWN_WRITE_NOTE_EVERY") != nullptr;
-        auto& entry = notedWriteCache[static_cast<std::size_t>(((noteAddress * 11400714819323198485ull) ^ (noteBytes * 14029467366897019727ull)) >> 53u) & (notedWriteCache.size() - 1u)];
+        auto& entry = notedWriteCache[static_cast<std::size_t>(((noteAddress * 11400714819323198485ull) ^ (noteBytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
         if (!notesEvery && entry.address == noteAddress && entry.bytes == noteBytes) {
             const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
             const bool stillOwned = !entry.gpuOnly && entry.serial == serial && MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes);
@@ -6593,7 +6602,15 @@ private:
         allowed.clear();
         pointed.clear();
         const bool pageTable = std::ranges::any_of(operation.layout.bindings, [](const auto& binding) { return binding.source == Bindings::Source::PageTable; });
-        const bool mesh = std::ranges::any_of(operation.stages, [](const Resolve::ResolvedStage& stage) { return stage.program.stage == ShaderRecompiler::ShaderStage::Mesh; });
+        bool meshComputed = false;
+        bool mesh = false;
+        const auto isMesh = [&] {
+            if (!meshComputed) {
+                meshComputed = true;
+                mesh = std::ranges::any_of(operation.stages, [](const Resolve::ResolvedStage& stage) { return stage.program.stage == ShaderRecompiler::ShaderStage::Mesh; });
+            }
+            return mesh;
+        };
         if (pageTable) {
             for (const auto& stage : operation.stages) {
                 if (stage.program.capture == nullptr) continue;
@@ -6606,7 +6623,7 @@ private:
             if (allowedBuilt) return;
             allowedBuilt = true;
             for (const auto& stage : operation.stages) streamKnownReads(stage, allowed);
-            if (!dispatch && !mesh && !operation.stages.empty()) {
+            if (!dispatch && !isMesh() && !operation.stages.empty()) {
                 for (const auto& attribute : operation.stages.front().program.vertexAttributes) {
                     if (const auto address = vertexAddress(attribute); address != 0u) allowed.emplace_back(address, Graphics::VertexBufferExtent(attribute));
                 }
@@ -6624,7 +6641,15 @@ private:
             if (facts.indirect && facts.indirectAddress != 0u && facts.indirectBytes != 0u) ++fixed;
             if (facts.indirect && facts.countAddress != 0u) ++fixed;
         }
-        const auto decodeEnd = fixed + static_cast<std::size_t>(std::ranges::count_if(operation.decodeReads, [](const auto& read) { return read.first != 0u && read.second != 0u; }));
+        bool decodeEndComputed = false;
+        std::size_t decodeEnd = 0;
+        const auto getDecodeEnd = [&] {
+            if (!decodeEndComputed) {
+                decodeEndComputed = true;
+                decodeEnd = fixed + static_cast<std::size_t>(std::ranges::count_if(operation.decodeReads, [](const auto& read) { return read.first != 0u && read.second != 0u; }));
+            }
+            return decodeEnd;
+        };
         for (std::size_t index = 0; index < operation.uses.size(); ++index) {
             const auto& use = operation.uses[index];
             if (use.size == 0u || use.address >= windowHigh || use.address + use.size <= windowLow || !pages.StreamOrCandidateIn(use.address, use.size)) continue;
@@ -6632,12 +6657,12 @@ private:
             if (use.write || (index >= operation.targetBegin && index < operation.targetEnd)) {
                 reason = StreamReason::GpuWrite;
             } else if (index < fixed) {
-                if (index == indexAt) reason = mesh ? StreamReason::MirrorRead : StreamReason::Count;
+                if (index == indexAt) reason = isMesh() ? StreamReason::MirrorRead : StreamReason::Count;
                 else if (index != indirectAt) reason = StreamReason::MirrorArguments;
-            } else if (index < decodeEnd) {
-                if (pageTable) reason = StreamReason::MirrorRead;
             } else if (index >= operation.imageBegin) {
                 reason = StreamReason::TableRead;
+            } else if (index < getDecodeEnd()) {
+                if (pageTable) reason = StreamReason::MirrorRead;
             } else {
                 ensureAllowed();
                 if (!StreamMemory::Covered(allowed, use.address, use.size)) reason = StreamReason::BufferRead;
@@ -6705,11 +6730,15 @@ private:
             if (tapeReadsPending(dispatch, nullptr)) flushRunNotes(RecordPlans::Flush::Reader);
             else if (std::ranges::any_of(dispatch.stages, [](const Resolve::ResolvedStage& stage) { return !stage.deferredImages.empty() || tableImagesDeferred(stage); })) flushRunNotes(RecordPlans::Flush::Images);
         }
+        auto preSubMark = TickClock::now();
         guardStream(dispatch, true);
         consumeForUses(dispatch);
+        totals.dispatchPreSplit[0] += elapsed(preSubMark);
+        preSubMark = TickClock::now();
         if (planned.tape && tapePreClear(context, dispatch)) {
             noteClashWrites(dispatch);
             noteMetadataWrites(dispatch);
+            totals.dispatchPreSplit[1] += elapsed(preSubMark);
         } else {
             if (planned.tape) {
                 planned.partial = true;
@@ -6717,10 +6746,15 @@ private:
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
             if (planned.tapping) tapPre(context, dispatch);
+            totals.dispatchPreSplit[1] += elapsed(preSubMark);
+            preSubMark = TickClock::now();
             writeBackForReaders(context, dispatch);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
+            totals.dispatchPreSplit[2] += elapsed(preSubMark);
+            preSubMark = TickClock::now();
             handOverForWriters(context, dispatch);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+            totals.dispatchPreSplit[3] += elapsed(preSubMark);
         }
         totals.dispatchSplit[0] += elapsed(dMark);
         if (!prepareGpuImages(context, dispatch, true, reason)) return false;
@@ -12586,7 +12620,7 @@ private:
         std::uint64_t allocGen = 0;
         bool gpuOnly = false;
     };
-    std::array<NotedWriteEntry, 2048> notedWriteCache{};
+    std::array<NotedWriteEntry, 8192> notedWriteCache{};
     std::array<NotedWriteEntry, 256> notedOpenWriteCache{};
     std::vector<std::uint32_t> touchedScratch;
     std::vector<std::uint32_t> elementCandidatesScratch;
