@@ -1019,6 +1019,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1781-on-sample`: **p50 53.2 ms** / **p90 60.0 ms** (`185/185/155`, GPU `61.7%`, `record 38.59 ms`, `host copy 9.82 ms`, private `16,497 MiB`, VRAM `8,518 MiB`).
 - **What moved & why `0x3f00000000` still parked:** `record: asleep` dropped `1,852 -> 584 ms` and `on-b` `resolve` dropped `90.08 -> 55.37 ms`, while `0x3f00000000` still parked `732` times because `OnBeforeSubmit` only runs when the batch submits (too late for `rc builder` reading `0x3f00000000` mid-batch / before submit). Next: Cycle 35 (`r1782`: investigate `RenderThread` 90–94% core bottleneck + GPU `~30 ms` active time + `rc record` `36.8 ms`).
 
+### Cycle 35 (Default-on deferred encoder submits & restore 2 builder workers)
+
+**C35a.** Enable `CommandEncoder::deferSubmits()` by default (`APS5_RECODE_ENCODER_SUBMIT=0` opt-out, `CommandEncoder.cpp`), restore `poolWorkers()` default to `2` (`Resolve.cpp`), and update `ENVIRONMENT.md` + `ENV-USAGE.md`.
+
+**Cycle 35 outcome** (`c40386daa3`, retimed 11 Dec at `r1782`, 3/3 beach runs passed on attempt 1/3, 0 crashes / 0 fatal errors).
+- `rt-r1782-on-a` (`cold=1`, `attempt 1/3`): **p50 51.8 ms** / **p90 56.3 ms** (`191/191/186` presents/10 s, GPU `63.2%`, `resolve 66.63 ms`, `record 37.35 ms`, `host copy 9.31 ms`, private `17,041 MiB`, VRAM `9,219 MiB`).
+- `rt-r1782-on-b` (`attempt 1/3`): **p50 52.6 ms** / **p90 56.8 ms** (`189/185/143` presents/10 s, GPU `59.6%`, `resolve 93.05 ms`, `record 37.56 ms`, `host copy 8.66 ms`, private `17,336 MiB`, VRAM `8,593 MiB`).
+- `rt-r1782-on-sample` (`attempt 1/3`): **p50 52.8 ms** / **p90 57.4 ms** (`187/159/188` presents/10 s, GPU `61.2%`, `resolve 61.78 ms`, `record 38.36 ms`, `host copy 10.32 ms`, private `17,054 MiB`, VRAM `8,542 MiB`).
+- Next: Cycle 36 (`r1783`: deep dive into `RenderThread` 91–94% core bottleneck & GPU `~31 ms` active time).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
