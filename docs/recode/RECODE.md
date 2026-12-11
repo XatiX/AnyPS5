@@ -898,6 +898,21 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C23b.** Replace `std::string` keys + `snprintf` in `totals.writeBacksByAsk` with POD `WriteBackAskKey` structs in `handOverShape`, formatting only the top 40 entries in `writeBacksByAskText()` (`DrawRecorder.cpp`).
 
+**Cycle 23 outcome** (`8b5f141267`, retimed 11 Dec at `r1770`, 3/3 passed cleanly, 0 crashes, 0 device losses).
+- `rt-r1770-on-a`: p50 **58.2 ms** / p90 **71.4 ms** (`175/174/160`, GPU `64.0%`, `resolve 77.31 ms`, `record 38.83 ms`, `host copy 49.65 ms`, private `16,907 MiB`, VRAM `8,522 MiB`).
+- `rt-r1770-on-b`: p50 **56.9 ms** / p90 **70.6 ms** (`177/178/170`, GPU `64.6%`, `resolve 61.70 ms`, `record 38.49 ms`, `host copy 49.46 ms`, private `16,730 MiB`, VRAM `8,532 MiB`).
+- `rt-r1770-on-sample`: p50 **58.7 ms** / p90 **72.1 ms** (`169/173/173`, GPU `64.2%`, `resolve 53.59 ms`, `record 40.52 ms`, `host copy 51.30 ms`, `fault handler 24.87 ms` on `441.0` write faults, private `16,793 MiB`, VRAM `8,516 MiB`); `dispatch pre 786.7 -> 745.0 ms`, `deferred 642.1 -> 592.5 ms`, `storage 469.3 -> 452.0 ms`, `sampled 220.6 -> 188.3 ms`.
+
+### Cycle 24 (eliminate redundant `PageTable` scans in `serveKnownBuffers` / `copyKnownBuffer` & enlarge `copiedKnownCache`)
+
+**C24a.** Propagate `checkedReadable` and `checkedNotOwned` from `copyKnownBuffer` into `ringCopy` so `rangeReadableCached` and `NoGpuOwnedIn` are not re-evaluated (`DrawRecorder.cpp`).
+
+**C24b.** Propagate `GpuWrittenIn` refusal out of `copyKnownBuffer` to `serveKnownBuffers` so `serveKnownBuffers` skips a redundant `GpuWrittenIn(address, reach)` scan (`DrawRecorder.cpp`).
+
+**C24c.** Hoist `AnyStream()` out of the `serveKnownBuffers` loop and guard `copiedInput`'s `StreamIn` check with `AnyStream()` (`DrawRecorder.cpp`).
+
+**C24d.** Enlarge `copiedKnownCache` from 2,048 to 8,192 entries (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
