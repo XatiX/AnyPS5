@@ -703,8 +703,8 @@ struct Totals {
     std::array<std::uint64_t, 4> knownSplit{};
     std::array<std::uint64_t, 4> serveSub{};
     std::array<std::uint64_t, 4> rebindSub{};
-    std::map<std::string, std::uint64_t> sampledCreations;
-    std::map<std::string, std::uint64_t> shapeHandOvers;
+    std::unordered_map<std::string, std::uint64_t> sampledCreations;
+    std::unordered_map<std::string, std::uint64_t> shapeHandOvers;
     std::uint64_t shadowsMade = 0;
     std::uint64_t shadowRecordBytes = 0;
     std::uint64_t shadowOverlapBytes = 0;
@@ -795,7 +795,7 @@ struct Totals {
     std::uint64_t directWrites = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t writeBackBytes = 0;
-    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> writeBacksByAsk;
+    std::unordered_map<std::string, std::pair<std::uint64_t, std::uint64_t>> writeBacksByAsk;
     std::uint64_t writeBackRefusals = 0;
     std::uint64_t shapesHandedOver = 0;
     std::uint64_t shapesReplaced = 0;
@@ -5669,8 +5669,9 @@ private:
         return true;
     }
 
-    bool tryReuseStaticSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSetLayout layout, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkDescriptorSet& outSet, StaticSetEntry*& outSlot, StaticSetEntry& outKey) {
+    bool tryReuseStaticSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSetLayout layout, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkBuffer& faultHandle, VkDescriptorSet& outSet, StaticSetEntry*& outSlot, StaticSetEntry& outKey, std::array<const Bindings::Binding*, 8>* outDynamic = nullptr, std::uint32_t* outDynamicCount = nullptr) {
         outSlot = nullptr;
+        if (outDynamicCount != nullptr) *outDynamicCount = 0u;
         std::uint32_t count = 0;
         std::array<VkBuffer, 4> buffers{};
         bool hasTableMap = false;
@@ -5681,6 +5682,7 @@ private:
             switch (binding.source) {
                 case Bindings::Source::Words:
                     if (!isDynamicWordsBinding(binding)) return false;
+                    if (outDynamic != nullptr && outDynamicCount != nullptr && *outDynamicCount < outDynamic->size()) (*outDynamic)[(*outDynamicCount)++] = &binding;
                     buffer = ring->Handle();
                     break;
                 case Bindings::Source::PageTable:
@@ -5689,7 +5691,8 @@ private:
                     buffer = pageTableHandle;
                     break;
                 case Bindings::Source::Fault:
-                    buffer = faultFor(context, serial, completed);
+                    if (faultHandle == VK_NULL_HANDLE) faultHandle = faultFor(context, serial, completed);
+                    buffer = faultHandle;
                     break;
                 case Bindings::Source::TableMap: {
                     const auto& mirror = stageTableMap(binding.stage, stages[binding.stage]);
@@ -5718,7 +5721,7 @@ private:
         return false;
     }
 
-    bool writeSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSet target, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, std::string& reason, bool clear = true, bool flush = true) {
+    bool writeSet(const Context& context, const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, VkDescriptorSet target, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, std::string& reason, bool clear = true, bool flush = true, VkBuffer* faultHandle = nullptr) {
         auto& infos = writeSetInfos;
         auto& writes = writeSetWrites;
         if (clear) {
@@ -5750,7 +5753,12 @@ private:
                     }
                     info = {pageTableHandle, 0, VK_WHOLE_SIZE};
                     break;
-                case Bindings::Source::Fault: info = {faultFor(context, serial, completed), 0, VK_WHOLE_SIZE}; break;
+                case Bindings::Source::Fault: {
+                    const auto faultBuffer = (faultHandle != nullptr && *faultHandle != VK_NULL_HANDLE) ? *faultHandle : faultFor(context, serial, completed);
+                    if (faultHandle != nullptr && *faultHandle == VK_NULL_HANDLE) *faultHandle = faultBuffer;
+                    info = {faultBuffer, 0, VK_WHOLE_SIZE};
+                    break;
+                }
                 case Bindings::Source::TableMap: {
                     const auto& mirror = stageTableMap(binding.stage, stages[binding.stage]);
                     if (mirror == nullptr) {
@@ -7025,10 +7033,19 @@ private:
             std::uint64_t keptAddress = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
             const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
-            if (!kept && !memoHit && overwrittenShapeKept(deferred.request, hoist.table, keptAddress)) {
-                kept = true;
-                if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
-                if (position < entry.overwritten.size()) entry.overwritten[position] = 1u;
+            std::optional<Images::ImageKey> decodedKey;
+            const Images::ImageKey* decodedPtr = nullptr;
+            if (!kept && !memoHit && !overwrittenShapes.empty()) {
+                std::string keyWhy;
+                decodedKey = Images::KeyOf(deferred.request.words, keyWhy);
+                if (decodedKey.has_value()) {
+                    decodedPtr = &*decodedKey;
+                    if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, decodedPtr)) {
+                        kept = true;
+                        if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
+                        if (position < entry.overwritten.size()) entry.overwritten[position] = 1u;
+                    }
+                }
             }
             if (kept) {
                 if (overwrittenWaiting.size() >= 262144u) overwrittenWaiting.clear();
@@ -7040,7 +7057,7 @@ private:
                 entry.records[position].reset();
                 totals.tableOverwrittenKept++;
             }
-            const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false);
+            const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr);
             totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
                 entry.bound.reset();
@@ -8035,33 +8052,46 @@ private:
         const auto serial = recorder->OpenBatchSerial();
         const auto completed = recorder->CompletedThrough();
         VkBuffer pageTableHandle = VK_NULL_HANDLE;
+        VkBuffer faultHandle = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
         StaticSetEntry* staticSlot = nullptr;
         StaticSetEntry staticKey;
+        std::array<const Bindings::Binding*, 8> dynamicBindings{};
+        std::uint32_t dynamicBindingCount = 0;
         const auto setsStart = TickClock::now();
         const bool emittedSet = emitStaticSet(context, 0u, serial, completed, pageTableHandle, set);
-        const bool reusedSet = emittedSet || tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, set, staticSlot, staticKey);
+        const bool reusedSet = emittedSet || tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, faultHandle, set, staticSlot, staticKey, &dynamicBindings, &dynamicBindingCount);
         if (!reusedSet) set = staticSlot != nullptr ? allocateStaticSet(context, main) : allocateSet(context, main, serial, completed);
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
         const auto& push = stageWords(0u, stage).pushConstants;
-        bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason);
+        bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason, true, true, &faultHandle);
         std::array<std::uint32_t, 8> dynamicOffsets{};
         std::uint32_t dynamicOffsetCount = 0;
         if (setWritten && dynamicWordsEnabled()) {
-            for (const auto& binding : dispatch.layout.bindings) {
-                if (binding.set != 0u || !isDynamicWordsBinding(binding)) continue;
+            const auto emitDynamic = [&](const Bindings::Binding& binding) {
                 if (dynamicOffsetCount >= dynamicOffsets.size()) {
                     reason = "too many dynamic word bindings";
                     setWritten = false;
-                    break;
+                    return false;
                 }
                 if (!writeWordsToRing(context, stages, binding, serial, completed, dynamicOffsets[dynamicOffsetCount], reason)) {
                     emitFallback(RecordPlans::EmitMiss::RingFull);
                     setWritten = false;
-                    break;
+                    return false;
                 }
                 noteEmitBlock(stages, binding, dynamicOffsetCount);
                 ++dynamicOffsetCount;
+                return true;
+            };
+            if (reusedSet && !emittedSet) {
+                for (std::uint32_t dynIdx = 0; dynIdx < dynamicBindingCount; ++dynIdx) {
+                    if (!emitDynamic(*dynamicBindings[dynIdx])) break;
+                }
+            } else {
+                for (const auto& binding : dispatch.layout.bindings) {
+                    if (binding.set != 0u || !isDynamicWordsBinding(binding)) continue;
+                    if (!emitDynamic(binding)) break;
+                }
             }
         }
         totals.knownSplit[0] += elapsed(setsStart);
@@ -9260,17 +9290,20 @@ private:
         std::array<std::array<std::uint32_t, 8>, 2> setDynamicOffsets{};
         std::array<std::uint32_t, 2> setDynamicCounts{};
         VkBuffer pageTableHandle = VK_NULL_HANDLE;
+        VkBuffer faultHandle = VK_NULL_HANDLE;
         const std::uint32_t setCount = sets.split ? 2u : 1u;
         bool anyWritten = false;
         for (std::uint32_t set = 0; set < setCount; ++set) {
             const auto layout = set == 0u ? sets.main : sets.fragment;
             StaticSetEntry* staticSlot = nullptr;
             StaticSetEntry staticKey;
+            std::array<const Bindings::Binding*, 8> dynamicBindings{};
+            std::uint32_t dynamicBindingCount = 0;
             const bool emittedSet = emitStaticSet(context, set, serial, completed, pageTableHandle, descriptorSets[set]);
-            const bool reusedSet = emittedSet || tryReuseStaticSet(context, draw, stages, set, layout, serial, completed, pageTableHandle, descriptorSets[set], staticSlot, staticKey);
+            const bool reusedSet = emittedSet || tryReuseStaticSet(context, draw, stages, set, layout, serial, completed, pageTableHandle, faultHandle, descriptorSets[set], staticSlot, staticKey, &dynamicBindings, &dynamicBindingCount);
             if (!reusedSet) {
                 descriptorSets[set] = staticSlot != nullptr ? allocateStaticSet(context, layout) : allocateSet(context, layout, serial, completed);
-                if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, !anyWritten, false)) return false;
+                if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, !anyWritten, false, &faultHandle)) return false;
                 anyWritten = true;
                 if (staticSlot != nullptr) {
                     staticKey.set = descriptorSets[set];
@@ -9279,8 +9312,7 @@ private:
             }
             if (!emittedSet) rememberStaticSet(context, draw, set, serial, completed, pageTableHandle, descriptorSets[set], reusedSet || staticSlot != nullptr);
             if (dynamicWordsEnabled()) {
-                for (const auto& binding : draw.layout.bindings) {
-                    if (binding.set != set || !isDynamicWordsBinding(binding)) continue;
+                const auto emitDynamic = [&](const Bindings::Binding& binding) {
                     if (setDynamicCounts[set] >= setDynamicOffsets[set].size()) {
                         reason = "too many dynamic word bindings";
                         return false;
@@ -9291,6 +9323,17 @@ private:
                     }
                     noteEmitBlock(stages, binding, set * 8u + setDynamicCounts[set]);
                     ++setDynamicCounts[set];
+                    return true;
+                };
+                if (reusedSet && !emittedSet) {
+                    for (std::uint32_t dynIdx = 0; dynIdx < dynamicBindingCount; ++dynIdx) {
+                        if (!emitDynamic(*dynamicBindings[dynIdx])) return false;
+                    }
+                } else {
+                    for (const auto& binding : draw.layout.bindings) {
+                        if (binding.set != set || !isDynamicWordsBinding(binding)) continue;
+                        if (!emitDynamic(binding)) return false;
+                    }
                 }
             }
         }
@@ -10307,22 +10350,29 @@ private:
         overwrittenShapes[shapeHash(key)] = Events::Shared().Serial();
     }
 
-    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address) {
+    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, const Images::ImageKey* predecoded = nullptr) {
         if (overwrittenShapes.empty() || table == nullptr) return false;
         std::string why;
-        const auto key = Images::KeyOf(request.words, why);
-        if (!key.has_value() || key->surface.bytes == 0u) return false;
-        const auto found = overwrittenShapes.find(shapeHash(key->surface));
+        std::optional<Images::ImageKey> decoded;
+        const Images::ImageKey* keyPtr = predecoded;
+        if (keyPtr == nullptr) {
+            decoded = Images::KeyOf(request.words, why);
+            if (!decoded.has_value()) return false;
+            keyPtr = &*decoded;
+        }
+        const auto& key = *keyPtr;
+        if (key.surface.bytes == 0u) return false;
+        const auto found = overwrittenShapes.find(shapeHash(key.surface));
         if (found == overwrittenShapes.end()) return false;
-        const bool seeded = table->HoldsSeededBacking(key->surface);
-        if (seeded || Events::Shared().ChangedByCpuSince(key->surface.address, key->surface.bytes, found->second)) {
-            const auto* source = seeded ? "a record of the shape" : Events::Shared().SourceWithoutOwner(key->surface.address, key->surface.bytes, found->second);
+        const bool seeded = table->HoldsSeededBacking(key.surface);
+        if (seeded || Events::Shared().ChangedByCpuSince(key.surface.address, key.surface.bytes, found->second)) {
+            const auto* source = seeded ? "a record of the shape" : Events::Shared().SourceWithoutOwner(key.surface.address, key.surface.bytes, found->second);
             totals.overwrittenDropSources[source != nullptr ? source : "untracked"]++;
             overwrittenShapes.erase(found);
             totals.overwrittenShapesDropped++;
             return false;
         }
-        address = key->surface.address;
+        address = key.surface.address;
         totals.overwrittenShapesKept++;
         return true;
     }
@@ -10646,7 +10696,13 @@ private:
                 totals.writeBacks++;
                 totals.writeBackBytes += record->key.bytes;
                 if (Downgrades::Active()) {
-                    auto& tally = totals.writeBacksByAsk[std::string(askOrigin) + (askWrites ? " write" : " read") + " of " + std::to_string(record->key.width) + "x" + std::to_string(record->key.height) + " mips " + std::to_string(record->key.mips) + " format " + std::to_string(record->key.format) + (askKey == nullptr ? std::string() : " asked " + std::to_string(askKey->width) + "x" + std::to_string(askKey->height) + " mips " + std::to_string(askKey->mips) + " format " + std::to_string(askKey->format) + " at +" + std::to_string(static_cast<long long>(askKey->address) - static_cast<long long>(record->key.address)) + " bytes " + std::to_string(askKey->bytes) + "/" + std::to_string(record->key.bytes)) + " by " + HexHash(Downgrades::ProgramHash(recordingProgram))];
+                    char askBuf[256];
+                    if (askKey == nullptr) {
+                        std::snprintf(askBuf, sizeof(askBuf), "%s %s of %ux%u mips %u format %u by %016llx", askOrigin, askWrites ? "write" : "read", record->key.width, record->key.height, record->key.mips, record->key.format, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)));
+                    } else {
+                        std::snprintf(askBuf, sizeof(askBuf), "%s %s of %ux%u mips %u format %u asked %ux%u mips %u format %u at +%lld bytes %llu/%llu by %016llx", askOrigin, askWrites ? "write" : "read", record->key.width, record->key.height, record->key.mips, record->key.format, askKey->width, askKey->height, askKey->mips, askKey->format, static_cast<long long>(askKey->address) - static_cast<long long>(record->key.address), static_cast<unsigned long long>(askKey->bytes), static_cast<unsigned long long>(record->key.bytes), static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)));
+                    }
+                    auto& tally = totals.writeBacksByAsk[askBuf];
                     tally.first++;
                     tally.second += record->key.bytes;
                 }
@@ -11169,7 +11225,7 @@ private:
         return false;
     }
 
-    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true, bool checkMemo = true) {
+    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true, bool checkMemo = true, const Images::ImageKey* predecoded = nullptr) {
         const auto codeAddress = program.codeAddress;
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return false;
@@ -11179,10 +11235,15 @@ private:
         const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
         const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 50u) & (sampledFastPtrs.size() - 1u);
         std::string why;
-        const auto key = Images::KeyOf(deferred.request.words, why);
-        if (!key.has_value()) {
-            noteRefusedImage("sampled: " + why);
-            return false;
+        std::optional<Images::ImageKey> decoded;
+        const Images::ImageKey* key = predecoded;
+        if (key == nullptr) {
+            decoded = Images::KeyOf(deferred.request.words, why);
+            if (!decoded.has_value()) {
+                noteRefusedImage("sampled: " + why);
+                return false;
+            }
+            key = &*decoded;
         }
         const auto& surface = key->surface;
         if (!Resolve::SampledRecordsAll() && !table->Holds(surface.address, surface.bytes)) return false;
