@@ -4121,6 +4121,7 @@ private:
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
         static const bool knownMemoEnabled = std::getenv("APS5_RECODE_NO_KNOWN_MEMO") == nullptr;
         const bool hasMemo = knownMemoEnabled && stage.knownBuffers.size() == layout.knownBufferCount;
+        const bool anyStream = streamServes() && MemoryCore::Get().Pages().AnyStream();
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             const auto write = [&](std::uint64_t device, std::uint64_t bytes, RecordPlans::KnownPath path) {
@@ -4192,7 +4193,7 @@ private:
                 write(0u, 0u, RecordPlans::KnownPath::Refused);
                 continue;
             }
-            if (streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes)) {
+            if (anyStream && MemoryCore::Get().Pages().StreamIn(address, bytes)) {
                 const auto copied = ringAddress != 0u && bytes <= StreamMemory::CopyLimitBytes ? servedStream(address, bytes, serial, completed) : std::nullopt;
                 if (copied.has_value()) {
                     totals.knownCopied++;
@@ -4213,8 +4214,9 @@ private:
             const bool cpuDirty = checkQuiet && !quiet;
             if (cpuDirty) totals.knownDirtyCopies++;
             const int quietHint = checkQuiet ? (quiet ? 1 : 0) : -1;
+            bool copiedSawGpuWritten = false;
             const auto copyReadOnly = [&] {
-                const auto copied = copyKnownBuffer(context, address, bytes, serial, completed, quietHint);
+                const auto copied = copyKnownBuffer(context, address, bytes, serial, completed, quietHint, &copiedSawGpuWritten);
                 if (copied == 0u) return false;
                 totals.knownCopied++;
                 noteKnownPath("copied", address, bytes);
@@ -4243,8 +4245,8 @@ private:
                 }
             }
             const auto reach = std::max(bytes, KnownReadableBytes);
-            bool gpuWritten = false;
-            if (bytes <= KnownBufferLimitBytes) {
+            bool gpuWritten = copiedSawGpuWritten;
+            if (!gpuWritten && bytes <= KnownBufferLimitBytes) {
                 const auto gpuMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 gpuWritten = pageState.GpuWrittenIn(address, reach);
                 if (serveTimers) totals.serveSub[1] += elapsed(gpuMark);
@@ -4701,8 +4703,8 @@ private:
         return GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false);
     }
 
-    std::optional<std::uint64_t> ringCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, bool skipPendingCheck = false, bool skipOwnedCheck = false) {
-        if (!rangeReadableCached(address, bytes)) return std::nullopt;
+    std::optional<std::uint64_t> ringCopy(std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, bool skipPendingCheck = false, bool skipOwnedCheck = false, bool skipReadableCheck = false) {
+        if (!skipReadableCheck && !rangeReadableCached(address, bytes)) return std::nullopt;
         if ((!skipOwnedCheck && !MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes)) || (!skipPendingCheck && gpuPending(address, bytes))) return std::nullopt;
         return ringWrite(std::span(reinterpret_cast<const std::byte*>(address), static_cast<std::size_t>(bytes)), serial, completed);
     }
@@ -5670,7 +5672,7 @@ private:
         static_cast<void>(RecordPlans::Shared().Learn(std::move(plan), frame));
     }
 
-    std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1) {
+    std::uint64_t copyKnownBuffer(const Context& context, std::uint64_t address, std::uint64_t bytes, std::uint64_t serial, std::uint64_t completed, int quietHint = -1, bool* outGpuWritten = nullptr) {
         if (runNotes.Pending() && runNotes.Touches(address, bytes)) flushRunNotes(RecordPlans::Flush::Reader);
         if (ringAddress == 0u || bytes > KnownCopyLimitBytes) return 0u;
         static const bool serveTimers = std::getenv("APS5_RECODE_SERVE_TIMERS") != nullptr;
@@ -5683,7 +5685,7 @@ private:
         } copyTimer{totals.knownSplit[2], copyStart, serveTimers};
         static const bool overlays = std::getenv("APS5_RECODE_KNOWN_PENDING_OVERLAY") != nullptr || knownPendingFromGuest();
         const bool pending = gpuPending(address, bytes);
-        const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (copiedKnownCache.size() - 1u);
+        const std::size_t cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (copiedKnownCache.size() - 1u);
         const auto& events = Events::Shared();
         const auto currentShared = events.Serial();
         const bool isQuiet = !pending && (quietHint >= 0 ? (quietHint != 0) : MemoryCore::Get().Pages().QuietIn(address, bytes));
@@ -5698,10 +5700,12 @@ private:
         }
         std::pair<std::uint64_t, std::uint64_t> dirtyDigest{};
         bool hasDirtyDigest = false;
+        bool checkedReadable = false;
+        bool checkedNotOwned = false;
         if (!pending && !isQuiet && knownCopyMemoEnabled() && bytes <= 4096u) {
             auto& cached = copiedKnownCache[cacheSlot];
             if (cached.serial == serial && cached.address == address && cached.bytes == bytes && cached.deviceAddress != 0u && cached.hasDigest &&
-                rangeReadableCached(address, bytes) && MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes)) {
+                rangeReadableCached(address, bytes) && (checkedReadable = true) && MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes) && (checkedNotOwned = true)) {
                 dirtyDigest = digestKnownBytes(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
                 hasDirtyDigest = true;
                 if (dirtyDigest.first == cached.digestLo && dirtyDigest.second == cached.digestHi) {
@@ -5711,11 +5715,16 @@ private:
             }
         }
         const bool fromGuest = pending && knownPendingFromGuest();
-        if ((!fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) || (pending && (!overlays || context.recorder == nullptr || ring == nullptr))) {
+        if (!fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) {
+            if (outGpuWritten != nullptr) *outGpuWritten = true;
             totals.knownGpuWritten++;
             return 0u;
         }
-        const auto offset = pending ? ringCopyOverPending(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed, true, isQuiet);
+        if (pending && (!overlays || context.recorder == nullptr || ring == nullptr)) {
+            totals.knownGpuWritten++;
+            return 0u;
+        }
+        const auto offset = pending ? ringCopyOverPending(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed, true, isQuiet || checkedNotOwned, checkedReadable);
         if (!offset.has_value()) {
             if (fromGuest) totals.knownPendingCopyRefused++;
             return 0u;
@@ -5793,7 +5802,7 @@ private:
         for (const auto& copy : done) {
             if (copy.address <= address && address + bytes <= copy.address + copy.bytes) return DrawInput{ring->Handle(), copy.offset + (address - copy.address)};
         }
-        const auto offset = streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes) ? streamCopy(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed);
+        const auto offset = streamServes() && MemoryCore::Get().Pages().AnyStream() && MemoryCore::Get().Pages().StreamIn(address, bytes) ? streamCopy(address, bytes, serial, completed) : ringCopy(address, bytes, serial, completed);
         if (!offset.has_value()) return std::nullopt;
         done.push_back({address, bytes, *offset});
         return DrawInput{ring->Handle(), *offset};
@@ -11940,7 +11949,7 @@ private:
         std::uint64_t digestHi = 0;
         bool hasDigest = false;
     };
-    std::array<CopiedKnownEntry, 2048> copiedKnownCache{};
+    std::array<CopiedKnownEntry, 8192> copiedKnownCache{};
     struct TapCopyDigest {
         std::uint64_t device = 0;
         std::uint64_t length = 0;
