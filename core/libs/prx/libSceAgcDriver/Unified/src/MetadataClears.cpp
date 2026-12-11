@@ -165,10 +165,17 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
         Forget(color.address);
         return;
     }
+    const auto dccKeys = color.dccAddress != 0u ? Graphics::DccKeyBytes(color.bytes) : 0u;
+    const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
+    const auto cmaskBytes = color.cmaskFastClear ? color.cmaskBytes : 0u;
     std::lock_guard lock(mutex);
+    if (const auto existing = targets.find(color.address); existing != targets.end()) {
+        const auto& current = existing->second;
+        if (current.bytes == color.bytes && current.dcc == color.dccAddress && current.dccKeys == dccKeys && current.cmask == cmask && current.cmaskBytes == cmaskBytes && current.format == color.format && current.elementBytes == color.elementBytes && current.alphaOnMsb == color.dccAlphaOnMsb && current.clearWords == color.clearWords && (!keepsEarlyWrites() || earlyWrites.empty())) return;
+    }
     if (dropsStaleTargets()) {
-        detachOthersLocked(color.address, color.dccAddress, color.dccAddress != 0u ? Graphics::DccKeyBytes(color.bytes) : 0u);
-        if (color.cmaskFastClear) detachOthersLocked(color.address, color.cmaskAddress, color.cmaskBytes);
+        detachOthersLocked(color.address, color.dccAddress, dccKeys);
+        if (color.cmaskFastClear) detachOthersLocked(color.address, color.cmaskAddress, cmaskBytes);
     }
     auto& target = targets[color.address];
     if (target.dcc != 0u) {
@@ -179,14 +186,13 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
         spans.erase({target.cmask, color.address * 2u + 1u});
         flatSpansDirty = true;
     }
-    const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
     if (target.bytes != color.bytes || target.dcc != color.dccAddress) setPending(color.address, target, false, target.cmaskPending);
     if (target.bytes != color.bytes || target.cmask != cmask) setPending(color.address, target, target.dccPending, false);
     target.bytes = color.bytes;
     target.dcc = color.dccAddress;
-    target.dccKeys = color.dccAddress != 0u ? Graphics::DccKeyBytes(color.bytes) : 0u;
-    target.cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
-    target.cmaskBytes = color.cmaskFastClear ? color.cmaskBytes : 0u;
+    target.dccKeys = dccKeys;
+    target.cmask = cmask;
+    target.cmaskBytes = cmaskBytes;
     target.format = color.format;
     target.elementBytes = color.elementBytes;
     target.alphaOnMsb = color.dccAlphaOnMsb;

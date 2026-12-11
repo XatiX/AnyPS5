@@ -921,6 +921,31 @@ struct RecordTargetMemo {
     VkImageView depthView = VK_NULL_HANDLE;
 };
 
+struct CrossPassTargetMemo {
+    bool valid = false;
+    bool hasMetadata = false;
+    std::uint64_t fingerprint = 0;
+    std::uint64_t surfaceRetirements = 0;
+    std::uint64_t depthGeneration = 0;
+    std::uint64_t frame = 0;
+    std::vector<Graphics::ColorTarget> colors;
+    std::vector<std::shared_ptr<Images::Surface>> targetRecords;
+    std::vector<VkImageView> views;
+    std::optional<Graphics::DepthTarget> depth;
+    std::shared_ptr<Images::DepthRecord> depthRecord;
+    VkImageView depthView = VK_NULL_HANDLE;
+};
+
+std::uint64_t crossPassTargetFingerprint(const Graphics::State& state) {
+    std::uint64_t hash = state.colors.size() * 11400714819323198485ull;
+    if (!state.colors.empty()) hash ^= state.colors[0].address * 14029467366897019727ull;
+    if (state.depth) {
+        hash ^= state.depth->address * 1609587929392839161ull;
+        hash ^= state.depth->htileAddress * 9650029242287828579ull;
+    }
+    return hash;
+}
+
 bool servesFaultPages() {
     static const bool serves = std::getenv("APS5_RECODE_NO_FAULT_SERVE") == nullptr;
     return serves;
@@ -3300,6 +3325,8 @@ public:
         pendingDiffs.clear();
         targetMemo = {};
         recordTargetMemo = {};
+        crossPassTargets = {};
+        crossPassTargetNext = 0;
         tapePass.Close();
         ++recordEpoch;
         flushRunNotes(RecordPlans::Flush::Frame);
@@ -9213,6 +9240,8 @@ private:
             totals.targetMemoHits++;
             if (!targetRecords.empty()) totals.recordTargetDraws++;
             if (depthRecord != nullptr) totals.depthRecordDraws++;
+        } else if (crossPassTargetsFromCache(context, *recorder, state, views, owners, targetRecords, depthRecord)) {
+            totals.targetMemoHits++;
         } else if (memoUsable && targetsFromMemo(context, *recorder, state, views, owners, residents)) {
             totals.targetMemoHits++;
         } else {
@@ -11616,6 +11645,99 @@ private:
         memo.stencilWritten = state.depth ? writesStencil(state) : false;
         memo.depthRecord = depthRecord;
         memo.depthView = state.depth ? views.back() : VK_NULL_HANDLE;
+        if (!targetDetailOn() && targetTraceList().empty() && frameCapture().ops == 0u && !dumpsRecords() && !MetadataWatch::Active() && !tracesFlips()) {
+            const auto fp = crossPassTargetFingerprint(state);
+            const auto frame = ResidencyService::Get().Frame();
+            bool hasMeta = false;
+            for (const auto& color : state.colors) {
+                if (color.dccAddress != 0u || (color.cmaskAddress != 0u && color.cmaskFastClear)) {
+                    hasMeta = true;
+                    break;
+                }
+            }
+            CrossPassTargetMemo* slot = nullptr;
+            for (auto& entry : crossPassTargets) {
+                if (entry.valid && entry.fingerprint == fp && entry.colors.size() == state.colors.size() && entry.depth.has_value() == state.depth.has_value() && std::equal(state.colors.begin(), state.colors.end(), entry.colors.begin()) && (!state.depth || *state.depth == *entry.depth)) {
+                    slot = &entry;
+                    break;
+                }
+            }
+            if (slot == nullptr) slot = &crossPassTargets[crossPassTargetNext++ & (crossPassTargets.size() - 1u)];
+            slot->valid = true;
+            slot->hasMetadata = hasMeta;
+            slot->fingerprint = fp;
+            slot->surfaceRetirements = memo.surfaceRetirements;
+            slot->depthGeneration = memo.depthGeneration;
+            slot->frame = frame;
+            slot->colors.assign(state.colors.begin(), state.colors.end());
+            slot->targetRecords = targetRecords;
+            slot->views.assign(views.begin(), views.begin() + static_cast<std::ptrdiff_t>(targetRecords.size()));
+            slot->depth = state.depth;
+            slot->depthRecord = depthRecord;
+            slot->depthView = state.depth ? views.back() : VK_NULL_HANDLE;
+        }
+    }
+
+    bool crossPassTargetsFromCache(const Context& context, Graphics::Recorder& recorder, const Graphics::State& state, std::vector<VkImageView>& views, std::vector<std::shared_ptr<void>>& owners, std::vector<std::shared_ptr<Images::Surface>>& targetRecords, std::shared_ptr<Images::DepthRecord>& depthRecord) {
+        if (!recordsTargets() || !memoizesTargets() || targetDetailOn() || !targetTraceList().empty() || frameCapture().ops != 0u || dumpsRecords() || MetadataWatch::Active() || tracesFlips()) return false;
+        auto* table = Resolve::Surfaces();
+        if (table == nullptr) return false;
+        const auto retirements = table->Retirements();
+        const auto depthGen = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        const auto fp = crossPassTargetFingerprint(state);
+        for (auto& entry : crossPassTargets) {
+            if (!entry.valid) continue;
+            if (entry.surfaceRetirements != retirements || (entry.depthRecord != nullptr && entry.depthGeneration != depthGen)) {
+                entry = {};
+                continue;
+            }
+            if (entry.fingerprint != fp || entry.colors.size() != state.colors.size() || entry.depth.has_value() != state.depth.has_value()) continue;
+            if (!std::equal(state.colors.begin(), state.colors.end(), entry.colors.begin())) continue;
+            if (state.depth && (!(*state.depth == *entry.depth) || entry.depthRecord == nullptr || !Images::DepthRecordsOn())) continue;
+            for (const auto& record : entry.targetRecords) {
+                if (record == nullptr || record->retired || !record->seeded) {
+                    entry = {};
+                    return false;
+                }
+            }
+            if (entry.hasMetadata && Images::MetadataClearsOn()) {
+                if (metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
+                for (const auto& color : state.colors) metadataClears->NoteTarget(color);
+            }
+            const auto frame = ResidencyService::Get().Frame();
+            for (const auto& record : entry.targetRecords) {
+                if (entry.frame != frame) table->Touch(*record);
+                if (!record->gpuNewer && !record->mirrorStale && refreshesRecords() && table->RefreshIfChanged(record)) {
+                    totals.recordsRefreshed++;
+                    drainSurfaces(context, recorder);
+                }
+                if (metadataClears != nullptr && metadataClears->AnyPending()) applyMetadataClear(context, record, recordingProgram);
+                if (record->retired) {
+                    entry = {};
+                    return false;
+                }
+            }
+            entry.frame = frame;
+            views = entry.views;
+            targetRecords = entry.targetRecords;
+            owners.clear();
+            owners.reserve(targetRecords.size());
+            for (const auto& r : targetRecords) owners.push_back(r);
+            if (!targetRecords.empty()) totals.recordTargetDraws++;
+            if (state.depth) {
+                depthRecord = entry.depthRecord;
+                prepareDepth(context, recorder, depthRecord, *state.depth, recordingProgram);
+                maybeDumpDepth(context, recorder, depthRecord, Downgrades::ProgramHash(recordingProgram));
+                depthRecord->MarkDrawn();
+                views.push_back(entry.depthView);
+                recorder.Keep(depthRecord);
+                totals.depthRecordDraws++;
+            } else {
+                depthRecord.reset();
+            }
+            return true;
+        }
+        return false;
     }
 
     std::mutex mutex;
@@ -12083,6 +12205,8 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
     TargetMemo targetMemo;
     RecordTargetMemo recordTargetMemo;
+    std::array<CrossPassTargetMemo, 32> crossPassTargets{};
+    std::size_t crossPassTargetNext = 0;
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
     std::array<SampledMemoKey, 16384> sampledFastKeys{};
     std::array<SampledMemo*, 16384> sampledFastPtrs{};
