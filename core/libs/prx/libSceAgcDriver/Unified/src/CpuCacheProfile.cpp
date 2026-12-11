@@ -226,9 +226,7 @@ ProbeInput probeHost() {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-#pragma GCC push_options
-#pragma GCC target("avx2")
-void streamCopyAvx2(std::byte* dst, const std::byte* src, std::size_t bytes) noexcept {
+[[gnu::target("avx2")]] void streamCopyAvx2(std::byte* dst, const std::byte* src, std::size_t bytes) noexcept {
     const std::size_t head = (32u - (reinterpret_cast<std::uintptr_t>(dst) & 31u)) & 31u;
     if (head != 0u) {
         std::memcpy(dst, src, head);
@@ -255,7 +253,6 @@ void streamCopyAvx2(std::byte* dst, const std::byte* src, std::size_t bytes) noe
     if (bytes != 0u) std::memcpy(dst, src, bytes);
     _mm_sfence();
 }
-#pragma GCC pop_options
 
 void streamCopySse2(std::byte* dst, const std::byte* src, std::size_t bytes) noexcept {
     const std::size_t head = (16u - (reinterpret_cast<std::uintptr_t>(dst) & 15u)) & 15u;

@@ -10498,13 +10498,6 @@ private:
                 absorbed->emplace_back(record, first);
                 continue;
             }
-            if (replaced != nullptr && !handsOverThroughMemory() && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes && !table.ChangedWithoutOwnerSinceWrite(*record)) {
-                record->handedToWrite = true;
-                table.Retire(record, "replaced by another shape");
-                totals.shapesReplaced++;
-                *replaced = true;
-                continue;
-            }
             if (!record->gpuNewer && Graphics::IsBlockCompressed(key.format) && Graphics::IsBlockCompressed(record->key.format)) {
                 totals.compressedAliases++;
                 continue;
