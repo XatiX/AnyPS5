@@ -230,6 +230,8 @@ public:
     };
     void LandAhead();
     [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
+    [[nodiscard]] std::vector<std::uint64_t> TakeHotPagesForBatch(std::uint64_t batchSerial);
+    [[nodiscard]] bool HasHotPages() const noexcept { return hotCount.load(std::memory_order_acquire) != 0u; }
     void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
     struct BlockLanding {
         std::vector<std::uint64_t> blocks;
@@ -344,6 +346,7 @@ private:
     std::map<std::uint64_t, StoredBefore> storedBefore;
     std::uint64_t landedDiffBytes = 0;
     std::vector<Hot> hot;
+    std::atomic<std::size_t> hotCount{0};
     struct WriteBack {
         std::uint32_t slot = 0;
         std::uint32_t life = 0;

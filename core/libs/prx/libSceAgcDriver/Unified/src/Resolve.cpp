@@ -803,7 +803,7 @@ std::size_t pendingLimit() {
 std::size_t poolWorkers() {
     static const std::size_t workers = [] {
         const char* value = std::getenv("APS5_RECODE_POOL_WORKERS");
-        const auto parsed = value == nullptr || *value == '\0' ? 2ull : std::strtoull(value, nullptr, 10);
+        const auto parsed = value == nullptr || *value == '\0' ? 4ull : std::strtoull(value, nullptr, 10);
         return static_cast<std::size_t>(std::clamp<unsigned long long>(parsed, 1ull, 16ull));
     }();
     return workers;

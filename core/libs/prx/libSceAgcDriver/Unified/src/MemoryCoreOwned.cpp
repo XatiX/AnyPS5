@@ -511,6 +511,7 @@ void MemoryCore::noteHot(std::uint64_t page) {
     }
     if (hot.size() < HotPages) {
         hot.push_back({page, HotLifetime});
+        hotCount.store(hot.size(), std::memory_order_release);
         return;
     }
     *std::ranges::min_element(hot, {}, &Hot::life) = {page, HotLifetime};
@@ -940,9 +941,29 @@ std::vector<std::uint64_t> MemoryCore::TakeLandAheadPages() {
     {
         MemoryCoreHold lock(mutex);
         std::erase_if(hot, [](const Hot& entry) { return entry.life == 0; });
+        hotCount.store(hot.size(), std::memory_order_release);
         for (auto& entry : hot) {
             --entry.life;
             if (pages.StateOf(entry.page) == PageState::GpuOwned && written.Any(entry.page, PageBytes) && written.Pending(entry.page, PageBytes) <= completed) due.push_back(entry.page);
+        }
+    }
+    std::sort(due.begin(), due.end());
+    due.erase(std::unique(due.begin(), due.end()), due.end());
+    return due;
+}
+
+std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchSerial) {
+    auto* current = host.load(std::memory_order_acquire);
+    if (current == nullptr) return {};
+    const auto limit = std::max(current->Completed(), batchSerial);
+    std::vector<std::uint64_t> due;
+    {
+        MemoryCoreHold lock(mutex);
+        std::erase_if(hot, [](const Hot& entry) { return entry.life == 0; });
+        hotCount.store(hot.size(), std::memory_order_release);
+        for (auto& entry : hot) {
+            --entry.life;
+            if (pages.StateOf(entry.page) == PageState::GpuOwned && written.Any(entry.page, PageBytes) && written.Pending(entry.page, PageBytes) <= limit) due.push_back(entry.page);
         }
     }
     std::sort(due.begin(), due.end());

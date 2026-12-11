@@ -633,6 +633,7 @@ struct BatchedWrites {
     bool inlineRecorded = false;
 };
 
+bool inlineReadBackEnabled();
 void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedWrites> held);
 
 struct ShapeHandOverKey {
@@ -3613,9 +3614,18 @@ private:
             due.push_back(std::move(*it));
             it = knownWrites.erase(it);
         }
-        if (due.empty()) return;
         static const bool perOperation = std::getenv("APS5_RECODE_LANDINGS_PER_OPERATION") != nullptr;
         auto& recorder = *context.recorder;
+        if (due.empty()) {
+            if (!inlineReadBackEnabled() || !MemoryCore::Get().HasHotPages()) return;
+            if (!perOperation && openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) return;
+            auto held = std::make_shared<BatchedWrites>();
+            landWritesAfterBatch(recorder, held);
+            openLanding = std::move(held);
+            openLandingRecorder = recorder.Id();
+            openLandingSerial = recorder.OpenBatchSerial();
+            return;
+        }
         if (!perOperation && openLanding != nullptr && openLandingRecorder == recorder.Id() && openLandingSerial != 0u && recorder.OpenBatchSerial() == openLandingSerial) {
             std::lock_guard lock(openLanding->mutex);
             for (auto& written : due) openLanding->writes.push_back(std::move(written));
@@ -12997,11 +13007,13 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
     landings.pending.fetch_add(1, std::memory_order_acq_rel);
     landings.scheduled.fetch_add(1, std::memory_order_relaxed);
     if (inlineReadBackEnabled()) {
-        recorder.OnBeforeSubmit([held](const Graphics::Context& ctx, VkCommandBuffer commands) {
+        const auto batchSerial = recorder.OpenBatchSerial();
+        recorder.OnBeforeSubmit([held, batchSerial](const Graphics::Context& ctx, VkCommandBuffer commands) {
             std::lock_guard lock(held->mutex);
-            if (held->writes.empty()) return;
-            held->inlineAhead = MemoryCore::Get().TakeLandAheadPages();
+            held->inlineAhead = MemoryCore::Get().TakeHotPagesForBatch(batchSerial);
+            if (held->writes.empty() && held->inlineAhead.empty()) return;
             const auto ranges = buildLandingRanges(held->writes, held->inlineAhead);
+            if (ranges.empty()) return;
             if (auto recorded = ResidencyService::Get().RecordInlineReadBack(ctx, commands, ranges)) {
                 held->inlineReadBack = std::move(*recorded);
                 held->inlineRecorded = true;
