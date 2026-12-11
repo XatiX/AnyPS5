@@ -772,12 +772,24 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - Per-record write-shape replacement in `ownedRecord` caused `VideoOut: flip queue stayed full` on `r1755` and was reverted in `deb25504dc`; kept zero-alloc `handOverShape`, `NativeImageHandle()` (`C11b`), and `OverlappingInto` (`C11c`).
 - `rt-r1756`: `on-a` p50 **57.6 ms** / p90 **66.6 ms** (`173/173/172`), `on-b` p50 **57.3 ms** (`169/174/173`), `on-sample` p50 **58.2 ms** (`171/173/170`, GPU `64.6%`, `record 40.83 ms`, `rc record` CPU busy **74–76%** down from 77–80%, `rc encoder` **48–49%** down from 51–53%, `rc lane 0` **36–39%** down from 40–41%).
 
-### Cycle 12 (native `WaitOnAddress` / `futex` stage wakes)
+### Cycle 12 (native `WaitOnAddress` / `futex` stage wakes + runtime AVX2 SIMD `PageTable` scans)
 
 **C12a. Native `WaitOnAddress` (Windows) / `futex` (Linux) stage wakes** (`Waits.hpp`, `Waits.cpp`, `CommandEncoder.cpp`, `Front.cpp`, `APS5_RECODE_FUTEX_WAITS=0` off).
 - Replace MinGW `libstdc++` `std::atomic::wait` / `notify_one` / `notify_all` mutex+condvar fallback in `CommandEncoder` and `Front` with OS-native `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll` on Windows and `SYS_futex` on Linux.
 
-### Planned Cycles 12–13 (hardware-adaptive GPU/CPU extensions, section 4.12)
+**C12b. Runtime AVX2 SIMD `PageTable` scans** (`CpuCacheProfile.hpp`/`.cpp`, `PageTable.cpp`, `APS5_RECODE_SIMD=0` off).
+- Add runtime-dispatched AVX2 `AllBytesEqual` and `AnyBitSet64` in `CpuCacheProfile` and use them in `PageTable::GpuWrittenIn`, `QuietIn`, and `TakeForGpu`.
+
+**Cycle 12 outcome** (`3ddcf67eef`, retimed 11 Dec at `r1758`).
+- `C12a` (`2a81a8648a`, `WaitOnAddress` stage wakes) stalled during beach load in `rt-r1757-on-a` 3/3 times (`[recode-resolve-after-record]`) and was reverted in `fad7a3a5ec`.
+- `C12b` (`3ddcf67eef`, `r1758`) passed 36/36 `ctest`, kept `check_conventions.py` at 84 findings, and reached beach on `on-a` (p50 **59.0 ms**, p90 **70.4 ms**, `168/168/158`) and `on-b` (p50 **58.7 ms**, p90 **70.7 ms**, `169/169/170`, `resolve 57.00 ms`, `record 40.88 ms`, write faults `291.4`, 0 crashes / 0 device losses); `on-sample` stayed on the main menu 3/3 cleanly (`25.1-25.5 ms`).
+
+### Cycle 13 (`VK_KHR_shader_subgroup_uniform_control_flow` for compute shaders)
+
+**C13a. Subgroup uniform control flow on compute shaders** (`VulkanDevice.cpp`, `SpirvModuleSetup.cpp`, `APS5_RECODE_SUBGROUP_UNIFORM=0` off).
+- Probe `VK_KHR_shader_subgroup_uniform_control_flow` in `VulkanDevice.cpp`, log `[recode-caps] subgroupUniformControlFlow=0/1`, enable the device extension and `SPV_KHR_subgroup_uniform_control_flow`, and emit `OpExtension "SPV_KHR_subgroup_uniform_control_flow"` + `OpExecutionMode SubgroupUniformControlFlowKHR` on compute shaders in `SpirvModuleSetup.cpp`.
+
+### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
 - **Cycle 11 (Latency, copies & fault tax):**
@@ -913,6 +925,8 @@ Numbers this design rests on. Add a row when a step measures something. Older ro
 `archive\notes\RECODE-rev3.md` section 10.
 
 | Fact | Value | Source |
+|---|---|---|
+| Cycle 12 retime, 007 beach (`r1758`, `3ddcf67eef`, empty Env) | `rt-r1758-on-a`: p50 59.0 ms, p90 70.4 ms (168/168/158); `rt-r1758-on-b`: p50 58.7 ms, p90 70.7 ms (169/169/170), resolve 57.00 ms, record 40.88 ms, host copy 49.15 ms, write faults 291.4 (handler 23.81 ms), 0 crashes / 0 device losses (`on-sample` stayed on main menu 3/3 cleanly) | `rt-r1758-on-a`, `rt-r1758-on-b`, 2026-12-11 |
 |---|---|---|
 | Cycle 11 retime, 007 beach (`r1756`, `deb25504dc`, 3-run on-only, empty Env) | `rt-r1756-on-a`: p50 57.6 ms, p90 66.6 ms (173/173/172), GPU busy 65.4 %, resolve 62.29 ms, record 40.40 ms, host copy 49.09 ms, peaks private 16,772 MiB, VRAM 8,771 MiB; `rt-r1756-on-b`: p50 57.3 ms, p90 68.6 ms (169/174/173), GPU busy 63.3 %, resolve 58.64 ms, record 41.83 ms, host copy 49.72 ms, peaks private 16,427 MiB, VRAM 8,592 MiB; `rt-r1756-on-sample`: p50 58.2 ms, p90 68.9 ms (171/173/170), GPU busy 64.6 %, resolve 60.67 ms, record 40.83 ms, host copy 48.33 ms, write faults 374.9 (handler 27.16 ms), `rc record` busy 74-76 %, `rc encoder` 48-49 %, `rc lane 0` 36-39 %, peaks private 16,801 MiB, VRAM 9,191 MiB | `rt-r1756-on-a`, `rt-r1756-on-b`, `rt-r1756-on-sample`, 2026-12-11 |
 |---|---|---|
