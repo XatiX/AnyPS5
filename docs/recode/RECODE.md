@@ -970,6 +970,15 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1776-on-sample`: p50 **57.5 ms** / **p90 66.3 ms** (`167/172/169`, GPU `59.5%`, `resolve 58.24 ms`, `record 41.50 ms`, `host copy 9.57 ms` [`122.3 us x 78`], `[recode-host-copy]` busy `8,775 -> 1,625–1,833 ms/10 s`, private `16,785 MiB`, VRAM `8,715 MiB`).
 - **What moved:** `host copy` dropped **`49.25 -> 9.16–10.78 ms/frame` (-80.6%)** (`952.5 -> 122.1–138.0 us/call`), `p90` tail latency dropped **`69.7–73.5 -> 58.3–66.3 ms` (-7.2 to -11.4 ms)**, and `on-a` hit a new all-time best **`52.8 ms` p50**. Next: Cycle 30 (Option C: run-level record replay to cut `rc record` `37–41.5 ms`).
 
+### Cycle 30 (Option C: Run-level record loop, lock-free `Progress`, & submission-level `consumeDirtyReads` dedup)
+
+**C30a.** Make `RecordLoop::Progress` (`submission`/`offset`/`any`) lock-free atomic with `seq_cst` waiter fence, drain up to 16 same-submission operations per `runSharedThread` turn (`RecordLoop.cpp`), deduplicate `consumeDirtyReads` by `submission` on watched/busy pages, and cache `ShaderStoresThroughAddresses` per `RecompileResult*` (`DrawRecorder.cpp`).
+
+**Cycle 30 outcome** (`e6d257ccf7`, retimed 11 Dec at `r1777`).
+- `rt-r1777-on-a` (`attempt 2/3`): **p50 53.4 ms** / **p90 60.7 ms** (`184/184/154`, GPU `59.5%`, private `16,459 MiB`, VRAM `8,719 MiB`).
+- `rt-r1777-on-b` (`attempt 1/3`): **p50 50.8 ms** (**new all-time best!**) / **p90 56.8 ms** (**`191/194/178`** presents/10 s = **19.4 fps**, GPU `58.9%`, `resolve 51.11 ms`, `record 39.55 ms`, `host copy 9.95 ms` [`118.6 us x 84`], `write faults 297.1`, `finishing an operation` `1,382 ms`, private `16,728 MiB`, VRAM `8,688 MiB`).
+- `rt-r1777-on-sample` stayed on the main menu/load (`onBeach=False`, `p50 ~24.3–25.6 ms`) across 3/3 attempts (0 crashes / 0 fatal errors).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
