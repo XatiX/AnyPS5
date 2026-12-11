@@ -140,7 +140,7 @@ private:
     std::uint64_t stagingReused = 0;
     std::mutex readBackStagingMutex;
     std::vector<std::unique_ptr<Graphics::Buffer>> readBackStagingPool;
-    static constexpr std::size_t MaxAsyncReadBacks = 8;
+    static constexpr std::size_t MaxAsyncReadBacks = 16;
     struct AsyncReadBackSlot {
         bool inUse = false;
         VkFence fence = VK_NULL_HANDLE;
@@ -151,8 +151,8 @@ private:
     std::unique_ptr<Graphics::Buffer> acquireReadBackStaging(std::size_t total);
     void releaseReadBackStaging(std::unique_ptr<Graphics::Buffer> buffer);
     void ensureSettleFunctions(const Graphics::Context& c);
-    VkFence settleFence = VK_NULL_HANDLE;
-    bool settleFenceSignaled = false;
+    void recordReadBackCopies(VkCommandBuffer commands, std::span<const PendingUpload> pieces, VkBuffer staging);
+    std::vector<VkFence> settleFreeFences;
     PFN_vkAllocateCommandBuffers settleAllocateFn = nullptr;
     PFN_vkBeginCommandBuffer settleBeginFn = nullptr;
     PFN_vkCmdCopyBuffer settleCopyFn = nullptr;

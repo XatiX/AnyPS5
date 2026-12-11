@@ -163,16 +163,18 @@ void ResidencyService::Detach() {
             cleanSlots();
         }
     }
-    if (settleFence != VK_NULL_HANDLE && context.has_value() && settleDestroyFenceFn != nullptr) {
+    if (!settleFreeFences.empty() && context.has_value() && settleDestroyFenceFn != nullptr) {
+        auto cleanFences = [&] {
+            for (const VkFence fence : settleFreeFences) {
+                if (fence != VK_NULL_HANDLE) settleDestroyFenceFn(context->device, fence, nullptr);
+            }
+            settleFreeFences.clear();
+        };
         if (context->settleQueueMutex != nullptr) {
             std::lock_guard queueLock(*context->settleQueueMutex);
-            settleDestroyFenceFn(context->device, settleFence, nullptr);
-            settleFence = VK_NULL_HANDLE;
-            settleFenceSignaled = false;
+            cleanFences();
         } else {
-            settleDestroyFenceFn(context->device, settleFence, nullptr);
-            settleFence = VK_NULL_HANDLE;
-            settleFenceSignaled = false;
+            cleanFences();
         }
     }
     settleAllocateFn = nullptr;
@@ -517,12 +519,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
             }
             if (ok) {
                 Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
-                std::size_t at = 0;
-                for (const auto& piece : pieces) {
-                    const VkBufferCopy region{piece.offset, at, piece.bytes.size()};
-                    settleCopyFn(slot.commands, bufferOf(piece.handle), staging->Handle(), 1, &region);
-                    at += piece.bytes.size();
-                }
+                recordReadBackCopies(slot.commands, pieces, staging->Handle());
                 Graphics::RecordMemoryBarrier(c, slot.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
                 ok = settleEndFn(slot.commands) == VK_SUCCESS;
             }
@@ -563,16 +560,22 @@ bool ResidencyService::PollReadBack(AsyncReadBack& ticket, bool wait) {
     const auto& c = *context;
     std::unique_ptr<Graphics::Buffer> staging;
     {
-        std::lock_guard queueLock(*c.settleQueueMutex);
-        auto& slot = asyncReadBackSlots[ticket.slot];
-        if (!slot.inUse) {
+        std::unique_lock queueLock(*c.settleQueueMutex);
+        if (!asyncReadBackSlots[ticket.slot].inUse) {
             ticket.slot = ~std::uint32_t{0};
             return true;
         }
-        const VkResult status = wait
-            ? settleWaitForFencesFn(c.device, 1, &slot.fence, VK_TRUE, UINT64_MAX)
-            : settleGetFenceStatusFn(c.device, slot.fence);
-        if (!wait && status == VK_NOT_READY) return false;
+        const VkFence fence = asyncReadBackSlots[ticket.slot].fence;
+        VkResult status = VK_NOT_READY;
+        if (wait) {
+            queueLock.unlock();
+            status = settleWaitForFencesFn(c.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            queueLock.lock();
+        } else {
+            status = settleGetFenceStatusFn(c.device, fence);
+            if (status == VK_NOT_READY) return false;
+        }
+        auto& slot = asyncReadBackSlots[ticket.slot];
         if (slot.commands != VK_NULL_HANDLE) {
             settleFreeCmdFn(c.device, c.settlePool, 1, &slot.commands);
             slot.commands = VK_NULL_HANDLE;
@@ -697,9 +700,25 @@ bool ResidencyService::ReadsOffGpuMutex() const {
     return Attached() && context->settleQueue != VK_NULL_HANDLE && context->settleQueueMutex != nullptr && context->settlePool != VK_NULL_HANDLE;
 }
 
+void ResidencyService::recordReadBackCopies(VkCommandBuffer commands, std::span<const PendingUpload> pieces, VkBuffer staging) {
+    thread_local std::vector<VkBufferCopy> regions;
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < pieces.size();) {
+        const auto handle = pieces[i].handle;
+        regions.clear();
+        while (i < pieces.size() && pieces[i].handle == handle) {
+            regions.push_back({pieces[i].offset, at, pieces[i].bytes.size()});
+            at += pieces[i].bytes.size();
+            ++i;
+        }
+        settleCopyFn(commands, bufferOf(handle), staging, static_cast<std::uint32_t>(regions.size()), regions.data());
+    }
+    regions.clear();
+}
+
 bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging) {
     const auto& c = *context;
-    std::lock_guard queueLock(*c.settleQueueMutex);
+    std::unique_lock queueLock(*c.settleQueueMutex);
     ensureSettleFunctions(c);
     VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     allocate.commandPool = c.settlePool;
@@ -711,47 +730,46 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
     bool done = settleBeginFn(commands, &begin) == VK_SUCCESS;
     if (done) {
         Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
-        std::size_t at = 0;
-        for (const auto& piece : pieces) {
-            const VkBufferCopy region{piece.offset, at, piece.bytes.size()};
-            settleCopyFn(commands, bufferOf(piece.handle), staging, 1, &region);
-            at += piece.bytes.size();
-        }
+        recordReadBackCopies(commands, pieces, staging);
         Graphics::RecordMemoryBarrier(c, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         done = settleEndFn(commands) == VK_SUCCESS;
     }
-    if (done && settleFence == VK_NULL_HANDLE) {
+    VkFence fence = VK_NULL_HANDLE;
+    if (done && !settleFreeFences.empty()) {
+        fence = settleFreeFences.back();
+        settleFreeFences.pop_back();
+        if (settleResetFencesFn(c.device, 1, &fence) != VK_SUCCESS) {
+            settleDestroyFenceFn(c.device, fence, nullptr);
+            fence = VK_NULL_HANDLE;
+        }
+    }
+    if (done && fence == VK_NULL_HANDLE) {
         const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (settleCreateFenceFn(c.device, &fenceInfo, nullptr, &settleFence) != VK_SUCCESS) {
-            settleFence = VK_NULL_HANDLE;
+        if (settleCreateFenceFn(c.device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+            fence = VK_NULL_HANDLE;
             done = false;
         }
-        settleFenceSignaled = false;
     }
-    if (done && settleFenceSignaled) {
-        if (settleResetFencesFn(c.device, 1, &settleFence) != VK_SUCCESS) {
-            settleDestroyFenceFn(c.device, settleFence, nullptr);
-            settleFence = VK_NULL_HANDLE;
-            settleFenceSignaled = false;
-            done = false;
-        } else {
-            settleFenceSignaled = false;
-        }
-    }
+    bool submitted = false;
     if (done) {
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &commands;
-        const bool submitted = [&] { std::shared_lock gate(GuestMemory::SubmitGate()); return settleQueueSubmitFn(c.settleQueue, 1, &submit, settleFence); }() == VK_SUCCESS;
-        const bool waited = submitted && settleWaitForFencesFn(c.device, 1, &settleFence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        submitted = [&] { std::shared_lock gate(GuestMemory::SubmitGate()); return settleQueueSubmitFn(c.settleQueue, 1, &submit, fence); }() == VK_SUCCESS;
+        done = submitted;
+    }
+    if (submitted) {
+        queueLock.unlock();
+        const bool waited = settleWaitForFencesFn(c.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        queueLock.lock();
         if (waited) {
-            settleFenceSignaled = true;
+            settleFreeFences.push_back(fence);
         } else {
-            settleDestroyFenceFn(c.device, settleFence, nullptr);
-            settleFence = VK_NULL_HANDLE;
-            settleFenceSignaled = false;
+            settleDestroyFenceFn(c.device, fence, nullptr);
             done = false;
         }
+    } else if (fence != VK_NULL_HANDLE) {
+        settleDestroyFenceFn(c.device, fence, nullptr);
     }
     settleFreeCmdFn(c.device, c.settlePool, 1, &commands);
     return done;
