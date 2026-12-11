@@ -1963,22 +1963,53 @@ std::atomic<std::uint64_t>& inputConsumes() {
 std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source) {
     source = InputSource::Refused;
     if (!mirrorMode()) return std::nullopt;
-    if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes))) {
-        source = InputSource::Aliased;
-        return std::nullopt;
-    }
     auto& pages = MemoryCore::Get().Pages();
-    RouteMemory::OwnedSpan span;
-    const bool served = RouteMemory::ServeOwned(context, address, bytes, &span);
     static const std::uint64_t margin = [] {
         const char* value = std::getenv("APS5_RECODE_MIRROR_INPUTS_MARGIN");
         return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
     }();
+    struct DrawInputCacheEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t removals = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t allocGen = 0;
+        VkDevice device = VK_NULL_HANDLE;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+    };
+    thread_local std::array<DrawInputCacheEntry, 4096> cache{};
     std::optional<DrawInput> input;
-    if (margin == 0u && served && span.handle != 0u && address >= span.origin) {
-        input = DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), static_cast<VkDeviceSize>(address - span.origin)};
-    } else {
-        input = mirrorInput(address, bytes);
+    std::uint64_t removals = 0;
+    std::uint64_t frame = 0;
+    std::uint64_t allocGen = 0;
+    std::size_t cacheSlot = 0;
+    bool cacheHit = false;
+    if (margin == 0u) {
+        const auto& residency = ResidencyService::Get();
+        removals = residency.Removals();
+        frame = residency.Frame();
+        allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (cache.size() - 1u);
+        const auto& entry = cache[cacheSlot];
+        if (entry.buffer != VK_NULL_HANDLE && entry.device == context.device && entry.address == address && entry.bytes == bytes && entry.removals == removals && entry.frame == frame && entry.allocGen == allocGen) {
+            input = DrawInput{entry.buffer, entry.offset};
+            cacheHit = true;
+        }
+    }
+    if (!cacheHit) {
+        if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes))) {
+            source = InputSource::Aliased;
+            return std::nullopt;
+        }
+        RouteMemory::OwnedSpan span;
+        const bool served = RouteMemory::ServeOwned(context, address, bytes, &span);
+        if (margin == 0u && served && span.handle != 0u && address >= span.origin) {
+            input = DrawInput{reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), static_cast<VkDeviceSize>(address - span.origin)};
+            cache[cacheSlot] = {address, bytes, removals, frame, allocGen, context.device, input->buffer, input->offset};
+        } else {
+            input = mirrorInput(address, bytes);
+        }
     }
     if (!input) return std::nullopt;
     if (streamServes() && pages.StreamIn(address, bytes)) {
@@ -2034,16 +2065,25 @@ bool mergesInputs() {
     return merges;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> mergeInputs(std::vector<InputRange>& ranges) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unions;
+void mergeInputsInto(std::vector<InputRange>& ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& unions) {
+    unions.clear();
     if (!mergesInputs()) {
+        unions.reserve(ranges.size());
         for (auto& range : ranges) {
             range.merged = unions.size();
             unions.emplace_back(range.begin, range.end);
         }
-        return unions;
+        return;
     }
-    std::vector<std::size_t> order(ranges.size());
+    std::array<std::size_t, 32> orderStack;
+    thread_local std::vector<std::size_t> orderHeap;
+    std::span<std::size_t> order;
+    if (ranges.size() <= orderStack.size()) {
+        order = std::span<std::size_t>(orderStack.data(), ranges.size());
+    } else {
+        orderHeap.resize(ranges.size());
+        order = std::span<std::size_t>(orderHeap.data(), ranges.size());
+    }
     std::iota(order.begin(), order.end(), std::size_t{0});
     std::ranges::sort(order, {}, [&](std::size_t index) { return ranges[index].begin; });
     for (const auto index : order) {
@@ -2052,7 +2092,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> mergeInputs(std::vector<Inp
         else unions.emplace_back(range.begin, range.end);
         range.merged = unions.size() - 1;
     }
-    return unions;
 }
 
 void countInput(Totals& totals, InputSource source) {
@@ -9013,7 +9052,8 @@ private:
                     if (lines.fetch_add(1, std::memory_order_relaxed) < 400u) std::fprintf(stderr, "[recode-draw-input] program %016llx submission %llu attribute %zu address 0x%llx extent 0x%llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.front().program.codeAddress)), static_cast<unsigned long long>(draw.operation.submission), index, static_cast<unsigned long long>(address), static_cast<unsigned long long>(Graphics::VertexBufferExtent(attribute)));
                 }
             }
-            const auto unions = mergeInputs(inputRanges);
+            auto& unions = inputUnionsScratch;
+            mergeInputsInto(inputRanges, unions);
             auto& unionInputs = unionInputsScratch;
             auto& unionSources = unionSourcesScratch;
             unionInputs.clear();
@@ -11745,6 +11785,7 @@ private:
     };
     std::array<StreamScan, 512> streamScans{};
     std::vector<InputRange> inputRangesScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> inputUnionsScratch;
     std::vector<DrawInput> unionInputsScratch;
     std::vector<InputSource> unionSourcesScratch;
     std::vector<VkImageView> viewsScratch;
