@@ -92,6 +92,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_RECORD_PLANS_BY_CONTENT` | `on` | `0` | Keys record tape plans by run structural-key content instead of run ordinal. |
 | `APS5_RECODE_STREAM_FINAL_REFUSAL` | `on` | `0` | Skips stream-memory checks while no region is promoted or a candidate. |
 | `APS5_RECODE_GPU_IMAGE_PREPARE_ONCE` | `on` | `0` | Deduplicates `DeviceTable::Prepare` / `Directory::Bind` work per batch/change. |
+| `APS5_RECODE_NO_UNCHANGED_OPEN` | `off` (feature `on`) | presence | Disables keeping repeatedly unchanged GPU-owned fault pages open (`unchangedOpen`) for diff landing instead of `PAGE_NOACCESS`. |
 
 ---
 
@@ -100,6 +101,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | Variable | Example Value | What it does |
 |---|---|---|
 | `APS5_RECODE_HEAP_PIPELINE_LIBRARY` | `1` | Opt-in independent-sets split for heap pipeline libraries (can change cold pipeline build behavior). |
+| `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
 | `APS5_TRACE_SUMMARY_EVERY` | `10` | Prints `[recode-stages]`, `[recode-frame]`, and `[recode-replay]` summaries every `N` seconds. |
 | `APS5_RECODE_DOWNGRADES` | `10` | Prints the per-program downgrade/refusal table every `N` seconds. |
 | `APS5_RECODE_REPLAY_VERIFY` | `30` | Verifies every `N`-th replayed operation against the full path (`record-replay-mismatch` / `record-emit-mismatch`). |

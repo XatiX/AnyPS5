@@ -1225,6 +1225,15 @@ bool minOneInstance() {
     return forced;
 }
 
+bool indirectCountGuardEnabled() {
+    static const bool enabled = [] {
+        if (std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr) return false;
+        const char* value = std::getenv("APS5_RECODE_INDIRECT_COUNT_GUARD");
+        return value != nullptr && *value != '\0' && *value != '0';
+    }();
+    return enabled;
+}
+
 bool argumentCensusOn() {
     static const bool on = std::getenv("APS5_RECODE_ARGUMENT_CENSUS") != nullptr;
     return on;
@@ -2670,7 +2679,7 @@ public:
         if (args.countIndirect || args.RangeBytes() == 0u || !PatchableArguments(args)) return false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
-        static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
+        const bool drawsAnyCount = !indirectCountGuardEnabled();
         if (!(rewritten || minOneInstance() || !drawsAnyCount)) return false;
         std::lock_guard lock(mutex);
         const auto serial = context.recorder->OpenBatchSerial();
@@ -2694,7 +2703,7 @@ public:
         }
         bool anyPatched = false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
-        static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
+        const bool drawsAnyCount = !indirectCountGuardEnabled();
         for (const auto& item : items) {
             if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr || item.draw->state->stages.mesh.has_value()) continue;
             const auto& args = *item.parameters->indirect;
@@ -2729,7 +2738,7 @@ public:
             totals.patchedArguments++;
             anyPatched = true;
         }
-        if (anyPatched) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        if (anyPatched) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     }
 
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
@@ -9856,14 +9865,14 @@ private:
         };
         std::optional<MeshArgumentDispatch> meshArgumentPatch;
         auto indirectClass = RecordPlans::Indirect::None;
+        bool prepatched = false;
         if (parameters.indirect) {
             using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
             const auto& args = *parameters.indirect;
             const auto bytes = static_cast<std::size_t>(args.RangeBytes());
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
             const auto* source = reinterpret_cast<const std::byte*>(args.arguments);
-            static const bool drawsAnyCount = std::getenv("APS5_RECODE_NO_INDIRECT_COUNT_GUARD") != nullptr;
-            bool prepatched = false;
+            const bool drawsAnyCount = !indirectCountGuardEnabled();
             if (!meshIndirect && indirectPrepatchEnabled()) {
                 const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
                 if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end()) {
@@ -10333,7 +10342,16 @@ private:
                 }
             }
             if (parameters.indirect && !snapshotArguments && !meshIndirect) probeDrawArguments(context, *recorder, commands, *parameters.indirect, parameters.indexed, argumentPatch ? "patched copy" : "read in place", argumentBuffer, argumentOffset, indirectCount, stages.empty() ? 0u : stages.back().program.codeAddress, argumentPatch ? argumentPatch->source : VK_NULL_HANDLE, argumentPatch ? argumentPatch->sourceOffset : 0u);
-            if (parameters.indirect || meshRestartActive) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, (meshIndirect || meshRestartActive) ? (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, (meshIndirect || meshRestartActive) ? (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+            if (parameters.indirect || meshRestartActive) {
+                if (prepatched && !meshRestartActive) {
+                } else if (snapshotArguments && !meshRestartActive) {
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+                } else if (argumentPatch.has_value() && !meshRestartActive) {
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+                } else {
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_HOST_BIT, (meshIndirect || meshRestartActive) ? (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, (meshIndirect || meshRestartActive) ? (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+                }
+            }
             pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState);
         }
 

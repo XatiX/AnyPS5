@@ -435,7 +435,9 @@ std::vector<ProtectionChange> PageTable::Unregister(std::uint64_t address, std::
     for (auto page = firstPage(address); page < endPage(address, size); ++page) {
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
-        const auto state = region->states[slotOf(page)].load(std::memory_order_acquire);
+        const auto slot = slotOf(page);
+        region->unchangedOpen[slot / 64].fetch_and(~(std::uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
+        const auto state = region->states[slot].load(std::memory_order_acquire);
         if (state == PageState::Untracked) continue;
         if (protectionOf(state) != Protection::ReadWrite) appendChange(changes, page, Protection::ReadWrite);
         unlist(page);
@@ -723,6 +725,7 @@ std::vector<ProtectionChange> PageTable::MarkGpuOwned(std::uint64_t address, std
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
         const auto slot = slotOf(page);
+        region->unchangedOpen[slot / 64].fetch_and(~(std::uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
         const auto state = region->states[slot].load(std::memory_order_acquire);
         if (state == PageState::Untracked || state == PageState::GpuOwned || state == PageState::Reserved) continue;
         unlist(page);
@@ -732,6 +735,29 @@ std::vector<ProtectionChange> PageTable::MarkGpuOwned(std::uint64_t address, std
         appendChange(changes, page, Protection::NoAccess);
     }
     return changes;
+}
+
+void PageTable::MarkUnchangedOpen(std::uint64_t page) {
+    std::lock_guard lock(mutex);
+    const auto p = firstPage(page);
+    auto* region = regionOf(p, false);
+    if (region == nullptr) return;
+    const auto slot = slotOf(p);
+    region->unchangedOpen[slot / 64].fetch_or(std::uint64_t{1} << (slot % 64), std::memory_order_acq_rel);
+}
+
+bool PageTable::ClearUnchangedOpen(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return false;
+    std::lock_guard lock(mutex);
+    bool cleared = false;
+    for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+        auto* region = regionOf(page, false);
+        if (region == nullptr) continue;
+        const auto slot = slotOf(page);
+        const auto bit = std::uint64_t{1} << (slot % 64);
+        if ((region->unchangedOpen[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0) cleared = true;
+    }
+    return cleared;
 }
 
 GpuTake PageTable::TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty) {
@@ -776,7 +802,7 @@ GpuTake PageTable::TakeForGpu(std::uint64_t address, std::uint64_t size, bool ta
                 return;
             }
             const bool followed = state == PageState::CpuClean || state == PageState::CpuDirty;
-            if (!followed || region->busyUntil[idx] != 0 || (!takeDirty && state == PageState::CpuDirty)) {
+            if (!followed || region->busyUntil[idx] != 0 || unchangedOpenPage(*region, idx) || (!takeDirty && state == PageState::CpuDirty)) {
                 append(take.open, atBytes, atBytes + PageBytes);
                 return;
             }

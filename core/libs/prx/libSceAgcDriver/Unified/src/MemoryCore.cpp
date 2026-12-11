@@ -1103,6 +1103,9 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.ownedUnviewedBytes = ownedUnviewedBytes.load(std::memory_order_relaxed);
     counts.diffChainedBytes = diffChainedBytes.load(std::memory_order_relaxed);
     counts.diffForeignBytes = diffForeignBytes.load(std::memory_order_relaxed);
+    counts.unchangedFaults = unchangedFaults.load(std::memory_order_relaxed);
+    counts.unchangedOpenPromotions = unchangedOpenPromotions.load(std::memory_order_relaxed);
+    counts.unchangedOpenRevocations = unchangedOpenRevocations.load(std::memory_order_relaxed);
     return counts;
 }
 

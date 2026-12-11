@@ -76,6 +76,9 @@ struct MemoryCoreCounts {
     std::uint64_t aheadLandedPages = 0;
     std::uint64_t aheadReowned = 0;
     std::uint64_t quietRetakes = 0;
+    std::uint64_t unchangedFaults = 0;
+    std::uint64_t unchangedOpenPromotions = 0;
+    std::uint64_t unchangedOpenRevocations = 0;
 };
 
 struct GpuWriteMark {
@@ -347,6 +350,7 @@ private:
     std::uint64_t landedDiffBytes = 0;
     std::vector<Hot> hot;
     std::atomic<std::size_t> hotCount{0};
+    std::unordered_map<std::uint64_t, std::uint32_t> unchangedFaultStreak;
     struct WriteBack {
         std::uint32_t slot = 0;
         std::uint32_t life = 0;
@@ -417,6 +421,9 @@ private:
     std::atomic<std::uint64_t> aheadLandedPages{0};
     std::atomic<std::uint64_t> aheadReowned{0};
     std::atomic<std::uint64_t> quietRetakes{0};
+    std::atomic<std::uint64_t> unchangedFaults{0};
+    std::atomic<std::uint64_t> unchangedOpenPromotions{0};
+    std::atomic<std::uint64_t> unchangedOpenRevocations{0};
     std::atomic<std::uint64_t> watchFrame{1};
 };
 

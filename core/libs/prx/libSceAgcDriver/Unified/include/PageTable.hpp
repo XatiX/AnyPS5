@@ -121,6 +121,8 @@ public:
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
     void AdvanceFrame();
     std::vector<ProtectionChange> MarkGpuOwned(std::uint64_t address, std::uint64_t size);
+    void MarkUnchangedOpen(std::uint64_t page);
+    bool ClearUnchangedOpen(std::uint64_t address, std::uint64_t size);
     GpuTake TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty = true);
     std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size, std::vector<std::uint64_t>* settledDirty = nullptr);
     std::vector<DirtyRange> GpuOwnedIn(std::uint64_t address, std::uint64_t size) const;
@@ -212,6 +214,7 @@ private:
         std::array<std::uint32_t, RegionPages> lastConsume{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> listed{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> watched{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> unchangedOpen{};
         std::array<std::uint64_t, RegionPages> watchedLastWrite{};
         std::array<std::uint64_t, RegionPages / 64> unreported{};
         std::array<std::uint64_t, RegionPages / 64> written{};
@@ -254,6 +257,7 @@ private:
     std::uint8_t noteWritten(Region& region, std::size_t slot, std::uint32_t epoch);
     static void forget(Region& region, std::size_t slot);
     static bool streamPage(const Region& region, std::size_t slot) { return ((region.stream.load(std::memory_order_acquire) >> (slot / StreamPages)) & 1u) != 0u; }
+    static bool unchangedOpenPage(const Region& region, std::size_t slot) { return ((region.unchangedOpen[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1u) != 0u; }
     void noteStreamWrite(Region& region, std::uint64_t page);
     void blockStream(std::uint64_t address, std::uint64_t bytes, StreamReason reason);
     void demoteHalf(Region& region, std::uint64_t base, std::size_t half, StreamReason reason);

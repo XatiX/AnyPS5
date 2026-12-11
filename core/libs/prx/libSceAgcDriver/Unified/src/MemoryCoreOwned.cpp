@@ -422,7 +422,10 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
     written.Take(address, bytes, serial);
     diffLandedBytes.fetch_add(changed, std::memory_order_relaxed);
     diffUnchangedBytes.fetch_add(bytes - changed, std::memory_order_relaxed);
-    if (changed != 0) Events::Shared().NoteCpu(address, bytes, "landed diffs");
+    if (changed != 0) {
+        Events::Shared().NoteCpu(address, bytes, "landed diffs");
+        if (pages.ClearUnchangedOpen(address, bytes)) unchangedOpenRevocations.fetch_add(1, std::memory_order_relaxed);
+    }
     const bool stale = std::memcmp(view, after.data(), bytes) != 0;
     const auto uploads = stale ? withoutUnlandedWrites({DirtyRange{address, bytes}}) : std::vector<DirtyRange>{};
     lock.unlock();
@@ -734,7 +737,23 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
             auto* view = current->View(at, PageBytes);
             if (view == nullptr) continue;
             Downgrades::WatchTouch("a GPU-owned page landing on a fault", at, PageBytes);
-            std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
+            static const bool unchangedOpenOn = std::getenv("APS5_RECODE_NO_UNCHANGED_OPEN") == nullptr;
+            const bool unchanged = std::memcmp(view, mirror.data() + index * PageBytes, PageBytes) == 0;
+            if (!unchanged) {
+                std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
+                unchangedFaultStreak.erase(at);
+            } else {
+                unchangedFaults.fetch_add(1, std::memory_order_relaxed);
+                if (at == page && !write && unchangedOpenOn) {
+                    auto& streak = unchangedFaultStreak[at];
+                    ++streak;
+                    if (streak >= 2u) {
+                        pages.MarkUnchangedOpen(at);
+                        unchangedFaultStreak.erase(at);
+                        unchangedOpenPromotions.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
             written.Take(at, PageBytes, completed);
             const auto reclaimed = pages.Reclaim(at, PageBytes, at == page && write);
             changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
