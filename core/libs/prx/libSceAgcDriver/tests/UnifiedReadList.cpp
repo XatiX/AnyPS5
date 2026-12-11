@@ -195,6 +195,9 @@ ShaderRecompiler::ResourceSnapshot SnapshotOf(const ChaseLayout& layout) {
     snapshot.buffers.resize(1);
     snapshot.buffers[0].dwordCount = 4;
     for (std::uint32_t dword = 0; dword < 4u; ++dword) snapshot.buffers[0].dwords[dword] = layout.third.words[4u + dword];
+    snapshot.images.resize(1);
+    snapshot.images[0].dwordCount = 8;
+    for (std::uint32_t dword = 0; dword < 8u; ++dword) snapshot.images[0].dwords[dword] = layout.third.words[16u + dword];
     snapshot.flattenedSrt = {layout.userData[4], layout.third.words[32]};
     return snapshot;
 }
@@ -847,6 +850,32 @@ void benchmark() {
     Expect(nanoseconds < 20000.0, "benchmark: a stage's read list runs in under 20 us");
 }
 
+void testImageMoveCloning() {
+    auto layout = std::make_unique<ChaseLayout>();
+    FillChase(*layout);
+    const std::array<ShaderRecompiler::MemoryRegion, 3> memory{Region(layout->first), Region(layout->second), Region(layout->third)};
+    const auto list = Learn(ChaseGraph(), layout->userData, memory, "imageMove");
+    if (list == nullptr) return;
+    layout->third.words[16] = 0x9000u;
+    layout->third.words[17] = 0x2001u;
+    RunState state;
+    GuestPageCache cache;
+    ExpectOutcome(RunGuest(*list, layout->userData, state), Outcome::ImageMoved, "imageMove: disallowed by default");
+    ExpectOutcome(Run(*list, layout->userData, GuestReader(&cache), state, true), Outcome::Hit, "imageMove: allowed with allowImageMove");
+    Expect(state.imageMoved, "imageMove: sets imageMoved flag");
+    ShaderRecompiler::ResourceSnapshot snapshot = SnapshotOf(*layout);
+    Apply(*list, state, snapshot);
+    Expect(snapshot.images[0].dwords[0] == 0x9000u && snapshot.images[0].dwords[1] == 0x2001u, "imageMove: Apply updates T# base address");
+    const auto cloned = CloneWithState(*list, state, list->capture, list->words);
+    Expect(cloned != nullptr && cloned->signature != list->signature, "imageMove: CloneWithState produces a new signature");
+    ExpectOutcome(RunGuest(*cloned, layout->userData, state), Outcome::Hit, "imageMove: cloned list hits with allowImageMove=false");
+    Expect(!state.changed && !state.imageMoved, "imageMove: cloned list hits with changed=false at moved address");
+    cloned->registeredImages = true;
+    layout->third.words[16] = 0xa000u;
+    cache = {};
+    ExpectOutcome(Run(*cloned, layout->userData, GuestReader(&cache), state, true), Outcome::ImageMoved, "imageMove: registeredImages still returns ImageMoved");
+}
+
 }
 
 int main() {
@@ -861,6 +890,7 @@ int main() {
     testGuardNotEvaluable();
     testAllBranchesGuards();
     testGuardedEquivalenceWithCapture();
+    testImageMoveCloning();
     benchmark();
     benchmarkGuarded();
     if (failures != 0) {

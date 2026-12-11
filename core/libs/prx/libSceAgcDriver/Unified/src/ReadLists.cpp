@@ -162,7 +162,7 @@ private:
             case Role::Guard: use.key = true; break;
             case Role::Flat: break;
         }
-        if (output.role != Role::Image && output.role != Role::Sampler && output.role != Role::Guard) patches.push_back({output.role, output.index, output.dword, leaf, position});
+        if (output.role != Role::Sampler && output.role != Role::Guard && (output.role != Role::Image || output.dword <= 1u)) patches.push_back({output.role, output.index, output.dword, leaf, position});
     }
 
     void generic(std::uint32_t index, std::uint32_t depth) {
@@ -272,7 +272,7 @@ private:
         }
         if (refusal != nullptr) return;
         if (reads.size() >= MaxReads) {
-            refuse("more than 256 reads");
+            refuse("more than 512 reads");
             return;
         }
         leafOfNode[index] = static_cast<std::uint16_t>(graph.userWords + reads.size());
@@ -285,6 +285,18 @@ std::uint64_t mixHash(std::uint64_t hash, std::uint64_t value) {
     hash ^= value;
     hash *= 0x100000001b3ull;
     return hash;
+}
+
+std::uint64_t computeSignature(const Shape& shape, const std::vector<std::uint32_t>& learned) {
+    std::uint64_t signature = mixHash(0xcbf29ce484222325ull, reinterpret_cast<std::uintptr_t>(&shape));
+    for (std::size_t leaf = 0; leaf < learned.size(); ++leaf) {
+        const auto kind = shape.kinds[leaf];
+        if (kind == LeafKind::Pass) continue;
+        const auto mask = shape.keyMasks[leaf];
+        signature = mixHash(signature, (static_cast<std::uint64_t>(leaf) << 40u) | (static_cast<std::uint64_t>(kind) << 33u) | ((learned[leaf] & ~mask) == 0u ? (std::uint64_t{1} << 32u) : 0u) | (learned[leaf] & mask));
+        if (kind == LeafKind::Image) signature = mixHash(signature, learned[leaf]);
+    }
+    return signature;
 }
 
 float float32(std::uint64_t bits) {
@@ -508,7 +520,7 @@ bool signedAddress(std::uint64_t base, std::int64_t offset, std::uint64_t& resul
 
 template <typename Snapshot>
 auto* outputValue(Snapshot& snapshot, const Patch& patch) {
-    auto* values = patch.role == Role::Buffer ? &snapshot.buffers : (patch.role == Role::KnownBuffer || patch.role == Role::KnownPointer) ? &snapshot.knownBuffers : nullptr;
+    auto* values = patch.role == Role::Buffer ? &snapshot.buffers : (patch.role == Role::KnownBuffer || patch.role == Role::KnownPointer) ? &snapshot.knownBuffers : patch.role == Role::Image ? &snapshot.images : nullptr;
     using Value = std::remove_reference_t<decltype((*values)[0])>;
     if (values == nullptr || patch.index >= values->size() || patch.dword >= (*values)[patch.index].dwords.size()) return static_cast<Value*>(nullptr);
     return &(*values)[patch.index];
@@ -1037,19 +1049,11 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
             }
         }
     }
-    std::uint64_t signature = mixHash(0xcbf29ce484222325ull, reinterpret_cast<std::uintptr_t>(shape.get()));
-    for (std::size_t leaf = 0; leaf < list->learned.size(); ++leaf) {
-        const auto kind = shape->kinds[leaf];
-        if (kind == LeafKind::Pass) continue;
-        const auto mask = shape->keyMasks[leaf];
-        signature = mixHash(signature, (static_cast<std::uint64_t>(leaf) << 40u) | (static_cast<std::uint64_t>(kind) << 33u) | ((list->learned[leaf] & ~mask) == 0u ? (std::uint64_t{1} << 32u) : 0u) | (list->learned[leaf] & mask));
-        if (kind == LeafKind::Image) signature = mixHash(signature, list->learned[leaf]);
-    }
-    list->signature = signature;
+    list->signature = computeSignature(*shape, list->learned);
     return list;
 }
 
-Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state) {
+Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state, bool allowImageMove) {
     const auto& shape = *list.shape;
     const auto users = list.userWords;
     if (userData.size() < users) return Outcome::ShortUserData;
@@ -1059,6 +1063,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     const auto* masks = shape.keyMasks.data();
     bool changed = false;
     state.guardChanged = false;
+    state.imageMoved = false;
     const auto miss = [&](std::uint16_t leaf, Outcome outcome) {
         if (outcome == Outcome::KeyChanged && leaf < shape.guardLeaves.size()) state.guardChanged = shape.guardLeaves[leaf] != 0u;
         return outcome;
@@ -1074,7 +1079,11 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         if (kind == LeafKind::Pass) return Outcome::Hit;
         const auto mask = masks[leaf];
         if (((value ^ before) & mask) != 0u) return Outcome::KeyChanged;
-        if (kind == LeafKind::Image) return Outcome::ImageMoved;
+        if (kind == LeafKind::Image) {
+            if (!allowImageMove || list.registeredImages) return Outcome::ImageMoved;
+            state.imageMoved = true;
+            return Outcome::Hit;
+        }
         if (((value & ~mask) == 0u) != ((before & ~mask) == 0u)) return Outcome::KeyChanged;
         return Outcome::Hit;
     };
@@ -1118,6 +1127,18 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     }
     state.changed = changed;
     return Outcome::Hit;
+}
+
+std::shared_ptr<ReadList> CloneWithState(const ReadList& list, const RunState& state, std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture, const ShaderRecompiler::TemplateWords& words) {
+    auto copy = std::make_shared<ReadList>(list);
+    std::copy_n(state.values.begin(), copy->learned.size(), copy->learned.begin());
+    for (std::size_t index = 0; index < copy->reads.size(); ++index) {
+        if (copy->reads[index].mode < ReadMode::BufferOutside) copy->reads[index].learnedAddress = state.addresses[index];
+    }
+    copy->capture = std::move(capture);
+    copy->words = words;
+    if (copy->shape != nullptr) copy->signature = computeSignature(*copy->shape, copy->learned);
+    return copy;
 }
 
 void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::ResourceSnapshot& snapshot) {
@@ -1375,15 +1396,22 @@ std::uint64_t StageKey::Hash() const {
 
 Found Lookup(const StageKey& key) {
     Found found;
+    std::array<std::pair<std::uint64_t, std::shared_ptr<const ReadList>>, Ways> matched;
     auto& held = table();
     const auto hash = key.Hash();
     const auto set = static_cast<std::size_t>(hash % Table::Sets);
     std::lock_guard lock(held.stripes[set % Table::Stripes]);
     for (auto& entry : held.sets[set]) {
         if (entry.list == nullptr || !(entry.key == key)) continue;
+        matched[found.count++] = {entry.used, entry.list};
         entry.used = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
-        found.lists[found.count++] = entry.list;
     }
+    if (found.count > 1u) {
+        std::sort(matched.begin(), matched.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
+            return left.first > right.first;
+        });
+    }
+    for (std::size_t index = 0; index < found.count; ++index) found.lists[index] = std::move(matched[index].second);
     return found;
 }
 

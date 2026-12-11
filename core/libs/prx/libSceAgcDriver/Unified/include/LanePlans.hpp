@@ -71,8 +71,8 @@ enum class Count : std::uint8_t {
     Count,
 };
 
-inline constexpr std::size_t Ways = 4;
-inline constexpr std::uint64_t IdleFrames = 8;
+inline constexpr std::size_t Ways = 16;
+inline constexpr std::uint64_t IdleFrames = 60;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
 inline constexpr std::size_t PlanCap = 32768;

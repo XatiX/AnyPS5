@@ -1030,7 +1030,7 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
             cause = ReadLists::Count::Allocations;
         } else if (list->shape != nullptr) {
             cache = {};
-            const auto outcome = ReadLists::Run(*list, userData, reader, hit.state);
+            const auto outcome = ReadLists::Run(*list, userData, reader, hit.state, true);
             if (outcome == ReadLists::Outcome::Hit) {
                 hit.list = list;
                 if (hit.state.changed) ReadLists::Note(ReadLists::Count::PatchedHits);
@@ -1254,7 +1254,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             readKey = readListKey(memoKey);
             if (runReadLists(readKey, request.context.userData, readHit) && readMode == ReadLists::Mode::On) {
                 takeReadListHit(readHit, stage, out.decodeReads);
-                stage.readList = std::move(readHit.list);
+                stage.readList = readHit.state.imageMoved ? ReadLists::CloneWithState(*readHit.list, readHit.state, stage.capture, stage.words) : std::move(readHit.list);
                 outcomeTimer.outcome = 0;
                 lap(PhasePrepare);
                 lap(PhaseCapture);

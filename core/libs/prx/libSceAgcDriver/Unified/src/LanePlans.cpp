@@ -335,7 +335,12 @@ Found Lookup(std::uint64_t key, std::uint64_t frame) {
     auto& entry = at->second;
     if (entry.poisonedUntil > frame) {
         found.poisoned = true;
-        return found;
+        if (found.count > 1u) {
+        std::sort(found.plans.begin(), found.plans.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
+            return left->used.load(std::memory_order_relaxed) > right->used.load(std::memory_order_relaxed);
+        });
+    }
+    return found;
     }
     for (auto& plan : entry.plans) {
         if (plan == nullptr) continue;
@@ -344,6 +349,11 @@ Found Lookup(std::uint64_t key, std::uint64_t frame) {
             continue;
         }
         found.plans[found.count++] = plan;
+    }
+    if (found.count > 1u) {
+        std::sort(found.plans.begin(), found.plans.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
+            return left->used.load(std::memory_order_relaxed) > right->used.load(std::memory_order_relaxed);
+        });
     }
     return found;
 }

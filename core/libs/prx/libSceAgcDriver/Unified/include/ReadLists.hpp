@@ -122,7 +122,7 @@ enum class LeafKind : std::uint8_t { Pass, Key, Address, Image };
 
 inline constexpr std::uint16_t NoLeaf = 0xffffu;
 inline constexpr std::size_t MaxUserWords = 64;
-inline constexpr std::size_t MaxReads = 256;
+inline constexpr std::size_t MaxReads = 512;
 inline constexpr std::size_t MaxLeaves = MaxUserWords + MaxReads;
 
 struct ShapeRead {
@@ -208,9 +208,11 @@ struct RunState {
     std::array<std::uint64_t, MaxReads> addresses{};
     bool changed = false;
     bool guardChanged = false;
+    bool imageMoved = false;
 };
 
-[[nodiscard]] Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state);
+[[nodiscard]] Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const Reader& reader, RunState& state, bool allowImageMove = false);
+[[nodiscard]] std::shared_ptr<ReadList> CloneWithState(const ReadList& list, const RunState& state, std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture, const ShaderRecompiler::TemplateWords& words);
 void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::ResourceSnapshot& snapshot);
 void AppendReads(const ReadList& list, const RunState& state, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads);
 
@@ -230,7 +232,7 @@ struct StageKey {
     [[nodiscard]] std::uint64_t Hash() const;
 };
 
-inline constexpr std::size_t Ways = 4;
+inline constexpr std::size_t Ways = 16;
 
 struct Found {
     std::array<std::shared_ptr<const ReadList>, Ways> lists;
