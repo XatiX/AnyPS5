@@ -1029,6 +1029,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1782-on-sample` (`attempt 1/3`): **p50 52.8 ms** / **p90 57.4 ms** (`187/159/188` presents/10 s, GPU `61.2%`, `resolve 61.78 ms`, `record 38.36 ms`, `host copy 10.32 ms`, private `17,054 MiB`, VRAM `8,542 MiB`).
 - Next: Cycle 36 (`r1783`: deep dive into `RenderThread` 91–94% core bottleneck & GPU `~31 ms` active time).
 
+### Cycle 36 (Narrow compute-to-compute barriers, fast `MirrorHost::WaitFor`, & `ChangeLog` serial gate)
+
+**C36a.** Narrow compute-to-compute barriers (`VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT -> COMPUTE_SHADER_BIT`) when `runWasOpen` (`DrawRecorder.cpp`), spin-yield 64x before `100 us` sleep in `MirrorHost::WaitFor` (`MirrorHost.cpp`), and add `stamp >= serial` fast path in `ChangeLog::ChangedSince` (`Events.cpp`).
+
+**Cycle 36 outcome** (`6d37ad7ff3`, retimed 11 Dec at `r1783`, 3/3 beach runs passed, 0 crashes / 0 fatal errors).
+- `rt-r1783-on-a`: **p50 51.9 ms** / **p90 56.4 ms** (`147/174/123`, GPU `61.4%`, `record 35.95 ms`, `host copy 9.05 ms`, private `16,810 MiB`, VRAM `8,527 MiB`).
+- `rt-r1783-on-b`: **p50 53.6 ms** / **p90 57.8 ms** (`188/149/179`, GPU `61.2%`, `record 38.55 ms`, `host copy 9.37 ms`, private `17,450 MiB`, VRAM `8,542 MiB`).
+- `rt-r1783-on-sample`: **p50 52.9 ms** / **p90 58.6 ms** (`160/189/186`, GPU `60.8%`, `record 38.36 ms`, `host copy 9.25 ms`, private `17,492 MiB`, VRAM `9,064 MiB`).
+- **Critical diagnosis:** Frame time is plateaued at `50–53 ms` because `RenderThread` (`92–94%` of a core) spends **`39.8%` self-time in `libkernel.prx` (`Time.cpp`)** and `~26%` in `FirstLight007.exe+0x15b7ff7` while GPU active time is `~31 ms`. Next: Cycle 37 (`r1784`: inspect `libkernel.prx!Time.cpp` + GPU `31 ms` bottleneck).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
