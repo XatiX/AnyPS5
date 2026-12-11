@@ -804,6 +804,18 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C14c.** Share a single `Images::KeyOf` decode between `overwrittenShapeKept` and `ownedSampledSlot` on table rebind misses (`DrawRecorder.cpp`).
 
+**Cycle 14 outcome** (`aac198813c`, retimed 11 Dec at `r1761`, 3/3 passed, 0 crashes, 0 device losses).
+- `rt-r1761`: `on-a` p50 **58.6 ms** / p90 **68.8 ms** (`168/170/172`, GPU `64.6%`, `record 41.76 ms`, `host copy 49.35 ms`), `on-b` p50 **58.5 ms** / p90 **70.9 ms** (`166/168/171`, GPU `63.8%`, `record 40.02 ms`, `host copy 49.96 ms`), `on-sample` p50 **61.1 ms** / p90 **71.6 ms** (`164/158/163`, GPU `63.9%`, `record 42.71 ms`, `host copy 50.75 ms`, write faults `398.2/frame`).
+- `known(sets)` cut `295.5–302.9 -> 274.7–282.0 ms`, `storage` `479.2–482.8 -> 439.8–466.7 ms`, `owned record` `none or handed over` `301 -> 266 ms`.
+
+### Cycle 15 (concurrent settle-queue fence waits, batched read-back copies, deeper async read-back ring)
+
+**C15a.** Unlock `*c.settleQueueMutex` across `vkWaitForFences` in `ResidencyService::PollReadBack` and `ResidencyService::readOnSettleQueue`, using a pooled `settleFreeFences` list for synchronous read-backs so parked fault handlers and `rc host copy` do not serialize on `settleQueueMutex` (`ResidencyService.hpp`, `ResidencyService.cpp`).
+
+**C15b.** Batch consecutive same-handle `vkCmdCopyBuffer` regions in `SubmitReadBack` and `readOnSettleQueue` (`ResidencyService.cpp`).
+
+**C15c.** Double `MaxAsyncReadBacks` (`8 -> 16`) and `hostCopyLoop` in-flight cap (`6 -> 12`) (`ResidencyService.hpp`, `DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
