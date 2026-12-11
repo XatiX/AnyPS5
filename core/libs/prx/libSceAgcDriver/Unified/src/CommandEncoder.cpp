@@ -43,7 +43,11 @@ bool syncMode() {
 }
 
 bool deferSubmits() {
-    static const bool on = enabledMode() && !syncMode() && !batchMode() && std::getenv("APS5_RECODE_ENCODER_SUBMIT") != nullptr;
+    static const bool on = [] {
+        if (!enabledMode() || syncMode() || batchMode()) return false;
+        const char* const value = std::getenv("APS5_RECODE_ENCODER_SUBMIT");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
     return on;
 }
 
