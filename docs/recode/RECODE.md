@@ -887,6 +887,17 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C22b.** Flatten `DepthRecords` HTILE bounds into `htileSpans` with `[minHtile, maxHtile)` early-out and add a 512-entry O(1) `earlyGpuHtileQuick` deduplication cache in `recordEarlyGpuHtileWrite` (`DepthRecords.hpp`/`.cpp`).
 
+**Cycle 22 outcome** (`23cee60b6f`, retimed 11 Dec at `r1769`, warm 3/3 passed cleanly, 0 crashes, 0 device losses).
+- `rt-r1769-on-a`: p50 **56.8 ms** / p90 **72.3 ms** (`176/175/176`, GPU `63.4%`, `resolve 50.35 ms`, `record 39.24 ms`, `host copy 49.29 ms`, private `16,979 MiB`, VRAM `8,634 MiB`).
+- `rt-r1769-on-b`: p50 **57.5 ms** / p90 **75.4 ms** (`176/178/178`, GPU `63.6%`, `resolve 52.63 ms`, `record 37.93 ms`, `host copy 49.51 ms`, private `16,990 MiB`, VRAM `8,523 MiB`).
+- `rt-r1769-on-sample`: p50 **56.7 ms** / p90 **72.5 ms** (`178/175/177`, GPU `63.0%`, `resolve 52.73 ms`, `record 39.07 ms`, `host copy 50.00 ms`, `fault handler 22.67 ms` on `368.4` write faults, private `16,336 MiB`, VRAM `8,420 MiB`); `write-backs for readers` dropped `194.0–195.7 -> 169.3 ms`.
+
+### Cycle 23 (POD keys for `shapeHandOvers` & `writeBacksByAsk`)
+
+**C23a.** Replace `std::string` keys + `snprintf` in `totals.shapeHandOvers` with POD `ShapeHandOverKey` structs in `handOverForWriters` and `ownedRecord`, formatting only the top 8 entries at report time (`DrawRecorder.cpp`).
+
+**C23b.** Replace `std::string` keys + `snprintf` in `totals.writeBacksByAsk` with POD `WriteBackAskKey` structs in `handOverShape`, formatting only the top 40 entries in `writeBacksByAskText()` (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
