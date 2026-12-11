@@ -989,6 +989,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1778-on-sample` (`attempt 2/3`): **p50 52.9 ms** / **p90 58.1 ms** (`175/187/187` presents/10 s, GPU `59.5%`, `resolve 56.63 ms`, `record 36.98 ms`, `host copy 9.79 ms`, private `16,441 MiB`, VRAM `8,642 MiB`).
 - **What moved (`rt-r1778-on-b` vs `rt-r1777-on-b`):** `rc record` dropped **`39.55 -> 35.41–35.82 ms/frame` (-9.4% to -10.5%)**, `consumeIn` **`547.7 -> 230.2 ms` (-58%)**, `dispatch.decode and uploads` **`231.2 -> 109.4 ms` (-53%)**, `draw.uploads and stores` **`472.7 -> 320.4 ms` (-32%)**, `push and draw inputs` **`257.4 -> 163.7 ms` (-36%)**, `consumes for CPU-written mirror inputs` **`804,643 -> 661,666` (-17.8%)**, `derived on emitted known buffers` **`119,013 -> 59,907` (-50%)**, and `known.serve` **`809.8 -> 743.6 ms`**. Next: Cycle 32 (`r1779`: remaining `rc record` run-level replay for `dispatch.pre` / `deferred` / `storage` / `targets` & async pipeline / GPU work).
 
+### Cycle 32 (`drawInput` pre-scan fast path, lazy `guardStream`, `notedWriteCache` 8192, & `dispatchPreSplit`)
+
+**C32a.** Add pre-scan submission/epoch fast path in `drawInput` (`bytes > InputCopyLimitBytes`), make `guardStream` lazy on non-overlapping uses, widen `notedWriteCache` (`2048 -> 8192`), and add `dpre(guard, tape, wb, ho)` sub-timers to `[recode-sub-split]` (`DrawRecorder.cpp`).
+
+**Cycle 32 outcome** (`2da216a091`, retimed 11 Dec at `r1779`, 3/3 beach runs passed on attempt 1/3, 0 crashes / 0 fatal errors).
+- `rt-r1779-on-a` (`cold=1`, `attempt 1/3`): **p50 51.1 ms** / **p90 56.2 ms** (`170/188/192` presents/10 s, GPU `61.2%`, `resolve 56.81 ms`, `record 36.54 ms`, `host copy 8.30 ms`, private `16,881 MiB`, VRAM `8,646 MiB`).
+- `rt-r1779-on-b` (`attempt 1/3`): **p50 50.4 ms** (**new all-time best p50!**) / **p90 56.5 ms** (`176/181/190` presents/10 s, GPU `59.0%`, `resolve 58.91 ms`, `record 36.60 ms`, `host copy 8.12 ms`, private `16,673 MiB`, VRAM `8,737 MiB`).
+- `rt-r1779-on-sample` (`attempt 1/3`): **p50 53.2 ms** / **p90 58.8 ms** (`162/185/186` presents/10 s, GPU `58.8%`, `resolve 55.76 ms`, `record 37.41 ms`, `host copy 9.03 ms`, private `16,635 MiB`, VRAM `8,635 MiB`).
+- **What moved:** `on-a` improved `53.0 -> 51.1 ms` (`p90 57.9 -> 56.2 ms`), `on-b` hit **all-time best `50.4 ms` p50**, and `dpre` revealed the exact `dispatch.pre` (`842.2 ms`) split: `guard 2.6 ms`, **`tape 301.9 ms`**, **`wb 270.1 ms`**, **`ho 235.6 ms`**. Next: Cycle 33 (`r1780`: cut `dispatch.pre` `tape`/`wb`/`ho` + `storage`/`deferred`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
