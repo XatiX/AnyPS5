@@ -147,6 +147,38 @@ bool testNonTemporalCopy() {
     return true;
 }
 
+bool testSimdScans() {
+    constexpr std::size_t size = 259;
+    std::vector<std::uint8_t> bytes(size + 32u, 0x3cu);
+    for (const bool avx2 : {false, true}) {
+        if (avx2 && !Current().hardware.isa.avx2) continue;
+        if (!expect(AllBytesEqualWith(bytes.data(), size, 0x3cu, avx2), "AllBytesEqual match")) return false;
+        if (!expect(AllBytesEqualWith(bytes.data() + 7, size - 7u, 0x3cu, avx2), "AllBytesEqual unaligned match")) return false;
+        bytes[0] = 0x11u;
+        if (!expect(!AllBytesEqualWith(bytes.data(), size, 0x3cu, avx2), "AllBytesEqual first byte mismatch")) return false;
+        bytes[0] = 0x3cu;
+        bytes[130] = 0x22u;
+        if (!expect(!AllBytesEqualWith(bytes.data(), size, 0x3cu, avx2), "AllBytesEqual middle mismatch")) return false;
+        bytes[130] = 0x3cu;
+        bytes[size - 1u] = 0x44u;
+        if (!expect(!AllBytesEqualWith(bytes.data(), size, 0x3cu, avx2), "AllBytesEqual last byte mismatch")) return false;
+        bytes[size - 1u] = 0x3cu;
+    }
+
+    std::vector<std::uint64_t> words(19, 0ull);
+    for (const bool avx2 : {false, true}) {
+        if (avx2 && !Current().hardware.isa.avx2) continue;
+        if (!expect(!AnyBitSet64With(words.data(), words.size(), avx2), "AnyBitSet64 all zero")) return false;
+        words[11] = 1ull << 42u;
+        if (!expect(AnyBitSet64With(words.data(), words.size(), avx2), "AnyBitSet64 middle bit")) return false;
+        words[11] = 0ull;
+        words[18] = 1ull;
+        if (!expect(AnyBitSet64With(words.data(), words.size(), avx2), "AnyBitSet64 tail bit")) return false;
+        words[18] = 0ull;
+    }
+    return true;
+}
+
 }
 
 int main() {
@@ -156,5 +188,6 @@ int main() {
     if (!testIntelHybrid()) return 1;
     if (!testDisabledFlag()) return 1;
     if (!testNonTemporalCopy()) return 1;
+    if (!testSimdScans()) return 1;
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -65,15 +66,15 @@ PageTable::Region* PageTable::tracked(std::uint64_t page) const {
 
 PageTable::Region* PageTable::regionOf(std::uint64_t page, bool create) {
     const auto index = page / RegionPages;
-    const bool far = index >= LeafCount * LeafRegions;
-    if (far) {
+    const bool farRegion = index >= LeafCount * LeafRegions;
+    if (farRegion) {
         if (const auto found = farRegions.find(index); found != farRegions.end()) return found->second;
     } else if (auto* found = tracked(page)) {
         return found;
     }
     if (!create) return nullptr;
     auto* region = regions.emplace_back(index, std::make_unique<Region>()).second.get();
-    if (far) {
+    if (farRegion) {
         farRegions.emplace(index, region);
         return region;
     }
@@ -793,18 +794,25 @@ GpuTake PageTable::TakeForGpu(std::uint64_t address, std::uint64_t size, bool ta
             if (!quietWord) {
                 for (auto idx = at; idx < wordEnd; ++idx) takeOne(idx, true);
             } else {
-                auto idx = at;
-                for (; idx < wordEnd && idx % 8u != 0u; ++idx) takeOne(idx, false);
-                for (; idx + 8u <= wordEnd; idx += 8u) {
-                    std::uint64_t wide = 0;
-                    std::memcpy(&wide, &region->states[idx], sizeof(wide));
-                    if (wide == allOwned) append(take.owned, (base + idx) * PageBytes, (base + idx + 8u) * PageBytes);
-                    else if (wide == allUntracked) append(take.open, (base + idx) * PageBytes, (base + idx + 8u) * PageBytes);
-                    else {
-                        for (std::size_t j = 0; j < 8u; ++j) takeOne(idx + j, false);
+                const auto count = wordEnd - at;
+                if (count >= 32u && CpuCacheProfile::AllBytesEqual(&region->states[at], count, static_cast<std::uint8_t>(PageState::GpuOwned))) {
+                    append(take.owned, (base + at) * PageBytes, (base + wordEnd) * PageBytes);
+                } else if (count >= 32u && CpuCacheProfile::AllBytesEqual(&region->states[at], count, static_cast<std::uint8_t>(PageState::Untracked))) {
+                    append(take.open, (base + at) * PageBytes, (base + wordEnd) * PageBytes);
+                } else {
+                    auto idx = at;
+                    for (; idx < wordEnd && idx % 8u != 0u; ++idx) takeOne(idx, false);
+                    for (; idx + 8u <= wordEnd; idx += 8u) {
+                        std::uint64_t wide = 0;
+                        std::memcpy(&wide, &region->states[idx], sizeof(wide));
+                        if (wide == allOwned) append(take.owned, (base + idx) * PageBytes, (base + idx + 8u) * PageBytes);
+                        else if (wide == allUntracked) append(take.open, (base + idx) * PageBytes, (base + idx + 8u) * PageBytes);
+                        else {
+                            for (std::size_t j = 0; j < 8u; ++j) takeOne(idx + j, false);
+                        }
                     }
+                    for (; idx < wordEnd; ++idx) takeOne(idx, false);
                 }
-                for (; idx < wordEnd; ++idx) takeOne(idx, false);
             }
             at = wordEnd;
         }
@@ -964,17 +972,34 @@ bool PageTable::GpuWrittenIn(std::uint64_t address, std::uint64_t size) const {
     std::unique_lock lock(mutex, std::defer_lock);
     if (!lockFree || (end - 1u) / RegionPages >= LeafCount * LeafRegions) lock.lock();
     if (counts.gpuWrittenPages == 0 && lock.owns_lock()) return false;
+    static_assert(sizeof(std::atomic<std::uint64_t>) == sizeof(std::uint64_t));
     for (auto page = firstPage(address); page < end;) {
         const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
         const auto* region = lock.owns_lock() ? regionOf(page) : tracked(page);
-        if (region == nullptr || region->gpuWrittenPages.load(std::memory_order_acquire) == 0) {
-            page += std::min<std::uint64_t>(end - page, RegionPages - slot);
-            continue;
+        page += stop - slot;
+        if (region == nullptr || region->gpuWrittenPages.load(std::memory_order_acquire) == 0) continue;
+        auto at = slot;
+        if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            if ((region->gpuWritten[at / 64u].load(std::memory_order_acquire) & mask) != 0) return true;
+            at += span;
         }
-        const auto span = std::min<std::uint64_t>(end - page, 64u - slot % 64u);
-        const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (slot % 64u);
-        if ((region->gpuWritten[slot / 64].load(std::memory_order_acquire) & mask) != 0) return true;
-        page += span;
+        const auto fullWords = (stop - at) / 64u;
+        if (fullWords >= 4u) {
+            if (CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->gpuWritten[at / 64u]), fullWords)) return true;
+        } else {
+            for (std::size_t w = 0; w < fullWords; ++w) {
+                if (region->gpuWritten[at / 64u + w].load(std::memory_order_acquire) != 0u) return true;
+            }
+        }
+        at += fullWords * 64u;
+        if (at < stop) {
+            const auto span = stop - at;
+            const auto mask = (std::uint64_t{1} << span) - 1u;
+            if ((region->gpuWritten[at / 64u].load(std::memory_order_acquire) & mask) != 0) return true;
+        }
     }
     return false;
 }
@@ -1092,18 +1117,7 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
                 if ((region->faulted[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
                 at += span;
             }
-            auto at = slot;
-            for (; at < stop && at % 8u != 0; ++at) {
-                if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean) return false;
-            }
-            for (; at + 8u <= stop; at += 8u) {
-                std::uint64_t wide = 0;
-                std::memcpy(&wide, &region->states[at], sizeof(wide));
-                if (wide != allClean) return false;
-            }
-            for (; at < stop; ++at) {
-                if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean) return false;
-            }
+            if (!CpuCacheProfile::AllBytesEqual(&region->states[slot], stop - slot, static_cast<std::uint8_t>(PageState::CpuClean))) return false;
         }
         page += stop - slot;
     }

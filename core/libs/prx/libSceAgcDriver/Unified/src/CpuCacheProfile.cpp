@@ -274,6 +274,54 @@ void streamCopySse2(std::byte* dst, const std::byte* src, std::size_t bytes) noe
 }
 #endif
 
+bool allBytesEqualScalar(const std::uint8_t* ptr, std::size_t bytes, std::uint8_t value) noexcept {
+    const std::uint64_t pattern = 0x0101010101010101ull * value;
+    while (bytes >= 8u) {
+        std::uint64_t wide = 0;
+        std::memcpy(&wide, ptr, sizeof(wide));
+        if (wide != pattern) return false;
+        ptr += 8;
+        bytes -= 8;
+    }
+    while (bytes > 0u) {
+        if (*ptr != value) return false;
+        ++ptr;
+        --bytes;
+    }
+    return true;
+}
+
+bool anyBitSet64Scalar(const std::uint64_t* words, std::size_t count) noexcept {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (words[i] != 0u) return true;
+    }
+    return false;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] bool allBytesEqualAvx2(const std::uint8_t* ptr, std::size_t bytes, std::uint8_t value) noexcept {
+    const __m256i target = _mm256_set1_epi8(static_cast<char>(value));
+    while (bytes >= 32u) {
+        const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+        const __m256i cmp = _mm256_cmpeq_epi8(chunk, target);
+        if (_mm256_movemask_epi8(cmp) != -1) return false;
+        ptr += 32;
+        bytes -= 32;
+    }
+    return allBytesEqualScalar(ptr, bytes, value);
+}
+
+[[gnu::target("avx2")]] bool anyBitSet64Avx2(const std::uint64_t* words, std::size_t count) noexcept {
+    while (count >= 4u) {
+        const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(words));
+        if (_mm256_testz_si256(chunk, chunk) == 0) return true;
+        words += 4;
+        count -= 4;
+    }
+    return anyBitSet64Scalar(words, count);
+}
+#endif
+
 }
 
 Profile Derive(const ProbeInput& input, bool enabled) {
@@ -373,6 +421,11 @@ bool NtUploadEnabled() {
     return on;
 }
 
+bool SimdEnabled() {
+    static const bool on = OptEnabled() && envOn("APS5_RECODE_SIMD");
+    return on;
+}
+
 const Profile& Current() {
     static const Profile profile = [] {
         const auto derived = Derive(probeHost(), OptEnabled());
@@ -434,6 +487,37 @@ void CopyNonTemporal(void* dst, const void* src, std::size_t bytes) {
     }
     const auto& profile = Current();
     CopyNonTemporalWith(dst, src, bytes, profile.ntCopyIsa, profile.ntCopyThresholdBytes);
+}
+
+bool AllBytesEqualWith(const void* data, std::size_t bytes, std::uint8_t value, bool avx2) noexcept {
+    if (bytes == 0u) return true;
+    const auto* ptr = static_cast<const std::uint8_t*>(data);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (avx2 && bytes >= 32u) return allBytesEqualAvx2(ptr, bytes, value);
+#else
+    static_cast<void>(avx2);
+#endif
+    return allBytesEqualScalar(ptr, bytes, value);
+}
+
+bool AnyBitSet64With(const std::uint64_t* words, std::size_t count, bool avx2) noexcept {
+    if (count == 0u) return false;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (avx2 && count >= 4u) return anyBitSet64Avx2(words, count);
+#else
+    static_cast<void>(avx2);
+#endif
+    return anyBitSet64Scalar(words, count);
+}
+
+bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noexcept {
+    static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
+    return AllBytesEqualWith(data, bytes, value, useAvx2);
+}
+
+bool AnyBitSet64(const std::uint64_t* words, std::size_t count) noexcept {
+    static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
+    return AnyBitSet64With(words, count, useAvx2);
 }
 
 }
