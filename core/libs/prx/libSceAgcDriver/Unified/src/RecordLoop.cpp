@@ -250,9 +250,9 @@ void reportGap() {
 struct Progress {
     std::mutex mutex;
     std::condition_variable advanced;
-    std::uint64_t submission = 0;
-    std::uint32_t offset = 0;
-    bool any = false;
+    std::atomic<std::uint64_t> submission{0};
+    std::atomic<std::uint32_t> offset{0};
+    std::atomic<bool> any{false};
     std::atomic<std::int64_t> busySince{0};
     std::atomic<std::uint64_t> busySubmission{0};
     std::atomic<std::uint32_t> busyOffset{0};
@@ -303,7 +303,9 @@ std::string stuckLine() {
 }
 
 bool reached(const Progress& progress, std::uint64_t submission, std::uint32_t offset) {
-    return progress.any && (progress.submission > submission || (progress.submission == submission && progress.offset >= offset));
+    if (!progress.any.load(std::memory_order_acquire)) return false;
+    const auto doneSub = progress.submission.load(std::memory_order_acquire);
+    return doneSub > submission || (doneSub == submission && progress.offset.load(std::memory_order_acquire) >= offset);
 }
 
 struct PendingLabels {
@@ -883,13 +885,14 @@ private:
     void finish(const Item& item) {
         auto& progress = *busy;
         progress.busySince.store(0, std::memory_order_release);
-        {
+        progress.offset.store(item.operation.packetOffset, std::memory_order_relaxed);
+        progress.submission.store(item.operation.submission, std::memory_order_relaxed);
+        progress.any.store(true, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (progress.waiters.load(std::memory_order_seq_cst) != 0u) {
             std::lock_guard lock(progress.mutex);
-            progress.submission = item.operation.submission;
-            progress.offset = item.operation.packetOffset;
-            progress.any = true;
+            progress.advanced.notify_all();
         }
-        if (progress.waiters.load(std::memory_order_acquire) != 0u) progress.advanced.notify_all();
         if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) MemoryCore::Get().BumpConsumeEpoch();
         if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
         if (++opsSinceKeep >= 8u || (!IsDraw(item.operation.kind) && !IsDispatch(item.operation.kind))) {
@@ -1942,19 +1945,30 @@ void runSharedThread() {
             }
         }
         if (chosen != nullptr) {
-            if (auto item = QueueFor(chosen->Queue()).TryPop()) {
+            auto& queue = QueueFor(chosen->Queue());
+            std::uint32_t stepped = 0;
+            for (std::uint32_t burst = 0; burst < 16u && !chosen->Parked(); ++burst) {
+                if (burst != 0u) {
+                    const auto next = queue.FrontSubmission();
+                    if (!next || *next != lowest) break;
+                    if (gpuSections().waiting.load(std::memory_order_relaxed) || (token.owns_lock() && RecordMutex().Waiters() != 0u)) break;
+                }
+                auto item = queue.TryPop();
+                if (!item) break;
                 if (holdsToken() && !token.owns_lock()) {
                     token.lock();
                     tokenSince = TickClock::now();
                 }
                 chosen->Step(std::move(*item));
-                shared.operations.fetch_add(1, std::memory_order_relaxed);
+                ++stepped;
+                ran = true;
                 if (chosen->Parked()) {
                     shared.parks.fetch_add(1, std::memory_order_relaxed);
                     if (submitsOnPark()) lastParkedSubmit = TickClock::time_point{};
+                    break;
                 }
-                ran = true;
             }
+            if (stepped != 0u) shared.operations.fetch_add(stepped, std::memory_order_relaxed);
         }
         if (++opsSinceClock >= 16u || anyParked || !ran || (token.owns_lock() && (RecordMutex().Waiters() != 0u || gpuSections().waiting.load(std::memory_order_acquire)))) {
             opsSinceClock = 0;

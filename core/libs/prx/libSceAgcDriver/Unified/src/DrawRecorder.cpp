@@ -8358,7 +8358,7 @@ private:
             totals.hotSplit[1] += elapsed(hMark);
             if (!dirtyDecodeReadsScratch.empty()) {
                 hMark = TickClock::now();
-                consumeDirtyReads(dirtyDecodeReadsScratch);
+                consumeDirtyReads(dirtyDecodeReadsScratch, dispatch.operation.submission);
                 totals.hotSplit[2] += elapsed(hMark);
             }
         }
@@ -10012,7 +10012,7 @@ private:
             totals.hotSplit[1] += elapsed(hMark);
             if (!dirtyDecodeReadsScratch.empty()) {
                 hMark = TickClock::now();
-                consumeDirtyReads(dirtyDecodeReadsScratch);
+                consumeDirtyReads(dirtyDecodeReadsScratch, draw.operation.submission);
                 totals.hotSplit[2] += elapsed(hMark);
             }
         }
@@ -10085,7 +10085,7 @@ private:
         Graphics::PassAccess access{passReads, passWrites, stageStorageImages, attachments};
         const bool storesImages = std::ranges::any_of(stageStorageImages, [](const std::pair<VkImage, bool>& image) { return image.second; });
         access.anyReads = pageTableHandle != VK_NULL_HANDLE || (GpuImages::CoalesceEnabled() && gpuImagesProgram(draw) != nullptr);
-        access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [](const Resolve::ResolvedStage& stage) { return Graphics::ShaderStoresThroughAddresses(stage.program.result->spirv); });
+        access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [this](const Resolve::ResolvedStage& stage) { return shaderStoresThroughAddresses(stage.program.result.get()); });
         const bool feedback = RecordPlans::PassFeedback(recorder->RenderPassOpen(), passReads, passTargets);
         if (feedback) totals.passFeedback++;
         const bool snapshotArguments = parameters.indirect && (meshArgumentOwned != nullptr || (ring != nullptr && argumentBuffer == ring->Handle())) && !argumentPatch.has_value() && !meshArgumentPatch.has_value() && !meshRestartPatch.has_value();
@@ -11984,7 +11984,7 @@ private:
         std::uint64_t frame = 0;
         std::uint64_t mapped = 0;
     };
-    void consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    void consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u) {
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         const bool canCache = !rehashEveryDraw;
         const auto& pages = MemoryCore::Get().Pages();
@@ -11993,7 +11993,7 @@ private:
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 const auto& entry = cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)];
-                if (entry.epoch == epoch && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second)) continue;
+                if (((entry.epoch != 0u && entry.epoch == epoch) || (submission != 0u && entry.submission == submission)) && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second)) continue;
                 ranges[kept++] = range;
             }
             ranges.resize(kept);
@@ -12004,7 +12004,7 @@ private:
             for (const auto& range : ranges) {
                 if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), 32768u)) {
                     if (canCache && MemoryCore::Get().ConsumeEpoch() == epoch) {
-                        cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch};
+                        cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch, submission};
                     }
                     continue;
                 }
@@ -12014,10 +12014,11 @@ private:
             if (ranges.empty()) return;
         }
         const auto consumed = RouteMemory::ConsumeIn(ranges, true);
-        if (consumed == 0u && canCache && MemoryCore::Get().ConsumeEpoch() == epoch) {
+        if (canCache && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u))) {
+            const auto storedEpoch = consumed == 0u ? epoch : 0u;
             for (const auto& range : ranges) {
                 if (!pages.NoFaultsIn(range.first, range.second)) continue;
-                cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch};
+                cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, storedEpoch, submission};
             }
         }
     }
@@ -12026,7 +12027,21 @@ private:
         std::uint64_t address = 0;
         std::uint64_t size = 0;
         std::uint64_t epoch = 0;
+        std::uint64_t submission = 0;
     };
+    struct StoresThroughAddrEntry {
+        const ShaderRecompiler::RecompileResult* result = nullptr;
+        bool stores = false;
+    };
+    bool shaderStoresThroughAddresses(const ShaderRecompiler::RecompileResult* result) {
+        if (result == nullptr) return false;
+        auto& entry = storesThroughAddrCache[(reinterpret_cast<std::uintptr_t>(result) >> 4u) & (storesThroughAddrCache.size() - 1u)];
+        if (entry.result == result) return entry.stores;
+        const bool stores = Graphics::ShaderStoresThroughAddresses(result->spirv);
+        entry = {result, stores};
+        return stores;
+    }
+    std::array<StoresThroughAddrEntry, 256> storesThroughAddrCache{};
     std::array<CleanConsumeEntry, 8192> cleanConsumeCache{};
     std::array<std::pair<std::uint64_t, std::uint32_t>, 512> knownNullNotedCache{};
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
