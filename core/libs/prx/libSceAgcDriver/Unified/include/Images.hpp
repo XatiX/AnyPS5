@@ -284,6 +284,8 @@ private:
     };
     mutable std::vector<StaleSpan> staleFlat;
     mutable bool staleFlatDirty = false;
+    mutable std::vector<StaleSpan> newerFlat;
+    mutable bool newerFlatDirty = true;
     std::atomic<std::size_t> staleCount{0};
     std::uint64_t staleSpan = 0;
     TableCounts counts;
