@@ -950,6 +950,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - **What moved:** `ReadLists` `image address moved` dropped **`194 -> 0/frame`**, `compiles` **`178 -> 32/frame` (-82%)**, `hits` **`635 -> 808/frame`**, `>256 reads` **`692 -> 0`**, `LanePlans` replay **`46.3% -> 49.5%`**, `read list key changed` **`7,270 -> 1,665`**, `stage without a read list` **`8,564 -> 1,655`**, `held` **`507 -> 970`**.
 - **Diagnostic finding:** `read list` lookup time rose `1.11 -> 2.02 ms`, `Ways=16` / `IdleFrames=60` added `+745 MiB` private commit (`16,691 -> 17,436 MiB`), and `p50` did not drop because `rc builder 0/1` (25–26% busy) and `rc lane 0` (39–41% busy) are already 60–75% idle — the critical path is `RenderThread` (93%), `rc record` (74–79%), `host copy` (`49–50 ms` across 54 readbacks), and GPU (`64–65%`).
 
+### Cycle 28 (Option B: `MEM_WRITE_WATCH` dirty tracking + cap trim)
+
+**C28a.** Trim `LanePlans::Ways`/`ReadLists::Ways` `16 -> 8` and `LanePlans::IdleFrames`/`RecordPlans::IdleFrames` `60 -> 20` (`LanePlans.hpp`, `RecordPlans.hpp`, `ReadLists.hpp`), and promote `Protection::ReadOnly` re-arms on private `MEM_WRITE_WATCH` guest pages (`APS5_RECODE_WRITE_WATCH=0` opt-out) via `WindowsMappings::CoreWatchReset`/`CoreWatchPoll`, `PageTable` `watched` bitmaps, and `MemoryCore`/`MemoryCoreOwned` (`WindowsMappings.hpp`, `GuestArena.hpp`/`.cpp`, `PageTable.hpp`/`.cpp`, `MemoryCore.hpp`/`.cpp`, `MemoryCoreOwned.cpp`, `UnifiedPageTable.cpp`).
+
+**Cycle 28 outcome** (`9706b7cd7d`, retimed 11 Dec at `r1775`, 3/3 beach runs passed, 0 crashes, 0 device losses).
+- `rt-r1775-on-a`: p50 **57.4 ms** / p90 **69.7 ms** (`178/176/177`, GPU `64.4%`, `resolve 50.71 ms`, `record 39.50 ms`, `host copy 49.30 ms`, private `16,087 MiB`, VRAM `8,677 MiB`).
+- `rt-r1775-on-b`: p50 **56.5 ms** / p90 **72.6 ms** (`176/177/178`, GPU `63.2%`, `resolve 49.37 ms`, `record 40.29 ms`, `host copy 49.49 ms`, private `16,644 MiB`, VRAM `8,498 MiB`).
+- `rt-r1775-on-sample`: p50 **57.8 ms** / p90 **73.5 ms** (`157/178/175`, GPU `64.5%`, `resolve 47.49 ms`, `record 38.70 ms`, `host copy 49.25 ms` [`952.5 us x 52`], private `16,755 MiB`, VRAM `8,547 MiB`).
+- **What moved:** `write faults` dropped **`448.5 -> 280.9/frame` (-37.4%)**, `protect calls` **`1,324.9 -> 835.8/frame` (-36.9%)**, `protection call` time **`4,623 -> 2,353 us/frame` (-49.1%)**, `fault handler` **`25.03 -> 20.61 ms/frame` (-17.6%)**, and private commit recovered `-681 MiB` (`17,436 -> 16,755 MiB`). Remaining `280.9` faults/frame are non-watchable shared views or pages demoted after 32 idle frames. Next: Cycle 29 (Option A: `host copy` / 50 ms readback stalls) then Cycle 30 (Option C: run-level record replay).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
