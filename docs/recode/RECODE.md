@@ -846,6 +846,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C18b.** Replace `mergeInputs` returning a fresh `std::vector` with `mergeInputsInto` using a 32-element stack order array and `inputUnionsScratch` (`DrawRecorder.cpp`).
 
+**Cycle 18 outcome** (`9bb19d0596`, retimed 11 Dec at `r1765`, 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1765`: `on-a` p50 **56.0 ms** / p90 **68.4 ms** (`177/176/172` — new best p50/presents!, GPU `63.3%`, `resolve 54.29 ms`, `record 41.29 ms`, private `16,971 MiB`), `on-b` p50 **58.4 ms** / p90 **70.5 ms** (`163/172/173`, GPU `64.5%`, `resolve 52.59 ms`, `record 39.81 ms`, private `16,839 MiB`), `on-sample` p50 **59.3 ms** / p90 **72.8 ms** (`172/169/170`, GPU `62.6%`, `resolve 53.66 ms`, `record 41.69 ms`, private `16,872 MiB`).
+- `inputs` cut `-77.6 ms / -23.2%` (`334.6 -> 257.0 ms`).
+
+### Cycle 19 (direct-mapped `vertexInputCache` & `unclampedInputEnd` allocation cache)
+
+**C19a.** Add a 512-entry direct-mapped `vertexInputCache` on `Recorder` keyed by attribute format/stride/flags so repeat draws skip `BuildVertexInputLayout` heap allocations and per-attribute `DecodeVertexFormat` (`DrawRecorder.cpp`).
+
+**C19b.** Add a 256-entry `thread_local` allocation-lookup cache in `unclampedInputEnd` keyed by `GuestAllocationsGeneration` (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
