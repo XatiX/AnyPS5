@@ -960,6 +960,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 - `rt-r1775-on-sample`: p50 **57.8 ms** / p90 **73.5 ms** (`157/178/175`, GPU `64.5%`, `resolve 47.49 ms`, `record 38.70 ms`, `host copy 49.25 ms` [`952.5 us x 52`], private `16,755 MiB`, VRAM `8,547 MiB`).
 - **What moved:** `write faults` dropped **`448.5 -> 280.9/frame` (-37.4%)**, `protect calls` **`1,324.9 -> 835.8/frame` (-36.9%)**, `protection call` time **`4,623 -> 2,353 us/frame` (-49.1%)**, `fault handler` **`25.03 -> 20.61 ms/frame` (-17.6%)**, and private commit recovered `-681 MiB` (`17,436 -> 16,755 MiB`). Remaining `280.9` faults/frame are non-watchable shared views or pages demoted after 32 idle frames. Next: Cycle 29 (Option A: `host copy` / 50 ms readback stalls) then Cycle 30 (Option C: run-level record replay).
 
+### Cycle 29 (Option A: Inline batch-end mirror readbacks)
+
+**C29a.** Add `Recorder::OnBeforeSubmit` (`Graphics\include\Recorder.hpp`, `Graphics\src\Recorder.cpp`), `ResidencyService::RecordInlineReadBack`/`CompleteInlineReadBack` (`Unified\include\ResidencyService.hpp`, `Unified\src\ResidencyService.cpp`), and wire `APS5_RECODE_INLINE_READBACK` (on by default, `0` to disable) in `DrawRecorder::landWritesAfterBatch`/`hostCopyLoop` (`Unified\src\DrawRecorder.cpp`) so mirror-to-staging readback copies record inline at batch end instead of a post-batch `settleQueue` submit + fence wait.
+
+**Cycle 29 outcome** (`5e1a55245e`, retimed 11 Dec at `r1776`, 3/3 beach runs passed, 0 crashes, 0 device losses).
+- `rt-r1776-on-a` (`cold=1`, attempt 1/3): **p50 52.8 ms** (**new all-time best!**) / **p90 58.3 ms** (`149/179/177`, GPU `60.8%`, `resolve 65.70 ms`, `record 37.05 ms`, `host copy 9.16 ms` [`122.1 us x 75`], private `16,382 MiB`, VRAM `9,189 MiB`).
+- `rt-r1776-on-b`: p50 **56.4 ms** / **p90 64.5 ms** (`169/167/160`, GPU `62.8%`, `resolve 75.76 ms`, `record 40.03 ms`, `host copy 10.78 ms` [`138.0 us x 78`], private `16,792 MiB`, VRAM `8,444 MiB`).
+- `rt-r1776-on-sample`: p50 **57.5 ms** / **p90 66.3 ms** (`167/172/169`, GPU `59.5%`, `resolve 58.24 ms`, `record 41.50 ms`, `host copy 9.57 ms` [`122.3 us x 78`], `[recode-host-copy]` busy `8,775 -> 1,625–1,833 ms/10 s`, private `16,785 MiB`, VRAM `8,715 MiB`).
+- **What moved:** `host copy` dropped **`49.25 -> 9.16–10.78 ms/frame` (-80.6%)** (`952.5 -> 122.1–138.0 us/call`), `p90` tail latency dropped **`69.7–73.5 -> 58.3–66.3 ms` (-7.2 to -11.4 ms)**, and `on-a` hit a new all-time best **`52.8 ms` p50**. Next: Cycle 30 (Option C: run-level record replay to cut `rc record` `37–41.5 ms`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
