@@ -836,6 +836,16 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C17b.** Reserve `blockOwners` to exact block span and incrementally update `entry.hasUnowned` over `rebind` positions when `!fresh && !rebased && !entry.hasUnowned` (`DrawRecorder.cpp`).
 
+**Cycle 17 outcome** (`f4f0bf8a5f`, retimed 11 Dec at `r1764`, 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1764`: `on-a` p50 **59.6 ms** / p90 **71.0 ms** (`170/168/169`, GPU `64.7%`, `resolve 54.18 ms`, `record 41.44 ms`, private `16,784 MiB`), `on-b` p50 **60.9 ms** / p90 **71.7 ms** (`168/167/162`, GPU `64.1%`, `resolve 64.14 ms`, `record 41.53 ms`, private `16,684 MiB`), `on-sample` p50 **59.8 ms** / p90 **72.2 ms** (`167/164/168`, GPU `61.6%`, `resolve 54.79 ms`, `record 42.08 ms`, private `17,264 MiB`).
+- `table(build)` cut from `195.9–216.1 ms` (`r1761`) -> **173.0–189.5 ms**.
+
+### Cycle 18 (`drawInput` owned-span cache & zero-allocation `mergeInputsInto`)
+
+**C18a.** Add a 4,096-entry direct-mapped `thread_local` owned-span cache in `drawInput` (keyed by `address`, `bytes`, `device`, `Removals()`, `Frame()`, and `GuestAllocationsGeneration`) to skip `DirectMemoryAliased` + `RouteMemory::ServeOwned` on repeat vertex/index reads (`DrawRecorder.cpp`).
+
+**C18b.** Replace `mergeInputs` returning a fresh `std::vector` with `mergeInputsInto` using a 32-element stack order array and `inputUnionsScratch` (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
