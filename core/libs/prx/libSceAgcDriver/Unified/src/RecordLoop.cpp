@@ -1273,10 +1273,10 @@ private:
             };
             if (item.resolved->state != nullptr && !hasNonTargetWrite(*item.resolved)) {
                 std::vector<Record::IndirectPrepatchItem> batch;
-                batch.reserve(64);
+                batch.reserve(256);
                 batch.push_back({item.resolved.get(), &*item.parameters});
                 QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
-                    if (batch.size() >= 64u) return false;
+                    if (batch.size() >= 256u) return false;
                     if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
                     if (next.colorMetadataPass != nullptr || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
                     if (next.operation.submission != item.operation.submission) return false;

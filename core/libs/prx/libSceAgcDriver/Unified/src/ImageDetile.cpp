@@ -195,7 +195,7 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 for (auto& object : kept) recorder.Keep(std::move(object));
             }
         }
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     } catch (const std::exception& error) {
         counts.uploadNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - uploadStart).count());
         recorder.EndGpuTiming(timing);
@@ -228,8 +228,9 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
             post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
             postBarriers.push_back(post);
         }
+        const auto shaderStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
         const auto barrierFn = context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
-        barrierFn(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(preBarriers.size()), preBarriers.data());
+        barrierFn(commands, shaderStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(preBarriers.size()), preBarriers.data());
         for (const auto& one : served) {
             if (!one.direct) continue;
             try {
@@ -257,7 +258,7 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 refused(std::string("detile: ") + error.what());
             }
         }
-        barrierFn(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(postBarriers.size()), postBarriers.data());
+        barrierFn(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, shaderStages, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(postBarriers.size()), postBarriers.data());
         counts.directNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - directStart).count());
     }
     if (directCount < served.size()) {

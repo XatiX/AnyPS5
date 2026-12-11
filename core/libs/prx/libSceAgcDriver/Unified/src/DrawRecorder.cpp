@@ -2702,6 +2702,7 @@ public:
             prepatchedSerial = serial;
         }
         bool anyPatched = false;
+        bool emittedComputePreBarrier = false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool drawsAnyCount = !indirectCountGuardEnabled();
         for (const auto& item : items) {
@@ -2724,7 +2725,13 @@ public:
             if (!placed.has_value()) break;
             const std::uint32_t maxWork = drawsAnyCount ? 0xffffffffu : static_cast<std::uint32_t>(RefusedIndirectDrawWork);
             const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, maxWork, args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
-            if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + *placed, rules)) {
+            if (sourceDevice != 0u) {
+                if (!emittedComputePreBarrier) {
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                    emittedComputePreBarrier = true;
+                }
+            }
+            if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + *placed, rules, false)) {
                 totals.checkedArguments++;
             } else {
                 PatchIndirectArguments(context, commands, args, argumentInput->buffer, argumentInput->offset, ring->Handle(), *placed);

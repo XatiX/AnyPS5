@@ -428,7 +428,7 @@ public:
         std::uint32_t instanceWord = 0;
         std::uint32_t instanceConstant = 0;
     };
-    bool RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const DrawArgumentRules& rules);
+    bool RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const DrawArgumentRules& rules, bool emitBarriers = true);
     struct IndirectSite {
         std::uint64_t program = 0;
         std::uint64_t variant = 0;
