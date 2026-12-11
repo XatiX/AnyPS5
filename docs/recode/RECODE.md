@@ -827,6 +827,15 @@ All three parts hit their mechanical targets with 0 device losses and 0 record-r
 
 **C16c.** Tighten async read-back in-flight staging caps (`MaxAsyncReadBacks = 12`, `hostCopyLoop` in-flight cap `8`) to curb commit spikes (`ResidencyService.hpp`, `DrawRecorder.cpp`).
 
+**Cycle 16 outcome** (`522a3eb94e`, retimed 11 Dec at `r1763`, confirmation run 3/3 passed on attempt 1/3, 0 crashes, 0 device losses).
+- `rt-r1763`: `on-a` p50 **58.6 ms** / p90 **71.9 ms** (`173/177/174`, GPU `60.9%`, `resolve 51.73 ms`, `record 39.91 ms`, private `16,386 MiB`), `on-b` p50 **58.4 ms** / p90 **70.2 ms** (`172/173/173`, GPU `63.2%`, `resolve 53.85 ms`, `record 40.46 ms`, private `16,498 MiB`); `on-sample` hit 007's occasional 48M-entry bindless table load (`p50 97.1 ms`, `table memo 692 MiB`, `fault handler 21.29 ms`). Earlier `rt-r1763-on-b` recorded `record 38.38–38.67 ms` (`record emit 6.87 ms`, `177 frames/10 s`).
+
+### Cycle 17 (`bindTableImages` single `TableReaper` enqueue, owner-block reserve, incremental `hasUnowned`)
+
+**C17a.** Coalesce `ownerBlockRetired` and old `entry.bound` into a single `tableReaper().Enqueue(...)` call per `bindTableImages` build (`DrawRecorder.cpp`).
+
+**C17b.** Reserve `blockOwners` to exact block span and incrementally update `entry.hasUnowned` over `rebind` positions when `!fresh && !rebased && !entry.hasUnowned` (`DrawRecorder.cpp`).
+
 ### Planned Cycles 13+ (hardware-adaptive GPU/CPU extensions, section 4.12)
 
 All parts probe capability at boot, auto-enable when supported, log to `[recode-caps]` / `[recode-cpu-cache]`, and keep `APS5_RECODE_*=0` opt-outs:
