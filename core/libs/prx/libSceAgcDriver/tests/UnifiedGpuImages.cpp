@@ -225,7 +225,11 @@ void testServedCapture(const Fixture& served, const Fixture& cpu) {
     Expect(cpu.capture->snapshot.tables.tables.size() == 1u, "capture: the CPU stage lost its table snapshot");
     Expect(ShaderRecompiler::ResourceMaterializer::BindlessServesTables(served.capture->plan->info, served.capture->plan->stage), "capture: the served plan's tables are not all bindless");
     Expect(ReadLists::Ineligible(served.capture->snapshot) == nullptr, "capture: the served snapshot is ineligible for a read list");
-    const bool tableReadLists = std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") == nullptr;
+    const bool tableReadLists = [] {
+        if (std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") != nullptr) return false;
+        const char* value = std::getenv("APS5_RECODE_TABLE_READ_LISTS");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
     Expect((ReadLists::Ineligible(cpu.capture->snapshot) == nullptr) == tableReadLists, "capture: CPU table read list eligibility mismatch");
 }
 
@@ -247,7 +251,11 @@ ReadLists::ReadStatus CountedRead(void* context, std::uint64_t address, std::uin
 void testReadListEligibility(const Fixture& served, const Fixture& cpu) {
     const char* refusal = nullptr;
     const auto userWords = static_cast<std::uint32_t>(served.capture->snapshot.userData.size());
-    const bool tableReadLists = std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") == nullptr;
+    const bool tableReadLists = [] {
+        if (std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") != nullptr) return false;
+        const char* value = std::getenv("APS5_RECODE_TABLE_READ_LISTS");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
     const auto refused = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, false);
     if (tableReadLists) {
         Expect(refused != nullptr, "read list: without the device table the table-aware shape was not built");

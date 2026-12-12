@@ -1460,7 +1460,16 @@ private:
         drawnSinceSeal = true;
     }
 
+    static bool computeEpochOverlapEnabled() {
+        static const bool on = [] {
+            const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        }();
+        return on;
+    }
+
     void noteComputeBarrier(VulkanDevice& device) {
+        if (!computeEpochOverlapEnabled()) return;
         if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) {
             std::lock_guard lock(RecordMutex());
             recorder->NoteComputeBarrier(queue + 1u);
@@ -1469,7 +1478,8 @@ private:
 
     void sealPassWrites(VulkanDevice& device, bool sealsPass = true) {
         const bool seal = sealsPass && queue == 0u && std::exchange(drawnSinceSeal, false);
-        auto* recorder = device.graphicsContextRef().recorder;
+        const bool trackEpoch = computeEpochOverlapEnabled();
+        auto* recorder = trackEpoch ? device.graphicsContextRef().recorder : nullptr;
         if (!seal && recorder == nullptr) return;
         std::lock_guard lock(RecordMutex());
         if (recorder != nullptr) recorder->NoteComputeBarrier(queue + 1u);

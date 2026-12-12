@@ -100,9 +100,9 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_FUSED_FMA` | `on` (recode) | `0` | Uses native fused `GLSLstd450Fma` on NVIDIA/AMD proprietary drivers for `v_fma_mix` (`FPInterpolate`) fast path instead of split two-sum emulation. |
 | `APS5_SHADER_EXACT_FP` | `off` (fast math `on`) | `1` | Disables `fastMath` SPIR-V codegen (`NoContraction` omission, `NMin`/`NMax`, native `Exp2`/`Log2`/`Sin`/`Cos`, HW FTZ, native f16 pack/unpack, inline Mirror `bda_lookup`). |
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
-| `APS5_RECODE_NO_TABLE_READ_LISTS` | `off` (feature `on`) | presence | Disables Table-Aware `ReadLists` (`Role::TableSource`) and CPU-table `LanePlans` replay. |
-| `APS5_RECODE_TABLE_MAP_DELTA` | `on` | `0` | Persistent per-lineage GPU `TableMaps` buffer patched via ring `vkCmdCopyBuffer` delta runs (`0` restores whole-buffer uploads). |
-| `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `on` | `0` | Overlaps buffer accesses of compute dispatches within the same guest PM4 barrier epoch (images and indirect args stay hazard-checked; `0` disables). |
+| `APS5_RECODE_TABLE_READ_LISTS` | `off` | `1` | Experimental opt-in for Table-Aware `ReadLists` (`Role::TableSource`) on quiet CPU tables (`APS5_RECODE_NO_TABLE_READ_LISTS` overrides off). |
+| `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
+| `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `off` | `1` | Experimental opt-in for overlapping buffer accesses of compute dispatches within the same guest PM4 barrier epoch. |
 | `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges` for partial surviving intervals (`0` restores immediate write-backs). |
 | `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `on` | `0` | Uses `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_READ_ONLY_OPTIMAL` / `TRANSFER_SRC|DST_OPTIMAL` for `DepthRecord` under dynamic rendering (`0` forces `GENERAL`). |
 

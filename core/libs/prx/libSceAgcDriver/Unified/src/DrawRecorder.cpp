@@ -527,15 +527,15 @@ constexpr std::uint32_t PoolSets = 2048;
 constexpr std::uint32_t PoolBuffers = 16384;
 constexpr std::uint32_t StaticPoolSets = 4096;
 constexpr std::uint32_t StaticPoolBuffers = 16384;
-constexpr std::uint64_t MapBudgetBytes = 64ull << 20u;
-constexpr std::uint64_t SpareMapBudgetBytes = 16ull << 20u;
+constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
+constexpr std::uint64_t SpareMapBudgetBytes = 64ull << 20u;
 constexpr std::size_t TableImagesBound = 1024;
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 bool tableMapDeltaEnabled() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_TABLE_MAP_DELTA");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
     }();
     return on;
 }
@@ -11153,14 +11153,16 @@ private:
         }
         if (!passWrites.empty()) RouteMemory::NoteGpuWrites(passWrites);
         const bool useOptimalDepth = Images::DepthOptimalLayoutEnabled() && depthRecord != nullptr && pipeline->DynamicRendering();
-        const bool depthFeedback = useOptimalDepth && (depthWritten || stencilWritten || depthRecord->PendingClear()) && std::ranges::any_of(passReads, [&](const auto& r) {
+        const bool depthSampled = useOptimalDepth && std::ranges::any_of(passReads, [&](const auto& r) {
             return (depthRecord->PlaneBytes() != 0u && r.first < depthRecord->Key().address + depthRecord->PlaneBytes() && depthRecord->Key().address < r.second) ||
                    (depthRecord->Key().stencilAddress != 0u && depthRecord->StencilBytes() != 0u && r.first < depthRecord->Key().stencilAddress + depthRecord->StencilBytes() && depthRecord->Key().stencilAddress < r.second);
         });
+        const bool depthWritable = depthWritten || stencilWritten || (depthRecord != nullptr && depthRecord->PendingClear());
         const VkImageLayout desiredDepthLayout = !useOptimalDepth ? VK_IMAGE_LAYOUT_GENERAL
-            : depthFeedback ? VK_IMAGE_LAYOUT_GENERAL
-            : (depthWritten || stencilWritten || depthRecord->PendingClear()) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-            : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            : (depthSampled && depthWritable) ? VK_IMAGE_LAYOUT_GENERAL
+            : depthSampled ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            : depthWritable ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            : (depthRecord->CurrentLayout() == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         const std::uint64_t depthLayoutTag = desiredDepthLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ? 1u : desiredDepthLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? 2u : 0u;
         const auto passDrawKey = useOptimalDepth ? (key ^ (depthLayoutTag * 0x9e3779b97f4a7c15ull)) : key;
         auto& attachments = attachmentsScratch;
@@ -11217,8 +11219,8 @@ private:
         if (auto* table = GpuImages::Installed(); table != nullptr && !recorder->RenderPassOpen()) table->PrepareBatch(*recorder);
         bool hasPendingTargetClear = depthRecord != nullptr && depthRecord->PendingClear();
         if (!hasPendingTargetClear) {
-            for (const auto& rec : targetRecords) {
-                if (rec->device != nullptr && rec->device->HasPendingClear()) {
+            for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size(); ++i) {
+                if (targetRecords[i]->device != nullptr && targetRecords[i]->device->HasPendingClear()) {
                     hasPendingTargetClear = true;
                     break;
                 }
@@ -13778,7 +13780,7 @@ private:
 
     void flushPendingGhostsIn(const Context& context, Graphics::Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         if (pendingGhosts.empty()) return;
-        agePendingGhosts(context, recorder);
+        if (!recorder.RenderPassOpen()) agePendingGhosts(context, recorder);
         for (std::size_t index = 0; index < pendingGhosts.size();) {
             bool hit = false;
             for (const auto& [liveBegin, liveEnd] : pendingGhosts[index].live) {

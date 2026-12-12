@@ -304,7 +304,11 @@ std::uint64_t computeSignature(const Shape& shape, const std::vector<std::uint32
 }
 
 bool tableReadListsEnabled() {
-    static const bool on = std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") == nullptr;
+    static const bool on = [] {
+        if (std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") != nullptr) return false;
+        const char* value = std::getenv("APS5_RECODE_TABLE_READ_LISTS");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
     return on;
 }
 
@@ -1139,12 +1143,17 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
             coalesceRanges(ranges);
             auto& core = MemoryCore::Get();
             const auto& written = core.Written();
-            if (!written.Empty()) {
-                for (const auto& [addr, bytes] : ranges) {
-                    if (bytes != 0u && written.Any(addr, bytes)) {
-                        refusal = "table memory has pending GPU writes";
-                        return nullptr;
-                    }
+            const auto& pages = core.Pages();
+            const bool anyWritten = !written.Empty();
+            for (const auto& [addr, bytes] : ranges) {
+                if (bytes == 0u) continue;
+                if (anyWritten && written.Any(addr, bytes)) {
+                    refusal = "table memory has pending GPU writes";
+                    return nullptr;
+                }
+                if (!pages.QuietIn(addr, bytes)) {
+                    refusal = "table memory is not quiet";
+                    return nullptr;
                 }
             }
             std::uint64_t uHash = 0xcbf29ce484222325ull;

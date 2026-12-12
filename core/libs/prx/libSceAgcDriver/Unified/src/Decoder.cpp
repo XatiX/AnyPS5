@@ -44,10 +44,19 @@ std::uint8_t touchedBanks(std::span<const std::uint32_t> packet, std::uint32_t o
     }
 }
 
+bool computeEpochOverlapEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 bool sealsPassWrites(std::span<const std::uint32_t> packet) {
     if (packet.size() < 2) return false;
     switch (packet[1] & 0x3fu) {
-        case 0x07: case 0x0f: case 0x10: case 0x14: case 0x16: case 0x28: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
+        case 0x07: case 0x0f: case 0x10: case 0x16: case 0x2a: case 0x2c: case 0x2e: case 0x31: return true;
+        case 0x14: case 0x28: return computeEpochOverlapEnabled();
         default: return false;
     }
 }
@@ -174,10 +183,11 @@ private:
                     store(packet, opcode);
                     return;
                 }
-                emit(OpKind::Marker, 0, 0, sealsPassWrites(packet) ? 1u : 0u);
+                if (sealsPassWrites(packet)) emit(OpKind::Marker, 0, 0, 1u);
+                else if (computeEpochOverlapEnabled()) emit(OpKind::Marker, 0, 0, 0u);
                 break;
             case 0x42: case 0x43: case 0x47: case 0x4d:
-                emit(OpKind::Marker, 0, 0, 1u);
+                if (computeEpochOverlapEnabled()) emit(OpKind::Marker, 0, 0, 0u);
                 break;
             case 0x58:
                 emit(OpKind::Marker, 0, 0, 1u);
@@ -386,7 +396,7 @@ private:
         if (!label.has_value()) {
             const bool interrupts = !carriesFlip && ((packet[0] >> 8u) & 0xffu) == 0x49u && packet.size() >= 8u && ((packet[2] >> 24u) & 7u) != 0u && ((packet[2] >> 24u) & 7u) != 3u;
             if (interrupts) emit(OpKind::LabelStore, 0, 0, 0);
-            else if (((packet[0] >> 8u) & 0xffu) == 0x49u) emit(OpKind::Marker, 0, 0, 1u);
+            else if (computeEpochOverlapEnabled() && ((packet[0] >> 8u) & 0xffu) == 0x49u) emit(OpKind::Marker, 0, 0, 0u);
             return;
         }
         const auto bytes = label->Bytes();
