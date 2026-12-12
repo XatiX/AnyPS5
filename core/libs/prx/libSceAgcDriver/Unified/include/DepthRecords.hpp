@@ -69,7 +69,7 @@ public:
         stencilOut = pendingClearStencil;
         return true;
     }
-    void TransitionForAttachmentClear(VkCommandBuffer commands);
+    void TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout targetLayout = VK_IMAGE_LAYOUT_UNDEFINED);
     void FlushPendingClear(VkCommandBuffer commands);
     [[nodiscard]] VkImageLayout CurrentLayout() const { return currentLayout; }
     void SetLayout(VkImageLayout layout) { currentLayout = layout; }

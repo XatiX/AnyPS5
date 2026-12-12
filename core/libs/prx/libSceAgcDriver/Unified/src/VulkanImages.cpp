@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <vector>
@@ -121,6 +122,59 @@ std::optional<VkComponentSwizzle> swizzleOf(std::uint32_t select) {
     }
 }
 
+VkFormat srgbSiblingFormat(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
+        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
+        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        case VK_FORMAT_R8_UNORM: return VK_FORMAT_R8_SRGB;
+        case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
+        case VK_FORMAT_R8G8_UNORM: return VK_FORMAT_R8G8_SRGB;
+        case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+void colorLayoutSync(VkImageLayout layout, VkPipelineStageFlags& stages, VkAccessFlags& access) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+            stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            access = 0u;
+            break;
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            stages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            access = VK_ACCESS_SHADER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            access = VK_ACCESS_TRANSFER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            access = VK_ACCESS_TRANSFER_READ_BIT;
+            break;
+        default:
+            stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            break;
+    }
+}
+
+}
+
+bool ColorOptimalLayoutEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_COLOR_OPTIMAL_LAYOUT");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
 }
 
 bool CompressedSiblings(std::uint32_t left, std::uint32_t right) {
@@ -130,14 +184,37 @@ bool CompressedSiblings(std::uint32_t left, std::uint32_t right) {
     return leftFormat != VK_FORMAT_UNDEFINED && hasCompressedSibling(leftFormat) && compressedClass(leftFormat) == compressedClass(rightFormat);
 }
 
-VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::GuestTextureResource& resource, Graphics::SurfaceGeometry geometry, VkFormat format) : context(context), resource(resource), geometry(std::move(geometry)), format(format) {
+VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::GuestTextureResource& resource, Graphics::SurfaceGeometry geometry, VkFormat format, bool allowStorage) : context(context), resource(resource), geometry(std::move(geometry)), format(format) {
     const bool volume = resource.dimension == Graphics::TextureDimension::k3D;
     const bool line = Line();
     compressed = Graphics::BlockWidth(resource.format) != 1u;
     identity = Graphics::IsConvertedTextureFormat(resource.format) && format != VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     blockStorage = compressed && blockStores() && blockStorageView(format) != VK_FORMAT_UNDEFINED && !volume && !line;
-    info.flags = blockStorage ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : compressed ? (hasCompressedSibling(format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (volume && volumeTargets() ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u);
+    const bool optimalNonStorage = ColorOptimalLayoutEnabled() && !allowStorage && !compressed;
+    storageUsage = compressed ? blockStorage : !optimalNonStorage;
+    VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if (optimalNonStorage) {
+        const VkFormat sibling = srgbSiblingFormat(format);
+        const VkImageCreateFlags volumeFlag = volume && volumeTargets() ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u;
+        if (sibling != VK_FORMAT_UNDEFINED && context.imageFormatList) {
+            allowedFormats[0] = format;
+            allowedFormats[1] = sibling;
+            allowedFormatCount = 2u;
+            formatList.viewFormatCount = allowedFormatCount;
+            formatList.pViewFormats = allowedFormats.data();
+            info.pNext = &formatList;
+            info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | volumeFlag;
+        } else if (sibling == VK_FORMAT_UNDEFINED) {
+            allowedFormats[0] = format;
+            allowedFormatCount = 1u;
+            info.flags = volumeFlag;
+        } else {
+            info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | volumeFlag;
+        }
+    } else {
+        info.flags = blockStorage ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : compressed ? (hasCompressedSibling(format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (volume && volumeTargets() ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u);
+    }
     info.imageType = volume ? VK_IMAGE_TYPE_3D : line ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
     info.format = format;
     info.extent = {std::max(resource.width, 1u), line ? 1u : std::max(resource.height, 1u), volume ? std::max(this->geometry.imageDepth, 1u) : 1u};
@@ -146,7 +223,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     attachable = !compressed && !line && (!volume || volumeTargets());
-    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (compressed && !blockStorage ? 0u : VK_IMAGE_USAGE_STORAGE_BIT) | (attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (storageUsage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u) | (attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     Graphics::Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage recode surface");
@@ -233,6 +310,10 @@ std::uint64_t VulkanSurface::View(const ViewKey& view, std::uint32_t kind, std::
             return 0;
         }
         viewIdentity = Graphics::IsConvertedTextureFormat(guestFormat) && viewFormat != VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    }
+    if (!AllowsFormat(viewFormat)) {
+        reason = "view format requires mutable surface";
+        return 0;
     }
     const auto key = std::make_tuple(baseLevel, lastLevel, baseLayer, layerCount, view.swizzle, static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(viewFormat), clampedMinLod);
     std::lock_guard lock(mutex);
@@ -324,19 +405,46 @@ bool VulkanSurface::MatchesShape(const Graphics::GuestTextureResource& other) co
     return Matches(moved);
 }
 
-void VulkanSurface::TransitionForAttachmentClear(VkCommandBuffer commands) {
+void VulkanSurface::EnsureLayout(VkCommandBuffer commands, VkImageLayout target) {
+    const VkImageLayout from = currentLayout.load(std::memory_order_acquire);
+    if (from == target) return;
+    VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkAccessFlags srcAccess = 0u;
+    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkAccessFlags dstAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    colorLayoutSync(from, srcStage, srcAccess);
+    if (from == VK_IMAGE_LAYOUT_UNDEFINED && (TakeRecycled() || initialized)) {
+        srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        srcAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
+    colorLayoutSync(target, dstStage, dstAccess);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstAccessMask = dstAccess;
+    barrier.oldLayout = from;
+    barrier.newLayout = target;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    currentLayout.store(target, std::memory_order_release);
+}
+
+void VulkanSurface::TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout targetLayout) {
     const bool reused = TakeRecycled() || initialized;
     constexpr VkPipelineStageFlags PriorStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout = targetLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
     context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? PriorStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    currentLayout.store(targetLayout, std::memory_order_release);
     initialized = true;
 }
 
@@ -344,42 +452,37 @@ void VulkanSurface::FlushPendingClear(VkCommandBuffer commands) {
     if (!pendingClear) return;
     pendingClear = false;
     const bool reused = TakeRecycled() || initialized;
+    const bool optimal = OptimalLayout();
+    const VkImageLayout clearLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout finalLayout = optimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout = clearLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
     context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? ClearSurfaceStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_GENERAL, &pendingClearValue, 1, &barrier.subresourceRange);
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, clearLayout, &pendingClearValue, 1, &barrier.subresourceRange);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    barrier.dstAccessMask = optimal ? VK_ACCESS_SHADER_READ_BIT : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    barrier.oldLayout = clearLayout;
+    barrier.newLayout = finalLayout;
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    currentLayout.store(finalLayout, std::memory_order_release);
     initialized = true;
 }
 
 void VulkanSurface::EnsureGeneral(VkCommandBuffer commands) {
     if (pendingClear) {
         FlushPendingClear(commands);
-        return;
+        if (currentLayout.load(std::memory_order_acquire) == VK_IMAGE_LAYOUT_GENERAL) return;
     }
-    if (initialized) return;
-    const bool reused = TakeRecycled();
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = reused ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0;
-    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    if (initialized && currentLayout.load(std::memory_order_acquire) == VK_IMAGE_LAYOUT_GENERAL) return;
+    EnsureLayout(commands, VK_IMAGE_LAYOUT_GENERAL);
     initialized = true;
 }
 
@@ -397,9 +500,43 @@ void CopyImageContent(const Graphics::Context& context, VkCommandBuffer commands
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+void CopySurfaceContent(const Graphics::Context& context, VkCommandBuffer commands, VulkanSurface& source, VulkanSurface& destination, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer) {
+    const VkImageLayout srcSaved = source.CurrentLayout();
+    const VkImageLayout dstSaved = destination.CurrentLayout();
+    const VkImageLayout srcCopyLayout = source.OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout dstCopyLayout = destination.OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    source.EnsureLayout(commands, srcCopyLayout);
+    destination.EnsureLayout(commands, dstCopyLayout);
+    const bool volume = source.Volume() && destination.Volume();
+    const bool line = source.Line() || destination.Line();
+    const std::uint32_t width = std::max(source.Resource().width, 1u);
+    const std::uint32_t height = line ? 1u : std::max(source.Resource().height, 1u);
+    const std::uint32_t depth = volume ? std::max(source.Geometry().imageDepth, 1u) : 1u;
+    const std::uint32_t copyLayerCount = volume ? 1u : std::max(layers, 1u);
+    std::vector<VkImageCopy> regions;
+    regions.reserve(levels);
+    for (std::uint32_t level = 0; level < levels; ++level) {
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, copyLayerCount};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, volume ? 0u : destinationLayer, copyLayerCount};
+        region.extent = {std::max(width >> level, 1u), line ? 1u : std::max(height >> level, 1u), volume ? std::max(depth >> level, 1u) : 1u};
+        regions.push_back(region);
+    }
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source.Image(), srcCopyLayout, destination.Image(), dstCopyLayout, static_cast<std::uint32_t>(regions.size()), regions.data());
+    source.EnsureLayout(commands, srcSaved != VK_IMAGE_LAYOUT_UNDEFINED ? srcSaved : source.DefaultLayout());
+    destination.EnsureLayout(commands, dstSaved != VK_IMAGE_LAYOUT_UNDEFINED ? dstSaved : destination.DefaultLayout());
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    destination.SetInitialized();
+}
+
 VkImageView VulkanSurface::AttachmentView(VkFormat viewFormat, std::uint32_t level, std::uint32_t layer, std::uint32_t layers, std::string& reason) {
     if (!attachable) {
         reason = "surface is not attachable";
+        return VK_NULL_HANDLE;
+    }
+    if (!AllowsFormat(viewFormat)) {
+        reason = "attachment format requires mutable surface";
         return VK_NULL_HANDLE;
     }
     const bool volume = resource.dimension == Graphics::TextureDimension::k3D;
@@ -489,14 +626,27 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
 
 std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
     try {
-        return CreateFromResource(key, Graphics::DecodeTextureResource(words), reason);
+        return CreateFromResourceWithUsage(key, Graphics::DecodeTextureResource(words), !ColorOptimalLayoutEnabled(), reason);
     } catch (const std::exception& error) {
         reason = std::string("surface: ") + error.what();
         return nullptr;
     }
 }
 
-std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResource(const SurfaceKey&, const Graphics::GuestTextureResource& resource, std::string& reason) {
+std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateStorage(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
+    try {
+        return CreateFromResourceWithUsage(key, Graphics::DecodeTextureResource(words), true, reason);
+    } catch (const std::exception& error) {
+        reason = std::string("surface: ") + error.what();
+        return nullptr;
+    }
+}
+
+std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
+    return CreateFromResourceWithUsage(key, resource, true, reason);
+}
+
+std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResourceWithUsage(const SurfaceKey&, const Graphics::GuestTextureResource& resource, bool requireStorage, std::string& reason) {
     try {
         if (resource.dimension != Graphics::TextureDimension::k2D && resource.dimension != Graphics::TextureDimension::k2DArray && resource.dimension != Graphics::TextureDimension::kCube && resource.dimension != Graphics::TextureDimension::k3D && resource.dimension != Graphics::TextureDimension::k1D && resource.dimension != Graphics::TextureDimension::k1DArray) {
             reason = "surface dimension";
@@ -512,7 +662,7 @@ std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResource(const Sur
             reason = "surface format";
             return nullptr;
         }
-        return std::make_shared<VulkanSurface>(context, resource, std::move(geometry), format);
+        return std::make_shared<VulkanSurface>(context, resource, std::move(geometry), format, requireStorage || !ColorOptimalLayoutEnabled());
     } catch (const std::exception& error) {
         reason = std::string("surface: ") + error.what();
         return nullptr;

@@ -53,12 +53,23 @@ public:
     [[nodiscard]] SlotCounts Counts() const;
 
 private:
+    struct SlotKey {
+        std::uint64_t view = 0;
+        std::uint32_t layout = 0;
+        bool operator==(const SlotKey&) const = default;
+    };
+    struct SlotKeyHash {
+        std::size_t operator()(const SlotKey& key) const noexcept {
+            const std::uint64_t h = (key.view * 0x9e3779b97f4a7c15ull) ^ key.layout;
+            return static_cast<std::size_t>(h ^ (h >> 32u));
+        }
+    };
     struct Entry {
         std::uint32_t index = 0;
         std::weak_ptr<const void> owner;
     };
     struct KindSlots {
-        std::unordered_map<std::uint64_t, Entry> slots;
+        std::unordered_map<SlotKey, Entry, SlotKeyHash> slots;
         std::vector<std::uint32_t> free;
         std::uint32_t next = 1;
     };

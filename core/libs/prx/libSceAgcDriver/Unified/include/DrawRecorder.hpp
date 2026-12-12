@@ -39,6 +39,7 @@ struct DisplaySource {
     std::shared_ptr<void> owner;
 };
 [[nodiscard]] std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t bytes);
+void PrepareDisplayRecord(const Graphics::Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
 [[nodiscard]] bool PresentsExistingResidents();
 void NoteSampleDumpBefore(std::uint64_t address);
 [[nodiscard]] bool DumpSamplesToMirror(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks);

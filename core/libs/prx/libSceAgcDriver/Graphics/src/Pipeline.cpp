@@ -1483,7 +1483,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
             if (colorSlots[slot] == ~0u) continue;
             const auto targetIndex = colorSlots[slot];
             colors[slot].imageView = views[targetIndex];
-            colors[slot].imageLayout = colorLayout;
+            colors[slot].imageLayout = (beginOps != nullptr && beginOps->hasColorLayouts && targetIndex < 8u) ? beginOps->colorLayouts[targetIndex] : colorLayout;
             if (beginOps != nullptr && targetIndex < 8u && (beginOps->clearColorMask & (1u << targetIndex)) != 0u) {
                 colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 colors[slot].clearValue.color = beginOps->clearColors[targetIndex];

@@ -937,6 +937,7 @@ struct Totals {
     std::uint64_t depthHtileExpanded = 0;
     std::uint64_t depthHtileExpandRefusals = 0;
     std::uint64_t metadataClears = 0;
+    std::uint64_t surfacesPromoted = 0;
     std::uint64_t depthRecordsSampled = 0;
     std::uint64_t depthArraysSampled = 0;
     std::uint64_t depthLayersSampled = 0;
@@ -1887,6 +1888,7 @@ struct SampledMemo {
     std::uint64_t keptSerial = 0;
     VkImage image = VK_NULL_HANDLE;
     std::uint64_t cleanStamp = 0;
+    std::uint64_t surfaceGeneration = 0;
 };
 
 struct SampledHoist {
@@ -2871,20 +2873,12 @@ public:
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         if (!indirectPrepatchEnabled() || context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
         const auto& args = *parameters.indirect;
-        const auto rangeBytes = args.RangeBytes();
-        if (args.countIndirect || rangeBytes == 0u || !PatchableArguments(args)) return false;
+        if (args.countIndirect || args.RangeBytes() == 0u || !PatchableArguments(args)) return false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
         const bool drawsAnyCount = !indirectCountGuardEnabled();
         if (!(rewritten || minOneInstance() || !drawsAnyCount)) return false;
-        if (!MemoryCore::Get().Pages().QuietIn(args.arguments, rangeBytes)) return false;
-        if (context.recorder->QueuedStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes)) || context.recorder->QueuedKeyStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes))) return false;
-        if (auto* table = Resolve::Surfaces(); table != nullptr && !table->StaleOverlapping(args.arguments, rangeBytes).empty()) return false;
         std::lock_guard lock(mutex);
-        if (!pendingGhosts.empty()) {
-            const std::pair<std::uint64_t, std::uint64_t> range{args.arguments, rangeBytes};
-            if (pendingGhostsOverlap(std::span(&range, 1))) return false;
-        }
         const auto serial = context.recorder->OpenBatchSerial();
         const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
         if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) return false;
@@ -2898,11 +2892,6 @@ public:
         if (!attach(context, attachReason) || ring == nullptr || !space.has_value() || ringAddress == 0u) return;
         auto* recorder = context.recorder;
         const auto commands = recorder->Commands();
-        if (RouteMemory::UploadsPending()) {
-            std::vector<std::shared_ptr<void>> kept;
-            if (RouteMemory::RecordUploads(commands, kept) != 0u) totals.residencyLands++;
-            for (auto& object : kept) recorder->Keep(std::move(object));
-        }
         const auto serial = recorder->OpenBatchSerial();
         const auto completed = recorder->CompletedThrough();
         if (prepatchedSerial != serial) {
@@ -3450,7 +3439,7 @@ public:
         line += text;
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
-        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
+        line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; surfaces promoted to storage/mutable " + std::to_string(totals.surfacesPromoted) + "; records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
         if (metadataClears != nullptr) {
             const auto metadata = metadataClears->TakeCounts();
             line += "; metadata clears: DCC writes " + std::to_string(metadata.pendingDcc) + ", CMASK writes " + std::to_string(metadata.pendingCmask) + ", applied to records " + std::to_string(totals.metadataClears) + " (DCC " + std::to_string(metadata.dccApplied) + ", CMASK " + std::to_string(metadata.cmaskApplied) + "), refused " + std::to_string(metadata.refused) + ", DCC checks that found keys that disagree (not applied) " + std::to_string(metadata.dccMixed) + ", metadata set to expanded after a check " + std::to_string(metadata.expanded) + ", pending from writes before the target was seen " + std::to_string(metadata.earlyWrites);
@@ -3705,6 +3694,8 @@ public:
         depthPrimaryGeneration = ~std::uint64_t{0};
         surfaceDetiler.reset();
         depthsInAttachmentLayout.clear();
+        colorsInAttachmentLayout.clear();
+        storageSurfaceAddresses.clear();
         pendingGhosts.clear();
         pendingGhostBytes = 0;
         pendingGhostCount.store(0u, std::memory_order_release);
@@ -3821,7 +3812,12 @@ private:
             maybeDumpDepthArray(context, recorder, pending.array);
             recorder.Keep(pending.array);
             for (auto& source : pending.sources) {
-                if (source != nullptr) recorder.Keep(std::move(source));
+                if (source != nullptr) {
+                    if (Images::DepthOptimalLayoutEnabled() && source->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && source->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                        noteDepthInAttachmentLayout(source);
+                    }
+                    recorder.Keep(std::move(source));
+                }
             }
         }
         auto* table = Resolve::Surfaces();
@@ -5937,7 +5933,7 @@ private:
     bool emitStaticSet(const Context& context, const Resolve::ResolvedDraw& work, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkDescriptorSet& out) {
         if (!planned.emitting || planned.plan == nullptr || set >= planned.plan->learnedSets.size()) return false;
         const auto& learned = planned.plan->learnedSets[set];
-        if (learned.set == 0u) return false;
+        if (learned.set == 0u || (learned.flags & RecordPlans::SetTableMap) != 0u) return false;
         if (!RecordPlans::LearnedSetCurrent(learned, staticSetNow(context, work, stages, set, learned.flags, serial, completed, pageTableHandle))) return false;
         out = handleFrom<VkDescriptorSet>(learned.set);
         return true;
@@ -5947,18 +5943,12 @@ private:
         if (planned.plan == nullptr || !planned.tape || set >= planned.plan->learnedSets.size()) return;
         auto& learned = planned.plan->learnedSets[set];
         const auto flags = staticSetFlags(work, set);
-        if (!isStatic || value == VK_NULL_HANDLE) {
+        if (!isStatic || value == VK_NULL_HANDLE || (flags & RecordPlans::SetTableMap) != 0u) {
             if (learned.set != 0u) emitFallback(RecordPlans::EmitMiss::StaticSet);
             learned = {};
             return;
         }
-        const auto next = staticSetNow(context, work, stages, set, flags, serial, completed, pageTableHandle);
-        if ((flags & RecordPlans::SetTableMap) != 0u && next.tableMapBuffer == 0u) {
-            if (learned.set != 0u) emitFallback(RecordPlans::EmitMiss::StaticSet);
-            learned = {};
-            return;
-        }
-        learned = next;
+        learned = staticSetNow(context, work, stages, set, flags, serial, completed, pageTableHandle);
         learned.set = handleBits(value);
     }
 
@@ -5992,47 +5982,28 @@ private:
         };
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto path = index < learnedPaths.size() ? learnedPaths[index] : *RecordPlans::LearnedKnownPath(*planned.plan, base | index);
-            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) {
-                anyDerived = true;
-                continue;
-            }
+            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) return KnownEmit::Derive;
             const auto& span = stage.knownBuffers[index];
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             if (path == RecordPlans::KnownPath::WriteMirror) {
-                if (notesEveryWrite || !span.written || span.address == 0u || span.bytes == 0u || span.bytes > KnownBufferLimitBytes || !mirrorPart("writes")) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (notesEveryWrite || !span.written || span.address == 0u || span.bytes == 0u || span.bytes > KnownBufferLimitBytes || !mirrorPart("writes")) return KnownEmit::Derive;
                 const auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
-                if (spanEntry.mapped == 0u || spanEntry.address != span.address || spanEntry.bytes != span.bytes || spanEntry.removals != currentRemovals) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (spanEntry.mapped == 0u || spanEntry.address != span.address || spanEntry.bytes != span.bytes || spanEntry.removals != currentRemovals) return KnownEmit::Derive;
                 const auto& writeEntry = notedWriteCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
-                if (writeEntry.address != span.address || writeEntry.bytes != span.bytes) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (writeEntry.address != span.address || writeEntry.bytes != span.bytes) return KnownEmit::Derive;
                 const bool stillGpuOnly = writeEntry.gpuOnly && writeEntry.allocGen == currentAllocGen;
                 const bool stillOwned = !writeEntry.gpuOnly && writeEntry.serial == serial && pages.GpuOwnedQuiet(span.address, span.bytes);
-                if (!stillGpuOnly && !stillOwned) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (!stillGpuOnly && !stillOwned) return KnownEmit::Derive;
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += span.bytes;
                 totals.knownWritten++;
                 put(dword, static_cast<std::uint32_t>(spanEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(spanEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
-                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Mapped) {
-                if (span.address == 0u || span.bytes <= KnownCopyLimitBytes || span.written) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (span.address == 0u || span.bytes <= KnownCopyLimitBytes || span.written) return KnownEmit::Derive;
                 std::uint64_t mapped = 0u;
                 if (span.mapped != 0u && span.removals == currentRemovals) {
                     mapped = span.mapped;
@@ -6042,41 +6013,24 @@ private:
                         mapped = mappedEntry.mapped;
                     }
                 }
-                if (mapped == 0u) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (mapped == 0u) return KnownEmit::Derive;
                 put(dword, static_cast<std::uint32_t>(mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
-                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Owned) {
-                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) return KnownEmit::Derive;
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
-                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) {
-                    anyDerived = true;
-                    continue;
-                }
-                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
+                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) return KnownEmit::Derive;
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
-                    if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) {
-                        anyDerived = true;
-                        continue;
-                    }
+                    if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
                     ownedEntry.gpuWrittenEpoch = currentGpuWrittenEpoch;
                 }
                 put(dword, static_cast<std::uint32_t>(ownedEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(ownedEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
-                markReplayed(index);
                 continue;
             }
             RecordPlans::KnownNow now;
@@ -6110,26 +6064,22 @@ private:
             put(dword, static_cast<std::uint32_t>(device));
             put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
             put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
-            markReplayed(index);
         }
-        return anyDerived ? KnownEmit::Derive : KnownEmit::Replayed;
+        static_cast<void>(anyDerived);
+        static_cast<void>(markReplayed);
+        return KnownEmit::Replayed;
     }
 
     template <typename TPut>
     void serveOrReplayKnown(const Context& context, const Resolve::ResolvedStage& stage, std::uint64_t serial, std::uint64_t completed, TPut&& put) {
         std::uint64_t replayedMask = 0u;
-        bool partialSkip = false;
         if (planned.emitting) {
             const auto replayed = replayKnownBuffers(context, stage, serial, completed, put, replayedMask);
             if (replayed == KnownEmit::Replayed) return;
-            if (replayed == KnownEmit::Derive) {
-                emitDerived(RecordPlans::Piece::Known);
-                partialSkip = !planned.listing && !planned.tapping;
-            } else {
-                emitFallback(RecordPlans::EmitMiss::KnownPath);
-            }
+            if (replayed == KnownEmit::Derive) emitDerived(RecordPlans::Piece::Known);
+            else emitFallback(RecordPlans::EmitMiss::KnownPath);
         }
-        serveKnownBuffers(context, stage, serial, completed, put, partialSkip ? replayedMask : 0u);
+        serveKnownBuffers(context, stage, serial, completed, put, 0u);
     }
 
     static std::optional<std::uint64_t> learnedDecision(const RecordPlans::Plan& plan, RecordPlans::Field field, std::uint32_t index) {
@@ -7419,7 +7369,7 @@ private:
         }
     }
 
-    bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason) {
+    bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0) {
         out.slots.assign(stage.slots.begin(), stage.slots.end());
         copyTemplateWordsReuse(out.words, stage.program.words);
         written.reserve(written.size() + stage.deferredImages.size());
@@ -7477,7 +7427,7 @@ private:
         auto& refusedImage = lastRefusedImage();
         for (const auto* deferred : sampled) {
             if (!refusedImage.empty()) refusedImage.clear();
-            if (ownsImages() && bindOwnedSampled(context, stage, out.slots, *deferred, hasHoist ? &hoist : nullptr)) continue;
+            if (ownsImages() && bindOwnedSampled(context, stage, out.slots, *deferred, hasHoist ? &hoist : nullptr, feedbackDepthAddress, feedbackStencilAddress)) continue;
             if (Downgrades::Active()) noteStaleRecordRead(stage, *deferred);
             const auto why = "sampled image without a record (" + (refusedImage.empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : refusedImage) + ")";
             noteImage(stage, Downgrades::Kind::UpstreamSampled, deferred->index, deferred->request, why.c_str());
@@ -8496,8 +8446,13 @@ private:
         captureBytes += total;
         auto buffer = std::make_shared<Graphics::Buffer>(context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder.Commands();
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan.Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+        const bool optimal = vulkan.OptimalLayout();
+        const VkImageLayout savedLayout = vulkan.CurrentLayout();
+        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (optimal) vulkan.EnsureLayout(commands, srcLayout);
+        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan.Image(), srcLayout, buffer->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+        if (optimal) vulkan.EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : vulkan.DefaultLayout());
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         recorder.OnComplete([buffer, file = frameCapture().directory + "\\" + name] {
@@ -8579,11 +8534,16 @@ private:
             captureBytes += total;
             auto buffer = std::make_shared<Graphics::Buffer>(context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             const auto commands = recorder.Commands();
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            const bool optimal = Images::DepthOptimalLayoutEnabled();
+            const VkImageLayout savedLayout = captureDepth->CurrentLayout();
+            const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            if (optimal) captureDepth->EnsureLayout(commands, srcLayout);
+            else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
             region.imageExtent = {key.width, key.height, 1u};
-            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, captureDepth->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, captureDepth->Image(), srcLayout, buffer->Handle(), 1, &region);
+            if (optimal) captureDepth->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
             recorder.Keep(buffer);
             recorder.Keep(captureDepth);
@@ -8675,22 +8635,27 @@ private:
         auto* vulkan = &surface;
         const auto commands = recorder.Commands();
         const bool reused = vulkan->TakeRecycled() || vulkan->Initialized();
+        const bool optimal = vulkan->OptimalLayout();
+        const VkImageLayout clearLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        const VkImageLayout finalLayout = optimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.newLayout = clearLayout;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = vulkan->Image();
         barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
         context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? ClearSurfaceStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &barrier.subresourceRange);
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, vulkan->Image(), clearLayout, &value, 1, &barrier.subresourceRange);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        barrier.dstAccessMask = optimal ? VK_ACCESS_SHADER_READ_BIT : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        barrier.oldLayout = clearLayout;
+        barrier.newLayout = finalLayout;
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        vulkan->SetLayout(finalLayout);
         vulkan->SetInitialized();
     }
 
@@ -8725,7 +8690,11 @@ private:
         const auto elementBytes = Graphics::BytesPerElement(vulkan->Resource().format);
         const auto levels = static_cast<std::uint32_t>(std::max<std::size_t>(vulkan->Geometry().mips.size(), 1u));
         const auto commands = recorder.Commands();
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const bool optimal = vulkan->OptimalLayout();
+        const VkImageLayout savedLayout = vulkan->CurrentLayout();
+        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (optimal) vulkan->EnsureLayout(commands, srcLayout);
+        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         for (std::uint32_t level = 0; level < levels; ++level) {
             if (request.trace && level != writtenLevel) continue;
             const auto width = std::max(record->key.width >> level, 1u);
@@ -8735,7 +8704,7 @@ private:
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, 1u};
             region.imageExtent = {width, height, slices};
-            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), srcLayout, buffer->Handle(), 1, &region);
             recorder.Keep(buffer);
             char name[192];
             std::snprintf(name, sizeof(name), "%srecord-%llx-L%u-%ux%u%s-vk%u.raw", prefix.c_str(), static_cast<unsigned long long>(record->key.address), level, width, height, slices > 1u ? ("x" + std::to_string(slices)).c_str() : "", static_cast<unsigned>(vulkan->Format()));
@@ -8753,6 +8722,7 @@ private:
             });
             if (levels == 1u) break;
         }
+        if (optimal) vulkan->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : vulkan->DefaultLayout());
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         std::fprintf(stderr, "[recode-dump] record 0x%llx %ux%u %u levels format %u written at %lld s\n", static_cast<unsigned long long>(record->key.address), record->key.width, record->key.height, levels, record->key.format, static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - dumpClock).count()));
     }
@@ -8765,13 +8735,18 @@ private:
         const auto sequence = censusDraws++;
         const auto side = std::min({key.width, key.height, std::max(censusCrop(), 1u)});
         const auto commands = recorder.Commands();
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const bool optimal = Images::DepthOptimalLayoutEnabled();
+        const VkImageLayout savedLayout = record->CurrentLayout();
+        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (optimal) record->EnsureLayout(commands, srcLayout);
+        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         auto buffer = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(side) * side * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
         region.imageOffset = {static_cast<std::int32_t>((key.width - side) / 2u), static_cast<std::int32_t>((key.height - side) / 2u), 0};
         region.imageExtent = {side, side, 1u};
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, record->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, record->Image(), srcLayout, buffer->Handle(), 1, &region);
+        if (optimal) record->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         const double seconds = std::chrono::duration<double>(now - censusClock).count();
@@ -8872,7 +8847,11 @@ private:
             std::fprintf(stderr, "[recode-dump] sampled record 0x%llx %ux%u guest format %u vk %u, %u bytes per element, block %u, by %016llx; guest memory %.2f %% non-zero (%llu words checked), aliased %d\n", static_cast<unsigned long long>(record->key.address), width, height, static_cast<unsigned>(vulkan->Resource().format), static_cast<unsigned>(vulkan->Format()), elementBytes, block, static_cast<unsigned long long>(program), checked != 0u ? 100.0 * static_cast<double>(nonZero) / static_cast<double>(checked) : 0.0, static_cast<unsigned long long>(checked), DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(record->key.address), static_cast<std::size_t>(record->key.bytes)) ? 1 : 0);
         }
         const auto commands = recorder.Commands();
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const bool optimal = vulkan->OptimalLayout();
+        const VkImageLayout savedLayout = vulkan->CurrentLayout();
+        const VkImageLayout srcLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (optimal) vulkan->EnsureLayout(commands, srcLayout);
+        else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         const auto levels = allLevels ? static_cast<std::uint32_t>(std::max<std::size_t>(vulkan->Geometry().mips.size(), 1u)) : 1u;
         for (std::uint32_t level = 1; level < levels; ++level) {
             const auto levelWidth = std::max(width >> level, 1u);
@@ -8882,7 +8861,7 @@ private:
             VkBufferImageCopy levelRegion{};
             levelRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, layerCount};
             levelRegion.imageExtent = {levelWidth, levelHeight, 1u};
-            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, levelBuffer->Handle(), 1, &levelRegion);
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), srcLayout, levelBuffer->Handle(), 1, &levelRegion);
             recorder.Keep(levelBuffer);
             char levelName[192];
             std::snprintf(levelName, sizeof(levelName), "sampled-p%016llx-record-%llx-L%u-%ux%u-vk%u.raw", static_cast<unsigned long long>(program), static_cast<unsigned long long>(record->key.address), level, levelWidth, levelHeight, static_cast<unsigned>(vulkan->Format()));
@@ -8901,7 +8880,8 @@ private:
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, layers};
         region.imageExtent = {width, height, slices};
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, buffer->Handle(), 1, &region);
+        context.Resolved(&Graphics::DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, vulkan->Image(), srcLayout, buffer->Handle(), 1, &region);
+        if (optimal) vulkan->EnsureLayout(commands, savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : vulkan->DefaultLayout());
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder.Keep(buffer);
         char name[192];
@@ -9237,6 +9217,7 @@ private:
         if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
         if (recorder->HasQueuedStores()) recorder->FlushStores();
         if (!depthsInAttachmentLayout.empty()) transitionDepthsForSampling(*recorder);
+        if (!colorsInAttachmentLayout.empty()) transitionColorsForSampling(context, *recorder);
         markHangPhase(context, *recorder, 2u);
         if (pageTableHandle != VK_NULL_HANDLE && !dispatch.decodeReads.empty()) {
             processDecodeReads(dispatch.decodeReads, dispatch.operation.submission, splitTimers);
@@ -9817,6 +9798,11 @@ private:
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         auto* table = Resolve::Surfaces();
         if (vulkan == nullptr || table == nullptr) return;
+        if (!vulkan->SupportsStorage()) {
+            promoteSurfaceToStorage(context, record);
+            vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+            if (vulkan == nullptr) return;
+        }
         if (vulkan->PendingClear()) vulkan->FlushPendingClear(context.recorder->Commands());
         drainSurfaces(context, *context.recorder);
         std::string reason;
@@ -10083,6 +10069,29 @@ private:
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
             totals.preSplit[1] += elapsed(preMark);
         }
+        if (Images::ColorOptimalLayoutEnabled() && draw.state != nullptr && !draw.state->colors.empty()) {
+            if (auto* surfaceTable = Resolve::Surfaces(); surfaceTable != nullptr) {
+                for (const auto& color : draw.state->colors) {
+                    if (color.address == 0u || color.bytes == 0u) continue;
+                    const auto colorEnd = color.address + color.bytes;
+                    bool colorRead = false;
+                    for (std::size_t idx = 0; idx < draw.uses.size(); ++idx) {
+                        if (idx >= draw.targetBegin && idx < draw.targetEnd) continue;
+                        const auto& use = draw.uses[idx];
+                        if (!use.write && use.size != 0u && use.address < colorEnd && color.address < use.address + use.size) {
+                            colorRead = true;
+                            break;
+                        }
+                    }
+                    if (!colorRead) continue;
+                    for (const auto& overlap : surfaceTable->Overlapping(color.address, color.bytes)) {
+                        if (overlap != nullptr && !overlap->retired && overlap->device != nullptr && !overlap->device->SupportsStorage()) {
+                            promoteSurfaceToStorage(context, overlap);
+                        }
+                    }
+                }
+            }
+        }
         if (plainImages) {
             if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
             tapDrawWrites({}, {});
@@ -10117,11 +10126,20 @@ private:
         auto& writtenRanges = writtenRangesScratch;
         writtenRanges.clear();
         constexpr auto storageWrite = Heap::RequestFlag::Storage | Heap::RequestFlag::Written;
+        std::uint64_t feedbackDepthAddress = 0;
+        std::uint64_t feedbackStencilAddress = 0;
+        if (Images::DepthOptimalLayoutEnabled() && draw.state != nullptr && draw.state->depth.has_value()) {
+            const bool activeDepthWritable = draw.state->depthWrite || (draw.state->stencilTest && writesStencil(*draw.state));
+            if (activeDepthWritable) {
+                feedbackDepthAddress = draw.state->depth->address;
+                feedbackStencilAddress = draw.state->depth->stencilAddress;
+            }
+        }
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
             const auto& stage = draw.stages[index];
             if (!bindTableImages(context, stage, stageOverridesScratch[index].tableMap, reason)) return false;
             if (stage.deferredImages.empty()) continue;
-            if (!bindDeferredImages(context, stage, stageOverridesScratch[index], written, reason)) return false;
+            if (!bindDeferredImages(context, stage, stageOverridesScratch[index], written, reason, feedbackDepthAddress, feedbackStencilAddress)) return false;
             for (const auto& deferred : stage.deferredImages) {
                 if ((deferred.request.flags & storageWrite) != storageWrite) continue;
                 try {
@@ -10257,30 +10275,6 @@ private:
             std::array<VertexInputAttrKey, 16> attrKeys{};
             std::size_t vertexSlot = 0;
             bool vertexCacheHit = false;
-            if (planned.replay && planned.plan != nullptr && planned.plan->vertexInput != nullptr && planned.plan->vertexAlignmentsValid && planned.plan->vertexAlignmentCount == attributes.size() && planned.plan->vertexFormatKey == stages.front().program.vertexKey) {
-                bool valid = true;
-                for (std::size_t index = 0; index < attributes.size(); ++index) {
-                    const auto& attribute = attributes[index];
-                    const std::uint32_t curBits = (Graphics::VertexFetchUsesZeroBuffer(attribute) ? 1u : 0u) | (Graphics::NullVertexDescriptor(attribute) ? 2u : 0u);
-                    const std::uint32_t learnedBits = (planned.plan->vertexZeroNullMask >> (index * 2u)) & 3u;
-                    if (curBits != learnedBits) {
-                        valid = false;
-                        break;
-                    }
-                    const auto align = planned.plan->vertexAlignments[index];
-                    if (align != 0u) {
-                        const auto addr = vertexAddress(attribute);
-                        if (addr == 0u || (addr % align) != 0u) {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                if (valid) {
-                    vertexInputPtr = static_cast<const Graphics::VertexInputLayout*>(planned.plan->vertexInput.get());
-                    vertexCacheHit = true;
-                }
-            }
             std::uint32_t zeroNullMask = 0;
             if (!vertexCacheHit && canCacheInput) {
                 std::uint64_t keyHash = static_cast<std::uint64_t>(attributes.size()) * 0x9e3779b97f4a7c15ull;
@@ -11124,40 +11118,8 @@ private:
 
         markHangPhase(context, *recorder, 1u);
         const auto storesStarted = TickClock::now();
+        if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
         if (recorder->HasQueuedStores()) recorder->FlushStores();
-        if (recorder->HasQueuedKeyStores()) {
-            if (!recorder->RenderPassOpen() || !draw.complete) {
-                recorder->FlushKeyStores();
-            } else {
-                const auto overlapsQueued = [&] {
-                    for (const auto& use : draw.uses) {
-                        if (use.size != 0u && recorder->QueuedKeyStoreOverlaps(use.address, static_cast<std::size_t>(use.size))) return true;
-                    }
-                    for (const auto& [addr, sz] : draw.decodeReads) {
-                        if (sz != 0u && recorder->QueuedKeyStoreOverlaps(addr, static_cast<std::size_t>(sz))) return true;
-                    }
-                    for (const auto& range : inputRanges) {
-                        if (range.end > range.begin && recorder->QueuedKeyStoreOverlaps(range.begin, static_cast<std::size_t>(range.end - range.begin))) return true;
-                    }
-                    if (parameters.indexed && parameters.indexAddress != 0u) {
-                        const auto idxBytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
-                        if (idxBytes != 0u && recorder->QueuedKeyStoreOverlaps(parameters.indexAddress, idxBytes)) return true;
-                    }
-                    if (parameters.indirect.has_value()) {
-                        const auto indBytes = static_cast<std::size_t>(parameters.indirect->RangeBytes());
-                        if (indBytes != 0u && recorder->QueuedKeyStoreOverlaps(parameters.indirect->arguments, indBytes)) return true;
-                        if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u && recorder->QueuedKeyStoreOverlaps(parameters.indirect->countAddress, sizeof(std::uint32_t))) return true;
-                    }
-                    for (const auto& color : state.colors) {
-                        if (color.dccAddress != 0u && recorder->QueuedKeyStoreOverlaps(color.dccAddress, static_cast<std::size_t>(Graphics::DccKeyBytes(color.bytes)))) return true;
-                        if (color.cmaskAddress != 0u && color.cmaskBytes != 0u && recorder->QueuedKeyStoreOverlaps(color.cmaskAddress, static_cast<std::size_t>(color.cmaskBytes))) return true;
-                    }
-                    if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u && recorder->QueuedKeyStoreOverlaps(state.depth->htileAddress, static_cast<std::size_t>(depthRecord->HtileBytes()))) return true;
-                    return false;
-                };
-                if (overlapsQueued()) recorder->FlushKeyStores();
-            }
-        }
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
         const auto readsStarted = TickClock::now();
@@ -11236,18 +11198,41 @@ private:
         }
         if (!passWrites.empty()) RouteMemory::NoteGpuWrites(passWrites);
         const bool useOptimalDepth = Images::DepthOptimalLayoutEnabled() && depthRecord != nullptr && pipeline->DynamicRendering();
-        const bool depthSampled = useOptimalDepth && std::ranges::any_of(passReads, [&](const auto& r) {
+        const bool depthSampledExplicit = useOptimalDepth && std::ranges::any_of(passReads, [&](const auto& r) {
             return (depthRecord->PlaneBytes() != 0u && r.first < depthRecord->Key().address + depthRecord->PlaneBytes() && depthRecord->Key().address < r.second) ||
                    (depthRecord->Key().stencilAddress != 0u && depthRecord->StencilBytes() != 0u && r.first < depthRecord->Key().stencilAddress + depthRecord->StencilBytes() && depthRecord->Key().stencilAddress < r.second);
         });
         const bool depthWritable = depthWritten || stencilWritten || (depthRecord != nullptr && depthRecord->PendingClear());
+        bool depthSampledBindless = false;
+        if (useOptimalDepth && !depthWritable && !depthSampledExplicit && gpuImagesProgram(draw) != nullptr) {
+            if (auto* gpuTable = GpuImages::Installed(); gpuTable != nullptr) {
+                depthSampledBindless = (depthRecord->PlaneBytes() != 0u && gpuTable->OverlapsLive(depthRecord->Key().address, depthRecord->Key().address + depthRecord->PlaneBytes())) ||
+                                       (depthRecord->Key().stencilAddress != 0u && depthRecord->StencilBytes() != 0u && gpuTable->OverlapsLive(depthRecord->Key().stencilAddress, depthRecord->Key().stencilAddress + depthRecord->StencilBytes()));
+            }
+        }
+        const bool depthSampled = depthSampledExplicit || depthSampledBindless;
         const VkImageLayout desiredDepthLayout = !useOptimalDepth ? VK_IMAGE_LAYOUT_GENERAL
             : (depthSampled && depthWritable) ? VK_IMAGE_LAYOUT_GENERAL
             : depthSampled ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
             : depthWritable ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             : (depthRecord->CurrentLayout() == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        const bool depthLayoutMismatch = useOptimalDepth && depthRecord->CurrentLayout() != desiredDepthLayout;
+        const bool useOptimalColor = Images::ColorOptimalLayoutEnabled() && pipeline->DynamicRendering() && !targetRecords.empty();
+        std::array<VkImageLayout, 8> desiredColorLayouts{};
+        desiredColorLayouts.fill(VK_IMAGE_LAYOUT_GENERAL);
+        std::uint64_t colorLayoutBits = 0u;
+        bool colorLayoutMismatch = false;
+        for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size() && i < 8u; ++i) {
+            if (state.colors[i].partialWriteMask != 0u) continue;
+            auto* vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[i]->device.get());
+            if (vulkan == nullptr) continue;
+            const VkImageLayout wanted = (useOptimalColor && vulkan->OptimalLayout()) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            desiredColorLayouts[i] = wanted;
+            if (wanted == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) colorLayoutBits |= (std::uint64_t{1} << i);
+            if (vulkan->CurrentLayout() != wanted) colorLayoutMismatch = true;
+        }
         const std::uint64_t depthLayoutTag = desiredDepthLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ? 1u : desiredDepthLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? 2u : 0u;
-        const auto passDrawKey = useOptimalDepth ? (key ^ (depthLayoutTag * 0x9e3779b97f4a7c15ull)) : key;
+        const auto passDrawKey = (useOptimalDepth || useOptimalColor) ? (key ^ ((depthLayoutTag | (colorLayoutBits << 2u)) * 0x9e3779b97f4a7c15ull)) : key;
         auto& attachments = attachmentsScratch;
         attachments.clear();
         for (const auto& resident : residents) attachments.push_back({resident->Image(), true});
@@ -11309,7 +11294,7 @@ private:
                 }
             }
         }
-        const auto start = recorder->StartDrawPass(passDrawKey, forced || hasPendingTargetClear, fenced, access);
+        const auto start = recorder->StartDrawPass(passDrawKey, forced || hasPendingTargetClear || depthLayoutMismatch || colorLayoutMismatch, fenced, access);
         split(7);
         if (recorder->OpenBatchSerial() != serial) totals.batchMoves++;
         const auto commands = start.commands;
@@ -11430,32 +11415,34 @@ private:
                 }
             }
             if (!depthsInAttachmentLayout.empty()) {
-                transitionDepthsForSamplingCommands(commands, desiredDepthLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ? depthRecord.get() : nullptr);
+                transitionDepthsForSamplingCommands(commands, desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? depthRecord.get() : nullptr);
+            }
+            if (!colorsInAttachmentLayout.empty()) {
+                transitionColorsForSamplingCommands(context, commands, targetRecords);
             }
             Graphics::Pipeline::BeginOps beginOps{};
+            beginOps.colorLayouts.fill(VK_IMAGE_LAYOUT_GENERAL);
             bool hasBeginOps = false;
             if (hasPendingTargetClear) {
-                std::uint32_t attachIdx = 0u;
                 for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size(); ++i) {
                     const bool partial = state.colors[i].partialWriteMask != 0u;
                     if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[i]->device.get()); vulkan != nullptr && vulkan->PendingClear()) {
-                        if (!partial && attachIdx < 8u && pipeline->DynamicRendering() && !state.rasterizerDiscard && state.renderExtent.width == vulkan->Resource().width && state.renderExtent.height == vulkan->Resource().height && state.renderLayers == 1u) {
-                            vulkan->TakePendingClear(beginOps.clearColors[attachIdx]);
-                            vulkan->TransitionForAttachmentClear(commands);
-                            beginOps.clearColorMask |= (1u << attachIdx);
+                        if (!partial && i < 8u && pipeline->DynamicRendering() && !state.rasterizerDiscard && state.renderExtent.width == vulkan->Resource().width && state.renderExtent.height == vulkan->Resource().height && state.renderLayers == 1u) {
+                            vulkan->TakePendingClear(beginOps.clearColors[i]);
+                            vulkan->TransitionForAttachmentClear(commands, desiredColorLayouts[i]);
+                            beginOps.clearColorMask |= (1u << i);
                             hasBeginOps = true;
                         } else {
                             vulkan->FlushPendingClear(commands);
                         }
                     }
-                    if (!partial) ++attachIdx;
                 }
                 if (depthRecord != nullptr && depthRecord->PendingClear()) {
                     if (pipeline->DynamicRendering() && !state.rasterizerDiscard && state.renderExtent.width == depthRecord->Key().width && state.renderExtent.height == depthRecord->Key().height && state.renderLayers == 1u) {
                         float clearDepth = 1.0f;
                         std::uint8_t clearStencil = 0u;
                         depthRecord->TakePendingClear(clearDepth, clearStencil);
-                        depthRecord->TransitionForAttachmentClear(commands);
+                        depthRecord->TransitionForAttachmentClear(commands, desiredDepthLayout);
                         beginOps.clearDepth = (depthRecord->Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
                         beginOps.clearStencil = (depthRecord->Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
                         beginOps.clearDepthStencil = {clearDepth, clearStencil};
@@ -11463,6 +11450,18 @@ private:
                     } else {
                         depthRecord->FlushPendingClear(commands);
                     }
+                }
+            }
+            for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size() && i < 8u; ++i) {
+                if (state.colors[i].partialWriteMask != 0u) continue;
+                auto* vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[i]->device.get());
+                if (vulkan == nullptr) continue;
+                vulkan->EnsureLayout(commands, desiredColorLayouts[i]);
+                if (desiredColorLayouts[i] == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) noteColorInAttachmentLayout(targetRecords[i]);
+                if (pipeline->DynamicRendering()) {
+                    beginOps.colorLayouts[i] = desiredColorLayouts[i];
+                    beginOps.hasColorLayouts = true;
+                    hasBeginOps = true;
                 }
             }
             if (depthRecord != nullptr && Images::DepthOptimalLayoutEnabled()) {
@@ -11473,7 +11472,7 @@ private:
                     hasBeginOps = true;
                 }
             }
-            pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, hasBeginOps ? &beginOps : nullptr);
+            pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
             lastGraphicsHeapLayout = VK_NULL_HANDLE;
             lastGraphicsHeapSet = VK_NULL_HANDLE;
         }
@@ -11875,7 +11874,8 @@ private:
             askOrigin = "target";
             auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed, &replaced);
             if (owned == nullptr && ownedWhy.empty()) {
-                auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy);
+                const bool needStorage = !Images::ColorOptimalLayoutEnabled() || storageSurfaceAddresses.contains(ownedKey->surface.address);
+                auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, needStorage);
                 poisonRecord(context, adopted.get());
                 if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
                 if (adopted != nullptr && (ownedKey->surface.mips > 1u || zeroesAllNewTargets()) && zeroesNewChains() && context.recorder != nullptr) zeroRecord(context, *context.recorder, *table, *adopted);
@@ -11886,6 +11886,11 @@ private:
             applyMetadataClear(context, owned, recordingProgram);
             auto* ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
             if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
+            if (!ownedVulkan->AllowsFormat(color.format)) {
+                promoteSurfaceToStorage(context, owned);
+                ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
+                if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
+            }
             view = ownedVulkan->AttachmentView(color.format, color.mip, containingLayer + ownedResource.baseArray + color.arraySlice, std::max(color.layers, 1u), ownedWhy);
             if (view == VK_NULL_HANDLE) return refuse(ownedWhy);
             return owned;
@@ -12031,10 +12036,8 @@ private:
                 const auto layers = std::max(source->Geometry().imageLayers, 1u);
                 if (first + layers > targetLayers) continue;
                 const auto commands = context.recorder->Commands();
-                source->EnsureGeneral(commands);
-                target->EnsureGeneral(commands);
                 const auto levels = std::min(targetLevels, static_cast<std::uint32_t>(std::max<std::size_t>(source->Geometry().mips.size(), 1u)));
-                Images::CopyImageContent(context, commands, source->Image(), target->Image(), record->key.width, record->key.height, levels, layers, first);
+                Images::CopySurfaceContent(context, commands, *source, *target, levels, layers, first);
                 context.recorder->Keep(held);
                 if (table.ChangedSinceWrite(*held)) totals.layersAbsorbedOverChanges++;
                 totals.layersAbsorbed++;
@@ -12487,7 +12490,7 @@ private:
                 else if (held->retired) totals.storageMemoMisses[2]++;
                 else if (!held->seeded) totals.storageMemoMisses[3]++;
                 else if (held->device == nullptr) totals.storageMemoMisses[4]++;
-                if (held != nullptr && held->seeded && !held->retired && held->device != nullptr) {
+                if (held != nullptr && held->seeded && !held->retired && held->device != nullptr && held->device->SupportsStorage() && memoEntry->surfaceGeneration == held->generation) {
                     const auto currentFrame = hoist != nullptr ? hoist->currentFrame : ResidencyService::Get().Frame();
                     if (memoEntry->touchedFrame != currentFrame) {
                         table->Touch(*held);
@@ -12575,7 +12578,7 @@ private:
         bool created = false;
         if (record == nullptr && why.empty()) {
             layer = 0;
-            record = table->Create(surface, request.words, why);
+            record = table->Create(surface, request.words, why, true);
             created = record != nullptr;
             poisonRecord(context, record.get());
             if ((replaced || ((request.flags & Heap::RequestFlag::Written) != 0u && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u))) && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
@@ -12587,6 +12590,9 @@ private:
                 }
                 absorbLayers(context, *table, record, absorbed);
             }
+        }
+        if (record != nullptr && record->device != nullptr && !record->device->SupportsStorage()) {
+            promoteSurfaceToStorage(context, record);
         }
         applyMetadataClear(context, record, program);
         flushPendingSurfaceClear(context, record);
@@ -12613,7 +12619,7 @@ private:
             const auto batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
             const auto sharedNow = Events::Shared().Serial();
             const auto cleanNow = (!record->gpuNewer && !record->mirrorStale) ? sharedNow : 0u;
-            auto [inserted, _] = storageMemos.insert_or_assign(memoKey, SampledMemo{record, 0, 0, layer, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, batchSerial, cachedImage, cleanNow});
+            auto [inserted, _] = storageMemos.insert_or_assign(memoKey, SampledMemo{record, 0, 0, layer, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, batchSerial, cachedImage, cleanNow, record->generation});
             storageFastKeys[fastSlot] = memoKey;
             storageFastPtrs[fastSlot] = &inserted->second;
             if (imageOut != nullptr) *imageOut = cachedImage;
@@ -12743,9 +12749,9 @@ private:
         return true;
     }
 
-    bool bindOwnedSampled(const Context& context, const Resolve::ResolvedStage& stage, std::vector<std::uint32_t>& slots, const Heap::DeferredImage& deferred, const SampledHoist* hoist = nullptr) {
+    bool bindOwnedSampled(const Context& context, const Resolve::ResolvedStage& stage, std::vector<std::uint32_t>& slots, const Heap::DeferredImage& deferred, const SampledHoist* hoist = nullptr, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0) {
         std::uint32_t slot = 0;
-        if (!ownedSampledSlot(context, stage.program, deferred, slot, nullptr, nullptr, hoist)) return false;
+        if (!ownedSampledSlot(context, stage.program, deferred, slot, nullptr, nullptr, hoist, true, true, nullptr, nullptr, feedbackDepthAddress, feedbackStencilAddress)) return false;
         slots[deferred.index] = slot;
         return true;
     }
@@ -12782,7 +12788,7 @@ private:
         return containing;
     }
 
-    bool trySampledMemoHit(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, std::shared_ptr<Images::DepthRecord>* boundDepth = nullptr) {
+    bool trySampledMemoHit(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, std::shared_ptr<Images::DepthRecord>* boundDepth = nullptr, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0) {
         const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
         if (!memoizes) return false;
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
@@ -12811,10 +12817,14 @@ private:
                 }
             }
             if (depthRecord != nullptr && depthOk) {
+                if ((feedbackDepthAddress != 0u && memoEntry->depthAddress == feedbackDepthAddress) || (feedbackStencilAddress != 0u && memoEntry->depthAddress == feedbackStencilAddress)) return false;
                 if (depthRecord->PendingClear() && context.recorder != nullptr) {
                     const auto clearCmd = context.recorder->Commands();
                     depthRecord->FlushPendingClear(clearCmd);
                     if (Images::DepthOptimalLayoutEnabled()) depthRecord->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                }
+                if (Images::DepthOptimalLayoutEnabled() && depthRecord->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    noteDepthInAttachmentLayout(depthRecord);
                 }
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
@@ -12856,7 +12866,7 @@ private:
                     depthOk = true;
                 }
             }
-            if (record != nullptr && record->seeded && !record->retired && record->device != nullptr && depthOk) {
+            if (record != nullptr && record->seeded && !record->retired && record->device != nullptr && memoEntry->surfaceGeneration == record->generation && depthOk) {
                 const auto currentFrame = hoist != nullptr ? hoist->currentFrame : ResidencyService::Get().Frame();
                 if (memoEntry->touchedFrame != currentFrame) {
                     table->Touch(*record);
@@ -12893,6 +12903,9 @@ private:
                     }
                 }
                 if (boundSlotOk) {
+                    if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                        noteColorInAttachmentLayout(record);
+                    }
                     const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u);
                     if (hasHooks) {
                         if (sourcesOfProgram() != 0u) noteSampledSource(Downgrades::ProgramHash(codeAddress), record->key.address, record->key.bytes);
@@ -12921,11 +12934,11 @@ private:
         return false;
     }
 
-    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true, bool checkMemo = true, const Images::ImageKey* predecoded = nullptr, std::shared_ptr<Images::DepthRecord>* boundDepth = nullptr) {
+    bool ownedSampledSlot(const Context& context, const Resolve::StageProgram& program, const Heap::DeferredImage& deferred, std::uint32_t& boundSlot, std::shared_ptr<const void>* bound = nullptr, std::shared_ptr<Images::Surface>* boundRecord = nullptr, const SampledHoist* hoist = nullptr, bool creates = true, bool checkMemo = true, const Images::ImageKey* predecoded = nullptr, std::shared_ptr<Images::DepthRecord>* boundDepth = nullptr, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0) {
         const auto codeAddress = program.codeAddress;
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return false;
-        if (checkMemo && trySampledMemoHit(context, program, deferred, boundSlot, bound, boundRecord, hoist, boundDepth)) return true;
+        if (checkMemo && trySampledMemoHit(context, program, deferred, boundSlot, bound, boundRecord, hoist, boundDepth, feedbackDepthAddress, feedbackStencilAddress)) return true;
         const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
         const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
@@ -12987,16 +13000,20 @@ private:
                         totals.depthLayersSampled++;
                     }
                 }
+                const bool depthFeedback = (feedbackDepthAddress != 0u && surface.address == feedbackDepthAddress) || (feedbackStencilAddress != 0u && surface.address == feedbackStencilAddress);
                 if (depth->PendingClear() && context.recorder != nullptr) {
                     const auto clearCmd = context.recorder->Commands();
                     depth->FlushPendingClear(clearCmd);
-                    if (Images::DepthOptimalLayoutEnabled()) depth->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                    if (Images::DepthOptimalLayoutEnabled() && !depthFeedback) depth->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
                 }
                 const auto depthView = !stencilPlane && arrayKind && gathersDepthArrays() ? depth->SampledArrayView() : depth->SampledView(stencilPlane);
-                const VkImageLayout depthSampleLayout = Images::DepthOptimalLayoutEnabled() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                const VkImageLayout depthSampleLayout = (Images::DepthOptimalLayoutEnabled() && !depthFeedback) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                if (depthSampleLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL && depth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    noteDepthInAttachmentLayout(depth);
+                }
                 std::uint32_t depthSlot = 0;
                 if (depthView != VK_NULL_HANDLE && Resolve::BindViewSlot(deferred.request, reinterpret_cast<std::uint64_t>(depthView), depthSampleLayout, depth, depthSlot)) {
-                    if (memoizes && key->view.baseArray == 0u) {
+                    if (memoizes && !depthFeedback && key->view.baseArray == 0u) {
                         if (sampledMemos.size() >= SampledMemosKept) {
                             sampledMemos.clear();
                             sampledFastPtrs.fill(nullptr);
@@ -13030,7 +13047,8 @@ private:
         if (record == nullptr && !creates) return false;
         if (record == nullptr && why.empty()) {
             layer = 0;
-            record = table->Create(surface, deferred.request.words, why);
+            const bool needStorage = (!Images::ColorOptimalLayoutEnabled() && Graphics::BlockWidth(surface.format) == 1u) || storageSurfaceAddresses.contains(surface.address);
+            record = table->Create(surface, deferred.request.words, why, needStorage);
             poisonRecord(context, record.get());
             record = table->Seed(record);
             if (record != nullptr) {
@@ -13061,11 +13079,21 @@ private:
         if (record != nullptr && sourcesOfProgram() == 0 && !targetTraceList().empty() && tracedProgram(Downgrades::ProgramHash(codeAddress)) && targetTraceLines.fetch_add(1, std::memory_order_relaxed) < (targetTraceList() == "all" ? 20000u : 400u)) {
             std::fprintf(stderr, "[recode-sampled] program %016llx slot %u kind %u 0x%llx %ux%u mips %u view levels %u-%u layers %u-%u format %u -> record 0x%llx mips %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), deferred.index, deferred.request.kind, static_cast<unsigned long long>(surface.address), surface.width, surface.height, surface.mips, viewKey.baseLevel, viewKey.lastLevel, viewKey.baseArray, viewKey.lastArray, viewKey.format, static_cast<unsigned long long>(record->key.address), record->key.mips);
         }
-        const auto view = record != nullptr ? record->device->View(viewKey, deferred.request.kind, why) : std::uint64_t{0};
+        auto view = record != nullptr ? record->device->View(viewKey, deferred.request.kind, why) : std::uint64_t{0};
+        if (view == 0u && record != nullptr) {
+            if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && !vulkan->AllowsAllFormats()) {
+                promoteSurfaceToStorage(context, record);
+                why.clear();
+                view = record->device->View(viewKey, deferred.request.kind, why);
+            }
+        }
         std::uint32_t slot = 0;
         if (view == 0u || !Resolve::BindViewSlot(deferred.request, view, record->device->Layout(), record, slot)) {
             noteRefusedImage("sampled: " + (why.empty() ? std::string("another shape of a recode record") : why));
             return false;
+        }
+        if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            noteColorInAttachmentLayout(record);
         }
         boundSlot = slot;
         if (memoizes && record->seeded && !record->retired) {
@@ -13075,7 +13103,7 @@ private:
             }
             const auto sharedNow = Events::Shared().Serial();
             const auto cleanNow = (!record->gpuNewer && !record->mirrorStale) ? sharedNow : 0u;
-            auto& stored = (sampledMemos[memoKey] = SampledMemo{record, view, depthGeneration, 0u, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, 0u, VK_NULL_HANDLE, cleanNow});
+            auto& stored = (sampledMemos[memoKey] = SampledMemo{record, view, depthGeneration, 0u, sharedNow, ResidencyService::Get().Frame(), slot, Resolve::HeapDevice(), {}, 0, false, 0u, VK_NULL_HANDLE, cleanNow, record->generation});
             sampledFastKeys[fastSlot] = memoKey;
             sampledFastPtrs[fastSlot] = &stored;
         }
@@ -13619,6 +13647,162 @@ private:
         }
         depthsInAttachmentLayout.resize(kept);
     }
+
+    std::vector<std::shared_ptr<Images::Surface>> colorsInAttachmentLayout;
+    std::unordered_set<std::uint64_t> storageSurfaceAddresses;
+
+    void noteColorInAttachmentLayout(const std::shared_ptr<Images::Surface>& record) {
+        if (record == nullptr || !Images::ColorOptimalLayoutEnabled()) return;
+        if (std::ranges::find(colorsInAttachmentLayout, record) == colorsInAttachmentLayout.end()) {
+            colorsInAttachmentLayout.push_back(record);
+        }
+    }
+
+    void transitionColorsForSamplingCommands(const Context& context, VkCommandBuffer commands, std::span<const std::shared_ptr<Images::Surface>> keepAttached = {}) {
+        if (!Images::ColorOptimalLayoutEnabled() || colorsInAttachmentLayout.empty()) return;
+        std::vector<VkImageMemoryBarrier> barriers;
+        barriers.reserve(colorsInAttachmentLayout.size());
+        VkPipelineStageFlags srcStages = 0u;
+        std::size_t kept = 0;
+        for (std::size_t index = 0; index < colorsInAttachmentLayout.size(); ++index) {
+            auto& record = colorsInAttachmentLayout[index];
+            if (record == nullptr || record->retired || record->device == nullptr) continue;
+            auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+            if (vulkan == nullptr || !vulkan->OptimalLayout()) continue;
+            bool isTarget = false;
+            for (const auto& target : keepAttached) {
+                if (target.get() == record.get()) {
+                    isTarget = true;
+                    break;
+                }
+            }
+            if (isTarget) {
+                if (kept != index) colorsInAttachmentLayout[kept] = std::move(record);
+                ++kept;
+                continue;
+            }
+            const VkImageLayout from = vulkan->CurrentLayout();
+            if (from == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) continue;
+            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            if (from == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                srcStages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            } else if (from == VK_IMAGE_LAYOUT_UNDEFINED) {
+                const bool reused = vulkan->TakeRecycled() || vulkan->Initialized();
+                barrier.srcAccessMask = reused ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
+                srcStages |= reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            } else {
+                barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                srcStages |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            }
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            barrier.oldLayout = from;
+            barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = vulkan->Image();
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
+            barriers.push_back(barrier);
+            vulkan->SetLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        colorsInAttachmentLayout.resize(kept);
+        if (!barriers.empty()) {
+            context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, srcStages != 0u ? srcStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data());
+        }
+    }
+
+    void transitionColorsForSampling(const Context& context, Graphics::Recorder& recorder) {
+        if (!Images::ColorOptimalLayoutEnabled() || colorsInAttachmentLayout.empty()) return;
+        bool anyTransition = false;
+        for (const auto& record : colorsInAttachmentLayout) {
+            if (record == nullptr || record->retired || record->device == nullptr) continue;
+            auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+            if (vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                anyTransition = true;
+                break;
+            }
+        }
+        if (!anyTransition) {
+            colorsInAttachmentLayout.clear();
+            return;
+        }
+        transitionColorsForSamplingCommands(context, recorder.Commands());
+    }
+
+    void promoteSurfaceToStorage(const Context& context, const std::shared_ptr<Images::Surface>& record) {
+        if (record == nullptr || record->device == nullptr) return;
+        auto* oldVulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+        if (oldVulkan == nullptr || (oldVulkan->SupportsStorage() && oldVulkan->AllowsAllFormats())) return;
+        if (storageSurfaceAddresses.size() >= 65536u) storageSurfaceAddresses.clear();
+        storageSurfaceAddresses.insert(record->key.address);
+        auto replacement = std::make_shared<Images::VulkanSurface>(oldVulkan->DeviceContext(), oldVulkan->Resource(), oldVulkan->Geometry(), oldVulkan->Format(), true);
+        if (context.recorder != nullptr) {
+            const auto commands = context.recorder->Commands();
+            if (oldVulkan->PendingClear()) oldVulkan->FlushPendingClear(commands);
+            if (oldVulkan->Initialized() && oldVulkan->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED) {
+                const auto levels = static_cast<std::uint32_t>(std::max<std::size_t>(oldVulkan->Geometry().mips.size(), 1u));
+                const auto layers = oldVulkan->Volume() ? 1u : std::max(oldVulkan->Geometry().imageLayers, 1u);
+                Images::CopySurfaceContent(context, commands, *oldVulkan, *replacement, levels, layers, 0u);
+                replacement->EnsureLayout(commands, VK_IMAGE_LAYOUT_GENERAL);
+            } else {
+                replacement->EnsureGeneral(commands);
+            }
+            context.recorder->Keep(record->device);
+        }
+        record->device = std::move(replacement);
+        Images::RaiseGeneration(*record);
+        std::erase_if(colorsInAttachmentLayout, [&](const std::shared_ptr<Images::Surface>& held) { return held.get() == record.get(); });
+        recordTargetMemo = {};
+        crossPassTargets = {};
+        sampledMemos.clear();
+        sampledFastPtrs.fill(nullptr);
+        storageMemos.clear();
+        storageFastPtrs.fill(nullptr);
+        const auto invalidateTablePos = [&](TableImages& held, std::size_t position) {
+            if (position < held.records.size() && held.records[position].get() == record.get()) {
+                held.records[position].reset();
+                if (position < held.owners.size()) held.owners[position].reset();
+                const auto block = position / TableImages::OwnerBlockSize;
+                if (block < held.ownerBlocks.size()) held.ownerBlocks[block].reset();
+                if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
+                if (!held.retiredScanAll) held.retiredPositions.push_back(position);
+                if (held.bound != nullptr) {
+                    retireMapId(held.bound->id);
+                    held.bound.reset();
+                }
+            }
+        };
+        if (const auto rt = recordTables.find(record.get()); rt != recordTables.end()) {
+            for (const auto& [lineage, position] : rt->second) {
+                if (const auto held = tableImages.find(lineage); held != tableImages.end()) invalidateTablePos(held->second, position);
+            }
+            recordTables.erase(rt);
+        } else {
+            for (auto& [lineage, held] : tableImages) {
+                for (std::size_t pos = 0; pos < held.records.size(); ++pos) invalidateTablePos(held, pos);
+            }
+        }
+        totals.surfacesPromoted++;
+    }
+
+public:
+    void PrepareDisplayRecord(const Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut) {
+        std::lock_guard lock(mutex);
+        auto record = std::static_pointer_cast<Images::Surface>(owner);
+        if (record == nullptr || record->device == nullptr) return;
+        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+        if (vulkan == nullptr) return;
+        if (vulkan->PendingClear() && context.recorder != nullptr) vulkan->FlushPendingClear(context.recorder->Commands());
+        if (needsR32UintView && !vulkan->AllowsFormat(VK_FORMAT_R32_UINT)) {
+            promoteSurfaceToStorage(context, record);
+            vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+            if (vulkan == nullptr) return;
+        }
+        imageOut = vulkan->Image();
+        layoutOut = vulkan->CurrentLayout();
+    }
+
+private:
 
     struct PendingGhost {
         std::shared_ptr<Images::Surface> record;
@@ -14748,6 +14932,11 @@ std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t 
     }
     if (tracesFlips()) noteFlipTracePresent(nullptr, address);
     return std::nullopt;
+}
+
+void PrepareDisplayRecord(const Graphics::Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut) {
+    if (owner == nullptr) return;
+    shared().PrepareDisplayRecord(context, owner, needsR32UintView, imageOut, layoutOut);
 }
 
 struct SampleLandingSlots {

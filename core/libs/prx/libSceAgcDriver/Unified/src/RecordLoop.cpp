@@ -56,7 +56,7 @@ std::chrono::microseconds waitSubmitInterval() {
     static const auto interval = [] {
         const char* value = std::getenv("APS5_RECODE_WAIT_SUBMIT_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 16000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
     }();
     return interval;
 }
@@ -73,7 +73,7 @@ std::chrono::microseconds recorderLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 12000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 3000u);
     }();
     return deadline;
 }
@@ -81,7 +81,7 @@ std::chrono::microseconds passLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 16000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
     }();
     return deadline;
 }
@@ -89,7 +89,7 @@ std::chrono::microseconds idleSubmitDelay() {
     static const auto delay = [] {
         const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 6000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 1500u);
     }();
     return delay;
 }
@@ -896,12 +896,7 @@ public:
     [[nodiscard]] bool AwaitsOwnWork() const {
         if (!parked) return false;
         if (parkedForPipeline || parked->operation.kind == OpKind::RenderingWait) return true;
-        static const bool guestOnly = std::getenv("APS5_RECODE_WAITS_FROM_GUEST") != nullptr;
-        const auto& op = parked->operation;
-        if (!LabelsPending(op.address, static_cast<std::size_t>(op.size))) return false;
-        if (guestOnly) return true;
-        return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(op.address)), static_cast<std::size_t>(op.size)) &&
-            Pm4::WaitCompares(op.function, op.value, op.mask, Pm4::LoadLabel(op.address, static_cast<std::size_t>(op.size)));
+        return LabelsPending(parked->operation.address, static_cast<std::size_t>(parked->operation.size));
     }
 
     [[nodiscard]] std::uint32_t Queue() const {
@@ -1461,10 +1456,7 @@ private:
             }
         } encoderBatch(!parkable);
         stage("recording a draw");
-        const auto& drawContext = device.graphicsContextRef();
-        const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
-        const bool itemNeedsPrepatch = Record::NeedsIndirectPrepatch(drawContext, *item.resolved, *item.parameters);
-        if ((itemNeedsPrepatch || !passOpen) && item.resolved->state != nullptr) {
+        if (Record::NeedsIndirectPrepatch(device.graphicsContextRef(), *item.resolved, *item.parameters)) {
             const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
                 for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
                     if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
@@ -1479,10 +1471,12 @@ private:
                 if (a.depth.has_value() && a.depth->address != b.depth->address) return false;
                 return true;
             };
-            if (!hasNonTargetWrite(*item.resolved)) {
+            if (item.resolved->state != nullptr && !hasNonTargetWrite(*item.resolved)) {
+                const auto& drawContext = device.graphicsContextRef();
+                const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
                 std::vector<Record::IndirectPrepatchItem> batch;
                 batch.reserve(256);
-                if (itemNeedsPrepatch) batch.push_back({item.resolved.get(), &*item.parameters});
+                batch.push_back({item.resolved.get(), &*item.parameters});
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenTargets;
                 const auto collectTargets = [&](const Resolve::ResolvedDraw& resolved) {
                     for (std::size_t index = resolved.targetBegin; index < resolved.targetEnd && index < resolved.uses.size(); ++index) {
@@ -1498,14 +1492,12 @@ private:
                     return false;
                 };
                 collectTargets(*item.resolved);
-                const bool requireSameTargets = passOpen || !itemNeedsPrepatch;
                 QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
                     if (batch.size() >= 256u) return false;
-                    if (next.operation.kind == OpKind::Marker) return true;
                     if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
                     if (next.colorMetadataPass != nullptr || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
                     if (next.operation.submission != item.operation.submission) return false;
-                    if (requireSameTargets && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
+                    if (passOpen && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
                     if (hasNonTargetWrite(*next.resolved)) return false;
                     if (next.parameters->indirect.has_value()) {
                         const auto& ind = *next.parameters->indirect;
@@ -1519,7 +1511,7 @@ private:
                     collectTargets(*next.resolved);
                     return true;
                 });
-                if (batch.size() >= 2u || (!passOpen && !batch.empty())) Record::PrepatchIndirectArguments(drawContext, batch);
+                if (batch.size() >= 2u) Record::PrepatchIndirectArguments(drawContext, batch);
             }
         }
         if (Record::RecordResolved(device.graphicsContextRef(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
@@ -1709,10 +1701,6 @@ private:
     }
 
     void submitSoon(Graphics::Recorder& recorder) {
-        if (recorder.RenderPassOpen() && !Graphics::Recorder::PendingUrgentSince().has_value()) {
-            totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
         const auto now = TickClock::now();
         const auto recentSubmit = loadSharedSubmit();
         if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < waitSubmitInterval()) {

@@ -22,10 +22,11 @@ public:
         std::uint32_t kind;
         std::uint32_t slot;
         std::uint64_t handle;
+        std::uint32_t layout = 0;
     };
     std::vector<Write> writes;
 
-    void WriteImage(std::uint32_t kind, std::uint32_t slot, std::uint64_t view, std::uint32_t) override { writes.push_back({kind, slot, view}); }
+    void WriteImage(std::uint32_t kind, std::uint32_t slot, std::uint64_t view, std::uint32_t layout) override { writes.push_back({kind, slot, view, layout}); }
     void WriteSampler(std::uint32_t slot, std::uint64_t sampler) override { writes.push_back({SamplerKind, slot, sampler}); }
 };
 
@@ -41,6 +42,8 @@ void testImageSlotsSkipThePlaceholder() {
     Expect(table.ImageSlot(1, {0x20, 0, owner}) == 2u, "a second view takes slot 2");
     Expect(table.ImageSlot(2, {0x30, 0, owner}) == 1u, "each kind numbers its own slots");
     Expect(table.ImageSlot(1, {0x10, 0, owner}) == 1u && device.writes.size() == 3u && table.Counts().hits == 1u, "the same live view keeps its slot and is written once");
+    Expect(table.ImageSlot(1, {0x10, 5u, owner}) == 3u && device.writes.size() == 4u && device.writes.back().layout == 5u, "the same view with another layout gets its own slot");
+    Expect(table.ImageSlot(1, {0x10, 5u, owner}) == 3u && table.ImageSlot(1, {0x10, 0, owner}) == 1u && device.writes.size() == 4u, "distinct layouts of the same view hit independently");
     Expect(table.ImageSlot(0, {0x40, 0, owner}) == NoSlot && table.ImageSlot(SamplerKind, {0x40, 0, owner}) == NoSlot, "kinds outside the image range have no slots");
     Expect(table.ImageSlot(LastSampledKind + 1u, {0x40, 0, owner}) == 1u, "storage kinds have their own slots");
     SlotTable noStorage(device, SampledSlots, SamplerSlots, 0u);

@@ -454,7 +454,7 @@ bool sameShape(const SurfaceKey& left, const SurfaceKey& right) {
 
 }
 
-std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource) {
+std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, bool requireStorage) {
     std::lock_guard lock(mutex);
     const auto take = [&](auto it) {
         auto revived = std::move(it->second);
@@ -466,10 +466,13 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
     };
     static const bool revivesShared = std::getenv("APS5_RECODE_PARKED_REVIVE_SHARED") != nullptr;
     const auto free = [&](const auto& device) { return revivesShared || device.use_count() == 1; };
+    const auto usageMatches = [&](const auto& candidate) {
+        return requireStorage ? candidate->SupportsStorage() : !candidate->SupportsStorage();
+    };
     const bool across = revivesAcrossAddresses();
     auto shapeMatch = parked.end();
     for (auto it = parked.begin(); it != parked.end(); ++it) {
-        if (!free(it->second)) continue;
+        if (!free(it->second) || !usageMatches(it->second)) continue;
         if (it->first == key && it->second->Matches(resource)) return take(it);
         if (across && shapeMatch == parked.end() && sameShape(it->first, key) && it->second->MatchesShape(resource)) shapeMatch = it;
     }
@@ -513,22 +516,22 @@ void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<De
     recreatedWhy.clear();
 }
 
-std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
+std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason, bool requireStorage) {
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
         if (revivesFromWords()) {
             const auto decoded = Graphics::TryDecodeTextureResource(words);
             if (decoded.rejection == nullptr) {
-                if (auto revived = takeParked(key, decoded.resource)) return revived;
+                if (auto revived = takeParked(key, decoded.resource, requireStorage)) return revived;
             }
         }
-        return device.Create(key, words, why);
+        return requireStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why);
     }, reason);
 }
 
-std::shared_ptr<Surface> SurfaceTable::CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
+std::shared_ptr<Surface> SurfaceTable::CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason, bool requireStorage) {
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
-        if (auto revived = takeParked(key, resource)) return revived;
-        return device.CreateFromResource(key, resource, why);
+        if (auto revived = takeParked(key, resource, requireStorage)) return revived;
+        return device.CreateFromResourceWithUsage(key, resource, requireStorage, why);
     }, reason);
 }
 

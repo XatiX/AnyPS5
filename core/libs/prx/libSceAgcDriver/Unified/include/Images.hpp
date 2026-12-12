@@ -71,6 +71,7 @@ public:
     [[nodiscard]] virtual std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string& reason) = 0;
     [[nodiscard]] virtual std::uint32_t Layout() const = 0;
     [[nodiscard]] virtual std::uintptr_t NativeImageHandle() const noexcept { return 0; }
+    [[nodiscard]] virtual bool SupportsStorage() const noexcept { return true; }
     [[nodiscard]] virtual bool HasPendingClear() const noexcept { return false; }
     [[nodiscard]] virtual bool Matches(const Graphics::GuestTextureResource&) const { return false; }
     [[nodiscard]] virtual bool MatchesShape(const Graphics::GuestTextureResource&) const { return false; }
@@ -82,7 +83,12 @@ class SurfaceDevice {
 public:
     virtual ~SurfaceDevice() = default;
     [[nodiscard]] virtual std::shared_ptr<DeviceSurface> Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) = 0;
+    [[nodiscard]] virtual std::shared_ptr<DeviceSurface> CreateStorage(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) { return Create(key, words, reason); }
     [[nodiscard]] virtual std::shared_ptr<DeviceSurface> CreateFromResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason);
+    [[nodiscard]] virtual std::shared_ptr<DeviceSurface> CreateFromResourceWithUsage(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, bool requireStorage, std::string& reason) {
+        static_cast<void>(requireStorage);
+        return CreateFromResource(key, resource, reason);
+    }
 };
 
 struct Surface {
@@ -183,8 +189,8 @@ public:
     [[nodiscard]] bool HasWork() const { return hasWork.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> TakeWork();
     void MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_t imageStamp);
-    [[nodiscard]] std::shared_ptr<Surface> Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason);
-    [[nodiscard]] std::shared_ptr<Surface> CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason);
+    [[nodiscard]] std::shared_ptr<Surface> Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason, bool requireStorage = false);
+    [[nodiscard]] std::shared_ptr<Surface> CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason, bool requireStorage = false);
     void MarkGpuWritten(Surface& surface);
     void ClearGpuNewer(Surface& surface);
     void MarkWrittenBack(Surface& surface);
@@ -248,7 +254,7 @@ private:
     std::optional<Found> findWith(const SurfaceKey& key, TCreate&& create, std::string& reason);
     template<typename TCreate>
     std::shared_ptr<Surface> createWith(const SurfaceKey& key, TCreate&& create, std::string& reason);
-    std::shared_ptr<DeviceSurface> takeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource);
+    std::shared_ptr<DeviceSurface> takeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, bool requireStorage = false);
     void noteRecreated(const SurfaceKey& key, const std::shared_ptr<DeviceSurface>& created);
 
     SurfaceDevice& device;

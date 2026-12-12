@@ -10,7 +10,8 @@ std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image) {
     if (kind < FirstImageKind || kind > LastStorageKind || capacity <= 1u || image.view == 0u || image.owner == nullptr) return NoSlot;
     std::lock_guard lock(mutex);
     auto& table = kinds[kind];
-    if (const auto found = table.slots.find(image.view); found != table.slots.end()) {
+    const SlotKey slotKey{image.view, image.layout};
+    if (const auto found = table.slots.find(slotKey); found != table.slots.end()) {
         if (!found->second.owner.expired()) {
             counts.hits++;
             return found->second.index;
@@ -42,7 +43,7 @@ std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image) {
         counts.full++;
         return NoSlot;
     }
-    table.slots.emplace(image.view, Entry{index, image.owner});
+    table.slots.emplace(slotKey, Entry{index, image.owner});
     device.WriteImage(kind, index, image.view, image.layout);
     counts.writes++;
     return index;

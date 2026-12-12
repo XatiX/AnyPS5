@@ -106,7 +106,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_PENDING_GHOSTS` | `off` | `1` | Experimental opt-in for live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges`. |
 | `APS5_RECODE_INTERPROC_WRITE_ONLY` | `off` | `1` | Experimental opt-in for interprocedural helper analysis in `SpirvKnownBufferWriteOnlyMask`. |
 | `APS5_RECODE_LAND_STAGED_AFTER_BATCH` | `off` | `1` | Experimental opt-in for eager `LandStagedPages` callbacks on the batch-reap thread. |
-| `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `off` | `1` | Experimental opt-in for optimal `DepthRecord` image layouts under dynamic rendering (`GENERAL` by default). |
+| `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `on` | `0` | Transitions `DepthRecord` images between `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_READ_ONLY_OPTIMAL` / `TRANSFER_*_OPTIMAL` under dynamic rendering so hardware HTILE stays active. |
+| `APS5_RECODE_COLOR_OPTIMAL_LAYOUT` | `on` | `0` | Creates non-storage color surfaces without `VK_IMAGE_USAGE_STORAGE_BIT` and with narrow `VkImageFormatListCreateInfo`, using `COLOR_ATTACHMENT_OPTIMAL` / `SHADER_READ_ONLY_OPTIMAL` / `TRANSFER_*_OPTIMAL` (with lazy promotion to storage/mutable) so hardware DCC stays active. |
 
 ---
 
@@ -115,11 +116,11 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | Variable | Example Value | What it does |
 |---|---|---|
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
-| `APS5_RECODE_WAIT_SUBMIT_US` | `16000` | Microseconds between open-batch submits triggered by non-urgent label stores or parked waits (`0`/unset keeps `16000`). |
+| `APS5_RECODE_WAIT_SUBMIT_US` | `8000` | Microseconds between open-batch submits triggered by non-urgent label stores or parked waits (`0`/unset keeps `8000`). |
 | `APS5_RECODE_URGENT_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending urgent EOP interrupt completion (`0`/unset keeps `250`). |
-| `APS5_RECODE_LABEL_DEADLINE_US` | `12000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `12000`). |
-| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `16000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `16000`). |
-| `APS5_RECODE_IDLE_SUBMIT_US` | `6000` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `6000`). |
+| `APS5_RECODE_LABEL_DEADLINE_US` | `3000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `3000`). |
+| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `8000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `8000`). |
+| `APS5_RECODE_IDLE_SUBMIT_US` | `1500` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `1500`). |
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
 | `APS5_RECODE_PENDING_LIMIT` | `24` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
