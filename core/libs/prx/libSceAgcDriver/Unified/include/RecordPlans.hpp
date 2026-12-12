@@ -468,6 +468,8 @@ struct Plan {
     std::array<std::uint8_t, 16> vertexAlignments{};
     std::uint8_t vertexAlignmentCount = 0;
     bool vertexAlignmentsValid = false;
+    std::uint32_t vertexZeroNullMask = 0;
+    std::uint64_t vertexFormatKey = 0;
     std::uint64_t pipelineHash = 0;
     std::uint64_t mainLayout = 0;
     std::uint64_t fragmentLayout = 0;

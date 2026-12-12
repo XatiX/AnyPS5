@@ -24,6 +24,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -55,7 +56,7 @@ std::chrono::microseconds waitSubmitInterval() {
     static const auto interval = [] {
         const char* value = std::getenv("APS5_RECODE_WAIT_SUBMIT_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 16000u);
     }();
     return interval;
 }
@@ -72,7 +73,7 @@ std::chrono::microseconds recorderLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 3000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 12000u);
     }();
     return deadline;
 }
@@ -80,7 +81,7 @@ std::chrono::microseconds passLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 16000u);
     }();
     return deadline;
 }
@@ -88,7 +89,7 @@ std::chrono::microseconds idleSubmitDelay() {
     static const auto delay = [] {
         const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 1500u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 6000u);
     }();
     return delay;
 }
@@ -371,8 +372,14 @@ bool reached(const Progress& progress, std::uint64_t submission, std::uint32_t o
 
 struct PendingLabels {
     std::mutex mutex;
-    std::multimap<std::uint64_t, std::uint64_t> ranges;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::atomic<std::size_t> count{0};
+    std::array<std::atomic<std::uint64_t>, 4> bloom{};
 };
+
+std::uint32_t pendingLabelBloomBit(std::uint64_t page) noexcept {
+    return static_cast<std::uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 56u);
+}
 
 PendingLabels& pendingLabels() {
     static PendingLabels held;
@@ -416,28 +423,79 @@ void awaitLabelChange(std::uint64_t seen, std::chrono::microseconds longest) {
 void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
     auto& shared = pendingLabels();
     std::lock_guard lock(shared.mutex);
-    shared.ranges.emplace(address, address + bytes);
+    const auto end = address + bytes;
+    shared.ranges.emplace_back(address, end);
+    if (bytes != 0u) {
+        const auto firstPage = address >> 12u;
+        const auto lastPage = (end - 1u) >> 12u;
+        if (lastPage - firstPage >= 64u) {
+            for (auto& word : shared.bloom) word.store(~std::uint64_t{0}, std::memory_order_release);
+        } else {
+            for (auto page = firstPage; page <= lastPage; ++page) {
+                const auto bit = pendingLabelBloomBit(page);
+                auto& word = shared.bloom[bit >> 6u];
+                const auto updated = word.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit & 63u));
+                word.store(updated, std::memory_order_release);
+            }
+        }
+    }
+    shared.count.store(shared.ranges.size(), std::memory_order_release);
 }
 
 void dropPendingLabel(std::uint64_t address, std::uint64_t bytes) {
     {
         auto& shared = pendingLabels();
         std::lock_guard lock(shared.mutex);
-        const auto [first, last] = shared.ranges.equal_range(address);
-        for (auto it = first; it != last; ++it) {
-            if (it->second != address + bytes) continue;
-            shared.ranges.erase(it);
+        const auto end = address + bytes;
+        for (std::size_t index = 0; index < shared.ranges.size(); ++index) {
+            if (shared.ranges[index].first != address || shared.ranges[index].second != end) continue;
+            shared.ranges[index] = shared.ranges.back();
+            shared.ranges.pop_back();
             break;
         }
+        std::array<std::uint64_t, 4> nextBloom{};
+        for (const auto& [begin, rangeEnd] : shared.ranges) {
+            if (rangeEnd <= begin) continue;
+            const auto firstPage = begin >> 12u;
+            const auto lastPage = (rangeEnd - 1u) >> 12u;
+            if (lastPage - firstPage >= 64u) {
+                nextBloom.fill(~std::uint64_t{0});
+                break;
+            }
+            for (auto page = firstPage; page <= lastPage; ++page) {
+                const auto bit = pendingLabelBloomBit(page);
+                nextBloom[bit >> 6u] |= std::uint64_t{1} << (bit & 63u);
+            }
+        }
+        for (std::size_t word = 0; word < nextBloom.size(); ++word) {
+            shared.bloom[word].store(nextBloom[word], std::memory_order_release);
+        }
+        shared.count.store(shared.ranges.size(), std::memory_order_release);
     }
     noteLabelChange();
 }
 
 bool LabelsPending(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0u) return false;
     auto& shared = pendingLabels();
+    if (shared.count.load(std::memory_order_acquire) == 0u) return false;
+    const auto end = address + bytes;
+    const auto firstPage = address >> 12u;
+    const auto lastPage = (end - 1u) >> 12u;
+    if (lastPage - firstPage < 64u) {
+        bool hit = false;
+        for (auto page = firstPage; page <= lastPage; ++page) {
+            const auto bit = pendingLabelBloomBit(page);
+            if ((shared.bloom[bit >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit & 63u))) != 0u) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) return false;
+    }
     std::lock_guard lock(shared.mutex);
-    for (auto it = shared.ranges.begin(); it != shared.ranges.end() && it->first < address + bytes; ++it) {
-        if (it->second > address) return true;
+    for (const auto& [begin, rangeEnd] : shared.ranges) {
+        if (begin < end && rangeEnd > address) return true;
     }
     return false;
 }
@@ -838,7 +896,12 @@ public:
     [[nodiscard]] bool AwaitsOwnWork() const {
         if (!parked) return false;
         if (parkedForPipeline || parked->operation.kind == OpKind::RenderingWait) return true;
-        return LabelsPending(parked->operation.address, static_cast<std::size_t>(parked->operation.size));
+        static const bool guestOnly = std::getenv("APS5_RECODE_WAITS_FROM_GUEST") != nullptr;
+        const auto& op = parked->operation;
+        if (!LabelsPending(op.address, static_cast<std::size_t>(op.size))) return false;
+        if (guestOnly) return true;
+        return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(op.address)), static_cast<std::size_t>(op.size)) &&
+            Pm4::WaitCompares(op.function, op.value, op.mask, Pm4::LoadLabel(op.address, static_cast<std::size_t>(op.size)));
     }
 
     [[nodiscard]] std::uint32_t Queue() const {
@@ -1398,7 +1461,10 @@ private:
             }
         } encoderBatch(!parkable);
         stage("recording a draw");
-        if (Record::NeedsIndirectPrepatch(device.graphicsContextRef(), *item.resolved, *item.parameters)) {
+        const auto& drawContext = device.graphicsContextRef();
+        const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
+        const bool itemNeedsPrepatch = Record::NeedsIndirectPrepatch(drawContext, *item.resolved, *item.parameters);
+        if ((itemNeedsPrepatch || !passOpen) && item.resolved->state != nullptr) {
             const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
                 for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
                     if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
@@ -1413,12 +1479,10 @@ private:
                 if (a.depth.has_value() && a.depth->address != b.depth->address) return false;
                 return true;
             };
-            if (item.resolved->state != nullptr && !hasNonTargetWrite(*item.resolved)) {
-                const auto& drawContext = device.graphicsContextRef();
-                const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
+            if (!hasNonTargetWrite(*item.resolved)) {
                 std::vector<Record::IndirectPrepatchItem> batch;
                 batch.reserve(256);
-                batch.push_back({item.resolved.get(), &*item.parameters});
+                if (itemNeedsPrepatch) batch.push_back({item.resolved.get(), &*item.parameters});
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenTargets;
                 const auto collectTargets = [&](const Resolve::ResolvedDraw& resolved) {
                     for (std::size_t index = resolved.targetBegin; index < resolved.targetEnd && index < resolved.uses.size(); ++index) {
@@ -1434,12 +1498,14 @@ private:
                     return false;
                 };
                 collectTargets(*item.resolved);
+                const bool requireSameTargets = passOpen || !itemNeedsPrepatch;
                 QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
                     if (batch.size() >= 256u) return false;
+                    if (next.operation.kind == OpKind::Marker) return true;
                     if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
                     if (next.colorMetadataPass != nullptr || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
                     if (next.operation.submission != item.operation.submission) return false;
-                    if (passOpen && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
+                    if (requireSameTargets && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
                     if (hasNonTargetWrite(*next.resolved)) return false;
                     if (next.parameters->indirect.has_value()) {
                         const auto& ind = *next.parameters->indirect;
@@ -1453,7 +1519,7 @@ private:
                     collectTargets(*next.resolved);
                     return true;
                 });
-                if (batch.size() >= 2u) Record::PrepatchIndirectArguments(drawContext, batch);
+                if (batch.size() >= 2u || (!passOpen && !batch.empty())) Record::PrepatchIndirectArguments(drawContext, batch);
             }
         }
         if (Record::RecordResolved(device.graphicsContextRef(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
@@ -1643,6 +1709,10 @@ private:
     }
 
     void submitSoon(Graphics::Recorder& recorder) {
+        if (recorder.RenderPassOpen() && !Graphics::Recorder::PendingUrgentSince().has_value()) {
+            totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         const auto now = TickClock::now();
         const auto recentSubmit = loadSharedSubmit();
         if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < waitSubmitInterval()) {
@@ -2205,7 +2275,7 @@ void runSharedThread() {
                 const decltype(closeBurstBatch)& close;
                 ~CloseBurstGuard() { close(); }
             } closeBurstGuard{closeBurstBatch};
-            for (std::uint32_t burst = 0; burst < 64u && !chosen->Parked(); ++burst) {
+            for (std::uint32_t burst = 0; burst < 256u && !chosen->Parked(); ++burst) {
                 if (burst != 0u) {
                     const auto next = queue.FrontSubmission();
                     if (!next || *next != lowest) break;

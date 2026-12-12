@@ -1927,25 +1927,36 @@ private:
                 for (const auto& deferred : resolved.deferredImages) {
                     if (deferred.request.resource >= imageCount || deferred.request.resource > 0xfffeu) {
                         allDirectImagesDeferred = false;
-                        deferredImageIndex.clear();
-                        deferredUseIndex.clear();
                         break;
                     }
                     deferredImageIndex.push_back(static_cast<std::uint16_t>(deferred.request.resource));
                     std::uint16_t matchedUse = 0xffffu;
                     try {
                         const auto baseAddr = Graphics::DecodeTextureResource(deferred.request.words).baseAddress;
-                        const bool isWrite = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
-                        for (std::size_t u = 0; u < learned.imageUses.size() && u <= 0xfffeu; ++u) {
-                            if (useClaimed[u] == 0u && learned.imageUses[u].memory.address == baseAddr && learned.imageUses[u].write == isWrite) {
-                                useClaimed[u] = 1u;
-                                matchedUse = static_cast<std::uint16_t>(u);
-                                break;
+                        if (baseAddr != 0u) {
+                            const bool isWrite = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
+                            for (std::size_t u = 0; u < learned.imageUses.size() && u <= 0xfffeu; ++u) {
+                                if (useClaimed[u] == 0u && learned.imageUses[u].memory.address == baseAddr && learned.imageUses[u].write == isWrite) {
+                                    useClaimed[u] = 1u;
+                                    matchedUse = static_cast<std::uint16_t>(u);
+                                    break;
+                                }
                             }
                         }
                     } catch (const std::exception&) {
                     }
+                    if (matchedUse == 0xffffu) {
+                        allDirectImagesDeferred = false;
+                        break;
+                    }
                     deferredUseIndex.push_back(matchedUse);
+                }
+                if (allDirectImagesDeferred && !std::ranges::all_of(useClaimed, [](std::uint8_t claimed) { return claimed != 0u; })) {
+                    allDirectImagesDeferred = false;
+                }
+                if (!allDirectImagesDeferred) {
+                    deferredImageIndex.clear();
+                    deferredUseIndex.clear();
                 }
             }
             plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, resolved.tableMap, cpuTableMap, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});

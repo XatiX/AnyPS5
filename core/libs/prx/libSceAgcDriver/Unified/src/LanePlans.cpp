@@ -537,7 +537,10 @@ bool SameLists(const Plan& left, const Plan& right) {
         const auto& a = left.stages[index].program.readList;
         const auto& b = right.stages[index].program.readList;
         if (a == b) continue;
-        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape || a->signature != b->signature) return false;
+        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape) return false;
+        if (a->signature == b->signature) continue;
+        const bool canMatchShape = left.stages[index].allDirectImagesDeferred && right.stages[index].allDirectImagesDeferred && !a->registeredImages && !b->registeredImages;
+        if (!canMatchShape || a->shapeSignature != b->shapeSignature) return false;
     }
     return true;
 }
@@ -653,7 +656,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         const auto& list = *learned.readList;
         if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
         if (live.cache != nullptr) *live.cache = {};
-        const bool allowImageMove = false;
+        const bool allowImageMove = stage.allDirectImagesDeferred && !list.registeredImages;
         if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState, allowImageMove); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
         auto& program = programs[index];
         TakeReadList(list, runState, program, out.decodeReads);
@@ -669,6 +672,9 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                     if (curImages[img] == oldImages[img]) continue;
                     const bool tracked = std::ranges::any_of(stage.deferredImageIndex, [&](std::uint16_t mapped) { return mapped == img; });
                     if (!tracked) return fail(Check::Slots);
+                    const bool curNull = curImages[img].dwords[0] == 0u && (curImages[img].dwords[1] & 0xffu) == 0u;
+                    const bool oldNull = oldImages[img].dwords[0] == 0u && (oldImages[img].dwords[1] & 0xffu) == 0u;
+                    if (curNull != oldNull) return fail(Check::Slots);
                 }
                 stageMovedImage[index] = true;
             }
@@ -751,16 +757,18 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (index < stageMovedImage.size() && stageMovedImage[index]) {
             movedImageUses[index] = learn.imageUses;
             const auto& curImages = program.capture->snapshot.images;
-            for (std::size_t k = 0; k < deferred.size() && k < stage.deferredImageIndex.size(); ++k) {
+            if (deferred.size() != stage.deferredImageIndex.size() || deferred.size() != stage.deferredUseIndex.size()) return fail(Check::Slots);
+            for (std::size_t k = 0; k < deferred.size(); ++k) {
                 const auto imgIdx = stage.deferredImageIndex[k];
-                if (imgIdx >= curImages.size()) continue;
+                const auto useIdx = stage.deferredUseIndex[k];
+                if (imgIdx >= curImages.size() || useIdx >= movedImageUses[index].size()) return fail(Check::Slots);
                 const auto& dwords = curImages[imgIdx].dwords;
                 if (deferred[k].request.words[0] == dwords[0] && (deferred[k].request.words[1] & 0xffu) == (dwords[1] & 0xffu)) continue;
                 deferred[k].request.words[0] = dwords[0];
                 deferred[k].request.words[1] = (deferred[k].request.words[1] & 0xffffff00u) | (dwords[1] & 0xffu);
-                if (k < stage.deferredUseIndex.size() && stage.deferredUseIndex[k] < movedImageUses[index].size()) {
-                    movedImageUses[index][stage.deferredUseIndex[k]].memory.address = Graphics::DecodeTextureResource(deferred[k].request.words).baseAddress;
-                }
+                const auto curBase = Graphics::DecodeTextureResource(deferred[k].request.words).baseAddress;
+                if (curBase == 0u) return fail(Check::Slots);
+                movedImageUses[index][useIdx].memory.address = curBase;
             }
         }
         ResolvedStage resolved{std::move(program), stage.slots, stage.tableMap, std::move(owners), std::move(deferred), std::move(knownMemo)};

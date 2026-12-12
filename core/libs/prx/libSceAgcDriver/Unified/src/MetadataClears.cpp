@@ -201,8 +201,8 @@ void MetadataClears::forgetLocked(std::uint64_t address) {
     rebuildSpanFilterLocked();
 }
 
-void MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes) {
-    if (begin == 0u || bytes == 0u) return;
+bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes) {
+    if (begin == 0u || bytes == 0u) return false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> stale;
     const auto from = begin > longestSpan ? begin - longestSpan : 0u;
     for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < begin + bytes; ++span) {
@@ -225,6 +225,7 @@ void MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
         }
         if (other.dcc == 0u && other.cmask == 0u) targets.erase(found);
     }
+    return !stale.empty();
 }
 
 void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
@@ -271,17 +272,18 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
             return;
         }
     }
+    bool erasedSpan = false;
     if (dropsStaleTargets()) {
-        detachOthersLocked(color.address, color.dccAddress, dccKeys);
-        if (color.cmaskFastClear) detachOthersLocked(color.address, color.cmaskAddress, cmaskBytes);
+        if (detachOthersLocked(color.address, color.dccAddress, dccKeys)) erasedSpan = true;
+        if (color.cmaskFastClear && detachOthersLocked(color.address, color.cmaskAddress, cmaskBytes)) erasedSpan = true;
     }
     auto& target = targets[color.address];
     if (target.dcc != 0u) {
-        spans.erase({target.dcc, color.address * 2u});
+        if (spans.erase({target.dcc, color.address * 2u}) != 0u) erasedSpan = true;
         flatSpansDirty = true;
     }
     if (target.cmask != 0u) {
-        spans.erase({target.cmask, color.address * 2u + 1u});
+        if (spans.erase({target.cmask, color.address * 2u + 1u}) != 0u) erasedSpan = true;
         flatSpansDirty = true;
     }
     if (target.bytes != color.bytes || target.dcc != color.dccAddress) setPending(color.address, target, false, target.cmaskPending);
@@ -306,7 +308,31 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
         longestSpan = std::max(longestSpan, target.cmaskBytes);
         flatSpansDirty = true;
     }
-    rebuildSpanFilterLocked();
+    if (erasedSpan) {
+        rebuildSpanFilterLocked();
+    } else {
+        if (target.dcc != 0u && target.dccKeys != 0u) addSpanToFilterLocked(target.dcc, target.dcc + target.dccKeys);
+        if (target.cmask != 0u && target.cmaskBytes != 0u) addSpanToFilterLocked(target.cmask, target.cmask + target.cmaskBytes);
+    }
+}
+
+void MetadataClears::addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end) {
+    if (end <= begin) return;
+    const auto firstPage = begin >> 16u;
+    const auto lastPage = (end - 1u) >> 16u;
+    if (lastPage - firstPage >= 256u) {
+        for (auto& word : spanBloom) word.store(~std::uint64_t{0}, std::memory_order_release);
+    } else {
+        for (auto p = firstPage; p <= lastPage; ++p) {
+            const auto bit = spanBloomBit(p);
+            auto& word = spanBloom[bit >> 6u];
+            word.store(word.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit & 63u)), std::memory_order_release);
+        }
+    }
+    const auto curLo = spanMin.load(std::memory_order_relaxed);
+    if (begin < curLo) spanMin.store(begin, std::memory_order_release);
+    const auto curHi = spanMax.load(std::memory_order_relaxed);
+    if (end > curHi) spanMax.store(end, std::memory_order_release);
 }
 
 void MetadataClears::rebuildSpanFilterLocked() {

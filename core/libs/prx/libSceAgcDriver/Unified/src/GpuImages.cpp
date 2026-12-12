@@ -1765,10 +1765,21 @@ Counts DeviceTable::Totals() const {
 void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, bool& unbounded) const {
     out.clear();
     unbounded = false;
-    if (entries.empty()) return;
+    if (entries.empty()) {
+        cachedUnboundedKey.reset();
+        return;
+    }
+    if (cachedUnboundedKey.has_value()) {
+        if (const auto found = entries.find(*cachedUnboundedKey); found != entries.end() && (found->second.bound.address == 0u || found->second.bound.bytes == 0u)) {
+            unbounded = true;
+            return;
+        }
+        cachedUnboundedKey.reset();
+    }
     out.reserve(entries.size());
     for (const auto& [key, entry] : entries) {
         if (entry.bound.address == 0u || entry.bound.bytes == 0u) {
+            cachedUnboundedKey = key;
             unbounded = true;
             out.clear();
             return;

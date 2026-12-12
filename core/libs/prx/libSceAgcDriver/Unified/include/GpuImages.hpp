@@ -334,6 +334,7 @@ private:
     bool clearSeen = false;
     std::uint64_t epoch = 1;
     std::uint64_t spanVersion = 1;
+    mutable std::optional<Key> cachedUnboundedKey;
     std::unordered_map<std::uint64_t, CheckedSet> checkedSets;
     std::vector<std::uint32_t> inserted;
     std::uint32_t causes = 0;

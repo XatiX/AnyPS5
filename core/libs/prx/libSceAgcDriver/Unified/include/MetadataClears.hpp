@@ -71,9 +71,10 @@ private:
     static std::uint32_t spanBloomBit(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 56u); }
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
     void rebuildSpanFilterLocked();
+    void addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end);
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
-    void detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
+    bool detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
     void noteWriteLocked(std::uint64_t address, std::uint64_t size);
     bool applyDcc(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     bool applyCmask(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);

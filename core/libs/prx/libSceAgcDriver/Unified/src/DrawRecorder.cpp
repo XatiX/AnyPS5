@@ -2890,6 +2890,11 @@ public:
         if (!attach(context, attachReason) || ring == nullptr || !space.has_value() || ringAddress == 0u) return;
         auto* recorder = context.recorder;
         const auto commands = recorder->Commands();
+        if (RouteMemory::UploadsPending()) {
+            std::vector<std::shared_ptr<void>> kept;
+            if (RouteMemory::RecordUploads(commands, kept) != 0u) totals.residencyLands++;
+            for (auto& object : kept) recorder->Keep(std::move(object));
+        }
         const auto serial = recorder->OpenBatchSerial();
         const auto completed = recorder->CompletedThrough();
         if (prepatchedSerial != serial) {
@@ -3664,8 +3669,10 @@ public:
         mapUploadScratch.clear();
         deltaRunsScratch.clear();
         deltaWordsScratch.clear();
+        keptMirrorTableRecorder = 0;
         keptMirrorTableSerial = 0;
         keptMirrorTable.reset();
+        keptTableMapRecorder = 0;
         keptTableMapSerial = 0;
         keptTableMap = nullptr;
         lastMapId = 0;
@@ -5922,7 +5929,7 @@ private:
     bool emitStaticSet(const Context& context, const Resolve::ResolvedDraw& work, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkDescriptorSet& out) {
         if (!planned.emitting || planned.plan == nullptr || set >= planned.plan->learnedSets.size()) return false;
         const auto& learned = planned.plan->learnedSets[set];
-        if (learned.set == 0u || (learned.flags & RecordPlans::SetTableMap) != 0u) return false;
+        if (learned.set == 0u) return false;
         if (!RecordPlans::LearnedSetCurrent(learned, staticSetNow(context, work, stages, set, learned.flags, serial, completed, pageTableHandle))) return false;
         out = handleFrom<VkDescriptorSet>(learned.set);
         return true;
@@ -5932,12 +5939,18 @@ private:
         if (planned.plan == nullptr || !planned.tape || set >= planned.plan->learnedSets.size()) return;
         auto& learned = planned.plan->learnedSets[set];
         const auto flags = staticSetFlags(work, set);
-        if (!isStatic || value == VK_NULL_HANDLE || (flags & RecordPlans::SetTableMap) != 0u) {
+        if (!isStatic || value == VK_NULL_HANDLE) {
             if (learned.set != 0u) emitFallback(RecordPlans::EmitMiss::StaticSet);
             learned = {};
             return;
         }
-        learned = staticSetNow(context, work, stages, set, flags, serial, completed, pageTableHandle);
+        const auto next = staticSetNow(context, work, stages, set, flags, serial, completed, pageTableHandle);
+        if ((flags & RecordPlans::SetTableMap) != 0u && next.tableMapBuffer == 0u) {
+            if (learned.set != 0u) emitFallback(RecordPlans::EmitMiss::StaticSet);
+            learned = {};
+            return;
+        }
+        learned = next;
         learned.set = handleBits(value);
     }
 
@@ -5971,28 +5984,47 @@ private:
         };
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto path = index < learnedPaths.size() ? learnedPaths[index] : *RecordPlans::LearnedKnownPath(*planned.plan, base | index);
-            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) return KnownEmit::Derive;
+            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) {
+                anyDerived = true;
+                continue;
+            }
             const auto& span = stage.knownBuffers[index];
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             if (path == RecordPlans::KnownPath::WriteMirror) {
-                if (notesEveryWrite || !span.written || span.address == 0u || span.bytes == 0u || span.bytes > KnownBufferLimitBytes || !mirrorPart("writes")) return KnownEmit::Derive;
+                if (notesEveryWrite || !span.written || span.address == 0u || span.bytes == 0u || span.bytes > KnownBufferLimitBytes || !mirrorPart("writes")) {
+                    anyDerived = true;
+                    continue;
+                }
                 const auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
-                if (spanEntry.mapped == 0u || spanEntry.address != span.address || spanEntry.bytes != span.bytes || spanEntry.removals != currentRemovals) return KnownEmit::Derive;
+                if (spanEntry.mapped == 0u || spanEntry.address != span.address || spanEntry.bytes != span.bytes || spanEntry.removals != currentRemovals) {
+                    anyDerived = true;
+                    continue;
+                }
                 const auto& writeEntry = notedWriteCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
-                if (writeEntry.address != span.address || writeEntry.bytes != span.bytes) return KnownEmit::Derive;
+                if (writeEntry.address != span.address || writeEntry.bytes != span.bytes) {
+                    anyDerived = true;
+                    continue;
+                }
                 const bool stillGpuOnly = writeEntry.gpuOnly && writeEntry.allocGen == currentAllocGen;
                 const bool stillOwned = !writeEntry.gpuOnly && writeEntry.serial == serial && pages.GpuOwnedQuiet(span.address, span.bytes);
-                if (!stillGpuOnly && !stillOwned) return KnownEmit::Derive;
+                if (!stillGpuOnly && !stillOwned) {
+                    anyDerived = true;
+                    continue;
+                }
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += span.bytes;
                 totals.knownWritten++;
                 put(dword, static_cast<std::uint32_t>(spanEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(spanEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Mapped) {
-                if (span.address == 0u || span.bytes == 0u || span.written) return KnownEmit::Derive;
+                if (span.address == 0u || span.bytes == 0u || span.written) {
+                    anyDerived = true;
+                    continue;
+                }
                 std::uint64_t mapped = 0u;
                 if (span.mapped != 0u && span.removals == currentRemovals) {
                     mapped = span.mapped;
@@ -6002,24 +6034,41 @@ private:
                         mapped = mappedEntry.mapped;
                     }
                 }
-                if (mapped == 0u) return KnownEmit::Derive;
+                if (mapped == 0u) {
+                    anyDerived = true;
+                    continue;
+                }
                 put(dword, static_cast<std::uint32_t>(mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Owned) {
-                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) return KnownEmit::Derive;
+                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) {
+                    anyDerived = true;
+                    continue;
+                }
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
-                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
-                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) return KnownEmit::Derive;
+                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) {
+                    anyDerived = true;
+                    continue;
+                }
+                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
+                    anyDerived = true;
+                    continue;
+                }
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
-                    if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
+                    if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) {
+                        anyDerived = true;
+                        continue;
+                    }
                     ownedEntry.gpuWrittenEpoch = currentGpuWrittenEpoch;
                 }
                 put(dword, static_cast<std::uint32_t>(ownedEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(ownedEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                markReplayed(index);
                 continue;
             }
             RecordPlans::KnownNow now;
@@ -6053,22 +6102,26 @@ private:
             put(dword, static_cast<std::uint32_t>(device));
             put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
             put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
+            markReplayed(index);
         }
-        static_cast<void>(anyDerived);
-        static_cast<void>(markReplayed);
-        return KnownEmit::Replayed;
+        return anyDerived ? KnownEmit::Derive : KnownEmit::Replayed;
     }
 
     template <typename TPut>
     void serveOrReplayKnown(const Context& context, const Resolve::ResolvedStage& stage, std::uint64_t serial, std::uint64_t completed, TPut&& put) {
         std::uint64_t replayedMask = 0u;
+        bool partialSkip = false;
         if (planned.emitting) {
             const auto replayed = replayKnownBuffers(context, stage, serial, completed, put, replayedMask);
             if (replayed == KnownEmit::Replayed) return;
-            if (replayed == KnownEmit::Derive) emitDerived(RecordPlans::Piece::Known);
-            else emitFallback(RecordPlans::EmitMiss::KnownPath);
+            if (replayed == KnownEmit::Derive) {
+                emitDerived(RecordPlans::Piece::Known);
+                partialSkip = !planned.listing && !planned.tapping;
+            } else {
+                emitFallback(RecordPlans::EmitMiss::KnownPath);
+            }
         }
-        serveKnownBuffers(context, stage, serial, completed, put, 0u);
+        serveKnownBuffers(context, stage, serial, completed, put, partialSkip ? replayedMask : 0u);
     }
 
     static std::optional<std::uint64_t> learnedDecision(const RecordPlans::Plan& plan, RecordPlans::Field field, std::uint32_t index) {
@@ -6250,6 +6303,8 @@ private:
         plan.vertexAlignments = planned.vertexAlignments;
         plan.vertexAlignmentCount = planned.vertexAlignmentCount;
         plan.vertexAlignmentsValid = planned.vertexAlignmentsValid;
+        plan.vertexZeroNullMask = planned.vertexZeroNullMask;
+        plan.vertexFormatKey = planned.vertexFormatKey;
         plan.pipelineHash = planned.pipelineHash;
         plan.mainLayout = planned.mainLayout;
         plan.fragmentLayout = planned.fragmentLayout;
@@ -9381,12 +9436,23 @@ private:
             recorder->Keep(std::const_pointer_cast<void>(owned));
             ++keeps;
         }
+        const auto dispatchRecorderId = recorder->Id();
         if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) {
-            recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+            if (keptTableMapRecorder != dispatchRecorderId || keptTableMapSerial != serial || keptTableMap != tableMap.get()) {
+                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+                keptTableMapRecorder = dispatchRecorderId;
+                keptTableMapSerial = serial;
+                keptTableMap = tableMap.get();
+            }
             ++keeps;
         }
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            recorder->Keep(cachedMirrorTable);
+            if (keptMirrorTableRecorder != dispatchRecorderId || keptMirrorTableSerial != serial || keptMirrorTable.get() != cachedMirrorTable.get()) {
+                recorder->Keep(cachedMirrorTable);
+                keptMirrorTableRecorder = dispatchRecorderId;
+                keptMirrorTableSerial = serial;
+                keptMirrorTable = cachedMirrorTable;
+            }
             ++keeps;
         }
         if (planned.tapping) {
@@ -10187,17 +10253,46 @@ private:
         inputCopies.clear();
         inputRanges.clear();
         planned.vertexAlignmentsValid = false;
+        planned.vertexZeroNullMask = 0;
+        planned.vertexFormatKey = 0;
         if (!attributes.empty()) {
             const bool canCacheInput = attributes.size() <= 16u;
             std::array<VertexInputAttrKey, 16> attrKeys{};
             std::size_t vertexSlot = 0;
             bool vertexCacheHit = false;
+            if (planned.replay && planned.plan != nullptr && planned.plan->vertexInput != nullptr && planned.plan->vertexAlignmentsValid && planned.plan->vertexAlignmentCount == attributes.size() && planned.plan->vertexFormatKey == stages.front().program.vertexKey) {
+                bool valid = true;
+                for (std::size_t index = 0; index < attributes.size(); ++index) {
+                    const auto& attribute = attributes[index];
+                    const std::uint32_t curBits = (Graphics::VertexFetchUsesZeroBuffer(attribute) ? 1u : 0u) | (Graphics::NullVertexDescriptor(attribute) ? 2u : 0u);
+                    const std::uint32_t learnedBits = (planned.plan->vertexZeroNullMask >> (index * 2u)) & 3u;
+                    if (curBits != learnedBits) {
+                        valid = false;
+                        break;
+                    }
+                    const auto align = planned.plan->vertexAlignments[index];
+                    if (align != 0u) {
+                        const auto addr = vertexAddress(attribute);
+                        if (addr == 0u || (addr % align) != 0u) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if (valid) {
+                    vertexInputPtr = static_cast<const Graphics::VertexInputLayout*>(planned.plan->vertexInput.get());
+                    vertexCacheHit = true;
+                }
+            }
+            std::uint32_t zeroNullMask = 0;
             if (!vertexCacheHit && canCacheInput) {
                 std::uint64_t keyHash = static_cast<std::uint64_t>(attributes.size()) * 0x9e3779b97f4a7c15ull;
                 for (std::size_t index = 0; index < attributes.size(); ++index) {
                     const auto& attribute = attributes[index];
                     const bool zero = Graphics::VertexFetchUsesZeroBuffer(attribute);
                     const bool nullDesc = Graphics::NullVertexDescriptor(attribute);
+                    zeroNullMask |= (zero ? 1u : 0u) << (index * 2u);
+                    zeroNullMask |= (nullDesc ? 2u : 0u) << (index * 2u);
                     const std::uint32_t meta = (static_cast<std::uint32_t>(attribute.fetchIndex) & 0xffu)
                         | ((static_cast<std::uint32_t>(attribute.components) & 0xffu) << 8u)
                         | ((static_cast<std::uint32_t>(attribute.formatComponents) & 0xffu) << 16u)
@@ -10237,6 +10332,8 @@ private:
                             planned.vertexAlignments = cached.alignments;
                             planned.vertexAlignmentCount = static_cast<std::uint8_t>(attributes.size());
                             planned.vertexAlignmentsValid = true;
+                            planned.vertexZeroNullMask = zeroNullMask;
+                            planned.vertexFormatKey = stages.front().program.vertexKey;
                         }
                     }
                 }
@@ -10266,6 +10363,8 @@ private:
                         planned.vertexAlignments = dst.alignments;
                         planned.vertexAlignmentCount = static_cast<std::uint8_t>(attributes.size());
                         planned.vertexAlignmentsValid = true;
+                        planned.vertexZeroNullMask = zeroNullMask;
+                        planned.vertexFormatKey = stages.front().program.vertexKey;
                     }
                 }
                 if (widened) {
@@ -11028,8 +11127,43 @@ private:
 
         markHangPhase(context, *recorder, 1u);
         const auto storesStarted = TickClock::now();
-        if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
-        if (recorder->HasQueuedStores()) recorder->FlushStores();
+        const bool hasKeyStores = recorder->HasQueuedKeyStores();
+        const bool hasStores = recorder->HasQueuedStores();
+        if (hasKeyStores || hasStores) {
+            if (!recorder->RenderPassOpen() || !draw.complete) {
+                if (hasKeyStores) recorder->FlushKeyStores();
+                if (hasStores) recorder->FlushStores();
+            } else {
+                const auto overlapsQueued = [&](auto&& check) {
+                    for (const auto& use : draw.uses) {
+                        if (use.size != 0u && check(use.address, static_cast<std::size_t>(use.size))) return true;
+                    }
+                    for (const auto& [addr, sz] : draw.decodeReads) {
+                        if (sz != 0u && check(addr, static_cast<std::size_t>(sz))) return true;
+                    }
+                    for (const auto& range : inputRanges) {
+                        if (range.end > range.begin && check(range.begin, static_cast<std::size_t>(range.end - range.begin))) return true;
+                    }
+                    if (parameters.indexed && parameters.indexAddress != 0u) {
+                        const auto idxBytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
+                        if (idxBytes != 0u && check(parameters.indexAddress, idxBytes)) return true;
+                    }
+                    if (parameters.indirect.has_value()) {
+                        const auto indBytes = static_cast<std::size_t>(parameters.indirect->RangeBytes());
+                        if (indBytes != 0u && check(parameters.indirect->arguments, indBytes)) return true;
+                        if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u && check(parameters.indirect->countAddress, sizeof(std::uint32_t))) return true;
+                    }
+                    for (const auto& color : state.colors) {
+                        if (color.dccAddress != 0u && check(color.dccAddress, static_cast<std::size_t>(Graphics::DccKeyBytes(color.bytes)))) return true;
+                        if (color.cmaskAddress != 0u && color.cmaskBytes != 0u && check(color.cmaskAddress, static_cast<std::size_t>(color.cmaskBytes))) return true;
+                    }
+                    if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u && check(state.depth->htileAddress, static_cast<std::size_t>(depthRecord->HtileBytes()))) return true;
+                    return false;
+                };
+                if (hasKeyStores && overlapsQueued([&](std::uint64_t addr, std::size_t bytes) { return recorder->QueuedKeyStoreOverlaps(addr, bytes); })) recorder->FlushKeyStores();
+                if (hasStores && overlapsQueued([&](std::uint64_t addr, std::size_t bytes) { return recorder->QueuedStoreOverlaps(addr, bytes); })) recorder->FlushStores();
+            }
+        }
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
         const auto readsStarted = TickClock::now();
@@ -11565,18 +11699,29 @@ private:
             recorder->Keep(meshArgumentOwned);
             ++keeps;
         }
+        const auto drawRecorderId = recorder->Id();
         for (std::size_t index = 0; index < stages.size(); ++index) {
             const auto& stage = stages[index];
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
             stageOwners += static_cast<std::uint32_t>(stage.owners.size());
             if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) {
-                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+                if (keptTableMapRecorder != drawRecorderId || keptTableMapSerial != keepSerial || keptTableMap != tableMap.get()) {
+                    recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
+                    keptTableMapRecorder = drawRecorderId;
+                    keptTableMapSerial = keepSerial;
+                    keptTableMap = tableMap.get();
+                }
                 ++keeps;
             }
         }
         keeps += stageOwners;
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            recorder->Keep(cachedMirrorTable);
+            if (keptMirrorTableRecorder != drawRecorderId || keptMirrorTableSerial != keepSerial || keptMirrorTable.get() != cachedMirrorTable.get()) {
+                recorder->Keep(cachedMirrorTable);
+                keptMirrorTableRecorder = drawRecorderId;
+                keptMirrorTableSerial = keepSerial;
+                keptMirrorTable = cachedMirrorTable;
+            }
             ++keeps;
         }
         if (planned.tapping) {
@@ -13290,8 +13435,10 @@ private:
     std::unordered_map<std::uint64_t, LineageMap> lineageMaps;
     std::vector<VkBufferCopy> deltaRunsScratch;
     std::vector<std::uint32_t> deltaWordsScratch;
+    std::uint64_t keptMirrorTableRecorder = 0;
     std::uint64_t keptMirrorTableSerial = 0;
     std::shared_ptr<void> keptMirrorTable;
+    std::uint64_t keptTableMapRecorder = 0;
     std::uint64_t keptTableMapSerial = 0;
     const Tables::Mirror* keptTableMap = nullptr;
     std::array<std::pair<std::uint64_t, std::uint32_t>, 512> knownNullNotedCache{};
@@ -13874,6 +14021,8 @@ private:
         std::array<std::uint8_t, 16> vertexAlignments{};
         std::uint8_t vertexAlignmentCount = 0;
         bool vertexAlignmentsValid = false;
+        std::uint32_t vertexZeroNullMask = 0;
+        std::uint64_t vertexFormatKey = 0;
         std::shared_ptr<const void> masked;
         bool tape = false;
         bool partial = false;

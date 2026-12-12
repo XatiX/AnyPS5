@@ -1272,7 +1272,6 @@ std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchS
     std::vector<ReadbackAhead::LearnedBlock> aheadBlocks;
     if (ReadbackAhead::Enabled() && ReadbackAhead::HasLearnedBlocks()) ReadbackAhead::CopyLearnedBlocks(aheadBlocks);
     std::vector<std::uint64_t> due;
-    std::vector<std::uint64_t> landedBlocks;
     constexpr std::size_t MaxBatchHotPages = 1024u;
     {
         MemoryCoreHold lock(mutex);
@@ -1284,7 +1283,6 @@ std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchS
         }
         for (const auto& block : aheadBlocks) {
             if (due.size() >= MaxBatchHotPages) break;
-            bool took = false;
             const auto first = pageOf(block.block);
             std::uint16_t mask = block.pageMask;
             while (mask != 0u && due.size() < MaxBatchHotPages) {
@@ -1293,12 +1291,9 @@ std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchS
                 const auto page = first + bit * PageBytes;
                 if (pages.StateOf(page) != PageState::GpuOwned || !written.Any(page, PageBytes) || written.Pending(page, PageBytes) > limit) continue;
                 due.push_back(page);
-                took = true;
             }
-            if (took) landedBlocks.push_back(block.block);
         }
     }
-    if (!landedBlocks.empty()) ReadbackAhead::NoteInlineLanded(landedBlocks, static_cast<std::uint64_t>(due.size()) * PageBytes);
     std::sort(due.begin(), due.end());
     due.erase(std::unique(due.begin(), due.end()), due.end());
     return due;
@@ -1308,38 +1303,51 @@ void MemoryCore::ApplyLandAhead(std::span<const std::uint64_t> due, std::span<co
     if (due.empty() || pieces.empty()) return;
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
-    MemoryCoreHold lock(mutex);
-    const auto completed = current->Completed();
-    std::vector<ProtectionChange> changes;
-    for (const auto page : due) {
-        if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > completed) continue;
-        const MirrorPiece* found = nullptr;
-        for (const auto& piece : pieces) {
-            if (piece.address <= page && piece.address + piece.bytes.size() >= page + PageBytes) {
-                found = &piece;
-                break;
+    std::vector<std::uint64_t> landedBlocks;
+    std::uint64_t landedBytes = 0;
+    {
+        MemoryCoreHold lock(mutex);
+        const auto completed = current->Completed();
+        std::vector<ProtectionChange> changes;
+        for (const auto page : due) {
+            if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > completed) continue;
+            const MirrorPiece* found = nullptr;
+            for (const auto& piece : pieces) {
+                if (piece.address <= page && piece.address + piece.bytes.size() >= page + PageBytes) {
+                    found = &piece;
+                    break;
+                }
             }
-        }
-        if (found == nullptr) continue;
-        auto* view = current->View(page, PageBytes);
-        if (view == nullptr) continue;
-        Downgrades::WatchTouch("a GPU-owned page landing ahead", page, PageBytes);
-        const auto* src = found->bytes.data() + (page - found->address);
-        if (subpageUnchangedOpen()) {
-            if (const auto watched = watchedUnchangedDwords.find(page); watched != watchedUnchangedDwords.end() && watchedDwordsChanged(view, src, watched->second)) {
-                if (pages.ClearUnchangedOpen(page, PageBytes)) unchangedOpenRevocations.fetch_add(1, std::memory_order_relaxed);
-                watchedUnchangedDwords.erase(watched);
+            if (found == nullptr) continue;
+            auto* view = current->View(page, PageBytes);
+            if (view == nullptr) continue;
+            Downgrades::WatchTouch("a GPU-owned page landing ahead", page, PageBytes);
+            const auto* src = found->bytes.data() + (page - found->address);
+            if (subpageUnchangedOpen()) {
+                if (const auto watched = watchedUnchangedDwords.find(page); watched != watchedUnchangedDwords.end() && watchedDwordsChanged(view, src, watched->second)) {
+                    if (pages.ClearUnchangedOpen(page, PageBytes)) unchangedOpenRevocations.fetch_add(1, std::memory_order_relaxed);
+                    watchedUnchangedDwords.erase(watched);
+                }
             }
+            std::memcpy(view, src, PageBytes);
+            written.Take(page, PageBytes, completed);
+            const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+            changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
+            if (!reclaimed.empty()) {
+                landedBlocks.push_back(ReadbackAhead::BlockOf(page));
+                landedBytes += PageBytes;
+            }
+            ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+            hotLandedPages.fetch_add(1, std::memory_order_relaxed);
         }
-        std::memcpy(view, src, PageBytes);
-        written.Take(page, PageBytes, completed);
-        const auto reclaimed = pages.Reclaim(page, PageBytes, false);
-        changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
-        ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
-        hotLandedPages.fetch_add(1, std::memory_order_relaxed);
+        tryPromoteToWatch(changes);
+        protector.Apply(changes);
     }
-    tryPromoteToWatch(changes);
-    protector.Apply(changes);
+    if (!landedBlocks.empty() && ReadbackAhead::Enabled()) {
+        std::sort(landedBlocks.begin(), landedBlocks.end());
+        landedBlocks.erase(std::unique(landedBlocks.begin(), landedBlocks.end()), landedBlocks.end());
+        ReadbackAhead::NoteInlineLanded(landedBlocks, landedBytes);
+    }
 }
 
 MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64_t> blocks, std::uint64_t blockBytes, std::uint64_t budgetBytes) {
