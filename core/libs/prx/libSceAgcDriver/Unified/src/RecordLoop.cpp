@@ -731,10 +731,6 @@ public:
     }
 
     void Step(Item item) {
-        struct EncoderBatchGuard {
-            EncoderBatchGuard() { CommandEncoder::BeginBatch(); }
-            ~EncoderBatchGuard() { CommandEncoder::EndBatch(); }
-        } encoderBatch;
         auto& progress = *busy;
         stage("operation");
         if (item.operation.submission != lastSubmission) {
@@ -1270,6 +1266,10 @@ private:
             Record::PrebuildDraw(device.graphicsContext(), *item.resolved);
         }
         std::lock_guard lock(RecordMutex());
+        struct EncoderBatchGuard {
+            EncoderBatchGuard() { CommandEncoder::BeginBatch(); }
+            ~EncoderBatchGuard() { CommandEncoder::EndBatch(); }
+        } encoderBatch;
         stage("recording a draw");
         if (Record::NeedsIndirectPrepatch(device.graphicsContext(), *item.resolved, *item.parameters)) {
             const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
@@ -1349,6 +1349,10 @@ private:
             return;
         }
         std::lock_guard lock(RecordMutex());
+        struct EncoderBatchGuard {
+            EncoderBatchGuard() { CommandEncoder::BeginBatch(); }
+            ~EncoderBatchGuard() { CommandEncoder::EndBatch(); }
+        } encoderBatch;
         stage("recording a dispatch");
         if (Record::RecordDispatch(device.graphicsContext(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
     }
