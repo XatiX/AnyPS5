@@ -686,6 +686,7 @@ public:
     static std::uint64_t PendingCompletionLabels();
     static std::uint64_t PendingCompletionStores();
     static bool HasCompletedInFlight();
+    static bool HasOpenRenderPass();
     // write-back completions (OnComplete) of unfinished batches: a reaper retires them when every
     // worker sleeps, as for the labels above;
     static std::uint64_t PendingWriteBackCompletions();

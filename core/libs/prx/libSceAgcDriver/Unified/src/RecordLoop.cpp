@@ -946,7 +946,8 @@ private:
         if (!KeepsRecorder()) return;
         const auto now = TickClock::now();
         const auto pending = Graphics::Recorder::PendingLabelSince();
-        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= recorderLabelDeadline();
+        const auto deadline = Graphics::Recorder::HasOpenRenderPass() ? std::max(recorderLabelDeadline(), std::chrono::microseconds(1000)) : recorderLabelDeadline();
+        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= deadline;
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
         const bool completed = Graphics::Recorder::HasCompletedInFlight();
         const bool reapDue = completed || ((Graphics::Recorder::PendingCompletionLabels() != 0 || Graphics::Recorder::PendingWriteBackCompletions() != 0) && now - lastReap >= RecorderReapInterval);

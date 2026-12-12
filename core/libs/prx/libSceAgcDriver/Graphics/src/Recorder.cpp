@@ -560,6 +560,7 @@ constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
 std::atomic<std::uint64_t> oldestInFlightSerial{0};
 std::atomic<std::uint64_t> watchedReachedSerial{0};
+std::atomic<bool> openRenderPass{false};
 std::atomic<std::uint64_t> writeGeneration{0};
 std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
@@ -1579,6 +1580,7 @@ Recorder::~Recorder() {
         activeRecorder = nullptr;
         oldestInFlightSerial.store(0, std::memory_order_release);
         watchedReachedSerial.store(0, std::memory_order_release);
+        openRenderPass.store(false, std::memory_order_release);
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -1677,6 +1679,10 @@ std::uint64_t Recorder::PendingCompletionStores() {
 bool Recorder::HasCompletedInFlight() {
     const auto oldest = oldestInFlightSerial.load(std::memory_order_acquire);
     return oldest != 0u && watchedReachedSerial.load(std::memory_order_acquire) >= oldest;
+}
+
+bool Recorder::HasOpenRenderPass() {
+    return openRenderPass.load(std::memory_order_acquire);
 }
 
 void Recorder::publishOldestInFlight() const {
@@ -1919,6 +1925,7 @@ bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
 void Recorder::Activate() {
     activeRecorder = this;
     watchedReachedSerial.store(progressWatcher ? progressWatcher->reached.load(std::memory_order_acquire) : 0u, std::memory_order_release);
+    openRenderPass.store(RenderPassOpen(), std::memory_order_release);
     publishOldestInFlight();
     {
         std::lock_guard tableLock(labelTableMutex);
@@ -2307,6 +2314,7 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
         pass.secondaryContents = secondaryContents;
     }
     pass.open = true;
+    if (activeRecorder == this) openRenderPass.store(true, std::memory_order_release);
     pass.key = key;
     pass.fenced = pass.fenced || fenced;
     open->passHazards.Add(access);
@@ -2355,6 +2363,7 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     open->hostReadOwed = true;
     auto after = std::move(pass.afterEnd);
     pass = {};
+    if (activeRecorder == this) openRenderPass.store(false, std::memory_order_release);
     pass.closedBy = by;
     PerformanceTrace::Amount(PassBreakScopeNames[static_cast<std::size_t>(by)], 1);
     std::exception_ptr failure;

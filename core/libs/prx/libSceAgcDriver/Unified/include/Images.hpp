@@ -94,6 +94,7 @@ struct Surface {
     std::uint64_t lastWriter = 0;
     bool retired = false;
     bool gpuNewer = false;
+    bool inNewerOccupancy = false;
     bool seeded = false;
     bool mirrorStale = false;
     bool handedToWrite = false;
@@ -240,6 +241,8 @@ private:
     void dropStale(Surface& surface);
     void indexSurface(const std::shared_ptr<Surface>& surface);
     void unindexSurface(const Surface& surface);
+    void addNewerOccupancy(Surface& surface);
+    void removeNewerOccupancy(Surface& surface);
     [[nodiscard]] std::string changeOf(const Surface& surface) const;
     template<typename TVisit>
     bool visitOverlapping(std::uint64_t address, std::uint64_t bytes, TVisit&& visit) const;
@@ -264,6 +267,8 @@ private:
     std::vector<std::shared_ptr<Surface>> large;
     std::uint64_t widest = 0;
     Occupancy occupancy;
+    Occupancy staleOccupancy;
+    Occupancy newerOccupancy;
     std::vector<std::shared_ptr<Surface>> work;
     std::atomic<bool> hasWork{false};
     std::vector<std::shared_ptr<Surface>> newer;

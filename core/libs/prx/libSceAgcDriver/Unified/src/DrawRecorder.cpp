@@ -5062,19 +5062,6 @@ private:
         return RecordPlans::PreClear(*table, tapeRun.depth, tapeReadersScratch, tapeWritersScratch);
     }
 
-    void tapPre(const Context& context, const Resolve::ResolvedDraw& work) {
-        auto* table = Resolve::Surfaces();
-        bool acted = shadowsGhosts() && !shadowGhosts.empty();
-        if (table != nullptr && context.recorder != nullptr && ownsImages() && !acted) {
-            tapeUseRanges(work, false);
-            auto& writers = tapeWritersScratch;
-            std::erase_if(writers, [](const auto& range) { return wideWrite(range.second); });
-            acted = !table->StaleOverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !table->GpuNewerOverlappingIn(writers).empty());
-            if (!acted && Images::DepthRecordsOn()) acted = !Images::Depths().OverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !Images::Depths().OverlappingAspectsIn(writers).empty());
-        }
-        tapDecisions.Add(RecordPlans::Field::Pre, 0u, acted ? 1u : 0u);
-    }
-
     bool tapeReadsPending(const Resolve::ResolvedDraw& work, const Pm4::DrawParameters* parameters) {
         if (!runNotes.Pending()) return false;
         tapeUseRanges(work, true);
@@ -6782,16 +6769,29 @@ private:
                 planned.emitting = false;
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
-            if (planned.tapping) tapPre(context, dispatch);
-            totals.dispatchPreSplit[1] += elapsed(preSubMark);
-            preSubMark = TickClock::now();
-            writeBackForReaders(context, dispatch);
-            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
-            totals.dispatchPreSplit[2] += elapsed(preSubMark);
-            preSubMark = TickClock::now();
-            handOverForWriters(context, dispatch);
-            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
-            totals.dispatchPreSplit[3] += elapsed(preSubMark);
+            if (planned.tapping) {
+                const bool hasShadows = shadowsGhosts() && !shadowGhosts.empty();
+                totals.dispatchPreSplit[1] += elapsed(preSubMark);
+                preSubMark = TickClock::now();
+                const bool wbActed = writeBackForReaders(context, dispatch);
+                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
+                totals.dispatchPreSplit[2] += elapsed(preSubMark);
+                preSubMark = TickClock::now();
+                const bool hoActed = handOverForWriters(context, dispatch);
+                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+                totals.dispatchPreSplit[3] += elapsed(preSubMark);
+                tapDecisions.Add(RecordPlans::Field::Pre, 0u, (hasShadows || wbActed || hoActed) ? 1u : 0u);
+            } else {
+                totals.dispatchPreSplit[1] += elapsed(preSubMark);
+                preSubMark = TickClock::now();
+                writeBackForReaders(context, dispatch);
+                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
+                totals.dispatchPreSplit[2] += elapsed(preSubMark);
+                preSubMark = TickClock::now();
+                handOverForWriters(context, dispatch);
+                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+                totals.dispatchPreSplit[3] += elapsed(preSubMark);
+            }
         }
         totals.dispatchSplit[0] += elapsed(dMark);
         if (!prepareGpuImages(context, dispatch, true, reason)) return false;
@@ -9028,11 +9028,12 @@ private:
         }
     }
 
-    void writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work) {
+    bool writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work) {
         noteClashWrites(work);
         noteMetadataWrites(work);
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return;
+        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return false;
+        bool acted = false;
         auto& readerRanges = readerRangesScratch;
         readerRanges.clear();
         readerRanges.reserve(std::min(work.uses.size(), static_cast<std::size_t>(work.imageBegin)));
@@ -9043,11 +9044,16 @@ private:
         }
         if (Images::DepthRecordsOn() && !readerRanges.empty()) {
             const auto depthRecords = Images::Depths().OverlappingIn(readerRanges);
-            if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
+            if (!depthRecords.empty()) {
+                acted = true;
+                writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
+            }
         }
         triggerShadows(readerRanges, 0u);
-        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
-        for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
+        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return acted;
+        const auto staleRecords = table->StaleOverlappingIn(readerRanges);
+        if (!staleRecords.empty()) acted = true;
+        for (const auto& record : staleRecords) {
             if (record->retired) continue;
             if (table->ChangedSinceWrite(*record)) {
                 table->MarkWrittenBack(*record);
@@ -9070,6 +9076,7 @@ private:
             totals.readerWriteBacks++;
             totals.readerWriteBackBytes += record->key.bytes;
         }
+        return acted;
     }
 
     static bool wideWrite(std::uint64_t bytes) {
@@ -9084,9 +9091,10 @@ private:
         std::erase_if(ranges, [](const auto& range) { return wideWrite(range.second - range.first); });
     }
 
-    void handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work) {
+    bool handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages() || !handsOverForWriters()) return;
+        if (table == nullptr || context.recorder == nullptr || !ownsImages() || !handsOverForWriters()) return false;
+        bool acted = false;
         auto& writerRanges = writerRangesScratch;
         writerRanges.clear();
         for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
@@ -9098,11 +9106,12 @@ private:
             }
             writerRanges.emplace_back(use.address, use.size);
         }
-        if (writerRanges.empty()) return;
+        if (writerRanges.empty()) return false;
         clobberShadows(writerRanges);
         if (Images::DepthRecordsOn() && depthHandOverForWriters()) {
             const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
             if (!depthRecords.empty()) {
+                acted = true;
                 for (const auto& [record, aspectMask] : depthRecords) {
                     if (writesBackDepth() && record->Initialized() && record->Drawn()) {
                         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
@@ -9124,8 +9133,10 @@ private:
                 }
             }
         }
-        if (!table->OccupiedIn(writerRanges)) return;
-        for (const auto& record : table->GpuNewerOverlappingIn(writerRanges)) {
+        if (!table->OccupiedIn(writerRanges)) return acted;
+        const auto newerRecords = table->GpuNewerOverlappingIn(writerRanges);
+        if (!newerRecords.empty()) acted = true;
+        for (const auto& record : newerRecords) {
             if (Downgrades::Active() && !work.stages.empty()) {
                 ShapeHandOverKey handOverKey;
                 handOverKey.bufferWrite = true;
@@ -9148,6 +9159,7 @@ private:
             else table->Retire(record, "buffer write over it");
             totals.writerHandOvers++;
         }
+        return acted;
     }
 
     bool record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
@@ -9173,14 +9185,15 @@ private:
                 planned.emitting = false;
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
-            if (planned.tapping) tapPre(context, draw);
-            writeBackForReaders(context, draw);
+            const bool hasShadows = planned.tapping && shadowsGhosts() && !shadowGhosts.empty();
+            const bool wbActed = writeBackForReaders(context, draw);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
             totals.preSplit[0] += elapsed(preMark);
             preMark = TickClock::now();
-            handOverForWriters(context, draw);
+            const bool hoActed = handOverForWriters(context, draw);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
             totals.preSplit[1] += elapsed(preMark);
+            if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Pre, 0u, (hasShadows || wbActed || hoActed) ? 1u : 0u);
         }
         if (plainImages) {
             if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
