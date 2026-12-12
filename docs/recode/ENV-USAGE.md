@@ -101,6 +101,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_SHADER_EXACT_FP` | `off` (fast math `on`) | `1` | Disables `fastMath` SPIR-V codegen (`NoContraction` omission, `NMin`/`NMax`, native `Exp2`/`Log2`/`Sin`/`Cos`, HW FTZ, native f16 pack/unpack, direct FMA `FPInterpolate`/`FPDot2F32F16`). |
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
 | `APS5_FORCE_ATOMIC_BARRIER` | `off` (elision `on`) | presence | Restores device-scope `OpMemoryBarrier` after non-returning (`!HasUses()`) atomics; by default only returning atomics emit it. |
+| `APS5_NO_RAW_BUFFER_ALIGNED_READS` | `off` (aligned `on`) | presence | Restores funnel-shifted unaligned reads for raw 32-bit `LoadBufferU32x2/x3/x4` known-buffer loads under `fastMath`. |
 
 ---
 
