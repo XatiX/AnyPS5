@@ -3488,12 +3488,6 @@ public:
         crossPassTargets = {};
         crossPassTargetNext = 0;
         wordsRingCache = {};
-        for (auto& entry : deferredSlotsCache) {
-            entry.heap = nullptr;
-            entry.batchSerial = 0;
-            entry.keys.clear();
-            entry.slots.clear();
-        }
         tapePass.Close();
         ++recordEpoch;
         flushRunNotes(RecordPlans::Flush::Frame);
@@ -6903,43 +6897,6 @@ private:
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
         }
-        bool sampledOnly = hasHoist && hoist.memoizes && !hoist.hasSampledHooks && !hoist.anyMetadataClears && hoist.table != nullptr && hoist.batchSerial != 0u && stage.deferredImages.size() <= 32u;
-        std::uint64_t deferredHash = 14695981039346656037ull;
-        if (sampledOnly) {
-            for (const auto& deferred : stage.deferredImages) {
-                if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
-                    sampledOnly = false;
-                    break;
-                }
-                deferredHash = (deferredHash ^ deferred.index) * 1099511628211ull;
-                deferredHash = (deferredHash ^ deferred.request.kind) * 1099511628211ull;
-                for (const auto word : deferred.request.words) deferredHash = (deferredHash ^ word) * 1099511628211ull;
-            }
-        }
-        DeferredSlotsEntry* deferredCacheEntry = nullptr;
-        std::uint64_t surfaceRetirements = 0;
-        if (sampledOnly) {
-            surfaceRetirements = hoist.table->Retirements();
-            deferredCacheEntry = &deferredSlotsCache[static_cast<std::size_t>(deferredHash ^ (deferredHash >> 16u)) & (deferredSlotsCache.size() - 1u)];
-            if (deferredCacheEntry->heap == hoist.currentHeap && deferredCacheEntry->hash == deferredHash && deferredCacheEntry->sharedStamp == hoist.currentShared && deferredCacheEntry->depthGeneration == hoist.depthGeneration && deferredCacheEntry->retirements == surfaceRetirements && deferredCacheEntry->batchSerial == hoist.batchSerial && deferredCacheEntry->frame == hoist.currentFrame && deferredCacheEntry->keys.size() == stage.deferredImages.size()) {
-                bool matched = true;
-                for (std::size_t index = 0; index < stage.deferredImages.size(); ++index) {
-                    const auto& item = stage.deferredImages[index];
-                    const auto& key = deferredCacheEntry->keys[index];
-                    if (key.index != item.index || key.kind != item.request.kind || key.words != item.request.words) {
-                        matched = false;
-                        break;
-                    }
-                }
-                if (matched) {
-                    for (std::size_t index = 0; index < deferredCacheEntry->keys.size(); ++index) out.slots[deferredCacheEntry->keys[index].index] = deferredCacheEntry->slots[index];
-                    totals.sampledMemoHits += deferredCacheEntry->slots.size();
-                    if (!Resolve::PatchSlots(*stage.program.result, out.slots, out.words, reason)) return false;
-                    out.hasWords = true;
-                    return true;
-                }
-            }
-        }
         auto hMark = TickClock::now();
         for (const auto& deferred : stage.deferredImages) {
             std::uint32_t slot = 0;
@@ -6983,22 +6940,6 @@ private:
             return false;
         }
         totals.hotSplit[7] += elapsed(hMark);
-        if (sampledOnly && deferredCacheEntry != nullptr && hoist.table->Retirements() == surfaceRetirements && Events::Shared().Serial() == hoist.currentShared && (!Images::DepthRecordsOn() || Images::Depths().Generation() == hoist.depthGeneration) && Resolve::HeapDevice() == hoist.currentHeap && context.recorder->OpenBatchSerial() == hoist.batchSerial) {
-            deferredCacheEntry->hash = deferredHash;
-            deferredCacheEntry->heap = hoist.currentHeap;
-            deferredCacheEntry->sharedStamp = hoist.currentShared;
-            deferredCacheEntry->depthGeneration = hoist.depthGeneration;
-            deferredCacheEntry->retirements = surfaceRetirements;
-            deferredCacheEntry->batchSerial = hoist.batchSerial;
-            deferredCacheEntry->frame = hoist.currentFrame;
-            deferredCacheEntry->keys.resize(stage.deferredImages.size());
-            deferredCacheEntry->slots.resize(stage.deferredImages.size());
-            for (std::size_t index = 0; index < stage.deferredImages.size(); ++index) {
-                const auto& item = stage.deferredImages[index];
-                deferredCacheEntry->keys[index] = {item.index, item.request.kind, item.request.words};
-                deferredCacheEntry->slots[index] = out.slots[item.index];
-            }
-        }
         if (!Resolve::PatchSlots(*stage.program.result, out.slots, out.words, reason)) return false;
         out.hasWords = true;
         return true;
@@ -10765,6 +10706,7 @@ private:
             if (writtenDepthAspects != 0u) retireSurfacesUnderDepthWrite(context, *depthRecord, writtenDepthAspects);
         }
         const bool continuedSamePass = memoHit && passOpenBefore && recorder->RenderPassOpen() && recorder->RenderPassGeneration() == passGenBefore && keepSerial == passSerialBefore;
+        if (depthRecord != nullptr && (!continuedSamePass || lastNotedPassRecorder != recorder->Id() || lastNotedPassGen != passGenBefore || lastNotedPassSerial != keepSerial || lastNotedDepthRecord != depthRecord.get())) recorder->Keep(depthRecord);
         if (!targetRecords.empty()) {
             auto* surfaceTable = Resolve::Surfaces();
             const bool diagnosticsOn = nanCensus().draws != 0u || frameCapture().ops != 0u || dumpsRecords();
@@ -12145,7 +12087,6 @@ private:
             depthRecord = memo.depthRecord;
             depthRecord->MarkDrawn();
             views.push_back(memo.depthView);
-            if (lastNotedPassRecorder != recorder.Id() || lastNotedPassGen != memo.generation || lastNotedPassSerial != recorder.OpenBatchSerial() || lastNotedDepthRecord != depthRecord.get()) recorder.Keep(depthRecord);
         } else {
             depthRecord.reset();
         }
@@ -12790,23 +12731,6 @@ private:
     const Images::DepthRecord* lastNotedDepthRecord = nullptr;
     std::array<CrossPassTargetMemo, 32> crossPassTargets{};
     std::size_t crossPassTargetNext = 0;
-    struct DeferredKeyItem {
-        std::uint32_t index = 0;
-        std::uint32_t kind = 0;
-        std::array<std::uint32_t, 8> words{};
-    };
-    struct DeferredSlotsEntry {
-        std::uint64_t hash = 0;
-        const Heap::VulkanHeapDevice* heap = nullptr;
-        std::uint64_t sharedStamp = 0;
-        std::uint64_t depthGeneration = 0;
-        std::uint64_t retirements = 0;
-        std::uint64_t batchSerial = 0;
-        std::uint64_t frame = 0;
-        std::vector<DeferredKeyItem> keys;
-        std::vector<std::uint32_t> slots;
-    };
-    std::array<DeferredSlotsEntry, 256> deferredSlotsCache{};
     struct WordsRingCacheEntry {
         std::uint64_t serial = 0;
         std::uint64_t hash = 0;

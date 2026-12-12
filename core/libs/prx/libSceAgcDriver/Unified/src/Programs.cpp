@@ -552,7 +552,6 @@ struct CaptureMemoEntry {
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
     ShaderRecompiler::TemplateWords words;
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
-    std::shared_ptr<const ReadLists::ReadList> readList;
 };
 
 struct CaptureMemoTable {
@@ -1395,7 +1394,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
                 stage.targetMerges = entry.targetMerges;
-                stage.readList = (!repatched && !anyRelocated) ? entry.readList : nullptr;
                 outcomeTimer.outcome = 0;
                 if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, entry.watched, memoKey.userData, false);
                 for (const auto& span : entry.watched) {
@@ -1673,7 +1671,6 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 slot.shape = stage.shape;
                 slot.words = stage.words;
                 slot.targetMerges = stage.targetMerges;
-                slot.readList = stage.readList;
             }
             {
                 const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
