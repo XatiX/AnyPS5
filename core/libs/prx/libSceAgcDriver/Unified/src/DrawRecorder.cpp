@@ -10187,12 +10187,20 @@ private:
         passReads.clear();
         passWrites.clear();
         drawTargets.clear();
+        const bool depthWritten = state.depth.has_value() && state.depthWrite;
+        const bool stencilWritten = state.depth.has_value() && state.stencilTest && writesStencil(state);
         for (std::size_t index = 0; index < draw.uses.size(); ++index) {
             const auto& use = draw.uses[index];
             if (use.size == 0u) continue;
             const std::pair range{use.address, use.address + use.size};
             if (use.write && Downgrades::Watching() && !stages.empty()) Downgrades::WatchProgramWrite(stages.back().program.codeAddress, use.address, use.size);
-            if (index >= draw.targetBegin && index < draw.targetEnd) drawTargets.push_back(range);
+            if (index >= draw.targetBegin && index < draw.targetEnd) {
+                const bool readOnlyDepth = state.depth.has_value() && (
+                    (!depthWritten && state.depth->address != 0u && use.address == state.depth->address) ||
+                    (!stencilWritten && state.depth->stencilAddress != 0u && use.address == state.depth->stencilAddress) ||
+                    (!depthWritten && !stencilWritten && state.depth->htileAddress != 0u && use.address == state.depth->htileAddress));
+                if (!readOnlyDepth) drawTargets.push_back(range);
+            }
             else if (use.write) passWrites.push_back(range);
             else passReads.push_back(range);
         }
@@ -10277,7 +10285,8 @@ private:
             recorder->PrepareSampleSlot();
         }
         if (start.barrier) {
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+            const VkPipelineStageFlags srcStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
+            Graphics::RecordMemoryBarrier(context, commands, srcStages, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
         }
         const auto* maskedState = masked.has_value() ? &*masked : nullptr;
         if (start.continued) {
