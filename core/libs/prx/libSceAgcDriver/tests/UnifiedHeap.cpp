@@ -59,6 +59,14 @@ void testExpiredOwnerRecyclesInPlace() {
     owner.reset();
     const auto again = table.ImageSlot(3, {0x10, 0, Owner()});
     Expect(again == slot && device.writes.size() == 2u && table.Counts().recycled == 1u, "a view whose owner expired is rewritten in its old slot");
+    struct SurfaceHolder {
+        std::shared_ptr<int> device = std::make_shared<int>(1);
+    };
+    auto parent = std::make_shared<SurfaceHolder>();
+    const auto initialSlot = table.ImageSlot(4, {0x90, 5u, parent->device});
+    parent->device = std::make_shared<int>(2);
+    const auto reusedHandleSlot = table.ImageSlot(4, {0x90, 5u, parent->device});
+    Expect(reusedHandleSlot == initialSlot && device.writes.size() == 4u && table.Counts().recycled == 2u, "replacing device owner while parent survives forces descriptor rewrite on reused view handle");
 }
 
 void testFullTableSweepsExpiredOwners() {

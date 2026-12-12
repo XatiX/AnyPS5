@@ -7405,7 +7405,7 @@ private:
             if (record != nullptr && storageWritten && sourceTarget(record->key.address, record->key.bytes)) std::fprintf(stderr, "[recode-target] program %016llx storage -> record 0x%llx+0x%llx %ux%u mips %u dimension %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stage.program.codeAddress)), static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.dimension);
             if (record != nullptr) {
                 out.slots[deferred.index] = slot;
-                if (context.recorder != nullptr && !storageKept) context.recorder->Keep(record);
+                if (context.recorder != nullptr && !storageKept && record->device != nullptr) context.recorder->Keep(record->device);
                 if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(stage.program.codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), true);
                 if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(stage.program.codeAddress), true);
                 if (storageImage != VK_NULL_HANDLE) stageStorageImages.emplace_back(storageImage, storageWritten);
@@ -7962,7 +7962,23 @@ private:
         bool anyOverrideChanged = fresh || rebased || entry.bound == nullptr;
         bool anyOwnerChanged = fresh || rebased || entry.bound == nullptr;
         const bool prevReportsStores = entry.reportsStores;
-        for (const auto position : rebind) {
+        auto promotionsBefore = totals.surfacesPromoted;
+        const auto absorbPromotedPositions = [&](std::size_t currentPosition) {
+            if (totals.surfacesPromoted == promotionsBefore) return;
+            promotionsBefore = totals.surfacesPromoted;
+            anyOverrideChanged = true;
+            anyOwnerChanged = true;
+            if (!entry.retiredPositions.empty()) {
+                for (const auto pos : entry.retiredPositions) {
+                    if (pos < entry.elements.size() && pos != currentPosition && entry.records[pos] == nullptr && entry.owners[pos] == nullptr) {
+                        rebind.push_back(pos);
+                    }
+                }
+                entry.retiredPositions.clear();
+            }
+        };
+        for (std::size_t rebindIndex = 0; rebindIndex < rebind.size(); ++rebindIndex) {
+            const auto position = rebind[rebindIndex];
             const auto& deferred = entry.elements[position];
             if (!refusedImage.empty()) refusedImage.clear();
             const auto prevMemory = entry.memory[position];
@@ -7985,6 +8001,7 @@ private:
                     entry.records[position].reset();
                     if (prevSlot != 0u || !prevRecordNull) anyOverrideChanged = true;
                     if (prevOwner != nullptr) anyOwnerChanged = true;
+                    absorbPromotedPositions(position);
                     continue;
                 }
                 if (record == nullptr) {
@@ -7998,12 +8015,13 @@ private:
                 entry.memory[position] = {record->key.address, record->key.bytes};
                 if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
                 if (entry.slots[position] != prevSlot || prevRecordNull) anyOverrideChanged = true;
-                if (record.get() != prevOwner) {
+                if (record->device.get() != prevOwner) {
                     retireOwnerBlockAt(position);
                     anyOwnerChanged = true;
                 }
-                entry.owners[position] = record;
+                entry.owners[position] = record->device;
                 entry.records[position] = std::move(record);
+                absorbPromotedPositions(position);
                 continue;
             }
             const auto slotMark = splitTimers ? TickClock::now() : TickClock::time_point{};
@@ -8061,6 +8079,7 @@ private:
                 }
             }
             if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
+            absorbPromotedPositions(position);
         }
         if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
         if (splitTimers) {
@@ -10483,7 +10502,7 @@ private:
                 }
                 if (targetRecords.size() == state.colors.size()) {
                     views = std::move(recordViews);
-                    for (const auto& record : targetRecords) owners.push_back(record);
+                    for (const auto& record : targetRecords) owners.push_back(record->device);
                     totals.recordTargetDraws++;
                 } else {
                     targetRecords.clear();
@@ -11294,7 +11313,31 @@ private:
                 }
             }
         }
-        const auto start = recorder->StartDrawPass(passDrawKey, forced || hasPendingTargetClear || depthLayoutMismatch || colorLayoutMismatch, fenced, access);
+        bool hasPendingDepthSamplingTransition = false;
+        if (Images::DepthOptimalLayoutEnabled() && !depthsInAttachmentLayout.empty()) {
+            const auto* keepDepth = desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? depthRecord.get() : nullptr;
+            for (const auto& heldDepth : depthsInAttachmentLayout) {
+                if (heldDepth == nullptr || heldDepth->Retired() || heldDepth.get() == keepDepth) continue;
+                if (heldDepth->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && heldDepth->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    hasPendingDepthSamplingTransition = true;
+                    break;
+                }
+            }
+        }
+        bool hasPendingColorSamplingTransition = false;
+        if (Images::ColorOptimalLayoutEnabled() && !colorsInAttachmentLayout.empty()) {
+            for (const auto& heldColor : colorsInAttachmentLayout) {
+                if (heldColor == nullptr || heldColor->retired || heldColor->device == nullptr) continue;
+                auto* vulkan = dynamic_cast<Images::VulkanSurface*>(heldColor->device.get());
+                if (vulkan == nullptr || !vulkan->OptimalLayout() || vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) continue;
+                const bool isTarget = std::ranges::any_of(targetRecords, [&](const std::shared_ptr<Images::Surface>& target) { return target.get() == heldColor.get(); });
+                if (!isTarget) {
+                    hasPendingColorSamplingTransition = true;
+                    break;
+                }
+            }
+        }
+        const auto start = recorder->StartDrawPass(passDrawKey, forced || hasPendingTargetClear || depthLayoutMismatch || colorLayoutMismatch || hasPendingDepthSamplingTransition || hasPendingColorSamplingTransition, fenced, access);
         split(7);
         if (recorder->OpenBatchSerial() != serial) totals.batchMoves++;
         const auto commands = start.commands;
@@ -11766,7 +11809,7 @@ private:
                     if (frameCapture().ops != 0u) captureRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), false);
                     if (dumpsRecords()) maybeDumpRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), index < state.colors.size() ? state.colors[index].mip : 0u);
                 }
-                if (!canCoalesceTargets) recorder->Keep(record);
+                if (!canCoalesceTargets && record->device != nullptr) recorder->Keep(record->device);
             }
         }
         if (recorder->RenderPassOpen()) {
@@ -12512,42 +12555,49 @@ private:
                         memoEntry->cleanStamp = 0u;
                     }
                     memoEntry->sharedStamp = currentShared;
+                    const auto genBefore = held->generation;
                     if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, held, program);
-                    flushPendingSurfaceClear(context, held);
-                    if (!held->retired) {
-                        const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
-                        const auto setOutputs = [&]() {
-                            if (imageOut != nullptr) *imageOut = memoEntry->image;
-                            if (keptOut != nullptr && context.recorder != nullptr) {
-                                const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
-                                if (batchSerial != 0u && memoEntry->keptSerial == batchSerial) {
-                                    *keptOut = true;
-                                } else {
-                                    memoEntry->keptSerial = batchSerial;
-                                    *keptOut = false;
-                                }
-                            }
-                        };
-                        if (memoEntry->slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
-                            slot = memoEntry->slot;
-                            totals.storageMemoHits++;
-                            setOutputs();
-                            return held;
-                        }
-                        if (auto bound = Resolve::BindRecordSlot(request, std::move(held), slot, heldLayer)) {
-                            memoEntry->slot = slot;
-                            memoEntry->heap = currentHeap;
-                            totals.storageMemoHits++;
-                            setOutputs();
-                            return bound;
-                        }
-                        totals.storageMemoMisses[6]++;
+                    if (held->generation != genBefore) {
+                        memoEntry = nullptr;
                     } else {
-                        totals.storageMemoMisses[5]++;
+                        flushPendingSurfaceClear(context, held);
+                        if (!held->retired) {
+                            const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
+                            const auto setOutputs = [&]() {
+                                if (imageOut != nullptr) *imageOut = memoEntry->image;
+                                if (keptOut != nullptr && context.recorder != nullptr) {
+                                    const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
+                                    if (batchSerial != 0u && memoEntry->keptSerial == batchSerial) {
+                                        *keptOut = true;
+                                    } else {
+                                        memoEntry->keptSerial = batchSerial;
+                                        *keptOut = false;
+                                    }
+                                }
+                            };
+                            if (memoEntry->slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
+                                slot = memoEntry->slot;
+                                totals.storageMemoHits++;
+                                setOutputs();
+                                return held;
+                            }
+                            if (auto bound = Resolve::BindRecordSlot(request, std::move(held), slot, heldLayer)) {
+                                memoEntry->slot = slot;
+                                memoEntry->heap = currentHeap;
+                                totals.storageMemoHits++;
+                                setOutputs();
+                                return bound;
+                            }
+                            totals.storageMemoMisses[6]++;
+                        } else {
+                            totals.storageMemoMisses[5]++;
+                        }
                     }
                 }
-                storageFastPtrs[fastSlot] = nullptr;
-                storageMemos.erase(memoKey);
+                if (memoEntry != nullptr) {
+                    storageFastPtrs[fastSlot] = nullptr;
+                    storageMemos.erase(memoKey);
+                }
             }
         }
         auto missMark = TickClock::now();
@@ -12888,15 +12938,17 @@ private:
                     memoEntry->cleanStamp = 0u;
                 }
                 memoEntry->sharedStamp = currentShared;
+                const auto genBefore = record->generation;
                 if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress);
+                if (record->generation != genBefore) return false;
                 flushPendingSurfaceClear(context, record);
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
                 bool boundSlotOk = false;
-                if (!record->retired) {
+                if (!record->retired && record->device != nullptr) {
                     if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
                         boundSlotOk = true;
-                    } else if (Resolve::BindViewSlot(deferred.request, memoView, record->device->Layout(), record, slot)) {
+                    } else if (Resolve::BindViewSlot(deferred.request, memoView, record->device->Layout(), record->device, slot)) {
                         memoEntry->slot = slot;
                         memoEntry->heap = currentHeap;
                         boundSlotOk = true;
@@ -12914,12 +12966,12 @@ private:
                         if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
                     }
                     boundSlot = slot;
-                    if (bound != nullptr) *bound = record;
+                    if (bound != nullptr) *bound = record->device;
                     if (boundRecord != nullptr) *boundRecord = record;
                     if (context.recorder != nullptr) {
                         const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
                         if (batchSerial == 0u || memoEntry->keptSerial != batchSerial) {
-                            context.recorder->Keep(record);
+                            context.recorder->Keep(record->device);
                             memoEntry->keptSerial = batchSerial;
                         }
                     }
@@ -13088,7 +13140,7 @@ private:
             }
         }
         std::uint32_t slot = 0;
-        if (view == 0u || !Resolve::BindViewSlot(deferred.request, view, record->device->Layout(), record, slot)) {
+        if (view == 0u || record == nullptr || record->device == nullptr || !Resolve::BindViewSlot(deferred.request, view, record->device->Layout(), record->device, slot)) {
             noteRefusedImage("sampled: " + (why.empty() ? std::string("another shape of a recode record") : why));
             return false;
         }
@@ -13107,9 +13159,9 @@ private:
             sampledFastKeys[fastSlot] = memoKey;
             sampledFastPtrs[fastSlot] = &stored;
         }
-        if (bound != nullptr) *bound = record;
+        if (bound != nullptr) *bound = record->device;
         if (boundRecord != nullptr) *boundRecord = record;
-        if (context.recorder != nullptr) context.recorder->Keep(record);
+        if (context.recorder != nullptr) context.recorder->Keep(record->device);
         if (context.recorder != nullptr && nanCensus().draws != 0u && censusReadsOf(Downgrades::ProgramHash(codeAddress))) censusRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
         if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
         totals.recordSampled++;
@@ -13179,13 +13231,13 @@ private:
         if (state.depth.has_value() != memo.depth.has_value()) return refusesTargetMemo(6);
         if (state.depth && (!(*state.depth == *memo.depth) || state.depthWrite != memo.depthWrite || state.stencilTest != memo.stencilTest || writesStencil(state) != memo.stencilWritten || memo.depthRecord == nullptr || (Images::DepthRecordsOn() && Images::Depths().Generation() != memo.depthGeneration) || memo.depthRecord->HasPendingUpdates())) return refusesTargetMemo(6);
         for (const auto& record : memo.targetRecords) {
-            if (record == nullptr || record->retired) return refusesTargetMemo(7);
+            if (record == nullptr || record->retired || record->device == nullptr) return refusesTargetMemo(7);
         }
         views = memo.views;
         targetRecords = memo.targetRecords;
         owners.clear();
         owners.reserve(targetRecords.size());
-        for (const auto& record : targetRecords) owners.push_back(record);
+        for (const auto& record : targetRecords) owners.push_back(record->device);
         if (state.depth) {
             depthRecord = memo.depthRecord;
             depthRecord->MarkDrawn();
@@ -13278,14 +13330,20 @@ private:
                 for (const auto& color : state.colors) metadataClears->NoteTarget(color);
             }
             const auto frame = ResidencyService::Get().Frame();
-            for (const auto& record : entry.targetRecords) {
+            for (std::size_t idx = 0; idx < entry.targetRecords.size(); ++idx) {
+                auto record = entry.targetRecords[idx];
+                if (record == nullptr || record->retired || record->device == nullptr) {
+                    entry = {};
+                    return false;
+                }
                 if (entry.frame != frame) table->Touch(*record);
                 if (!record->gpuNewer && !record->mirrorStale && refreshesRecords() && table->RefreshIfChanged(record)) {
                     totals.recordsRefreshed++;
                     drainSurfaces(context, recorder);
                 }
+                const auto genBefore = record->generation;
                 if (metadataClears != nullptr && metadataClears->AnyPending()) applyMetadataClear(context, record, recordingProgram);
-                if (record->retired) {
+                if (record->retired || record->generation != genBefore || !entry.valid) {
                     entry = {};
                     return false;
                 }
@@ -13295,7 +13353,7 @@ private:
             targetRecords = entry.targetRecords;
             owners.clear();
             owners.reserve(targetRecords.size());
-            for (const auto& r : targetRecords) owners.push_back(r);
+            for (const auto& r : targetRecords) owners.push_back(r->device);
             if (!targetRecords.empty()) totals.recordTargetDraws++;
             if (state.depth) {
                 depthRecord = entry.depthRecord;
@@ -13743,6 +13801,7 @@ private:
                 const auto levels = static_cast<std::uint32_t>(std::max<std::size_t>(oldVulkan->Geometry().mips.size(), 1u));
                 const auto layers = oldVulkan->Volume() ? 1u : std::max(oldVulkan->Geometry().imageLayers, 1u);
                 Images::CopySurfaceContent(context, commands, *oldVulkan, *replacement, levels, layers, 0u);
+                if (oldVulkan->OptimalLayout()) oldVulkan->EnsureLayout(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 replacement->EnsureLayout(commands, VK_IMAGE_LAYOUT_GENERAL);
             } else {
                 replacement->EnsureGeneral(commands);
@@ -13761,6 +13820,7 @@ private:
         const auto invalidateTablePos = [&](TableImages& held, std::size_t position) {
             if (position < held.records.size() && held.records[position].get() == record.get()) {
                 held.records[position].reset();
+                if (position < held.slots.size()) held.slots[position] = 0u;
                 if (position < held.owners.size()) held.owners[position].reset();
                 const auto block = position / TableImages::OwnerBlockSize;
                 if (block < held.ownerBlocks.size()) held.ownerBlocks[block].reset();

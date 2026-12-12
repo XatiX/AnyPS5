@@ -1451,7 +1451,7 @@ public:
             const auto mip = std::min(request.flags >> Heap::RequestFlag::MipShift, std::max(resource.mipCount, 1u) - 1u);
             const auto view = vulkan->ShapedStorageView(mip, storageShapeOf(shape), (request.flags & Heap::RequestFlag::UintView) != 0u, (request.flags & Heap::RequestFlag::Atomic) != 0u, why, layer + resource.baseArray, resource.format);
             if (view == VK_NULL_HANDLE) return noteRecordRefusal(why);
-            slot = table->ImageSlot(request.kind, {reinterpret_cast<std::uint64_t>(view), static_cast<std::uint32_t>(VK_IMAGE_LAYOUT_GENERAL), record});
+            slot = table->ImageSlot(request.kind, {reinterpret_cast<std::uint64_t>(view), static_cast<std::uint32_t>(VK_IMAGE_LAYOUT_GENERAL), record->device});
             if (slot == Heap::NoSlot) return noteRecordRefusal("image heap full");
         } catch (const std::exception& error) {
             return noteRecordRefusal(std::string("storage record: ") + error.what());

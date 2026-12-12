@@ -167,6 +167,13 @@ void colorLayoutSync(VkImageLayout layout, VkPipelineStageFlags& stages, VkAcces
     }
 }
 
+bool formatSupportsColorAttachment(const Graphics::Context& context, VkFormat format) {
+    if (context.formatProperties == nullptr || context.physical == VK_NULL_HANDLE) return true;
+    VkFormatProperties props{};
+    context.formatProperties(context.physical, format, &props);
+    return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0u;
+}
+
 }
 
 bool ColorOptimalLayoutEnabled() {
@@ -222,7 +229,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     info.arrayLayers = volume ? 1u : std::max(this->geometry.imageLayers, 1u);
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    attachable = !compressed && !line && (!volume || volumeTargets());
+    attachable = !compressed && !line && (!volume || volumeTargets()) && (!optimalNonStorage || formatSupportsColorAttachment(context, format));
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (storageUsage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u) | (attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;

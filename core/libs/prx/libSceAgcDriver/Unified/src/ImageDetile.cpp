@@ -344,12 +344,14 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
             postBarriers.reserve(copies.size());
             for (const auto& copy : copies) {
                 const bool optimal = copy.one->vulkan->OptimalLayout();
+                const bool wasInit = copy.one->vulkan->Initialized();
+                const bool reused = wasInit || copy.one->vulkan->TakeRecycled();
                 const VkImageLayout copyLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
                 const VkImageLayout postLayout = optimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
                 VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-                pre.srcAccessMask = copy.one->vulkan->Initialized() ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
+                pre.srcAccessMask = reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
                 pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                pre.oldLayout = copy.one->vulkan->Initialized() ? copy.one->vulkan->CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
+                pre.oldLayout = wasInit ? copy.one->vulkan->CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
                 pre.newLayout = copyLayout;
                 pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
