@@ -102,6 +102,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 |---|---|---|
 | `APS5_RECODE_HEAP_PIPELINE_LIBRARY` | `1` | Opt-in independent-sets split for heap pipeline libraries (can change cold pipeline build behavior). |
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
+| `APS5_RECODE_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending completion label (`0`/unset keeps `250`). |
 | `APS5_TRACE_SUMMARY_EVERY` | `10` | Prints `[recode-stages]`, `[recode-frame]`, and `[recode-replay]` summaries every `N` seconds. |
 | `APS5_RECODE_DOWNGRADES` | `10` | Prints the per-program downgrade/refusal table every `N` seconds. |
 | `APS5_RECODE_REPLAY_VERIFY` | `30` | Verifies every `N`-th replayed operation against the full path (`record-replay-mismatch` / `record-emit-mismatch`). |

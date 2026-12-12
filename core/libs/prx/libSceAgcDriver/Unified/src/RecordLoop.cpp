@@ -60,7 +60,14 @@ std::chrono::microseconds waitSubmitInterval() {
     return interval;
 }
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
-constexpr auto RecorderLabelDeadline = std::chrono::microseconds(1000);
+std::chrono::microseconds recorderLabelDeadline() {
+    static const auto deadline = [] {
+        const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
+        return std::chrono::microseconds(parsed != 0u ? parsed : 250u);
+    }();
+    return deadline;
+}
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
 constexpr std::uint64_t RecorderBatchCap = 1024;
 
@@ -939,9 +946,10 @@ private:
         if (!KeepsRecorder()) return;
         const auto now = TickClock::now();
         const auto pending = Graphics::Recorder::PendingLabelSince();
-        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= RecorderLabelDeadline;
+        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= recorderLabelDeadline();
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
-        const bool reapDue = (Graphics::Recorder::PendingCompletionLabels() != 0 || Graphics::Recorder::PendingWriteBackCompletions() != 0) && now - lastReap >= RecorderReapInterval;
+        const bool completed = Graphics::Recorder::HasCompletedInFlight();
+        const bool reapDue = completed || ((Graphics::Recorder::PendingCompletionLabels() != 0 || Graphics::Recorder::PendingWriteBackCompletions() != 0) && now - lastReap >= RecorderReapInterval);
         if (!labelDue && !capped && !reapDue) return;
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
@@ -954,7 +962,8 @@ private:
             recorder->Submit();
             lastSubmit = now;
             totals().keptSubmits.fetch_add(1, std::memory_order_relaxed);
-        } else if (reapDue) {
+        }
+        if (reapDue) {
             lastReap = now;
             if (recorder->Reap()) totals().keptReaps.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1914,6 +1923,16 @@ void runSharedThread() {
             for (const auto& runner : shared.runners) held.push_back(runner.get());
         }
         const auto wakeSeen = WakeSerial();
+        if (Graphics::Recorder::HasCompletedInFlight()) {
+            if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
+                std::unique_lock lock(RecordMutex(), std::defer_lock);
+                if (token.owns_lock() || lock.try_lock()) {
+                    if (auto* recorder = device->graphicsContext().recorder; recorder != nullptr && recorder->Reap()) {
+                        totals().keptReaps.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
         bool ran = false;
         bool anyParked = false;
         bool allParked = !held.empty();

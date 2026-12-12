@@ -558,6 +558,8 @@ constexpr std::int64_t NoPendingLabel = std::numeric_limits<std::int64_t>::min()
 constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
+std::atomic<std::uint64_t> oldestInFlightSerial{0};
+std::atomic<std::uint64_t> watchedReachedSerial{0};
 std::atomic<std::uint64_t> writeGeneration{0};
 std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
@@ -1495,6 +1497,7 @@ struct Recorder::ProgressWatcher {
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
                 reached.store(seen, std::memory_order_release);
+                watchedReachedSerial.store(seen, std::memory_order_release);
                 KernelWakeSleepers_nid_no_patch();
                 if (const auto hook = progressHook.load(std::memory_order_acquire); hook != nullptr) hook();
             }
@@ -1574,6 +1577,8 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        oldestInFlightSerial.store(0, std::memory_order_release);
+        watchedReachedSerial.store(0, std::memory_order_release);
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -1667,6 +1672,16 @@ std::uint64_t Recorder::PendingCompletionLabels() {
 
 std::uint64_t Recorder::PendingCompletionStores() {
     return completionStores.load(std::memory_order_acquire);
+}
+
+bool Recorder::HasCompletedInFlight() {
+    const auto oldest = oldestInFlightSerial.load(std::memory_order_acquire);
+    return oldest != 0u && watchedReachedSerial.load(std::memory_order_acquire) >= oldest;
+}
+
+void Recorder::publishOldestInFlight() const {
+    if (activeRecorder != this) return;
+    oldestInFlightSerial.store((!fenceless || inFlight.empty()) ? 0u : inFlight.front()->serial, std::memory_order_release);
 }
 
 std::uint64_t Recorder::PendingWriteBackCompletions() {
@@ -1903,6 +1918,8 @@ bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
 
 void Recorder::Activate() {
     activeRecorder = this;
+    watchedReachedSerial.store(progressWatcher ? progressWatcher->reached.load(std::memory_order_acquire) : 0u, std::memory_order_release);
+    publishOldestInFlight();
     {
         std::lock_guard tableLock(labelTableMutex);
         labelTableOwner = this;
@@ -4180,6 +4197,7 @@ void Recorder::BoundKeptBytes() {
     while (!inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), true, 4, true);
         } catch (...) {
@@ -5574,6 +5592,7 @@ void Recorder::Submit() {
         stamped[batch->serial] = {batch->queries, batch->timedKeys};
     }
     inFlight.push_back(std::move(batch));
+    publishOldestInFlight();
     inFlightKeptBytes += inFlight.back()->keptBytes;
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
 }
@@ -5675,6 +5694,7 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
     while (!inFlight.empty() && inFlight.front()->serial <= serial) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), true, 0, false, !draining);
         } catch (...) {
@@ -5701,6 +5721,7 @@ void Recorder::Sync() {
     while (!inFlight.empty()) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), true, source, false, !draining);
         } catch (...) {
@@ -5783,6 +5804,7 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
     while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), true, source, false, !draining);
         } catch (...) {
@@ -5988,6 +6010,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), true, source, false, !draining);
         } catch (...) {
@@ -6017,6 +6040,7 @@ void Recorder::DrainValidationFailure() {
     while (!inFlight.empty()) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), true, 4, false, false);
         } catch (...) {
@@ -6042,6 +6066,7 @@ bool Recorder::Reap() {
         if (front.fence != VK_NULL_HANDLE && fenceStatus(front.fence) != VK_SUCCESS) break;
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
+        publishOldestInFlight();
         try {
             finish(std::move(batch), false, 4, false, !draining);
         } catch (...) {
