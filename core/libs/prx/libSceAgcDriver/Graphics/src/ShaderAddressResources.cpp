@@ -357,11 +357,11 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                             if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
                         }
                         nextMask |= maskOf(inst[3]);
-                        nextInternal = intern.contains(inst[3]) || zeroIds.contains(inst[3]);
+                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
                         break;
                     case spv::OpShiftLeftLogical:
                         nextMask = maskOf(inst[3]);
-                        nextInternal = intern.contains(inst[3]);
+                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
                         break;
                     case spv::OpBitwiseOr:
                     case spv::OpBitwiseAnd:
@@ -369,13 +369,13 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                     case spv::OpISub:
                         if (inst.size() >= 5u) {
                             nextMask = maskOf(inst[3]) | maskOf(inst[4]);
-                            nextInternal = intern.contains(inst[3]) || intern.contains(inst[4]);
+                            nextInternal = nextMask == 0ull && (intern.contains(inst[3]) || intern.contains(inst[4]));
                         }
                         break;
                     case spv::OpSelect:
                         if (inst.size() >= 6u) {
                             nextMask = maskOf(inst[4]) | maskOf(inst[5]);
-                            nextInternal = intern.contains(inst[4]) || intern.contains(inst[5]);
+                            nextInternal = nextMask == 0ull && (intern.contains(inst[4]) || intern.contains(inst[5]));
                         }
                         break;
                     case spv::OpPhi:
@@ -383,18 +383,19 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                             nextMask |= maskOf(inst[k]);
                             if (intern.contains(inst[k])) nextInternal = true;
                         }
+                        if (nextMask != 0ull) nextInternal = false;
                         break;
                     case spv::OpCopyObject:
                     case spv::OpBitcast:
                     case spv::OpConvertUToPtr:
                         nextMask = maskOf(inst[3]);
-                        nextInternal = intern.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3]));
+                        nextInternal = nextMask == 0ull && (intern.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3])));
                         break;
                     case spv::OpAccessChain:
                     case spv::OpInBoundsAccessChain:
                     case spv::OpPtrAccessChain:
                         nextMask = maskOf(inst[3]);
-                        nextInternal = intern.contains(inst[3]);
+                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
                         break;
                     case spv::OpFunctionCall:
                         if (useHelpers && inst.size() >= 4u) {
@@ -420,7 +421,8 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
             if (!changed) break;
         }
     };
-    for (int round = 0; round < 3; ++round) {
+    for (int round = 0; round < 8; ++round) {
+        bool helperChanged = false;
         for (const auto& fn : functions) {
             if (entryFuncs.contains(fn.id)) continue;
             std::unordered_map<std::uint32_t, std::uint64_t> pMask;
@@ -509,8 +511,13 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                         break;
                 }
             }
-            helpers[fn.id] = sum;
+            const auto prevIt = helpers.find(fn.id);
+            if (prevIt == helpers.end() || prevIt->second.readParamMask != sum.readParamMask || prevIt->second.storeParamMask != sum.storeParamMask || prevIt->second.returnParamMask != sum.returnParamMask || prevIt->second.unattributedRead != sum.unattributedRead) {
+                helpers[fn.id] = sum;
+                helperChanged = true;
+            }
         }
+        if (round > 0 && !helperChanged) break;
     }
     std::uint64_t readMask = 0ull;
     std::uint64_t storedMask = 0ull;

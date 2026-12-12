@@ -9846,7 +9846,10 @@ private:
             if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
         }
         triggerShadows(readerRanges, 0u);
-        if (!pendingGhosts.empty() && !readerRanges.empty()) flushPendingGhostsIn(context, *context.recorder, readerRanges);
+        if (!pendingGhosts.empty()) {
+            if (!readerRanges.empty()) flushPendingGhostsIn(context, *context.recorder, readerRanges);
+            if (!work.decodeReads.empty() && !pendingGhosts.empty()) flushPendingGhostsIn(context, *context.recorder, work.decodeReads);
+        }
         if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
         for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
             if (record->retired) continue;
@@ -9901,13 +9904,14 @@ private:
         }
         if (writerRanges.empty()) return;
         clobberShadows(writerRanges);
+        const bool directDispatch = work.operation.kind == OpKind::Dispatch;
         if (!pendingGhosts.empty()) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> flushRanges;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> writeOnlyClobbers;
             for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
                 const auto& use = work.uses[index];
                 if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd) || wideWrite(use.size)) continue;
-                if (use.writeOnly) writeOnlyClobbers.emplace_back(use.address, use.size);
+                if (directDispatch && use.writeOnly) writeOnlyClobbers.emplace_back(use.address, use.size);
                 else flushRanges.emplace_back(use.address, use.size);
             }
             for (const auto& [readBegin, readBytes] : work.decodeReads) {
@@ -9963,7 +9967,7 @@ private:
             const auto recBegin = record->key.address;
             const auto recEnd = recBegin + record->key.bytes;
             const auto maxCoverBytes = std::max(record->key.bytes * 2u, record->key.bytes + 65536u);
-            bool writeOnlyCovered = work.uses.size() == 1u && work.uses[0].write && writerRanges.size() == 1u && writerRanges[0].first <= recBegin && writerRanges[0].first + writerRanges[0].second >= recEnd;
+            bool writeOnlyCovered = directDispatch && work.uses.size() == 1u && work.uses[0].write && writerRanges.size() == 1u && writerRanges[0].first <= recBegin && writerRanges[0].first + writerRanges[0].second >= recEnd;
             if (writeOnlyCovered) {
                 for (const auto& [readBegin, readBytes] : work.decodeReads) {
                     if (readBytes != 0u && readBegin < recEnd && readBegin + readBytes > recBegin) {
@@ -9974,7 +9978,7 @@ private:
             }
             bool hasOverlappingRead = false;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> writeOnlySpans;
-            if (!writeOnlyCovered) {
+            if (!writeOnlyCovered && directDispatch) {
                 bool hasCoveringWriteOnly = false;
                 for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
                     const auto& use = work.uses[index];
@@ -9997,6 +10001,8 @@ private:
                     }
                 }
                 writeOnlyCovered = hasCoveringWriteOnly && !hasOverlappingRead;
+            } else if (!writeOnlyCovered) {
+                hasOverlappingRead = true;
             }
             if (writeOnlyCovered) {
                 record->handedToWrite = true;
@@ -10028,6 +10034,19 @@ private:
         }
         guardStream(draw, false);
         consumeForUses(draw);
+        if (!pendingGhosts.empty() && context.recorder != nullptr) {
+            std::array<std::pair<std::uint64_t, std::uint64_t>, 3> drawReadRanges{};
+            std::size_t drawReadCount = 0;
+            if (parameters.indirect.has_value()) {
+                const auto argBytes = parameters.indirect->RangeBytes();
+                if (parameters.indirect->arguments != 0u && argBytes != 0u) drawReadRanges[drawReadCount++] = {parameters.indirect->arguments, argBytes};
+                if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u) drawReadRanges[drawReadCount++] = {parameters.indirect->countAddress, sizeof(std::uint32_t)};
+            }
+            if (parameters.indexed && parameters.indexAddress != 0u && parameters.indexCount != 0u && parameters.indexSize != 0u) {
+                drawReadRanges[drawReadCount++] = {parameters.indexAddress, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize};
+            }
+            if (drawReadCount != 0u) flushPendingGhostsIn(context, *context.recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>>(drawReadRanges.data(), drawReadCount));
+        }
         auto preMark = TickClock::now();
         if (planned.tape && tapePreClear(context, draw) && tapeTargetsClear(context, draw)) {
             noteClashWrites(draw);
@@ -12062,6 +12081,10 @@ private:
         }
         if (replaced == nullptr) totals.shapesReadFirst++;
         if (replaced != nullptr && !handsOverThroughMemory() && replacesWrittenShapes(table, overlapping, key)) {
+            if (!pendingGhosts.empty()) {
+                const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
+                clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
+            }
             for (const auto& record : overlapping) {
                 if (!record->seeded || record->retired) continue;
                 record->handedToWrite = true;
@@ -12073,6 +12096,10 @@ private:
             return nullptr;
         }
         const bool willStartCleared = replaced != nullptr && !handsOverThroughMemory() && clearsTransientWrites() && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
+        if (willStartCleared && !pendingGhosts.empty()) {
+            const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
+            clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
+        }
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired) continue;
             std::uint32_t first = 0;
@@ -13722,7 +13749,7 @@ private:
     bool flushPendingGhostAt(const Context& context, Graphics::Recorder& recorder, std::size_t index) {
         PendingGhost ghost = takePendingGhostAt(index);
         if (ghost.record == nullptr || ghost.live.empty()) return false;
-        if (Events::Shared().ChangedByCpuSince(ghost.begin, ghost.bytes, ghost.stamp)) {
+        if (Events::Shared().ChangedSince(ghost.begin, ghost.bytes, ghost.stamp)) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
             if (!Events::Shared().ChangedRangesSince(ghost.begin, ghost.bytes, ghost.stamp, 0u, changed)) {
                 totals.pendingGhostsDropped++;
@@ -13730,6 +13757,30 @@ private:
                 return false;
             }
             for (const auto& [cBegin, cEnd] : changed) subtractRange(ghost.live, cBegin, cEnd);
+            if (ghost.live.empty()) {
+                totals.pendingGhostsDropped++;
+                totals.pendingGhostsSavedBytes += ghost.bytes;
+                return false;
+            }
+        }
+        if (auto* table = Resolve::Surfaces(); table != nullptr) {
+            for (const auto& other : table->Overlapping(ghost.begin, ghost.bytes)) {
+                if (other == nullptr || other->retired || !other->gpuNewer || other->stamp <= ghost.stamp) continue;
+                subtractRange(ghost.live, other->key.address, other->key.address + other->key.bytes);
+            }
+            if (ghost.live.empty()) {
+                totals.pendingGhostsDropped++;
+                totals.pendingGhostsSavedBytes += ghost.bytes;
+                return false;
+            }
+        }
+        if (Images::DepthRecordsOn()) {
+            std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{ghost.begin, ghost.bytes}}};
+            for (const auto& depth : Images::Depths().OverlappingIn(span)) {
+                if (depth == nullptr || depth->Retired() || !depth->Initialized() || !depth->Drawn()) continue;
+                if (depth->PlaneBytes() != 0u) subtractRange(ghost.live, depth->Key().address, depth->Key().address + depth->PlaneBytes());
+                if (depth->Key().stencilAddress != 0u && depth->StencilBytes() != 0u) subtractRange(ghost.live, depth->Key().stencilAddress, depth->Key().stencilAddress + depth->StencilBytes());
+            }
             if (ghost.live.empty()) {
                 totals.pendingGhostsDropped++;
                 totals.pendingGhostsSavedBytes += ghost.bytes;
