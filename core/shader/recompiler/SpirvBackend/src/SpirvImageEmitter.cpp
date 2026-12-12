@@ -3491,16 +3491,6 @@ std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base,
     return value;
 }
 
-std::uint32_t BindlessPhysicalLoadVec4(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word) {
-    const auto uvec4 = TypeU32Vector(state, 4u);
-    const auto pointer = state.module.AllocateId();
-    const auto address = Binary(state, spv::OpIAdd, TypeScalarU64(state), base, BindlessWide(state, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), word, ConstantU32(state, 2u))));
-    state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, uvec4), pointer, address);
-    const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpLoad, uvec4, value, pointer, spv::MemoryAccessAlignedMask, 16u);
-    return value;
-}
-
 std::uint32_t BindlessHeaderWord(SpirvEmitterState& state, std::uint32_t index) {
     const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.bindlessHeaderVariable, ConstantU32(state, 0u), ConstantU32(state, index));
@@ -3633,17 +3623,6 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
         state.module.AddFunction(spv::OpStore, doneVariable, ConstantBool(state, false));
         state.module.AddFunction(spv::OpStore, hitBucketVariable, constant(0u));
-        static_assert(Table::KeyWords == 15u && Table::StateWord == 15u && Table::SlotWord == 16u && Table::ModeWord == 17u && Table::FaultWord == 18u && Table::SamplerSlotWord == 19u && Table::BucketWords == 20u);
-        const auto keyVec0 = BindlessVector(state, key[0], key[1], key[2], key[3]);
-        const auto keyVec1 = BindlessVector(state, key[4], key[5], key[6], key[7]);
-        const auto keyVec2 = BindlessVector(state, key[8], key[9], key[10], key[11]);
-        const auto keyVec3 = BindlessVector(state, key[12], key[13], key[14], constant(Table::LiveState));
-        const auto bvec4 = TypeBoolVector(state, 4u);
-        const auto vecEqual = [&](std::uint32_t left, std::uint32_t right) {
-            const auto all = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAll, boolean, all, binary(spv::OpIEqual, bvec4, left, right));
-            return all;
-        };
         const auto loopHeader = state.module.AllocateId();
         const auto body = state.module.AllocateId();
         const auto continuation = state.module.AllocateId();
@@ -3658,26 +3637,17 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         EmitLabel(state, body);
         const auto index = binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, home, step), mask);
         const auto bucket = binary(spv::OpIMul, u32, index, constant(Table::BucketWords));
-        const auto atVec4 = [&](std::uint32_t word) { return BindlessPhysicalLoadVec4(state, table, binary(spv::OpIAdd, u32, bucket, constant(word))); };
-        const auto q3 = atVec4(12u);
-        const auto live = equal(BindlessExtract(state, q3, 3u), constant(Table::LiveState));
-        EmitIfCondition(state, negate(live), [&] {
-            state.module.AddFunction(spv::OpStore, doneVariable, ConstantBool(state, true));
-        });
-        EmitIfCondition(state, vecEqual(q3, keyVec3), [&] {
-            const auto q0 = atVec4(0u);
-            EmitIfCondition(state, vecEqual(q0, keyVec0), [&] {
-                const auto q1 = atVec4(4u);
-                const auto q2 = atVec4(8u);
-                EmitIfCondition(state, both(vecEqual(q1, keyVec1), vecEqual(q2, keyVec2)), [&] {
-                    const auto q4 = atVec4(16u);
-                    const auto hit = BindlessVector(state, BindlessExtract(state, q4, 0u), BindlessExtract(state, q4, 1u), BindlessExtract(state, q4, 2u), binary(spv::OpIAdd, u32, BindlessExtract(state, q4, 3u), constant(1u)));
-                    state.module.AddFunction(spv::OpStore, foundVariable, hit);
-                    state.module.AddFunction(spv::OpStore, hitBucketVariable, index);
-                    state.module.AddFunction(spv::OpStore, doneVariable, ConstantBool(state, true));
-                });
-            });
-        });
+        const auto at = [&](std::uint32_t word) { return BindlessPhysicalLoad(state, table, binary(spv::OpIAdd, u32, bucket, constant(word))); };
+        const auto live = equal(at(Table::StateWord), constant(Table::LiveState));
+        auto same = live;
+        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) same = both(same, equal(at(word), key[word]));
+        const auto hit = BindlessVector(state, at(Table::SlotWord), at(Table::ModeWord), at(Table::FaultWord), binary(spv::OpIAdd, u32, at(Table::SamplerSlotWord), constant(1u)));
+        const auto previous = load(foundVariable, uvec4);
+        const auto selector = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), selector, same, same, same, same);
+        state.module.AddFunction(spv::OpStore, foundVariable, Select(state, uvec4, selector, hit, previous));
+        state.module.AddFunction(spv::OpStore, hitBucketVariable, Select(state, u32, same, index, load(hitBucketVariable, u32)));
+        state.module.AddFunction(spv::OpStore, doneVariable, either(negate(live), same));
         state.module.AddFunction(spv::OpBranch, continuation);
         EmitLabel(state, continuation);
         state.module.AddFunction(spv::OpStore, stepVariable, binary(spv::OpIAdd, u32, step, constant(1u)));
