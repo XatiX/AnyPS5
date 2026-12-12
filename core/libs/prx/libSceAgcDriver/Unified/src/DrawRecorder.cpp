@@ -5922,7 +5922,7 @@ private:
     bool emitStaticSet(const Context& context, const Resolve::ResolvedDraw& work, std::span<const Resolve::ResolvedStage> stages, std::uint32_t set, std::uint64_t serial, std::uint64_t completed, VkBuffer& pageTableHandle, VkDescriptorSet& out) {
         if (!planned.emitting || planned.plan == nullptr || set >= planned.plan->learnedSets.size()) return false;
         const auto& learned = planned.plan->learnedSets[set];
-        if (learned.set == 0u) return false;
+        if (learned.set == 0u || (learned.flags & RecordPlans::SetTableMap) != 0u) return false;
         if (!RecordPlans::LearnedSetCurrent(learned, staticSetNow(context, work, stages, set, learned.flags, serial, completed, pageTableHandle))) return false;
         out = handleFrom<VkDescriptorSet>(learned.set);
         return true;
@@ -5932,18 +5932,12 @@ private:
         if (planned.plan == nullptr || !planned.tape || set >= planned.plan->learnedSets.size()) return;
         auto& learned = planned.plan->learnedSets[set];
         const auto flags = staticSetFlags(work, set);
-        if (!isStatic || value == VK_NULL_HANDLE) {
+        if (!isStatic || value == VK_NULL_HANDLE || (flags & RecordPlans::SetTableMap) != 0u) {
             if (learned.set != 0u) emitFallback(RecordPlans::EmitMiss::StaticSet);
             learned = {};
             return;
         }
-        auto next = staticSetNow(context, work, stages, set, flags, serial, completed, pageTableHandle);
-        if ((flags & RecordPlans::SetTableMap) != 0u && next.tableMapBuffer == 0u) {
-            if (learned.set != 0u) emitFallback(RecordPlans::EmitMiss::StaticSet);
-            learned = {};
-            return;
-        }
-        learned = next;
+        learned = staticSetNow(context, work, stages, set, flags, serial, completed, pageTableHandle);
         learned.set = handleBits(value);
     }
 
@@ -5977,47 +5971,28 @@ private:
         };
         for (std::uint32_t index = 0; index < layout.knownBufferCount; ++index) {
             const auto path = index < learnedPaths.size() ? learnedPaths[index] : *RecordPlans::LearnedKnownPath(*planned.plan, base | index);
-            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) {
-                anyDerived = true;
-                continue;
-            }
+            if (path != RecordPlans::KnownPath::Zero && path != RecordPlans::KnownPath::Copied && path != RecordPlans::KnownPath::Stream && path != RecordPlans::KnownPath::Mapped && path != RecordPlans::KnownPath::Owned && path != RecordPlans::KnownPath::WriteMirror) return KnownEmit::Derive;
             const auto& span = stage.knownBuffers[index];
             const auto dword = layout.KnownBufferDword() + index * ShaderRecompiler::KnownBufferDwords;
             if (path == RecordPlans::KnownPath::WriteMirror) {
-                if (notesEveryWrite || !span.written || span.address == 0u || span.bytes == 0u || span.bytes > KnownBufferLimitBytes || !mirrorPart("writes")) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (notesEveryWrite || !span.written || span.address == 0u || span.bytes == 0u || span.bytes > KnownBufferLimitBytes || !mirrorPart("writes")) return KnownEmit::Derive;
                 const auto& spanEntry = mirrorSpanCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 52u) & (mirrorSpanCache.size() - 1u)];
-                if (spanEntry.mapped == 0u || spanEntry.address != span.address || spanEntry.bytes != span.bytes || spanEntry.removals != currentRemovals) {
-                    anyDerived = true;
-                    continue;
-                }
-                auto& writeEntry = notedWriteCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
-                if (writeEntry.address != span.address || writeEntry.bytes != span.bytes) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (spanEntry.mapped == 0u || spanEntry.address != span.address || spanEntry.bytes != span.bytes || spanEntry.removals != currentRemovals) return KnownEmit::Derive;
+                const auto& writeEntry = notedWriteCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
+                if (writeEntry.address != span.address || writeEntry.bytes != span.bytes) return KnownEmit::Derive;
                 const bool stillGpuOnly = writeEntry.gpuOnly && writeEntry.allocGen == currentAllocGen;
                 const bool stillOwned = !writeEntry.gpuOnly && writeEntry.serial == serial && pages.GpuOwnedQuiet(span.address, span.bytes);
-                if (!stillGpuOnly && !stillOwned) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (!stillGpuOnly && !stillOwned) return KnownEmit::Derive;
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += span.bytes;
                 totals.knownWritten++;
                 put(dword, static_cast<std::uint32_t>(spanEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(spanEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
-                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Mapped) {
-                if (span.address == 0u || span.bytes == 0u || span.written) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (span.address == 0u || span.bytes == 0u || span.written) return KnownEmit::Derive;
                 std::uint64_t mapped = 0u;
                 if (span.mapped != 0u && span.removals == currentRemovals) {
                     mapped = span.mapped;
@@ -6027,41 +6002,24 @@ private:
                         mapped = mappedEntry.mapped;
                     }
                 }
-                if (mapped == 0u) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (mapped == 0u) return KnownEmit::Derive;
                 put(dword, static_cast<std::uint32_t>(mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
-                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Owned) {
-                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (span.address == 0u || span.bytes == 0u || span.written || span.bytes > KnownBufferLimitBytes) return KnownEmit::Derive;
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
-                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) {
-                    anyDerived = true;
-                    continue;
-                }
-                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
-                    anyDerived = true;
-                    continue;
-                }
+                if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
+                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) return KnownEmit::Derive;
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
-                    if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) {
-                        anyDerived = true;
-                        continue;
-                    }
+                    if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
                     ownedEntry.gpuWrittenEpoch = currentGpuWrittenEpoch;
                 }
                 put(dword, static_cast<std::uint32_t>(ownedEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(ownedEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
-                markReplayed(index);
                 continue;
             }
             RecordPlans::KnownNow now;
@@ -6095,9 +6053,10 @@ private:
             put(dword, static_cast<std::uint32_t>(device));
             put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
             put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
-            markReplayed(index);
         }
-        return anyDerived ? KnownEmit::Derive : KnownEmit::Replayed;
+        static_cast<void>(anyDerived);
+        static_cast<void>(markReplayed);
+        return KnownEmit::Replayed;
     }
 
     template <typename TPut>
@@ -6106,12 +6065,8 @@ private:
         if (planned.emitting) {
             const auto replayed = replayKnownBuffers(context, stage, serial, completed, put, replayedMask);
             if (replayed == KnownEmit::Replayed) return;
-            if (replayed == KnownEmit::Derive) {
-                emitDerived(RecordPlans::Piece::Known);
-                serveKnownBuffers(context, stage, serial, completed, put, replayedMask);
-                return;
-            }
-            emitFallback(RecordPlans::EmitMiss::KnownPath);
+            if (replayed == KnownEmit::Derive) emitDerived(RecordPlans::Piece::Known);
+            else emitFallback(RecordPlans::EmitMiss::KnownPath);
         }
         serveKnownBuffers(context, stage, serial, completed, put, 0u);
     }
@@ -9274,7 +9229,7 @@ private:
             mergeRunAccesses(runAccessScratch);
         }
         const bool runWasOpen = runs && recorder->RunOpen();
-        const std::uint32_t dispatchQueueKey = static_cast<std::uint32_t>(dispatch.operation.queue) + 1u;
+        const std::uint32_t dispatchQueueKey = DispatchRunKey;
         VkAccessFlags covered = 0u;
         const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, imageReader) : recorder->Commands(&covered);
         if (joined) {
@@ -10237,23 +10192,6 @@ private:
             std::array<VertexInputAttrKey, 16> attrKeys{};
             std::size_t vertexSlot = 0;
             bool vertexCacheHit = false;
-            if (canCacheInput && planned.replay && planned.plan != nullptr && planned.plan->vertexAlignmentsValid && planned.plan->vertexInput != nullptr && attributes.size() == planned.plan->vertexAlignmentCount) {
-                bool aligned = true;
-                for (std::size_t index = 0; index < attributes.size(); ++index) {
-                    const auto align = planned.plan->vertexAlignments[index];
-                    if (align != 0u) {
-                        const auto addr = vertexAddress(attributes[index]);
-                        if (addr == 0u || (addr % align) != 0u) {
-                            aligned = false;
-                            break;
-                        }
-                    }
-                }
-                if (aligned) {
-                    vertexInputPtr = static_cast<const Graphics::VertexInputLayout*>(planned.plan->vertexInput.get());
-                    vertexCacheHit = true;
-                }
-            }
             if (!vertexCacheHit && canCacheInput) {
                 std::uint64_t keyHash = static_cast<std::uint64_t>(attributes.size()) * 0x9e3779b97f4a7c15ull;
                 for (std::size_t index = 0; index < attributes.size(); ++index) {
@@ -11632,21 +11570,13 @@ private:
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
             stageOwners += static_cast<std::uint32_t>(stage.owners.size());
             if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) {
-                if (keptTableMapSerial != keepSerial || keptTableMap != tableMap.get()) {
-                    recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
-                    keptTableMapSerial = keepSerial;
-                    keptTableMap = tableMap.get();
-                }
+                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
                 ++keeps;
             }
         }
         keeps += stageOwners;
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            if (keptMirrorTableSerial != keepSerial || keptMirrorTable != cachedMirrorTable) {
-                recorder->Keep(cachedMirrorTable);
-                keptMirrorTableSerial = keepSerial;
-                keptMirrorTable = cachedMirrorTable;
-            }
+            recorder->Keep(cachedMirrorTable);
             ++keeps;
         }
         if (planned.tapping) {

@@ -537,11 +537,7 @@ bool SameLists(const Plan& left, const Plan& right) {
         const auto& a = left.stages[index].program.readList;
         const auto& b = right.stages[index].program.readList;
         if (a == b) continue;
-        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape) return false;
-        const bool deferMove = left.stages[index].allDirectImagesDeferred && right.stages[index].allDirectImagesDeferred && !a->registeredImages && !b->registeredImages;
-        const auto sigA = deferMove ? a->shapeSignature : a->signature;
-        const auto sigB = deferMove ? b->shapeSignature : b->signature;
-        if (sigA != sigB) return false;
+        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape || a->signature != b->signature) return false;
     }
     return true;
 }
@@ -657,7 +653,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         const auto& list = *learned.readList;
         if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
         if (live.cache != nullptr) *live.cache = {};
-        const bool allowImageMove = stage.allDirectImagesDeferred && !stage.deferredImageIndex.empty() && index < stageMovedImage.size();
+        const bool allowImageMove = false;
         if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState, allowImageMove); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
         auto& program = programs[index];
         TakeReadList(list, runState, program, out.decodeReads);

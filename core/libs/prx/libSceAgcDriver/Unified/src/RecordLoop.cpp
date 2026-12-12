@@ -2181,32 +2181,12 @@ void runSharedThread() {
         }
         Runner* chosen = nullptr;
         std::uint64_t lowest = ~std::uint64_t{0};
-        if (auto* activeRec = Graphics::Recorder::Active(); activeRec != nullptr) {
-            bool passOpen = false;
-            if (token.owns_lock()) {
-                passOpen = activeRec->RenderPassOpen();
-            } else if (std::unique_lock<RecordMutexType> tryLock(RecordMutex(), std::try_to_lock); tryLock.owns_lock()) {
-                passOpen = activeRec->RenderPassOpen();
-            }
-            if (passOpen) {
-                for (auto* runner : held) {
-                    if (runner->Queue() != 0u || runner->Parked()) continue;
-                    if (const auto front = QueueFor(runner->Queue()).FrontSubmission(); front) {
-                        lowest = *front;
-                        chosen = runner;
-                    }
-                    break;
-                }
-            }
-        }
-        if (chosen == nullptr) {
-            for (auto* runner : held) {
-                if (runner->Parked()) continue;
-                const auto front = QueueFor(runner->Queue()).FrontSubmission();
-                if (front && *front < lowest) {
-                    lowest = *front;
-                    chosen = runner;
-                }
+        for (auto* runner : held) {
+            if (runner->Parked()) continue;
+            const auto front = QueueFor(runner->Queue()).FrontSubmission();
+            if (front && *front < lowest) {
+                lowest = *front;
+                chosen = runner;
             }
         }
         if (chosen != nullptr) {

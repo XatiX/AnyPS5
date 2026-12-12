@@ -1691,7 +1691,7 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
         if (target == nullptr) return;
     } else {
         for (auto& entry : ways) {
-            if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || entry.list->signature == list->signature || (!entry.list->registeredImages && !list->registeredImages && entry.list->shapeSignature == list->shapeSignature))) {
+            if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || entry.list->signature == list->signature)) {
                 target = &entry;
                 break;
             }

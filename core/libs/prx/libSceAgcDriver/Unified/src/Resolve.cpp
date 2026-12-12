@@ -1911,8 +1911,8 @@ private:
             if (!learned.plannable) return refuse(learned.refusal != nullptr ? learned.refusal : "stage not plannable");
             if (resolved.program.readList == nullptr) return refuse("stage without a read list");
             const bool servedTable = resolved.tableMap != nullptr && resolved.tableMap == servedTableMap();
-            const bool cpuTableMap = resolved.tableMap != nullptr && !servedTable;
-            if (cpuTableMap && !resolved.tableMap->owners.empty()) return refuse("image table owners");
+            if (resolved.tableMap != nullptr && !servedTable) return refuse("image tables");
+            const bool cpuTableMap = false;
             if (!resolved.program.targetMerges.empty()) return refuse("target merges");
             if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
             if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.programs.decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");

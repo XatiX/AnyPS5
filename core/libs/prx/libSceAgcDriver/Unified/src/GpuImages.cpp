@@ -1768,7 +1768,6 @@ void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t
     if (entries.empty()) return;
     out.reserve(entries.size());
     for (const auto& [key, entry] : entries) {
-        if (entry.noBacking) continue;
         if (entry.bound.address == 0u || entry.bound.bytes == 0u) {
             unbounded = true;
             out.clear();
