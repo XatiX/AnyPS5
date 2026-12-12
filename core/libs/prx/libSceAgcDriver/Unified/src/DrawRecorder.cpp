@@ -576,6 +576,8 @@ struct TableImages {
     std::vector<std::size_t> storagePositions;
     bool reportsStores = false;
     std::vector<std::size_t> depthPositions;
+    std::uint64_t feedbackDepth = 0;
+    std::uint64_t feedbackStencil = 0;
     std::vector<std::size_t> retiredPositions;
     bool retiredScanAll = false;
     bool hasUnowned = false;
@@ -7322,8 +7324,8 @@ private:
             if (splitTimers) totals.dispatchPreSplit[3] += elapsed(preSubMark);
         }
         if (splitTimers) totals.dispatchSplit[0] += elapsed(dMark);
-        if (!prepareGpuImages(context, dispatch, true, reason)) return false;
         if (dispatch.stages.size() != 1u || (dispatch.stages.front().deferredImages.empty() && !tableImagesDeferred(dispatch.stages.front()))) {
+            if (!prepareGpuImages(context, dispatch, true, reason)) return false;
             return recordBound(context, dispatch, dispatch.stages, groups, {}, reason);
         }
         if (splitTimers) dMark = TickClock::now();
@@ -7351,10 +7353,15 @@ private:
         } clearWritten{written};
         const auto& stage = dispatch.stages.front();
         emitDerived(RecordPlans::Piece::Images);
+        if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
         if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
         if (splitTimers) totals.hotSplit[5] += elapsed(hMark);
-        if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
+        const auto promotionsBeforeGpu = totals.surfacesPromoted;
+        if (!prepareGpuImages(context, dispatch, true, reason)) return false;
+        if (totals.surfacesPromoted != promotionsBeforeGpu && tableImagesDeferred(stage)) {
+            if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
+        }
         if (splitTimers) totals.dispatchSplit[1] += elapsed(dMark);
         return recordBound(context, dispatch, dispatch.stages, groups, written, reason);
     }
@@ -7444,7 +7451,7 @@ private:
         return stage.tableMap != nullptr && !stage.tableMap->deferred.empty();
     }
 
-    bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason) {
+    bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0) {
         const auto base = stage.tableMap;
         if (base == nullptr || base->deferred.empty()) return true;
         const bool splitTimers = splitTimersEnabled();
@@ -7711,6 +7718,21 @@ private:
                 }
             }
             if (!anyStale) entry.depths = depthGeneration;
+        }
+        if (!fresh && Images::DepthOptimalLayoutEnabled() && !entry.depthPositions.empty() && (entry.feedbackDepth != feedbackDepthAddress || entry.feedbackStencil != feedbackStencilAddress)) {
+            const auto count = std::min({entry.elements.size(), entry.memory.size(), entry.owners.size(), entry.records.size()});
+            for (const auto position : entry.depthPositions) {
+                if (position >= count) continue;
+                const auto addr = entry.memory[position].address;
+                if (addr == 0u) continue;
+                const bool wasFeedback = (entry.feedbackDepth != 0u && addr == entry.feedbackDepth) || (entry.feedbackStencil != 0u && addr == entry.feedbackStencil);
+                const bool nowFeedback = (feedbackDepthAddress != 0u && addr == feedbackDepthAddress) || (feedbackStencilAddress != 0u && addr == feedbackStencilAddress);
+                if (wasFeedback != nowFeedback) markStale(position);
+            }
+            if (!anyStale) {
+                entry.feedbackDepth = feedbackDepthAddress;
+                entry.feedbackStencil = feedbackStencilAddress;
+            }
         }
         if (!fresh && entry.bound == nullptr) {
             const auto count = std::min({entry.elements.size(), entry.records.size(), entry.owners.size()});
@@ -8028,7 +8050,7 @@ private:
             const auto hitsBefore = totals.sampledMemoHits;
             std::uint64_t keptAddress = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
-            const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
+            const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             std::optional<Images::ImageKey> decodedKey;
             const Images::ImageKey* decodedPtr = nullptr;
             if (!kept && !memoHit && !overwrittenShapes.empty()) {
@@ -8053,7 +8075,7 @@ private:
                 entry.records[position].reset();
                 totals.tableOverwrittenKept++;
             }
-            const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr);
+            const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             if (splitTimers) totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
                 if (entry.bound != nullptr) retireMapId(entry.bound->id);
@@ -8144,6 +8166,8 @@ private:
             }
         }
         entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        entry.feedbackDepth = feedbackDepthAddress;
+        entry.feedbackStencil = feedbackStencilAddress;
         if (!anyOverrideChanged && !anyOwnerChanged && entry.bound != nullptr) {
             if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty() || ownerBlockRetired.bound != nullptr) {
                 tableReaper().Enqueue(std::move(ownerBlockRetired));
@@ -10090,6 +10114,7 @@ private:
         }
         if (Images::ColorOptimalLayoutEnabled() && draw.state != nullptr && !draw.state->colors.empty()) {
             if (auto* surfaceTable = Resolve::Surfaces(); surfaceTable != nullptr) {
+                const bool anyMetaPending = metadataClears != nullptr && metadataClears->AnyPending();
                 for (const auto& color : draw.state->colors) {
                     if (color.address == 0u || color.bytes == 0u) continue;
                     const auto colorEnd = color.address + color.bytes;
@@ -10102,9 +10127,14 @@ private:
                             break;
                         }
                     }
-                    if (!colorRead) continue;
+                    if (!colorRead && !anyMetaPending) continue;
                     for (const auto& overlap : surfaceTable->Overlapping(color.address, color.bytes)) {
-                        if (overlap != nullptr && !overlap->retired && overlap->device != nullptr && !overlap->device->SupportsStorage()) {
+                        if (overlap == nullptr || overlap->retired || overlap->device == nullptr) continue;
+                        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(overlap->device.get());
+                        if (vulkan == nullptr || (vulkan->SupportsStorage() && vulkan->AllowsAllFormats())) continue;
+                        const bool needsFormatPromote = !vulkan->AllowsFormat(color.format);
+                        const bool needsMetaPromote = anyMetaPending && metadataClears->Pending(overlap->key.address, overlap->key.bytes);
+                        if (colorRead || needsFormatPromote || needsMetaPromote) {
                             promoteSurfaceToStorage(context, overlap);
                         }
                     }
@@ -10148,7 +10178,13 @@ private:
         std::uint64_t feedbackDepthAddress = 0;
         std::uint64_t feedbackStencilAddress = 0;
         if (Images::DepthOptimalLayoutEnabled() && draw.state != nullptr && draw.state->depth.has_value()) {
-            const bool activeDepthWritable = draw.state->depthWrite || (draw.state->stencilTest && writesStencil(*draw.state));
+            bool activeDepthWritable = draw.state->depthWrite || (draw.state->stencilTest && writesStencil(*draw.state));
+            if (!activeDepthWritable && Images::DepthRecordsOn()) {
+                bool stencilPlane = false;
+                if (auto liveDepth = Images::Depths().At(draw.state->depth->address, stencilPlane); liveDepth != nullptr && liveDepth->PendingClear()) {
+                    activeDepthWritable = true;
+                }
+            }
             if (activeDepthWritable) {
                 feedbackDepthAddress = draw.state->depth->address;
                 feedbackStencilAddress = draw.state->depth->stencilAddress;
@@ -10156,7 +10192,6 @@ private:
         }
         for (std::size_t index = 0; index < draw.stages.size(); ++index) {
             const auto& stage = draw.stages[index];
-            if (!bindTableImages(context, stage, stageOverridesScratch[index].tableMap, reason)) return false;
             if (stage.deferredImages.empty()) continue;
             if (!bindDeferredImages(context, stage, stageOverridesScratch[index], written, reason, feedbackDepthAddress, feedbackStencilAddress)) return false;
             for (const auto& deferred : stage.deferredImages) {
@@ -10167,6 +10202,10 @@ private:
                 } catch (const std::exception&) {
                 }
             }
+        }
+        for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+            const auto& stage = draw.stages[index];
+            if (!bindTableImages(context, stage, stageOverridesScratch[index].tableMap, reason, feedbackDepthAddress, feedbackStencilAddress)) return false;
         }
         totals.deferredReads++;
         totals.preSplit[2] += elapsed(preMark);
@@ -13853,6 +13892,7 @@ public:
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan == nullptr) return;
         if (vulkan->PendingClear() && context.recorder != nullptr) vulkan->FlushPendingClear(context.recorder->Commands());
+        if (vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED && context.recorder != nullptr) vulkan->EnsureLayout(context.recorder->Commands(), vulkan->DefaultLayout());
         if (needsR32UintView && !vulkan->AllowsFormat(VK_FORMAT_R32_UINT)) {
             promoteSurfaceToStorage(context, record);
             vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());

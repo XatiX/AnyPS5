@@ -436,6 +436,7 @@ void VulkanSurface::EnsureLayout(VkCommandBuffer commands, VkImageLayout target)
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
     context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout.store(target, std::memory_order_release);
+    if (target != VK_IMAGE_LAYOUT_UNDEFINED) initialized = true;
 }
 
 void VulkanSurface::TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout targetLayout) {
