@@ -11,6 +11,9 @@ namespace AgcDriver::Unified::CommandEncoder {
 [[nodiscard]] bool Enabled();
 [[nodiscard]] PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, std::uint32_t queueFamily);
 void AttachThisThread();
+void BeginBatch();
+void EndBatch();
+void Flush();
 void Drain();
 [[nodiscard]] std::string Line();
 

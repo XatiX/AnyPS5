@@ -593,24 +593,11 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     return surface;
 }
 
-void SurfaceTable::addNewerOccupancy(Surface& surface) {
-    if (surface.inNewerOccupancy) return;
-    surface.inNewerOccupancy = true;
-    newerOccupancy.Add(surface.key.address, surface.key.bytes);
-}
-
-void SurfaceTable::removeNewerOccupancy(Surface& surface) {
-    if (!surface.inNewerOccupancy) return;
-    surface.inNewerOccupancy = false;
-    newerOccupancy.Remove(surface.key.address, surface.key.bytes);
-}
-
 void SurfaceTable::MarkGpuWritten(Surface& surface) {
     std::lock_guard lock(mutex);
     if (!surface.gpuNewer) {
         if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) {
             newer.push_back(found->second);
-            addNewerOccupancy(surface);
             newerFlatDirty = true;
             newerCount.store(newer.size(), std::memory_order_release);
         }
@@ -626,11 +613,7 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
     if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) {
         surface.mirrorStale = true;
         std::lock_guard staleLock(staleMutex);
-        if (const auto existing = stale.find(surface.key.address); existing != stale.end()) {
-            staleOccupancy.Remove(existing->second->key.address, existing->second->key.bytes);
-        }
         stale[surface.key.address] = found->second;
-        staleOccupancy.Add(surface.key.address, surface.key.bytes);
         staleFlatDirty = true;
         staleSpan = std::max(staleSpan, surface.key.bytes);
         staleCount.store(stale.size(), std::memory_order_release);
@@ -644,7 +627,6 @@ void SurfaceTable::ClearGpuNewer(Surface& surface) {
         newerFlatDirty = true;
     }
     surface.gpuNewer = false;
-    removeNewerOccupancy(surface);
     dropStale(surface);
 }
 
@@ -658,7 +640,6 @@ void SurfaceTable::dropStale(Surface& surface) {
     surface.mirrorStale = false;
     std::lock_guard staleLock(staleMutex);
     if (const auto found = stale.find(surface.key.address); found != stale.end() && found->second.get() == &surface) {
-        staleOccupancy.Remove(surface.key.address, surface.key.bytes);
         stale.erase(found);
         staleFlatDirty = true;
     }
@@ -667,7 +648,7 @@ void SurfaceTable::dropStale(Surface& surface) {
 
 std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlapping(std::uint64_t address, std::uint64_t bytes) const {
     std::vector<std::shared_ptr<Surface>> found;
-    if (staleCount.load(std::memory_order_acquire) == 0u || bytes == 0u || !staleOccupancy.Occupied(address, bytes)) return found;
+    if (staleCount.load(std::memory_order_acquire) == 0u || bytes == 0u) return found;
     std::lock_guard staleLock(staleMutex);
     if (stale.empty()) return found;
     const auto end = address + bytes;
@@ -681,7 +662,6 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlapping(std::uint64
 std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     std::vector<std::shared_ptr<Surface>> found;
     if (staleCount.load(std::memory_order_acquire) == 0u || ranges.empty()) return found;
-    if (!std::ranges::any_of(ranges, [&](const auto& range) { return staleOccupancy.Occupied(range.first, range.second); })) return found;
     std::lock_guard staleLock(staleMutex);
     if (staleFlatDirty) {
         staleFlat.clear();
@@ -715,7 +695,6 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::StaleOverlappingIn(std::span
 std::vector<std::shared_ptr<Surface>> SurfaceTable::GpuNewerOverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     std::vector<std::shared_ptr<Surface>> found;
     if (newerCount.load(std::memory_order_acquire) == 0u || ranges.empty()) return found;
-    if (!std::ranges::any_of(ranges, [&](const auto& range) { return newerOccupancy.Occupied(range.first, range.second); })) return found;
     std::lock_guard lock(mutex);
     if (newer.empty()) return found;
     if (newerFlatDirty) {
@@ -759,7 +738,6 @@ std::vector<std::shared_ptr<Surface>> SurfaceTable::GpuNewerOverlappingIn(std::s
 
 bool SurfaceTable::HasStaleOverlapping(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     if (staleCount.load(std::memory_order_acquire) == 0u || ranges.empty()) return false;
-    if (!std::ranges::any_of(ranges, [&](const auto& range) { return staleOccupancy.Occupied(range.first, range.second); })) return false;
     std::lock_guard staleLock(staleMutex);
     if (staleFlatDirty) {
         staleFlat.clear();
@@ -792,7 +770,6 @@ bool SurfaceTable::HasStaleOverlapping(std::span<const std::pair<std::uint64_t, 
 
 bool SurfaceTable::HasGpuNewerOverlapping(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     if (newerCount.load(std::memory_order_acquire) == 0u || ranges.empty()) return false;
-    if (!std::ranges::any_of(ranges, [&](const auto& range) { return newerOccupancy.Occupied(range.first, range.second); })) return false;
     std::lock_guard lock(mutex);
     if (newer.empty()) return false;
     if (newerFlatDirty) {
@@ -1196,7 +1173,6 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
         heldBytes -= surface->key.bytes;
         surfaces.erase(found);
     }
-    removeNewerOccupancy(*surface);
     if (!newer.empty() && std::erase_if(newer, [&](const std::shared_ptr<Surface>& other) { return other == surface; }) != 0u) {
         newerFlatDirty = true;
         newerCount.store(newer.size(), std::memory_order_release);

@@ -1282,11 +1282,13 @@ void Driver::enqueue(Submission submission) {
             Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) { static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context); }, this);
             Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial) {
                 auto* self = static_cast<Driver*>(owner);
-                {
-                    std::lock_guard lock(self->mutex);
-                    self->markCompleted(serial);
+                self->markCompleted(serial);
+                if (self->completedWaiters.load(std::memory_order_seq_cst) != 0u) {
+                    {
+                        std::lock_guard lock(self->mutex);
+                    }
+                    self->changed.notify_all();
                 }
-                self->changed.notify_all();
             }, this);
         }
         if (Unified::Record::RecordActive() && !submission.commands.empty()) {

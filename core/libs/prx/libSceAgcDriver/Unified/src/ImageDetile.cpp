@@ -129,6 +129,9 @@ void releaseQuietMirror(const SurfaceTable& table, std::uint64_t frame) {
     static_cast<void>(ResidencyService::Get().ReleaseUnderImages(std::move(quiet), std::move(excluded)));
 }
 
+constexpr VkPipelineStageFlags WriteBackSrcStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+constexpr VkPipelineStageFlags WriteBackDstStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+
 }
 
 SurfaceDetiler::SurfaceDetiler(const Graphics::Context& context) : context(context), detiler(std::make_unique<Graphics::TextureDetiler>(context)) {}
@@ -355,13 +358,14 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
                 postBarriers.push_back(post);
             }
+            constexpr VkPipelineStageFlags DetileStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
             const auto barrierFn = context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
-            barrierFn(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(preBarriers.size()), preBarriers.data());
+            barrierFn(commands, DetileStages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(preBarriers.size()), preBarriers.data());
             const auto copyFn = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage");
             for (const auto& copy : copies) {
                 copyFn(commands, copy.scratch->Handle(), copy.one->vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(copy.regions.size()), copy.regions.data());
             }
-            barrierFn(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(postBarriers.size()), postBarriers.data());
+            barrierFn(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, DetileStages, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(postBarriers.size()), postBarriers.data());
             for (const auto& copy : copies) {
                 copy.one->vulkan->SetInitialized();
                 table.MarkReady(**copy.one->surface, stamp, imageStamp);
@@ -573,8 +577,8 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
             for (auto& object : kept) recorder.Keep(std::move(object));
         }
     }
-    imageBarrier(context, commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    imageBarrier(context, commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, WriteBackSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, WriteBackSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     const auto& resource = vulkan->Resource();
     const auto& geometry = vulkan->Geometry();
     const auto elementBytes = Graphics::BytesPerElement(resource.format);
@@ -599,7 +603,7 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
         reason = std::string("write-back: ") + error.what();
         return false;
     }
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, WriteBackDstStages, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
     recorder.EndGpuTiming(timing);
     recorder.Keep(surface);
     counts.writeBacks++;
@@ -691,7 +695,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     const auto commands = depthCommands(recorder);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     try {
         for (const auto& plane : planes) {
             const auto& mip = plane.geometry.mips.front();
@@ -782,7 +786,7 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
         reason = std::string("depth write-back: ") + error.what();
         return false;
     }
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, WriteBackDstStages, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
     recorder.EndGpuTiming(timing);
     recorder.Keep(staging);
     recorder.Keep(record);

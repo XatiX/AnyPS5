@@ -397,6 +397,7 @@ private:
     bool coalesce = true;
     bool frameRing = true;
     bool headerReady = false;
+    bool usedPublished = false;
     bool pendingClear = false;
     bool pendingCheck = false;
     bool pendingOverflow = false;

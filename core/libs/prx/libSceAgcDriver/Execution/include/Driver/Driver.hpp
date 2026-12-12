@@ -484,6 +484,8 @@ private:
 #endif
     static std::optional<std::uint32_t> releaseInterrupt(std::span<const std::uint32_t> packet, std::uint32_t opcode, bool carriesFlip);
     void markCompleted(std::uint64_t serial);
+    std::uint64_t completedSerial() const;
+    std::uint64_t completedTotalCount() const;
     static const std::atomic<std::uint64_t>*& workerQueued();
     static std::atomic<std::uint64_t>*& workerPacket();
     void reapCompletionLabels();
@@ -596,9 +598,11 @@ private:
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     DeviceUseGate deviceReplacement;
+    mutable std::mutex completedMutex;
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::set<std::uint64_t> completedOutOfOrder;
+    std::atomic<std::uint32_t> completedWaiters{0};
     std::exception_ptr failure;
 
     std::atomic<bool> failed{false};

@@ -1471,7 +1471,8 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         recorder.Keep(used);
         keptBatch = batch;
     }
-    if (mapped && !rebuilt) {
+    const bool publishUsed = directory.Live() * 4u >= directory.Capacity() * 3u;
+    if (mapped && !rebuilt && publishUsed == usedPublished) {
         bool streamRing = false;
         const bool inFlight = recorder.CompletedThrough() + 1u < batch;
         std::array<std::uint32_t, 3> ringFields{};
@@ -1496,7 +1497,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
             recorder.Keep(ring);
             recorder.Keep(used);
         }
-        const bool readback = used != nullptr && frame >= usedCopyFrame + UsedReadFrames;
+        const bool readback = usedPublished && used != nullptr && frame >= usedCopyFrame + UsedReadFrames;
         if (passOpen && (clear || readback)) {
             pendingClear = pendingClear || clear;
             clear = false;
@@ -1605,7 +1606,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
             first = last + 1u;
         }
     }
-    if (assign || grown || (mapped && rebuilt)) {
+    if (assign || grown || (mapped && rebuilt) || publishUsed != usedPublished) {
         if (assign) {
             static_cast<void>(assignRing(recorder, batch, frame));
         }
@@ -1613,7 +1614,8 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
         const auto tableAddress = table->DeviceAddress();
         const auto ringAddress = ring->DeviceAddress();
         const auto seenAddress = seen->DeviceAddress();
-        const auto usedAddress = used->DeviceAddress();
+        const auto usedAddress = publishUsed ? used->DeviceAddress() : std::uint64_t{0};
+        usedPublished = publishUsed;
         fields[Abi::HeaderVersion] = Abi::Version;
         fields[Abi::HeaderTableLow] = static_cast<std::uint32_t>(tableAddress);
         fields[Abi::HeaderTableHigh] = static_cast<std::uint32_t>(tableAddress >> 32u);

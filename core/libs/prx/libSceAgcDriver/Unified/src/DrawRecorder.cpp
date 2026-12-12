@@ -5062,6 +5062,19 @@ private:
         return RecordPlans::PreClear(*table, tapeRun.depth, tapeReadersScratch, tapeWritersScratch);
     }
 
+    void tapPre(const Context& context, const Resolve::ResolvedDraw& work) {
+        auto* table = Resolve::Surfaces();
+        bool acted = shadowsGhosts() && !shadowGhosts.empty();
+        if (table != nullptr && context.recorder != nullptr && ownsImages() && !acted) {
+            tapeUseRanges(work, false);
+            auto& writers = tapeWritersScratch;
+            std::erase_if(writers, [](const auto& range) { return wideWrite(range.second); });
+            acted = !table->StaleOverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !table->GpuNewerOverlappingIn(writers).empty());
+            if (!acted && Images::DepthRecordsOn()) acted = !Images::Depths().OverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !Images::Depths().OverlappingAspectsIn(writers).empty());
+        }
+        tapDecisions.Add(RecordPlans::Field::Pre, 0u, acted ? 1u : 0u);
+    }
+
     bool tapeReadsPending(const Resolve::ResolvedDraw& work, const Pm4::DrawParameters* parameters) {
         if (!runNotes.Pending()) return false;
         tapeUseRanges(work, true);
@@ -5654,13 +5667,29 @@ private:
         for (std::size_t index = 0; index < offsets.size(); ++index) emitPatch[patchSlot + index] = offsets[index];
     }
 
-    static bool bindSets(PFN_vkCmdBindDescriptorSets bind, VkCommandBuffer commands, std::span<const std::uint64_t> values) {
+    bool bindSets(PFN_vkCmdBindDescriptorSets bind, VkCommandBuffer commands, std::uint64_t serial, bool passOpen, std::span<const std::uint64_t> values) {
         if (values.size() < 5u || values.size() != 5u + values[4] || values[4] > 16u) return false;
-        std::array<std::uint32_t, 16> offsets{};
-        const auto count = static_cast<std::uint32_t>(values[4]);
-        for (std::uint32_t index = 0; index < count; ++index) offsets[index] = static_cast<std::uint32_t>(values[5u + index]);
+        const auto point = static_cast<VkPipelineBindPoint>(values[0]);
+        const auto layout = handleFrom<VkPipelineLayout>(values[1]);
+        const auto first = static_cast<std::uint32_t>(values[2]);
         const auto set = handleFrom<VkDescriptorSet>(values[3]);
-        bind(commands, static_cast<VkPipelineBindPoint>(values[0]), handleFrom<VkPipelineLayout>(values[1]), static_cast<std::uint32_t>(values[2]), 1, &set, count, count != 0u ? offsets.data() : nullptr);
+        const auto count = static_cast<std::uint32_t>(values[4]);
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            if (!passOpen || commands != lastGraphicsHeapCmd || serial != lastGraphicsHeapSerial || layout != lastGraphicsHeapLayout) {
+                lastGraphicsHeapCmd = commands;
+                lastGraphicsHeapSerial = serial;
+                lastGraphicsHeapLayout = VK_NULL_HANDLE;
+                lastGraphicsHeapSet = VK_NULL_HANDLE;
+            }
+            if (first == ShaderRecompiler::RuntimeAbi::DirectHeapSet && count == 0u) {
+                if (passOpen && layout == lastGraphicsHeapLayout && set == lastGraphicsHeapSet) return true;
+                lastGraphicsHeapLayout = layout;
+                lastGraphicsHeapSet = set;
+            }
+        }
+        std::array<std::uint32_t, 16> offsets{};
+        for (std::uint32_t index = 0; index < count; ++index) offsets[index] = static_cast<std::uint32_t>(values[5u + index]);
+        bind(commands, point, layout, first, 1, &set, count, count != 0u ? offsets.data() : nullptr);
         return true;
     }
 
@@ -6769,29 +6798,16 @@ private:
                 planned.emitting = false;
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
-            if (planned.tapping) {
-                const bool hasShadows = shadowsGhosts() && !shadowGhosts.empty();
-                totals.dispatchPreSplit[1] += elapsed(preSubMark);
-                preSubMark = TickClock::now();
-                const bool wbActed = writeBackForReaders(context, dispatch);
-                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
-                totals.dispatchPreSplit[2] += elapsed(preSubMark);
-                preSubMark = TickClock::now();
-                const bool hoActed = handOverForWriters(context, dispatch);
-                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
-                totals.dispatchPreSplit[3] += elapsed(preSubMark);
-                tapDecisions.Add(RecordPlans::Field::Pre, 0u, (hasShadows || wbActed || hoActed) ? 1u : 0u);
-            } else {
-                totals.dispatchPreSplit[1] += elapsed(preSubMark);
-                preSubMark = TickClock::now();
-                writeBackForReaders(context, dispatch);
-                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
-                totals.dispatchPreSplit[2] += elapsed(preSubMark);
-                preSubMark = TickClock::now();
-                handOverForWriters(context, dispatch);
-                if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
-                totals.dispatchPreSplit[3] += elapsed(preSubMark);
-            }
+            if (planned.tapping) tapPre(context, dispatch);
+            totals.dispatchPreSplit[1] += elapsed(preSubMark);
+            preSubMark = TickClock::now();
+            writeBackForReaders(context, dispatch);
+            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
+            totals.dispatchPreSplit[2] += elapsed(preSubMark);
+            preSubMark = TickClock::now();
+            handOverForWriters(context, dispatch);
+            if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
+            totals.dispatchPreSplit[3] += elapsed(preSubMark);
         }
         totals.dispatchSplit[0] += elapsed(dMark);
         if (!prepareGpuImages(context, dispatch, true, reason)) return false;
@@ -7928,8 +7944,9 @@ private:
         auto* vulkan = &surface;
         const auto commands = recorder.Commands();
         const bool reused = vulkan->TakeRecycled() || vulkan->Initialized();
+        constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcAccessMask = reused ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : 0u;
+        barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -7937,12 +7954,12 @@ private:
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = vulkan->Image();
         barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? ClearSurfaceStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, vulkan->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &barrier.subresourceRange);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         vulkan->SetInitialized();
     }
 
@@ -8230,8 +8247,8 @@ private:
 
 
     bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u) {
-        static const bool unchecked = std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") != nullptr;
-        if (unchecked || ringAddress == 0u || source == 0u) return false;
+        static const bool checked = std::getenv("APS5_CHECK_GPU_INDIRECT") != nullptr && std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") == nullptr;
+        if (!checked || ringAddress == 0u || source == 0u) return false;
         constexpr std::array<std::byte, 3u * sizeof(std::uint32_t)> cleared{};
         const auto placed = ringWrite(std::span<const std::byte>(cleared), serial, completed);
         if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal)) return false;
@@ -8514,7 +8531,7 @@ private:
         } else {
             if (runs) totals.dispatchesAfterOther++;
             const bool indirectStage = indirect || runs;
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
         }
         if (indirect) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset, indirectMaxWorkgroups != 0u ? std::min(indirectMaxWorkgroups, RefusedIndirectDispatchGroups) : RefusedIndirectDispatchGroups));
         markHang(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), groups[0] * groups[1] * groups[2], dispatch);
@@ -8531,7 +8548,7 @@ private:
                     context.BindComputePipeline(commands, handleFrom<VkPipeline>(values[0]));
                     Downgrades::NotePipeline(values[0], stage.program.codeAddress, stage.program.result != nullptr ? stage.program.result->spirv.ContentHash().low : 0u);
                     return true;
-                case RecordPlans::Op::Sets: return bindSets(bind, commands, values);
+                case RecordPlans::Op::Sets: return bindSets(bind, commands, serial, false, values);
                 case RecordPlans::Op::Push:
                     if (values.size() != 4u || command.bytes.size() < values[3]) return false;
                     pushFn(commands, handleFrom<VkPipelineLayout>(values[0]), static_cast<VkShaderStageFlags>(values[1]), static_cast<std::uint32_t>(values[2]), static_cast<std::uint32_t>(values[3]), command.bytes.data());
@@ -9028,12 +9045,11 @@ private:
         }
     }
 
-    bool writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work) {
+    void writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work) {
         noteClashWrites(work);
         noteMetadataWrites(work);
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return false;
-        bool acted = false;
+        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return;
         auto& readerRanges = readerRangesScratch;
         readerRanges.clear();
         readerRanges.reserve(std::min(work.uses.size(), static_cast<std::size_t>(work.imageBegin)));
@@ -9044,16 +9060,11 @@ private:
         }
         if (Images::DepthRecordsOn() && !readerRanges.empty()) {
             const auto depthRecords = Images::Depths().OverlappingIn(readerRanges);
-            if (!depthRecords.empty()) {
-                acted = true;
-                writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
-            }
+            if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
         }
         triggerShadows(readerRanges, 0u);
-        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return acted;
-        const auto staleRecords = table->StaleOverlappingIn(readerRanges);
-        if (!staleRecords.empty()) acted = true;
-        for (const auto& record : staleRecords) {
+        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
+        for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
             if (record->retired) continue;
             if (table->ChangedSinceWrite(*record)) {
                 table->MarkWrittenBack(*record);
@@ -9076,7 +9087,6 @@ private:
             totals.readerWriteBacks++;
             totals.readerWriteBackBytes += record->key.bytes;
         }
-        return acted;
     }
 
     static bool wideWrite(std::uint64_t bytes) {
@@ -9091,10 +9101,9 @@ private:
         std::erase_if(ranges, [](const auto& range) { return wideWrite(range.second - range.first); });
     }
 
-    bool handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work) {
+    void handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work) {
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages() || !handsOverForWriters()) return false;
-        bool acted = false;
+        if (table == nullptr || context.recorder == nullptr || !ownsImages() || !handsOverForWriters()) return;
         auto& writerRanges = writerRangesScratch;
         writerRanges.clear();
         for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
@@ -9106,12 +9115,11 @@ private:
             }
             writerRanges.emplace_back(use.address, use.size);
         }
-        if (writerRanges.empty()) return false;
+        if (writerRanges.empty()) return;
         clobberShadows(writerRanges);
         if (Images::DepthRecordsOn() && depthHandOverForWriters()) {
             const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
             if (!depthRecords.empty()) {
-                acted = true;
                 for (const auto& [record, aspectMask] : depthRecords) {
                     if (writesBackDepth() && record->Initialized() && record->Drawn()) {
                         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
@@ -9133,10 +9141,8 @@ private:
                 }
             }
         }
-        if (!table->OccupiedIn(writerRanges)) return acted;
-        const auto newerRecords = table->GpuNewerOverlappingIn(writerRanges);
-        if (!newerRecords.empty()) acted = true;
-        for (const auto& record : newerRecords) {
+        if (!table->OccupiedIn(writerRanges)) return;
+        for (const auto& record : table->GpuNewerOverlappingIn(writerRanges)) {
             if (Downgrades::Active() && !work.stages.empty()) {
                 ShapeHandOverKey handOverKey;
                 handOverKey.bufferWrite = true;
@@ -9155,11 +9161,18 @@ private:
             askOrigin = "buffer write";
             askWrites = true;
             if (shadowsGhosts() && record->mirrorStale && record->gpuNewer) makeShadow(*record, writerRanges);
-            if (record->mirrorStale) static_cast<void>(handOverShape(context, *table, record, why));
-            else table->Retire(record, "buffer write over it");
+            const bool writeOnlyCovered = work.uses.size() == 1u && work.uses[0].write && writerRanges.size() == 1u && writerRanges[0].first <= record->key.address && writerRanges[0].first + writerRanges[0].second >= record->key.address + record->key.bytes;
+            if (writeOnlyCovered) {
+                record->handedToWrite = true;
+                table->Retire(record, "overwritten by write-only buffer dispatch");
+                totals.shapesReplaced++;
+            } else if (record->mirrorStale) {
+                static_cast<void>(handOverShape(context, *table, record, why));
+            } else {
+                table->Retire(record, "buffer write over it");
+            }
             totals.writerHandOvers++;
         }
-        return acted;
     }
 
     bool record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
@@ -9185,15 +9198,14 @@ private:
                 planned.emitting = false;
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
-            const bool hasShadows = planned.tapping && shadowsGhosts() && !shadowGhosts.empty();
-            const bool wbActed = writeBackForReaders(context, draw);
+            if (planned.tapping) tapPre(context, draw);
+            writeBackForReaders(context, draw);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
             totals.preSplit[0] += elapsed(preMark);
             preMark = TickClock::now();
-            const bool hoActed = handOverForWriters(context, draw);
+            handOverForWriters(context, draw);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
             totals.preSplit[1] += elapsed(preMark);
-            if (planned.tapping) tapDecisions.Add(RecordPlans::Field::Pre, 0u, (hasShadows || wbActed || hoActed) ? 1u : 0u);
         }
         if (plainImages) {
             if (!recordWithSlots(context, draw, draw.stages, parameters, reason)) return false;
@@ -10394,6 +10406,8 @@ private:
                 }
             }
             pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState);
+            lastGraphicsHeapLayout = VK_NULL_HANDLE;
+            lastGraphicsHeapSet = VK_NULL_HANDLE;
         }
 
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
@@ -10410,7 +10424,7 @@ private:
         const auto issueDraw = [&](const RecordPlans::Issued& command) -> bool {
             const auto values = command.values;
             switch (command.op) {
-                case RecordPlans::Op::Sets: return bindSets(bind, commands, values);
+                case RecordPlans::Op::Sets: return bindSets(bind, commands, serial, true, values);
                 case RecordPlans::Op::Push:
                     if (values.size() != 1u || command.bytes.size() < Graphics::PipelinePushConstantBytes) return false;
                     if (meshWindow) Graphics::BindMeshWindow(context, commands, pipeline->Layout());
@@ -11003,11 +11017,18 @@ private:
             noteOwned(3);
             return nullptr;
         }
+        const bool willStartCleared = replaced != nullptr && !handsOverThroughMemory() && clearsTransientWrites() && Events::GpuWrites().ChangedSince(key.address, key.bytes, 0u);
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired) continue;
             std::uint32_t first = 0;
             if (absorbed != nullptr && layerRunIn(*record, key, first)) {
                 absorbed->emplace_back(record, first);
+                continue;
+            }
+            if (willStartCleared && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
+                record->handedToWrite = true;
+                table.Retire(record, "replaced by cleared shape");
+                totals.shapesReplaced++;
                 continue;
             }
             if (!record->gpuNewer && Graphics::IsBlockCompressed(key.format) && Graphics::IsBlockCompressed(record->key.format)) {
@@ -12716,6 +12737,10 @@ private:
     std::uint32_t nextHangArgument = 0;
     const std::byte* lastHangArguments = nullptr;
     std::uint64_t lastHangDrawWork = 0;
+    VkCommandBuffer lastGraphicsHeapCmd = VK_NULL_HANDLE;
+    std::uint64_t lastGraphicsHeapSerial = 0;
+    VkPipelineLayout lastGraphicsHeapLayout = VK_NULL_HANDLE;
+    VkDescriptorSet lastGraphicsHeapSet = VK_NULL_HANDLE;
     std::uint64_t lastArgumentsAddress = 0;
     std::array<std::uint32_t, 8> lastArgumentsCpu{};
     bool lastArgumentsGpu = false;

@@ -718,6 +718,11 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
                 why = "the wait for the write's batch failed";
                 break;
             }
+            {
+                MemoryCoreHold lock(mutex);
+                if (pages.StateOf(page) != PageState::GpuOwned) return true;
+                if (landStaged(page, current->Completed(), *current, write)) return true;
+            }
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
         const auto readStarted = std::chrono::steady_clock::now();

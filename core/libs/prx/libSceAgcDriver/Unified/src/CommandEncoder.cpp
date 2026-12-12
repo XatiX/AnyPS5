@@ -126,6 +126,8 @@ struct Ring {
     alignas(64) std::atomic<std::uint64_t> tail{0};
     alignas(64) std::atomic<bool> sleeping{false};
     std::atomic<std::uint32_t> draining{0};
+    std::uint64_t pendingHead = 0;
+    std::uint32_t batchDepth = 0;
     std::uint64_t reserved = 0;
 };
 
@@ -209,35 +211,64 @@ void runRecords(std::uint64_t until) {
     auto& queue = ring();
     auto at = queue.tail.load(std::memory_order_relaxed);
     const auto started = TickClock::now();
+    std::uint32_t batchCount = 0;
     while (at != until) {
         const auto* record = queue.data.get() + (at % RingBytes);
         Header header;
         std::memcpy(&header, record, sizeof(Header));
         if (header.kind != WrapKind) replayRecord(header, record + sizeof(Header));
         at += header.size;
-        queue.tail.store(at, std::memory_order_seq_cst);
-        if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
-            if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
-            queue.tail.notify_all();
+        if (++batchCount >= 64u) {
+            batchCount = 0;
+            queue.tail.store(at, std::memory_order_release);
+            if (queue.draining.load(std::memory_order_acquire) != 0u) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
+                queue.tail.notify_all();
+            }
         }
+    }
+    queue.tail.store(at, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
+        if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
+        queue.tail.notify_all();
     }
     stats().replayNanoseconds.fetch_add(static_cast<std::uint64_t>((TickClock::now() - started).count()), std::memory_order_relaxed);
 }
 
 void notifyEncoder(Ring& queue) {
-    if (!queue.sleeping.load(std::memory_order_seq_cst)) return;
+    if (!queue.sleeping.load(std::memory_order_acquire)) return;
+    if (!queue.sleeping.exchange(false, std::memory_order_acq_rel)) return;
     if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
     queue.head.notify_one();
 }
 
+void publishHead(Ring& queue) {
+    if (queue.pendingHead == queue.head.load(std::memory_order_relaxed)) return;
+    queue.head.store(queue.pendingHead, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    notifyEncoder(queue);
+}
+
 void sleepEncoder(Ring& queue) {
     const auto tail = queue.tail.load(std::memory_order_relaxed);
-    if (Waits::Spin(Waits::Kind::Encoder, [&] { return queue.head.load(std::memory_order_acquire) != tail; })) return;
+    const auto spinUntil = Waits::Now() + 500;
+    for (;;) {
+        for (int round = 0; round < 16; ++round) {
+            if (queue.head.load(std::memory_order_acquire) != tail) {
+                Waits::NoteSpinHit(Waits::Kind::Encoder);
+                return;
+            }
+            Waits::Pause();
+        }
+        if (Waits::Now() >= spinUntil) break;
+    }
     const auto sleptAt = Waits::Now();
     queue.sleeping.store(true, std::memory_order_seq_cst);
     const auto head = queue.head.load(std::memory_order_seq_cst);
     if (head == tail) queue.head.wait(head, std::memory_order_seq_cst);
-    queue.sleeping.store(false, std::memory_order_seq_cst);
+    queue.sleeping.store(false, std::memory_order_release);
     Waits::NoteSleep(Waits::Kind::Encoder, sleptAt);
 }
 
@@ -283,10 +314,12 @@ void startEncoder() {
 
 void waitForRoom(std::uint64_t seen) {
     if (batchMode()) {
+        publishHead(ring());
         std::lock_guard lock(poolMutex());
         runRecords(ring().head.load(std::memory_order_seq_cst));
         return;
     }
+    publishHead(ring());
     if (!Waits::Enabled()) {
         std::this_thread::yield();
         return;
@@ -304,7 +337,7 @@ void waitForRoom(std::uint64_t seen) {
 std::byte* reserve(std::size_t payload, std::uint32_t kind) {
     auto& queue = ring();
     const auto size = sizeof(Header) + align16(payload);
-    auto head = queue.head.load(std::memory_order_relaxed);
+    auto head = queue.pendingHead;
     const auto offset = head % RingBytes;
     if (offset + size > RingBytes) {
         const auto rest = RingBytes - offset;
@@ -312,8 +345,8 @@ std::byte* reserve(std::size_t payload, std::uint32_t kind) {
         Header wrap{static_cast<std::uint32_t>(rest), WrapKind, 0};
         std::memcpy(queue.data.get() + offset, &wrap, sizeof(Header));
         head += rest;
-        queue.head.store(head, std::memory_order_seq_cst);
-        notifyEncoder(queue);
+        queue.pendingHead = head;
+        publishHead(queue);
     }
     for (auto tail = queue.tail.load(std::memory_order_acquire); head + size - tail > RingBytes; tail = queue.tail.load(std::memory_order_acquire)) waitForRoom(tail);
     auto* record = queue.data.get() + (head % RingBytes);
@@ -325,17 +358,16 @@ std::byte* reserve(std::size_t payload, std::uint32_t kind) {
 
 void commit() {
     auto& queue = ring();
-    const auto head = queue.head.load(std::memory_order_relaxed) + queue.reserved;
+    queue.pendingHead += queue.reserved;
     stats().deferred.fetch_add(1, std::memory_order_relaxed);
     stats().bytes.fetch_add(queue.reserved, std::memory_order_relaxed);
     if (syncMode()) {
         std::lock_guard lock(poolMutex());
-        queue.head.store(head, std::memory_order_seq_cst);
-        runRecords(head);
+        queue.head.store(queue.pendingHead, std::memory_order_seq_cst);
+        runRecords(queue.pendingHead);
         return;
     }
-    queue.head.store(head, std::memory_order_seq_cst);
-    notifyEncoder(queue);
+    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 4096u) publishHead(queue);
 }
 
 template<typename Pfn>
@@ -441,6 +473,7 @@ VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
     Out out{reserve(16u, K_vkEndCommandBuffer)};
     out.value(commands);
     commit();
+    publishHead(ring());
     return VK_SUCCESS;
 }
 
@@ -504,6 +537,7 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, c
     }
     stats().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
     commit();
+    publishHead(ring());
     return VK_SUCCESS;
 }
 
@@ -1189,9 +1223,26 @@ void AttachThisThread() {
     startEncoder();
 }
 
+void BeginBatch() {
+    if (!enabledMode() || syncMode() || !onOwner()) return;
+    ++ring().batchDepth;
+}
+
+void EndBatch() {
+    if (!enabledMode() || syncMode() || !onOwner()) return;
+    auto& queue = ring();
+    if (queue.batchDepth != 0u && --queue.batchDepth == 0u) publishHead(queue);
+}
+
+void Flush() {
+    if (!enabledMode() || syncMode() || !onOwner()) return;
+    publishHead(ring());
+}
+
 void Drain() {
     if (!enabledMode() || syncMode()) return;
     auto& queue = ring();
+    if (onOwner()) publishHead(queue);
     if (batchMode()) {
         std::lock_guard lock(poolMutex());
         const auto until = queue.head.load(std::memory_order_seq_cst);

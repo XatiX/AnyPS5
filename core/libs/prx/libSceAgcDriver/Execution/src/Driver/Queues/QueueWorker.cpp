@@ -58,12 +58,23 @@ FrameTiming* Driver::includeTimingSubmission(const Submission& submission, bool 
 
 void Driver::markCompleted(std::uint64_t serial) {
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
+    std::lock_guard lock(completedMutex);
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f completed serial=%llu (in order up to %llu)\n", TraceMs(), static_cast<unsigned long long>(serial), static_cast<unsigned long long>(completed));
     completedOutOfOrder.insert(serial);
     while (!completedOutOfOrder.empty() && *completedOutOfOrder.begin() == completed + 1) {
         completed = *completedOutOfOrder.begin();
         completedOutOfOrder.erase(completedOutOfOrder.begin());
     }
+}
+
+std::uint64_t Driver::completedSerial() const {
+    std::lock_guard lock(completedMutex);
+    return completed;
+}
+
+std::uint64_t Driver::completedTotalCount() const {
+    std::lock_guard lock(completedMutex);
+    return completed + completedOutOfOrder.size();
 }
 
 bool& Driver::completionDeferred() {

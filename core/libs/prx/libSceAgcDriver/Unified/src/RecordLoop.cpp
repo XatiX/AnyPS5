@@ -731,6 +731,10 @@ public:
     }
 
     void Step(Item item) {
+        struct EncoderBatchGuard {
+            EncoderBatchGuard() { CommandEncoder::BeginBatch(); }
+            ~EncoderBatchGuard() { CommandEncoder::EndBatch(); }
+        } encoderBatch;
         auto& progress = *busy;
         stage("operation");
         if (item.operation.submission != lastSubmission) {
@@ -768,6 +772,7 @@ public:
             totals().refused.fetch_add(1, std::memory_order_relaxed);
         }
         finish(item);
+        CommandEncoder::Flush();
         retireItem(std::move(item));
     }
 
@@ -854,6 +859,7 @@ public:
         parked.reset();
         stage("finishing an operation");
         finish(item);
+        CommandEncoder::Flush();
         retireItem(std::move(item));
         return true;
     }
@@ -946,8 +952,7 @@ private:
         if (!KeepsRecorder()) return;
         const auto now = TickClock::now();
         const auto pending = Graphics::Recorder::PendingLabelSince();
-        const auto deadline = Graphics::Recorder::HasOpenRenderPass() ? std::max(recorderLabelDeadline(), std::chrono::microseconds(1000)) : recorderLabelDeadline();
-        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= deadline;
+        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= recorderLabelDeadline();
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
         const bool completed = Graphics::Recorder::HasCompletedInFlight();
         const bool reapDue = completed || ((Graphics::Recorder::PendingCompletionLabels() != 0 || Graphics::Recorder::PendingWriteBackCompletions() != 0) && now - lastReap >= RecorderReapInterval);
@@ -2026,6 +2031,7 @@ void runSharedThread() {
             }
         }
         if (ran) continue;
+        CommandEncoder::Flush();
         releaseToken();
         for (auto* runner : held) {
             if (!runner->Parked()) runner->Idle();

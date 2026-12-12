@@ -555,12 +555,11 @@ void ReleaseDeferredKeeps() {
 // Lock-free state of the active recorder's open batch, read by the queue workers between packets
 // and inside WAIT_REG_MEM polls (see the static readers in Recorder.hpp). Written under the mutex.
 constexpr std::int64_t NoPendingLabel = std::numeric_limits<std::int64_t>::min();
-constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
 std::atomic<std::uint64_t> oldestInFlightSerial{0};
 std::atomic<std::uint64_t> watchedReachedSerial{0};
-std::atomic<bool> openRenderPass{false};
 std::atomic<std::uint64_t> writeGeneration{0};
 std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
@@ -1580,7 +1579,6 @@ Recorder::~Recorder() {
         activeRecorder = nullptr;
         oldestInFlightSerial.store(0, std::memory_order_release);
         watchedReachedSerial.store(0, std::memory_order_release);
-        openRenderPass.store(false, std::memory_order_release);
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -1679,10 +1677,6 @@ std::uint64_t Recorder::PendingCompletionStores() {
 bool Recorder::HasCompletedInFlight() {
     const auto oldest = oldestInFlightSerial.load(std::memory_order_acquire);
     return oldest != 0u && watchedReachedSerial.load(std::memory_order_acquire) >= oldest;
-}
-
-bool Recorder::HasOpenRenderPass() {
-    return openRenderPass.load(std::memory_order_acquire);
 }
 
 void Recorder::publishOldestInFlight() const {
@@ -1925,7 +1919,6 @@ bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
 void Recorder::Activate() {
     activeRecorder = this;
     watchedReachedSerial.store(progressWatcher ? progressWatcher->reached.load(std::memory_order_acquire) : 0u, std::memory_order_release);
-    openRenderPass.store(RenderPassOpen(), std::memory_order_release);
     publishOldestInFlight();
     {
         std::lock_guard tableLock(labelTableMutex);
@@ -2314,7 +2307,6 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
         pass.secondaryContents = secondaryContents;
     }
     pass.open = true;
-    if (activeRecorder == this) openRenderPass.store(true, std::memory_order_release);
     pass.key = key;
     pass.fenced = pass.fenced || fenced;
     open->passHazards.Add(access);
@@ -2363,7 +2355,6 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     open->hostReadOwed = true;
     auto after = std::move(pass.afterEnd);
     pass = {};
-    if (activeRecorder == this) openRenderPass.store(false, std::memory_order_release);
     pass.closedBy = by;
     PerformanceTrace::Amount(PassBreakScopeNames[static_cast<std::size_t>(by)], 1);
     std::exception_ptr failure;

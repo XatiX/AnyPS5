@@ -339,7 +339,9 @@ void Driver::WaitIdle() {
         std::unique_lock lock(mutex);
         const auto target = accepted;
         ++idleWaiters;
-        changed.wait(lock, [&] { return failure != nullptr || stopping || completed >= target; });
+        completedWaiters.fetch_add(1, std::memory_order_seq_cst);
+        changed.wait(lock, [&] { return failure != nullptr || stopping || completedSerial() >= target; });
+        completedWaiters.fetch_sub(1, std::memory_order_acq_rel);
         --idleWaiters;
         rethrowFailure();
         checkStopping();
@@ -373,7 +375,9 @@ bool Driver::WaitIdleFor(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex);
     const auto target = accepted;
     ++idleWaiters;
-    const bool idle = changed.wait_for(lock, timeout, [&] { return failure != nullptr || stopping || completed >= target; });
+    completedWaiters.fetch_add(1, std::memory_order_seq_cst);
+    const bool idle = changed.wait_for(lock, timeout, [&] { return failure != nullptr || stopping || completedSerial() >= target; });
+    completedWaiters.fetch_sub(1, std::memory_order_acq_rel);
     --idleWaiters;
     rethrowFailure();
     checkStopping();
@@ -385,7 +389,7 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex);
     const auto target = accepted;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    const auto idle = [&] { return failure != nullptr || stopping || completed >= target; };
+    const auto idle = [&] { return failure != nullptr || stopping || completedSerial() >= target; };
     const auto titleWaits = [&] {
         return std::any_of(awaitedSlots.begin(), awaitedSlots.end(), [&](const AwaitedSlot& slot) {
             const auto awaited = slot.address.load(std::memory_order_acquire);
@@ -393,7 +397,9 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
         });
     };
     ++idleWaiters;
+    completedWaiters.fetch_add(1, std::memory_order_seq_cst);
     while (!idle() && !titleWaits() && std::chrono::steady_clock::now() < deadline) changed.wait_for(lock, std::chrono::milliseconds(1));
+    completedWaiters.fetch_sub(1, std::memory_order_acq_rel);
     --idleWaiters;
     rethrowFailure();
     checkStopping();
@@ -425,13 +431,15 @@ bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
         if (failure != nullptr || stopping) return true;
         captureHold.store(true, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (completed >= accepted || parkedOnTitle()) return true;
+        if (completedSerial() >= accepted || parkedOnTitle()) return true;
         captureHold.store(false, std::memory_order_relaxed);
         return false;
     };
     ++idleWaiters;
+    completedWaiters.fetch_add(1, std::memory_order_seq_cst);
     bool done = settled();
     while (!done && std::chrono::steady_clock::now() < deadline) done = changed.wait_for(lock, std::chrono::milliseconds(1), settled);
+    completedWaiters.fetch_sub(1, std::memory_order_acq_rel);
     --idleWaiters;
     rethrowFailure();
     checkStopping();
@@ -463,7 +471,7 @@ bool Driver::SettledHeld() {
 
 bool Driver::Settled() {
     std::lock_guard lock(mutex);
-    return failure != nullptr || stopping || completed >= accepted || parkedOnTitle();
+    return failure != nullptr || stopping || completedSerial() >= accepted || parkedOnTitle();
 }
 
 void Driver::ReleaseSettled() {
@@ -503,14 +511,14 @@ void Driver::WaitForPipelineJournal() {
 
 void Driver::ResetReplayQueueState() {
     std::lock_guard lock(mutex);
-    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    require(completedSerial() == accepted, "cannot reset replay queue state with submissions in flight");
     queues.clear();
     resetGraphics = false;
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
-    return {accepted, completed};
+    return {accepted, completedSerial()};
 }
 
 void Driver::raiseIndirectFault() {
@@ -522,7 +530,7 @@ void Driver::raiseIndirectFault() {
 
 std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
     std::lock_guard lock(mutex);
-    return {completed + completedOutOfOrder.size(), packetsDone.load(std::memory_order_relaxed)};
+    return {completedTotalCount(), packetsDone.load(std::memory_order_relaxed)};
 }
 
 void Driver::CheckFailure() {
