@@ -2871,12 +2871,20 @@ public:
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         if (!indirectPrepatchEnabled() || context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
         const auto& args = *parameters.indirect;
-        if (args.countIndirect || args.RangeBytes() == 0u || !PatchableArguments(args)) return false;
+        const auto rangeBytes = args.RangeBytes();
+        if (args.countIndirect || rangeBytes == 0u || !PatchableArguments(args)) return false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
         const bool drawsAnyCount = !indirectCountGuardEnabled();
         if (!(rewritten || minOneInstance() || !drawsAnyCount)) return false;
+        if (!MemoryCore::Get().Pages().QuietIn(args.arguments, rangeBytes)) return false;
+        if (context.recorder->QueuedStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes)) || context.recorder->QueuedKeyStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes))) return false;
+        if (auto* table = Resolve::Surfaces(); table != nullptr && !table->StaleOverlapping(args.arguments, rangeBytes).empty()) return false;
         std::lock_guard lock(mutex);
+        if (!pendingGhosts.empty()) {
+            const std::pair<std::uint64_t, std::uint64_t> range{args.arguments, rangeBytes};
+            if (pendingGhostsOverlap(std::span(&range, 1))) return false;
+        }
         const auto serial = context.recorder->OpenBatchSerial();
         const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
         if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) return false;
@@ -6021,7 +6029,7 @@ private:
                 continue;
             }
             if (path == RecordPlans::KnownPath::Mapped) {
-                if (span.address == 0u || span.bytes == 0u || span.written) {
+                if (span.address == 0u || span.bytes <= KnownCopyLimitBytes || span.written) {
                     anyDerived = true;
                     continue;
                 }
@@ -9436,23 +9444,12 @@ private:
             recorder->Keep(std::const_pointer_cast<void>(owned));
             ++keeps;
         }
-        const auto dispatchRecorderId = recorder->Id();
         if (const auto& tableMap = stageTableMap(0u, stage); tableMap != nullptr) {
-            if (keptTableMapRecorder != dispatchRecorderId || keptTableMapSerial != serial || keptTableMap != tableMap.get()) {
-                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
-                keptTableMapRecorder = dispatchRecorderId;
-                keptTableMapSerial = serial;
-                keptTableMap = tableMap.get();
-            }
+            recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
             ++keeps;
         }
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            if (keptMirrorTableRecorder != dispatchRecorderId || keptMirrorTableSerial != serial || keptMirrorTable.get() != cachedMirrorTable.get()) {
-                recorder->Keep(cachedMirrorTable);
-                keptMirrorTableRecorder = dispatchRecorderId;
-                keptMirrorTableSerial = serial;
-                keptMirrorTable = cachedMirrorTable;
-            }
+            recorder->Keep(cachedMirrorTable);
             ++keeps;
         }
         if (planned.tapping) {
@@ -11127,41 +11124,38 @@ private:
 
         markHangPhase(context, *recorder, 1u);
         const auto storesStarted = TickClock::now();
-        const bool hasKeyStores = recorder->HasQueuedKeyStores();
-        const bool hasStores = recorder->HasQueuedStores();
-        if (hasKeyStores || hasStores) {
+        if (recorder->HasQueuedStores()) recorder->FlushStores();
+        if (recorder->HasQueuedKeyStores()) {
             if (!recorder->RenderPassOpen() || !draw.complete) {
-                if (hasKeyStores) recorder->FlushKeyStores();
-                if (hasStores) recorder->FlushStores();
+                recorder->FlushKeyStores();
             } else {
-                const auto overlapsQueued = [&](auto&& check) {
+                const auto overlapsQueued = [&] {
                     for (const auto& use : draw.uses) {
-                        if (use.size != 0u && check(use.address, static_cast<std::size_t>(use.size))) return true;
+                        if (use.size != 0u && recorder->QueuedKeyStoreOverlaps(use.address, static_cast<std::size_t>(use.size))) return true;
                     }
                     for (const auto& [addr, sz] : draw.decodeReads) {
-                        if (sz != 0u && check(addr, static_cast<std::size_t>(sz))) return true;
+                        if (sz != 0u && recorder->QueuedKeyStoreOverlaps(addr, static_cast<std::size_t>(sz))) return true;
                     }
                     for (const auto& range : inputRanges) {
-                        if (range.end > range.begin && check(range.begin, static_cast<std::size_t>(range.end - range.begin))) return true;
+                        if (range.end > range.begin && recorder->QueuedKeyStoreOverlaps(range.begin, static_cast<std::size_t>(range.end - range.begin))) return true;
                     }
                     if (parameters.indexed && parameters.indexAddress != 0u) {
                         const auto idxBytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
-                        if (idxBytes != 0u && check(parameters.indexAddress, idxBytes)) return true;
+                        if (idxBytes != 0u && recorder->QueuedKeyStoreOverlaps(parameters.indexAddress, idxBytes)) return true;
                     }
                     if (parameters.indirect.has_value()) {
                         const auto indBytes = static_cast<std::size_t>(parameters.indirect->RangeBytes());
-                        if (indBytes != 0u && check(parameters.indirect->arguments, indBytes)) return true;
-                        if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u && check(parameters.indirect->countAddress, sizeof(std::uint32_t))) return true;
+                        if (indBytes != 0u && recorder->QueuedKeyStoreOverlaps(parameters.indirect->arguments, indBytes)) return true;
+                        if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u && recorder->QueuedKeyStoreOverlaps(parameters.indirect->countAddress, sizeof(std::uint32_t))) return true;
                     }
                     for (const auto& color : state.colors) {
-                        if (color.dccAddress != 0u && check(color.dccAddress, static_cast<std::size_t>(Graphics::DccKeyBytes(color.bytes)))) return true;
-                        if (color.cmaskAddress != 0u && color.cmaskBytes != 0u && check(color.cmaskAddress, static_cast<std::size_t>(color.cmaskBytes))) return true;
+                        if (color.dccAddress != 0u && recorder->QueuedKeyStoreOverlaps(color.dccAddress, static_cast<std::size_t>(Graphics::DccKeyBytes(color.bytes)))) return true;
+                        if (color.cmaskAddress != 0u && color.cmaskBytes != 0u && recorder->QueuedKeyStoreOverlaps(color.cmaskAddress, static_cast<std::size_t>(color.cmaskBytes))) return true;
                     }
-                    if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u && check(state.depth->htileAddress, static_cast<std::size_t>(depthRecord->HtileBytes()))) return true;
+                    if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u && recorder->QueuedKeyStoreOverlaps(state.depth->htileAddress, static_cast<std::size_t>(depthRecord->HtileBytes()))) return true;
                     return false;
                 };
-                if (hasKeyStores && overlapsQueued([&](std::uint64_t addr, std::size_t bytes) { return recorder->QueuedKeyStoreOverlaps(addr, bytes); })) recorder->FlushKeyStores();
-                if (hasStores && overlapsQueued([&](std::uint64_t addr, std::size_t bytes) { return recorder->QueuedStoreOverlaps(addr, bytes); })) recorder->FlushStores();
+                if (overlapsQueued()) recorder->FlushKeyStores();
             }
         }
         totals.storeFlushNanoseconds += elapsed(storesStarted);
@@ -11699,29 +11693,18 @@ private:
             recorder->Keep(meshArgumentOwned);
             ++keeps;
         }
-        const auto drawRecorderId = recorder->Id();
         for (std::size_t index = 0; index < stages.size(); ++index) {
             const auto& stage = stages[index];
             for (const auto& owner : stage.owners) recorder->Keep(std::const_pointer_cast<void>(owner));
             stageOwners += static_cast<std::uint32_t>(stage.owners.size());
             if (const auto& tableMap = stageTableMap(index, stage); tableMap != nullptr) {
-                if (keptTableMapRecorder != drawRecorderId || keptTableMapSerial != keepSerial || keptTableMap != tableMap.get()) {
-                    recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
-                    keptTableMapRecorder = drawRecorderId;
-                    keptTableMapSerial = keepSerial;
-                    keptTableMap = tableMap.get();
-                }
+                recorder->Keep(std::const_pointer_cast<Tables::Mirror>(tableMap));
                 ++keeps;
             }
         }
         keeps += stageOwners;
         if (pageTableHandle != VK_NULL_HANDLE && cachedMirrorTable != nullptr) {
-            if (keptMirrorTableRecorder != drawRecorderId || keptMirrorTableSerial != keepSerial || keptMirrorTable.get() != cachedMirrorTable.get()) {
-                recorder->Keep(cachedMirrorTable);
-                keptMirrorTableRecorder = drawRecorderId;
-                keptMirrorTableSerial = keepSerial;
-                keptMirrorTable = cachedMirrorTable;
-            }
+            recorder->Keep(cachedMirrorTable);
             ++keeps;
         }
         if (planned.tapping) {
