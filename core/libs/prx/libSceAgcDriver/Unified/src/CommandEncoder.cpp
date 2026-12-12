@@ -220,16 +220,14 @@ void runRecords(std::uint64_t until) {
         at += header.size;
         if (++batchCount >= 64u) {
             batchCount = 0;
-            queue.tail.store(at, std::memory_order_release);
-            if (queue.draining.load(std::memory_order_acquire) != 0u) {
-                std::atomic_thread_fence(std::memory_order_seq_cst);
+            queue.tail.store(at, std::memory_order_seq_cst);
+            if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
                 if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
                 queue.tail.notify_all();
             }
         }
     }
-    queue.tail.store(at, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    queue.tail.store(at, std::memory_order_seq_cst);
     if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
         if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
         queue.tail.notify_all();
@@ -238,16 +236,14 @@ void runRecords(std::uint64_t until) {
 }
 
 void notifyEncoder(Ring& queue) {
-    if (!queue.sleeping.load(std::memory_order_acquire)) return;
-    if (!queue.sleeping.exchange(false, std::memory_order_acq_rel)) return;
+    if (!queue.sleeping.load(std::memory_order_seq_cst)) return;
     if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
     queue.head.notify_one();
 }
 
 void publishHead(Ring& queue) {
     if (queue.pendingHead == queue.head.load(std::memory_order_relaxed)) return;
-    queue.head.store(queue.pendingHead, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    queue.head.store(queue.pendingHead, std::memory_order_seq_cst);
     notifyEncoder(queue);
 }
 
@@ -268,7 +264,7 @@ void sleepEncoder(Ring& queue) {
     queue.sleeping.store(true, std::memory_order_seq_cst);
     const auto head = queue.head.load(std::memory_order_seq_cst);
     if (head == tail) queue.head.wait(head, std::memory_order_seq_cst);
-    queue.sleeping.store(false, std::memory_order_release);
+    queue.sleeping.store(false, std::memory_order_seq_cst);
     Waits::NoteSleep(Waits::Kind::Encoder, sleptAt);
 }
 
