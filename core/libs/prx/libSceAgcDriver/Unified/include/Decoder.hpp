@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_DECODER_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Operation.hpp"
 #include "prx/libSceAgcDriver/Unified/include/OperationGuard.hpp"
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -75,6 +77,7 @@ public:
     [[nodiscard]] const StructKeys* Structure() const { return structure.get(); }
     [[nodiscard]] std::span<const PatchWord> Patch(const Operation& operation) const { return structure != nullptr ? structure->Patch(operation) : std::span<const PatchWord>{}; }
     void SetResolve(bool enabled) { resolve = enabled; }
+    void SetSnapshots(bool enabled) { takeSnapshots = enabled; }
     void SetUses(UseSink sink) { uses = std::move(sink); }
     void ResetQueueState() {
         state = QueueState{};
@@ -94,6 +97,7 @@ public:
     void Hold(std::shared_ptr<const DriverDetail::Submission> current) { held = std::move(current); }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return guards; }
+    [[nodiscard]] const Pm4::DrawParameters* LastDrawParameters(std::uint64_t opSequence) const { return (lastDraw.has_value() && lastDrawSequence == opSequence) ? &*lastDraw : nullptr; }
 
 private:
     friend class Decoder;
@@ -112,6 +116,9 @@ private:
     bool shaderDirty = true;
     bool scalarsDirty = true;
     bool resolve = false;
+    bool takeSnapshots = true;
+    std::optional<Pm4::DrawParameters> lastDraw;
+    std::uint64_t lastDrawSequence = 0;
     UseSink uses;
     std::vector<GuestUse> useBuffer;
     std::vector<OperationGuard> guards;

@@ -220,6 +220,7 @@ private:
 
     SnapshotIds snapshot() {
         SnapshotIds ids;
+        if (!state.takeSnapshots) return ids;
         ids.context = take(state.context, state.state.context, state.contextDirty);
         ids.userConfig = take(state.userConfig, state.state.userConfig, state.userConfigDirty);
         ids.shader = take(state.shader, state.state.shader, state.shaderDirty);
@@ -289,6 +290,8 @@ private:
             resolvedDraw.indirectBytes = draw.indirect->RangeBytes();
             if (draw.indirect->countIndirect) resolvedDraw.countAddress = draw.indirect->countAddress;
         }
+        state.lastDraw = draw;
+        state.lastDrawSequence = state.sequence + 1u;
         emit(kind, address, size, draw.instanceCount | (static_cast<std::uint64_t>(draw.indexSize) << 32u), ids);
         return true;
     }

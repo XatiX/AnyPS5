@@ -635,7 +635,7 @@ struct Entry {
 };
 
 struct Table {
-    static constexpr std::size_t Sets = 2048;
+    static constexpr std::size_t Sets = 4096;
     static constexpr std::size_t Stripes = 64;
     std::array<std::mutex, Stripes> stripes;
     std::array<std::array<Entry, Ways>, Sets> sets{};
@@ -1423,10 +1423,22 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
     std::lock_guard lock(held.stripes[set % Table::Stripes]);
     auto& ways = held.sets[set];
     Entry* target = nullptr;
-    for (auto& entry : ways) {
-        if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || (list->shape != nullptr && entry.list->signature == list->signature))) {
-            target = &entry;
-            break;
+    if (list->shape == nullptr) {
+        for (auto& entry : ways) {
+            if (entry.list != nullptr && entry.key == key && entry.list->shape != nullptr) return;
+            if (entry.list != nullptr && entry.key == key && entry.list->shape == nullptr) {
+                target = &entry;
+                break;
+            }
+            if (entry.list == nullptr && target == nullptr) target = &entry;
+        }
+        if (target == nullptr) return;
+    } else {
+        for (auto& entry : ways) {
+            if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || entry.list->signature == list->signature)) {
+                target = &entry;
+                break;
+            }
         }
     }
     if (target == nullptr) {

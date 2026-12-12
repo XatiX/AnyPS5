@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordVerify.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordDraw.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
@@ -48,7 +49,7 @@ namespace {
 void consumeDecoded(const Operation& operation, const DecodeState& state) {
     if (operation.kind == OpKind::Flip) FrameTimeline::Note(FrameTimeline::Point::LaneFlip);
     if (Record::VerifyActive()) Record::SharedVerifier().NoteDecoded(operation, state);
-    if (Record::DrawActive()) Record::SharedHandoff().Offer(operation, state);
+    if (Record::DrawActive() && !Loop::OwnsLoop()) Record::SharedHandoff().Offer(operation, state);
     if (Resolve::Active()) Resolve::Consume(operation, state);
 }
 
@@ -80,7 +81,8 @@ bool recordsDeviceWork(const DriverDetail::Submission& submission) {
 }
 
 Front& Lanes() {
-    static Front& shared = *new Front(recording() ? Front::Consumer(consumeDecoded) : Front::Consumer(), std::getenv("APS5_RECODE_RESOLVE") != nullptr || RouteMemory::DrawScope() || recording(), RouteMemory::DrawScope() ? UseSink(RouteMemory::RegisterUses) : UseSink());
+    const bool needsSnapshots = Record::VerifyActive() || (Record::DrawActive() && !Loop::OwnsLoop());
+    static Front& shared = *new Front(recording() ? Front::Consumer(consumeDecoded) : Front::Consumer(), std::getenv("APS5_RECODE_RESOLVE") != nullptr || RouteMemory::DrawScope() || recording(), RouteMemory::DrawScope() ? UseSink(RouteMemory::RegisterUses) : UseSink(), needsSnapshots);
     return shared;
 }
 

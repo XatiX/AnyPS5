@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include <atomic>
 #include <set>
 
 namespace AgcDriver::Graphics {
@@ -82,8 +83,31 @@ public:
     }
     VkExtent2D HostSampleLocationGrid() const { return sampleLocationGrid; }
     void PushConstants(VkCommandBuffer commands, VkShaderStageFlags stages, std::span<const std::byte, PipelinePushConstantBytes> bytes) const;
-    // Forgets the Vulkan objects without destroying them: for entries of a device that is already gone.
     void Abandon() noexcept;
+    void SetStoreMeta(VkDevice device, const std::shared_ptr<BufferPool>& pool, std::uint64_t hash, std::uint64_t touch) noexcept {
+        cachedDevice = device;
+        cachedPool = pool;
+        cachedTracksPool = pool != nullptr;
+        lastTouch.store(touch, std::memory_order_relaxed);
+        cachedHash.store(hash, std::memory_order_release);
+    }
+    void ClearStoreMeta() noexcept {
+        cachedHash.store(0, std::memory_order_release);
+    }
+    bool MatchesStore(const Context& target, std::uint64_t hash) const noexcept {
+        if (hash == 0 || cachedHash.load(std::memory_order_acquire) != hash) return false;
+        if (cachedDevice != target.device) return false;
+        if (target.bufferPool != nullptr) {
+            if (!cachedTracksPool || cachedPool.lock() != target.bufferPool) return false;
+        }
+        return true;
+    }
+    void NoteTouch(std::uint64_t touch) const noexcept {
+        lastTouch.store(touch, std::memory_order_relaxed);
+    }
+    std::uint64_t LastTouch() const noexcept {
+        return lastTouch.load(std::memory_order_relaxed);
+    }
 
 private:
     struct CachedFramebuffer {
@@ -130,6 +154,11 @@ private:
     VkExtent2D sampleLocationGrid{1, 1};
     SampleOrder sampleOrder{};
     std::vector<CachedFramebuffer> framebuffers;
+    mutable std::atomic<std::uint64_t> cachedHash{0};
+    mutable std::atomic<std::uint64_t> lastTouch{0};
+    VkDevice cachedDevice = VK_NULL_HANDLE;
+    std::weak_ptr<BufferPool> cachedPool;
+    bool cachedTracksPool = false;
 };
 
 // The pipeline for this configuration, shared across draws and frames: keyed by the stages'

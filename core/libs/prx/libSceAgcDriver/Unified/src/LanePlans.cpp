@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
@@ -452,7 +453,10 @@ std::size_t EstimateBytes(const Plan& plan) {
 bool SameLists(const Plan& left, const Plan& right) {
     if (left.stages.size() != right.stages.size() || left.dispatch != right.dispatch) return false;
     for (std::size_t index = 0; index < left.stages.size(); ++index) {
-        if (left.stages[index].program.readList != right.stages[index].program.readList) return false;
+        const auto& a = left.stages[index].program.readList;
+        const auto& b = right.stages[index].program.readList;
+        if (a == b) continue;
+        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape || a->signature != b->signature) return false;
     }
     return true;
 }
@@ -641,7 +645,12 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         auto& program = programs[index];
         std::vector<KnownBufferMemo> knownMemo;
         live.bufferUses(*program.variant, program.capture->snapshot, out.uses, &knownMemo);
-        ResolvedStage resolved{std::move(program), stage.slots, {}, std::move(owners), stage.deferredImages, std::move(knownMemo)};
+        ResolvedStage resolved{std::move(program), stage.slots, stage.tableMap, std::move(owners), stage.deferredImages, std::move(knownMemo)};
+        if (resolved.tableMap != nullptr) {
+            if (auto* table = GpuImages::Installed(); table != nullptr && resolved.program.variant != nullptr && resolved.program.capture != nullptr) {
+                table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
+            }
+        }
         std::string reason;
         if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) return fail(Check::Slots);
         imageCount += learn.imageUses.size();

@@ -71,7 +71,7 @@ enum class Count : std::uint8_t {
     Count,
 };
 
-inline constexpr std::size_t Ways = 8;
+inline constexpr std::size_t Ways = 16;
 inline constexpr std::uint64_t IdleFrames = 20;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
@@ -118,6 +118,7 @@ struct PlanStage {
     std::vector<std::uint32_t> slots;
     std::vector<Heap::DeferredImage> deferredImages;
     StageLearn learn;
+    std::shared_ptr<const Tables::Mirror> tableMap;
 };
 
 struct AddressWord {

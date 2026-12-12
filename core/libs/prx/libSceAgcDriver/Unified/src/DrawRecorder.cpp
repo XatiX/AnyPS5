@@ -2613,9 +2613,9 @@ bool excludedStages(const Resolve::ResolvedDraw& draw, std::string& reason) {
 
 class DrawRecorder {
 public:
-    bool Precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason) {
+    bool Precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>* reads, std::string& reason) {
         const bool excluded = excludedStages(draw, reason);
-        if (!excluded && precheck(draw, parameters, &reads, reason)) return true;
+        if (!excluded && precheck(draw, parameters, reads, reason)) return true;
         noteStages(draw, Downgrades::Kind::ExistingPath, reason);
         if (!excluded) Downgrades::RefuseExistingPath(draw.stages.empty() ? 0u : draw.stages.back().program.codeAddress, "draw", reason);
         std::lock_guard lock(mutex);
@@ -2630,6 +2630,24 @@ public:
     }
 
     bool DrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw) {
+        if (draw.lanePlan != nullptr) {
+            const auto* heap = Resolve::HeapDevice();
+            if (heap == nullptr) return false;
+            struct PlanBuiltEntry {
+                VkDevice device = VK_NULL_HANDLE;
+                VkDescriptorSetLayout heap = VK_NULL_HANDLE;
+                const void* raw = nullptr;
+                std::weak_ptr<const void> plan;
+            };
+            thread_local std::array<PlanBuiltEntry, 2048> builtCache{};
+            const auto* raw = draw.lanePlan.get();
+            const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(raw) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(raw) >> 17u)) & (builtCache.size() - 1u);
+            const auto& entry = builtCache[slot];
+            if (entry.device == context.device && entry.heap == heap->Layout() && entry.raw == raw && !entry.plan.expired() && !entry.plan.owner_before(draw.lanePlan) && !draw.lanePlan.owner_before(entry.plan)) return false;
+            const bool pending = drawPipeline(context, draw, true);
+            if (!pending) builtCache[slot] = {context.device, heap->Layout(), raw, draw.lanePlan};
+            return pending;
+        }
         return drawPipeline(context, draw, true);
     }
 
@@ -3465,9 +3483,17 @@ public:
         pendingDiffs.clear();
         targetMemo = {};
         recordTargetMemo = {};
+        lastNotedPassGen = 0;
+        lastNotedDepthRecord = nullptr;
         crossPassTargets = {};
         crossPassTargetNext = 0;
         wordsRingCache = {};
+        for (auto& entry : deferredSlotsCache) {
+            entry.heap = nullptr;
+            entry.batchSerial = 0;
+            entry.keys.clear();
+            entry.slots.clear();
+        }
         tapePass.Close();
         ++recordEpoch;
         flushRunNotes(RecordPlans::Flush::Frame);
@@ -6847,9 +6873,19 @@ private:
         return recordBound(context, dispatch, dispatch.stages, groups, written, reason);
     }
 
+    static void copyTemplateWordsReuse(ShaderRecompiler::TemplateWords& dst, const ShaderRecompiler::TemplateWords& src) {
+        dst.pushConstants.assign(src.pushConstants.begin(), src.pushConstants.end());
+        dst.poisonedSrtReads = src.poisonedSrtReads;
+        dst.bindings.resize(src.bindings.size());
+        for (std::size_t index = 0; index < src.bindings.size(); ++index) {
+            dst.bindings[index].first = src.bindings[index].first;
+            dst.bindings[index].second.assign(src.bindings[index].second.begin(), src.bindings[index].second.end());
+        }
+    }
+
     bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason) {
-        out.slots = stage.slots;
-        out.words = stage.program.words;
+        out.slots.assign(stage.slots.begin(), stage.slots.end());
+        copyTemplateWordsReuse(out.words, stage.program.words);
         written.reserve(written.size() + stage.deferredImages.size());
         auto& sampled = sampledDeferredScratch;
         sampled.clear();
@@ -6866,6 +6902,43 @@ private:
             hoist.currentShared = Events::Shared().Serial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+        }
+        bool sampledOnly = hasHoist && hoist.memoizes && !hoist.hasSampledHooks && !hoist.anyMetadataClears && hoist.table != nullptr && hoist.batchSerial != 0u && stage.deferredImages.size() <= 32u;
+        std::uint64_t deferredHash = 14695981039346656037ull;
+        if (sampledOnly) {
+            for (const auto& deferred : stage.deferredImages) {
+                if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
+                    sampledOnly = false;
+                    break;
+                }
+                deferredHash = (deferredHash ^ deferred.index) * 1099511628211ull;
+                deferredHash = (deferredHash ^ deferred.request.kind) * 1099511628211ull;
+                for (const auto word : deferred.request.words) deferredHash = (deferredHash ^ word) * 1099511628211ull;
+            }
+        }
+        DeferredSlotsEntry* deferredCacheEntry = nullptr;
+        std::uint64_t surfaceRetirements = 0;
+        if (sampledOnly) {
+            surfaceRetirements = hoist.table->Retirements();
+            deferredCacheEntry = &deferredSlotsCache[static_cast<std::size_t>(deferredHash ^ (deferredHash >> 16u)) & (deferredSlotsCache.size() - 1u)];
+            if (deferredCacheEntry->heap == hoist.currentHeap && deferredCacheEntry->hash == deferredHash && deferredCacheEntry->sharedStamp == hoist.currentShared && deferredCacheEntry->depthGeneration == hoist.depthGeneration && deferredCacheEntry->retirements == surfaceRetirements && deferredCacheEntry->batchSerial == hoist.batchSerial && deferredCacheEntry->frame == hoist.currentFrame && deferredCacheEntry->keys.size() == stage.deferredImages.size()) {
+                bool matched = true;
+                for (std::size_t index = 0; index < stage.deferredImages.size(); ++index) {
+                    const auto& item = stage.deferredImages[index];
+                    const auto& key = deferredCacheEntry->keys[index];
+                    if (key.index != item.index || key.kind != item.request.kind || key.words != item.request.words) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched) {
+                    for (std::size_t index = 0; index < deferredCacheEntry->keys.size(); ++index) out.slots[deferredCacheEntry->keys[index].index] = deferredCacheEntry->slots[index];
+                    totals.sampledMemoHits += deferredCacheEntry->slots.size();
+                    if (!Resolve::PatchSlots(*stage.program.result, out.slots, out.words, reason)) return false;
+                    out.hasWords = true;
+                    return true;
+                }
+            }
         }
         auto hMark = TickClock::now();
         for (const auto& deferred : stage.deferredImages) {
@@ -6910,6 +6983,22 @@ private:
             return false;
         }
         totals.hotSplit[7] += elapsed(hMark);
+        if (sampledOnly && deferredCacheEntry != nullptr && hoist.table->Retirements() == surfaceRetirements && Events::Shared().Serial() == hoist.currentShared && (!Images::DepthRecordsOn() || Images::Depths().Generation() == hoist.depthGeneration) && Resolve::HeapDevice() == hoist.currentHeap && context.recorder->OpenBatchSerial() == hoist.batchSerial) {
+            deferredCacheEntry->hash = deferredHash;
+            deferredCacheEntry->heap = hoist.currentHeap;
+            deferredCacheEntry->sharedStamp = hoist.currentShared;
+            deferredCacheEntry->depthGeneration = hoist.depthGeneration;
+            deferredCacheEntry->retirements = surfaceRetirements;
+            deferredCacheEntry->batchSerial = hoist.batchSerial;
+            deferredCacheEntry->frame = hoist.currentFrame;
+            deferredCacheEntry->keys.resize(stage.deferredImages.size());
+            deferredCacheEntry->slots.resize(stage.deferredImages.size());
+            for (std::size_t index = 0; index < stage.deferredImages.size(); ++index) {
+                const auto& item = stage.deferredImages[index];
+                deferredCacheEntry->keys[index] = {item.index, item.request.kind, item.request.words};
+                deferredCacheEntry->slots[index] = out.slots[item.index];
+            }
+        }
         if (!Resolve::PatchSlots(*stage.program.result, out.slots, out.words, reason)) return false;
         out.hasWords = true;
         return true;
@@ -9536,6 +9625,9 @@ private:
         const bool tapeDraw = planned.active && !planned.dispatch && (planned.tape || planned.tapping);
         const bool passTracked = tapeDraw && tracksPass();
         const auto passBefore = passTracked ? tapePassId(*recorder) : RecordPlans::PassId{};
+        const bool passOpenBefore = recorder->RenderPassOpen();
+        const auto passGenBefore = passOpenBefore ? recorder->RenderPassGeneration() : std::uint64_t{0};
+        const auto passSerialBefore = passOpenBefore ? recorder->OpenBatchSerial() : std::uint64_t{0};
         bool memoHit = false;
         const bool memoUsable = std::exchange(targetMemo.valid, false) && !recordsTargets();
         const bool recordMemoUsable = std::exchange(recordTargetMemo.valid, false) && recordsTargets() && memoizesTargets();
@@ -10672,19 +10764,49 @@ private:
             const VkImageAspectFlags writtenDepthAspects = (state.depthWrite ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | ((state.stencilTest && writesStencil(state)) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             if (writtenDepthAspects != 0u) retireSurfacesUnderDepthWrite(context, *depthRecord, writtenDepthAspects);
         }
+        const bool continuedSamePass = memoHit && passOpenBefore && recorder->RenderPassOpen() && recorder->RenderPassGeneration() == passGenBefore && keepSerial == passSerialBefore;
         if (!targetRecords.empty()) {
             auto* surfaceTable = Resolve::Surfaces();
+            const bool diagnosticsOn = nanCensus().draws != 0u || frameCapture().ops != 0u || dumpsRecords();
+            const bool canCoalesceTargets = continuedSamePass && !diagnosticsOn && lastNotedPassRecorder == recorder->Id() && lastNotedPassGen == passGenBefore && lastNotedPassSerial == keepSerial;
+            const auto writeSerialNow = Events::GpuWrites().Serial();
+            const auto sharedSerialNow = Events::Shared().Serial();
+            const auto depthGenNow = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+            const bool skipEvents = canCoalesceTargets && writeSerialNow == lastNotedWriteSerial && sharedSerialNow == lastNotedSharedSerial;
+            const bool skipMarkBase = skipEvents && depthGenNow == lastNotedDepthGen && !shadowsGhosts() && !censusWatched().any.load(std::memory_order_acquire);
             for (std::size_t index = 0; index < targetRecords.size(); ++index) {
                 const auto& record = targetRecords[index];
-                const auto owner = Images::OwnerOf(*record);
-                static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
-                static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
-                if (surfaceTable != nullptr) markRecordWritten(*recorder, *surfaceTable, *record);
-                if (nanCensus().draws != 0u && (censusReads().empty() || !censusWriters().empty())) censusRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress));
-                if (frameCapture().ops != 0u) captureRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), false);
-                if (dumpsRecords()) maybeDumpRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), index < state.colors.size() ? state.colors[index].mip : 0u);
-                recorder->Keep(record);
+                if (!skipEvents) {
+                    const auto owner = Images::OwnerOf(*record);
+                    static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
+                    static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
+                }
+                if (surfaceTable != nullptr) {
+                    if (skipMarkBase && record->gpuNewer && record->mirrorStale && !record->retired && record->state == Images::State::Ready && !record->refreshing && record->stamp == sharedSerialNow && record->imageStamp == writeSerialNow) {
+                        record->lastWriter = Downgrades::ProgramHash(recordingProgram);
+                    } else {
+                        markRecordWritten(*recorder, *surfaceTable, *record);
+                    }
+                }
+                if (diagnosticsOn) {
+                    if (nanCensus().draws != 0u && (censusReads().empty() || !censusWriters().empty())) censusRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress));
+                    if (frameCapture().ops != 0u) captureRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), false);
+                    if (dumpsRecords()) maybeDumpRecord(context, *recorder, record, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), index < state.colors.size() ? state.colors[index].mip : 0u);
+                }
+                if (!canCoalesceTargets) recorder->Keep(record);
             }
+        }
+        if (recorder->RenderPassOpen()) {
+            lastNotedPassRecorder = recorder->Id();
+            lastNotedPassGen = recorder->RenderPassGeneration();
+            lastNotedPassSerial = keepSerial;
+            lastNotedWriteSerial = Events::GpuWrites().Serial();
+            lastNotedSharedSerial = Events::Shared().Serial();
+            lastNotedDepthGen = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+            lastNotedDepthRecord = depthRecord.get();
+        } else {
+            lastNotedPassGen = 0;
+            lastNotedDepthRecord = nullptr;
         }
         if (frameCapture().ops != 0u) captureOpEnd(context, *recorder, "draw", draw, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), {parameters.instanceCount, parameters.indexCount, 0u});
         std::vector<bool> storeNow(residents.size(), false);
@@ -10701,8 +10823,27 @@ private:
         }
         totals.linearStores += static_cast<std::uint64_t>(std::ranges::count(storeNow, true));
         if (memoizesTargets()) {
-            if (recordsTargets()) rememberRecordTargets(*recorder, state, views, targetRecords, depthRecord);
-            else rememberTargets(*recorder, state, views, residents);
+            if (recordsTargets()) {
+                auto* surfaceTable = Resolve::Surfaces();
+                bool retiredAny = false;
+                if (continuedSamePass && surfaceTable != nullptr && surfaceTable->Retirements() != recordTargetMemo.surfaceRetirements) {
+                    for (const auto& record : targetRecords) {
+                        if (record == nullptr || record->retired) {
+                            retiredAny = true;
+                            break;
+                        }
+                    }
+                }
+                if (continuedSamePass && !retiredAny && surfaceTable != nullptr && recordTargetMemo.recorder == recorder->Id() && recordTargetMemo.generation == passGenBefore) {
+                    recordTargetMemo.surfaceRetirements = surfaceTable->Retirements();
+                    recordTargetMemo.depthGeneration = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+                    recordTargetMemo.valid = true;
+                } else {
+                    rememberRecordTargets(*recorder, state, views, targetRecords, depthRecord);
+                }
+            } else {
+                rememberTargets(*recorder, state, views, residents);
+            }
         }
         if (passTracked) rememberPass(*recorder, onPass, passSeeded ? std::optional<std::uint64_t>(seededValue) : std::nullopt, passResult, keyShape, key, pipelineHandle, framebufferExtent, framebuffer);
         return true;
@@ -12004,7 +12145,7 @@ private:
             depthRecord = memo.depthRecord;
             depthRecord->MarkDrawn();
             views.push_back(memo.depthView);
-            recorder.Keep(depthRecord);
+            if (lastNotedPassRecorder != recorder.Id() || lastNotedPassGen != memo.generation || lastNotedPassSerial != recorder.OpenBatchSerial() || lastNotedDepthRecord != depthRecord.get()) recorder.Keep(depthRecord);
         } else {
             depthRecord.reset();
         }
@@ -12640,8 +12781,32 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passTargets;
     TargetMemo targetMemo;
     RecordTargetMemo recordTargetMemo;
+    std::uint64_t lastNotedPassRecorder = 0;
+    std::uint64_t lastNotedPassGen = 0;
+    std::uint64_t lastNotedPassSerial = 0;
+    std::uint64_t lastNotedWriteSerial = 0;
+    std::uint64_t lastNotedSharedSerial = 0;
+    std::uint64_t lastNotedDepthGen = 0;
+    const Images::DepthRecord* lastNotedDepthRecord = nullptr;
     std::array<CrossPassTargetMemo, 32> crossPassTargets{};
     std::size_t crossPassTargetNext = 0;
+    struct DeferredKeyItem {
+        std::uint32_t index = 0;
+        std::uint32_t kind = 0;
+        std::array<std::uint32_t, 8> words{};
+    };
+    struct DeferredSlotsEntry {
+        std::uint64_t hash = 0;
+        const Heap::VulkanHeapDevice* heap = nullptr;
+        std::uint64_t sharedStamp = 0;
+        std::uint64_t depthGeneration = 0;
+        std::uint64_t retirements = 0;
+        std::uint64_t batchSerial = 0;
+        std::uint64_t frame = 0;
+        std::vector<DeferredKeyItem> keys;
+        std::vector<std::uint32_t> slots;
+    };
+    std::array<DeferredSlotsEntry, 256> deferredSlotsCache{};
     struct WordsRingCacheEntry {
         std::uint64_t serial = 0;
         std::uint64_t hash = 0;
@@ -13834,7 +13999,11 @@ void PrepatchIndirectArguments(const Context& context, std::span<const IndirectP
 }
 
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason) {
-    return shared().Precheck(draw, parameters, reads, reason);
+    return shared().Precheck(draw, parameters, &reads, reason);
+}
+
+bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
+    return shared().Precheck(draw, parameters, nullptr, reason);
 }
 
 bool RecordResolved(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {

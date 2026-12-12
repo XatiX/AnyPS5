@@ -1245,10 +1245,9 @@ private:
             return;
         }
         if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, false);
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
         std::string reason;
         stage("draw precheck");
-        if (!Record::RecordPrecheck(*item.resolved, *item.parameters, reads, reason)) {
+        if (!Record::RecordPrecheck(*item.resolved, *item.parameters, reason)) {
             Record::RefuseUnrecorded("draw", codeOf(item), reason);
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1761,24 +1760,39 @@ private:
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - stageSince).count());
         stageSince = now;
         if (longFrameNanoseconds() != 0u) noteGapStage(stageName, spent);
-        const auto found = std::find_if(stageTimes.begin(), stageTimes.end(), [&](const auto& entry) { return entry.first == stageName; });
-        if (found != stageTimes.end()) found->second += spent;
-        else stageTimes.emplace_back(stageName, spent);
+        if (stageName == name && stageCount != 0u && stageTimes[lastStageSlot].first == stageName) {
+            stageTimes[lastStageSlot].second += spent;
+            return;
+        }
+        for (std::size_t index = 0; index < stageCount; ++index) {
+            if (stageTimes[index].first == stageName) {
+                stageTimes[index].second += spent;
+                lastStageSlot = index;
+                stageName = name;
+                return;
+            }
+        }
+        if (stageCount < stageTimes.size()) {
+            lastStageSlot = stageCount;
+            stageTimes[stageCount++] = {stageName, spent};
+        }
         stageName = name;
     }
 
     std::string stageLine() {
         stage(stageName);
         std::uint64_t total = 0;
-        for (const auto& entry : stageTimes) total += entry.second;
+        for (std::size_t index = 0; index < stageCount; ++index) total += stageTimes[index].second;
         std::string line;
         char text[128];
-        for (const auto& [name, spent] : stageTimes) {
+        for (std::size_t index = 0; index < stageCount; ++index) {
+            const auto& [name, spent] = stageTimes[index];
             if (spent * 1000u < total) continue;
             std::snprintf(text, sizeof(text), "%s%s %.0f ms", line.empty() ? "" : ", ", name, static_cast<double>(spent) / 1e6);
             line += text;
         }
-        stageTimes.clear();
+        stageCount = 0;
+        lastStageSlot = 0;
         return line;
     }
 
@@ -1791,7 +1805,9 @@ private:
     std::uint64_t lastSubmission = 0;
     const char* stageName = "idle";
     TickClock::time_point stageSince = TickClock::now();
-    std::vector<std::pair<const char*, std::uint64_t>> stageTimes;
+    std::array<std::pair<const char*, std::uint64_t>, 32> stageTimes{};
+    std::size_t stageCount = 0;
+    std::size_t lastStageSlot = 0;
     std::array<Decided, 8> decided{};
     std::size_t decidedNext = 0;
     std::array<Stored, 6> recent{};

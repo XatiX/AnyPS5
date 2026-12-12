@@ -448,7 +448,7 @@ struct CaptureMemoKey {
     std::uint32_t waveSize = 0;
     std::uint32_t userDataCount = 0;
     std::uint64_t userDataMask = 0;
-    std::array<std::uint32_t, 40> userData{};
+    std::array<std::uint32_t, 64> userData{};
     std::uint64_t pixelHash = 0;
     std::uint64_t floatModeBits = 0;
     std::uint64_t vertexHash = 0;
@@ -552,6 +552,7 @@ struct CaptureMemoEntry {
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
     ShaderRecompiler::TemplateWords words;
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
+    std::shared_ptr<const ReadLists::ReadList> readList;
 };
 
 struct CaptureMemoTable {
@@ -735,7 +736,7 @@ std::atomic<std::uint64_t>& laneFlips() {
 struct OrdinalSeen {
     std::vector<std::pair<std::size_t, SpanDigest>> spans;
     std::vector<std::int32_t> bases;
-    std::array<std::uint32_t, 40> words{};
+    std::array<std::uint32_t, 64> words{};
     bool hasBytes = false;
     std::vector<std::uint64_t> addresses;
     std::vector<std::vector<std::byte>> bytes;
@@ -786,7 +787,7 @@ std::uint64_t takeOrdinal(const void* artifact, std::uint64_t codeAddress, std::
     return identity ^ ((static_cast<std::uint64_t>(ordinal) + 1u) * 0xd6e8feb86659fd93ull);
 }
 
-void noteOrdinal(std::uint64_t ordinalSlot, const std::vector<WatchedSpan>& watched, const std::array<std::uint32_t, 40>& words, bool miss, const std::vector<ShaderRecompiler::MemoryRegion>* recent = nullptr, const std::vector<std::pair<std::uint64_t, std::int32_t>>* reads = nullptr) {
+void noteOrdinal(std::uint64_t ordinalSlot, const std::vector<WatchedSpan>& watched, const std::array<std::uint32_t, 64>& words, bool miss, const std::vector<ShaderRecompiler::MemoryRegion>* recent = nullptr, const std::vector<std::pair<std::uint64_t, std::int32_t>>* reads = nullptr) {
     OrdinalSeen seen;
     seen.spans.reserve(watched.size());
     seen.bases.reserve(watched.size());
@@ -1201,7 +1202,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     const bool templateRefused = untemplated != nullptr && *untemplated != '\0' && Downgrades::ListedHash(untemplated, Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t)));
     const std::uint32_t usedUserData = std::min<std::uint32_t>(static_cast<std::uint32_t>(request.context.userData.size()), source->artifact->info.userDataCount);
     const std::uint64_t allUsedMask = usedUserData >= 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << usedUserData) - 1u);
-    const bool canMemo = captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 40u;
+    const bool canMemo = captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 64u;
     CaptureMemoKey memoKey;
     std::size_t memoSlot = 0;
     std::uint64_t ordinalSlot = 0;
@@ -1394,6 +1395,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                 }
                 stage.targetMerges = entry.targetMerges;
+                stage.readList = (!repatched && !anyRelocated) ? entry.readList : nullptr;
                 outcomeTimer.outcome = 0;
                 if (ordinalSlot != 0u) noteOrdinal(ordinalSlot, entry.watched, memoKey.userData, false);
                 for (const auto& span : entry.watched) {
@@ -1671,6 +1673,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 slot.shape = stage.shape;
                 slot.words = stage.words;
                 slot.targetMerges = stage.targetMerges;
+                slot.readList = stage.readList;
             }
             {
                 const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);

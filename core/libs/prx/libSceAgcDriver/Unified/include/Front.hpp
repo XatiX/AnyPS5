@@ -29,7 +29,7 @@ class Front {
 public:
     using Consumer = std::function<void(const Operation& operation, const DecodeState& state)>;
 
-    explicit Front(Consumer consumer = {}, bool resolve = false, UseSink uses = {});
+    explicit Front(Consumer consumer = {}, bool resolve = false, UseSink uses = {}, bool snapshots = true);
     ~Front();
     Front(const Front&) = delete;
     Front& operator=(const Front&) = delete;
@@ -62,6 +62,7 @@ private:
     Prepare prepare;
     std::atomic<bool> graphicsReset{false};
     bool resolve;
+    bool snapshots;
     UseSink uses;
     Order order;
     std::mutex lanesMutex;

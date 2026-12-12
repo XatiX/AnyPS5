@@ -265,12 +265,15 @@ struct ResolveInput {
     std::span<const PatchWord> patch;
     std::vector<PatchWord> ownedPatch;
     bool patchOwned = false;
+    const Pm4::DrawParameters* decodedDraw = nullptr;
+    std::optional<Pm4::DrawParameters> ownedDecodedDraw;
 
     [[nodiscard]] const QueueState& Live() const { return *state; }
     [[nodiscard]] const DriverDetail::Submission* CurrentSubmission() const { return submission; }
     [[nodiscard]] const std::shared_ptr<const DriverDetail::Submission>& Held() const { return held; }
     [[nodiscard]] const std::vector<OperationGuard>& Guards() const { return guards != nullptr ? *guards : ownedGuards; }
     [[nodiscard]] std::span<const PatchWord> Patch() const { return patchOwned ? std::span<const PatchWord>(ownedPatch) : patch; }
+    [[nodiscard]] const Pm4::DrawParameters* DecodedDraw() const { return ownedDecodedDraw.has_value() ? &*ownedDecodedDraw : decodedDraw; }
 };
 
 bool plansOperation(const Operation& operation) {
@@ -283,6 +286,7 @@ ResolveInput viewOf(const DecodeState& state, const Operation& operation) {
     input.held = state.Held();
     input.submission = state.CurrentSubmission();
     input.guards = &state.Guards();
+    input.decodedDraw = state.LastDrawParameters(operation.sequence);
     if (plansOperation(operation)) input.patch = state.Patch(operation);
     return input;
 }
@@ -293,6 +297,7 @@ ResolveInput copyOf(const DecodeState& state, const Operation& operation) {
     input.held = state.Held();
     input.submission = state.CurrentSubmission();
     input.ownedGuards = state.Guards();
+    if (const auto* draw = state.LastDrawParameters(operation.sequence); draw != nullptr) input.ownedDecodedDraw = *draw;
     if (plansOperation(operation)) {
         const auto patch = state.Patch(operation);
         input.ownedPatch.assign(patch.begin(), patch.end());
@@ -1183,7 +1188,8 @@ public:
         const auto packet = std::span(submission->commands).subspan(operation.packetOffset, count);
         try {
             if (IsDraw(operation.kind)) {
-                item.parameters = Pm4::ResolveDraw(packet, state.Live());
+                if (const auto* predecoded = state.DecodedDraw(); predecoded != nullptr) item.parameters = *predecoded;
+                else item.parameters = Pm4::ResolveDraw(packet, state.Live());
             } else if (IsDispatch(operation.kind)) {
                 if (packet.size() >= 5u) {
                     item.groups = {packet[1], packet[2], packet[3]};
@@ -1883,11 +1889,12 @@ private:
             const auto& learned = job.learned[index];
             if (!learned.plannable) return refuse(learned.refusal != nullptr ? learned.refusal : "stage not plannable");
             if (resolved.program.readList == nullptr) return refuse("stage without a read list");
-            if (resolved.tableMap != nullptr) return refuse("image tables");
+            const bool servedTable = resolved.tableMap != nullptr && resolved.tableMap == servedTableMap();
+            if (resolved.tableMap != nullptr && !servedTable) return refuse("image tables");
             if (!resolved.program.targetMerges.empty()) return refuse("target merges");
             if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
             if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.programs.decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
-            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned});
+            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, servedTable ? resolved.tableMap : nullptr});
         }
         plan->layout = draw.layout;
         plan->bytes = Plans::EstimateBytes(*plan);

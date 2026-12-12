@@ -1832,6 +1832,8 @@ struct PipelineStore {
     std::uint64_t misses = 0;
     std::uint64_t uncached = 0;
     std::uint64_t evicted = 0;
+    std::atomic<std::uint64_t> atomicHits{0};
+    std::atomic<std::uint64_t> touchClock{1};
     PipelineStoreCounters totals;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
     std::size_t capacity = 0;
@@ -1865,6 +1867,7 @@ bool alive(PipelineStore::Entry& entry, const Context& context) {
 // Drops an entry of a device that is gone: its objects went with the device, so they are forgotten,
 // not destroyed.
 std::list<PipelineStore::Entry>::iterator abandon(PipelineStore& store, std::list<PipelineStore::Entry>::iterator it) {
+    it->pipeline->ClearStoreMeta();
     it->pipeline->Abandon();
     store.index.erase(it->hash);
     return store.entries.erase(it);
@@ -1907,12 +1910,20 @@ void noteStoreReturn(PipelineStore& store, std::uint64_t hash) {
     ++store.returnsSinceCheck;
 }
 
+void flushAtomicHits(PipelineStore& store) {
+    if (const auto extra = store.atomicHits.exchange(0, std::memory_order_relaxed); extra != 0u) {
+        store.hits += extra;
+        store.totals.hits += extra;
+    }
+}
+
 void reportPipelines(PipelineStore& store) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - store.lastReport < std::chrono::seconds(10)) return;
     store.lastReport = now;
+    flushAtomicHits(store);
     const auto lookups = store.hits + store.misses + store.uncached;
     AgcDriver::ProfilePrint_nid_no_patch( "[pipecache] %llu lookups over 10 s: %llu hits (%.0f%%), %llu misses, %llu private (no variant id), %llu evicted, %zu cached\n", static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(store.hits), lookups != 0 ? 100.0 * static_cast<double>(store.hits) / static_cast<double>(lookups) : 0.0, static_cast<unsigned long long>(store.misses), static_cast<unsigned long long>(store.uncached), static_cast<unsigned long long>(store.evicted), store.entries.size());
     store.hits = store.misses = store.uncached = store.evicted = 0;
@@ -1957,6 +1968,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         // The key names the device handle, which the loader may reuse for a device created after
         // this one was destroyed without ClearCachedPipelines: such an entry is a miss.
         if (alive(*it, context)) {
+            it->pipeline->NoteTouch(store.touchClock.fetch_add(1, std::memory_order_relaxed));
             store.entries.splice(store.entries.end(), store.entries, it);
             return it->pipeline;
         }
@@ -2046,16 +2058,29 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
         if (replaying) {
+            pipeline->SetStoreMeta(context.device, context.bufferPool, hash, 0u);
             store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
             store.index[hash] = store.entries.begin();
         } else {
+            pipeline->SetStoreMeta(context.device, context.bufferPool, hash, store.touchClock.fetch_add(1, std::memory_order_relaxed));
             store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
             store.index[hash] = std::prev(store.entries.end());
         }
         while (store.entries.size() > storeBound(store)) {
-            const auto victim = std::find_if(store.entries.begin(), store.entries.end(), [](const PipelineStore::Entry& entry) { return entry.pipeline.use_count() == 1; });
+            auto victim = store.entries.end();
+            std::uint64_t oldestTouch = std::numeric_limits<std::uint64_t>::max();
+            for (auto it = store.entries.begin(); it != store.entries.end(); ++it) {
+                if (it->pipeline.use_count() != 1) continue;
+                const auto touched = it->pipeline->LastTouch();
+                if (victim == store.entries.end() || touched < oldestTouch) {
+                    victim = it;
+                    oldestTouch = touched;
+                    if (oldestTouch == 0u) break;
+                }
+            }
             if (victim == store.entries.end()) break;
             const auto evictedHash = victim->hash;
+            victim->pipeline->ClearStoreMeta();
             store.index.erase(victim->hash);
             store.entries.erase(victim);
             noteStoreEviction(store, evictedHash);
@@ -2091,12 +2116,20 @@ std::shared_ptr<Pipeline> PrebuildCachedPipeline(const Context& context, const S
 
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected) {
     auto& store = Pipelines();
+    auto locked = expected.lock();
+    if (locked == nullptr) return nullptr;
+    if (locked->MatchesStore(context, hash)) {
+        locked->NoteTouch(store.touchClock.fetch_add(1, std::memory_order_relaxed));
+        store.atomicHits.fetch_add(1, std::memory_order_relaxed);
+        return locked;
+    }
     std::lock_guard lock(store.mutex);
     reportPipelines(store);
     const auto found = store.index.find(hash);
     if (found == store.index.end()) return nullptr;
     const auto it = found->second;
     if (it->pipeline.owner_before(expected) || expected.owner_before(it->pipeline) || !alive(*it, context)) return nullptr;
+    it->pipeline->NoteTouch(store.touchClock.fetch_add(1, std::memory_order_relaxed));
     store.entries.splice(store.entries.end(), store.entries, it);
     ++store.hits;
     ++store.totals.hits;
@@ -2281,6 +2314,7 @@ void BuildPipelineStoreKey(std::vector<std::byte>& key, const Context& context, 
 PipelineStoreCounters PipelineStoreTotals() {
     auto& store = Pipelines();
     std::lock_guard lock(store.mutex);
+    flushAtomicHits(store);
     auto totals = store.totals;
     totals.cached = store.entries.size();
     totals.bound = storeBound(store);
@@ -2302,6 +2336,7 @@ void ClearCachedPipelines(VkDevice device) {
             ++it;
             continue;
         }
+        it->pipeline->ClearStoreMeta();
         store.index.erase(it->hash);
         it = store.entries.erase(it);
     }
