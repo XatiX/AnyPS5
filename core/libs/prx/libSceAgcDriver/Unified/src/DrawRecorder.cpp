@@ -2473,6 +2473,7 @@ struct ComputePipeline {
 struct DrawPipelineJob {
     std::uint64_t hash = 0;
     Graphics::Context context;
+    VulkanDevice* owner = nullptr;
     std::shared_ptr<const Graphics::State> state;
     Graphics::VertexInputLayout vertexInput;
     VkDescriptorSetLayout main = VK_NULL_HANDLE;
@@ -2488,9 +2489,13 @@ struct DrawPipelineJob {
 struct DrawPipelineBuilds {
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable drain;
     std::deque<std::unique_ptr<DrawPipelineJob>> queue;
     std::unordered_set<std::uint64_t> pending;
     std::unordered_set<std::uint64_t> built;
+    std::uint32_t activeWorkers = 0;
+    std::uint64_t unsavedNanoseconds = 0;
+    bool saving = false;
     bool started = false;
 };
 
@@ -2502,29 +2507,59 @@ DrawPipelineBuilds& drawPipelineBuilds() {
 void runDrawPipelineBuilds() {
     AgcDriver::DriverDetail::NameDriverThread("rc draw builds");
     auto& builds = drawPipelineBuilds();
+    constexpr std::uint64_t DrawSaveThresholdNanoseconds = 500'000'000u;
+    constexpr std::uint64_t ColdDrawBuildFloorNanoseconds = 5'000'000u;
     for (;;) {
         std::unique_ptr<DrawPipelineJob> job;
         {
             std::unique_lock lock(builds.mutex);
-            builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
+            builds.wake.wait(lock, [&] { return !builds.saving && !builds.queue.empty(); });
             job = std::move(builds.queue.front());
             builds.queue.pop_front();
+            builds.activeWorkers++;
         }
+        const auto started = TickClock::now();
         try {
             const Graphics::PipelineSetLayouts layouts{job->main, job->fragment, job->split, job->mainKey, job->fragmentKey, job->heap};
             static_cast<void>(Graphics::CachedPipeline(job->context, *job->state, job->vertexInput, layouts, job->shaders, VK_IMAGE_LAYOUT_GENERAL));
         } catch (const std::exception&) {
         }
+        const auto built = elapsed(started);
+        VulkanDevice* saveOwner = nullptr;
         {
-            std::lock_guard lock(builds.mutex);
+            std::unique_lock lock(builds.mutex);
+            builds.activeWorkers--;
             builds.pending.erase(job->hash);
             builds.built.insert(job->hash);
+            if (built >= ColdDrawBuildFloorNanoseconds) builds.unsavedNanoseconds += built;
+            const bool thresholdMet = builds.unsavedNanoseconds >= DrawSaveThresholdNanoseconds;
+            const bool burstDone = builds.queue.empty() && builds.activeWorkers == 0u && builds.unsavedNanoseconds != 0u;
+            if (!builds.saving && (thresholdMet || burstDone) && job->owner != nullptr) {
+                builds.saving = true;
+                builds.unsavedNanoseconds = 0;
+                saveOwner = job->owner;
+                builds.drain.wait(lock, [&] { return builds.activeWorkers == 0u; });
+            } else if (builds.activeWorkers == 0u) {
+                builds.drain.notify_all();
+            }
         }
         if (Waits::Enabled()) Loop::Wake();
+        if (saveOwner != nullptr) {
+            try {
+                saveOwner->SavePipelineCache();
+            } catch (...) {
+            }
+            {
+                std::lock_guard lock(builds.mutex);
+                builds.saving = false;
+            }
+            builds.wake.notify_all();
+            builds.drain.notify_all();
+        }
     }
 }
 
-bool queueDrawPipelineBuild(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders) {
+bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owner, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders) {
     thread_local std::vector<std::byte> key;
     Graphics::BuildPipelineStoreKey(key, context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL);
     if (key.empty()) return false;
@@ -2547,6 +2582,7 @@ bool queueDrawPipelineBuild(const Graphics::Context& context, const Resolve::Res
     auto job = std::make_unique<DrawPipelineJob>();
     job->hash = hash;
     job->context = context;
+    job->owner = owner;
     job->state = draw.state;
     job->vertexInput = vertexInput;
     job->main = sets.main;
@@ -2565,7 +2601,7 @@ bool queueDrawPipelineBuild(const Graphics::Context& context, const Resolve::Res
     builds.queue.push_back(std::move(job));
     if (!builds.started) {
         builds.started = true;
-        const auto workers = std::clamp(std::thread::hardware_concurrency() / 2u, 4u, 8u);
+        const auto workers = std::clamp(std::thread::hardware_concurrency() / 4u, 2u, 4u);
         for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDrawPipelineBuilds).detach();
     }
     builds.wake.notify_one();
@@ -2799,7 +2835,7 @@ public:
         sets.heap = heap->Layout();
         const auto started = TickClock::now();
         if (deferred) {
-            const bool pending = queueDrawPipelineBuild(context, draw, vertexInput, sets, shaders);
+            const bool pending = queueDrawPipelineBuild(context, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders);
             drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
             if (pending) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
             return pending;
@@ -2992,6 +3028,7 @@ public:
     }
 
     bool DispatchPipelinePending(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
+        if (attachedDevice.load(std::memory_order_acquire) == context.device) attachedOwner.store(&owner, std::memory_order_release);
         std::unique_lock lock(mutex);
         std::string reason;
         if (excludedStages(dispatch, reason) || !dispatchPrecheck(dispatch, reason)) return false;
@@ -3007,6 +3044,7 @@ public:
     }
 
     bool DispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {
+        if (attachedDevice.load(std::memory_order_acquire) == context.device) attachedOwner.store(&owner, std::memory_order_release);
         std::unique_lock lock(mutex);
         const bool excluded = excludedStages(dispatch, reason);
         if (!excluded && dispatchPrecheck(dispatch, reason) && pipelineReady(context, owner, dispatch, lock, reason)) return true;
@@ -3505,6 +3543,15 @@ public:
         while (listReplaying.load(std::memory_order_acquire)) std::this_thread::yield();
         listReplayStops.store(false, std::memory_order_release);
         {
+            auto& builds = drawPipelineBuilds();
+            std::unique_lock buildLock(builds.mutex);
+            builds.queue.clear();
+            builds.pending.clear();
+            builds.built.clear();
+            builds.unsavedNanoseconds = 0;
+            builds.drain.wait(buildLock, [&] { return builds.activeWorkers == 0u && !builds.saving; });
+        }
+        {
             std::unique_lock jobs(pipelineMutex);
             ++framesWaiting;
             jobsReady.notify_all();
@@ -3524,6 +3571,7 @@ public:
         cmdPushConstantsFn = nullptr;
         cmdCopyBufferFn = nullptr;
         attachedDevice.store(VK_NULL_HANDLE, std::memory_order_release);
+        attachedOwner.store(nullptr, std::memory_order_release);
         listReplayStarted.store(false, std::memory_order_release);
         ring.reset();
         workgroupMemory.reset();
@@ -6501,6 +6549,7 @@ public:
     void Prebuild(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
         std::string reason;
         if (attachedDevice.load(std::memory_order_acquire) != context.device || dispatch.stages.size() != 1u || dispatch.stages.front().program.result == nullptr || !dispatchPrecheck(dispatch, reason)) return;
+        attachedOwner.store(&owner, std::memory_order_release);
         const auto key = pipelineKey(dispatch);
         startListReplay(context, owner);
         std::lock_guard pipelineLock(pipelineMutex);
@@ -13328,6 +13377,7 @@ private:
     std::mutex pipelineMutex;
     std::mutex layoutMutex;
     std::atomic<VkDevice> attachedDevice{VK_NULL_HANDLE};
+    std::atomic<VulkanDevice*> attachedOwner{nullptr};
     std::atomic<std::uint64_t> pipelinesQueued{0};
     std::atomic<std::uint64_t> pipelinesPrebuilt{0};
     std::condition_variable jobsReady;
