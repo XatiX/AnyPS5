@@ -2575,7 +2575,7 @@ struct PipelineJob {
     bool listed = false;
 };
 
-constexpr std::uint64_t UnsavedBuildNanoseconds = 5'000'000'000u;
+constexpr std::uint64_t UnsavedBuildNanoseconds = 1'000'000'000u;
 
 bool dispatchPrecheck(const Resolve::ResolvedDraw& dispatch, std::string& reason) {
     if (dispatch.stages.size() != 1u || dispatch.stages.front().program.stage != ShaderRecompiler::ShaderStage::Compute) {

@@ -152,7 +152,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto resultType = rangeResult ? rangeType : u64;
     const auto zero = rangeResult ? state.module.Constant(spv::OpConstantComposite, rangeType, BdaConstant(state, 0u), BdaConstant(state, 0u), BdaConstant(state, 0u)) : BdaConstant(state, 0u);
     const bool fastMirror = state.bdaAbiVersion == BdaAbi::MirrorVersion && state.fastMath;
-    const auto functionControl = (rangeResult || fastMirror) ? spv::FunctionControlInlineMask : spv::FunctionControlDontInlineMask;
+    const auto functionControl = rangeResult ? spv::FunctionControlMaskNone : spv::FunctionControlDontInlineMask;
     state.module.AddFunction(spv::OpFunction, resultType, function, functionControl, state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32));
     const auto address = state.module.AllocateId();
     const auto bytes = state.module.AllocateId();
@@ -170,17 +170,16 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         const auto noWrap = binary(spv::OpUGreaterThan, boolean, end, address);
         const auto inLimit = binary(spv::OpULessThanEqual, boolean, end, limit);
         const auto valid = binary(spv::OpLogicalAnd, boolean, binary(spv::OpLogicalAnd, boolean, validBase, validBytes), binary(spv::OpLogicalAnd, boolean, noWrap, inLimit));
-        const auto result = EmitValueIfElse(state, valid, resultType, [&] {
-            if (rangeResult) {
-                const auto range = state.module.AllocateId();
-                state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
-                return range;
-            }
-            return binary(spv::OpIAdd, u64, base, address);
-        }, [&] {
-            if (recordFaults) RecordBdaFaultReason(state, address, bytes, instruction, constant(static_cast<std::uint32_t>(BdaAbi::FaultReason::Unmapped)));
-            return zero;
-        });
+        std::uint32_t result = 0u;
+        if (rangeResult) {
+            const auto range = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
+            const auto selector = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 3u), selector, valid, valid, valid);
+            result = Select(state, rangeType, selector, range, zero);
+        } else {
+            result = Select(state, u64, valid, binary(spv::OpIAdd, u64, base, address), zero);
+        }
         state.module.AddFunction(spv::OpReturnValue, result);
         state.module.AddFunction(spv::OpFunctionEnd);
         return function;
