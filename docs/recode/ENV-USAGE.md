@@ -104,7 +104,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
 | `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `off` | `1` | Experimental opt-in for overlapping buffer accesses of compute dispatches within the same guest PM4 barrier epoch. |
 | `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges` for partial surviving intervals (`0` restores immediate write-backs). |
-| `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `on` | `0` | Uses `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_READ_ONLY_OPTIMAL` / `TRANSFER_SRC|DST_OPTIMAL` for `DepthRecord` under dynamic rendering (`0` forces `GENERAL`). |
+| `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `off` | `1` | Experimental opt-in for optimal `DepthRecord` image layouts under dynamic rendering (`GENERAL` by default). |
 
 ---
 

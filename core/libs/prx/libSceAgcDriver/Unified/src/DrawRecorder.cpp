@@ -6001,13 +6001,7 @@ private:
                     continue;
                 }
                 const bool stillGpuOnly = writeEntry.gpuOnly && writeEntry.allocGen == currentAllocGen;
-                bool stillOwned = !writeEntry.gpuOnly && writeEntry.serial == serial && pages.GpuOwnedQuiet(span.address, span.bytes);
-                if (!stillGpuOnly && !stillOwned && !writeEntry.gpuOnly && writeEntry.serial != serial && pages.GpuOwnedQuiet(span.address, span.bytes)) {
-                    if (core.BumpWrittenSerial(span.address, span.bytes, serial)) {
-                        writeEntry.serial = serial;
-                        stillOwned = true;
-                    }
-                }
+                const bool stillOwned = !writeEntry.gpuOnly && writeEntry.serial == serial && pages.GpuOwnedQuiet(span.address, span.bytes);
                 if (!stillGpuOnly && !stillOwned) {
                     anyDerived = true;
                     continue;
@@ -13380,37 +13374,9 @@ private:
     void processDecodeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::uint64_t submission, bool splitTimers) {
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
-        const auto writeEpoch = core.WriteFaultEpoch();
-        const auto removals = ResidencyService::Get().Removals();
-        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        const bool canPageCache = !rehashEveryDraw;
-        decodeReadUncachedScratch.clear();
-        if (canPageCache) {
-            for (const auto& range : decodeReads) {
-                if (range.second == 0u) continue;
-                const auto firstPage = range.first >> 12u;
-                const auto endPage = (range.first + range.second + 4095u) >> 12u;
-                if (endPage > firstPage && endPage - firstPage <= 16u) {
-                    bool allClean = true;
-                    for (auto p = firstPage; p < endPage; ++p) {
-                        const auto& entry = decodeReadPageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 53u) & (decodeReadPageCache.size() - 1u)];
-                        if (entry.page != p || entry.writeEpoch != writeEpoch || entry.removals != removals) {
-                            allClean = false;
-                            break;
-                        }
-                    }
-                    if (allClean) continue;
-                }
-                decodeReadUncachedScratch.push_back(range);
-            }
-            if (decodeReadUncachedScratch.empty()) return;
-        }
-        const auto activeReads = canPageCache ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(decodeReadUncachedScratch) : decodeReads;
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        bool hadUnmapped = false;
         if (servesFaultPages()) {
-            if (const auto unmapped = ResidencyService::Get().UnmappedPagesIn(activeReads); !unmapped.empty()) {
-                hadUnmapped = true;
+            if (const auto unmapped = ResidencyService::Get().UnmappedPagesIn(decodeReads); !unmapped.empty()) {
                 RouteMemory::ServeFaultPages(unmapped);
             }
         }
@@ -13419,24 +13385,12 @@ private:
             hMark = TickClock::now();
         }
         static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
-        pages.DirtyRangesIn(activeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        pages.DirtyRangesIn(decodeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
-        const bool hadDirty = !dirtyDecodeReadsScratch.empty();
-        if (hadDirty) {
+        if (!dirtyDecodeReadsScratch.empty()) {
             if (splitTimers) hMark = TickClock::now();
             consumeDirtyReads(dirtyDecodeReadsScratch, submission);
             if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
-        }
-        if (canPageCache && !hadUnmapped && !hadDirty && core.WriteFaultEpoch() == writeEpoch && ResidencyService::Get().Removals() == removals) {
-            for (const auto& range : activeReads) {
-                const auto firstPage = range.first >> 12u;
-                const auto endPage = (range.first + range.second + 4095u) >> 12u;
-                if (endPage <= firstPage || endPage - firstPage > 16u) continue;
-                if (pages.HasWatchedIn(range.first, range.second)) continue;
-                for (auto p = firstPage; p < endPage; ++p) {
-                    decodeReadPageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 53u) & (decodeReadPageCache.size() - 1u)] = {p, writeEpoch, removals};
-                }
-            }
         }
     }
     std::array<StoresThroughAddrEntry, 256> storesThroughAddrCache{};

@@ -231,7 +231,7 @@ DepthRecord::~DepthRecord() {
 bool DepthOptimalLayoutEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_RECODE_DEPTH_OPTIMAL_LAYOUT");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }
@@ -276,6 +276,11 @@ void DepthRecord::EnsureLayout(VkCommandBuffer commands, VkImageLayout target) {
     VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkAccessFlags dstAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     depthLayoutSync(currentLayout, srcStage, srcAccess);
+    if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED && reusedImage) {
+        srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        srcAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        reusedImage = false;
+    }
     depthLayoutSync(target, dstStage, dstAccess);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcAccessMask = srcAccess;
