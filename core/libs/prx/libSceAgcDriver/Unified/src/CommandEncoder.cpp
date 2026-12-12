@@ -1241,7 +1241,10 @@ void Flush() {
 
 VkResult ResetCompletedDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags, PFN_vkResetDescriptorPool fallback) {
     if (enabledMode()) {
-        if (const auto fn = real<PFN_vkResetDescriptorPool>(K_vkResetDescriptorPool); fn != nullptr) return fn(device, pool, flags);
+        if (const auto fn = real<PFN_vkResetDescriptorPool>(K_vkResetDescriptorPool); fn != nullptr) {
+            std::lock_guard lock(poolMutex());
+            return fn(device, pool, flags);
+        }
     }
     return fallback != nullptr ? fallback(device, pool, flags) : VK_ERROR_INITIALIZATION_FAILED;
 }

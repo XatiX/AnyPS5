@@ -2093,15 +2093,9 @@ void runSharedThread() {
                 auto item = queue.TryPop();
                 if (!item) break;
                 const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
-                const bool batchOp = graphicsOp || item->operation.kind == OpKind::LabelStore || item->operation.kind == OpKind::Marker;
-                if (graphicsOp) {
+                const bool keepBatchOp = graphicsOp || (encoderBatch && item->operation.kind == OpKind::Marker);
+                if (keepBatchOp) {
                     if (!token.owns_lock() && !burstLock.owns_lock()) burstLock.lock();
-                    if (!encoderBatch) {
-                        CommandEncoder::BeginBatch();
-                        encoderBatch = true;
-                    }
-                } else if (batchOp) {
-                    if (burstLock.owns_lock()) burstLock.unlock();
                     if (!encoderBatch) {
                         CommandEncoder::BeginBatch();
                         encoderBatch = true;

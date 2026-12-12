@@ -5,7 +5,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
-#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libSceAgcDriver/Unified/shaders/DccClear_spv.h"
@@ -95,7 +94,7 @@ struct MetadataClears::PoolCache {
         {
             std::lock_guard lock(mutex);
             if (alive && freePools.size() < 16u) {
-                if (CommandEncoder::ResetCompletedDescriptorPool(device, handle, 0u, resetPool) == VK_SUCCESS) {
+                if (resetPool(device, handle, 0u) == VK_SUCCESS) {
                     freePools.push_back(handle);
                     return;
                 }
