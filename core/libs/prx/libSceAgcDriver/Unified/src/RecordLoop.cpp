@@ -72,7 +72,7 @@ std::chrono::microseconds recorderLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 2500u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 1000u);
     }();
     return deadline;
 }
@@ -80,9 +80,21 @@ std::chrono::microseconds passLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 5000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 2000u);
     }();
     return deadline;
+}
+std::chrono::microseconds idleSubmitDelay() {
+    static const auto delay = [] {
+        const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
+        return std::chrono::microseconds(parsed != 0u ? parsed : 250u);
+    }();
+    return delay;
+}
+bool syncReadbackAhead() {
+    static const bool enabled = std::getenv("APS5_RECODE_READBACK_AHEAD_SYNC") != nullptr;
+    return enabled;
 }
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
 constexpr std::uint64_t RecorderBatchCap = 2048;
@@ -1028,7 +1040,8 @@ private:
         }
         auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr || recorder->Idle()) return;
-        const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && lastWork.time_since_epoch().count() != 0 && TickClock::now() - lastWork < std::chrono::microseconds(1500);
+        const bool hasLabel = Graphics::Recorder::PendingUrgentSince().has_value() || Graphics::Recorder::PendingLabelSince().has_value();
+        const bool deferIdleSubmit = !hasLabel && lastWork.time_since_epoch().count() != 0 && TickClock::now() - lastWork < idleSubmitDelay();
         if (!deferIdleSubmit) recorder->Submit();
         if (recorder->Reap()) totals().idleReaps.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1475,7 +1488,7 @@ private:
                             std::lock_guard lock(held->mutex);
                             entries = std::move(held->entries);
                         }
-                        if (ReadbackAhead::Enabled()) {
+                        if (syncReadbackAhead() && ReadbackAhead::Enabled()) {
                             std::vector<ReadbackAhead::Fence> fences;
                             fences.reserve(entries.size());
                             for (const auto& entry : entries) fences.push_back(labelFence(entry.address, std::span<const std::byte>(entry.bytes.data(), entry.length), entry.opcode));
@@ -1497,7 +1510,7 @@ private:
             openLabelBatch.reset();
             Record::AfterLandings([address, inlineBytes, len, stored, opcode = storeOpcode] {
                 const auto fence = labelFence(address, std::span<const std::byte>(inlineBytes.data(), len), opcode);
-                ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                 GuestMemory::Write(address, std::span<const std::byte>(inlineBytes.data(), len), 1);
                 dropPendingLabel(address, len);
                 noteLabelLanded(address, std::span<const std::byte>(inlineBytes.data(), len), stored);
@@ -1509,7 +1522,7 @@ private:
         auto held = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
         auto land = [address, held = std::move(held), opcode = storeOpcode] {
             const auto fence = labelFence(address, *held, opcode);
-            ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+            if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
             GuestMemory::Write(address, *held, 1);
             dropPendingLabel(address, held->size());
             ReadbackAhead::Released(fence);
@@ -1654,7 +1667,7 @@ private:
                             const auto done = TickClock::now();
                             Record::AfterLandings([target, interrupt, reached, done] {
                                 const ReadbackAhead::Fence fence{ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0};
-                                ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+                                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                                 const auto delivered = TickClock::now();
                                 totals().interruptToDoneNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(done - reached).count()), std::memory_order_relaxed);
                                 totals().interruptDoneToDeliveredNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delivered - done).count()), std::memory_order_relaxed);
@@ -1981,14 +1994,15 @@ std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool a
     };
     if (anyGuest) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::GuestLabel);
     if (anyParked) {
+        const auto interval = std::min(waitSubmitInterval(), idleSubmitDelay());
         const auto since = std::chrono::duration_cast<std::chrono::microseconds>(now - lastParkedSubmit);
-        pick(since < waitSubmitInterval() ? waitSubmitInterval() - since : ShortestSleep, Waits::Timed::ParkedSubmit);
+        pick(since < interval ? interval - since : ShortestSleep, Waits::Timed::ParkedSubmit);
     }
     for (const auto* runner : held) {
         if (!runner->Parked() && runner->LockMissed()) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::LockBusy);
     }
     if (Graphics::Recorder::PendingUrgentSince().has_value()) pick(urgentLabelDeadline(), Waits::Timed::ParkedSubmit);
-    else if (Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(std::chrono::microseconds(1500), Waits::Timed::ParkedSubmit);
+    else if (Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(idleSubmitDelay(), Waits::Timed::ParkedSubmit);
     if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
         if (const auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
     }
@@ -2028,6 +2042,16 @@ void runSharedThread() {
             for (const auto& runner : shared.runners) held.push_back(runner.get());
         }
         const auto wakeSeen = WakeSerial();
+        if (const auto requested = submitRequest().load(std::memory_order_acquire); requested != 0u) {
+            if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
+                std::lock_guard lock(RecordMutex());
+                if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr) {
+                    if (recorder->Submissions() < requested && !recorder->Idle()) recorder->Submit();
+                    auto expected = requested;
+                    if (recorder->Submissions() >= requested || recorder->Idle()) submitRequest().compare_exchange_strong(expected, 0u, std::memory_order_acq_rel);
+                }
+            }
+        }
         if (Graphics::Recorder::HasCompletedInFlight()) {
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::unique_lock lock(RecordMutex(), std::defer_lock);
@@ -2088,7 +2112,7 @@ void runSharedThread() {
                 if (burst != 0u) {
                     const auto next = queue.FrontSubmission();
                     if (!next || *next != lowest) break;
-                    if (gpuSections().waiting.load(std::memory_order_relaxed) || ((token.owns_lock() || burstLock.owns_lock()) && RecordMutex().Waiters() != 0u)) break;
+                    if (gpuSections().waiting.load(std::memory_order_relaxed) || submitRequest().load(std::memory_order_relaxed) != 0u || ((token.owns_lock() || burstLock.owns_lock()) && RecordMutex().Waiters() != 0u)) break;
                 }
                 auto item = queue.TryPop();
                 if (!item) break;
@@ -2118,11 +2142,11 @@ void runSharedThread() {
             }
             if (stepped != 0u) shared.operations.fetch_add(stepped, std::memory_order_relaxed);
         }
-        if (!anyParked) {
+        if (!anyParked || newlyParked) {
             for (auto* runner : held) {
                 if (runner->Parked()) {
                     anyParked = true;
-                    break;
+                    if (runner->AwaitsOwnWork()) anyAwaitsOwn = true;
                 }
             }
         }
@@ -2136,7 +2160,7 @@ void runSharedThread() {
                     break;
                 }
             }
-            if (!anyRunnable && anyAwaitsOwn) {
+            if (!anyRunnable && (anyAwaitsOwn || Graphics::Recorder::PendingLabelSince().has_value())) {
                 lastParkedSubmit = TickClock::time_point{};
                 newlyParked = false;
             }
@@ -2145,7 +2169,8 @@ void runSharedThread() {
             opsSinceClock = 0;
             now = TickClock::now();
         }
-        if (anyParked && now - lastParkedSubmit >= waitSubmitInterval()) {
+        const auto parkedInterval = ran ? waitSubmitInterval() : std::min(waitSubmitInterval(), idleSubmitDelay());
+        if (anyParked && now - lastParkedSubmit >= parkedInterval) {
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());

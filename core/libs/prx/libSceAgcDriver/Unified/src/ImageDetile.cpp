@@ -543,6 +543,7 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
         reason = "record without a Vulkan image";
         return false;
     }
+    if (vulkan->PendingClear()) vulkan->FlushPendingClear(recorder.Commands());
     if (!vulkan->Initialized() && !surface->gpuNewer) {
         reason = "record never filled";
         return false;
@@ -689,6 +690,7 @@ VkCommandBuffer SurfaceDetiler::depthCommands(Graphics::Recorder& recorder) {
 }
 
 bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::string& reason, VkImageAspectFlags aspectMask) {
+    if (record->PendingClear()) record->FlushPendingClear(recorder.Commands());
     const auto& key = record->Key();
     const VkImageAspectFlags activeMask = record->Initialized() ? (record->Aspects() & aspectMask) : record->Aspects();
     std::vector<DepthPlane> planes;
@@ -745,6 +747,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
 }
 
 bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, std::string& reason, VkImageAspectFlags aspectMask) {
+    if (record->PendingClear()) record->FlushPendingClear(recorder.Commands());
     const auto& key = record->Key();
     const VkImageAspectFlags activeMask = record->Aspects() & aspectMask;
     std::vector<DepthPlane> planes;

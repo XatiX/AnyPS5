@@ -57,7 +57,14 @@ public:
     VkShaderStageFlags HeapStages() const { return heapStages; }
     std::shared_ptr<Framebuffer> AcquireFramebuffer(std::span<const VkImageView> targets, std::span<const std::shared_ptr<void>> owners, VkExtent2D extent, std::uint32_t layers = 1);
     // Begins the render pass on the framebuffer, binds the pipeline and sets its dynamic state.
-    void Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) const;
+    struct BeginOps {
+        std::uint32_t clearColorMask = 0;
+        std::array<VkClearColorValue, 8> clearColors{};
+        bool clearDepth = false;
+        bool clearStencil = false;
+        VkClearDepthStencilValue clearDepthStencil{};
+    };
+    void Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, const BeginOps* beginOps = nullptr) const;
     // The same inside a render pass another pipeline of the same attachments began (compatible by
     // construction: the attachment formats alone decide).
     void Continue(CommandState& recording, const State& state, const State* masked = nullptr) const;

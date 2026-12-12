@@ -8149,10 +8149,29 @@ private:
         totals.zeroedChains++;
     }
 
-    void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
+    static bool loadOpClearEnabled() {
+        static const bool on = [] {
+            const char* value = std::getenv("APS5_RECODE_LOAD_OP_CLEAR");
+            return value == nullptr || *value == '\0' || std::string_view(value) != "0";
+        }();
+        return on;
+    }
+
+    static void flushPendingSurfaceClear(const Context& context, const std::shared_ptr<Images::Surface>& record) {
+        if (record == nullptr || context.recorder == nullptr) return;
+        if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->PendingClear()) {
+            vulkan->FlushPendingClear(context.recorder->Commands());
+        }
+    }
+
+    void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record, bool deferAttachmentClear = false) {
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
         if (vulkan == nullptr || vulkan->Compressed() || record.state == Images::State::Ready) return;
-        clearRecord(context, recorder, *vulkan, VkClearColorValue{});
+        if (deferAttachmentClear && loadOpClearEnabled() && context.graphicsPipelineLibrary && record.key.mips == 1u && vulkan->Slices(0u) == 1u) {
+            vulkan->SetPendingClear(VkClearColorValue{});
+        } else {
+            clearRecord(context, recorder, *vulkan, VkClearColorValue{});
+        }
         table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
         totals.recordsStartedCleared++;
     }
@@ -9166,7 +9185,8 @@ private:
         const auto htile = htileWritten && target.htileAddress != 0u ? Images::ReadHtile(target.htileAddress, record->HtileBytes(), target.htileDepthOnly, stencil, target.clearDepth) : Images::HtileState::Written;
         if (htileWritten) {
             if (htile == Images::HtileState::Cleared) {
-                record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
+                if (loadOpClearEnabled() && context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
+                else record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
                 record->SetHtileSaysCleared(true);
                 Images::Depths().NoteCleared();
                 retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
@@ -9195,7 +9215,8 @@ private:
             return;
         }
         if (htile != Images::HtileState::Written || !seedsDepth()) {
-            record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
+            if (loadOpClearEnabled() && context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
+            else record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
             record->SetHtileSaysCleared(htile == Images::HtileState::Cleared);
             Images::Depths().NoteCleared();
             retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
@@ -9215,7 +9236,8 @@ private:
             std::snprintf(detail, sizeof(detail), "depth record 0x%llx started from its clear value, not memory: %s", static_cast<unsigned long long>(record->Key().address), reason.c_str());
             Downgrades::Note(program, Downgrades::Kind::DepthSeedRefused, 8u, detail);
         }
-        record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
+        if (loadOpClearEnabled() && context.graphicsPipelineLibrary) record->SetPendingClear(target.clearDepth, target.clearStencil);
+        else record->Initialize(recorder.Commands(), target.clearDepth, target.clearStencil);
         Images::Depths().NoteCleared();
         retireSurfacesUnderDepthWrite(context, *record, record->Aspects());
     }
@@ -9284,6 +9306,7 @@ private:
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         auto* table = Resolve::Surfaces();
         if (vulkan == nullptr || table == nullptr) return;
+        if (vulkan->PendingClear()) vulkan->FlushPendingClear(context.recorder->Commands());
         drainSurfaces(context, *context.recorder);
         std::string reason;
         const bool applied = metadataClears->Apply(*context.recorder, record->key.address, *vulkan, reason);
@@ -9871,8 +9894,8 @@ private:
                 reason = "colour target without a record: " + (lastTargetRefusal.empty() ? std::string("not offered to records") : lastTargetRefusal);
                 return false;
             }
-            totals.targetColorNanoseconds += elapsed(phase);
-            const auto depthStarted = TickClock::now();
+            if (splitTimers) totals.targetColorNanoseconds += elapsed(phase);
+            const auto depthStarted = splitTimers ? TickClock::now() : TickClock::time_point{};
             if (state.depth && Images::DepthRecordsOn()) {
                 std::string why;
                 depthRecord = Images::Depths().Find(context, *state.depth, why);
@@ -9890,7 +9913,7 @@ private:
                 reason = Images::DepthRecordsOn() ? "depth target without a record" : "depth records are off";
                 return false;
             }
-            totals.targetDepthNanoseconds += elapsed(depthStarted);
+            if (splitTimers) totals.targetDepthNanoseconds += elapsed(depthStarted);
         }
         if (!tapeDraw && !memoHit && tapePass.IsOpen()) tapePass.Close();
         bool onPass = false;
@@ -10634,7 +10657,16 @@ private:
             markHang(context, *recorder, marked, stages.empty() ? 0u : Downgrades::ProgramHash(stages.back().program.codeAddress), 0u, draw);
         }
         if (auto* table = GpuImages::Installed(); table != nullptr && !recorder->RenderPassOpen()) table->PrepareBatch(*recorder);
-        const auto start = recorder->StartDrawPass(key, forced, fenced, access);
+        bool hasPendingTargetClear = depthRecord != nullptr && depthRecord->PendingClear();
+        if (!hasPendingTargetClear) {
+            for (const auto& rec : targetRecords) {
+                if (auto* v = dynamic_cast<Images::VulkanSurface*>(rec->device.get()); v != nullptr && v->PendingClear()) {
+                    hasPendingTargetClear = true;
+                    break;
+                }
+            }
+        }
+        const auto start = recorder->StartDrawPass(key, forced || hasPendingTargetClear, fenced, access);
         split(7);
         if (recorder->OpenBatchSerial() != serial) totals.batchMoves++;
         const auto commands = start.commands;
@@ -10754,7 +10786,40 @@ private:
                     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_HOST_BIT, (meshIndirect || meshRestartActive) ? (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, (meshIndirect || meshRestartActive) ? (VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
                 }
             }
-            pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState);
+            Graphics::Pipeline::BeginOps beginOps{};
+            bool hasBeginOps = false;
+            if (hasPendingTargetClear) {
+                std::uint32_t attachIdx = 0u;
+                for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size(); ++i) {
+                    const bool partial = state.colors[i].partialWriteMask != 0u;
+                    if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[i]->device.get()); vulkan != nullptr && vulkan->PendingClear()) {
+                        if (!partial && attachIdx < 8u && pipeline->DynamicRendering() && !state.rasterizerDiscard && state.renderExtent.width == vulkan->Resource().width && state.renderExtent.height == vulkan->Resource().height && state.renderLayers == 1u) {
+                            vulkan->TakePendingClear(beginOps.clearColors[attachIdx]);
+                            vulkan->TransitionForAttachmentClear(commands);
+                            beginOps.clearColorMask |= (1u << attachIdx);
+                            hasBeginOps = true;
+                        } else {
+                            vulkan->FlushPendingClear(commands);
+                        }
+                    }
+                    if (!partial) ++attachIdx;
+                }
+                if (depthRecord != nullptr && depthRecord->PendingClear()) {
+                    if (pipeline->DynamicRendering() && !state.rasterizerDiscard && state.renderExtent.width == depthRecord->Key().width && state.renderExtent.height == depthRecord->Key().height && state.renderLayers == 1u) {
+                        float clearDepth = 1.0f;
+                        std::uint8_t clearStencil = 0u;
+                        depthRecord->TakePendingClear(clearDepth, clearStencil);
+                        depthRecord->TransitionForAttachmentClear(commands);
+                        beginOps.clearDepth = (depthRecord->Aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+                        beginOps.clearStencil = (depthRecord->Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+                        beginOps.clearDepthStencil = {clearDepth, clearStencil};
+                        hasBeginOps = true;
+                    } else {
+                        depthRecord->FlushPendingClear(commands);
+                    }
+                }
+            }
+            pipeline->Begin(recording, *framebuffer, state.renderExtent, state, maskedState, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, hasBeginOps ? &beginOps : nullptr);
             lastGraphicsHeapLayout = VK_NULL_HANDLE;
             lastGraphicsHeapSet = VK_NULL_HANDLE;
         }
@@ -11158,7 +11223,7 @@ private:
             if (owned == nullptr && ownedWhy.empty()) {
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy);
                 poisonRecord(context, adopted.get());
-                if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted);
+                if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
                 if (adopted != nullptr && (ownedKey->surface.mips > 1u || zeroesAllNewTargets()) && zeroesNewChains() && context.recorder != nullptr) zeroRecord(context, *context.recorder, *table, *adopted);
                 owned = table->Seed(adopted);
                 absorbLayers(context, *table, owned, absorbed);
@@ -11776,6 +11841,7 @@ private:
                     }
                     memoEntry->sharedStamp = currentShared;
                     if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, held, program);
+                    flushPendingSurfaceClear(context, held);
                     if (!held->retired) {
                         const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                         const auto setOutputs = [&]() {
@@ -11854,6 +11920,7 @@ private:
             }
         }
         applyMetadataClear(context, record, program);
+        flushPendingSurfaceClear(context, record);
         if (created && (request.flags & Heap::RequestFlag::Written) != 0u && metadataClears != nullptr) metadataClears->Forget(surface.address);
         const std::weak_ptr<Images::Surface> asked = record;
         totals.storageSplit[2] += elapsed(missMark);
@@ -12075,6 +12142,7 @@ private:
                 }
             }
             if (depthRecord != nullptr && depthOk) {
+                if (depthRecord->PendingClear() && context.recorder != nullptr) depthRecord->FlushPendingClear(context.recorder->Commands());
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
                 bool boundSlotOk = false;
@@ -12137,6 +12205,7 @@ private:
                 }
                 memoEntry->sharedStamp = currentShared;
                 if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress);
+                flushPendingSurfaceClear(context, record);
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
                 bool boundSlotOk = false;
@@ -12244,6 +12313,7 @@ private:
                         totals.depthLayersSampled++;
                     }
                 }
+                if (depth->PendingClear() && context.recorder != nullptr) depth->FlushPendingClear(context.recorder->Commands());
                 const auto depthView = !stencilPlane && arrayKind && gathersDepthArrays() ? depth->SampledArrayView() : depth->SampledView(stencilPlane);
                 std::uint32_t depthSlot = 0;
                 if (depthView != VK_NULL_HANDLE && Resolve::BindViewSlot(deferred.request, reinterpret_cast<std::uint64_t>(depthView), VK_IMAGE_LAYOUT_GENERAL, depth, depthSlot)) {
@@ -12302,6 +12372,7 @@ private:
         }
         if (Downgrades::Watching()) Downgrades::WatchProgramRead(codeAddress, surface.address, surface.bytes);
         applyMetadataClear(context, record, codeAddress);
+        flushPendingSurfaceClear(context, record);
         auto viewKey = key->view;
         viewKey.baseArray += layer;
         viewKey.lastArray += layer;

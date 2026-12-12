@@ -45,10 +45,27 @@ public:
     void Recycle() override {
         initialized = false;
         recycled = true;
+        pendingClear = false;
     }
     [[nodiscard]] bool TakeRecycled() { return std::exchange(recycled, false); }
     [[nodiscard]] bool Compressed() const { return compressed; }
-    void SetInitialized() { initialized = true; }
+    void SetInitialized() {
+        initialized = true;
+        pendingClear = false;
+    }
+    void SetPendingClear(const VkClearColorValue& value) {
+        pendingClear = true;
+        pendingClearValue = value;
+    }
+    [[nodiscard]] bool PendingClear() const { return pendingClear; }
+    bool TakePendingClear(VkClearColorValue& value) {
+        if (!pendingClear) return false;
+        pendingClear = false;
+        value = pendingClearValue;
+        return true;
+    }
+    void TransitionForAttachmentClear(VkCommandBuffer commands);
+    void FlushPendingClear(VkCommandBuffer commands);
     void EnsureGeneral(VkCommandBuffer commands);
 
 private:
@@ -62,6 +79,8 @@ private:
     PooledMemory pooled;
     bool initialized = false;
     bool recycled = false;
+    bool pendingClear = false;
+    VkClearColorValue pendingClearValue{};
     bool compressed = false;
     bool blockStorage = false;
     bool identity = false;

@@ -1471,7 +1471,7 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
     return framebuffer;
 }
 
-void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout) const {
+void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout, const BeginOps* beginOps) const {
     const auto commands = recording.Commands();
     if (dynamicRendering) {
         const auto views = framebuffer.Views();
@@ -1481,17 +1481,38 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         auto colors = colorStorage.Span();
         for (std::size_t slot = 0; slot < colorSlots.size(); ++slot) {
             if (colorSlots[slot] == ~0u) continue;
-            colors[slot].imageView = views[colorSlots[slot]];
+            const auto targetIndex = colorSlots[slot];
+            colors[slot].imageView = views[targetIndex];
             colors[slot].imageLayout = colorLayout;
-            colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            if (beginOps != nullptr && targetIndex < 8u && (beginOps->clearColorMask & (1u << targetIndex)) != 0u) {
+                colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                colors[slot].clearValue.color = beginOps->clearColors[targetIndex];
+            } else {
+                colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            }
             colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
         VkRenderingAttachmentInfoKHR depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
+        VkRenderingAttachmentInfoKHR stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
         if (depthFormat != VK_FORMAT_UNDEFINED) {
             depth.imageView = views.back();
             depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            if (beginOps != nullptr && beginOps->clearDepth) {
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                depth.clearValue.depthStencil = beginOps->clearDepthStencil;
+            } else {
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            }
             depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            stencil.imageView = views.back();
+            stencil.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            if (beginOps != nullptr && beginOps->clearStencil) {
+                stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                stencil.clearValue.depthStencil = beginOps->clearDepthStencil;
+            } else {
+                stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            }
+            stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
         VkRenderingInfoKHR rendering{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
         rendering.renderArea = {{0, 0}, extent};
@@ -1501,7 +1522,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         rendering.colorAttachmentCount = outputs ? static_cast<std::uint32_t>(colors.size()) : 0u;
         rendering.pColorAttachments = outputs && !colors.empty() ? colors.data() : nullptr;
         if (outputs && depthFormat != VK_FORMAT_UNDEFINED) rendering.pDepthAttachment = &depth;
-        if (outputs && depthFormat != VK_FORMAT_UNDEFINED && HasStencil(depthFormat)) rendering.pStencilAttachment = &depth;
+        if (outputs && depthFormat != VK_FORMAT_UNDEFINED && HasStencil(depthFormat)) rendering.pStencilAttachment = &stencil;
         context.Resolved(&DeviceFunctions::cmdBeginRendering, "vkCmdBeginRenderingKHR")(commands, &rendering);
         if (!secondaryContents) Continue(recording, state, masked);
         return;

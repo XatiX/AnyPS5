@@ -49,6 +49,26 @@ public:
     [[nodiscard]] VkImageView View() const { return view; }
     [[nodiscard]] bool Initialized() const { return initialized; }
     void Initialize(VkCommandBuffer commands, float clearDepth, std::uint8_t clearStencil);
+    void SetPendingClear(float clearDepth, std::uint8_t clearStencil) {
+        pendingPriorUse = initialized || reusedImage;
+        pendingClear = true;
+        pendingClearDepth = clearDepth;
+        pendingClearStencil = clearStencil;
+        initialized = true;
+        reusedImage = false;
+        writtenAspects.store(0u, std::memory_order_release);
+        drawSerial.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    [[nodiscard]] bool PendingClear() const { return pendingClear; }
+    bool TakePendingClear(float& depthOut, std::uint8_t& stencilOut) {
+        if (!pendingClear) return false;
+        pendingClear = false;
+        depthOut = pendingClearDepth;
+        stencilOut = pendingClearStencil;
+        return true;
+    }
+    void TransitionForAttachmentClear(VkCommandBuffer commands);
+    void FlushPendingClear(VkCommandBuffer commands);
     [[nodiscard]] VkImageView SampledView(bool stencil);
     [[nodiscard]] VkImageView SampledArrayView();
     [[nodiscard]] std::uint64_t DrawSerial() const { return drawSerial.load(std::memory_order_acquire); }
@@ -117,6 +137,10 @@ private:
     VkImageAspectFlags aspects = 0;
     bool initialized = false;
     bool reusedImage = false;
+    bool pendingClear = false;
+    bool pendingPriorUse = false;
+    float pendingClearDepth = 1.0f;
+    std::uint8_t pendingClearStencil = 0;
     std::atomic<std::uint64_t> drawSerial{0};
     std::uint32_t swizzle = 0;
     std::uint32_t pipeBankXor = 0;

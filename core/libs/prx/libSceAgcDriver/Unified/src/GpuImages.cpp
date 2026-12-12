@@ -1410,6 +1410,7 @@ bool DeviceTable::ringHasMisses() const {
 
 bool DeviceTable::ringNeedsSwap(std::uint64_t frame) const {
     if (ring == nullptr || ringFrame == ~std::uint64_t{0}) return true;
+    if (frame == ringFrame) return false;
     if (ringHasMisses()) return true;
     return frame >= ringFrame && frame - ringFrame >= 64u;
 }

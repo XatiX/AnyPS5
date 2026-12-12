@@ -387,7 +387,38 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
             if (held != nullptr && held->refusal != nullptr) release(held);
         }
         for (std::size_t index = 0; index < Ways && way == Ways; ++index) {
-            if (entry.plans[index] != nullptr && SameLists(*entry.plans[index], *plan)) way = index;
+            if (entry.plans[index] != nullptr && SameLists(*entry.plans[index], *plan)) {
+                const auto& cur = *entry.plans[index];
+                bool sameVar = cur.patchCount == plan->patchCount && cur.compared == plan->compared && cur.overlaps == plan->overlaps && cur.partialThreads == plan->partialThreads && cur.addresses.size() == plan->addresses.size();
+                for (std::size_t a = 0; sameVar && a < cur.addresses.size(); ++a) {
+                    const auto& x = cur.addresses[a];
+                    const auto& y = plan->addresses[a];
+                    sameVar = x.position == y.position && x.keyMask == y.keyMask && x.learned.source == y.learned.source && ((x.learned.value ^ y.learned.value) & x.keyMask) == 0u;
+                }
+                for (std::size_t s = 0; sameVar && s < cur.stages.size(); ++s) {
+                    sameVar = cur.stages[s].program.vertexKey == plan->stages[s].program.vertexKey && cur.stages[s].slots == plan->stages[s].slots;
+                }
+                if (sameVar) way = index;
+            }
+        }
+        if (way < Ways && entry.plans[way] != nullptr) {
+            const auto& cur = *entry.plans[way];
+            bool liveSame = !cur.stages.empty() && cur.stages[0].program.result != nullptr && cur.layout.split == plan->layout.split && cur.layout.keys == plan->layout.keys && cur.targetUses == plan->targetUses;
+            for (std::size_t s = 0; liveSame && s < cur.stages.size(); ++s) {
+                const auto& x = cur.stages[s];
+                const auto& y = plan->stages[s];
+                liveSame = x.program.result == y.program.result && x.program.variant == y.program.variant && x.tableMap == y.tableMap && x.deferredImages.size() == y.deferredImages.size() && x.learn.owners.size() == y.learn.owners.size() && x.learn.storageWrittenVersion == y.learn.storageWrittenVersion;
+                for (const auto& weak : x.learn.owners) {
+                    if (weak.expired()) {
+                        liveSame = false;
+                        break;
+                    }
+                }
+            }
+            if (liveSame) {
+                cur.used.store(frame, std::memory_order_relaxed);
+                return;
+            }
         }
         for (std::size_t index = 0; index < Ways && way == Ways; ++index) {
             if (entry.plans[index] == nullptr) way = index;

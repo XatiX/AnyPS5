@@ -333,6 +333,7 @@ bool HtileClears::Apply(Graphics::Recorder& recorder, const std::shared_ptr<Dept
             record->SetHtileFramebuffer(pass.renderPass, framebuffer);
         }
         const auto commands = recorder.Commands();
+        if (record->PendingClear()) record->FlushPendingClear(commands);
         context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, resultRing->Handle(), resultOffset, 16, 0u);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         context.BindComputePipeline(commands, scan);
@@ -342,7 +343,7 @@ bool HtileClears::Apply(Graphics::Recorder& recorder, const std::shared_ptr<Dept
         scanPush.count = static_cast<std::uint32_t>(words);
         scanPush.stencil = clear.stencilInTiles ? 1u : 0u;
         context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, scanLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scanPush), &scanPush);
-        const auto total = std::max<std::uint64_t>((words + GroupSize - 1u) / GroupSize, 1u);
+        const auto total = std::max<std::uint64_t>(((words + 3u) / 4u + GroupSize - 1u) / GroupSize, 1u);
         const auto x = static_cast<std::uint32_t>(std::min<std::uint64_t>(total, MaxGroups));
         const auto y = static_cast<std::uint32_t>((total + x - 1u) / x);
         context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, x, y, 1);

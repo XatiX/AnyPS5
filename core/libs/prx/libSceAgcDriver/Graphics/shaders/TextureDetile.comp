@@ -34,7 +34,7 @@ layout(constant_id = 23) const uint SPLIT1 = 0u;
 layout(constant_id = 24) const uint SPLIT2 = 0u;
 layout(constant_id = 25) const uint SPLIT3 = 0u;
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 
 #ifdef LINEAR_IMAGE
 layout(set = 0, binding = 0, std430) buffer Tiled { uint data[]; } tiledBuffer;
@@ -80,11 +80,23 @@ uint equationBit(uint mask, uvec2 p) {
 }
 
 uint equationOffset(uvec2 p) {
-    const uint eq[16] = uint[16](EQ0, EQ1, EQ2, EQ3, EQ4, EQ5, EQ6, EQ7, EQ8, EQ9, EQ10, EQ11, EQ12, EQ13, EQ14, EQ15);
     uint offset = 0u;
-    for (uint bit = 0u; bit < 16u; ++bit) {
-        offset |= equationBit(eq[bit], p) << bit;
-    }
+    if (EQ0 != 0u) offset |= equationBit(EQ0, p) << 0u;
+    if (EQ1 != 0u) offset |= equationBit(EQ1, p) << 1u;
+    if (EQ2 != 0u) offset |= equationBit(EQ2, p) << 2u;
+    if (EQ3 != 0u) offset |= equationBit(EQ3, p) << 3u;
+    if (EQ4 != 0u) offset |= equationBit(EQ4, p) << 4u;
+    if (EQ5 != 0u) offset |= equationBit(EQ5, p) << 5u;
+    if (EQ6 != 0u) offset |= equationBit(EQ6, p) << 6u;
+    if (EQ7 != 0u) offset |= equationBit(EQ7, p) << 7u;
+    if (EQ8 != 0u) offset |= equationBit(EQ8, p) << 8u;
+    if (EQ9 != 0u) offset |= equationBit(EQ9, p) << 9u;
+    if (EQ10 != 0u) offset |= equationBit(EQ10, p) << 10u;
+    if (EQ11 != 0u) offset |= equationBit(EQ11, p) << 11u;
+    if (EQ12 != 0u) offset |= equationBit(EQ12, p) << 12u;
+    if (EQ13 != 0u) offset |= equationBit(EQ13, p) << 13u;
+    if (EQ14 != 0u) offset |= equationBit(EQ14, p) << 14u;
+    if (EQ15 != 0u) offset |= equationBit(EQ15, p) << 15u;
     return offset;
 }
 
@@ -290,9 +302,9 @@ void moveElement(uvec2 p) {
 }
 
 #ifdef WORD_GROUPS
-shared uint groupWords[32];
-shared uint groupLanes[32];
-shared uint groupDestinations[64];
+shared uint groupWords[64];
+shared uint groupLanes[64];
+shared uint groupDestinations[128];
 
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy + uvec2(params.columnBegin, params.rowBegin);

@@ -38,8 +38,8 @@ int slotOf(uint code) {
 }
 
 void main() {
-    uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
     if (push.mode == 0u) {
+        uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
         if (gl_LocalInvocationIndex == 0u) {
             wgFirstKey = keyAt(0u);
             wgMixed = 0u;
@@ -47,24 +47,34 @@ void main() {
             wgOtherCodes = 0u;
         }
         barrier();
-        if (index < push.count) {
-            uint key = keyAt(index);
-            if (push.reserved2 != 0u) {
-                atomicAdd(result.byCode[key], 1u);
-            }
-            if (key != wgFirstKey) {
-                atomicOr(wgMixed, 1u);
-                if (push.reserved2 != 0u) {
-                    atomicMax(result.firstFromEnd, push.count - index);
-                    atomicMax(result.lastDiffering, index);
-                    atomicAdd(result.differing, 1u);
-                    atomicAdd(result.byPhase[index % 8u], 1u);
+        uint baseIdx = index * 4u;
+        if (baseIdx < push.count) {
+            if (push.reserved2 == 0u && push.overExpanded == 0u && (push.base & 3u) == 0u && baseIdx + 4u <= push.count) {
+                uint word = keys.words[(push.base + baseIdx) >> 2u];
+                uint firstWord = wgFirstKey * 0x01010101u;
+                if (word != firstWord) atomicOr(wgMixed, 1u);
+            } else {
+                uint endIdx = min(baseIdx + 4u, push.count);
+                for (uint cur = baseIdx; cur < endIdx; ++cur) {
+                    uint key = keyAt(cur);
+                    if (push.reserved2 != 0u) {
+                        atomicAdd(result.byCode[key], 1u);
+                    }
+                    if (key != wgFirstKey) {
+                        atomicOr(wgMixed, 1u);
+                        if (push.reserved2 != 0u) {
+                            atomicMax(result.firstFromEnd, push.count - cur);
+                            atomicMax(result.lastDiffering, cur);
+                            atomicAdd(result.differing, 1u);
+                            atomicAdd(result.byPhase[cur % 8u], 1u);
+                        }
+                    }
+                    if (push.overExpanded != 0u) {
+                        int s = slotOf(key);
+                        if (s >= 0) atomicOr(wgClearCodes, 1u << uint(s));
+                        else if (key != 0xffu) atomicOr(wgOtherCodes, 1u);
+                    }
                 }
-            }
-            if (push.overExpanded != 0u) {
-                int s = slotOf(key);
-                if (s >= 0) atomicOr(wgClearCodes, 1u << uint(s));
-                else if (key != 0xffu) atomicOr(wgOtherCodes, 1u);
             }
         }
         barrier();
@@ -82,8 +92,9 @@ void main() {
         if (push.overExpanded == 0u || result.otherCodes != 0u || bitCount(result.clearCodes) != 1) return;
         slot = findLSB(result.clearCodes);
     }
-    uint plane = push.width * push.height;
-    if (slot < 0 || index >= plane * push.slices) return;
-    uint texel = index % plane;
-    imageStore(target, ivec3(int(texel % push.width), int(texel / push.width), int(index / plane)), push.patterns[slot]);
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    uint pz = gl_GlobalInvocationID.z;
+    if (slot < 0 || px >= push.width || py >= push.height || pz >= push.slices) return;
+    imageStore(target, ivec3(int(px), int(py), int(pz)), push.patterns[slot]);
 }

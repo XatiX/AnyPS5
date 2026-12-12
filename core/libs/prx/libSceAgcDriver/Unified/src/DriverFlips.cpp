@@ -50,7 +50,8 @@ void Driver::handFlipToRecode(const Submission& submission, std::size_t cursor, 
             const auto localDevice = device.Load();
             queued = localDevice != nullptr && localDevice->AfterRecordedWork([this, flip, frame, handle, fence] {
                 Unified::Record::AfterLandings([this, flip, frame, handle, fence] {
-                    Unified::ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+                    static const bool syncAhead = std::getenv("APS5_RECODE_READBACK_AHEAD_SYNC") != nullptr;
+                    if (syncAhead) Unified::ReadbackAhead::BeforeRelease(std::span(&fence, 1));
                     Unified::Releases::Queue([this, flip, frame, handle, fence] {
                         flip->GpuReady(frame);
                         endFlipReady(handle);

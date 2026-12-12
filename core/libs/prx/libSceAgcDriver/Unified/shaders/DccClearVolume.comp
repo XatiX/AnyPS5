@@ -36,22 +36,35 @@ int slotOf(uint code) {
 }
 
 void main() {
-    uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
     if (push.mode == 0u) {
+        uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
         if (gl_LocalInvocationIndex == 0u) {
             wgFirstKey = keyAt(0u);
             wgMixed = 0u;
         }
         barrier();
-        if (index < push.count && keyAt(index) != wgFirstKey) atomicOr(wgMixed, 1u);
+        uint baseIdx = index * 4u;
+        if (baseIdx < push.count) {
+            if ((push.base & 3u) == 0u && baseIdx + 4u <= push.count) {
+                uint word = keys.words[(push.base + baseIdx) >> 2u];
+                uint firstWord = wgFirstKey * 0x01010101u;
+                if (word != firstWord) atomicOr(wgMixed, 1u);
+            } else {
+                uint endIdx = min(baseIdx + 4u, push.count);
+                for (uint cur = baseIdx; cur < endIdx; ++cur) {
+                    if (keyAt(cur) != wgFirstKey) atomicOr(wgMixed, 1u);
+                }
+            }
+        }
         barrier();
         if (gl_LocalInvocationIndex == 0u && wgMixed != 0u && result.mixed == 0u) atomicOr(result.mixed, 1u);
         return;
     }
     if (result.mixed != 0u) return;
     int slot = slotOf(keyAt(0u));
-    uint plane = push.width * push.height;
-    if (slot < 0 || index >= plane * push.slices) return;
-    uint texel = index % plane;
-    imageStore(target, ivec3(int(texel % push.width), int(texel / push.width), int(index / plane)), push.patterns[slot]);
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    uint pz = gl_GlobalInvocationID.z;
+    if (slot < 0 || px >= push.width || py >= push.height || pz >= push.slices) return;
+    imageStore(target, ivec3(int(px), int(py), int(pz)), push.patterns[slot]);
 }

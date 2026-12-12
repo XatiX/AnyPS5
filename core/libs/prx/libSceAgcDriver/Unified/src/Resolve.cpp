@@ -800,7 +800,7 @@ std::size_t pendingLimit() {
     static const std::size_t limit = [] {
         const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{8};
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{16};
     }();
     return limit;
 }
@@ -808,7 +808,7 @@ std::size_t pendingLimit() {
 std::size_t poolWorkers() {
     static const std::size_t workers = [] {
         const char* value = std::getenv("APS5_RECODE_POOL_WORKERS");
-        const auto parsed = value == nullptr || *value == '\0' ? 2ull : std::strtoull(value, nullptr, 10);
+        const auto parsed = value == nullptr || *value == '\0' ? 4ull : std::strtoull(value, nullptr, 10);
         return static_cast<std::size_t>(std::clamp<unsigned long long>(parsed, 1ull, 16ull));
     }();
     return workers;
@@ -1751,6 +1751,8 @@ private:
                     for (const auto& [code, message] : stage.learn.samplerDowngrades) Downgrades::NoteCurrent(Downgrades::Kind::SamplerMode, code, message);
                 }
             }
+        } else if (miss == Plans::Miss::GpuOwned) {
+            attempt.learn = false;
         }
         if (miss == Plans::Miss::Check && check != Plans::Check::Count) Plans::NoteCheck(check);
         if (attempt.learn) attempt.patch.assign(patch.begin(), patch.end());

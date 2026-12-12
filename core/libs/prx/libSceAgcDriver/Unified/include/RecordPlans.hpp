@@ -18,7 +18,7 @@
 
 namespace AgcDriver::Unified::RecordPlans {
 
-inline constexpr std::uint64_t IdleFrames = 20;
+inline constexpr std::uint64_t IdleFrames = 120;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::size_t PlanCap = 65536;
 inline constexpr std::size_t PrefixCap = 65536;

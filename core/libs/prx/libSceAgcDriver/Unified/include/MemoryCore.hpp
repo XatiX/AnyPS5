@@ -158,7 +158,7 @@ class MemoryCore {
 public:
     static constexpr std::uint64_t ReadAheadPages = 16;
     static constexpr std::uint64_t ReadAroundPages = 256;
-    static constexpr std::size_t HotPages = 32;
+    static constexpr std::size_t HotPages = 256;
     static constexpr std::uint32_t HotLifetime = 4096;
     static constexpr std::uint64_t SmallReadBytes = 256;
     static constexpr int ResolveAttempts = 3;
@@ -291,6 +291,7 @@ private:
         bool write = false;
         bool done = false;
         bool opened = false;
+        std::uint16_t faultOffset = 0;
     };
     struct Hot {
         std::uint64_t page = 0;
@@ -312,7 +313,7 @@ private:
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool resolveOwnedFault(std::uint64_t address, bool write);
-    bool resolvePage(std::uint64_t page, bool write);
+    bool resolvePage(std::uint64_t page, bool write, std::uint16_t faultOffset = 0);
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
@@ -369,6 +370,7 @@ private:
     std::vector<Hot> hot;
     std::atomic<std::size_t> hotCount{0};
     std::unordered_map<std::uint64_t, std::uint32_t> unchangedFaultStreak;
+    std::unordered_map<std::uint64_t, std::uint64_t> watchedUnchangedLines;
     struct WriteBack {
         std::uint32_t slot = 0;
         std::uint32_t life = 0;
