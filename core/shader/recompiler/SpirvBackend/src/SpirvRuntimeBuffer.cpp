@@ -251,7 +251,7 @@ bool programAccess(SpirvEmitterState& state, const IrValue& access) {
 
 void PrepareFields(SpirvValueEmitContext& context, const IrValue& handle) {
     auto& state = context.state;
-    if (!computeStage(state) || state.module.InHelperFunction() || state.nestedRegionDepth != 0u || state.currentBlock == nullptr || handle.ArgumentCount() != 4u) return;
+    if (state.module.InHelperFunction() || state.nestedRegionDepth != 0u || state.currentBlock == nullptr || handle.ArgumentCount() != 4u) return;
     bool direct = false;
     bool word1 = false;
     bool word3 = false;
@@ -1403,12 +1403,29 @@ void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instr
             return;
         }
         const auto values = storeValues(state, storeData(context, instruction), components);
+        const bool spanWrite = memory.gpuDescriptor && memory.dataBits == 32u && components > 1u && !BdaByteReadsForced();
+        std::array<RuntimeAddress, 4> spanAddresses{};
+        if (spanWrite) {
+            for (std::uint32_t component = 0; component < components; ++component) spanAddresses[component] = address(context, instruction, resource, component * 4u, 4u);
+        }
         const auto writeComponents = [&] {
             for (std::uint32_t component = 0; component < components; ++component) {
-                const auto access = address(context, instruction, resource, component * 4u, memory.dataBits / 8u);
+                const auto access = spanWrite ? spanAddresses[component] : address(context, instruction, resource, component * 4u, memory.dataBits / 8u);
                 EmitIfCondition(state, access.inBounds, [&] { writeBuffer(context, instruction, resource.base, access.guest, values[component], memory.dataBits); });
             }
         };
+        if (spanWrite) {
+            auto contiguous = spanAddresses[0].inBounds;
+            for (std::uint32_t component = 1u; component < components; ++component) {
+                const auto next = Binary(state, spv::OpIAdd, TypeScalarU64(state), spanAddresses[0].guest, BdaConstant(state, component * 4u));
+                contiguous = both(state, contiguous, both(state, spanAddresses[component].inBounds, equal(state, spanAddresses[component].guest, next)));
+            }
+            EmitIfCondition(state, contiguous, [&] {
+                EmitKnownBdaDwordWrites(context, instruction, resource.base, spanAddresses[0].guest, components, storeData(context, instruction));
+            });
+            EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), contiguous), writeComponents);
+            return;
+        }
         const auto pair = coherentPair(context, instruction, resource, components);
         if (!pair) {
             writeComponents();

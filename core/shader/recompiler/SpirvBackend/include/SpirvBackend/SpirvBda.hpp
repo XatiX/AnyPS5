@@ -61,6 +61,7 @@ struct KnownBdaTarget {
 };
 std::optional<KnownBdaTarget> KnownBdaTargetOf(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t bytes);
 void EmitKnownBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t value, std::uint32_t bits);
+void EmitKnownBdaDwordWrites(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t dwords, std::uint32_t value);
 std::array<std::uint32_t, 4> EmitBoundedBdaRead(SpirvEmitterState& state, const IrValue& inst, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bits, std::uint32_t dwords, std::uint32_t usedDwords);
 std::uint32_t KnownBdaRangeHolds(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::uint32_t bytes, std::uint32_t& translated);
 std::uint32_t LoadKnownBdaVector(SpirvEmitterState& state, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t translated, std::uint32_t count);

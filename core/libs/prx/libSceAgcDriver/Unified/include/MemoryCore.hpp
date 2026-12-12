@@ -252,7 +252,7 @@ public:
     void LandAhead();
     [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
     [[nodiscard]] std::vector<std::uint64_t> TakeHotPagesForBatch(std::uint64_t batchSerial);
-    [[nodiscard]] bool HasHotPages() const noexcept { return hotCount.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] bool HasHotPages() const noexcept;
     void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
     struct BlockLanding {
         std::vector<std::uint64_t> blocks;
@@ -324,7 +324,7 @@ private:
     void noteHot(std::uint64_t page);
     void noteWriteBack(std::uint64_t page);
     const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
-    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false);
+    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::uint16_t faultOffset = 0);
     void resolverLoop();
 
     std::mutex hashMutex;

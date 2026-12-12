@@ -139,6 +139,7 @@ void Learner::advanceFrame() {
         if (it->second.blocks.empty()) it = learned.erase(it);
         else ++it;
     }
+    updateLearnedBlockCount();
     for (auto it = landed.begin(); it != landed.end();) {
         if (frame - it->second > settings.hitFrames) {
             ++window.census.hits;
@@ -174,11 +175,18 @@ Learner::Entry& Learner::entryFor(std::uint64_t key, const Fence& fence) {
     if (learned.size() >= settings.maxFences && !learned.empty()) {
         const auto oldest = std::ranges::min_element(learned, {}, [](const auto& item) { return item.second.lastUsed; });
         learned.erase(oldest);
+        updateLearnedBlockCount();
     }
     auto& entry = learned[key];
     entry.fence = fence;
     entry.lastUsed = frame;
     return entry;
+}
+
+void Learner::updateLearnedBlockCount() {
+    std::size_t total = 0;
+    for (const auto& [key, entry] : learned) total += entry.blocks.size();
+    learnedBlockCount.store(total, std::memory_order_release);
 }
 
 void Learner::NoteFault(std::uint64_t address, bool write, std::uint64_t parkNanoseconds, std::string_view thread) {
@@ -213,6 +221,7 @@ void Learner::NoteFault(std::uint64_t address, bool write, std::uint64_t parkNan
         return;
     }
     entry.blocks.push_back(BlockAge{block, frame, 0});
+    updateLearnedBlockCount();
 }
 
 std::vector<std::uint64_t> Learner::planLocked(std::span<const Fence> fences, std::uint64_t& budgetBytes) {
@@ -319,6 +328,39 @@ bool Learner::Learned(const Fence& fence, std::uint64_t address) const {
     return found != learned.end() && std::ranges::find(found->second.blocks, BlockOf(address), &BlockAge::block) != found->second.blocks.end();
 }
 
+void Learner::CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks) const {
+    out.clear();
+    if (maxBlocks == 0u || !HasLearnedBlocks()) return;
+    std::lock_guard lock(mutex);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> candidates;
+    for (const auto& [key, entry] : learned) {
+        for (const auto& age : entry.blocks) {
+            if (frame - age.lastFault > settings.probeFrames) continue;
+            candidates.emplace_back(lastSeen(age), age.block);
+        }
+    }
+    if (candidates.empty()) return;
+    std::ranges::sort(candidates, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    out.reserve(std::min(candidates.size(), maxBlocks));
+    for (const auto& [seen, block] : candidates) {
+        if (std::ranges::find(out, block) != out.end()) continue;
+        out.push_back(block);
+        if (out.size() >= maxBlocks) break;
+    }
+}
+
+void Learner::NoteInlineLanded(std::span<const std::uint64_t> blocks) {
+    if (blocks.empty() || !HasLearnedBlocks()) return;
+    std::lock_guard lock(mutex);
+    for (const auto block : blocks) {
+        for (auto& [key, entry] : learned) {
+            for (auto& age : entry.blocks) {
+                if (age.block == block) age.lastLanded = frame;
+            }
+        }
+    }
+}
+
 std::uint64_t Learner::Frame() const {
     std::lock_guard lock(mutex);
     return frame;
@@ -413,6 +455,18 @@ void LandBeforeRelease(std::span<const Fence> fences) {
 void BeforeRelease(std::span<const Fence> fences) {
     if (!Enabled() || fences.empty() || !Record::OnHostCopyThread()) return;
     LandBeforeRelease(fences);
+}
+
+bool HasLearnedBlocks() {
+    return Shared().HasLearnedBlocks();
+}
+
+void CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks) {
+    Shared().CopyLearnedBlocks(out, maxBlocks);
+}
+
+void NoteInlineLanded(std::span<const std::uint64_t> blocks) {
+    Shared().NoteInlineLanded(blocks);
 }
 
 }

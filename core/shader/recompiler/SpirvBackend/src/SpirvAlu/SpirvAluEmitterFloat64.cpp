@@ -1477,6 +1477,7 @@ void DefineIntegerFloat64Functions(SpirvEmitterState& state) {
 }
 
 void DefineDot2F32F16Function(SpirvEmitterState& state) {
+    if (state.fastMath) return;
     bool used = false;
     for (const IrBlock* block : state.program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) used = used || inst->Opcode() == IrOpcode::FPDot2F32F16;
@@ -1497,6 +1498,28 @@ void DefineDot2F32F16Function(SpirvEmitterState& state) {
 }
 
 std::uint32_t EmitFPDot2F32F16(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2) {
+    if (state.fastMath) {
+        const auto f32 = TypeF32(state);
+        const auto f32x2 = TypeF32Vector(state, 2u);
+        const auto a = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32x2, a, GlslStd450(state), GLSLstd450UnpackHalf2x16, arg0});
+        const auto b = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32x2, b, GlslStd450(state), GLSLstd450UnpackHalf2x16, arg1});
+        const auto a0 = state.module.AllocateId();
+        const auto a1 = state.module.AllocateId();
+        const auto b0 = state.module.AllocateId();
+        const auto b1 = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, f32, a0, a, 0u);
+        state.module.AddFunction(spv::OpCompositeExtract, f32, a1, a, 1u);
+        state.module.AddFunction(spv::OpCompositeExtract, f32, b0, b, 0u);
+        state.module.AddFunction(spv::OpCompositeExtract, f32, b1, b, 1u);
+        const auto acc = Unary(state, spv::OpBitcast, f32, arg2);
+        const auto p0 = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32, p0, GlslStd450(state), GLSLstd450Fma, a0, b0, acc});
+        const auto sum = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32, sum, GlslStd450(state), GLSLstd450Fma, a1, b1, p0});
+        return Unary(state, spv::OpBitcast, TypeU32(state), sum);
+    }
     if (state.dot2F32F16Function == 0u) FailEmit("v_dot2_f32_f16 function was not defined before function emission");
     std::uint32_t fast = 0;
     const auto fastResult = Dot2F32F16Fast(state, arg0, arg1, arg2, fast);
@@ -1648,10 +1671,30 @@ std::uint32_t CallInterpolate(SpirvEmitterState& state, std::uint32_t delta, std
 }
 
 std::uint32_t EmitFPInterpolateF32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, const IrValue* mode) {
+    if (state.fastMath) {
+        const auto fused = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, TypeF32(state), fused, GlslStd450(state), GLSLstd450Fma, arg0, arg1, arg2});
+        return fused;
+    }
     return CallInterpolate(state, arg0, arg1, arg2, false, mode->ImmediateU32());
 }
 
 std::uint32_t EmitFPInterpolateF16(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, const IrValue* mode) {
+    if (state.fastMath) {
+        const auto f32 = TypeF32(state);
+        const auto f32x2 = TypeF32Vector(state, 2u);
+        const auto fused = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32, fused, GlslStd450(state), GLSLstd450Fma, arg0, arg1, arg2});
+        const auto pair = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, f32x2, pair, fused, ConstantF32(state, 0u));
+        const auto packed = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, TypeU32(state), packed, GlslStd450(state), GLSLstd450PackHalf2x16, pair});
+        const auto unpacked = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32x2, unpacked, GlslStd450(state), GLSLstd450UnpackHalf2x16, packed});
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, f32, result, unpacked, 0u);
+        return result;
+    }
     return CallInterpolate(state, arg0, arg1, arg2, true, mode->ImmediateU32());
 }
 

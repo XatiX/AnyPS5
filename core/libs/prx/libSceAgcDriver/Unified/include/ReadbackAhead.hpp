@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_READBACKAHEAD_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_READBACKAHEAD_HPP
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -91,6 +92,9 @@ public:
     [[nodiscard]] Census TakeCensus();
     [[nodiscard]] std::size_t LearnedBlocks(const Fence& fence) const;
     [[nodiscard]] bool Learned(const Fence& fence, std::uint64_t address) const;
+    [[nodiscard]] bool HasLearnedBlocks() const noexcept { return learnedBlockCount.load(std::memory_order_acquire) != 0u; }
+    void CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks = 64u) const;
+    void NoteInlineLanded(std::span<const std::uint64_t> blocks);
     [[nodiscard]] std::uint64_t Frame() const;
     [[nodiscard]] std::uint64_t FrameBytes() const;
     [[nodiscard]] bool Due(std::chrono::steady_clock::time_point now);
@@ -119,11 +123,13 @@ private:
     void tally(std::unordered_map<std::string, Tally>& tallies, const std::string& name, std::uint64_t nanoseconds) const;
     void tally(std::unordered_map<std::uint64_t, Tally>& tallies, std::uint64_t key, const std::string& name, std::uint64_t nanoseconds) const;
     Entry& entryFor(std::uint64_t key, const Fence& fence);
+    void updateLearnedBlockCount();
     [[nodiscard]] std::uint64_t lastSeen(const BlockAge& age) const;
 
     Settings settings;
     mutable std::mutex mutex;
     std::unordered_map<std::uint64_t, Entry> learned;
+    std::atomic<std::size_t> learnedBlockCount{0};
     std::unordered_map<std::uint64_t, std::uint64_t> landed;
     Fence last;
     std::uint64_t lastKey = 0;
@@ -145,6 +151,9 @@ void NoteFault(std::uint64_t address, bool write, std::uint64_t parkNanoseconds)
 void Released(const Fence& fence);
 void BeforeRelease(std::span<const Fence> fences);
 void LandBeforeRelease(std::span<const Fence> fences);
+[[nodiscard]] bool HasLearnedBlocks();
+void CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks = 64u);
+void NoteInlineLanded(std::span<const std::uint64_t> blocks);
 
 }
 

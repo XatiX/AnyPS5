@@ -753,14 +753,45 @@ const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t comple
     return writeBackBytes + static_cast<std::size_t>(back.slot) * PageBytes;
 }
 
-bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write) {
+bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write, bool fromFault, std::uint16_t faultOffset) {
     if (written.Pending(page, PageBytes) > completed) return false;
     const auto* staged = stagedPage(page, completed);
     if (staged == nullptr) return false;
     auto* view = current.View(page, PageBytes);
     if (view == nullptr) return false;
     Downgrades::WatchTouch("a GPU-owned page landing from its write-back", page, PageBytes);
-    std::memcpy(view, staged, PageBytes);
+    static const bool unchangedOpenOn = std::getenv("APS5_RECODE_NO_UNCHANGED_OPEN") == nullptr;
+    const bool unchanged = std::memcmp(view, staged, PageBytes) == 0;
+    if (!unchanged) {
+        const bool lineUnchanged = fromFault && !write && unchangedOpenOn && subpageUnchangedOpen() && std::memcmp(view + (faultOffset & ~std::uint16_t{63}), staged + (faultOffset & ~std::uint16_t{63}), 64u) == 0;
+        std::memcpy(view, staged, PageBytes);
+        if (lineUnchanged) {
+            unchangedFaults.fetch_add(1, std::memory_order_relaxed);
+            auto& streak = unchangedFaultStreak[page];
+            ++streak;
+            if (streak >= 2u) {
+                pages.MarkUnchangedOpen(page);
+                watchedUnchangedLines[page] |= (std::uint64_t{1} << (faultOffset >> 6u));
+                unchangedFaultStreak.erase(page);
+                unchangedOpenPromotions.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            unchangedFaultStreak.erase(page);
+            if (fromFault) watchedUnchangedLines.erase(page);
+        }
+    } else if (fromFault) {
+        unchangedFaults.fetch_add(1, std::memory_order_relaxed);
+        if (!write && unchangedOpenOn) {
+            auto& streak = unchangedFaultStreak[page];
+            ++streak;
+            if (streak >= 2u) {
+                pages.MarkUnchangedOpen(page);
+                if (subpageUnchangedOpen()) watchedUnchangedLines[page] |= (std::uint64_t{1} << (faultOffset >> 6u));
+                unchangedFaultStreak.erase(page);
+                unchangedOpenPromotions.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     written.Take(page, PageBytes, completed);
     const auto protectStarted = timesHolds() ? holdNow() : 0;
     auto changes = pages.Reclaim(page, PageBytes, write);
@@ -791,7 +822,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::uint16_t fault
         {
             MemoryCoreHold lock(mutex);
             if (pages.StateOf(page) != PageState::GpuOwned) return true;
-            if (landStaged(page, current->Completed(), *current, write)) return true;
+            if (landStaged(page, current->Completed(), *current, write, true, faultOffset)) return true;
             noteWriteBack(page);
             const auto limit = ownedReadAround();
             count = 1;
@@ -814,7 +845,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::uint16_t fault
             {
                 MemoryCoreHold lock(mutex);
                 if (pages.StateOf(page) != PageState::GpuOwned) return true;
-                if (landStaged(page, current->Completed(), *current, write)) return true;
+                if (landStaged(page, current->Completed(), *current, write, true, faultOffset)) return true;
             }
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
@@ -1118,20 +1149,40 @@ std::vector<std::uint64_t> MemoryCore::TakeLandAheadPages() {
     return due;
 }
 
+bool MemoryCore::HasHotPages() const noexcept {
+    return hotCount.load(std::memory_order_acquire) != 0u || (ReadbackAhead::Enabled() && ReadbackAhead::HasLearnedBlocks());
+}
+
 std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchSerial) {
     auto* current = host.load(std::memory_order_acquire);
-    if (current == nullptr || hotCount.load(std::memory_order_acquire) == 0u || written.Empty()) return {};
+    if (current == nullptr || !HasHotPages() || written.Empty()) return {};
     const auto limit = std::max(current->Completed(), batchSerial);
+    std::vector<std::uint64_t> aheadBlocks;
+    if (ReadbackAhead::Enabled() && ReadbackAhead::HasLearnedBlocks()) ReadbackAhead::CopyLearnedBlocks(aheadBlocks);
     std::vector<std::uint64_t> due;
+    std::vector<std::uint64_t> landedBlocks;
+    constexpr std::size_t MaxBatchHotPages = 512u;
     {
         MemoryCoreHold lock(mutex);
         std::erase_if(hot, [](const Hot& entry) { return entry.life == 0; });
         hotCount.store(hot.size(), std::memory_order_release);
         for (auto& entry : hot) {
             --entry.life;
-            if (pages.StateOf(entry.page) == PageState::GpuOwned && written.Any(entry.page, PageBytes) && written.Pending(entry.page, PageBytes) <= limit) due.push_back(entry.page);
+            if (due.size() < MaxBatchHotPages && pages.StateOf(entry.page) == PageState::GpuOwned && written.Any(entry.page, PageBytes) && written.Pending(entry.page, PageBytes) <= limit) due.push_back(entry.page);
+        }
+        for (const auto block : aheadBlocks) {
+            if (due.size() >= MaxBatchHotPages) break;
+            bool took = false;
+            const auto first = pageOf(block);
+            for (auto page = first; page < first + ReadbackAhead::BlockBytes && due.size() < MaxBatchHotPages; page += PageBytes) {
+                if (pages.StateOf(page) != PageState::GpuOwned || !written.Any(page, PageBytes) || written.Pending(page, PageBytes) > limit) continue;
+                due.push_back(page);
+                took = true;
+            }
+            if (took) landedBlocks.push_back(block);
         }
     }
+    if (!landedBlocks.empty()) ReadbackAhead::NoteInlineLanded(landedBlocks);
     std::sort(due.begin(), due.end());
     due.erase(std::unique(due.begin(), due.end()), due.end());
     return due;

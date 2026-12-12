@@ -95,11 +95,12 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_NO_UNCHANGED_OPEN` | `off` (feature `on`) | presence | Disables keeping repeatedly unchanged GPU-owned fault pages open (`unchangedOpen`) for diff landing instead of `PAGE_NOACCESS`. |
 | `APS5_RECODE_SUBPAGE_UNCHANGED_OPEN` | `on` | `0` | Tracks 64-byte faulted cachelines for `unchangedOpen` promotion/revocation (`0` reverts to whole-4 KiB-page checks). |
 | `APS5_RECODE_LOAD_OP_CLEAR` | `on` | `0` | Fuses dynamic rendering color (`startCleared`) and depth/stencil clears into `VK_ATTACHMENT_LOAD_OP_CLEAR` (`0` uses standalone clear commands). |
-| `APS5_RECODE_READBACK_AHEAD_SYNC` | `off` | presence | Restores synchronous `settleQueue` `ReadbackAhead::BeforeRelease` before label/flip releases (off by default; hot pages land inline at batch end). |
+| `APS5_RECODE_READBACK_AHEAD_SYNC` | `off` | presence | Restores synchronous `settleQueue` `ReadbackAhead::BeforeRelease` before label/flip releases (off by default; learned `ReadbackAhead` blocks and hot pages land inline at batch end via `RecordInlineReadBack`). |
 | `APS5_RECODE_HEAP_PIPELINE_LIBRARY` | `on` | `0` | Enables `VK_EXT_graphics_pipeline_library` independent-sets linking for heap draw pipelines (with matching gap layouts for sets 2 and 3). |
 | `APS5_RECODE_FUSED_FMA` | `on` (recode) | `0` | Uses native fused `GLSLstd450Fma` on NVIDIA/AMD proprietary drivers for `v_fma_mix` (`FPInterpolate`) fast path instead of split two-sum emulation. |
-| `APS5_SHADER_EXACT_FP` | `off` (fast math `on`) | `1` | Disables `fastMath` SPIR-V codegen (`NoContraction` omission, `NMin`/`NMax`, native `Exp2`/`Log2`/`Sin`/`Cos`, HW FTZ, native f16 pack/unpack, inline Mirror `bda_lookup`). |
+| `APS5_SHADER_EXACT_FP` | `off` (fast math `on`) | `1` | Disables `fastMath` SPIR-V codegen (`NoContraction` omission, `NMin`/`NMax`, native `Exp2`/`Log2`/`Sin`/`Cos`, HW FTZ, native f16 pack/unpack, direct FMA `FPInterpolate`/`FPDot2F32F16`). |
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
+| `APS5_FORCE_ATOMIC_BARRIER` | `off` (elision `on`) | presence | Restores device-scope `OpMemoryBarrier` after non-returning (`!HasUses()`) atomics; by default only returning atomics emit it. |
 
 ---
 
@@ -109,9 +110,9 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 |---|---|---|
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
 | `APS5_RECODE_URGENT_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending urgent EOP interrupt completion (`0`/unset keeps `250`). |
-| `APS5_RECODE_LABEL_DEADLINE_US` | `1000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `1000`). |
-| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `2000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `2000`). |
-| `APS5_RECODE_IDLE_SUBMIT_US` | `250` | Microseconds `settleIdle()` / parked-idle waits defer submitting an open batch when no label is pending (`0`/unset keeps `250`). |
+| `APS5_RECODE_LABEL_DEADLINE_US` | `2000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `2000`). |
+| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `4000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `4000`). |
+| `APS5_RECODE_IDLE_SUBMIT_US` | `750` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `750`). |
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
 | `APS5_RECODE_PENDING_LIMIT` | `16` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |

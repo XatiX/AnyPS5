@@ -2070,7 +2070,7 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
             } else {
                 state.module.AddFunction(ImageAtomicOpcode(opcode), scalar, old, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), value);
             }
-            EmitDeviceAtomicMemoryBarrier(state);
+            EmitDeviceAtomicMemoryBarrierIfUsed(state, access.inst.HasUses());
             return Unary(state, spv::OpBitcast, TypeU64(state), old);
         }));
         return;
@@ -2103,7 +2103,7 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         } else {
             state.module.AddFunction(ImageAtomicOpcode(opcode), TypeU32(state), old, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), value);
         }
-        EmitDeviceAtomicMemoryBarrier(state);
+        EmitDeviceAtomicMemoryBarrierIfUsed(state, access.inst.HasUses());
         return old;
     }));
 }
@@ -3653,7 +3653,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         const auto step = load(stepVariable, u32);
         const auto done = load(doneVariable, boolean);
         const auto searching = both(negate(done), binary(spv::OpULessThan, boolean, step, constant(Table::ProbeSteps)));
-        state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlMaskNone);
+        state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlDontUnrollMask);
         state.module.AddFunction(spv::OpBranchConditional, searching, body, merge);
         EmitLabel(state, body);
         const auto index = binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, home, step), mask);
@@ -3689,17 +3689,19 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         state.module.AddFunction(spv::OpStore, stepVariable, binary(spv::OpIAdd, u32, step, constant(1u)));
         state.module.AddFunction(spv::OpBranch, loopHeader);
         EmitLabel(state, merge);
-        const auto usedLow = BindlessHeaderWord(state, Table::HeaderUsedLow);
-        const auto usedHigh = BindlessHeaderWord(state, Table::HeaderUsedHigh);
         const auto hitFound = binary(spv::OpINotEqual, boolean, BindlessExtract(state, load(foundVariable, uvec4), 3u), constant(0u));
-        const auto usedPublished = binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseOr, u32, usedLow, usedHigh), constant(0u));
-        EmitIfCondition(state, both(hitFound, usedPublished), [&] {
-            const auto used = BindlessPair(state, usedLow, usedHigh);
-            const auto hitBucket = load(hitBucketVariable, u32);
-            const auto stamp = BindlessHeaderWord(state, Table::HeaderFrameStamp);
-            const auto stamped = BindlessPhysicalLoad(state, used, hitBucket);
-            EmitIfCondition(state, binary(spv::OpINotEqual, boolean, stamped, stamp), [&] {
-                state.module.AddFunction(spv::OpStore, BindlessPhysicalPointer(state, used, hitBucket), stamp, spv::MemoryAccessAlignedMask, 4u);
+        EmitIfCondition(state, hitFound, [&] {
+            const auto usedLow = BindlessHeaderWord(state, Table::HeaderUsedLow);
+            const auto usedHigh = BindlessHeaderWord(state, Table::HeaderUsedHigh);
+            const auto usedPublished = binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseOr, u32, usedLow, usedHigh), constant(0u));
+            EmitIfCondition(state, usedPublished, [&] {
+                const auto used = BindlessPair(state, usedLow, usedHigh);
+                const auto hitBucket = load(hitBucketVariable, u32);
+                const auto stamp = BindlessHeaderWord(state, Table::HeaderFrameStamp);
+                const auto stamped = BindlessPhysicalLoad(state, used, hitBucket);
+                EmitIfCondition(state, binary(spv::OpINotEqual, boolean, stamped, stamp), [&] {
+                    state.module.AddFunction(spv::OpStore, BindlessPhysicalPointer(state, used, hitBucket), stamp, spv::MemoryAccessAlignedMask, 4u);
+                });
             });
         });
     });
@@ -3733,7 +3735,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             const auto seenStep = load(stepVariable, u32);
             const auto settled = load(settledVariable, boolean);
             const auto probing = both(negate(settled), binary(spv::OpULessThan, boolean, seenStep, constant(Table::SeenProbeSteps)));
-            state.module.AddFunction(spv::OpLoopMerge, seenMerge, seenContinue, spv::LoopControlMaskNone);
+            state.module.AddFunction(spv::OpLoopMerge, seenMerge, seenContinue, spv::LoopControlDontUnrollMask);
             state.module.AddFunction(spv::OpBranchConditional, probing, seenBody, seenMerge);
             EmitLabel(state, seenBody);
             const auto slotIndex = binary(spv::OpBitwiseAnd, u32, binary(spv::OpIAdd, u32, seenHash, seenStep), seenMask);
