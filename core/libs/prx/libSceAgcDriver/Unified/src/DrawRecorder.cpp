@@ -3782,7 +3782,7 @@ private:
         auto& entry = notedWriteCache[static_cast<std::size_t>(((noteAddress * 11400714819323198485ull) ^ (noteBytes * 14029467366897019727ull)) >> 51u) & (notedWriteCache.size() - 1u)];
         if (!notesEvery && entry.address == noteAddress && entry.bytes == noteBytes) {
             const bool stillGpuOnly = entry.gpuOnly && entry.allocGen == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && MemoryCore::Get().Pages().GpuOwnedOrUnchangedOpenQuiet(noteAddress, noteBytes);
+            const bool stillOwned = !entry.gpuOnly && entry.serial == serial && MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes);
             if (stillGpuOnly || stillOwned) {
                 totals.knownWriteNotesSkipped++;
                 totals.mirrorWriteBytes += noteBytes;
@@ -3794,7 +3794,7 @@ private:
         if (!notesEvery) {
             if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
                 entry = {noteAddress, noteBytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
-            } else if (mark.upload.empty() && MemoryCore::Get().Pages().GpuOwnedOrUnchangedOpenQuiet(noteAddress, noteBytes)) {
+            } else if (MemoryCore::Get().Pages().GpuOwnedQuiet(noteAddress, noteBytes)) {
                 entry = {noteAddress, noteBytes, serial, 0u, false};
             }
         }
