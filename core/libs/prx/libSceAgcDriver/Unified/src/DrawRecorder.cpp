@@ -4285,6 +4285,16 @@ private:
                 return true;
             };
             if ((!preferOwned || cpuDirty || pendingRead) && copyReadOnly()) continue;
+            if (bytes > KnownCopyLimitBytes) {
+                const auto& mappedEntry = mappedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (mappedKnownCache.size() - 1u)];
+                if (mappedEntry.mapped != 0u && mappedEntry.gpuWritten && mappedEntry.address == address && mappedEntry.bytes == bytes && mappedEntry.removals == currentRemovals) {
+                    totals.knownMapped++;
+                    noteKnownPath("mapped", address, bytes);
+                    tallyKnownPath(stage, "mapped");
+                    write(mappedEntry.mapped, bytes, RecordPlans::KnownPath::Mapped);
+                    continue;
+                }
+            }
             const bool large = bytes >= LargeKnownBytes;
             const auto removals = currentRemovals;
             if (large) {
@@ -4377,7 +4387,7 @@ private:
                             if (mapped != 0u) totals.knownPaged++;
                         }
                     }
-                    if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped};
+                    if (mapped != 0u) mappedEntry = {address, bytes, currentRemovals, mapped, gpuWritten};
                 }
             }
             if (serveTimers) totals.serveSub[3] += elapsed(mappedMark);
@@ -12099,6 +12109,7 @@ private:
         std::uint64_t bytes = 0;
         std::uint64_t removals = 0;
         std::uint64_t mapped = 0;
+        bool gpuWritten = false;
     };
     struct OwnedKnownEntry {
         std::uint64_t address = 0;

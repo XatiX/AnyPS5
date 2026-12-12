@@ -60,10 +60,9 @@ std::chrono::microseconds waitSubmitInterval() {
     return interval;
 }
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
-constexpr auto RecorderLabelDeadline = std::chrono::microseconds(3000);
-constexpr auto RecorderLabelMaxDeadline = std::chrono::microseconds(5000);
+constexpr auto RecorderLabelDeadline = std::chrono::microseconds(1000);
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
-constexpr std::uint64_t RecorderBatchCap = 2048;
+constexpr std::uint64_t RecorderBatchCap = 1024;
 
 struct Totals {
     std::atomic<std::uint64_t> draws{0};
@@ -940,9 +939,7 @@ private:
         if (!KeepsRecorder()) return;
         const auto now = TickClock::now();
         const auto pending = Graphics::Recorder::PendingLabelSince();
-        const auto labelAge = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
-        const bool labelDue = pending.has_value() && labelAge >= RecorderLabelDeadline;
-        const bool labelHardDue = pending.has_value() && labelAge >= RecorderLabelMaxDeadline;
+        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= RecorderLabelDeadline;
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
         const bool reapDue = (Graphics::Recorder::PendingCompletionLabels() != 0 || Graphics::Recorder::PendingWriteBackCompletions() != 0) && now - lastReap >= RecorderReapInterval;
         if (!labelDue && !capped && !reapDue) return;
@@ -953,7 +950,7 @@ private:
         else if (!lock.try_lock()) return;
         auto* recorder = device->graphicsContext().recorder;
         if (recorder == nullptr) return;
-        if ((labelDue && Graphics::Recorder::PendingLabelSince().has_value() && (!recorder->RenderPassOpen() || labelHardDue)) || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
+        if ((labelDue && Graphics::Recorder::PendingLabelSince().has_value()) || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
             recorder->Submit();
             lastSubmit = now;
             totals().keptSubmits.fetch_add(1, std::memory_order_relaxed);
