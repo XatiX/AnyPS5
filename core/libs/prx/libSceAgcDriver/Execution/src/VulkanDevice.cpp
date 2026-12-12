@@ -715,6 +715,8 @@ struct VulkanDevice::State {
     bool fusedExactArithmetic = false;
     bool fusedFma = false;
     bool vectorLoads = false;
+    bool fastMath = false;
+    bool skipBdaWriteTracking = false;
     bool fragmentBarycentricBuiltins = false;
     bool hostInterpolationFirst = false;
     bool geometryShader = false;
@@ -1869,9 +1871,16 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->depthUploadImage = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && std::getenv("APS5_NO_DEPTH_UPLOAD_IMAGE") == nullptr;
         state->individuallyFreeDescriptorSets = driver.driverID == VK_DRIVER_ID_MESA_LLVMPIPE;
         state->fusedExactArithmetic = driver.driverID == VK_DRIVER_ID_MOLTENVK;
-        state->fusedFma = (driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY) && std::getenv("APS5_RECODE_FUSED_FMA") != nullptr;
+        const bool exactF32 = ShaderRecompiler::ExactF32Arithmetic();
+        const char* fusedFma = std::getenv("APS5_RECODE_FUSED_FMA");
+        const bool fusedFmaOn = exactF32 ? (fusedFma != nullptr && *fusedFma != '\0' && std::strcmp(fusedFma, "0") != 0) : (fusedFma == nullptr || *fusedFma == '\0' || std::strcmp(fusedFma, "0") != 0);
+        state->fusedFma = (driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY) && fusedFmaOn;
         const char* vectorLoads = std::getenv("APS5_RECODE_VECTOR_LOADS");
         state->vectorLoads = vectorLoads == nullptr || *vectorLoads == '\0' || std::strcmp(vectorLoads, "0") != 0;
+        const char* exactFp = std::getenv("APS5_SHADER_EXACT_FP");
+        state->fastMath = !exactF32 && (exactFp == nullptr || *exactFp == '\0' || std::strcmp(exactFp, "0") == 0);
+        const char* trackBdaWrites = std::getenv("APS5_RECODE_TRACK_BDA_WRITES");
+        state->skipBdaWriteTracking = trackBdaWrites == nullptr || *trackBdaWrites == '\0' || std::strcmp(trackBdaWrites, "0") == 0;
         state->tessellationPipelineCache = TessellationPipelineCacheUsable(driver.driverID);
         state->orderedInterlockEpilogs = OrderedInterlockEpilogs(driver.driverID, state->properties.driverVersion);
         state->indexedIndirectPatches = IndexedIndirectPatchesUsable(driver.driverID);
@@ -5586,6 +5595,8 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedAnySubgroup = state->spannedAnySubgroup;
     target.fusedFma = state->fusedFma;
     target.vectorLoads = state->vectorLoads;
+    target.fastMath = state->fastMath;
+    target.skipBdaWriteTracking = state->skipBdaWriteTracking && target.bdaAbiVersion == ShaderRecompiler::BdaAbi::MirrorVersion;
     target.bindlessImages = state->bindlessImages;
     target.depthRangeRemap = !state->depthRangeUnrestricted;
     target.fixedPushSlots = state->graphicsPipelineLibrary;

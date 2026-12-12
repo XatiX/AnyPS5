@@ -151,7 +151,9 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto rangeType = rangeResult ? state.module.Type(spv::OpTypeVector, u64, 3u) : 0u;
     const auto resultType = rangeResult ? rangeType : u64;
     const auto zero = rangeResult ? state.module.Constant(spv::OpConstantComposite, rangeType, BdaConstant(state, 0u), BdaConstant(state, 0u), BdaConstant(state, 0u)) : BdaConstant(state, 0u);
-    state.module.AddFunction(spv::OpFunction, resultType, function, rangeResult ? spv::FunctionControlMaskNone : spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32));
+    const bool fastMirror = state.bdaAbiVersion == BdaAbi::MirrorVersion && state.fastMath;
+    const auto functionControl = (rangeResult || fastMirror) ? spv::FunctionControlInlineMask : spv::FunctionControlDontInlineMask;
+    state.module.AddFunction(spv::OpFunction, resultType, function, functionControl, state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32));
     const auto address = state.module.AllocateId();
     const auto bytes = state.module.AllocateId();
     const auto instruction = state.module.AllocateId();
@@ -159,6 +161,30 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     state.module.AddFunction(spv::OpFunctionParameter, u32, bytes);
     state.module.AddFunction(spv::OpFunctionParameter, u32, instruction);
     EmitLabel(state, state.module.AllocateId());
+    if (fastMirror) {
+        const auto base = BdaLoadAddress(state, constant(BdaAbi::MirrorBaseWord));
+        const auto limit = BdaLoadAddress(state, constant(BdaAbi::MirrorLimitWord));
+        const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
+        const auto validBase = binary(spv::OpINotEqual, boolean, base, BdaConstant(state, 0u));
+        const auto validBytes = binary(spv::OpINotEqual, boolean, bytes, constant(0u));
+        const auto noWrap = binary(spv::OpUGreaterThan, boolean, end, address);
+        const auto inLimit = binary(spv::OpULessThanEqual, boolean, end, limit);
+        const auto valid = binary(spv::OpLogicalAnd, boolean, binary(spv::OpLogicalAnd, boolean, validBase, validBytes), binary(spv::OpLogicalAnd, boolean, noWrap, inLimit));
+        const auto result = EmitValueIfElse(state, valid, resultType, [&] {
+            if (rangeResult) {
+                const auto range = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, BdaConstant(state, 0u), limit, base);
+                return range;
+            }
+            return binary(spv::OpIAdd, u64, base, address);
+        }, [&] {
+            if (recordFaults) RecordBdaFaultReason(state, address, bytes, instruction, constant(static_cast<std::uint32_t>(BdaAbi::FaultReason::Unmapped)));
+            return zero;
+        });
+        state.module.AddFunction(spv::OpReturnValue, result);
+        state.module.AddFunction(spv::OpFunctionEnd);
+        return function;
+    }
     const auto outer = state.module.AllocateId();
     const auto outerBody = state.module.AllocateId();
     const auto outerContinue = state.module.AllocateId();
@@ -418,7 +444,7 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
         state.bdaWritePointerFunction = DefineBdaLookup(state, "get_bda_write_pointer", true, BdaAbi::Write);
         if (!BdaByteReadsForced()) state.bdaWriteProbeFunction = DefineBdaLookup(state, "probe_bda_write_pointer", false, BdaAbi::Write);
         state.bdaAtomicPointerFunction = DefineBdaLookup(state, "get_bda_atomic_pointer", true, BdaAbi::Read | BdaAbi::Write);
-        if (state.bdaNoteWriteFunction == 0) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
+        if (!state.skipBdaWriteTracking && state.bdaNoteWriteFunction == 0) state.bdaNoteWriteFunction = DefineBdaNoteWrite(state);
         DefineBdaByteWriteFunctions(state);
     }
 }

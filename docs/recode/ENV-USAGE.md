@@ -93,6 +93,10 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_STREAM_FINAL_REFUSAL` | `on` | `0` | Skips stream-memory checks while no region is promoted or a candidate. |
 | `APS5_RECODE_GPU_IMAGE_PREPARE_ONCE` | `on` | `0` | Deduplicates `DeviceTable::Prepare` / `Directory::Bind` work per batch/change. |
 | `APS5_RECODE_NO_UNCHANGED_OPEN` | `off` (feature `on`) | presence | Disables keeping repeatedly unchanged GPU-owned fault pages open (`unchangedOpen`) for diff landing instead of `PAGE_NOACCESS`. |
+| `APS5_RECODE_HEAP_PIPELINE_LIBRARY` | `on` | `0` | Enables `VK_EXT_graphics_pipeline_library` independent-sets linking for heap draw pipelines (with matching gap layouts for sets 2 and 3). |
+| `APS5_RECODE_FUSED_FMA` | `on` (recode) | `0` | Uses native fused `GLSLstd450Fma` on NVIDIA/AMD proprietary drivers for `v_fma_mix` (`FPInterpolate`) fast path instead of split two-sum emulation. |
+| `APS5_SHADER_EXACT_FP` | `off` (fast math `on`) | `1` | Disables `fastMath` SPIR-V codegen (`NoContraction` omission, `NMin`/`NMax`, native `Exp2`/`Log2`/`Sin`/`Cos`, HW FTZ, native f16 pack/unpack, inline Mirror `bda_lookup`). |
+| `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
 
 ---
 
@@ -100,7 +104,6 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 
 | Variable | Example Value | What it does |
 |---|---|---|
-| `APS5_RECODE_HEAP_PIPELINE_LIBRARY` | `1` | Opt-in independent-sets split for heap pipeline libraries (can change cold pipeline build behavior). |
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
 | `APS5_RECODE_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending completion label (`0`/unset keeps `250`). |
 | `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `2000` | Microseconds `keepRecorderMoving()` defers a pending-label submit while a render pass is open (`0`/unset keeps `2000`). |

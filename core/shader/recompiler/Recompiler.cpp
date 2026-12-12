@@ -311,6 +311,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.floatMode = request.context.floatMode;
     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
+    translateOptions.fastMath = request.target.fastMath;
     translateOptions.inputInfo = inputInfo;
     translateOptions.float32DenormPreserve = request.target.float32DenormPreserve;
     translateOptions.float64 = supports(spv::CapabilityFloat64);
@@ -910,6 +911,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.fusedFma = request.target.fusedFma;
     targetOptions.vectorLoads = request.target.vectorLoads;
+    targetOptions.fastMath = request.target.fastMath;
+    targetOptions.skipBdaWriteTracking = request.target.skipBdaWriteTracking;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.robustBufferAccess2 = request.target.robustBufferAccess2;
     targetOptions.exactRobustLoads = request.target.exactRobustLoads;

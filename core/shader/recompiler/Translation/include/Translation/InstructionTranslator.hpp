@@ -42,6 +42,7 @@ struct TranslateOptions {
     bool float32FlushToZero = false;
     bool float32FlushDeclared = false;
     bool float32DenormPreserve = false;
+    bool fastMath = false;
     bool float64 = false;
     bool gcnLegacyVertexInputs = false;
     bool nativeFloat16Fma = false;

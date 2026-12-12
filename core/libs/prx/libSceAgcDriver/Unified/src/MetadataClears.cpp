@@ -24,6 +24,7 @@ namespace {
 constexpr std::uint32_t GroupSize = 64;
 constexpr std::uint32_t MaxGroups = 65535;
 constexpr std::uint32_t SetsPerPool = 64;
+constexpr std::uint32_t ResultSlots = 512;
 
 struct Push {
     std::uint32_t base = 0;
@@ -52,15 +53,73 @@ bool sliceClears() {
     return on;
 }
 
-struct PoolHolder {
-    const Graphics::Context* context = nullptr;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    std::uint32_t used = 0;
+}
 
-    ~PoolHolder() {
-        if (pool != VK_NULL_HANDLE) context->Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context->device, pool, nullptr);
+struct MetadataClears::PoolCache {
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkDestroyDescriptorPool destroyPool = nullptr;
+    PFN_vkResetDescriptorPool resetPool = nullptr;
+    std::mutex mutex;
+    std::vector<VkDescriptorPool> freePools;
+    bool alive = true;
+
+    ~PoolCache() {
+        for (const auto handle : freePools) {
+            if (handle != VK_NULL_HANDLE) destroyPool(device, handle, nullptr);
+        }
     }
+
+    void Close() {
+        std::vector<VkDescriptorPool> leftover;
+        {
+            std::lock_guard lock(mutex);
+            alive = false;
+            leftover = std::move(freePools);
+        }
+        for (const auto handle : leftover) {
+            if (handle != VK_NULL_HANDLE) destroyPool(device, handle, nullptr);
+        }
+    }
+
+    VkDescriptorPool Take() {
+        std::lock_guard lock(mutex);
+        if (freePools.empty()) return VK_NULL_HANDLE;
+        const auto handle = freePools.back();
+        freePools.pop_back();
+        return handle;
+    }
+
+    void Recycle(VkDescriptorPool handle) {
+        if (handle == VK_NULL_HANDLE) return;
+        {
+            std::lock_guard lock(mutex);
+            if (alive && freePools.size() < 16u) {
+                if (resetPool(device, handle, 0u) == VK_SUCCESS) {
+                    freePools.push_back(handle);
+                    return;
+                }
+            }
+        }
+        destroyPool(device, handle, nullptr);
+    }
+
+    struct Holder {
+        std::shared_ptr<PoolCache> cache;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+
+        ~Holder() {
+            if (cache != nullptr) cache->Recycle(pool);
+        }
+    };
 };
+
+namespace {
+
+VkPipelineStageFlags shaderConsumers(const Graphics::Context& context) {
+    VkPipelineStageFlags stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (context.tessellationShader) stages |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+    return stages;
+}
 
 void groups(std::uint64_t invocations, std::uint32_t& x, std::uint32_t& y) {
     const auto total = std::max<std::uint64_t>((invocations + GroupSize - 1u) / GroupSize, 1u);
@@ -93,9 +152,16 @@ bool MetadataClearsOn() {
     return on;
 }
 
-MetadataClears::MetadataClears(const Graphics::Context& context) : context(context), detiler(std::make_unique<Graphics::TextureDetiler>(context)) {}
+MetadataClears::MetadataClears(const Graphics::Context& context) : context(context), detiler(std::make_unique<Graphics::TextureDetiler>(context)) {
+    poolCache = std::make_shared<PoolCache>();
+    poolCache->device = context.device;
+    poolCache->destroyPool = context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool");
+    poolCache->resetPool = context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool");
+}
 
 MetadataClears::~MetadataClears() {
+    if (poolCache != nullptr) poolCache->Close();
+    resultRing.reset();
     if (pipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
     if (volumePipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, volumePipeline, nullptr);
     if (pipelineLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, pipelineLayout, nullptr);
@@ -409,7 +475,7 @@ void MetadataClears::expand(Graphics::Recorder& recorder, VkBuffer buffer, std::
     const auto commands = recorder.Commands();
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, buffer, offset, whole, 0xffffffffu);
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, shaderConsumers(context), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     std::lock_guard lock(mutex);
     expanded.emplace_back(address, whole);
     counts.expanded++;
@@ -487,14 +553,17 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     surface.EnsureGeneral(commands);
     const auto serial = recorder.OpenBatchSerial();
     if (pool == VK_NULL_HANDLE || poolBatch != serial) {
-        auto holder = std::make_shared<PoolHolder>();
-        holder->context = &context;
-        const std::array<VkDescriptorPoolSize, 2> sizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SetsPerPool * 2u}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SetsPerPool}}};
-        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolInfo.maxSets = SetsPerPool;
-        poolInfo.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
-        poolInfo.pPoolSizes = sizes.data();
-        Graphics::Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &holder->pool), "vkCreateDescriptorPool recode DCC clear");
+        auto holder = std::make_shared<PoolCache::Holder>();
+        holder->cache = poolCache;
+        holder->pool = poolCache->Take();
+        if (holder->pool == VK_NULL_HANDLE) {
+            const std::array<VkDescriptorPoolSize, 2> sizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SetsPerPool * 2u}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SetsPerPool}}};
+            VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            poolInfo.maxSets = SetsPerPool;
+            poolInfo.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
+            poolInfo.pPoolSizes = sizes.data();
+            Graphics::Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &holder->pool), "vkCreateDescriptorPool recode DCC clear");
+        }
         pool = holder->pool;
         poolBatch = serial;
         recorder.Keep(std::static_pointer_cast<void>(holder));
@@ -510,14 +579,19 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
         return false;
     }
     constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u + 2u) * 4u;
-    auto result = std::make_shared<Graphics::Buffer>(context, ResultBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    if (resultRing == nullptr) {
+        resultStride = (ResultBytes + alignment - 1u) & ~(alignment - 1u);
+        resultRing = std::make_shared<Graphics::Buffer>(context, resultStride * ResultSlots, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+    const auto resultOffset = static_cast<VkDeviceSize>(nextResultSlot % ResultSlots) * resultStride;
+    nextResultSlot++;
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto offset = target.dcc - span.origin;
-    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto descriptorOffset = offset - offset % alignment;
     const auto base = offset - descriptorOffset;
     const VkDescriptorBufferInfo keyInfo{buffer, descriptorOffset, (base + target.dccKeys + 3u) & ~std::uint64_t{3u}};
-    const VkDescriptorBufferInfo resultInfo{result->Handle(), 0, ResultBytes};
+    const VkDescriptorBufferInfo resultInfo{resultRing->Handle(), resultOffset, ResultBytes};
     const VkDescriptorImageInfo imageInfo{VK_NULL_HANDLE, surface.SlicesStorageView(0u, elementBytes), VK_IMAGE_LAYOUT_GENERAL};
     std::array<VkWriteDescriptorSet, 3> writes{};
     for (std::uint32_t index = 0; index < writes.size(); ++index) {
@@ -531,8 +605,11 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     writes[1].pBufferInfo = &resultInfo;
     writes[2].pImageInfo = &imageInfo;
     context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, result->Handle(), 0, ResultBytes, 0u);
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    static const bool overExpanded = std::getenv("APS5_RECODE_DCC_CLEAR_OVER_EXPANDED") != nullptr;
+    const bool diag = Images::WatchesRecords();
+    const VkDeviceSize clearBytes = (diag || overExpanded) ? ResultBytes : 16u;
+    context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, resultRing->Handle(), resultOffset, clearBytes, 0u);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, surface.Volume() ? volumePipeline : pipeline);
     context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
     push.base = static_cast<std::uint32_t>(base);
@@ -543,8 +620,8 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     std::uint32_t x = 0;
     std::uint32_t y = 0;
     push.mode = 0u;
-    static const bool overExpanded = std::getenv("APS5_RECODE_DCC_CLEAR_OVER_EXPANDED") != nullptr;
     push.overExpanded = overExpanded ? 1u : 0u;
+    push.reserved = diag ? 1u : 0u;
     context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     groups(target.dccKeys, x, y);
     context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, x, y, 1);
@@ -553,16 +630,18 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     groups(static_cast<std::uint64_t>(resource.width) * resource.height * push.slices, x, y);
     context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, x, y, 1);
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, shaderConsumers(context), VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     expand(recorder, buffer, target.dcc, offset, target.dccKeys);
-    recorder.Keep(std::static_pointer_cast<void>(result));
-    recorder.OnComplete([result, mixed = mixedKeys, dcc = target.dcc, keys = target.dccKeys, width = resource.width, height = resource.height, format = target.format, elementBytes, volume = surface.Volume()] {
-        std::array<std::uint32_t, 4u + 8u + 256u> state{};
-        std::memcpy(state.data(), result->Bytes().data(), sizeof(state));
-        if (state[0] == 0u) return;
+    recorder.Keep(std::static_pointer_cast<void>(resultRing));
+    recorder.OnComplete([result = resultRing, resultOffset, diag, mixed = mixedKeys, dcc = target.dcc, keys = target.dccKeys, width = resource.width, height = resource.height, format = target.format, elementBytes, volume = surface.Volume()] {
+        std::uint32_t mixedFlag = 0u;
+        std::memcpy(&mixedFlag, result->Bytes().data() + resultOffset, sizeof(mixedFlag));
+        if (mixedFlag == 0u) return;
         mixed->fetch_add(1, std::memory_order_relaxed);
         static std::atomic<std::uint32_t> lines{0};
-        if (volume || lines.fetch_add(1, std::memory_order_relaxed) >= (WatchesRecords() ? 2000u : 40u)) return;
+        if (!diag || volume || lines.fetch_add(1, std::memory_order_relaxed) >= 2000u) return;
+        std::array<std::uint32_t, 4u + 8u + 256u> state{};
+        std::memcpy(state.data(), result->Bytes().data() + resultOffset, sizeof(state));
         std::string phases;
         for (std::size_t phase = 0; phase < 8u; ++phase) phases += " " + std::to_string(state[4u + phase]);
         std::string codes;

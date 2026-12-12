@@ -759,6 +759,10 @@ bool TranslationContext::vDivFixupF32(const RdnaInstruction& inst) {
 }
 
 IrF32 TranslationContext::floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode) {
+    if (fastMath && opcode != IrOpcode::FPFract32 && (!floatMode.has_value() || ((floatMode->floatMode >> 4u) & 3u) == 0u)) {
+        const IrF32 argument(ir.BitCastF32(readU32(sourceAt(inst, 0u)).Value()));
+        return IrF32(ir.Emit(opcode, IrType::F32, {&argument.Value()}));
+    }
     const IrU32 bits = flushF32Denormal(readU32(sourceAt(inst, 0u)));
     const IrF32 argument(ir.BitCastF32(bits.Value()));
     const auto [result, invalid] = unaryFloatSpecials(opcode, argument, IrF32(ir.Emit(opcode, IrType::F32, {&argument.Value()})));

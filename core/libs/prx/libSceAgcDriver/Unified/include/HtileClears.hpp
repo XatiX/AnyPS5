@@ -9,6 +9,7 @@
 #include <string>
 
 namespace AgcDriver::Graphics {
+class Buffer;
 class Recorder;
 }
 
@@ -61,6 +62,11 @@ private:
     std::map<VkFormat, Pass> passes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::uint64_t poolBatch = 0;
+    struct PoolCache;
+    std::shared_ptr<PoolCache> poolCache;
+    std::shared_ptr<Graphics::Buffer> resultRing;
+    std::uint64_t resultStride = 0;
+    std::uint32_t nextResultSlot = 0;
     struct Tally {
         std::atomic<std::uint64_t> cleared{0};
         std::atomic<std::uint64_t> untouched{0};

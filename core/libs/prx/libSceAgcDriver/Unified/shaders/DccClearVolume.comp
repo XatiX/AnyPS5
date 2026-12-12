@@ -18,6 +18,9 @@ layout(push_constant) uniform Push {
     uvec4 patterns[5];
 } push;
 
+shared uint wgFirstKey;
+shared uint wgMixed;
+
 uint keyAt(uint index) {
     uint byteAddress = push.base + index;
     return (keys.words[byteAddress / 4u] >> ((byteAddress % 4u) * 8u)) & 0xffu;
@@ -35,7 +38,14 @@ int slotOf(uint code) {
 void main() {
     uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
     if (push.mode == 0u) {
-        if (index < push.count && keyAt(index) != keyAt(0u)) atomicOr(result.mixed, 1u);
+        if (gl_LocalInvocationIndex == 0u) {
+            wgFirstKey = keyAt(0u);
+            wgMixed = 0u;
+        }
+        barrier();
+        if (index < push.count && keyAt(index) != wgFirstKey) atomicOr(wgMixed, 1u);
+        barrier();
+        if (gl_LocalInvocationIndex == 0u && wgMixed != 0u && result.mixed == 0u) atomicOr(result.mixed, 1u);
         return;
     }
     if (result.mixed != 0u) return;

@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace AgcDriver::Graphics {
+class Buffer;
 class Recorder;
 class TextureDetiler;
 }
@@ -102,6 +103,11 @@ private:
     VkPipeline volumePipeline = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::uint64_t poolBatch = 0;
+    struct PoolCache;
+    std::shared_ptr<PoolCache> poolCache;
+    std::shared_ptr<Graphics::Buffer> resultRing;
+    std::uint64_t resultStride = 0;
+    std::uint32_t nextResultSlot = 0;
     MetadataCounts counts;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
     std::shared_ptr<std::atomic<std::uint64_t>> mixedKeys = std::make_shared<std::atomic<std::uint64_t>>(0);

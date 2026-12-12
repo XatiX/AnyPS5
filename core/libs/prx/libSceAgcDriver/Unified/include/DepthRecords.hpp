@@ -87,6 +87,13 @@ public:
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> TakePredecessors() { return std::exchange(predecessors, {}); }
     void MarkRetired() { retired.store(true, std::memory_order_release); }
     [[nodiscard]] bool Retired() const { return retired.load(std::memory_order_acquire); }
+    [[nodiscard]] std::shared_ptr<void> HtileFramebuffer(VkRenderPass renderPass) const {
+        return htileRenderPass == renderPass ? htileFramebuffer : nullptr;
+    }
+    void SetHtileFramebuffer(VkRenderPass renderPass, std::shared_ptr<void> framebuffer) {
+        htileRenderPass = renderPass;
+        htileFramebuffer = std::move(framebuffer);
+    }
 
 private:
     std::vector<std::shared_ptr<DepthRecord>> predecessors;
@@ -119,6 +126,8 @@ private:
     std::atomic<VkImageAspectFlags> writtenAspects{0};
     std::atomic<bool> retired{false};
     bool htileSaysCleared = false;
+    VkRenderPass htileRenderPass = VK_NULL_HANDLE;
+    std::shared_ptr<void> htileFramebuffer;
 };
 
 class DepthArray {

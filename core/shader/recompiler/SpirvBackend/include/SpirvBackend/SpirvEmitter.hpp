@@ -32,6 +32,8 @@ struct SpirvTargetOptions {
     bool spannedAnySubgroup = false;
     bool fusedFma = false;
     bool vectorLoads = false;
+    bool fastMath = false;
+    bool skipBdaWriteTracking = false;
     bool windowSelects = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;

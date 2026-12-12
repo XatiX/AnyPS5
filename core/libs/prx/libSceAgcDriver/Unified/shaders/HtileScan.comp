@@ -12,13 +12,20 @@ layout(push_constant) uniform Push {
     uint reserved;
 } push;
 
+shared uint wgFound;
+
 void main() {
+    if (gl_LocalInvocationIndex == 0u) wgFound = 0u;
+    barrier();
     uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
-    if (index >= push.count) return;
-    uint word = tiles.words[push.base + index];
-    uint found = 0u;
-    if ((word & 15u) != 0u) found |= 1u;
-    else found |= 4u;
-    if (push.stencil == 0u || ((word >> 8u) & 3u) != 0u) found |= 2u;
-    if (found != 0u) atomicOr(result.state, found);
+    if (index < push.count) {
+        uint word = tiles.words[push.base + index];
+        uint found = (word & 15u) != 0u ? 1u : 4u;
+        if (push.stencil == 0u || ((word >> 8u) & 3u) != 0u) found |= 2u;
+        atomicOr(wgFound, found);
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && wgFound != 0u) {
+        if ((result.state & wgFound) != wgFound) atomicOr(result.state, wgFound);
+    }
 }

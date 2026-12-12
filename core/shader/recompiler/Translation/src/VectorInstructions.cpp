@@ -38,6 +38,8 @@ bool TranslationContext::flushesInHardware(const RdnaInstruction& inst) const {
 }
 
 std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& inst) const {
+    const std::uint32_t declaredDenorm = floatMode.has_value() ? (floatMode->floatMode >> 4u) & 3u : 0u;
+    if (fastMath && declaredDenorm == 0u) return 0u;
     std::uint32_t flush = 0u;
     switch (inst.op) {
     case RdnaOpcode::VAddF32:

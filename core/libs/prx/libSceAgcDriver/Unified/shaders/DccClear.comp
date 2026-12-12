@@ -18,6 +18,11 @@ layout(push_constant) uniform Push {
     uvec4 patterns[5];
 } push;
 
+shared uint wgFirstKey;
+shared uint wgMixed;
+shared uint wgClearCodes;
+shared uint wgOtherCodes;
+
 uint keyAt(uint index) {
     uint byteAddress = push.base + index;
     return (keys.words[byteAddress / 4u] >> ((byteAddress % 4u) * 8u)) & 0xffu;
@@ -35,17 +40,40 @@ int slotOf(uint code) {
 void main() {
     uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
     if (push.mode == 0u) {
-        if (index >= push.count) return;
-        uint key = keyAt(index);
-        atomicAdd(result.byCode[key], 1u);
-        if (slotOf(key) >= 0) atomicOr(result.clearCodes, 1u << uint(slotOf(key)));
-        else if (key != 0xffu) atomicOr(result.otherCodes, 1u);
-        if (keyAt(index) != keyAt(0u)) {
-            atomicOr(result.mixed, 1u);
-            atomicMax(result.firstFromEnd, push.count - index);
-            atomicMax(result.lastDiffering, index);
-            atomicAdd(result.differing, 1u);
-            atomicAdd(result.byPhase[index % 8u], 1u);
+        if (gl_LocalInvocationIndex == 0u) {
+            wgFirstKey = keyAt(0u);
+            wgMixed = 0u;
+            wgClearCodes = 0u;
+            wgOtherCodes = 0u;
+        }
+        barrier();
+        if (index < push.count) {
+            uint key = keyAt(index);
+            if (push.reserved2 != 0u) {
+                atomicAdd(result.byCode[key], 1u);
+            }
+            if (key != wgFirstKey) {
+                atomicOr(wgMixed, 1u);
+                if (push.reserved2 != 0u) {
+                    atomicMax(result.firstFromEnd, push.count - index);
+                    atomicMax(result.lastDiffering, index);
+                    atomicAdd(result.differing, 1u);
+                    atomicAdd(result.byPhase[index % 8u], 1u);
+                }
+            }
+            if (push.overExpanded != 0u) {
+                int s = slotOf(key);
+                if (s >= 0) atomicOr(wgClearCodes, 1u << uint(s));
+                else if (key != 0xffu) atomicOr(wgOtherCodes, 1u);
+            }
+        }
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            if (wgMixed != 0u && result.mixed == 0u) atomicOr(result.mixed, 1u);
+            if (push.overExpanded != 0u) {
+                if (wgClearCodes != 0u && (result.clearCodes & wgClearCodes) != wgClearCodes) atomicOr(result.clearCodes, wgClearCodes);
+                if (wgOtherCodes != 0u && result.otherCodes == 0u) atomicOr(result.otherCodes, 1u);
+            }
         }
         return;
     }

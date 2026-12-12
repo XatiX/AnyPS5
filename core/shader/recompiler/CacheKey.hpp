@@ -391,6 +391,8 @@ private:
         append(key, value.spannedAnySubgroup);
         if (value.fusedFma) key.push_back(0x46464d41u);
         if (value.vectorLoads) key.push_back(0x56454354u);
+        if (value.fastMath) key.push_back(0x464d5448u);
+        if (value.skipBdaWriteTracking) key.push_back(0x4e4f4257u);
         append(key, value.windowSelects);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);

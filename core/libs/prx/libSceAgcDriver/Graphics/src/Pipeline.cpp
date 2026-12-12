@@ -843,7 +843,7 @@ bool shadesPerSample(const ShaderRecompiler::RecompileResult& program) {
 bool heapPipelineLibraryEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_RECODE_HEAP_PIPELINE_LIBRARY");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }
@@ -877,8 +877,9 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
         keys.fragmentSets |= unused & 2u;
         if (resources.heap != VK_NULL_HANDLE) {
             constexpr std::uint32_t heapBit = 1u << ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet;
-            keys.preRasterizationSets |= heapBit;
-            keys.fragmentSets |= heapBit;
+            constexpr std::uint32_t gapBits = ((1u << ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet) - 1u) & ~3u;
+            keys.preRasterizationSets |= heapBit | gapBits;
+            keys.fragmentSets |= heapBit | gapBits;
         }
     }
     for (const auto& binding : input.bindings) {
@@ -982,7 +983,7 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
             for (const auto word : resources.fragmentKey) appendKey(key, word);
         }
     };
-    const std::uint32_t fullMask = resources.heap != VK_NULL_HANDLE ? (3u | (1u << ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet)) : 3u;
+    const std::uint32_t fullMask = resources.heap != VK_NULL_HANDLE ? ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) : 3u;
     splitKey(keys.layout, fullMask);
     splitKey(keys.preRasterizationLayout, keys.preRasterizationSets);
     splitKey(keys.fragmentLayout, keys.fragmentSets);
