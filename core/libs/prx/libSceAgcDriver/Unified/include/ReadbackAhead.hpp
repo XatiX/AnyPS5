@@ -32,7 +32,7 @@ struct Fence {
 
 struct Settings {
     std::size_t maxFences = 1024;
-    std::size_t maxBlocksPerFence = 64;
+    std::size_t maxBlocksPerFence = 128;
     std::size_t landBlocksPerFence = 32;
     std::uint64_t bytesPerFrame = 16u * 1024u * 1024u;
     std::uint64_t ageFrames = 8;
@@ -40,6 +40,11 @@ struct Settings {
     std::uint64_t hitFrames = 2;
     std::size_t maxLandedTracked = 8192;
     std::size_t maxTallies = 4096;
+};
+
+struct LearnedBlock {
+    std::uint64_t block = 0;
+    std::uint16_t pageMask = 0;
 };
 
 struct LandResult {
@@ -93,7 +98,7 @@ public:
     [[nodiscard]] std::size_t LearnedBlocks(const Fence& fence) const;
     [[nodiscard]] bool Learned(const Fence& fence, std::uint64_t address) const;
     [[nodiscard]] bool HasLearnedBlocks() const noexcept { return learnedBlockCount.load(std::memory_order_acquire) != 0u; }
-    void CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks = 64u) const;
+    void CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks = 256u) const;
     void NoteInlineLanded(std::span<const std::uint64_t> blocks);
     [[nodiscard]] std::uint64_t Frame() const;
     [[nodiscard]] std::uint64_t FrameBytes() const;
@@ -104,6 +109,9 @@ private:
         std::uint64_t block = 0;
         std::uint64_t lastFault = 0;
         std::uint64_t lastLanded = 0;
+        std::uint64_t parkNanoseconds = 0;
+        std::uint32_t faultCount = 0;
+        std::uint16_t pageMask = 0;
     };
     struct Entry {
         Fence fence;
@@ -152,7 +160,7 @@ void Released(const Fence& fence);
 void BeforeRelease(std::span<const Fence> fences);
 void LandBeforeRelease(std::span<const Fence> fences);
 [[nodiscard]] bool HasLearnedBlocks();
-void CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks = 64u);
+void CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks = 256u);
 void NoteInlineLanded(std::span<const std::uint64_t> blocks);
 
 }

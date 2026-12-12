@@ -88,9 +88,35 @@ std::chrono::microseconds idleSubmitDelay() {
     static const auto delay = [] {
         const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 750u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 2000u);
     }();
     return delay;
+}
+
+std::atomic<std::int64_t>& sharedLastWorkTicks() {
+    static std::atomic<std::int64_t> ticks{0};
+    return ticks;
+}
+
+std::atomic<std::int64_t>& sharedLastSubmitTicks() {
+    static std::atomic<std::int64_t> ticks{0};
+    return ticks;
+}
+
+void noteSharedWork(TickClock::time_point at) {
+    sharedLastWorkTicks().store(at.time_since_epoch().count(), std::memory_order_relaxed);
+}
+
+void noteSharedSubmit(TickClock::time_point at) {
+    sharedLastSubmitTicks().store(at.time_since_epoch().count(), std::memory_order_relaxed);
+}
+
+TickClock::time_point loadSharedWork() {
+    return TickClock::time_point(TickClock::duration(sharedLastWorkTicks().load(std::memory_order_relaxed)));
+}
+
+TickClock::time_point loadSharedSubmit() {
+    return TickClock::time_point(TickClock::duration(sharedLastSubmitTicks().load(std::memory_order_relaxed)));
 }
 bool syncReadbackAhead() {
     static const bool enabled = std::getenv("APS5_RECODE_READBACK_AHEAD_SYNC") != nullptr;
@@ -766,6 +792,7 @@ public:
             MemoryCore::Get().BumpConsumeEpoch();
         }
         lastWork = TickClock::now();
+        noteSharedWork(lastWork);
         progress.busySubmission.store(item.operation.submission, std::memory_order_relaxed);
         progress.busyOffset.store(item.operation.packetOffset, std::memory_order_relaxed);
         progress.busyOpcode.store(item.operation.opcode, std::memory_order_relaxed);
@@ -903,11 +930,34 @@ public:
         gap.longestSubmission = operation.submission;
     }
 
-    void Idle() {
+    void Idle(bool settleRecorder = true) {
         if (!retiredItems.empty()) itemReaper().RetireBatch(retiredItems);
+        if (settleRecorder) {
+            stage("reaping while idle");
+            settleIdle();
+        } else {
+            reportIdle();
+        }
+        stage("waiting for operations");
+    }
+
+    void SettleSharedIdle() {
         stage("reaping while idle");
         settleIdle();
         stage("waiting for operations");
+    }
+
+    void EndBurst() {
+        if (burstNeedsFence) {
+            burstNeedsFence = false;
+            auto& progress = *busy;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (progress.waiters.load(std::memory_order_seq_cst) != 0u) {
+                std::lock_guard lock(progress.mutex);
+                progress.advanced.notify_all();
+            }
+        }
+        if (!Parked()) stage("waiting for other queues");
     }
 
 private:
@@ -925,14 +975,20 @@ private:
         progress.offset.store(item.operation.packetOffset, std::memory_order_relaxed);
         progress.submission.store(item.operation.submission, std::memory_order_relaxed);
         progress.any.store(true, std::memory_order_release);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (progress.waiters.load(std::memory_order_seq_cst) != 0u) {
-            std::lock_guard lock(progress.mutex);
-            progress.advanced.notify_all();
+        const bool graphicsOp = IsDraw(item.operation.kind) || IsDispatch(item.operation.kind);
+        if (!graphicsOp || progress.waiters.load(std::memory_order_relaxed) != 0u) {
+            burstNeedsFence = false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (progress.waiters.load(std::memory_order_seq_cst) != 0u) {
+                std::lock_guard lock(progress.mutex);
+                progress.advanced.notify_all();
+            }
+        } else {
+            burstNeedsFence = true;
         }
         if (item.operation.kind == OpKind::RenderingWait || item.operation.kind == OpKind::Flip) MemoryCore::Get().BumpConsumeEpoch();
         if (submitRequest().load(std::memory_order_relaxed) != 0u) honourSubmitRequest();
-        if (++opsSinceKeep >= 8u || (!IsDraw(item.operation.kind) && !IsDispatch(item.operation.kind))) {
+        if (++opsSinceKeep >= 8u || !graphicsOp) {
             opsSinceKeep = 0;
             stage("keeping recorder moving");
             keepRecorderMoving();
@@ -971,7 +1027,10 @@ private:
         std::lock_guard lock(RecordMutex());
         auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr) return;
-        if (recorder->Submissions() < requested && !recorder->Idle()) recorder->Submit();
+        if (recorder->Submissions() < requested && !recorder->Idle()) {
+            recorder->Submit();
+            noteSharedSubmit(TickClock::now());
+        }
         auto expected = requested;
         if (recorder->Submissions() >= requested || recorder->Idle()) submitRequest().compare_exchange_strong(expected, 0u, std::memory_order_acq_rel);
     }
@@ -1012,6 +1071,7 @@ private:
         if (submitForLabel || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
             recorder->Submit();
             lastSubmit = now;
+            noteSharedSubmit(now);
             totals().keptSubmits.fetch_add(1, std::memory_order_relaxed);
         }
         if (reapDue) {
@@ -1040,8 +1100,13 @@ private:
         }
         auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr || recorder->Idle()) return;
-        const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && lastWork.time_since_epoch().count() != 0 && TickClock::now() - lastWork < idleSubmitDelay();
-        if (!deferIdleSubmit) recorder->Submit();
+        const auto recentWork = loadSharedWork();
+        const auto now = TickClock::now();
+        const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < idleSubmitDelay();
+        if (!deferIdleSubmit) {
+            recorder->Submit();
+            noteSharedSubmit(now);
+        }
         if (recorder->Reap()) totals().idleReaps.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -1553,11 +1618,13 @@ private:
 
     void submitSoon(Graphics::Recorder& recorder) {
         const auto now = TickClock::now();
-        if (now - lastSubmit < waitSubmitInterval()) {
+        const auto recentSubmit = loadSharedSubmit();
+        if (recentSubmit.time_since_epoch().count() != 0 && now - recentSubmit < waitSubmitInterval()) {
             totals().submitsDeferred.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         lastSubmit = now;
+        noteSharedSubmit(now);
         recorder.Submit();
     }
 
@@ -1923,6 +1990,7 @@ private:
     bool lockMissed = false;
     bool parkNext = false;
     bool parkedPending = false;
+    bool burstNeedsFence = false;
     std::int64_t parkedSteady = 0;
     bool parkedMissed = false;
     std::optional<Item> parked;
@@ -2046,7 +2114,10 @@ void runSharedThread() {
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr) {
-                    if (recorder->Submissions() < requested && !recorder->Idle()) recorder->Submit();
+                    if (recorder->Submissions() < requested && !recorder->Idle()) {
+                        recorder->Submit();
+                        noteSharedSubmit(TickClock::now());
+                    }
                     auto expected = requested;
                     if (recorder->Submissions() >= requested || recorder->Idle()) submitRequest().compare_exchange_strong(expected, 0u, std::memory_order_acq_rel);
                 }
@@ -2140,6 +2211,7 @@ void runSharedThread() {
                     break;
                 }
             }
+            chosen->EndBurst();
             if (stepped != 0u) shared.operations.fetch_add(stepped, std::memory_order_relaxed);
         }
         if (!anyParked || newlyParked) {
@@ -2176,6 +2248,7 @@ void runSharedThread() {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->Idle()) {
                     recorder->Submit();
+                    noteSharedSubmit(now);
                     static_cast<void>(recorder->Reap());
                 }
             }
@@ -2204,9 +2277,14 @@ void runSharedThread() {
         if (ran) continue;
         CommandEncoder::Flush();
         releaseToken();
+        Runner* settler = nullptr;
         for (auto* runner : held) {
-            if (!runner->Parked()) runner->Idle();
+            if (!runner->Parked()) {
+                runner->Idle(false);
+                if (settler == nullptr) settler = runner;
+            }
         }
+        if (settler != nullptr) settler->SettleSharedIdle();
         shared.idles.fetch_add(1, std::memory_order_relaxed);
         if (blocks) {
             WaitForWake(wakeSeen, blockingSleep(held, anyParked, anyAwaitsOwn, anyGuest, now, lastParkedSubmit));

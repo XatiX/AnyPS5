@@ -924,7 +924,7 @@ std::uint32_t Atomic32(SpirvValueEmitContext& ctx, const IrValue& inst, const Me
                 const std::uint32_t semantics = spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state);
                 if (!state.insideLdsLock) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, LdsMemoryBarrierScope(state)), ConstantU32(state, semantics));
             } else {
-                EmitDeviceAtomicMemoryBarrierIfUsed(state, inst.HasUses());
+                EmitDeviceAtomicMemoryBarrier(state);
             }
             return old;
         };
@@ -1005,7 +1005,7 @@ std::uint32_t BufferAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst) {
         EmitRuntimeBufferAtomicHalves(ctx, inst, ActiveArgument(ctx, inst), [&](std::uint32_t pointer) {
             state.module.AddFunction(SpirvAtomicOpcode(inst.Opcode()), TypeU32(state), state.module.AllocateId(), pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), index++ == 0u ? low : high);
         });
-        EmitDeviceAtomicMemoryBarrierIfUsed(state, inst.HasUses());
+        EmitDeviceAtomicMemoryBarrier(state);
         return ConstantU64(state, 0u);
     }
     return EmitRuntimeBufferAtomic(ctx, inst, 64u, ActiveArgument(ctx, inst), [&](std::uint32_t pointer) {
@@ -1017,7 +1017,7 @@ std::uint32_t BufferAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst) {
         } else {
             state.module.AddFunction(SpirvAtomicOpcode(inst.Opcode()), TypeScalarU64(state), old, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), value);
         }
-        EmitDeviceAtomicMemoryBarrierIfUsed(state, inst.HasUses());
+        EmitDeviceAtomicMemoryBarrier(state);
         return Unary(state, spv::OpBitcast, TypeU64(state), old);
     });
 }
@@ -1355,7 +1355,7 @@ std::uint32_t AddressAtomic(SpirvValueEmitContext& ctx, const IrValue& inst) {
             } else {
                 state.module.AddFunction(opcode, scalarType, result, pointer, scope, semantics, value);
             }
-            EmitDeviceAtomicMemoryBarrierIfUsed(state, inst.HasUses());
+            EmitDeviceAtomicMemoryBarrier(state);
             return result;
         };
         const bool hasComparator = inst.Opcode() == IrOpcode::AddressAtomicCmpSwap32 || inst.Opcode() == IrOpcode::AddressAtomicFCmpSwap32 || inst.Opcode() == IrOpcode::AddressAtomicCmpSwap64 || inst.Opcode() == IrOpcode::AddressAtomicFCmpSwap64;
@@ -1594,7 +1594,7 @@ std::uint32_t GdsAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TRepl
                 }
                 const auto old = state.module.AllocateId();
                 state.module.AddFunction(opcode, type, old, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ScalarU64Argument(ctx, inst, 2u));
-                EmitDeviceAtomicMemoryBarrierIfUsed(state, inst.HasUses());
+                EmitDeviceAtomicMemoryBarrier(state);
                 return Unary(state, spv::OpBitcast, TypeU64(state), old);
             });
         });

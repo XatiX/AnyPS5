@@ -28,7 +28,7 @@ constexpr std::size_t Checks = static_cast<std::size_t>(Check::Count);
 constexpr std::size_t Counts = static_cast<std::size_t>(Count::Count);
 
 struct Entry {
-    std::array<std::shared_ptr<const Plan>, Ways> plans;
+    std::vector<std::shared_ptr<const Plan>> plans;
     std::uint64_t poisonedUntil = 0;
 };
 
@@ -41,6 +41,7 @@ struct Table {
     std::array<Shard, Shards> shards;
     std::atomic<std::size_t> plans{0};
     std::atomic<std::size_t> bytes{0};
+    std::atomic<std::uint64_t> accessClock{1};
 };
 
 Table& table() {
@@ -93,15 +94,18 @@ std::size_t sweep(std::uint64_t frame, std::uint64_t frames) {
     for (auto& shard : table().shards) {
         std::lock_guard lock(shard.mutex);
         for (auto at = shard.entries.begin(); at != shard.entries.end();) {
-            bool empty = true;
-            for (auto& plan : at->second.plans) {
-                if (plan != nullptr && idle(*plan, frame, frames)) {
-                    if (plan->refusal == nullptr) ++evicted;
-                    release(plan);
+            auto& plans = at->second.plans;
+            for (std::size_t index = 0; index < plans.size();) {
+                if (plans[index] != nullptr && idle(*plans[index], frame, frames)) {
+                    if (plans[index]->refusal == nullptr) ++evicted;
+                    release(plans[index]);
+                    plans[index] = std::move(plans.back());
+                    plans.pop_back();
+                } else {
+                    ++index;
                 }
-                if (plan != nullptr) empty = false;
             }
-            if (empty && at->second.poisonedUntil <= frame) at = shard.entries.erase(at);
+            if (plans.empty() && at->second.poisonedUntil <= frame) at = shard.entries.erase(at);
             else ++at;
         }
     }
@@ -336,27 +340,38 @@ Found Lookup(std::uint64_t key, std::uint64_t frame) {
     auto& entry = at->second;
     if (entry.poisonedUntil > frame) {
         found.poisoned = true;
-        if (found.count > 1u) {
-        std::sort(found.plans.begin(), found.plans.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
-            return left->used.load(std::memory_order_relaxed) > right->used.load(std::memory_order_relaxed);
-        });
+        return found;
     }
-    return found;
-    }
-    for (auto& plan : entry.plans) {
-        if (plan == nullptr) continue;
-        if (plan->refusal != nullptr && plan->until <= frame) {
-            release(plan);
+    for (std::size_t index = 0; index < entry.plans.size();) {
+        auto& plan = entry.plans[index];
+        if (plan == nullptr) {
+            entry.plans[index] = std::move(entry.plans.back());
+            entry.plans.pop_back();
             continue;
         }
-        found.plans[found.count++] = plan;
+        if (plan->refusal != nullptr && plan->until <= frame) {
+            release(plan);
+            entry.plans[index] = std::move(entry.plans.back());
+            entry.plans.pop_back();
+            continue;
+        }
+        if (found.count < Ways) found.plans[found.count++] = plan;
+        ++index;
     }
     if (found.count > 1u) {
         std::sort(found.plans.begin(), found.plans.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
+            const auto leftAccess = left->lastAccess.load(std::memory_order_relaxed);
+            const auto rightAccess = right->lastAccess.load(std::memory_order_relaxed);
+            if (leftAccess != rightAccess) return leftAccess > rightAccess;
             return left->used.load(std::memory_order_relaxed) > right->used.load(std::memory_order_relaxed);
         });
     }
     return found;
+}
+
+void Touch(const Plan& plan, std::uint64_t frame) {
+    plan.used.store(frame, std::memory_order_relaxed);
+    plan.lastAccess.store(table().accessClock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
@@ -369,8 +384,9 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
             return;
         }
     }
-    plan->used.store(frame, std::memory_order_relaxed);
     auto& all = table();
+    plan->used.store(frame, std::memory_order_relaxed);
+    plan->lastAccess.store(all.accessClock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
     auto& shard = shardOf(plan->key);
     std::lock_guard lock(shard.mutex);
     auto& entry = shard.entries[plan->key];
@@ -381,59 +397,89 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
             if (held != nullptr && held->refusal == nullptr) return;
         }
         for (auto& held : entry.plans) release(held);
-        way = 0;
-    } else {
-        for (auto& held : entry.plans) {
-            if (held != nullptr && held->refusal != nullptr) release(held);
-        }
-        for (std::size_t index = 0; index < Ways && way == Ways; ++index) {
-            if (entry.plans[index] != nullptr && SameLists(*entry.plans[index], *plan)) {
-                const auto& cur = *entry.plans[index];
-                bool sameVar = cur.patchCount == plan->patchCount && cur.compared == plan->compared && cur.overlaps == plan->overlaps && cur.partialThreads == plan->partialThreads && cur.addresses.size() == plan->addresses.size();
-                for (std::size_t a = 0; sameVar && a < cur.addresses.size(); ++a) {
-                    const auto& x = cur.addresses[a];
-                    const auto& y = plan->addresses[a];
-                    sameVar = x.position == y.position && x.keyMask == y.keyMask && x.learned.source == y.learned.source && ((x.learned.value ^ y.learned.value) & x.keyMask) == 0u;
-                }
-                for (std::size_t s = 0; sameVar && s < cur.stages.size(); ++s) {
-                    sameVar = cur.stages[s].program.vertexKey == plan->stages[s].program.vertexKey && cur.stages[s].slots == plan->stages[s].slots;
-                }
-                if (sameVar) way = index;
-            }
-        }
-        if (way < Ways && entry.plans[way] != nullptr) {
-            const auto& cur = *entry.plans[way];
-            bool liveSame = !cur.stages.empty() && cur.stages[0].program.result != nullptr && cur.layout.split == plan->layout.split && cur.layout.keys == plan->layout.keys && cur.targetUses == plan->targetUses;
-            for (std::size_t s = 0; liveSame && s < cur.stages.size(); ++s) {
-                const auto& x = cur.stages[s];
-                const auto& y = plan->stages[s];
-                liveSame = x.program.result == y.program.result && x.program.variant == y.program.variant && x.tableMap == y.tableMap && x.deferredImages.size() == y.deferredImages.size() && x.learn.owners.size() == y.learn.owners.size() && x.learn.storageWrittenVersion == y.learn.storageWrittenVersion;
-                for (const auto& weak : x.learn.owners) {
-                    if (weak.expired()) {
-                        liveSame = false;
-                        break;
-                    }
-                }
-            }
-            if (liveSame) {
-                cur.used.store(frame, std::memory_order_relaxed);
-                return;
-            }
-        }
-        for (std::size_t index = 0; index < Ways && way == Ways; ++index) {
-            if (entry.plans[index] == nullptr) way = index;
-        }
-        if (way == Ways) {
-            way = 0;
-            for (std::size_t index = 1; index < Ways; ++index) {
-                if (entry.plans[index]->used.load(std::memory_order_relaxed) < entry.plans[way]->used.load(std::memory_order_relaxed)) way = index;
-            }
-        }
-        if (entry.plans[way] != nullptr) {
-            release(entry.plans[way]);
-            Note(Count::Evicted);
+        entry.plans.clear();
+        all.plans.fetch_add(1, std::memory_order_relaxed);
+        all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
+        entry.plans.push_back(std::move(plan));
+        return;
+    }
+    for (std::size_t index = 0; index < entry.plans.size();) {
+        if (entry.plans[index] == nullptr || entry.plans[index]->refusal != nullptr) {
+            release(entry.plans[index]);
+            entry.plans[index] = std::move(entry.plans.back());
+            entry.plans.pop_back();
+        } else {
+            ++index;
         }
     }
+    for (std::size_t index = 0; index < entry.plans.size() && way == Ways; ++index) {
+        if (entry.plans[index] != nullptr && SameLists(*entry.plans[index], *plan)) {
+            const auto& cur = *entry.plans[index];
+            bool sameVar = cur.patchCount == plan->patchCount && cur.compared == plan->compared && cur.overlaps == plan->overlaps && cur.partialThreads == plan->partialThreads && cur.addresses.size() == plan->addresses.size();
+            for (std::size_t a = 0; sameVar && a < cur.addresses.size(); ++a) {
+                const auto& x = cur.addresses[a];
+                const auto& y = plan->addresses[a];
+                sameVar = x.position == y.position && x.keyMask == y.keyMask && x.learned.source == y.learned.source && ((x.learned.value ^ y.learned.value) & x.keyMask) == 0u;
+            }
+            for (std::size_t s = 0; sameVar && s < cur.stages.size(); ++s) {
+                sameVar = cur.stages[s].program.vertexKey == plan->stages[s].program.vertexKey && cur.stages[s].slots == plan->stages[s].slots;
+            }
+            if (sameVar) way = index;
+        }
+    }
+    if (way < entry.plans.size() && entry.plans[way] != nullptr) {
+        const auto& cur = *entry.plans[way];
+        bool liveSame = !cur.stages.empty() && cur.stages[0].program.result != nullptr && cur.layout.split == plan->layout.split && cur.layout.keys == plan->layout.keys && cur.targetUses.size() == plan->targetUses.size();
+        for (std::size_t t = 0; liveSame && t < cur.targetUses.size(); ++t) {
+            liveSame = cur.targetUses[t].write == plan->targetUses[t].write;
+        }
+        for (std::size_t s = 0; liveSame && s < cur.stages.size(); ++s) {
+            const auto& x = cur.stages[s];
+            const auto& y = plan->stages[s];
+            liveSame = x.program.result == y.program.result && x.program.variant == y.program.variant && x.tableMap == y.tableMap && x.deferredImages.size() == y.deferredImages.size() && x.learn.owners.size() == y.learn.owners.size() && x.learn.storageWrittenVersion == y.learn.storageWrittenVersion && x.learn.imageSpans.size() == y.learn.imageSpans.size();
+            for (std::size_t k = 0; liveSame && k < x.learn.owners.size(); ++k) {
+                const auto curOwner = x.learn.owners[k].lock();
+                const auto newOwner = y.learn.owners[k].lock();
+                if (curOwner == nullptr || curOwner != newOwner) liveSame = false;
+            }
+        }
+        if (liveSame) {
+            for (std::size_t s = 0; s < cur.stages.size(); ++s) {
+                cur.stages[s].learn.stamps.Store(plan->stages[s].learn.stamps.Load());
+            }
+            cur.used.store(frame, std::memory_order_relaxed);
+            cur.lastAccess.store(all.accessClock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (way < entry.plans.size()) {
+        release(entry.plans[way]);
+        Note(Count::Evicted);
+        all.plans.fetch_add(1, std::memory_order_relaxed);
+        all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
+        entry.plans[way] = std::move(plan);
+        return;
+    }
+    if (entry.plans.size() < Ways) {
+        all.plans.fetch_add(1, std::memory_order_relaxed);
+        all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
+        entry.plans.push_back(std::move(plan));
+        return;
+    }
+    way = 0;
+    auto oldestFrame = entry.plans[0]->used.load(std::memory_order_relaxed);
+    auto oldestAccess = entry.plans[0]->lastAccess.load(std::memory_order_relaxed);
+    for (std::size_t index = 1; index < entry.plans.size(); ++index) {
+        const auto curFrame = entry.plans[index]->used.load(std::memory_order_relaxed);
+        const auto curAccess = entry.plans[index]->lastAccess.load(std::memory_order_relaxed);
+        if (curFrame < oldestFrame || (curFrame == oldestFrame && curAccess < oldestAccess)) {
+            way = index;
+            oldestFrame = curFrame;
+            oldestAccess = curAccess;
+        }
+    }
+    release(entry.plans[way]);
+    Note(Count::Evicted);
     all.plans.fetch_add(1, std::memory_order_relaxed);
     all.bytes.fetch_add(plan->bytes, std::memory_order_relaxed);
     entry.plans[way] = std::move(plan);
@@ -444,6 +490,7 @@ void Poison(std::uint64_t key, std::uint64_t frame) {
     std::lock_guard lock(shard.mutex);
     auto& entry = shard.entries[key];
     for (auto& plan : entry.plans) release(plan);
+    entry.plans.clear();
     entry.poisonedUntil = frame + PoisonFrames;
     Note(Count::Poisoned);
 }
@@ -660,9 +707,10 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         const auto& learn = stage.learn;
         if (!learn.imageSpans.empty()) {
             if (learn.storageWrittenVersion != live.storageWrittenVersion) return fail(Check::Images);
-            if (live.now.shared != learn.stamps.shared || live.now.images != learn.stamps.images) {
+            const auto stamps = learn.stamps.Load();
+            if (live.now.shared != stamps.shared || live.now.images != stamps.images) {
                 for (const auto& span : learn.imageSpans) {
-                    if (Events::Shared().ChangedSince(span.address, span.bytes, learn.stamps.shared) || Events::Images().ChangedSince(span.address, span.bytes, learn.stamps.images)) return fail(Check::Images);
+                    if (Events::Shared().ChangedSince(span.address, span.bytes, stamps.shared) || Events::Images().ChangedSince(span.address, span.bytes, stamps.images)) return fail(Check::Images);
                 }
             }
         }

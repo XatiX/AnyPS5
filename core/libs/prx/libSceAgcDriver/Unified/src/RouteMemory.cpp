@@ -335,10 +335,55 @@ struct OwnedServe {
 };
 
 std::mutex ownedServesMutex;
+std::uint64_t ownedServesGen = 0;
+std::uint64_t ownedOverflowGen = 0;
+std::vector<std::pair<std::uint64_t, std::uint64_t>> ownedChangesScratch;
 
 std::map<std::uint64_t, OwnedServe>& ownedServes() {
     static auto& value = *new std::map<std::uint64_t, OwnedServe>();
     return value;
+}
+
+void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t generation) {
+    if (generation == ownedServesGen) return;
+    if (ownedServesGen == 0u) {
+        ownedServesGen = generation;
+        return;
+    }
+    ownedChangesScratch.clear();
+    std::uint64_t current = generation;
+    if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(ownedServesGen, ownedChangesScratch, current)) {
+        for (const auto& [addr, bytes] : ownedChangesScratch) {
+            if (bytes == 0u) continue;
+            const auto end = addr + bytes;
+            auto it = served.lower_bound(addr);
+            if (it != served.begin()) {
+                auto prev = std::prev(it);
+                if (prev->second.to > addr) it = prev;
+            }
+            while (it != served.end() && it->first < end) {
+                it = served.erase(it);
+            }
+        }
+        ownedServesGen = current;
+    } else {
+        ownedOverflowGen = current;
+        ownedServesGen = current;
+    }
+}
+
+void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t from, OwnedServe entry) {
+    const auto to = entry.to;
+    auto it = served.lower_bound(from);
+    if (it != served.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second.to > from) it = prev;
+    }
+    while (it != served.end() && it->first < to) {
+        if (it->first < from && it->second.to >= to && it->second.removals == entry.removals && it->second.generation >= ownedOverflowGen) return;
+        it = served.erase(it);
+    }
+    served.emplace(from, std::move(entry));
 }
 
 }
@@ -367,24 +412,42 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     const auto removals = service.Removals();
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::lock_guard lock(servedMutex);
+    syncOwnedServesLocked(served, generation);
     if (auto found = served.upper_bound(first); found != served.begin()) {
         --found;
         auto& kept = found->second;
-        if (last <= kept.to && kept.removals == removals) {
-            bool current = kept.frame == frame;
-            static const bool requeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY") != nullptr;
-            static const bool countsRequeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY_COUNT") != nullptr;
-            if (!current && keepsAcrossFrames && kept.generation == generation && countsRequeries && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) != kept.committed) totals.ownedRequeryMisses.fetch_add(1, std::memory_order_relaxed);
-            if (!current && keepsAcrossFrames && kept.generation == generation && (!requeries || GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed)) {
-                kept.frame = frame;
-                totals.ownedKept.fetch_add(1, std::memory_order_relaxed);
-                current = true;
+        if (first < kept.to && kept.removals == removals) {
+            bool covers = last <= kept.to;
+            if (!covers) {
+                auto curTo = kept.to;
+                auto next = std::next(found);
+                while (next != served.end() && next->first == curTo && next->second.removals == removals && next->second.generation >= ownedOverflowGen && next->second.span.handle == kept.span.handle && next->second.span.address == kept.span.address + (next->first - found->first)) {
+                    curTo = next->second.to;
+                    if (last <= curTo) {
+                        covers = true;
+                        break;
+                    }
+                    ++next;
+                }
             }
-            if (current) {
-                service.NoteUse(found->first, kept.to - found->first);
-                *span = kept.span;
-                span->address += address - found->first;
-                return true;
+            if (covers) {
+                bool current = kept.frame == frame;
+                static const bool requeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY") != nullptr;
+                static const bool countsRequeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY_COUNT") != nullptr;
+                const bool genValid = kept.generation >= ownedOverflowGen;
+                if (!current && keepsAcrossFrames && genValid && countsRequeries && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) != kept.committed) totals.ownedRequeryMisses.fetch_add(1, std::memory_order_relaxed);
+                if (!current && keepsAcrossFrames && genValid && (!requeries || GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed)) {
+                    kept.frame = frame;
+                    kept.generation = generation;
+                    totals.ownedKept.fetch_add(1, std::memory_order_relaxed);
+                    current = true;
+                }
+                if (current) {
+                    service.NoteUse(first, last - first);
+                    *span = kept.span;
+                    span->address += address - found->first;
+                    return true;
+                }
             }
         }
     }
@@ -405,7 +468,7 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
         return false;
     }
     const OwnedSpan whole{base->handle, base->address, from - base->offset};
-    served[from] = {to, frame, service.Removals(), generation, std::move(committed), whole};
+    insertOwnedServeLocked(served, from, {to, frame, service.Removals(), generation, std::move(committed), whole});
     *span = whole;
     span->address += address - from;
     return true;

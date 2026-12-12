@@ -208,19 +208,24 @@ void Learner::NoteFault(std::uint64_t address, bool write, std::uint64_t parkNan
     }
     tally(window.fences, lastKey, Describe(last), parkNanoseconds);
     if (settings.maxBlocksPerFence == 0) return;
+    const auto pageBit = static_cast<std::uint16_t>(1u << ((address >> 12u) & 15u));
     auto& entry = entryFor(lastKey, last);
     entry.lastUsed = frame;
     const auto found = std::ranges::find(entry.blocks, block, &BlockAge::block);
     if (found != entry.blocks.end()) {
         if (found->lastFault < frame) ++census.repeated;
         found->lastFault = frame;
+        found->parkNanoseconds += parkNanoseconds;
+        ++found->faultCount;
+        found->pageMask |= pageBit;
         return;
     }
+    const BlockAge added{block, frame, 0, parkNanoseconds, 1u, pageBit};
     if (entry.blocks.size() >= settings.maxBlocksPerFence) {
-        *std::ranges::min_element(entry.blocks, {}, [&](const BlockAge& age) { return lastSeen(age); }) = BlockAge{block, frame, 0};
+        *std::ranges::min_element(entry.blocks, {}, [&](const BlockAge& age) { return std::pair{lastSeen(age), age.parkNanoseconds}; }) = added;
         return;
     }
-    entry.blocks.push_back(BlockAge{block, frame, 0});
+    entry.blocks.push_back(added);
     updateLearnedBlockCount();
 }
 
@@ -328,24 +333,54 @@ bool Learner::Learned(const Fence& fence, std::uint64_t address) const {
     return found != learned.end() && std::ranges::find(found->second.blocks, BlockOf(address), &BlockAge::block) != found->second.blocks.end();
 }
 
-void Learner::CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks) const {
+void Learner::CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks) const {
     out.clear();
     if (maxBlocks == 0u || !HasLearnedBlocks()) return;
     std::lock_guard lock(mutex);
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> candidates;
+    struct Candidate {
+        std::uint64_t block = 0;
+        std::uint64_t parkNanoseconds = 0;
+        std::uint64_t lastFault = 0;
+        std::uint64_t lastLanded = 0;
+        std::uint32_t faultCount = 0;
+        std::uint16_t pageMask = 0;
+    };
+    std::unordered_map<std::uint64_t, Candidate> merged;
     for (const auto& [key, entry] : learned) {
         for (const auto& age : entry.blocks) {
-            if (frame - age.lastFault > settings.probeFrames) continue;
-            candidates.emplace_back(lastSeen(age), age.block);
+            auto& item = merged[age.block];
+            item.block = age.block;
+            item.parkNanoseconds += age.parkNanoseconds;
+            item.lastFault = std::max(item.lastFault, age.lastFault);
+            item.lastLanded = std::max(item.lastLanded, age.lastLanded);
+            item.faultCount += age.faultCount;
+            item.pageMask |= age.pageMask;
         }
     }
+    std::vector<Candidate> candidates;
+    candidates.reserve(merged.size());
+    constexpr std::uint64_t StickyParkThresholdNs = 1000000ull;
+    constexpr std::uint64_t StickyIdleFrames = 256u;
+    for (const auto& [block, item] : merged) {
+        const bool sticky = item.faultCount >= 2u || item.parkNanoseconds >= StickyParkThresholdNs;
+        const auto seen = std::max(item.lastFault, item.lastLanded);
+        if (!sticky && frame - item.lastFault > settings.probeFrames) continue;
+        if (sticky && frame - seen > StickyIdleFrames) continue;
+        candidates.push_back(item);
+    }
     if (candidates.empty()) return;
-    std::ranges::sort(candidates, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-    out.reserve(std::min(candidates.size(), maxBlocks));
-    for (const auto& [seen, block] : candidates) {
-        if (std::ranges::find(out, block) != out.end()) continue;
-        out.push_back(block);
-        if (out.size() >= maxBlocks) break;
+    std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+        if (a.parkNanoseconds != b.parkNanoseconds) return a.parkNanoseconds > b.parkNanoseconds;
+        if (a.lastFault != b.lastFault) return a.lastFault > b.lastFault;
+        if (a.lastLanded != b.lastLanded) return a.lastLanded > b.lastLanded;
+        return a.block < b.block;
+    });
+    const auto count = std::min(candidates.size(), maxBlocks);
+    out.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& item = candidates[index];
+        const auto mask = item.pageMask != 0u ? item.pageMask : static_cast<std::uint16_t>(0xffffu);
+        out.push_back(LearnedBlock{item.block, mask});
     }
 }
 
@@ -461,7 +496,7 @@ bool HasLearnedBlocks() {
     return Shared().HasLearnedBlocks();
 }
 
-void CopyLearnedBlocks(std::vector<std::uint64_t>& out, std::size_t maxBlocks) {
+void CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks) {
     Shared().CopyLearnedBlocks(out, maxBlocks);
 }
 

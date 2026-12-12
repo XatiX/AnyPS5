@@ -35,8 +35,12 @@ std::uint8_t PageTable::noteWritten(Region& region, std::size_t slot, std::uint3
     auto& last = region.lastConsume[slot];
     if (last == epoch) {
         ++counts.sameFrameWrites;
+        auto& same = region.sameFrameCount[slot];
+        if (same < 255u) ++same;
+        if (framePaced && same >= 2u && streak < BusyAfterWrites) streak = BusyAfterWrites;
         return streak;
     }
+    region.sameFrameCount[slot] = 0;
     const auto consecutive = last + 1 == epoch ? static_cast<std::uint8_t>(std::min<int>(streak + 1, 255)) : std::uint8_t{1};
     if (framePaced) {
         auto& history = region.history[slot];
@@ -55,6 +59,7 @@ std::uint8_t PageTable::noteWritten(Region& region, std::size_t slot, std::uint3
 void PageTable::forget(Region& region, std::size_t slot) {
     region.streak[slot] = 0;
     region.history[slot] = 0;
+    region.sameFrameCount[slot] = 0;
 }
 
 PageTable::Region* PageTable::tracked(std::uint64_t page) const {

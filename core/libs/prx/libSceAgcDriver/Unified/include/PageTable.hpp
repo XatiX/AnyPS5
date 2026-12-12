@@ -214,6 +214,7 @@ private:
         std::array<std::uint64_t, RegionPages> openHash{};
         std::array<std::uint8_t, RegionPages> streak{};
         std::array<std::uint8_t, RegionPages> history{};
+        std::array<std::uint8_t, RegionPages> sameFrameCount{};
         std::array<std::uint32_t, RegionPages> busyUntil{};
         std::array<std::uint32_t, RegionPages> lastConsume{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> listed{};

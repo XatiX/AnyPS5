@@ -16,7 +16,7 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
   - `core/libs/prx/libc/include/WindowsMappings.hpp`
 - **What Windows does:**
   - `MemoryCore::Install()` registers `tryPrepareGuestHostWrite` via `GuestArenaSetGpuHostWriteFastHook_nid_no_patch`, which avoids the slow `MemoryCore` mutex path on host writes to guest-mapped memory (`APS5_RECODE_FAST_HOST_WRITES`).
-  - When `APS5_RECODE_NO_PROTECT_OWNER` is unset, `protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch)` tracks page protection caps and pinned pages in `WindowsMappings` (using a coalesced interval map `coreCaps` rather than per-4 KiB-page entries) so guest `mprotect`/`VirtualProtect` calls and HLE host writes coordinate without racing the GPU fault handler.
+  - When `APS5_RECODE_NO_PROTECT_OWNER` is unset, `protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch)` tracks page protection caps and pinned pages in `WindowsMappings` (using a coalesced interval map `coreCaps` rather than per-4 KiB-page entries, and skipping no-op `VirtualProtect` syscalls in `trackProtectLocked` when `cap == CapNone` over uncapped guest views) so guest `mprotect`/`VirtualProtect` calls and HLE host writes coordinate without racing the GPU fault handler.
 - **What Linux does today:**
   - `MemoryCore::Install()` skips `GuestArenaSetGpuHostWriteFastHook_nid_no_patch` and `protector.Track(...)`, falling back to `prepareGuestHostWrite` (`GuestArenaSetGpuHostWriteHook_nid_no_patch`) without protection-owner tracking.
 - **Linux equivalent needed:**

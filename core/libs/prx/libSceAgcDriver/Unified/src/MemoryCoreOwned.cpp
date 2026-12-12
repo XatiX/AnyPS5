@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1157,11 +1158,11 @@ std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchS
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr || !HasHotPages() || written.Empty()) return {};
     const auto limit = std::max(current->Completed(), batchSerial);
-    std::vector<std::uint64_t> aheadBlocks;
+    std::vector<ReadbackAhead::LearnedBlock> aheadBlocks;
     if (ReadbackAhead::Enabled() && ReadbackAhead::HasLearnedBlocks()) ReadbackAhead::CopyLearnedBlocks(aheadBlocks);
     std::vector<std::uint64_t> due;
     std::vector<std::uint64_t> landedBlocks;
-    constexpr std::size_t MaxBatchHotPages = 512u;
+    constexpr std::size_t MaxBatchHotPages = 1024u;
     {
         MemoryCoreHold lock(mutex);
         std::erase_if(hot, [](const Hot& entry) { return entry.life == 0; });
@@ -1170,16 +1171,20 @@ std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchS
             --entry.life;
             if (due.size() < MaxBatchHotPages && pages.StateOf(entry.page) == PageState::GpuOwned && written.Any(entry.page, PageBytes) && written.Pending(entry.page, PageBytes) <= limit) due.push_back(entry.page);
         }
-        for (const auto block : aheadBlocks) {
+        for (const auto& block : aheadBlocks) {
             if (due.size() >= MaxBatchHotPages) break;
             bool took = false;
-            const auto first = pageOf(block);
-            for (auto page = first; page < first + ReadbackAhead::BlockBytes && due.size() < MaxBatchHotPages; page += PageBytes) {
+            const auto first = pageOf(block.block);
+            std::uint16_t mask = block.pageMask;
+            while (mask != 0u && due.size() < MaxBatchHotPages) {
+                const auto bit = static_cast<std::uint64_t>(std::countr_zero(mask));
+                mask = static_cast<std::uint16_t>(mask & (mask - 1u));
+                const auto page = first + bit * PageBytes;
                 if (pages.StateOf(page) != PageState::GpuOwned || !written.Any(page, PageBytes) || written.Pending(page, PageBytes) > limit) continue;
                 due.push_back(page);
                 took = true;
             }
-            if (took) landedBlocks.push_back(block);
+            if (took) landedBlocks.push_back(block.block);
         }
     }
     if (!landedBlocks.empty()) ReadbackAhead::NoteInlineLanded(landedBlocks);

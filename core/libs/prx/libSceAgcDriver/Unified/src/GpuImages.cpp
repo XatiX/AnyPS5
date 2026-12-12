@@ -819,6 +819,7 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
         }
         indexSource(key, result.source, static_cast<bool>(result.current));
         entries[key] = {std::move(result), requests, now, false, 0u};
+        ++spanVersion;
         ++bound;
     }
     if (!later.empty()) clearSeen = true;
@@ -859,6 +860,7 @@ std::size_t Directory::retireKeys(std::span<const Key> dropped, std::uint64_t se
     if (count != 0u) {
         clearSeen = true;
         ++epoch;
+        ++spanVersion;
     }
     return count;
 }
@@ -982,6 +984,7 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
         outcome = Recheck::Updated;
     }
     ++epoch;
+    ++spanVersion;
     if (entry.bound.source != oldSource || (oldSource == nullptr && static_cast<bool>(entry.bound.current) != oldHadCurrent)) {
         unindexSource(key, oldSource);
         indexSource(key, entry.bound.source, static_cast<bool>(entry.bound.current));
@@ -1095,6 +1098,7 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
         }
         indexSource(streamKey.key, result.source, static_cast<bool>(result.current));
         entries[streamKey.key] = {std::move(result), requests, now, true, events};
+        ++spanVersion;
         ++counts.keysInserted;
         ++changed;
     }
@@ -1756,6 +1760,48 @@ Counts DeviceTable::Totals() const {
     counts.dead = directory.Dead();
     counts.pending = directory.Pending();
     return counts;
+}
+
+void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, bool& unbounded) const {
+    out.clear();
+    unbounded = false;
+    if (entries.empty()) return;
+    out.reserve(entries.size());
+    for (const auto& [key, entry] : entries) {
+        if (entry.bound.address == 0u || entry.bound.bytes == 0u) {
+            unbounded = true;
+            out.clear();
+            return;
+        }
+        out.emplace_back(entry.bound.address, entry.bound.address + entry.bound.bytes);
+    }
+    std::ranges::sort(out);
+    std::size_t write = 0;
+    for (const auto& span : out) {
+        if (write != 0u && span.first <= out[write - 1u].second) {
+            out[write - 1u].second = std::max(out[write - 1u].second, span.second);
+            continue;
+        }
+        out[write++] = span;
+    }
+    out.resize(write);
+}
+
+bool DeviceTable::OverlapsLive(std::uint64_t begin, std::uint64_t end) const {
+    if (end <= begin) return false;
+    std::lock_guard lock(mutex);
+    const auto version = directory.SpanVersion();
+    if (liveSpansVersion != version) {
+        directory.CopyLiveSpans(liveSpans, hasUnboundedLive);
+        liveSpansVersion = version;
+    }
+    if (hasUnboundedLive) return true;
+    if (liveSpans.empty()) return false;
+    const auto it = std::upper_bound(liveSpans.begin(), liveSpans.end(), begin, [](std::uint64_t value, const std::pair<std::uint64_t, std::uint64_t>& span) {
+        return value < span.first;
+    });
+    if (it != liveSpans.begin() && std::prev(it)->second > begin) return true;
+    return it != liveSpans.end() && it->first < end;
 }
 
 void Install(DeviceTable* table) {

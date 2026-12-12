@@ -527,18 +527,20 @@ constexpr std::uint32_t PoolSets = 2048;
 constexpr std::uint32_t PoolBuffers = 16384;
 constexpr std::uint32_t StaticPoolSets = 4096;
 constexpr std::uint32_t StaticPoolBuffers = 16384;
-constexpr std::uint64_t MapBudgetBytes = 48ull << 20u;
-constexpr std::uint64_t SpareMapBudgetBytes = 16ull << 20u;
-constexpr std::size_t TableImagesBound = 512;
+constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
+constexpr std::uint64_t SpareMapBudgetBytes = 64ull << 20u;
+constexpr std::size_t TableImagesBound = 1024;
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 struct MapBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t serial = 0;
+    std::uint64_t lastUse = 0;
 };
 
 struct TableImages {
     static constexpr std::size_t OwnerBlockSize = 64u;
+    std::uint64_t lineage = 0;
     std::weak_ptr<const Tables::Mirror> base;
     const Tables::Mirror* basePtr = nullptr;
     std::shared_ptr<const Tables::Mirror> bound;
@@ -1047,7 +1049,7 @@ bool overlapsDispatches() {
 }
 
 constexpr std::uint32_t DispatchRunKey = 1u;
-constexpr std::size_t RunAccessLimit = 128u;
+constexpr std::size_t RunAccessLimit = 512u;
 
 void mergeRunAccesses(std::vector<Graphics::Recorder::RunAccess>& accesses) {
     std::sort(accesses.begin(), accesses.end(), [](const auto& left, const auto& right) { return left[2] != right[2] ? left[2] < right[2] : left[0] < right[0]; });
@@ -3628,9 +3630,13 @@ public:
         staticPools.clear();
         mapRetireEpoch = 0;
         maps.clear();
+        retiredMaps.clear();
         spareMaps.clear();
+        mapUploadScratch.clear();
         lastMapId = 0;
         lastMapHandle = VK_NULL_HANDLE;
+        lastMapEntry = nullptr;
+        mapUseClock = 0;
         mapBytes = 0;
         spareMapBytes = 0;
         copiedKnownCache.fill({});
@@ -3641,6 +3647,7 @@ public:
         cleanConsumeCache.fill({});
         staticSetCache.fill({});
         tableImages.clear();
+        lineageLastId.clear();
         recordTables.clear();
         tableImagesSweepAt = TableImagesBound;
         lastTableLineage = 0;
@@ -4149,39 +4156,86 @@ private:
         return handle;
     }
 
+    void retireMapId(std::uint64_t id) {
+        if (id == 0u) return;
+        const auto found = maps.find(id);
+        if (found == maps.end()) return;
+        if (id == lastMapId) {
+            lastMapId = 0;
+            lastMapHandle = VK_NULL_HANDLE;
+            lastMapEntry = nullptr;
+        }
+        mapBytes -= found->second.buffer->Bytes().size();
+        retiredMaps.push_back(std::move(found->second));
+        maps.erase(found);
+        totals.mapRetired++;
+    }
+
     VkBuffer mapBuffer(const Context& context, const Tables::Mirror& mirror, std::uint64_t serial, std::uint64_t completed) {
         if (mirror.id != 0u && mirror.id == lastMapId && lastMapHandle != VK_NULL_HANDLE) {
+            if (lastMapEntry != nullptr) {
+                lastMapEntry->serial = serial;
+                lastMapEntry->lastUse = ++mapUseClock;
+            }
             totals.mapHits++;
             return lastMapHandle;
         }
         if (const auto found = maps.find(mirror.id); found != maps.end()) {
             found->second.serial = serial;
+            found->second.lastUse = ++mapUseClock;
             totals.mapHits++;
             lastMapId = mirror.id;
             lastMapHandle = found->second.buffer->Handle();
+            lastMapEntry = &found->second;
             return lastMapHandle;
         }
+        bool destroyedAny = false;
+        for (std::size_t index = 0; index < retiredMaps.size();) {
+            if (retiredMaps[index].serial > completed) {
+                ++index;
+                continue;
+            }
+            auto retired = std::move(retiredMaps[index]);
+            retiredMaps[index] = std::move(retiredMaps.back());
+            retiredMaps.pop_back();
+            const auto retiredBytes = retired.buffer->Bytes().size();
+            if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
+                spareMaps[retiredBytes].push_back(std::move(retired.buffer));
+                spareMapBytes += retiredBytes;
+            } else {
+                destroyedAny = true;
+            }
+        }
         if (mapBytes > MapBudgetBytes) {
-            for (auto at = maps.begin(); at != maps.end() && mapBytes > MapBudgetBytes / 2u;) {
-                if (at->second.serial > completed) {
-                    ++at;
-                    continue;
-                }
+            const auto targetBytes = (MapBudgetBytes * 3u) / 4u;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> evictable;
+            evictable.reserve(maps.size());
+            for (const auto& [id, entry] : maps) {
+                if (entry.serial <= completed) evictable.emplace_back(entry.lastUse, id);
+            }
+            std::ranges::sort(evictable);
+            for (const auto& [used, id] : evictable) {
+                if (mapBytes <= targetBytes) break;
+                const auto at = maps.find(id);
+                if (at == maps.end()) continue;
                 if (at->first == lastMapId) {
                     lastMapId = 0;
                     lastMapHandle = VK_NULL_HANDLE;
+                    lastMapEntry = nullptr;
                 }
                 const auto retiredBytes = at->second.buffer->Bytes().size();
                 mapBytes -= retiredBytes;
                 if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
                     spareMaps[retiredBytes].push_back(std::move(at->second.buffer));
                     spareMapBytes += retiredBytes;
+                } else {
+                    destroyedAny = true;
                 }
-                at = maps.erase(at);
+                maps.erase(at);
                 totals.mapRetired++;
-                mapRetireEpoch++;
             }
         }
+        if (destroyedAny) mapRetireEpoch++;
         const auto& words = mirror.source != nullptr ? mirror.source->map : mirror.map;
         const auto bytes = std::max<std::size_t>(words.size() * sizeof(std::uint32_t), 16u);
         const auto allocBytes = std::bit_ceil(std::max<std::size_t>(bytes, std::size_t{4096}));
@@ -4193,15 +4247,22 @@ private:
         } else {
             buffer = std::make_shared<Graphics::Buffer>(context, allocBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ResidencyService::ShaderReadMemory(context, allocBytes));
         }
-        std::memcpy(buffer->Bytes().data(), words.data(), words.size() * sizeof(std::uint32_t));
-        for (const auto& [position, slot] : mirror.overrides) {
-            if (position < words.size()) std::memcpy(buffer->Bytes().data() + static_cast<std::size_t>(position) * sizeof(std::uint32_t), &slot, sizeof(slot));
+        if (mirror.overrides.empty()) {
+            std::memcpy(buffer->Bytes().data(), words.data(), words.size() * sizeof(std::uint32_t));
+        } else {
+            mapUploadScratch.assign(words.begin(), words.end());
+            for (const auto& [position, slot] : mirror.overrides) {
+                if (position < mapUploadScratch.size()) mapUploadScratch[position] = slot;
+            }
+            std::memcpy(buffer->Bytes().data(), mapUploadScratch.data(), mapUploadScratch.size() * sizeof(std::uint32_t));
         }
         const auto handle = buffer->Handle();
         mapBytes += buffer->Bytes().size();
-        maps[mirror.id] = {std::move(buffer), serial};
+        auto& stored = maps[mirror.id];
+        stored = {std::move(buffer), serial, ++mapUseClock};
         lastMapId = mirror.id;
         lastMapHandle = handle;
+        lastMapEntry = &stored;
         totals.mapUploads++;
         totals.mapUploadBytes += bytes;
         return handle;
@@ -7185,7 +7246,10 @@ private:
         if (tableImages.size() >= tableImagesSweepAt) {
             TableReaper::RetiredBatch batch;
             for (auto it = tableImages.begin(); it != tableImages.end();) {
-                if (it->second.base.expired()) {
+                const auto lin = it->second.lineage != 0u ? lineageLastId.find(it->second.lineage) : lineageLastId.end();
+                const bool isLatestLineage = lin != lineageLastId.end() && lin->second == it->first;
+                if (it->second.base.expired() && !isLatestLineage) {
+                    if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
                     batch.tables.push_back(std::move(it->second));
                     it = tableImages.erase(it);
                 } else {
@@ -7200,6 +7264,10 @@ private:
                 std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evictCount), ages.end());
                 for (std::size_t i = 0; i < evictCount; ++i) {
                     if (const auto it = tableImages.find(ages[i].second); it != tableImages.end()) {
+                        if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
+                        if (it->second.lineage != 0u) {
+                            if (const auto lin = lineageLastId.find(it->second.lineage); lin != lineageLastId.end() && lin->second == it->first) lineageLastId.erase(lin);
+                        }
                         batch.tables.push_back(std::move(it->second));
                         tableImages.erase(it);
                     }
@@ -7231,7 +7299,10 @@ private:
             if (!released) return;
             held.retiredPositions.clear();
             held.retiredScanAll = true;
-            if (held.bound != nullptr) retiredBatch.bounds.push_back(std::move(held.bound));
+            if (held.bound != nullptr) {
+                retireMapId(held.bound->id);
+                retiredBatch.bounds.push_back(std::move(held.bound));
+            }
             totals.tableImageEntriesDropped++;
         };
         const auto releaseRetiredAt = [&](TableImages& held, const Images::Surface* surface, std::size_t position) {
@@ -7244,7 +7315,10 @@ private:
                 if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
                 if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
                 if (!held.retiredScanAll) held.retiredPositions.push_back(position);
-                if (held.bound != nullptr) retiredBatch.bounds.push_back(std::move(held.bound));
+                if (held.bound != nullptr) {
+                    retireMapId(held.bound->id);
+                    retiredBatch.bounds.push_back(std::move(held.bound));
+                }
                 totals.tableImageEntriesDropped++;
             }
         };
@@ -7277,7 +7351,10 @@ private:
         if (keepsOverwrittenTableImages() && surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) {
             createdScratch.clear();
             const auto wake = [&](TableImages& held) {
-                if (held.bound != nullptr) retiredBatch.bounds.push_back(std::move(held.bound));
+                if (held.bound != nullptr) {
+                    retireMapId(held.bound->id);
+                    retiredBatch.bounds.push_back(std::move(held.bound));
+                }
             };
             if (!surfaces->CreatedSince(createdCursor, createdScratch)) {
                 for (auto& [lineage, held] : tableImages) {
@@ -7304,8 +7381,61 @@ private:
         }
         const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
+        bool seededFromPred = false;
         if (entryPtr == nullptr) {
-            entryPtr = &tableImages[tableKey];
+            auto found = tableImages.find(tableKey);
+            if (found == tableImages.end() && base->lineage != 0u) {
+                if (const auto linIt = lineageLastId.find(base->lineage); linIt != lineageLastId.end() && linIt->second != tableKey) {
+                    const auto predKey = linIt->second;
+                    if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
+                        if (predIt->second.base.expired()) {
+                            TableImages stolen = std::move(predIt->second);
+                            if (stolen.bound != nullptr) {
+                                retireMapId(stolen.bound->id);
+                                retiredBatch.bounds.push_back(std::move(stolen.bound));
+                            }
+                            if (!sweepsAll) {
+                                for (std::size_t pos = 0; pos < stolen.indexedRecords.size(); ++pos) {
+                                    const auto* surface = stolen.indexedRecords[pos];
+                                    if (surface == nullptr) continue;
+                                    if (const auto rt = recordTables.find(surface); rt != recordTables.end()) {
+                                        for (auto& [k, p] : rt->second) {
+                                            if (k == predKey && p == pos) k = tableKey;
+                                        }
+                                    }
+                                }
+                            }
+                            stolen.overwritten.clear();
+                            tableImages.erase(predIt);
+                            found = tableImages.emplace(tableKey, std::move(stolen)).first;
+                        } else {
+                            auto& pred = predIt->second;
+                            if (pred.retirements != retirements) releaseRetired(pred);
+                            TableImages seeded;
+                            seeded.lineage = base->lineage;
+                            seeded.depths = pred.depths;
+                            seeded.sharedStamp = pred.sharedStamp;
+                            seeded.imagesStamp = pred.imagesStamp;
+                            seeded.retirements = pred.retirements;
+                            seeded.index = pred.index;
+                            seeded.elements = pred.elements;
+                            seeded.slots = pred.slots;
+                            seeded.memory = pred.memory;
+                            seeded.owners = pred.owners;
+                            seeded.records = pred.records;
+                            seeded.indexedRecords.assign(pred.records.size(), nullptr);
+                            seeded.depthPositions = pred.depthPositions;
+                            seeded.hasUnowned = pred.hasUnowned;
+                            found = tableImages.emplace(tableKey, std::move(seeded)).first;
+                            seededFromPred = true;
+                        }
+                    }
+                }
+            }
+            if (found == tableImages.end()) found = tableImages.emplace(tableKey, TableImages{}).first;
+            entryPtr = &found->second;
+            entryPtr->lineage = base->lineage;
+            if (base->lineage != 0u) lineageLastId[base->lineage] = tableKey;
             lastTableLineage = tableKey;
             lastTableEntry = entryPtr;
         }
@@ -7602,7 +7732,7 @@ private:
                 if (stale[position]) rebind.push_back(position);
             }
         }
-        totals.rebindSub[0] += elapsed(tMark);
+        if (splitTimers) totals.rebindSub[0] += elapsed(tMark);
         SampledHoist hoist;
         if (!rebind.empty()) {
             hoist.table = Resolve::Surfaces();
@@ -7619,15 +7749,21 @@ private:
         }
         auto& refusedImage = lastRefusedImage();
         bool memoryChanged = false;
+        bool anyOverrideChanged = fresh || rebased || entry.bound == nullptr;
+        bool anyOwnerChanged = fresh || rebased || entry.bound == nullptr;
+        const bool prevReportsStores = entry.reportsStores;
         for (const auto position : rebind) {
             const auto& deferred = entry.elements[position];
             if (!refusedImage.empty()) refusedImage.clear();
             const auto prevMemory = entry.memory[position];
+            const auto prevSlot = entry.slots[position];
+            const auto* prevOwner = entry.owners[position].get();
+            const bool prevRecordNull = entry.records[position] == nullptr;
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
                 if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
-                const auto storageMark = TickClock::now();
+                const auto storageMark = splitTimers ? TickClock::now() : TickClock::time_point{};
                 auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
-                totals.rebindSub[3] += elapsed(storageMark);
+                if (splitTimers) totals.rebindSub[3] += elapsed(storageMark);
                 if (record == nullptr && tableStoresReported(*base)) {
                     const auto why = "table storage element without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + "): a store to it faults";
                     noteImage(stage, Downgrades::Kind::TableStorageRejected, deferred.index, deferred.request, why.c_str());
@@ -7637,9 +7773,12 @@ private:
                     retireOwnerBlockAt(position);
                     entry.owners[position].reset();
                     entry.records[position].reset();
+                    if (prevSlot != 0u || !prevRecordNull) anyOverrideChanged = true;
+                    if (prevOwner != nullptr) anyOwnerChanged = true;
                     continue;
                 }
                 if (record == nullptr) {
+                    if (entry.bound != nullptr) retireMapId(entry.bound->id);
                     entry.bound.reset();
                     const auto why = "table storage image without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + ")";
                     noteImage(stage, Downgrades::Kind::UpstreamStorage, deferred.index, deferred.request, why.c_str());
@@ -7648,14 +7787,17 @@ private:
                 }
                 entry.memory[position] = {record->key.address, record->key.bytes};
                 if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
-                retireOwnerBlockAt(position);
+                if (entry.slots[position] != prevSlot || prevRecordNull) anyOverrideChanged = true;
+                if (record.get() != prevOwner) {
+                    retireOwnerBlockAt(position);
+                    anyOwnerChanged = true;
+                }
                 entry.owners[position] = record;
                 entry.records[position] = std::move(record);
                 continue;
             }
-            const auto slotMark = TickClock::now();
+            const auto slotMark = splitTimers ? TickClock::now() : TickClock::time_point{};
             const auto hitsBefore = totals.sampledMemoHits;
-            retireOwnerBlockAt(position);
             std::uint64_t keptAddress = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
             const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist);
@@ -7684,13 +7826,19 @@ private:
                 totals.tableOverwrittenKept++;
             }
             const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr);
-            totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
+            if (splitTimers) totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
+                if (entry.bound != nullptr) retireMapId(entry.bound->id);
                 entry.bound.reset();
                 const auto why = "table image without a record (" + (refusedImage.empty() ? std::string(Resolve::Surfaces() == nullptr ? "no surface table" : "not held") : refusedImage) + ")";
                 noteImage(stage, Downgrades::Kind::UpstreamSampled, deferred.index, deferred.request, why.c_str());
                 reason = why;
                 return false;
+            }
+            if (entry.slots[position] != prevSlot) anyOverrideChanged = true;
+            if (entry.owners[position].get() != prevOwner) {
+                retireOwnerBlockAt(position);
+                anyOwnerChanged = true;
             }
             if (entry.records[position] != nullptr) {
                 entry.memory[position] = {entry.records[position]->key.address, entry.records[position]->key.bytes};
@@ -7705,8 +7853,10 @@ private:
             if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
         }
         if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
-        totals.tableSplit[2] += elapsed(tMark);
-        tMark = TickClock::now();
+        if (splitTimers) {
+            totals.tableSplit[2] += elapsed(tMark);
+            tMark = TickClock::now();
+        }
         if (fresh || (rebased && !inPlaceRebase)) {
             entry.depthPositions.clear();
             const auto depthCount = std::min(entry.records.size(), entry.owners.size());
@@ -7726,17 +7876,57 @@ private:
         }
         if (!sweepsAll) {
             if (entry.indexedRecords.size() < entry.records.size()) entry.indexedRecords.resize(entry.records.size(), nullptr);
-            for (const auto position : rebind) {
-                if (position >= entry.records.size()) continue;
-                const auto* surface = entry.records[position].get();
-                if (surface == nullptr || entry.indexedRecords[position] == surface) continue;
-                entry.indexedRecords[position] = surface;
-                recordTables[surface].emplace_back(tableKey, position);
+            if (seededFromPred) {
+                for (std::size_t position = 0; position < entry.records.size(); ++position) {
+                    const auto* surface = entry.records[position].get();
+                    if (surface == nullptr || entry.indexedRecords[position] == surface) continue;
+                    entry.indexedRecords[position] = surface;
+                    recordTables[surface].emplace_back(tableKey, position);
+                }
+            } else {
+                for (const auto position : rebind) {
+                    if (position >= entry.records.size()) continue;
+                    const auto* surface = entry.records[position].get();
+                    if (surface == nullptr || entry.indexedRecords[position] == surface) continue;
+                    entry.indexedRecords[position] = surface;
+                    recordTables[surface].emplace_back(tableKey, position);
+                }
             }
         }
         entry.reportsStores = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
+        if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
+        if (needsIndexBuild) entry.index.Build(entry.memory);
+        else if (memoryChanged) entry.index.Update(entry.memory, rebind);
+        const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
+        if (!fresh && !rebased && !entry.hasUnowned) {
+            for (const auto position : rebind) {
+                if (position < ownCount && entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
+                    entry.hasUnowned = true;
+                    break;
+                }
+            }
+        } else {
+            entry.hasUnowned = false;
+            for (std::size_t position = 0; position < ownCount; ++position) {
+                if (entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
+                    entry.hasUnowned = true;
+                    break;
+                }
+            }
+        }
+        entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
+        if (!anyOverrideChanged && !anyOwnerChanged && entry.bound != nullptr) {
+            if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty() || ownerBlockRetired.bound != nullptr) {
+                tableReaper().Enqueue(std::move(ownerBlockRetired));
+            }
+            outTableMap = entry.bound;
+            totals.tableImageBinds += rebind.size();
+            noteTableStorage(context, entry);
+            if (splitTimers) totals.tableSplit[3] += elapsed(tMark);
+            return true;
+        }
         auto bound = std::make_shared<Tables::Mirror>();
-        bound->id = nextTableImagesId++;
+        bound->id = (!anyOverrideChanged && entry.bound != nullptr) ? entry.bound->id : nextTableImagesId++;
         bound->lineage = base->lineage;
         bound->slotBase = base->slotBase;
         static const bool copiesMaps = std::getenv("APS5_RECODE_TABLE_MAP_COPY") != nullptr;
@@ -7785,27 +7975,10 @@ private:
             }
             if (entry.ownerBlocks[b] != nullptr) bound->owners.push_back(entry.ownerBlocks[b]);
         }
-        if (needsIndexBuild) entry.index.Build(entry.memory);
-        else if (memoryChanged) entry.index.Update(entry.memory, rebind);
-        const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
-        if (!fresh && !rebased && !entry.hasUnowned) {
-            for (const auto position : rebind) {
-                if (position < ownCount && entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
-                    entry.hasUnowned = true;
-                    break;
-                }
-            }
-        } else {
-            entry.hasUnowned = false;
-            for (std::size_t position = 0; position < ownCount; ++position) {
-                if (entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
-                    entry.hasUnowned = true;
-                    break;
-                }
-            }
+        if (entry.bound != nullptr) {
+            if (entry.bound->id != bound->id) retireMapId(entry.bound->id);
+            ownerBlockRetired.bound = std::move(entry.bound);
         }
-        entry.depths = Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0};
-        if (entry.bound != nullptr) ownerBlockRetired.bound = std::move(entry.bound);
         if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty() || ownerBlockRetired.bound != nullptr) {
             tableReaper().Enqueue(std::move(ownerBlockRetired));
         }
@@ -8822,6 +8995,7 @@ private:
         }
         const bool runs = overlapsDispatches();
         bool joined = false;
+        Graphics::Recorder::RunImageReader imageReader{};
         if (runs) {
             runAccessScratch.clear();
             for (std::size_t index = 0; index < dispatch.uses.size(); ++index) {
@@ -8834,13 +9008,33 @@ private:
                 if (bytes != 0u) runAccessScratch.push_back({address, address + bytes, Graphics::Recorder::RunAccessBuffer});
             }
             if (indirect) runAccessScratch.push_back({dispatch.operation.dispatch.indirectAddress, dispatch.operation.dispatch.indirectAddress + 3u * sizeof(std::uint32_t), Graphics::Recorder::RunAccessBuffer});
-            if (!written.empty()) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessImage | Graphics::Recorder::RunAccessWritten});
-            if (gpuImagesProgram(dispatch) != nullptr) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessImage});
+            for (const auto& texture : written) {
+                if (texture != nullptr && texture->Descriptor().baseAddress != 0u && texture->GuestBytes() != 0u) {
+                    const auto addr = texture->Descriptor().baseAddress;
+                    runAccessScratch.push_back({addr, addr + texture->GuestBytes(), Graphics::Recorder::RunAccessImage | Graphics::Recorder::RunAccessWritten});
+                } else {
+                    runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessImage | Graphics::Recorder::RunAccessWritten});
+                }
+            }
+            for (const auto& record : writtenRecords) {
+                if (record != nullptr && record->key.address != 0u && record->key.bytes != 0u) {
+                    runAccessScratch.push_back({record->key.address, record->key.address + record->key.bytes, Graphics::Recorder::RunAccessImage | Graphics::Recorder::RunAccessWritten});
+                }
+            }
+            if (gpuImagesProgram(dispatch) != nullptr) {
+                if (auto* gpuTable = GpuImages::Installed(); gpuTable != nullptr) {
+                    imageReader = {[](void* ctx, std::uint64_t begin, std::uint64_t end) {
+                        return static_cast<const GpuImages::DeviceTable*>(ctx)->OverlapsLive(begin, end);
+                    }, gpuTable};
+                } else {
+                    runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessImage});
+                }
+            }
             mergeRunAccesses(runAccessScratch);
         }
         const bool runWasOpen = runs && recorder->RunOpen();
         VkAccessFlags covered = 0u;
-        const auto commands = runs ? recorder->OverlapCommands(DispatchRunKey, {}, runAccessScratch, &covered, joined) : recorder->Commands(&covered);
+        const auto commands = runs ? recorder->OverlapCommands(DispatchRunKey, {}, runAccessScratch, &covered, joined, imageReader) : recorder->Commands(&covered);
         if (joined) {
             totals.dispatchesOverlapped++;
         } else if (runWasOpen) {
@@ -8958,7 +9152,7 @@ private:
             }
         }
         watchOnGpu(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), dispatch.operation.queue, dispatch.operation.submission);
-        if (runs) recorder->DeferDispatchBarrier(DispatchRunKey, {}, runAccessScratch);
+        if (runs) recorder->DeferDispatchBarrier(DispatchRunKey, {}, runAccessScratch, imageReader);
         else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_HOST_READ_BIT);
         finishHangMark(context, commands);
         if (hangMarking()) {
@@ -9496,6 +9690,14 @@ private:
             const auto recEnd = recBegin + record->key.bytes;
             const auto maxCoverBytes = std::max(record->key.bytes * 2u, record->key.bytes + 65536u);
             bool writeOnlyCovered = work.uses.size() == 1u && work.uses[0].write && writerRanges.size() == 1u && writerRanges[0].first <= recBegin && writerRanges[0].first + writerRanges[0].second >= recEnd;
+            if (writeOnlyCovered) {
+                for (const auto& [readBegin, readBytes] : work.decodeReads) {
+                    if (readBytes != 0u && readBegin < recEnd && readBegin + readBytes > recBegin) {
+                        writeOnlyCovered = false;
+                        break;
+                    }
+                }
+            }
             if (!writeOnlyCovered) {
                 bool hasCoveringWriteOnly = false;
                 bool hasOverlappingRead = false;
@@ -13220,7 +13422,11 @@ private:
     std::uint64_t mapRetireEpoch = 0;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> outputs;
     std::unordered_map<std::uint64_t, MapBuffer> maps;
+    std::vector<MapBuffer> retiredMaps;
     std::unordered_map<std::size_t, std::vector<std::shared_ptr<Graphics::Buffer>>> spareMaps;
+    std::vector<std::uint32_t> mapUploadScratch;
+    MapBuffer* lastMapEntry = nullptr;
+    std::uint64_t mapUseClock = 0;
     std::uint64_t mapBytes = 0;
     std::uint64_t spareMapBytes = 0;
     struct DrawPipelineFastEntry {
@@ -13245,6 +13451,7 @@ private:
     };
     std::array<DrawPipelineFastEntry, 2048> drawPipelineFastCache{};
     std::unordered_map<std::uint64_t, TableImages> tableImages;
+    std::unordered_map<std::uint64_t, std::uint64_t> lineageLastId;
     std::uint64_t tableImagesClock = 0;
     std::size_t tableImagesSweepAt = TableImagesBound;
     std::uint64_t lastTableLineage = 0;

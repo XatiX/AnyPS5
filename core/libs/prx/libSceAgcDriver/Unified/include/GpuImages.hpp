@@ -259,6 +259,8 @@ public:
     [[nodiscard]] bool TakeClearSeen() { return std::exchange(clearSeen, false); }
     [[nodiscard]] const Counts& Totals() const { return counts; }
     [[nodiscard]] Counts& Mutable() { return counts; }
+    [[nodiscard]] std::uint64_t SpanVersion() const noexcept { return spanVersion; }
+    void CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, bool& unbounded) const;
 
 private:
     struct Probe {
@@ -330,6 +332,7 @@ private:
     std::uint64_t compactedFrame = 0;
     bool clearSeen = false;
     std::uint64_t epoch = 1;
+    std::uint64_t spanVersion = 1;
     std::unordered_map<std::uint64_t, CheckedSet> checkedSets;
     std::vector<std::uint32_t> inserted;
     std::uint32_t causes = 0;
@@ -370,6 +373,7 @@ public:
     [[nodiscard]] std::uint64_t Misses() const { return missesSeen.load(std::memory_order_relaxed); }
     [[nodiscard]] bool Mapped() const { return mapped; }
     void SetPrepareOnce(bool enabled) { prepareOnce = enabled; }
+    [[nodiscard]] bool OverlapsLive(std::uint64_t begin, std::uint64_t end) const;
 
 private:
     struct Rings;
@@ -387,6 +391,9 @@ private:
     const Graphics::Context& context;
     mutable std::mutex mutex;
     Directory directory;
+    mutable std::uint64_t liveSpansVersion = ~std::uint64_t{0};
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> liveSpans;
+    mutable bool hasUnboundedLive = false;
     std::uint32_t ringCapacity;
     std::uint32_t seenSlots = 0;
     std::shared_ptr<Rings> rings;

@@ -14,7 +14,6 @@ std::uint32_t NormalizeFormatComponent(SpirvEmitterState& state, const SpirvBuff
 std::uint32_t NormalizeFormatComponentWidth(SpirvEmitterState& state, SpirvFormatComponentType type, std::uint32_t bits, std::uint32_t raw);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state, std::uint32_t memorySemantics);
-void EmitDeviceAtomicMemoryBarrierIfUsed(SpirvEmitterState& state, bool resultUsed);
 std::uint32_t EmitDsSwizzleTargetLane(SpirvEmitterState& state, std::uint32_t subid, std::uint32_t control);
 
 }

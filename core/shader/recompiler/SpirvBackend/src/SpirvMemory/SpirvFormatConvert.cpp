@@ -429,12 +429,6 @@ void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state) {
     EmitDeviceAtomicMemoryBarrier(state, spv::MemorySemanticsUniformMemoryMask);
 }
 
-void EmitDeviceAtomicMemoryBarrierIfUsed(SpirvEmitterState& state, bool resultUsed) {
-    static const bool forced = std::getenv("APS5_FORCE_ATOMIC_BARRIER") != nullptr;
-    if (!resultUsed && !forced) return;
-    EmitDeviceAtomicMemoryBarrier(state);
-}
-
 std::uint32_t EmitDsSwizzleTargetLane(SpirvEmitterState& state, std::uint32_t subid, std::uint32_t control) {
     if ((control & 0xe000u) == 0xe000u) {
         const std::uint32_t mask = control & 0x1fu;

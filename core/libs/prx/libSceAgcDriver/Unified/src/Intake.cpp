@@ -133,7 +133,22 @@ static bool streamConsumeOnDemand() {
     return on;
 }
 
-void Submit(const DriverDetail::Submission& submission) {
+static std::shared_ptr<DriverDetail::Submission> moveSubmission(DriverDetail::Submission&& submission) {
+    auto moved = std::make_shared<DriverDetail::Submission>();
+    moved->serial = submission.serial;
+    moved->queue = submission.queue;
+    moved->commands = std::move(submission.commands);
+    moved->conditionalEnds = std::move(submission.conditionalEnds);
+    moved->registerLists = std::move(submission.registerLists);
+    moved->shaders = std::move(submission.shaders);
+    moved->flipHandles = std::move(submission.flipHandles);
+    for (const auto& [cursor, request] : submission.flips) moved->flips.emplace(cursor, nullptr);
+    moved->renderingWaits = std::move(submission.renderingWaits);
+    return moved;
+}
+
+template <typename Take>
+static void submitWith(const DriverDetail::Submission& submission, Take&& take) {
     const FrameTimeline::SubmitCost submitCost;
     const bool decoding = Active() || RouteMemory::DrawScope() || recording();
     if (submission.suspend && decoding) Lanes().NoteSuspend();
@@ -155,7 +170,8 @@ void Submit(const DriverDetail::Submission& submission) {
                 return true;
             }();
             static_cast<void>(hooked);
-            Lanes().Push(Copy(submission), true, !submission.flips.empty());
+            const bool hasFlips = !submission.flips.empty();
+            Lanes().Push(take(), true, hasFlips);
             Reports::Report();
             return;
         }
@@ -164,8 +180,16 @@ void Submit(const DriverDetail::Submission& submission) {
         FrameTimeline::NoteConsume(consumeStarted);
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
     }
-    if (decoding) Lanes().Push(Copy(submission));
+    if (decoding) Lanes().Push(take());
     Reports::Report();
+}
+
+void Submit(const DriverDetail::Submission& submission) {
+    submitWith(submission, [&] { return Copy(submission); });
+}
+
+void Submit(DriverDetail::Submission&& submission) {
+    submitWith(submission, [&] { return moveSubmission(std::move(submission)); });
 }
 
 }

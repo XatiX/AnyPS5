@@ -369,7 +369,7 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
     if (mix) {
         const std::uint32_t rounding = floatMode.has_value() ? ((floatMode->floatMode >> 2u) & 3u) << InterpolationRound16Shift : 0u;
         IrF32 result(ir.Emit(IrOpcode::FPInterpolateF16, IrType::F32, {args[0], args[1], args[2], &ir.Constant(rounding)}));
-        if (!fastMath && floatMode.has_value() && (floatMode->floatMode & 0x80u) == 0u) {
+        if (floatMode.has_value() && (floatMode->floatMode & 0x80u) == 0u) {
             const auto magnitude = [&](IrValue& value) -> IrValue& { return ir.BitwiseAnd(ir.BitCastU32(value), ir.Constant(0x7fffffffu)); };
             const auto doubled = [&](IrValue& value) -> IrValue& {
                 IrValue& bits = ir.BitCastU32(value);

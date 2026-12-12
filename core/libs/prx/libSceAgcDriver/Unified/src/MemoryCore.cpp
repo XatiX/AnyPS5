@@ -216,7 +216,7 @@ void MemoryCore::AdvanceFrame() {
     pages.AdvanceFrame();
     if ((frame & 7u) == 0u && pages.AnyWatched()) {
         MemoryCoreHold lock(mutex);
-        protector.Apply(pages.DemoteIdleWatched(frame, 600u));
+        protector.Apply(pages.DemoteIdleWatched(frame, 3600u));
     }
     if (!pages.AnyStreamOrCandidate()) return;
     {
@@ -449,15 +449,17 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     }
     stage(4);
     tallyDirtyRegions(ranges, false);
-    for (const auto& range : ranges) {
+    std::vector<DirtyRange> notifyRanges;
+    if (!ranges.empty()) notifyRanges = ranges;
+    auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
+    stage(5);
+    lock.unlock();
+    hashLock.unlock();
+    for (const auto& range : notifyRanges) {
         Downgrades::WatchTouch("a CPU change found on consume", range.address, range.size);
         Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
     }
-    stage(5);
-    auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     stage(6);
-    lock.unlock();
-    hashLock.unlock();
     storeHashes(changes);
     return narrowed;
 }
@@ -483,13 +485,20 @@ void MemoryCore::reopenRacedDirty(std::span<const ProtectionChange> changes) {
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
-    MemoryCoreHold lock(mutex);
-    std::vector<ProtectionChange> changes;
-    auto ranges = pages.ConsumeDirty(changes);
-    protector.Apply(changes);
-    reopenRacedDirty(changes);
-    for (const auto& range : ranges) Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
-    return narrowShared(std::move(ranges));
+    std::vector<DirtyRange> notifyRanges;
+    std::vector<DirtyRange> narrowed;
+    {
+        MemoryCoreHold lock(mutex);
+        std::vector<ProtectionChange> changes;
+        auto ranges = pages.ConsumeDirty(changes);
+        tryPromoteToWatch(changes);
+        protector.Apply(changes);
+        reopenRacedDirty(changes);
+        if (!ranges.empty()) notifyRanges = ranges;
+        narrowed = narrowShared(std::move(ranges));
+    }
+    for (const auto& range : notifyRanges) Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+    return narrowed;
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
@@ -545,15 +554,17 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     reopenRacedDirty(changes);
     if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());
     tallyDirtyRegions(ranges, true);
-    for (const auto& range : ranges) {
-        Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
-        Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
-    }
+    std::vector<DirtyRange> notifyRanges;
+    if (!ranges.empty()) notifyRanges = ranges;
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
     std::vector<ProtectionChange> toHash;
     if (!changes.empty()) toHash.swap(changes);
     lock.unlock();
     hashLock.unlock();
+    for (const auto& range : notifyRanges) {
+        Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
+        Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+    }
     if (!toHash.empty()) storeHashes(toHash);
     return narrowed;
 }
@@ -1038,7 +1049,9 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
             reopened.push_back(page / PageBytes);
         }
     }
-    protector.Apply(pages.MarkDeviceWritten(address, size, &settledDirty));
+    auto deviceChanges = pages.MarkDeviceWritten(address, size, &settledDirty);
+    tryPromoteToWatch(deviceChanges);
+    protector.Apply(deviceChanges);
     driverPagesSettled.fetch_add((size + PageBytes - 1) / PageBytes, std::memory_order_relaxed);
     if (settledDirty.empty()) return cpuBytes;
     std::ranges::sort(notCpu);

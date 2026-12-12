@@ -181,9 +181,13 @@ public:
     static std::uint32_t TakeDispatchOrder(bool& unordered);
     static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
     using RunAccess = std::array<std::uint64_t, 3>;
+    struct RunImageReader {
+        bool (*overlaps)(void* context, std::uint64_t begin, std::uint64_t end);
+        void* context;
+    };
     static std::uint32_t PeekUnorderedDispatch();
-    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped);
-    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses);
+    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, RunImageReader imageReader = {nullptr, nullptr});
+    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr});
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
@@ -994,6 +998,7 @@ private:
         bool deferredGraphicsBarrier = false;
         std::vector<const void*> deferredRun;
         std::vector<RunAccess> runAccess;
+        RunImageReader runImageReader{nullptr, nullptr};
         std::vector<std::function<void(Recorder&)>> afterRun;
         // The hazard tracker's accesses since its last simulated barrier (see NoteAccess).
         struct Tracker {
@@ -1142,8 +1147,8 @@ private:
     void ensureOpen();
     void flushDeferredDispatch();
     void flushDeferredDispatchComputeOnly();
-    bool runConflict(std::span<const RunAccess> accesses) const;
-    bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
+    bool runConflict(std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}) const;
+    bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader = {nullptr, nullptr}) const;
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
     void flushPendingStore();

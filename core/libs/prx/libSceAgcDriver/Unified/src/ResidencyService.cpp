@@ -38,7 +38,9 @@ namespace Abi = ShaderRecompiler::BdaAbi;
 constexpr std::size_t ImportSpacesKept = 8;
 constexpr unsigned UseGranuleShift = 21;
 constexpr std::size_t StagingMinBytes = std::size_t{1} << 20u;
-constexpr std::size_t StagingIdleBytes = std::size_t{24} << 20u;
+constexpr std::size_t StagingChunkBytes = std::size_t{8} << 20u;
+constexpr std::size_t StagingSuballocMaxBytes = std::size_t{4} << 20u;
+constexpr std::size_t StagingIdleBytes = std::size_t{64} << 20u;
 
 }
 
@@ -134,6 +136,9 @@ void ResidencyService::Detach() {
     ++servedVersion;
     importSpaces.clear();
     cmdCopyBufferFn = nullptr;
+    activeStaging.reset();
+    activeStagingOffset = 0;
+    activeStagingKeptCmd = VK_NULL_HANDLE;
     stagingPool.clear();
     {
         std::lock_guard poolLock(readBackStagingMutex);
@@ -1033,16 +1038,32 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
             Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(takenData + upload.dataOffset, upload.dataSize));
         }
     }
-    auto staging = this->staging(uploadBytes);
+    std::shared_ptr<Graphics::Buffer> staging;
+    std::size_t baseOffset = 0;
+    if (uploadBytes <= StagingSuballocMaxBytes) {
+        const std::size_t alignedOffset = (activeStagingOffset + 255u) & ~std::size_t{255u};
+        if (activeStaging == nullptr || alignedOffset + uploadBytes > activeStaging->Bytes().size()) {
+            activeStaging = this->staging(StagingChunkBytes);
+            activeStagingOffset = 0;
+            activeStagingKeptCmd = VK_NULL_HANDLE;
+            baseOffset = 0;
+        } else {
+            baseOffset = alignedOffset;
+        }
+        activeStagingOffset = baseOffset + uploadBytes;
+        staging = activeStaging;
+    } else {
+        staging = this->staging(uploadBytes);
+    }
     auto bytes = staging->Bytes();
-    std::size_t at = 0;
+    std::size_t at = baseOffset;
     for (const auto& upload : taken) {
         if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
         at += upload.dataSize;
     }
     Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
-    at = 0;
+    at = baseOffset;
     copyRegionsScratch.clear();
     std::uint64_t batchHandle = 0;
     for (const auto& upload : taken) {
@@ -1059,7 +1080,14 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
         copyRegionsScratch.clear();
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT, ResidentAccess);
-    kept.push_back(std::move(staging));
+    if (uploadBytes <= StagingSuballocMaxBytes) {
+        if (activeStagingKeptCmd != commands) {
+            kept.push_back(staging);
+            activeStagingKeptCmd = commands;
+        }
+    } else {
+        kept.push_back(std::move(staging));
+    }
     recordedUploads += taken.size();
     recordedBytes += uploadBytes;
     return taken.size();

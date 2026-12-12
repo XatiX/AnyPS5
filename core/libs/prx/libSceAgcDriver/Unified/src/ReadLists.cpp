@@ -638,7 +638,7 @@ struct Table {
     static constexpr std::size_t Sets = 4096;
     static constexpr std::size_t Stripes = 64;
     std::array<std::mutex, Stripes> stripes;
-    std::array<std::array<Entry, Ways>, Sets> sets{};
+    std::array<std::vector<Entry>, Sets> sets{};
     std::atomic<std::uint64_t> clock{0};
 };
 
@@ -1403,7 +1403,7 @@ Found Lookup(const StageKey& key) {
     std::lock_guard lock(held.stripes[set % Table::Stripes]);
     for (auto& entry : held.sets[set]) {
         if (entry.list == nullptr || !(entry.key == key)) continue;
-        matched[found.count++] = {entry.used, entry.list};
+        if (found.count < Ways) matched[found.count++] = {entry.used, entry.list};
         entry.used = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
     }
     if (found.count > 1u) {
@@ -1432,6 +1432,10 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
             }
             if (entry.list == nullptr && target == nullptr) target = &entry;
         }
+        if (target == nullptr && ways.size() < Ways) {
+            ways.emplace_back();
+            target = &ways.back();
+        }
         if (target == nullptr) return;
     } else {
         for (auto& entry : ways) {
@@ -1448,6 +1452,10 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
                 break;
             }
         }
+    }
+    if (target == nullptr && ways.size() < Ways) {
+        ways.emplace_back();
+        target = &ways.back();
     }
     if (target == nullptr) {
         target = &ways[0];

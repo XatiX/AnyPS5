@@ -232,7 +232,7 @@ struct StageKey {
     [[nodiscard]] std::uint64_t Hash() const;
 };
 
-inline constexpr std::size_t Ways = 16;
+inline constexpr std::size_t Ways = 64;
 
 struct Found {
     std::array<std::shared_ptr<const ReadList>, Ways> lists;

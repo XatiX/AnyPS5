@@ -1429,6 +1429,7 @@ private:
     bool trackProtectLocked(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
+        const bool hadCap = cap == CapNone ? coreCapAnyIn(start, end) : true;
         setCoreCap(start, end, cap);
         bool done = true;
         bool kept = false;
@@ -1444,6 +1445,18 @@ private:
             }
             const auto& view = found->second;
             const auto stop = std::min(end, base + pageBytes);
+            if (cap == CapNone && !hadCap) {
+                if (held != nullptr && !kept) {
+                    for (auto from = cursor; from < stop; from += subpageBytes) {
+                        if (!writable(intended(base, view, from))) {
+                            kept = true;
+                            break;
+                        }
+                    }
+                }
+                cursor = stop;
+                continue;
+            }
             for (auto from = cursor; from < stop;) {
                 const auto applied = capped(intended(base, view, from), cap);
                 auto to = from + subpageBytes;

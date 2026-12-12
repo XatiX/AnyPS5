@@ -2163,6 +2163,7 @@ void Recorder::flushDeferredDispatch() {
     open->deferredGraphicsBarrier = false;
     open->deferredRun.clear();
     open->runAccess.clear();
+    open->runImageReader = {};
     auto after = std::move(open->afterRun);
     open->afterRun.clear();
     constexpr VkPipelineStageFlags dispatchedStages = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -2193,6 +2194,7 @@ void Recorder::flushDeferredDispatchComputeOnly() {
     open->deferredGraphicsBarrier = true;
     open->deferredRun.clear();
     open->runAccess.clear();
+    open->runImageReader = {};
     constexpr VkPipelineStageFlags computeStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
     constexpr VkAccessFlags computeAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, computeStages, VK_ACCESS_SHADER_WRITE_BIT, computeAccess);
@@ -2202,21 +2204,28 @@ void Recorder::flushDeferredDispatchComputeOnly() {
     overlapFlushed.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
+bool Recorder::runConflict(std::span<const RunAccess> accesses, RunImageReader imageReader) const {
+    constexpr std::uint64_t ImageWritten = RunAccessImage | RunAccessWritten;
     for (const auto& access : accesses) {
+        if (open->runImageReader.overlaps != nullptr && (access[2] & ImageWritten) == ImageWritten && open->runImageReader.overlaps(open->runImageReader.context, access[0], access[1])) return true;
         for (const auto& member : open->runAccess) {
             if (((access[2] ^ member[2]) & (RunAccessImage | RunAccessBuffer)) != 0) continue;
             if (!(access[0] < member[1] && member[0] < access[1])) continue;
             if (((access[2] | member[2]) & RunAccessWritten) != 0) return true;
         }
     }
+    if (imageReader.overlaps != nullptr) {
+        for (const auto& member : open->runAccess) {
+            if ((member[2] & ImageWritten) == ImageWritten && imageReader.overlaps(imageReader.context, member[0], member[1])) return true;
+        }
+    }
     return false;
 }
 
-bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const {
+bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader) const {
     if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
-    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses);
+    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses, imageReader);
 }
 
 VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess) {
@@ -2239,9 +2248,9 @@ bool Recorder::CloseRunOwing(const void* owner) {
     return true;
 }
 
-VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped) {
+VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, RunImageReader imageReader) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
-    overlapped = joinsRun(queueKey, owners, accesses);
+    overlapped = joinsRun(queueKey, owners, accesses, imageReader);
     if (!overlapped) {
         if (queueKey != 0 && open != nullptr && open->deferredDispatchQueue == queueKey && !open->renderPass.open && !open->run.open && open->afterRun.empty()) {
             flushDeferredDispatchComputeOnly();
@@ -2255,16 +2264,18 @@ VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<cons
     return open->commands;
 }
 
-void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) {
+void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader) {
     Require(open != nullptr && queueKey != 0, "a deferred dispatch barrier has no batch");
     if (open->deferredDispatchQueue == 0) {
         open->deferredRun.clear();
         open->runAccess.clear();
+        open->runImageReader = {};
     } else {
         overlapJoined.fetch_add(1, std::memory_order_relaxed);
     }
     open->deferredRun.insert(open->deferredRun.end(), owners.begin(), owners.end());
     open->runAccess.insert(open->runAccess.end(), accesses.begin(), accesses.end());
+    if (imageReader.overlaps != nullptr) open->runImageReader = imageReader;
     open->deferredDispatchQueue = queueKey;
     open->coveredAccess = 0;
     overlapDeferred.fetch_add(1, std::memory_order_relaxed);

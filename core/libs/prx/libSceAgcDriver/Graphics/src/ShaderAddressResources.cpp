@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RuntimeAbi.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <chrono>
@@ -187,6 +188,250 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
     return reportOnly;
 }
 
+std::uint64_t knownBufferWriteOnlyMaskCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+    if (knownBufferCount == 0u) return 0ull;
+    static std::mutex mutex;
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>, std::uint64_t> known;
+    const auto hash = spirv.ContentHash();
+    const std::tuple key{hash.low, hash.high, knownBufferDword, knownBufferCount};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(key); found != known.end()) return found->second;
+    }
+    const auto mask = SpirvKnownBufferWriteOnlyMask(spirv.Words(), knownBufferDword, knownBufferCount);
+    std::lock_guard lock(mutex);
+    known.emplace(key, mask);
+    return mask;
+}
+
+}
+
+std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+    return knownBufferWriteOnlyMaskCached(spirv, knownBufferDword, knownBufferCount);
+}
+
+std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+    if (knownBufferCount == 0u || words.size() < 5u || words[0] != spv::MagicNumber) return 0ull;
+    const auto count = std::min<std::uint32_t>(knownBufferCount, 64u);
+    std::unordered_map<std::uint32_t, std::uint32_t> sets;
+    std::unordered_map<std::uint32_t, std::uint32_t> bindings;
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_set<std::uint32_t> zeroIds;
+    std::unordered_set<std::uint32_t> pushVars;
+    std::unordered_set<std::uint32_t> physPtrTypes;
+    std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> defs;
+    const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
+        if (opcode == spv::OpDecorate && inst.size() == 4u && inst[2] == spv::DecorationDescriptorSet) sets[inst[1]] = inst[3];
+        else if (opcode == spv::OpDecorate && inst.size() == 4u && inst[2] == spv::DecorationBinding) bindings[inst[1]] = inst[3];
+        else if (opcode == spv::OpConstant && inst.size() == 4u) {
+            constants[inst[2]] = inst[3];
+            if (inst[3] == 0u) zeroIds.insert(inst[2]);
+        } else if (opcode == spv::OpConstant && inst.size() == 5u && inst[3] == 0u && inst[4] == 0u) zeroIds.insert(inst[2]);
+        else if (opcode == spv::OpConstantNull && inst.size() == 3u) zeroIds.insert(inst[2]);
+        else if (opcode == spv::OpVariable && inst.size() >= 4u && inst[3] == spv::StorageClassPushConstant) pushVars.insert(inst[2]);
+        else if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && inst.size() > 2u && inst[2] == spv::StorageClassPhysicalStorageBuffer) physPtrTypes.insert(inst[1]);
+        if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpIAdd || opcode == spv::OpISub) && inst.size() > 3u) defs[inst[2]] = inst;
+    });
+    if (!readable || physPtrTypes.empty()) return 0ull;
+    std::unordered_set<std::uint32_t> shaderDataVars;
+    std::unordered_set<std::uint32_t> faultVars;
+    std::unordered_set<std::uint32_t> headerVars;
+    constexpr auto BindingCount = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
+    constexpr auto MaxNativeBinding = ShaderRecompiler::RuntimeAbi::StageCount * BindingCount;
+    for (const auto& [id, binding] : bindings) {
+        const auto setIt = sets.find(id);
+        if (setIt == sets.end()) continue;
+        const auto set = setIt->second;
+        if (set == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding == ShaderRecompiler::BindlessImageAbi::HeaderBinding) {
+            headerVars.insert(id);
+        } else if ((set == ShaderRecompiler::RuntimeAbi::DescriptorSet || set == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet) && binding < MaxNativeBinding) {
+            const auto kind = binding % BindingCount;
+            if (kind == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ShaderData)) shaderDataVars.insert(id);
+            else if (kind == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::FaultBuffer)) faultVars.insert(id);
+        }
+    }
+    std::unordered_set<std::uint32_t> physPtrs;
+    std::unordered_map<std::uint32_t, std::uint64_t> originMask;
+    std::unordered_set<std::uint32_t> internalIds;
+    std::unordered_map<std::uint32_t, std::uint32_t> knownDwordLoad;
+    const auto resolveDwordIndex = [&](std::span<const std::uint32_t> chain, std::uint32_t& dwordIdx) -> bool {
+        if (chain.size() != 6u) return false;
+        const auto base = chain[3];
+        if (shaderDataVars.contains(base)) {
+            const auto c = constants.find(chain[5]);
+            if (c == constants.end()) return false;
+            dwordIdx = c->second;
+            return true;
+        }
+        if (pushVars.contains(base)) {
+            const auto addIt = defs.find(chain[5]);
+            if (addIt == defs.end() || (addIt->second[0] & 0xffffu) != spv::OpIAdd || addIt->second.size() != 5u) return false;
+            const auto checkSide = [&](std::uint32_t constOp, std::uint32_t subOp) {
+                const auto c = constants.find(constOp);
+                const auto s = defs.find(subOp);
+                if (c == constants.end() || s == defs.end() || (s->second[0] & 0xffffu) != spv::OpISub) return false;
+                dwordIdx = c->second;
+                return true;
+            };
+            return checkSide(addIt->second[4], addIt->second[3]) || checkSide(addIt->second[3], addIt->second[4]);
+        }
+        return false;
+    };
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
+        if (inst.size() > 2u && !definesNoPointerValue(opcode) && physPtrTypes.contains(inst[1])) physPtrs.insert(inst[2]);
+        if (opcode == spv::OpLoad && inst.size() >= 4u) {
+            const auto chainIt = defs.find(inst[3]);
+            if (chainIt != defs.end()) {
+                const auto chainOp = chainIt->second[0] & 0xffffu;
+                if ((chainOp == spv::OpAccessChain || chainOp == spv::OpInBoundsAccessChain) && chainIt->second.size() > 3u) {
+                    const auto var = chainIt->second[3];
+                    if (headerVars.contains(var) || faultVars.contains(var)) {
+                        internalIds.insert(inst[2]);
+                    } else {
+                        std::uint32_t dwordIdx = 0u;
+                        if (resolveDwordIndex(chainIt->second, dwordIdx) && dwordIdx >= knownBufferDword && dwordIdx < knownBufferDword + count * 4u) {
+                            const auto rem = (dwordIdx - knownBufferDword) % 4u;
+                            if (rem == 0u || rem == 1u) knownDwordLoad[inst[2]] = (dwordIdx - knownBufferDword) / 4u;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    for (int pass = 0; pass < 8; ++pass) {
+        bool changed = false;
+        forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
+            if (inst.size() < 4u) return;
+            const auto res = inst[2];
+            std::uint64_t nextMask = 0ull;
+            bool nextInternal = false;
+            const auto maskOf = [&](std::uint32_t id) {
+                const auto it = originMask.find(id);
+                return it != originMask.end() ? it->second : 0ull;
+            };
+            switch (static_cast<spv::Op>(opcode)) {
+                case spv::OpUConvert:
+                    if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
+                    nextMask |= maskOf(inst[3]);
+                    nextInternal = internalIds.contains(inst[3]) || zeroIds.contains(inst[3]);
+                    break;
+                case spv::OpShiftLeftLogical:
+                    nextMask = maskOf(inst[3]);
+                    nextInternal = internalIds.contains(inst[3]);
+                    break;
+                case spv::OpBitwiseOr:
+                case spv::OpBitwiseAnd:
+                case spv::OpIAdd:
+                case spv::OpISub:
+                    if (inst.size() >= 5u) {
+                        nextMask = maskOf(inst[3]) | maskOf(inst[4]);
+                        nextInternal = internalIds.contains(inst[3]) || internalIds.contains(inst[4]);
+                    }
+                    break;
+                case spv::OpSelect:
+                    if (inst.size() >= 6u) {
+                        nextMask = maskOf(inst[4]) | maskOf(inst[5]);
+                        nextInternal = internalIds.contains(inst[4]) || internalIds.contains(inst[5]);
+                    }
+                    break;
+                case spv::OpPhi:
+                    for (std::size_t k = 3u; k + 1u < inst.size(); k += 2u) {
+                        nextMask |= maskOf(inst[k]);
+                        if (internalIds.contains(inst[k])) nextInternal = true;
+                    }
+                    break;
+                case spv::OpCopyObject:
+                case spv::OpBitcast:
+                case spv::OpConvertUToPtr:
+                    nextMask = maskOf(inst[3]);
+                    nextInternal = internalIds.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3]));
+                    break;
+                case spv::OpAccessChain:
+                case spv::OpInBoundsAccessChain:
+                case spv::OpPtrAccessChain:
+                    nextMask = maskOf(inst[3]);
+                    nextInternal = internalIds.contains(inst[3]);
+                    break;
+                default:
+                    return;
+            }
+            if (nextMask != 0ull) {
+                auto& cur = originMask[res];
+                if ((cur | nextMask) != cur) {
+                    cur |= nextMask;
+                    changed = true;
+                }
+            }
+            if (nextInternal && internalIds.insert(res).second) changed = true;
+        });
+        if (!changed) break;
+    }
+    std::uint64_t readMask = 0ull;
+    std::uint64_t storedMask = 0ull;
+    bool unattributedRead = false;
+    const auto noteRead = [&](std::uint32_t ptr) {
+        if (ptr == 0u || !physPtrs.contains(ptr) || internalIds.contains(ptr)) return;
+        const auto it = originMask.find(ptr);
+        const auto mask = it != originMask.end() ? it->second : 0ull;
+        if (mask == 0ull) unattributedRead = true;
+        else readMask |= mask;
+    };
+    const auto noteStore = [&](std::uint32_t ptr) {
+        if (ptr == 0u || !physPtrs.contains(ptr) || internalIds.contains(ptr)) return;
+        if (const auto it = originMask.find(ptr); it != originMask.end()) storedMask |= it->second;
+    };
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
+        switch (static_cast<spv::Op>(opcode)) {
+            case spv::OpLoad:
+            case spv::OpAtomicLoad:
+                if (inst.size() > 3u) noteRead(inst[3]);
+                break;
+            case spv::OpStore:
+            case spv::OpAtomicStore:
+                if (inst.size() > 1u) noteStore(inst[1]);
+                break;
+            case spv::OpCopyMemory:
+            case spv::OpCopyMemorySized:
+                if (inst.size() > 2u) {
+                    noteStore(inst[1]);
+                    noteRead(inst[2]);
+                }
+                break;
+            case spv::OpAtomicExchange:
+            case spv::OpAtomicCompareExchange:
+            case spv::OpAtomicCompareExchangeWeak:
+            case spv::OpAtomicIIncrement:
+            case spv::OpAtomicIDecrement:
+            case spv::OpAtomicIAdd:
+            case spv::OpAtomicISub:
+            case spv::OpAtomicSMin:
+            case spv::OpAtomicUMin:
+            case spv::OpAtomicSMax:
+            case spv::OpAtomicUMax:
+            case spv::OpAtomicAnd:
+            case spv::OpAtomicOr:
+            case spv::OpAtomicXor:
+            case spv::OpAtomicFlagTestAndSet:
+            case spv::OpAtomicFMinEXT:
+            case spv::OpAtomicFMaxEXT:
+            case spv::OpAtomicFAddEXT:
+                if (inst.size() > 3u) {
+                    noteRead(inst[3]);
+                    noteStore(inst[3]);
+                }
+                break;
+            case spv::OpExtInst:
+                for (std::size_t k = 5u; k < inst.size(); ++k) noteRead(inst[k]);
+                break;
+            case spv::OpFunctionCall:
+                for (std::size_t k = 4u; k < inst.size(); ++k) noteRead(inst[k]);
+                break;
+            default:
+                break;
+        }
+    });
+    if (unattributedRead) return 0ull;
+    return storedMask & ~readMask;
 }
 
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {

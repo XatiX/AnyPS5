@@ -158,7 +158,7 @@ class MemoryCore {
 public:
     static constexpr std::uint64_t ReadAheadPages = 16;
     static constexpr std::uint64_t ReadAroundPages = 256;
-    static constexpr std::size_t HotPages = 256;
+    static constexpr std::size_t HotPages = 512;
     static constexpr std::uint32_t HotLifetime = 4096;
     static constexpr std::uint64_t SmallReadBytes = 256;
     static constexpr int ResolveAttempts = 3;

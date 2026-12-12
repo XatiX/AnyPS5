@@ -8,7 +8,6 @@ namespace ShaderRecompiler {
 
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state, std::uint32_t memorySemantics);
-void EmitDeviceAtomicMemoryBarrierIfUsed(SpirvEmitterState& state, bool resultUsed);
 std::uint32_t EmitShaderDataDwordLoad(SpirvEmitterState& state, std::uint32_t dwordIndex);
 
 }

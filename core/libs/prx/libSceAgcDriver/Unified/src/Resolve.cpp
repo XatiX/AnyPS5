@@ -800,7 +800,7 @@ std::size_t pendingLimit() {
     static const std::size_t limit = [] {
         const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{16};
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{64};
     }();
     return limit;
 }
@@ -1740,7 +1740,7 @@ private:
         }
         if (attempt.resolved != nullptr) {
             attempt.learn = false;
-            used->used.store(frame, std::memory_order_relaxed);
+            Plans::Touch(*used, frame);
             if (Plans::VerifyFrame(frame)) {
                 attempt.verify = true;
                 miss = Plans::Miss::VerifyFrame;
@@ -2506,8 +2506,7 @@ private:
             if (learned != nullptr) {
                 Plans::StageLearn learn;
                 const bool placeholders = refill->Counts().placeholders != stagePlaceholdersBefore;
-                const bool writtenStorage = std::ranges::any_of(requests, [](const Heap::SlotRequest& request) { return (request.flags & (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) == (Heap::RequestFlag::Storage | Heap::RequestFlag::Written); });
-                learn.refusal = !canFastStage ? "stage not memoizable" : hasTableMap && !gpuServed ? "image tables" : placeholders ? "placeholders" : writtenStorage ? "written storage image" : nullptr;
+                learn.refusal = !canFastStage ? "stage not memoizable" : hasTableMap && !gpuServed ? "image tables" : placeholders ? "placeholders" : nullptr;
                 learn.plannable = learn.refusal == nullptr;
                 if (gpuServed && learn.plannable) {
                     if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(false, true);
@@ -2527,15 +2526,7 @@ private:
             counts.fastStageMisses++;
             if (canFastStage && refill->Counts().placeholders != stagePlaceholdersBefore) counts.fastStageWhy[6]++;
             if (canFastStage && refill->Counts().placeholders == stagePlaceholdersBefore) {
-                bool hasWrittenStorage = false;
-                for (const auto& request : requests) {
-                    if ((request.flags & (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) == (Heap::RequestFlag::Storage | Heap::RequestFlag::Written)) {
-                        hasWrittenStorage = true;
-                        break;
-                    }
-                }
-                if (hasWrittenStorage) counts.fastStageWhy[5]++;
-                if (!hasWrittenStorage) {
+                {
                     auto& entry = fastStages[fastStageSlot];
                     entry.capture = resolved.program.capture;
                     entry.variant = resolved.program.variant;
@@ -2800,6 +2791,10 @@ private:
         const auto& known = variant.info.info.knownBuffers;
         const std::size_t memoCount = knownMemo != nullptr ? variant.info.bindings.knownBufferCount : 0u;
         const std::size_t loopCount = std::max(snapshot.knownBuffers.size(), memoCount);
+        const bool anyWrittenKnown = std::ranges::any_of(known, [](const ShaderRecompiler::KnownBuffer& info) { return info.written && !info.Pointer(); });
+        const std::uint64_t writeOnlyMask = anyWrittenKnown && variant.info.bindings.knownBufferCount != 0u
+            ? Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, variant.info.bindings.KnownBufferDword(), variant.info.bindings.knownBufferCount)
+            : 0ull;
         const bool memoActive = knownMemo != nullptr && knownBufferMemoEnabled();
         const std::uint64_t removals = memoActive ? ResidencyService::Get().Removals() : 0u;
         if (knownMemo != nullptr) {
@@ -2811,7 +2806,16 @@ private:
             const auto [address, bytes] = index < snapshot.knownBuffers.size() ? KnownBufferSpan(info, snapshot.knownBuffers[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
             if (address != 0u && bytes != 0u && index < snapshot.knownBuffers.size()) {
                 const auto [useAddress, useBytes] = info.written ? KnownWriteSpan(info, snapshot.knownBuffers[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
-                uses.push_back({useAddress, useBytes, info.written});
+                bool writeOnly = info.written && !info.Pointer() && index < 64u && ((writeOnlyMask >> index) & 1ull) != 0ull;
+                if (writeOnly) {
+                    for (std::size_t other = 0; other < known.size(); ++other) {
+                        if (other != index && !known[other].written && known[other].source == info.source) {
+                            writeOnly = false;
+                            break;
+                        }
+                    }
+                }
+                uses.push_back({useAddress, useBytes, info.written, writeOnly});
             }
             if (index < memoCount) {
                 std::uint64_t mapped = 0u;

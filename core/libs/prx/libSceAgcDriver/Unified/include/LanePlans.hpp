@@ -71,7 +71,7 @@ enum class Count : std::uint8_t {
     Count,
 };
 
-inline constexpr std::size_t Ways = 32;
+inline constexpr std::size_t Ways = 128;
 inline constexpr std::uint64_t IdleFrames = 120;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
@@ -89,10 +89,35 @@ inline constexpr std::uint32_t AddressKeyBits = 0xffu;
 [[nodiscard]] std::uint64_t Frame();
 void NoteFlip();
 
+struct AtomicStamps {
+    std::atomic<std::uint64_t> shared{0};
+    std::atomic<std::uint64_t> images{0};
+    AtomicStamps() = default;
+    AtomicStamps(Heap::Stamps value) : shared(value.shared), images(value.images) {}
+    AtomicStamps(const AtomicStamps& other) : shared(other.shared.load(std::memory_order_relaxed)), images(other.images.load(std::memory_order_relaxed)) {}
+    AtomicStamps& operator=(const AtomicStamps& other) {
+        shared.store(other.shared.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        images.store(other.images.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    AtomicStamps& operator=(Heap::Stamps value) {
+        shared.store(value.shared, std::memory_order_relaxed);
+        images.store(value.images, std::memory_order_relaxed);
+        return *this;
+    }
+    [[nodiscard]] Heap::Stamps Load() const noexcept {
+        return {shared.load(std::memory_order_acquire), images.load(std::memory_order_acquire)};
+    }
+    void Store(Heap::Stamps value) noexcept {
+        shared.store(value.shared, std::memory_order_release);
+        images.store(value.images, std::memory_order_release);
+    }
+};
+
 struct StageLearn {
     bool plannable = false;
     const char* refusal = nullptr;
-    Heap::Stamps stamps{};
+    mutable AtomicStamps stamps{};
     std::uint64_t storageWrittenVersion = 0;
     std::vector<std::weak_ptr<const void>> owners;
     std::vector<Heap::ImageUse> imageUses;
@@ -151,6 +176,7 @@ struct Plan {
     std::array<std::uint32_t, 3> partialThreads{};
     std::size_t bytes = 0;
     mutable std::atomic<std::uint64_t> used{0};
+    mutable std::atomic<std::uint64_t> lastAccess{0};
 };
 
 struct Found {
@@ -160,6 +186,7 @@ struct Found {
 };
 
 [[nodiscard]] Found Lookup(std::uint64_t key, std::uint64_t frame);
+void Touch(const Plan& plan, std::uint64_t frame);
 void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame);
 void Poison(std::uint64_t key, std::uint64_t frame);
 void EndFrame(std::uint64_t frame);

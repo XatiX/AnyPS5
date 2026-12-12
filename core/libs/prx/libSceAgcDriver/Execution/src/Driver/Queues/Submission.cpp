@@ -1305,12 +1305,13 @@ void Driver::enqueue(Submission submission) {
             bool holds = submission.holdsFlip;
             bool working = submission.flipWork != nullptr;
             for (const auto& [cursor, flip] : submission.flips) handFlipToRecode(submission, cursor, std::exchange(holds, false), std::exchange(working, false));
-        }
-        Unified::Intake::Submit(submission);
-        if (routeOwned) {
-            if (submission.suspend || submission.commands.empty()) markCompleted(submission.serial);
+            const auto serial = submission.serial;
+            const bool emptyOrSuspend = submission.suspend || submission.commands.empty();
+            Unified::Intake::Submit(std::move(submission));
+            if (emptyOrSuspend) markCompleted(serial);
             return;
         }
+        Unified::Intake::Submit(submission);
     }
 #endif
     const auto queue = submission.queue;
