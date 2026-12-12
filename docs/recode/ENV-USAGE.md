@@ -87,7 +87,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_WRITE_WATCH` | `on` | `0` | Windows `MEM_WRITE_WATCH` (`GetWriteWatch`) dirty tracking in `MemoryCore` instead of `VirtualProtect` page-fault storms on private guest pages. |
 | `APS5_RECODE_INLINE_READBACK` | `on` | `0` | Record mirror-to-staging readback copies inline at batch end (`OnBeforeSubmit`) instead of a post-batch `settleQueue` submit+fence wait. |
 | `APS5_RECODE_ENCODER_SUBMIT` | `on` | `0` | Queues command buffer begins, ends, and queue submissions into the `CommandEncoder` ring when the encoder thread is active instead of draining on `rc record`. |
-| `APS5_RECODE_STREAM_IDLE_DEMOTE` | `on` | `0` | Demotes idle stream-memory regions after 64 quiet frames (`StreamIdleMinBytes` 64 KiB floor). |
+| `APS5_RECODE_STREAM_IDLE_DEMOTE` | `on` | `0` | Demotes idle stream-memory regions after 32 quiet frames (`StreamIdleMinBytes` 4 MiB floor). |
 | `APS5_RECODE_STREAM_CONSUME_ON_DEMAND` | `on` | `0` | Gates `consumeOnLane` on active `StreamMemory` regions (`AnyStream()`). |
 | `APS5_RECODE_RECORD_PLANS_BY_CONTENT` | `on` | `0` | Keys record tape plans by run structural-key content instead of run ordinal. |
 | `APS5_RECODE_STREAM_FINAL_REFUSAL` | `on` | `0` | Skips stream-memory checks while no region is promoted or a candidate. |
@@ -103,6 +103,8 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_HEAP_PIPELINE_LIBRARY` | `1` | Opt-in independent-sets split for heap pipeline libraries (can change cold pipeline build behavior). |
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
 | `APS5_RECODE_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending completion label (`0`/unset keeps `250`). |
+| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `2000` | Microseconds `keepRecorderMoving()` defers a pending-label submit while a render pass is open (`0`/unset keeps `2000`). |
+| `APS5_RECODE_INDIRECT_GROUP_COUNTS` | `1` | Opt-in GPU readback of indirect dispatch group counts when `APS5_RECODE_DOWNGRADES` is active (off by default to avoid per-dispatch GPU drains). |
 | `APS5_TRACE_SUMMARY_EVERY` | `10` | Prints `[recode-stages]`, `[recode-frame]`, and `[recode-replay]` summaries every `N` seconds. |
 | `APS5_RECODE_DOWNGRADES` | `10` | Prints the per-program downgrade/refusal table every `N` seconds. |
 | `APS5_RECODE_REPLAY_VERIFY` | `30` | Verifies every `N`-th replayed operation against the full path (`record-replay-mismatch` / `record-emit-mismatch`). |

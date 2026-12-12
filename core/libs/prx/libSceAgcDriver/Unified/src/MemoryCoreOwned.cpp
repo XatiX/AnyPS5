@@ -149,6 +149,8 @@ void MemoryCore::SetHost(MemoryHost* next) {
 GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty) {
     GpuWriteMark mark;
     if (size == 0) return mark;
+    for (auto prev = lastGpuWriteSerial.load(std::memory_order_relaxed); serial > prev && !lastGpuWriteSerial.compare_exchange_weak(prev, serial, std::memory_order_release, std::memory_order_relaxed);) {
+    }
     if (pages.StreamIn(address, size)) pages.DemoteStream(address, size, StreamReason::GpuWrite);
     auto* current = host.load(std::memory_order_acquire);
     const bool hasPatientView = current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr;
@@ -520,7 +522,32 @@ void MemoryCore::noteHot(std::uint64_t page) {
     *std::ranges::min_element(hot, {}, &Hot::life) = {page, HotLifetime};
 }
 
-MemoryCoreHold::MemoryCoreHold(std::mutex& held, std::source_location site) : mutex(held), line(site.line() % 4096u + (std::string_view(site.file_name()).find("Owned") != std::string_view::npos ? 4096u : 0u)) {
+void CoreMutex::lock() {
+#ifdef _WIN32
+    static_assert(sizeof(SRWLOCK) == sizeof(void*));
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native));
+#else
+    native.lock();
+#endif
+}
+
+bool CoreMutex::try_lock() {
+#ifdef _WIN32
+    return TryAcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native)) != 0;
+#else
+    return native.try_lock();
+#endif
+}
+
+void CoreMutex::unlock() {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native));
+#else
+    native.unlock();
+#endif
+}
+
+MemoryCoreHold::MemoryCoreHold(CoreMutex& held, std::source_location site) : mutex(held), line(site.line() % 4096u + (std::string_view(site.file_name()).find("Owned") != std::string_view::npos ? 4096u : 0u)) {
     mutex.lock();
     if (timesHolds()) started = holdNow();
 }
@@ -538,7 +565,7 @@ MemoryCoreHold::~MemoryCoreHold() {
     mutex.unlock();
 }
 
-MemoryCoreTimedMutex::MemoryCoreTimedMutex(std::mutex& held, std::source_location site) : mutex(held), line(site.line() % 4096u + (std::string_view(site.file_name()).find("Owned") != std::string_view::npos ? 4096u : 0u)) {
+MemoryCoreTimedMutex::MemoryCoreTimedMutex(CoreMutex& held, std::source_location site) : mutex(held), line(site.line() % 4096u + (std::string_view(site.file_name()).find("Owned") != std::string_view::npos ? 4096u : 0u)) {
 }
 
 void MemoryCoreTimedMutex::lock() {
@@ -589,6 +616,7 @@ void MemoryCore::SetWriteBackStaging(const std::byte* bytes, std::function<void(
     writeBackBytes = bytes;
     writeBackInvalidate = std::move(invalidate);
     writeBacks.clear();
+    writeBackCount.store(0u, std::memory_order_release);
     freeWriteBackSlots.clear();
     for (std::uint32_t slot = WriteBackSlots; slot != 0; --slot) freeWriteBackSlots.push_back(slot - 1);
 }
@@ -602,10 +630,12 @@ void MemoryCore::noteWriteBack(std::uint64_t page) {
     if (freeWriteBackSlots.empty()) return;
     writeBacks.emplace(page, WriteBack{freeWriteBackSlots.back(), WriteBackLifetime, 0});
     freeWriteBackSlots.pop_back();
+    writeBackCount.store(writeBacks.size(), std::memory_order_release);
 }
 
 std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t serial) {
     std::vector<WriteBackCopy> copies;
+    if (writeBackCount.load(std::memory_order_acquire) == 0u || lastGpuWriteSerial.load(std::memory_order_acquire) < serial) return copies;
     MemoryCoreHold lock(mutex);
     for (auto entry = writeBacks.begin(); entry != writeBacks.end();) {
         auto& back = entry->second;
@@ -621,6 +651,7 @@ std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t 
         }
         ++entry;
     }
+    writeBackCount.store(writeBacks.size(), std::memory_order_release);
     writeBackCopies.fetch_add(copies.size(), std::memory_order_relaxed);
     return copies;
 }
@@ -672,7 +703,9 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
     std::memcpy(view, staged, PageBytes);
     written.Take(page, PageBytes, completed);
     const auto protectStarted = timesHolds() ? holdNow() : 0;
-    protector.Apply(pages.Reclaim(page, PageBytes, write));
+    auto changes = pages.Reclaim(page, PageBytes, write);
+    if (!write) tryPromoteToWatch(changes);
+    protector.Apply(changes);
     if (protectStarted != 0) ThreadFlushCosts().protect += static_cast<std::uint64_t>(holdNow() - protectStarted);
     ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
     writeBackLanded.fetch_add(1, std::memory_order_relaxed);
@@ -765,6 +798,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write) {
             ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
             if (at != page) readAheadPages.fetch_add(1, std::memory_order_relaxed);
         }
+        tryPromoteToWatch(changes);
         protector.Apply(changes);
         if (pages.StateOf(page) != PageState::GpuOwned) {
             noteHot(page);
@@ -943,6 +977,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
         mirror.resize(count * PageBytes);
         if (!timedReadMirror(*current, run, mirror)) continue;
         MemoryCoreHold lock(mutex);
+        std::vector<ProtectionChange> changes;
         for (std::size_t index = 0; index < count; ++index) {
             const auto page = run + index * PageBytes;
             if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > current->Completed()) continue;
@@ -951,15 +986,18 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
             Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
             std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
             written.Take(page, PageBytes, current->Completed());
-            protector.Apply(pages.Reclaim(page, PageBytes, false));
+            const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+            changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
             ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
         }
+        tryPromoteToWatch(changes);
+        protector.Apply(changes);
     }
 }
 
 std::vector<std::uint64_t> MemoryCore::TakeLandAheadPages() {
     auto* current = host.load(std::memory_order_acquire);
-    if (current == nullptr) return {};
+    if (current == nullptr || hotCount.load(std::memory_order_acquire) == 0u || written.Empty()) return {};
     const auto completed = current->Completed();
     std::vector<std::uint64_t> due;
     {
@@ -978,7 +1016,7 @@ std::vector<std::uint64_t> MemoryCore::TakeLandAheadPages() {
 
 std::vector<std::uint64_t> MemoryCore::TakeHotPagesForBatch(std::uint64_t batchSerial) {
     auto* current = host.load(std::memory_order_acquire);
-    if (current == nullptr) return {};
+    if (current == nullptr || hotCount.load(std::memory_order_acquire) == 0u || written.Empty()) return {};
     const auto limit = std::max(current->Completed(), batchSerial);
     std::vector<std::uint64_t> due;
     {
@@ -1001,6 +1039,7 @@ void MemoryCore::ApplyLandAhead(std::span<const std::uint64_t> due, std::span<co
     if (current == nullptr) return;
     MemoryCoreHold lock(mutex);
     const auto completed = current->Completed();
+    std::vector<ProtectionChange> changes;
     for (const auto page : due) {
         if (pages.StateOf(page) != PageState::GpuOwned || written.Pending(page, PageBytes) > completed) continue;
         const MirrorPiece* found = nullptr;
@@ -1016,10 +1055,13 @@ void MemoryCore::ApplyLandAhead(std::span<const std::uint64_t> due, std::span<co
         Downgrades::WatchTouch("a GPU-owned page landing ahead", page, PageBytes);
         std::memcpy(view, found->bytes.data() + (page - found->address), PageBytes);
         written.Take(page, PageBytes, completed);
-        protector.Apply(pages.Reclaim(page, PageBytes, false));
+        const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+        changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
         ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
         hotLandedPages.fetch_add(1, std::memory_order_relaxed);
     }
+    tryPromoteToWatch(changes);
+    protector.Apply(changes);
 }
 
 MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64_t> blocks, std::uint64_t blockBytes, std::uint64_t budgetBytes) {
@@ -1073,6 +1115,7 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
             landed.push_back(page);
         }
     }
+    tryPromoteToWatch(changes);
     protector.Apply(changes);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     std::vector<ProtectionChange> closed;

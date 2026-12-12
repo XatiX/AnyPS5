@@ -2793,7 +2793,7 @@ private:
             const auto address = descriptor.Base48();
             const auto bytes = static_cast<std::uint64_t>(descriptor.GetSize());
             if (address == 0u || bytes == 0u) continue;
-            uses.push_back({address, bytes, buffers[index].written || buffers[index].atomic});
+            uses.push_back({address, bytes, buffers[index].written || buffers[index].atomic, buffers[index].written && !buffers[index].read && !buffers[index].atomic});
         }
         const auto& known = variant.info.info.knownBuffers;
         const std::size_t memoCount = knownMemo != nullptr ? variant.info.bindings.knownBufferCount : 0u;

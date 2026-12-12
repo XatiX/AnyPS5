@@ -249,7 +249,7 @@ void publishHead(Ring& queue) {
 
 void sleepEncoder(Ring& queue) {
     const auto tail = queue.tail.load(std::memory_order_relaxed);
-    const auto spinUntil = Waits::Now() + 500;
+    const auto spinUntil = Waits::Now() + 20000;
     for (;;) {
         for (int round = 0; round < 16; ++round) {
             if (queue.head.load(std::memory_order_acquire) != tail) {
@@ -363,7 +363,7 @@ void commit() {
         runRecords(queue.pendingHead);
         return;
     }
-    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 4096u) publishHead(queue);
+    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 65536u) publishHead(queue);
 }
 
 template<typename Pfn>
@@ -587,7 +587,10 @@ VKAPI_ATTR VkResult VKAPI_CALL waitForFences(VkDevice device, std::uint32_t coun
 
 template<std::uint32_t Kind>
 VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
-    if (deferSubmits()) Drain();
+    if (deferSubmits()) {
+        if (batchMode()) Drain();
+        else if (onOwner()) publishHead(ring());
+    }
     return real<PFN_vkWaitSemaphores>(Kind)(device, info, timeout);
 }
 

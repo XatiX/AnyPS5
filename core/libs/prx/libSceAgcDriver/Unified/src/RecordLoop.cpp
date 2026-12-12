@@ -68,6 +68,14 @@ std::chrono::microseconds recorderLabelDeadline() {
     }();
     return deadline;
 }
+std::chrono::microseconds passLabelDeadline() {
+    static const auto deadline = [] {
+        const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
+        return std::chrono::microseconds(parsed != 0u ? parsed : 2000u);
+    }();
+    return deadline;
+}
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
 constexpr std::uint64_t RecorderBatchCap = 1024;
 
@@ -960,7 +968,10 @@ private:
         else if (!lock.try_lock()) return;
         auto* recorder = device->graphicsContext().recorder;
         if (recorder == nullptr) return;
-        if ((labelDue && Graphics::Recorder::PendingLabelSince().has_value()) || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
+        const auto livePending = Graphics::Recorder::PendingLabelSince();
+        const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(recorderLabelDeadline(), passLabelDeadline()) : recorderLabelDeadline();
+        const bool submitForLabel = livePending.has_value() && std::chrono::steady_clock::now() - *livePending >= effectiveDeadline;
+        if (submitForLabel || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
             recorder->Submit();
             lastSubmit = now;
             totals().keptSubmits.fetch_add(1, std::memory_order_relaxed);
@@ -1266,9 +1277,14 @@ private:
         }
         std::lock_guard lock(RecordMutex());
         struct EncoderBatchGuard {
-            EncoderBatchGuard() { CommandEncoder::BeginBatch(); }
-            ~EncoderBatchGuard() { CommandEncoder::EndBatch(); }
-        } encoderBatch;
+            bool active;
+            explicit EncoderBatchGuard(bool enabled) : active(enabled) {
+                if (active) CommandEncoder::BeginBatch();
+            }
+            ~EncoderBatchGuard() {
+                if (active) CommandEncoder::EndBatch();
+            }
+        } encoderBatch(!parkable);
         stage("recording a draw");
         if (Record::NeedsIndirectPrepatch(device.graphicsContext(), *item.resolved, *item.parameters)) {
             const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
@@ -1349,9 +1365,14 @@ private:
         }
         std::lock_guard lock(RecordMutex());
         struct EncoderBatchGuard {
-            EncoderBatchGuard() { CommandEncoder::BeginBatch(); }
-            ~EncoderBatchGuard() { CommandEncoder::EndBatch(); }
-        } encoderBatch;
+            bool active;
+            explicit EncoderBatchGuard(bool enabled) : active(enabled) {
+                if (active) CommandEncoder::BeginBatch();
+            }
+            ~EncoderBatchGuard() {
+                if (active) CommandEncoder::EndBatch();
+            }
+        } encoderBatch(!parkable);
         stage("recording a dispatch");
         if (Record::RecordDispatch(device.graphicsContext(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1929,6 +1950,7 @@ void runSharedThread() {
     std::unique_lock<RecordMutexType> token(RecordMutex(), std::defer_lock);
     auto tokenSince = TickClock::now();
     auto lastParkedSubmit = TickClock::now();
+    bool newlyParked = false;
     std::optional<TickClock::time_point> stalledSince;
     bool stallReported = false;
     auto reported = TickClock::now();
@@ -1992,6 +2014,10 @@ void runSharedThread() {
         if (chosen != nullptr) {
             auto& queue = QueueFor(chosen->Queue());
             std::uint32_t stepped = 0;
+            struct SharedEncoderBatch {
+                SharedEncoderBatch() { CommandEncoder::BeginBatch(); }
+                ~SharedEncoderBatch() { CommandEncoder::EndBatch(); }
+            } encoderBatch;
             for (std::uint32_t burst = 0; burst < 16u && !chosen->Parked(); ++burst) {
                 if (burst != 0u) {
                     const auto next = queue.FrontSubmission();
@@ -2009,11 +2035,34 @@ void runSharedThread() {
                 ran = true;
                 if (chosen->Parked()) {
                     shared.parks.fetch_add(1, std::memory_order_relaxed);
-                    if (submitsOnPark()) lastParkedSubmit = TickClock::time_point{};
+                    newlyParked = true;
                     break;
                 }
             }
             if (stepped != 0u) shared.operations.fetch_add(stepped, std::memory_order_relaxed);
+        }
+        if (!anyParked) {
+            for (auto* runner : held) {
+                if (runner->Parked()) {
+                    anyParked = true;
+                    break;
+                }
+            }
+        }
+        if (!anyParked) {
+            newlyParked = false;
+        } else if (newlyParked && submitsOnPark()) {
+            bool anyRunnable = false;
+            for (auto* runner : held) {
+                if (!runner->Parked() && QueueFor(runner->Queue()).FrontSubmission().has_value()) {
+                    anyRunnable = true;
+                    break;
+                }
+            }
+            if (!anyRunnable) {
+                lastParkedSubmit = TickClock::time_point{};
+                newlyParked = false;
+            }
         }
         if (++opsSinceClock >= 16u || anyParked || !ran || (token.owns_lock() && (RecordMutex().Waiters() != 0u || gpuSections().waiting.load(std::memory_order_acquire)))) {
             opsSinceClock = 0;

@@ -51,9 +51,16 @@ public:
         std::vector<PendingUpload> pieces;
         std::size_t totalBytes = 0;
     };
+    struct InlinePiece {
+        std::uint64_t handle = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t guest = 0;
+        std::size_t size = 0;
+        std::size_t stagingOffset = 0;
+    };
     struct InlineReadBack {
         std::unique_ptr<Graphics::Buffer> staging;
-        std::vector<PendingUpload> pieces;
+        std::vector<InlinePiece> pieces;
         std::size_t totalBytes = 0;
     };
     std::vector<PendingUpload> ReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -61,6 +68,7 @@ public:
     bool PollReadBack(AsyncReadBack& ticket, bool wait);
     std::optional<InlineReadBack> RecordInlineReadBack(const Graphics::Context& ctx, VkCommandBuffer commands, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     void CompleteInlineReadBack(InlineReadBack& readBack);
+    void ReleaseInlineReadBack(InlineReadBack& readBack);
     [[nodiscard]] bool Pending() const;
     std::size_t Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
     void AdvanceFrame();

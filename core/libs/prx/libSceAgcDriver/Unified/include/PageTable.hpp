@@ -167,8 +167,8 @@ public:
     static constexpr std::size_t WholeLimitPages = 256;
     static constexpr std::size_t StreamPages = StreamRegionBytes / PageBytes;
     static constexpr std::uint32_t StreamWrites = 6;
-    static constexpr std::uint32_t StreamIdleFrames = 64;
-    static constexpr std::uint64_t StreamIdleMinBytes = 64u * 1024u;
+    static constexpr std::uint32_t StreamIdleFrames = 32;
+    static constexpr std::uint64_t StreamIdleMinBytes = 4u * 1024u * 1024u;
     void SetStreamMemory(bool next, bool promote = true) {
         streams = next;
         streamPromote = promote;

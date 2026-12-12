@@ -44,15 +44,26 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 ### 1.4 `MEM_WRITE_WATCH` Core Dirty Tracking (`APS5_RECODE_WRITE_WATCH`)
 
 - **Files:**
-  - `core/libs/prx/libc/include/WindowsMappings.hpp` (`CoreWatchReset`, `CoreWatchPoll`)
+  - `core/libs/prx/libc/include/WindowsMappings.hpp` (`CoreWatchReset`, `CoreWatchPoll`, `coreWatchSpanEnd`)
   - `core/libs/prx/libc/src/GuestArena.cpp` (`GuestArenaCoreWatchReset_nid_no_patch`, `GuestArenaCoreWatchPoll_nid_no_patch`)
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`writeWatchEnabled`, `pollWatchedRuns`, `tryPromoteToWatch`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`writeWatchEnabled`, `pollWatchedRuns`, `tryPromoteToWatch`, `Register`, `MakeResident`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCoreOwned.cpp` (`tryPromoteToWatch` across `Reclaim` paths)
 - **What Windows does:**
-  - Promotes `Protection::ReadOnly` re-arm changes on private `MEM_WRITE_WATCH` guest pages into `PageTable` watched bits (`ResetWriteWatch`), and polls modified pages via `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` in `ConsumeDirty` / `ConsumeDirtyIn` / `TakeForGpu` / `CollectWrites`, eliminating `VirtualProtect` + page-fault traps on those pages.
+  - Promotes `Protection::ReadOnly` changes (on consume re-arm, `Register`, `MakeResident`, and `Reclaim`) on private and watched resident `MEM_WRITE_WATCH` guest spans (`coreWatchSpanEnd` allows watched resident spans even after past host imports) into `PageTable` watched bits (`ResetWriteWatch`), and polls modified pages via `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` in `ConsumeDirty` / `ConsumeDirtyIn` / `TakeForGpu` / `CollectWrites`, eliminating `VirtualProtect` + page-fault traps on those pages.
 - **What Linux does today:**
   - `writeWatchEnabled()` returns `false` on non-Windows (`GuestArenaCoreWatchReset_nid_no_patch` / `CoreWatchPoll` are `#ifdef _WIN32`-only), so Linux stays cleanly on `mprotect` + `SIGSEGV` page-fault tracking.
 - **Linux equivalent needed:**
   - Soft-dirty PTEs (`/proc/self/pagemap` + `/proc/self/clear_refs`) or `uffd-wp` (`userfaultfd` write-protect / `PAGEMAP_SCAN` ioctl on Linux 6.7+) if `mprotect` fault overhead becomes a bottleneck on Linux.
+
+### 1.5 `CoreMutex` Win32 `SRWLOCK` Fast Path (`MemoryCore`)
+
+- **Files:**
+  - `core/libs/prx/libSceAgcDriver/Unified/include/MemoryCore.hpp` (`CoreMutex`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCoreOwned.cpp` (`CoreMutex::lock`, `try_lock`, `unlock`)
+- **What Windows does:**
+  - Uses native Win32 `SRWLOCK` (`AcquireSRWLockExclusive` / `TryAcquireSRWLockExclusive` / `ReleaseSRWLockExclusive`) instead of MinGW/libstdc++ `std::mutex` to reduce uncontended lock overhead and wait latency on `MemoryCore::mutex`.
+- **What Linux does today:**
+  - Uses `std::mutex` cleanly in the `#else` branch (`pthread_mutex_t` / futex on glibc/libstdc++, which is already lightweight on Linux — no extra porting required unless futex profiling indicates otherwise).
 
 ---
 

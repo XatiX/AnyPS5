@@ -72,6 +72,7 @@ private:
     std::deque<Item> items;
     QueueCounts counts;
     bool closed = false;
+    std::uint32_t popWaiters = 0;
     std::atomic<bool> hasFront{false};
     std::atomic<std::uint64_t> frontSubmission{0};
 };

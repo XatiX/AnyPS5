@@ -121,7 +121,7 @@ private:
     };
     enum class RecentRead { Read, Busy, Overwritten };
     RecentRead readRecent(std::uint64_t index, RecentEntry& out) const;
-    static constexpr std::size_t RecentCount = std::size_t{1} << 18u;
+    static constexpr std::size_t RecentCount = std::size_t{1} << 15u;
     std::unique_ptr<Recent[]> recent;
     std::atomic<std::uint64_t> recentNext{0};
     std::array<StripeLock, WriterStripes> stripes;

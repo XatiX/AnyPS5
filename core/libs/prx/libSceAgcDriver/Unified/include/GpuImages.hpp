@@ -237,6 +237,7 @@ public:
     [[nodiscard]] bool SetCurrent(const KeySet& set, std::uint64_t events);
     std::size_t Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
     std::size_t Check(std::uint64_t serial, const Binder& binder = {}, bool includeOrdered = false);
+    std::size_t CheckUnsourced(std::uint64_t serial, const Binder& binder = {});
     std::size_t CheckChanged(std::span<const void* const> sources, std::uint64_t serial, const Binder& binder);
     std::size_t Release(std::uint64_t completedThrough);
     void NoteMisses(std::span<const Graphics::DeviceImageMiss> misses);
@@ -302,7 +303,7 @@ private:
     std::size_t retireKeys(std::span<const Key> dropped, std::uint64_t serial);
     std::size_t retireStale(const std::vector<Key>& stale, std::uint64_t serial, const Binder& binder);
     Recheck checkEntry(const Key& key, Entry& entry, std::uint64_t serial, const Binder& binder, bool creates, PassCause cause);
-    void indexSource(const Key& key, const void* source);
+    void indexSource(const Key& key, const void* source, bool hasCurrent);
     void unindexSource(const Key& key, const void* source);
     void noteInsertion(const Key& key, Graphics::DeviceImageKeys::Insertion insertion, PassCause cause);
     void noteCause(PassCause cause) { causes |= 1u << static_cast<std::uint32_t>(cause); }
@@ -314,6 +315,7 @@ private:
     std::unordered_map<Key, Entry, KeyHash, KeyEqual> entries;
     std::unordered_set<Key, KeyHash> dead;
     std::unordered_map<const void*, std::vector<Key>> bySource;
+    std::unordered_set<Key, KeyHash> unsourcedChecked;
     std::unordered_map<Key, std::uint32_t, KeyHash> retired;
     std::deque<Held> held;
     std::deque<Key> wanted;
@@ -361,7 +363,7 @@ public:
     [[nodiscard]] std::uint64_t HeaderBytes() const;
     void Register(std::span<const Use> uses);
     void PrepareBatch(Graphics::Recorder& recorder);
-    [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason);
+    [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason, std::uint64_t unsourcedStamp = 0, const void* heapTag = nullptr);
     void Served();
     void NoteEligible(bool readList, bool plan);
     [[nodiscard]] Counts Totals() const;
@@ -400,7 +402,11 @@ private:
     bool usedPublished = false;
     bool pendingClear = false;
     bool pendingCheck = false;
+    bool pendingUnsourced = false;
     bool pendingOverflow = false;
+    std::uint64_t checkedUnsourcedStamp = ~std::uint64_t{0};
+    const void* checkedHeapTag = nullptr;
+    bool heapTagSeen = false;
     std::vector<const void*> pendingChanged;
     std::vector<std::uint32_t> pendingUsed;
     std::uint64_t pendingUsedLayout = 0;

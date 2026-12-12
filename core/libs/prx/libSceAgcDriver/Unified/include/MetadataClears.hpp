@@ -63,6 +63,7 @@ private:
         std::array<std::uint32_t, 2> clearWords{};
         bool dccPending = false;
         bool cmaskPending = false;
+        std::uint64_t checkedEarlySerial = 0;
     };
 
     static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
@@ -93,6 +94,7 @@ private:
     std::uint64_t longestSpan = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyWrites;
     std::size_t earlyNext = 0;
+    std::uint64_t earlyWriteSerial = 0;
     std::uint64_t batch = 0;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;

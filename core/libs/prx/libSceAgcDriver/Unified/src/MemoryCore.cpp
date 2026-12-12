@@ -216,7 +216,7 @@ void MemoryCore::AdvanceFrame() {
     pages.AdvanceFrame();
     if ((frame & 7u) == 0u && pages.AnyWatched()) {
         MemoryCoreHold lock(mutex);
-        protector.Apply(pages.DemoteIdleWatched(frame, 32u));
+        protector.Apply(pages.DemoteIdleWatched(frame, 600u));
     }
     if (!pages.AnyStreamOrCandidate()) return;
     {
@@ -237,7 +237,9 @@ void MemoryCore::Uninstall() {
 
 void MemoryCore::Register(std::uint64_t address, std::uint64_t size) {
     MemoryCoreHold lock(mutex);
-    protector.Apply(pages.Register(address, size));
+    auto changes = pages.Register(address, size);
+    tryPromoteToWatch(changes);
+    protector.Apply(changes);
 }
 
 bool MemoryCore::checksResidentFirst() {
@@ -253,7 +255,9 @@ void MemoryCore::Reserve(std::uint64_t address, std::uint64_t size) {
 void MemoryCore::MakeResident(std::uint64_t address, std::uint64_t size) {
     if (checksResidentFirst() && !pages.HasReserved(address, size)) return;
     MemoryCoreHold lock(mutex);
-    protector.Apply(pages.MakeResident(address, size));
+    auto changes = pages.MakeResident(address, size);
+    tryPromoteToWatch(changes);
+    protector.Apply(changes);
 }
 
 void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {

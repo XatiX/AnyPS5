@@ -15,6 +15,7 @@ struct GuestUse {
     std::uint64_t address = 0;
     std::uint64_t size = 0;
     bool write = false;
+    bool writeOnly = false;
 
     bool operator==(const GuestUse&) const = default;
 };

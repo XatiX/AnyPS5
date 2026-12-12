@@ -817,7 +817,7 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
             ++counts.reinserts;
             retired.erase(previous);
         }
-        indexSource(key, result.source);
+        indexSource(key, result.source, static_cast<bool>(result.current));
         entries[key] = {std::move(result), requests, now, false, 0u};
         ++bound;
     }
@@ -825,12 +825,16 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
     return bound;
 }
 
-void Directory::indexSource(const Key& key, const void* source) {
+void Directory::indexSource(const Key& key, const void* source, bool hasCurrent) {
     if (source != nullptr) bySource[source].push_back(key);
+    else if (hasCurrent) unsourcedChecked.insert(key);
 }
 
 void Directory::unindexSource(const Key& key, const void* source) {
-    if (source == nullptr) return;
+    if (source == nullptr) {
+        unsourcedChecked.erase(key);
+        return;
+    }
     const auto found = bySource.find(source);
     if (found == bySource.end()) return;
     auto& bound = found->second;
@@ -959,6 +963,7 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
     entry.requests.creates = false;
     if (!bound) return Recheck::Failed;
     const auto oldSource = entry.bound.source;
+    const bool oldHadCurrent = static_cast<bool>(entry.bound.current);
     Recheck outcome = Recheck::Refreshed;
     if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
         if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
@@ -977,9 +982,9 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
         outcome = Recheck::Updated;
     }
     ++epoch;
-    if (entry.bound.source != oldSource) {
+    if (entry.bound.source != oldSource || (oldSource == nullptr && static_cast<bool>(entry.bound.current) != oldHadCurrent)) {
         unindexSource(key, oldSource);
-        indexSource(key, entry.bound.source);
+        indexSource(key, entry.bound.source, static_cast<bool>(entry.bound.current));
     }
     return outcome;
 }
@@ -1088,7 +1093,7 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
             ++counts.reinserts;
             retired.erase(previous);
         }
-        indexSource(streamKey.key, result.source);
+        indexSource(streamKey.key, result.source, static_cast<bool>(result.current));
         entries[streamKey.key] = {std::move(result), requests, now, true, events};
         ++counts.keysInserted;
         ++changed;
@@ -1137,6 +1142,19 @@ std::size_t Directory::Check(std::uint64_t serial, const Binder& binder, bool in
     for (auto& [key, entry] : entries) {
         if (entry.ordered && !includeOrdered) continue;
         if (checkEntry(key, entry, serial, binder, false, PassCause::Check) == Recheck::Failed) stale.push_back(key);
+    }
+    return retireStale(stale, serial, binder);
+}
+
+std::size_t Directory::CheckUnsourced(std::uint64_t serial, const Binder& binder) {
+    if (unsourcedChecked.empty()) return 0u;
+    std::vector<Key> candidates(unsourcedChecked.begin(), unsourcedChecked.end());
+    std::vector<Key> stale;
+    for (const auto& key : candidates) {
+        const auto found = entries.find(key);
+        if (found == entries.end() || found->second.ordered) continue;
+        ++counts.rechecked;
+        if (checkEntry(key, found->second, serial, binder, false, PassCause::Check) == Recheck::Failed) stale.push_back(key);
     }
     return retireStale(stale, serial, binder);
 }
@@ -1253,14 +1271,15 @@ void DeviceTable::NoteEligible(bool readList, bool plan) {
     if (plan) plans.fetch_add(1u, std::memory_order_relaxed);
 }
 
-bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason) {
+bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason, std::uint64_t unsourcedStamp, const void* heapTag) {
     std::unique_lock lock(mutex);
     try {
         const auto open = recorder.OpenSerial();
         const auto frame = ResidencyService::Get().Frame();
         const auto events = Events::Shared().Serial();
         const bool passOpen = recorder.RenderPassOpen();
-        if (prepareOnce && headerReady && !republish && ring != nullptr && ringBatch == open && frame == preparedFrame && !pendingCheck && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u) {
+        const bool heapChanged = heapTag != nullptr && (!heapTagSeen || heapTag != checkedHeapTag);
+        if (prepareOnce && headerReady && !republish && ring != nullptr && ringBatch == open && frame == preparedFrame && !pendingCheck && !pendingUnsourced && unsourcedStamp == checkedUnsourcedStamp && !heapChanged && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u) {
             bool allCurrent = true;
             for (const auto& stage : ordered) {
                 if (stage.keys != nullptr && !directory.SetCurrent(*stage.keys, events)) {
@@ -1299,23 +1318,41 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             directory.NoteMisses(misses);
         }
         static_cast<void>(directory.Prime(SharedPrimer(), PrimeBudget));
-        if (!changed.empty() || changedOverflowed) directory.NoteRecordChanges();
-        pendingCheck = pendingCheck || frame != checkedStamp || changedOverflowed;
-        pendingOverflow = pendingOverflow || changedOverflowed;
+        if (!changed.empty() || changedOverflowed || heapChanged) directory.NoteRecordChanges();
+        if (heapChanged) {
+            checkedHeapTag = heapTag;
+            heapTagSeen = true;
+            pendingCheck = true;
+            pendingOverflow = true;
+        }
+        if (changedOverflowed) {
+            pendingCheck = true;
+            pendingOverflow = true;
+        }
+        if (unsourcedStamp != checkedUnsourcedStamp) pendingUnsourced = true;
         if (pendingCheck && !held) {
             pendingCheck = false;
+            pendingUnsourced = false;
             const bool overflow = std::exchange(pendingOverflow, false);
             checkedStamp = frame;
+            checkedUnsourcedStamp = unsourcedStamp;
             static_cast<void>(directory.Check(open, binder, overflow));
             if (!pendingChanged.empty() || !changed.empty()) {
                 pendingChanged.insert(pendingChanged.end(), changed.begin(), changed.end());
                 static_cast<void>(directory.CheckChanged(pendingChanged, open, binder));
                 pendingChanged.clear();
             }
-        } else if (!held && (!pendingChanged.empty() || !changed.empty())) {
-            pendingChanged.insert(pendingChanged.end(), changed.begin(), changed.end());
-            static_cast<void>(directory.CheckChanged(pendingChanged, open, binder));
-            pendingChanged.clear();
+        } else if (!held) {
+            if (pendingUnsourced) {
+                pendingUnsourced = false;
+                checkedUnsourcedStamp = unsourcedStamp;
+                static_cast<void>(directory.CheckUnsourced(open, binder));
+            }
+            if (!pendingChanged.empty() || !changed.empty()) {
+                pendingChanged.insert(pendingChanged.end(), changed.begin(), changed.end());
+                static_cast<void>(directory.CheckChanged(pendingChanged, open, binder));
+                pendingChanged.clear();
+            }
         } else if (held && !changed.empty()) {
             if (coalesce) {
                 if (pendingChanged.size() + changed.size() > 4096u) {

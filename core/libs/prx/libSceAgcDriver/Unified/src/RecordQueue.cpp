@@ -72,14 +72,16 @@ void RecordQueue::syncFrontLocked() {
 }
 
 void RecordQueue::Push(Item item) {
+    bool notify = false;
     {
         std::lock_guard lock(mutex);
         items.push_back(std::move(item));
         counts.pushed++;
         counts.deepest = std::max(counts.deepest, items.size());
         syncFrontLocked();
+        notify = popWaiters != 0u;
     }
-    ready.notify_one();
+    if (notify) ready.notify_one();
     Wake();
 }
 
@@ -124,7 +126,9 @@ std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     std::unique_lock lock(mutex);
     if (items.empty() && !closed) {
         counts.waited++;
+        ++popWaiters;
         ready.wait_for(lock, wait, [&] { return !items.empty() || closed; });
+        --popWaiters;
     }
     if (items.empty()) return std::nullopt;
     auto item = std::move(items.front());

@@ -169,9 +169,41 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     const auto cmask = color.cmaskFastClear ? color.cmaskAddress : 0u;
     const auto cmaskBytes = color.cmaskFastClear ? color.cmaskBytes : 0u;
     std::lock_guard lock(mutex);
+    const auto consumeEarly = [&](Target& target) {
+        if (!keepsEarlyWrites() || earlyWrites.empty()) {
+            target.checkedEarlySerial = earlyWriteSerial;
+            return;
+        }
+        const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) {
+            return begin != 0u && bytes != 0u && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < begin + bytes && begin < write.second; });
+        };
+        if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
+            setPending(color.address, target, true, target.cmaskPending);
+            counts.pendingDcc++;
+            counts.earlyWrites++;
+        }
+        if (!target.cmaskPending && covered(target.cmask, target.cmaskBytes)) {
+            setPending(color.address, target, target.dccPending, true);
+            counts.pendingCmask++;
+            counts.earlyWrites++;
+        }
+        std::erase_if(earlyWrites, [&](const auto& write) {
+            return (target.dcc != 0u && write.first < target.dcc + target.dccKeys && target.dcc < write.second) || (target.cmask != 0u && write.first < target.cmask + target.cmaskBytes && target.cmask < write.second);
+        });
+        earlyNext = std::min(earlyNext, earlyWrites.size());
+        target.checkedEarlySerial = earlyWriteSerial;
+    };
     if (const auto existing = targets.find(color.address); existing != targets.end()) {
-        const auto& current = existing->second;
-        if (current.bytes == color.bytes && current.dcc == color.dccAddress && current.dccKeys == dccKeys && current.cmask == cmask && current.cmaskBytes == cmaskBytes && current.format == color.format && current.elementBytes == color.elementBytes && current.alphaOnMsb == color.dccAlphaOnMsb && current.clearWords == color.clearWords && (!keepsEarlyWrites() || earlyWrites.empty())) return;
+        auto& current = existing->second;
+        if (current.bytes == color.bytes && current.dcc == color.dccAddress && current.dccKeys == dccKeys && current.cmask == cmask && current.cmaskBytes == cmaskBytes) {
+            current.format = color.format;
+            current.elementBytes = color.elementBytes;
+            current.alphaOnMsb = color.dccAlphaOnMsb;
+            current.clearWords = color.clearWords;
+            if (keepsEarlyWrites() && !earlyWrites.empty() && current.checkedEarlySerial != earlyWriteSerial) consumeEarly(current);
+            else current.checkedEarlySerial = earlyWriteSerial;
+            return;
+        }
     }
     if (dropsStaleTargets()) {
         detachOthersLocked(color.address, color.dccAddress, dccKeys);
@@ -197,25 +229,7 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     target.elementBytes = color.elementBytes;
     target.alphaOnMsb = color.dccAlphaOnMsb;
     target.clearWords = color.clearWords;
-    if (keepsEarlyWrites() && !earlyWrites.empty()) {
-        const auto covered = [&](std::uint64_t begin, std::uint64_t bytes) {
-            return begin != 0u && bytes != 0u && std::ranges::any_of(earlyWrites, [&](const auto& write) { return write.first < begin + bytes && begin < write.second; });
-        };
-        if (!target.dccPending && covered(target.dcc, target.dccKeys)) {
-            setPending(color.address, target, true, target.cmaskPending);
-            counts.pendingDcc++;
-            counts.earlyWrites++;
-        }
-        if (!target.cmaskPending && covered(target.cmask, target.cmaskBytes)) {
-            setPending(color.address, target, target.dccPending, true);
-            counts.pendingCmask++;
-            counts.earlyWrites++;
-        }
-        std::erase_if(earlyWrites, [&](const auto& write) {
-            return (target.dcc != 0u && write.first < target.dcc + target.dccKeys && target.dcc < write.second) || (target.cmask != 0u && write.first < target.cmask + target.cmaskBytes && target.cmask < write.second);
-        });
-        earlyNext = std::min(earlyNext, earlyWrites.size());
-    }
+    consumeEarly(target);
     if (target.dcc != 0u) {
         spans[{target.dcc, color.address * 2u}] = target.dcc + target.dccKeys;
         longestSpan = std::max(longestSpan, target.dccKeys);
@@ -286,6 +300,7 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
                 earlyWrites[earlyNext % EarlyWrites] = {address, address + size};
                 earlyNext = (earlyNext + 1u) % EarlyWrites;
             }
+            ++earlyWriteSerial;
         }
         return;
     }

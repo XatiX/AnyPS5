@@ -88,29 +88,46 @@ struct GpuWriteMark {
     std::uint64_t sequence = 0;
 };
 
+class CoreMutex {
+public:
+    CoreMutex() = default;
+    CoreMutex(const CoreMutex&) = delete;
+    CoreMutex& operator=(const CoreMutex&) = delete;
+    void lock();
+    bool try_lock();
+    void unlock();
+
+private:
+#ifdef _WIN32
+    void* native = nullptr;
+#else
+    std::mutex native;
+#endif
+};
+
 class MemoryCoreHold {
 public:
-    explicit MemoryCoreHold(std::mutex& held, std::source_location site = std::source_location::current());
+    explicit MemoryCoreHold(CoreMutex& held, std::source_location site = std::source_location::current());
     ~MemoryCoreHold();
     MemoryCoreHold(const MemoryCoreHold&) = delete;
     MemoryCoreHold& operator=(const MemoryCoreHold&) = delete;
     static std::string Report();
 
 private:
-    std::mutex& mutex;
+    CoreMutex& mutex;
     std::uint32_t line;
     std::int64_t started = 0;
 };
 
 class MemoryCoreTimedMutex {
 public:
-    explicit MemoryCoreTimedMutex(std::mutex& held, std::source_location site = std::source_location::current());
+    explicit MemoryCoreTimedMutex(CoreMutex& held, std::source_location site = std::source_location::current());
     void lock();
     void unlock();
     bool try_lock();
 
 private:
-    std::mutex& mutex;
+    CoreMutex& mutex;
     std::uint32_t line;
     std::int64_t started = 0;
 };
@@ -310,7 +327,7 @@ private:
 
     std::mutex hashMutex;
     std::mutex collectMutex;
-    std::mutex mutex;
+    CoreMutex mutex;
     PageTable pages;
     std::unordered_map<std::uint64_t, std::uint64_t> busyHashes;
     struct BusyHashEntry {
@@ -357,6 +374,8 @@ private:
         std::uint64_t serial = 0;
     };
     std::unordered_map<std::uint64_t, WriteBack> writeBacks;
+    std::atomic<std::size_t> writeBackCount{0};
+    std::atomic<std::uint64_t> lastGpuWriteSerial{0};
     std::vector<std::uint32_t> freeWriteBackSlots;
     const std::byte* writeBackBytes = nullptr;
     std::function<void()> writeBackInvalidate;

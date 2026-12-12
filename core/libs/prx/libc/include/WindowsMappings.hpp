@@ -386,14 +386,14 @@ public:
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
         for (auto cursor = start; cursor < end;) {
-            const auto spanEnd = zeroSpanEnd(cursor);
+            const auto spanEnd = coreWatchSpanEnd(cursor);
             if (spanEnd <= cursor) return false;
             cursor = std::min(end, spanEnd);
         }
         bool held = false;
         if (!trackProtectLocked(address, bytes, CapNone, &held) || held) return false;
         for (auto cursor = start; cursor < end;) {
-            const auto spanEnd = zeroSpanEnd(cursor);
+            const auto spanEnd = coreWatchSpanEnd(cursor);
             if (spanEnd <= cursor) return false;
             const auto stop = std::min(end, spanEnd);
             if (!resetWrites(cursor, stop)) return false;
@@ -411,7 +411,7 @@ public:
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
         for (auto cursor = start; cursor < end;) {
-            const auto spanEnd = zeroSpanEnd(cursor);
+            const auto spanEnd = coreWatchSpanEnd(cursor);
             if (spanEnd <= cursor) return false;
             const auto stop = std::min(end, spanEnd);
             if (*count >= capacity) return false;
@@ -1385,6 +1385,16 @@ private:
         if (run != residentRuns.begin() && std::prev(run)->second.end > at) {
             const auto& resident = std::prev(run)->second;
             return resident.watched && !resident.imported ? resident.end : 0;
+        }
+        if (views.find(at & ~(pageBytes - 1)) != views.end()) return 0;
+        return privateAllocationEnd(at);
+    }
+
+    std::uintptr_t coreWatchSpanEnd(std::uintptr_t at) {
+        const auto run = residentRuns.upper_bound(at);
+        if (run != residentRuns.begin() && std::prev(run)->second.end > at) {
+            const auto& resident = std::prev(run)->second;
+            return resident.watched ? resident.end : 0;
         }
         if (views.find(at & ~(pageBytes - 1)) != views.end()) return 0;
         return privateAllocationEnd(at);

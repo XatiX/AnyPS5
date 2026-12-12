@@ -19,6 +19,7 @@ void GuestRangeSet::Insert(std::uint64_t begin, std::uint64_t end) {
         return;
     }
     auto first = std::lower_bound(ranges.begin(), ranges.end(), begin, [](const auto& range, std::uint64_t value) { return range.second < value; });
+    if (first != ranges.end() && first->first <= begin && first->second >= end) return;
     auto last = first;
     while (last != ranges.end() && last->first <= end) {
         begin = std::min(begin, last->first);
