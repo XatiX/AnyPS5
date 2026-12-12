@@ -3,11 +3,13 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -521,7 +523,8 @@ std::size_t EstimateBytes(const Plan& plan) {
     std::size_t bytes = sizeof(Plan) + plan.compared.size() * sizeof(std::pair<std::uint32_t, PatchWord>) + plan.addresses.size() * sizeof(AddressWord) + plan.overlaps.size() * sizeof(std::uint32_t) + plan.targetUses.size() * sizeof(GuestUse) + plan.layout.bindings.size() * sizeof(Bindings::Binding) + (plan.layout.keys[0].size() + plan.layout.keys[1].size()) * sizeof(std::uint32_t);
     for (const auto& stage : plan.stages) {
         bytes += sizeof(PlanStage) + stage.slots.size() * sizeof(std::uint32_t) + stage.deferredImages.size() * sizeof(Heap::DeferredImage);
-        bytes += stage.learn.owners.size() * sizeof(std::weak_ptr<const void>) + stage.learn.imageUses.size() * sizeof(Heap::ImageUse) + stage.learn.imageSpans.size() * sizeof(Heap::Span);
+        bytes += stage.learn.owners.size() * sizeof(std::weak_ptr<const void>) + (stage.learn.imageUses.size() + stage.learn.tableUses.size()) * sizeof(Heap::ImageUse) + stage.learn.imageSpans.size() * sizeof(Heap::Span);
+        bytes += (stage.deferredImageIndex.size() + stage.deferredUseIndex.size()) * sizeof(std::uint16_t);
         bytes += stage.program.vertexAttributes.size() * sizeof(ShaderRecompiler::VertexAttribute) + stage.program.words.pushConstants.size();
         for (const auto& [position, words] : stage.program.words.bindings) bytes += sizeof(position) + words.size() * sizeof(std::uint32_t);
     }
@@ -534,7 +537,11 @@ bool SameLists(const Plan& left, const Plan& right) {
         const auto& a = left.stages[index].program.readList;
         const auto& b = right.stages[index].program.readList;
         if (a == b) continue;
-        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape || a->signature != b->signature) return false;
+        if (a == nullptr || b == nullptr || a->shape == nullptr || a->shape != b->shape) return false;
+        const bool deferMove = left.stages[index].allDirectImagesDeferred && right.stages[index].allDirectImagesDeferred && !a->registeredImages && !b->registeredImages;
+        const auto sigA = deferMove ? a->shapeSignature : a->signature;
+        const auto sigB = deferMove ? b->shapeSignature : b->signature;
+        if (sigA != sigB) return false;
     }
     return true;
 }
@@ -642,16 +649,34 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (VertexFormatHash(vertices[index]) != plan.stages[index].program.vertexKey) return fail(Check::Vertex);
     }
     std::vector<StageProgram> programs(stageCount);
+    std::array<bool, 8> stageMovedImage{};
     for (std::size_t index = 0; index < stageCount; ++index) {
-        const auto& learned = plan.stages[index].program;
+        const auto& stage = plan.stages[index];
+        const auto& learned = stage.program;
         if (learned.readList == nullptr) return Miss::Unplanned;
         const auto& list = *learned.readList;
         if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
         if (live.cache != nullptr) *live.cache = {};
-        if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
+        const bool allowImageMove = stage.allDirectImagesDeferred && !stage.deferredImageIndex.empty() && index < stageMovedImage.size();
+        if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState, allowImageMove); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
         auto& program = programs[index];
         TakeReadList(list, runState, program, out.decodeReads);
-        if (runState.changed && learned.capture != nullptr && (program.capture->snapshot.images != learned.capture->snapshot.images || program.capture->snapshot.samplers != learned.capture->snapshot.samplers)) return fail(Check::Slots);
+        if (runState.changed && learned.capture != nullptr) {
+            if (program.capture->snapshot.samplers != learned.capture->snapshot.samplers) return fail(Check::Slots);
+            if (!runState.imageMoved) {
+                if (program.capture->snapshot.images != learned.capture->snapshot.images) return fail(Check::Slots);
+            } else {
+                const auto& curImages = program.capture->snapshot.images;
+                const auto& oldImages = learned.capture->snapshot.images;
+                if (curImages.size() != oldImages.size()) return fail(Check::Slots);
+                for (std::size_t img = 0; img < curImages.size(); ++img) {
+                    if (curImages[img] == oldImages[img]) continue;
+                    const bool tracked = std::ranges::any_of(stage.deferredImageIndex, [&](std::uint16_t mapped) { return mapped == img; });
+                    if (!tracked) return fail(Check::Slots);
+                }
+                stageMovedImage[index] = true;
+            }
+        }
         program.stage = learned.stage;
         program.codeAddress = learned.codeAddress;
         program.pushOffset = learned.pushOffset;
@@ -701,6 +726,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         out.targetEnd = out.uses.size();
     }
     std::size_t imageCount = 0;
+    std::size_t tableUseCount = 0;
+    std::array<std::vector<Heap::ImageUse>, 8> movedImageUses{};
     out.stages.reserve(stageCount);
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
@@ -724,8 +751,24 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         auto& program = programs[index];
         std::vector<KnownBufferMemo> knownMemo;
         live.bufferUses(*program.variant, program.capture->snapshot, out.uses, &knownMemo);
-        ResolvedStage resolved{std::move(program), stage.slots, stage.tableMap, std::move(owners), stage.deferredImages, std::move(knownMemo)};
-        if (resolved.tableMap != nullptr) {
+        std::vector<Heap::DeferredImage> deferred = stage.deferredImages;
+        if (index < stageMovedImage.size() && stageMovedImage[index]) {
+            movedImageUses[index] = learn.imageUses;
+            const auto& curImages = program.capture->snapshot.images;
+            for (std::size_t k = 0; k < deferred.size() && k < stage.deferredImageIndex.size(); ++k) {
+                const auto imgIdx = stage.deferredImageIndex[k];
+                if (imgIdx >= curImages.size()) continue;
+                const auto& dwords = curImages[imgIdx].dwords;
+                if (deferred[k].request.words[0] == dwords[0] && (deferred[k].request.words[1] & 0xffu) == (dwords[1] & 0xffu)) continue;
+                deferred[k].request.words[0] = dwords[0];
+                deferred[k].request.words[1] = (deferred[k].request.words[1] & 0xffffff00u) | (dwords[1] & 0xffu);
+                if (k < stage.deferredUseIndex.size() && stage.deferredUseIndex[k] < movedImageUses[index].size()) {
+                    movedImageUses[index][stage.deferredUseIndex[k]].memory.address = Graphics::DecodeTextureResource(deferred[k].request.words).baseAddress;
+                }
+            }
+        }
+        ResolvedStage resolved{std::move(program), stage.slots, stage.tableMap, std::move(owners), std::move(deferred), std::move(knownMemo)};
+        if (resolved.tableMap != nullptr && !stage.cpuTableMap) {
             if (auto* table = GpuImages::Installed(); table != nullptr && resolved.program.variant != nullptr && resolved.program.capture != nullptr) {
                 table->Register(GpuImages::UsesOf(resolved.program.variant->info, resolved.program.capture->snapshot));
             }
@@ -733,12 +776,39 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         std::string reason;
         if (!PatchSlots(*resolved.program.result, resolved.slots, resolved.program.words, reason)) return fail(Check::Slots);
         imageCount += learn.imageUses.size();
+        tableUseCount += learn.tableUses.size();
         out.stages.push_back(std::move(resolved));
     }
     out.imageBegin = out.uses.size();
-    out.uses.reserve(out.uses.size() + imageCount);
-    for (const auto& stage : plan.stages) {
-        for (const auto& use : stage.learn.imageUses) out.uses.push_back({use.memory.address, use.memory.bytes, use.write});
+    out.uses.reserve(out.uses.size() + tableUseCount + imageCount);
+    if (tableUseCount != 0u) {
+        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+        held.clear();
+        if (!plan.dispatch) {
+            for (auto idx = out.targetBegin; idx < out.targetEnd; ++idx) held.emplace_back(out.uses[idx].address, out.uses[idx].address + out.uses[idx].size);
+        }
+        for (const auto& stage : plan.stages) {
+            for (const auto& use : stage.learn.tableUses) {
+                const auto useBegin = use.memory.address;
+                const auto useEnd = useBegin + use.memory.bytes;
+                bool overlapsHeld = false;
+                for (const auto& [hBegin, hEnd] : held) {
+                    if (useBegin < hEnd && hBegin < useEnd) {
+                        overlapsHeld = true;
+                        break;
+                    }
+                }
+                if (!overlapsHeld) {
+                    out.uses.push_back({useBegin, use.memory.bytes, use.write});
+                } else {
+                    for (const auto& [begin, end] : Tables::Outside({useBegin, useEnd}, held)) out.uses.push_back({begin, end - begin, use.write});
+                }
+            }
+        }
+    }
+    for (std::size_t index = 0; index < stageCount; ++index) {
+        const auto& usesVec = (index < stageMovedImage.size() && stageMovedImage[index]) ? movedImageUses[index] : plan.stages[index].learn.imageUses;
+        for (const auto& use : usesVec) out.uses.push_back({use.memory.address, use.memory.bytes, use.write});
     }
     if (!plan.dispatch) {
         thread_local std::vector<std::uint32_t> pattern;

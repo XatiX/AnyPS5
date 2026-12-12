@@ -973,6 +973,11 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
 
 std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
     const auto rounded = std::bit_ceil(std::max(bytes, StagingMinBytes));
+    constexpr std::size_t StagingMaxPoolBytes = 16u * 1024u * 1024u;
+    if (rounded > StagingMaxPoolBytes) {
+        ++stagingCreated;
+        return std::make_shared<Graphics::Buffer>(*context, rounded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    }
     std::size_t idle = 0;
     for (const auto& buffer : stagingPool) {
         if (buffer.use_count() != 1) continue;
@@ -1038,56 +1043,71 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
             Downgrades::WatchWords("that upload", upload.guest, std::span<const std::byte>(takenData + upload.dataOffset, upload.dataSize));
         }
     }
-    std::shared_ptr<Graphics::Buffer> staging;
-    std::size_t baseOffset = 0;
-    if (uploadBytes <= StagingSuballocMaxBytes) {
-        const std::size_t alignedOffset = (activeStagingOffset + 255u) & ~std::size_t{255u};
-        if (activeStaging == nullptr || alignedOffset + uploadBytes > activeStaging->Bytes().size()) {
-            activeStaging = this->staging(StagingChunkBytes);
-            activeStagingOffset = 0;
-            activeStagingKeptCmd = VK_NULL_HANDLE;
-            baseOffset = 0;
-        } else {
-            baseOffset = alignedOffset;
-        }
-        activeStagingOffset = baseOffset + uploadBytes;
-        staging = activeStaging;
-    } else {
-        staging = this->staging(uploadBytes);
-    }
-    auto bytes = staging->Bytes();
-    std::size_t at = baseOffset;
-    for (const auto& upload : taken) {
-        if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
-        at += upload.dataSize;
-    }
     Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
-    at = baseOffset;
-    copyRegionsScratch.clear();
-    std::uint64_t batchHandle = 0;
-    for (const auto& upload : taken) {
-        if (!copyRegionsScratch.empty() && upload.handle != batchHandle) {
+    for (std::size_t chunkStart = 0; chunkStart < taken.size();) {
+        std::size_t chunkEnd = chunkStart;
+        std::size_t chunkBytes = 0;
+        while (chunkEnd < taken.size()) {
+            const auto nextSize = taken[chunkEnd].dataSize;
+            if (chunkEnd > chunkStart && chunkBytes + nextSize > StagingChunkBytes) break;
+            chunkBytes += nextSize;
+            ++chunkEnd;
+            if (chunkBytes >= StagingChunkBytes) break;
+        }
+        std::shared_ptr<Graphics::Buffer> staging;
+        std::size_t baseOffset = 0;
+        const bool suballoc = chunkBytes <= StagingSuballocMaxBytes;
+        if (suballoc) {
+            const std::size_t alignedOffset = (activeStagingOffset + 255u) & ~std::size_t{255u};
+            if (activeStaging == nullptr || alignedOffset + chunkBytes > activeStaging->Bytes().size()) {
+                activeStaging = this->staging(StagingChunkBytes);
+                activeStagingOffset = 0;
+                activeStagingKeptCmd = VK_NULL_HANDLE;
+                baseOffset = 0;
+            } else {
+                baseOffset = alignedOffset;
+            }
+            activeStagingOffset = baseOffset + chunkBytes;
+            staging = activeStaging;
+        } else {
+            staging = this->staging(chunkBytes);
+        }
+        auto bytes = staging->Bytes();
+        std::size_t at = baseOffset;
+        for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
+            const auto& upload = taken[idx];
+            if (upload.dataSize != 0u) CpuCacheProfile::CopyNonTemporal(bytes.data() + at, takenData + upload.dataOffset, upload.dataSize);
+            at += upload.dataSize;
+        }
+        at = baseOffset;
+        copyRegionsScratch.clear();
+        std::uint64_t batchHandle = 0;
+        for (std::size_t idx = chunkStart; idx < chunkEnd; ++idx) {
+            const auto& upload = taken[idx];
+            if (!copyRegionsScratch.empty() && upload.handle != batchHandle) {
+                cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
+                copyRegionsScratch.clear();
+            }
+            batchHandle = upload.handle;
+            copyRegionsScratch.push_back(VkBufferCopy{at, upload.offset, upload.dataSize});
+            at += upload.dataSize;
+        }
+        if (!copyRegionsScratch.empty()) {
             cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
             copyRegionsScratch.clear();
         }
-        batchHandle = upload.handle;
-        copyRegionsScratch.push_back(VkBufferCopy{at, upload.offset, upload.dataSize});
-        at += upload.dataSize;
-    }
-    if (!copyRegionsScratch.empty()) {
-        cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
-        copyRegionsScratch.clear();
+        if (suballoc) {
+            if (activeStagingKeptCmd != commands) {
+                kept.push_back(staging);
+                activeStagingKeptCmd = commands;
+            }
+        } else {
+            kept.push_back(std::move(staging));
+        }
+        chunkStart = chunkEnd;
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT, ResidentAccess);
-    if (uploadBytes <= StagingSuballocMaxBytes) {
-        if (activeStagingKeptCmd != commands) {
-            kept.push_back(staging);
-            activeStagingKeptCmd = commands;
-        }
-    } else {
-        kept.push_back(std::move(staging));
-    }
     recordedUploads += taken.size();
     recordedBytes += uploadBytes;
     return taken.size();

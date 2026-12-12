@@ -57,6 +57,7 @@ public:
 
     void Record(Graphics::Recorder& recorder, SurfaceTable& table, std::span<const std::shared_ptr<Surface>> surfaces, const Refused& refused);
     bool WriteBack(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, std::string& reason);
+    bool WriteBackRanges(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, std::span<const std::pair<std::uint64_t, std::uint64_t>> liveRanges, std::string& reason);
     bool WriteBackDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, std::string& reason, VkImageAspectFlags aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     bool SeedDepth(Graphics::Recorder& recorder, const std::shared_ptr<DepthRecord>& record, std::string& reason, VkImageAspectFlags aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     [[nodiscard]] DetileCounts TakeCounts();

@@ -100,6 +100,11 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_FUSED_FMA` | `on` (recode) | `0` | Uses native fused `GLSLstd450Fma` on NVIDIA/AMD proprietary drivers for `v_fma_mix` (`FPInterpolate`) fast path instead of split two-sum emulation. |
 | `APS5_SHADER_EXACT_FP` | `off` (fast math `on`) | `1` | Disables `fastMath` SPIR-V codegen (`NoContraction` omission, `NMin`/`NMax`, native `Exp2`/`Log2`/`Sin`/`Cos`, HW FTZ, native f16 pack/unpack, inline Mirror `bda_lookup`). |
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
+| `APS5_RECODE_NO_TABLE_READ_LISTS` | `off` (feature `on`) | presence | Disables Table-Aware `ReadLists` (`Role::TableSource`) and CPU-table `LanePlans` replay. |
+| `APS5_RECODE_TABLE_MAP_DELTA` | `on` | `0` | Persistent per-lineage GPU `TableMaps` buffer patched via ring `vkCmdCopyBuffer` delta runs (`0` restores whole-buffer uploads). |
+| `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `on` | `0` | Overlaps buffer accesses of compute dispatches within the same guest PM4 barrier epoch (images and indirect args stay hazard-checked; `0` disables). |
+| `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges` for partial surviving intervals (`0` restores immediate write-backs). |
+| `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `on` | `0` | Uses `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_READ_ONLY_OPTIMAL` / `TRANSFER_SRC|DST_OPTIMAL` for `DepthRecord` under dynamic rendering (`0` forces `GENERAL`). |
 
 ---
 
@@ -109,11 +114,11 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 |---|---|---|
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
 | `APS5_RECODE_URGENT_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending urgent EOP interrupt completion (`0`/unset keeps `250`). |
-| `APS5_RECODE_LABEL_DEADLINE_US` | `2000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `2000`). |
-| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `4000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `4000`). |
-| `APS5_RECODE_IDLE_SUBMIT_US` | `2000` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `2000`). |
+| `APS5_RECODE_LABEL_DEADLINE_US` | `3000` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `3000`). |
+| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `8000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `8000`). |
+| `APS5_RECODE_IDLE_SUBMIT_US` | `1500` | Microseconds `settleIdle()` defers submitting an open batch when no urgent EOP interrupt is pending (`0`/unset keeps `1500`). |
 | `APS5_RECODE_POOL_WORKERS` | `4` | Builder pool worker thread count (`1–16`). |
-| `APS5_RECODE_PENDING_LIMIT` | `64` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
+| `APS5_RECODE_PENDING_LIMIT` | `24` | Maximum unfinished pooled builds per queue before the resolve lane waits. |
 | `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
 | `APS5_RECODE_MIRROR_IDLE_FRAMES` | `180` | Idle frames before an untouched 2 MiB mirror granule is unbound (lowered from `300`). |
 | `APS5_RECODE_SPLIT_TIMERS` | `1` | Opt-in fine-grained per-substage `steady_clock` timers inside `DrawRecorder` hot loops (off by default). |

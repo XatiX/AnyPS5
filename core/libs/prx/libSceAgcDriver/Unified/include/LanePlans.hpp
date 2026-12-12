@@ -71,7 +71,7 @@ enum class Count : std::uint8_t {
     Count,
 };
 
-inline constexpr std::size_t Ways = 128;
+inline constexpr std::size_t Ways = 8;
 inline constexpr std::uint64_t IdleFrames = 120;
 inline constexpr std::uint64_t PoisonFrames = 30;
 inline constexpr std::uint64_t RefusalFrames = 60;
@@ -121,6 +121,7 @@ struct StageLearn {
     std::uint64_t storageWrittenVersion = 0;
     std::vector<std::weak_ptr<const void>> owners;
     std::vector<Heap::ImageUse> imageUses;
+    std::vector<Heap::ImageUse> tableUses;
     std::vector<Heap::Span> imageSpans;
     std::vector<std::pair<std::uint32_t, const char*>> samplerDowngrades;
 };
@@ -144,6 +145,10 @@ struct PlanStage {
     std::vector<Heap::DeferredImage> deferredImages;
     StageLearn learn;
     std::shared_ptr<const Tables::Mirror> tableMap;
+    bool cpuTableMap = false;
+    bool allDirectImagesDeferred = false;
+    std::vector<std::uint16_t> deferredImageIndex;
+    std::vector<std::uint16_t> deferredUseIndex;
 };
 
 struct AddressWord {

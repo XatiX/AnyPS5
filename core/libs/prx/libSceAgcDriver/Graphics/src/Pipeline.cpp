@@ -1495,8 +1495,9 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         VkRenderingAttachmentInfoKHR depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
         VkRenderingAttachmentInfoKHR stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
         if (depthFormat != VK_FORMAT_UNDEFINED) {
+            const VkImageLayout depthImageLayout = beginOps != nullptr ? beginOps->depthLayout : VK_IMAGE_LAYOUT_GENERAL;
             depth.imageView = views.back();
-            depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            depth.imageLayout = depthImageLayout;
             if (beginOps != nullptr && beginOps->clearDepth) {
                 depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 depth.clearValue.depthStencil = beginOps->clearDepthStencil;
@@ -1505,7 +1506,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
             }
             depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             stencil.imageView = views.back();
-            stencil.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            stencil.imageLayout = depthImageLayout;
             if (beginOps != nullptr && beginOps->clearStencil) {
                 stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 stencil.clearValue.depthStencil = beginOps->clearDepthStencil;

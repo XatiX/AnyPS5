@@ -37,6 +37,8 @@ struct DepthKey {
     return static_cast<std::uint64_t>((width + 1023u) / 1024u) * ((height + 511u) / 512u) * 32768u;
 }
 
+[[nodiscard]] bool DepthOptimalLayoutEnabled();
+
 class DepthRecord {
 public:
     DepthRecord(const Graphics::Context& context, const DepthKey& key);
@@ -69,6 +71,9 @@ public:
     }
     void TransitionForAttachmentClear(VkCommandBuffer commands);
     void FlushPendingClear(VkCommandBuffer commands);
+    [[nodiscard]] VkImageLayout CurrentLayout() const { return currentLayout; }
+    void SetLayout(VkImageLayout layout) { currentLayout = layout; }
+    void EnsureLayout(VkCommandBuffer commands, VkImageLayout target);
     [[nodiscard]] VkImageView SampledView(bool stencil);
     [[nodiscard]] VkImageView SampledArrayView();
     [[nodiscard]] std::uint64_t DrawSerial() const { return drawSerial.load(std::memory_order_acquire); }
@@ -135,6 +140,7 @@ private:
     VkImageView stencilView = VK_NULL_HANDLE;
     VkImageView arrayView = VK_NULL_HANDLE;
     VkImageAspectFlags aspects = 0;
+    VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool initialized = false;
     bool reusedImage = false;
     bool pendingClear = false;

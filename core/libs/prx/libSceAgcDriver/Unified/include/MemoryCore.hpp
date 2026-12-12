@@ -217,6 +217,7 @@ public:
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
     void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t WriteFaultEpoch() const noexcept { return writeFaultEpoch.load(std::memory_order_acquire); }
     void AdvanceFrame();
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
@@ -234,6 +235,7 @@ public:
         return current != nullptr ? current->Completed() : 0u;
     }
     GpuWriteMark NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty = true);
+    bool BumpWrittenSerial(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     void NoteLandedGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     void ReleaseLandedWrite(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     std::uint64_t NoteWrittenBytes(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
@@ -272,6 +274,7 @@ public:
     void SetWriteBackStaging(const std::byte* bytes, std::function<void()> invalidate);
     [[nodiscard]] std::vector<WriteBackCopy> TakeWriteBacks(std::uint64_t serial);
     void DropWriteBack(std::uint64_t page, std::uint64_t serial);
+    void LandStagedPages(std::span<const std::uint64_t> stagedPages, std::uint64_t serial);
     struct WriteBackTally {
         std::uint64_t copied = 0;
         std::uint64_t landed = 0;
@@ -313,7 +316,7 @@ private:
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool resolveOwnedFault(std::uint64_t address, bool write);
-    bool resolvePage(std::uint64_t page, bool write, std::uint16_t faultOffset = 0);
+    bool resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets = {});
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
@@ -324,7 +327,7 @@ private:
     void noteHot(std::uint64_t page);
     void noteWriteBack(std::uint64_t page);
     const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
-    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::uint16_t faultOffset = 0);
+    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {});
     void resolverLoop();
 
     std::mutex hashMutex;
@@ -339,6 +342,7 @@ private:
     };
     std::array<BusyHashEntry, 4096> busyHashFast{};
     std::atomic<std::uint64_t> consumeEpoch{1};
+    std::atomic<std::uint64_t> writeFaultEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;
     std::atomic<std::uint64_t> readableGen{0};
     std::uint64_t cachedReadableGen = ~std::uint64_t{0};
@@ -369,8 +373,9 @@ private:
     std::uint64_t landedDiffBytes = 0;
     std::vector<Hot> hot;
     std::atomic<std::size_t> hotCount{0};
+    using DwordMask = std::array<std::uint64_t, 16>;
     std::unordered_map<std::uint64_t, std::uint32_t> unchangedFaultStreak;
-    std::unordered_map<std::uint64_t, std::uint64_t> watchedUnchangedLines;
+    std::unordered_map<std::uint64_t, DwordMask> watchedUnchangedDwords;
     struct WriteBack {
         std::uint32_t slot = 0;
         std::uint32_t life = 0;

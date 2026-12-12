@@ -72,7 +72,7 @@ std::chrono::microseconds recorderLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 2000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 3000u);
     }();
     return deadline;
 }
@@ -80,7 +80,7 @@ std::chrono::microseconds passLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 4000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 8000u);
     }();
     return deadline;
 }
@@ -88,7 +88,7 @@ std::chrono::microseconds idleSubmitDelay() {
     static const auto delay = [] {
         const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 2000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 1500u);
     }();
     return delay;
 }
@@ -1180,15 +1180,19 @@ private:
             case OpKind::LabelStore:
             case OpKind::Copy:
             case OpKind::Fill:
+                noteComputeBarrier(*device);
                 stage("storing");
                 store(*device, item);
                 return;
             case OpKind::Wait:
+                noteComputeBarrier(*device);
                 stage("waiting on memory");
                 wait(*device, item);
                 return;
             case OpKind::Flip:
             case OpKind::SubmissionEnd:
+                noteComputeBarrier(*device);
+                return;
             case OpKind::RenderingWait: return;
             case OpKind::Marker:
                 stage("sealing pass writes");
@@ -1456,11 +1460,23 @@ private:
         drawnSinceSeal = true;
     }
 
+    void noteComputeBarrier(VulkanDevice& device) {
+        if (auto* recorder = device.graphicsContextRef().recorder; recorder != nullptr) {
+            std::lock_guard lock(RecordMutex());
+            recorder->NoteComputeBarrier(queue + 1u);
+        }
+    }
+
     void sealPassWrites(VulkanDevice& device) {
-        if (queue != 0u || !std::exchange(drawnSinceSeal, false)) return;
+        const bool seal = queue == 0u && std::exchange(drawnSinceSeal, false);
+        auto* recorder = device.graphicsContextRef().recorder;
+        if (!seal && recorder == nullptr) return;
         std::lock_guard lock(RecordMutex());
-        device.SealPassWriteOnly();
-        totals().seals.fetch_add(1, std::memory_order_relaxed);
+        if (recorder != nullptr) recorder->NoteComputeBarrier(queue + 1u);
+        if (seal) {
+            device.SealPassWriteOnly();
+            totals().seals.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void dispatch(VulkanDevice& device, const Item& item) {
@@ -2155,12 +2171,32 @@ void runSharedThread() {
         }
         Runner* chosen = nullptr;
         std::uint64_t lowest = ~std::uint64_t{0};
-        for (auto* runner : held) {
-            if (runner->Parked()) continue;
-            const auto front = QueueFor(runner->Queue()).FrontSubmission();
-            if (front && *front < lowest) {
-                lowest = *front;
-                chosen = runner;
+        if (auto* activeRec = Graphics::Recorder::Active(); activeRec != nullptr) {
+            bool passOpen = false;
+            if (token.owns_lock()) {
+                passOpen = activeRec->RenderPassOpen();
+            } else if (std::unique_lock<RecordMutexType> tryLock(RecordMutex(), std::try_to_lock); tryLock.owns_lock()) {
+                passOpen = activeRec->RenderPassOpen();
+            }
+            if (passOpen) {
+                for (auto* runner : held) {
+                    if (runner->Queue() != 0u || runner->Parked()) continue;
+                    if (const auto front = QueueFor(runner->Queue()).FrontSubmission(); front) {
+                        lowest = *front;
+                        chosen = runner;
+                    }
+                    break;
+                }
+            }
+        }
+        if (chosen == nullptr) {
+            for (auto* runner : held) {
+                if (runner->Parked()) continue;
+                const auto front = QueueFor(runner->Queue()).FrontSubmission();
+                if (front && *front < lowest) {
+                    lowest = *front;
+                    chosen = runner;
+                }
             }
         }
         if (chosen != nullptr) {
@@ -2222,18 +2258,22 @@ void runSharedThread() {
                 }
             }
         }
-        if (!anyParked) {
-            newlyParked = false;
-        } else if (newlyParked && submitsOnPark()) {
-            bool anyRunnable = false;
+        bool anyRunnable = false;
+        if (anyParked) {
             for (auto* runner : held) {
                 if (!runner->Parked() && QueueFor(runner->Queue()).FrontSubmission().has_value()) {
                     anyRunnable = true;
                     break;
                 }
             }
+        }
+        if (!anyParked) {
+            newlyParked = false;
+        } else if (newlyParked && submitsOnPark()) {
             if (!anyRunnable && (anyAwaitsOwn || Graphics::Recorder::PendingUrgentSince().has_value())) {
                 lastParkedSubmit = TickClock::time_point{};
+                newlyParked = false;
+            } else if (!anyRunnable) {
                 newlyParked = false;
             }
         }
@@ -2241,15 +2281,19 @@ void runSharedThread() {
             opsSinceClock = 0;
             now = TickClock::now();
         }
-        const auto parkedInterval = (!ran && (anyAwaitsOwn || Graphics::Recorder::PendingUrgentSince().has_value())) ? std::min(waitSubmitInterval(), std::chrono::microseconds(1500)) : waitSubmitInterval();
-        if (anyParked && now - lastParkedSubmit >= parkedInterval) {
+        const auto lastSubmitAt = std::max(lastParkedSubmit, loadSharedSubmit());
+        const bool urgentPending = Graphics::Recorder::PendingUrgentSince().has_value();
+        const auto parkedInterval = (!ran && !anyRunnable && (anyAwaitsOwn || urgentPending)) ? std::min(waitSubmitInterval(), std::chrono::microseconds(1500)) : (!anyRunnable ? waitSubmitInterval() : std::max(waitSubmitInterval(), std::chrono::microseconds(16000)));
+        if (anyParked && now - lastSubmitAt >= parkedInterval) {
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->Idle()) {
-                    recorder->Submit();
-                    noteSharedSubmit(now);
-                    static_cast<void>(recorder->Reap());
+                    if (!recorder->RenderPassOpen() || !anyRunnable || urgentPending || now - lastSubmitAt >= passLabelDeadline()) {
+                        recorder->Submit();
+                        noteSharedSubmit(now);
+                        static_cast<void>(recorder->Reap());
+                    }
                 }
             }
         }

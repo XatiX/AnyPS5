@@ -384,10 +384,14 @@ void Learner::CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxB
     }
 }
 
-void Learner::NoteInlineLanded(std::span<const std::uint64_t> blocks) {
+void Learner::NoteInlineLanded(std::span<const std::uint64_t> blocks, std::uint64_t bytes) {
     if (blocks.empty() || !HasLearnedBlocks()) return;
     std::lock_guard lock(mutex);
+    window.census.landedBlocks += blocks.size();
+    window.census.landedBytes += bytes;
+    frameBytes += bytes;
     for (const auto block : blocks) {
+        if (landed.size() < settings.maxLandedTracked || landed.contains(block)) landed[block] = frame;
         for (auto& [key, entry] : learned) {
             for (auto& age : entry.blocks) {
                 if (age.block == block) age.lastLanded = frame;
@@ -500,8 +504,8 @@ void CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks) {
     Shared().CopyLearnedBlocks(out, maxBlocks);
 }
 
-void NoteInlineLanded(std::span<const std::uint64_t> blocks) {
-    Shared().NoteInlineLanded(blocks);
+void NoteInlineLanded(std::span<const std::uint64_t> blocks, std::uint64_t bytes) {
+    Shared().NoteInlineLanded(blocks, bytes);
 }
 
 }

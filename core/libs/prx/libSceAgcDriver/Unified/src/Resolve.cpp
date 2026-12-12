@@ -800,7 +800,7 @@ std::size_t pendingLimit() {
     static const std::size_t limit = [] {
         const char* value = std::getenv("APS5_RECODE_PENDING_LIMIT");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
-        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{64};
+        return parsed != 0ull ? static_cast<std::size_t>(parsed) : std::size_t{24};
     }();
     return limit;
 }
@@ -1698,13 +1698,32 @@ private:
             } else {
                 attempt.learn = true;
                 if (found.count != 0u && memo != nullptr) {
+                    struct ProgramCache {
+                        const void* registry = nullptr;
+                        struct Item {
+                            std::uint64_t address = 0;
+                            std::uint8_t type = 0;
+                            std::shared_ptr<const DriverDetail::ShaderSnapshot> snapshot;
+                        };
+                        std::array<Item, 8> items{};
+                        std::size_t count = 0;
+                    } programCache{state.CurrentSubmission()->shaders.get(), {}, 0u};
+                    const auto cachedLookup = [](const void* raw, std::uint64_t address, std::uint8_t type) -> std::shared_ptr<const DriverDetail::ShaderSnapshot> {
+                        auto& cache = *const_cast<ProgramCache*>(static_cast<const ProgramCache*>(raw));
+                        for (std::size_t i = 0; i < cache.count; ++i) {
+                            if (cache.items[i].address == address && cache.items[i].type == type) return cache.items[i].snapshot;
+                        }
+                        auto snap = Resolver::lookupProgram(cache.registry, address, type);
+                        if (cache.count < cache.items.size()) cache.items[cache.count++] = {address, type, snap};
+                        return snap;
+                    };
                     ReadLists::GuestPageCache cache;
                     Plans::Live live;
                     live.operation = &operation;
                     live.patch = patch;
                     live.shader = &state.Live().shader;
-                    live.registry = state.CurrentSubmission()->shaders.get();
-                    live.lookup = &Resolver::lookupProgram;
+                    live.registry = found.count > 1u ? static_cast<const void*>(&programCache) : state.CurrentSubmission()->shaders.get();
+                    live.lookup = found.count > 1u ? static_cast<Plans::ProgramLookup>(cachedLookup) : &Resolver::lookupProgram;
                     live.bufferUses = &Resolver::bufferUses;
                     live.reader = ReadLists::GuestReader(&cache);
                     live.cache = &cache;
@@ -1892,11 +1911,44 @@ private:
             if (!learned.plannable) return refuse(learned.refusal != nullptr ? learned.refusal : "stage not plannable");
             if (resolved.program.readList == nullptr) return refuse("stage without a read list");
             const bool servedTable = resolved.tableMap != nullptr && resolved.tableMap == servedTableMap();
-            if (resolved.tableMap != nullptr && !servedTable) return refuse("image tables");
+            const bool cpuTableMap = resolved.tableMap != nullptr && !servedTable;
+            if (cpuTableMap && !resolved.tableMap->owners.empty()) return refuse("image table owners");
             if (!resolved.program.targetMerges.empty()) return refuse("target merges");
             if (resolved.program.capture == nullptr || resolved.program.variant == nullptr || resolved.program.result == nullptr) return refuse("stage without its program");
             if (resolved.program.stage != (job.dispatch ? ShaderRecompiler::ShaderStage::Compute : job.programs.decode.programs[index].binary.stage) || resolved.program.codeAddress != sources[index].address) return refuse("stage order");
-            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, servedTable ? resolved.tableMap : nullptr});
+            bool allDirectImagesDeferred = learned.owners.empty() && !resolved.deferredImages.empty();
+            std::vector<std::uint16_t> deferredImageIndex;
+            std::vector<std::uint16_t> deferredUseIndex;
+            if (allDirectImagesDeferred) {
+                const auto imageCount = resolved.program.capture->snapshot.images.size();
+                deferredImageIndex.reserve(resolved.deferredImages.size());
+                deferredUseIndex.reserve(resolved.deferredImages.size());
+                std::vector<std::uint8_t> useClaimed(learned.imageUses.size(), 0u);
+                for (const auto& deferred : resolved.deferredImages) {
+                    if (deferred.request.resource >= imageCount || deferred.request.resource > 0xfffeu) {
+                        allDirectImagesDeferred = false;
+                        deferredImageIndex.clear();
+                        deferredUseIndex.clear();
+                        break;
+                    }
+                    deferredImageIndex.push_back(static_cast<std::uint16_t>(deferred.request.resource));
+                    std::uint16_t matchedUse = 0xffffu;
+                    try {
+                        const auto baseAddr = Graphics::DecodeTextureResource(deferred.request.words).baseAddress;
+                        const bool isWrite = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
+                        for (std::size_t u = 0; u < learned.imageUses.size() && u <= 0xfffeu; ++u) {
+                            if (useClaimed[u] == 0u && learned.imageUses[u].memory.address == baseAddr && learned.imageUses[u].write == isWrite) {
+                                useClaimed[u] = 1u;
+                                matchedUse = static_cast<std::uint16_t>(u);
+                                break;
+                            }
+                        }
+                    } catch (const std::exception&) {
+                    }
+                    deferredUseIndex.push_back(matchedUse);
+                }
+            }
+            plan->stages.push_back({std::move(sources[index]), resolved.program, resolved.slots, resolved.deferredImages, learned, resolved.tableMap, cpuTableMap, allDirectImagesDeferred, std::move(deferredImageIndex), std::move(deferredUseIndex)});
         }
         plan->layout = draw.layout;
         plan->bytes = Plans::EstimateBytes(*plan);
@@ -2311,6 +2363,8 @@ private:
                     }
                     imageUses.insert(imageUses.end(), entry.imageUses.begin(), entry.imageUses.end());
                     counts.slots += resolved.slots.size();
+                    const auto beforeStageTableUses = tableUses.size();
+                    std::uint64_t stageTablePlaceholders = 0;
                     if (entry.gpuServed) {
                         if (entry.hasTableMap) resolved.tableMap = servedTableMap();
                         counts.tableStages++;
@@ -2329,12 +2383,14 @@ private:
                             noteSlots(counts, slotsStarted);
                             return nullptr;
                         }
-                        tablePlaceholdersHere += refill->Counts().placeholders - tablePlaceholders;
+                        stageTablePlaceholders = refill->Counts().placeholders - tablePlaceholders;
+                        tablePlaceholdersHere += stageTablePlaceholders;
                         counts.tableStages++;
                     }
                     if (learned != nullptr) {
                         Plans::StageLearn learn;
-                        learn.refusal = entry.hasTableMap && !entry.gpuServed ? "image tables" : nullptr;
+                        const bool badTable = entry.hasTableMap && !entry.gpuServed && (stageTablePlaceholders != 0u || resolved.tableMap == nullptr || !resolved.tableMap->owners.empty());
+                        learn.refusal = badTable ? "image table owners" : nullptr;
                         learn.plannable = learn.refusal == nullptr;
                         if (entry.gpuServed && learn.plannable) {
                             if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(false, true);
@@ -2343,6 +2399,7 @@ private:
                         learn.storageWrittenVersion = entry.storageWrittenVersion;
                         learn.owners = entry.owners;
                         learn.imageUses = entry.imageUses;
+                        if (entry.hasTableMap && !entry.gpuServed) learn.tableUses.assign(tableUses.begin() + static_cast<std::ptrdiff_t>(beforeStageTableUses), tableUses.end());
                         learn.imageSpans = entry.nonDeferredImageSpans;
                         learn.samplerDowngrades = entry.samplerDowngrades;
                         learned->push_back(std::move(learn));
@@ -2438,6 +2495,8 @@ private:
             counts.slots += resolved.slots.size();
             const bool hasTableMap = std::ranges::any_of(resolved.program.result->bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
             std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolvedTables;
+            const auto beforeStageTableUses = tableUses.size();
+            std::uint64_t stageTablePlaceholders = 0;
             const bool gpuServed = resolved.program.capture != nullptr && resolved.program.variant != nullptr && resolved.program.capture->snapshot.tables.tables.empty() && GpuImages::Served(resolved.program.result.get(), resolved.program.variant->info);
             if (gpuServed) {
                 if (hasTableMap) resolved.tableMap = servedTableMap();
@@ -2500,13 +2559,15 @@ private:
                     return nullptr;
                 }
                 resolvedTables = std::move(tables);
-                tablePlaceholdersHere += refill->Counts().placeholders - tablePlaceholders;
+                stageTablePlaceholders = refill->Counts().placeholders - tablePlaceholders;
+                tablePlaceholdersHere += stageTablePlaceholders;
                 counts.tableStages++;
             }
             if (learned != nullptr) {
                 Plans::StageLearn learn;
                 const bool placeholders = refill->Counts().placeholders != stagePlaceholdersBefore;
-                learn.refusal = !canFastStage ? "stage not memoizable" : hasTableMap && !gpuServed ? "image tables" : placeholders ? "placeholders" : nullptr;
+                const bool badTable = hasTableMap && !gpuServed && (stageTablePlaceholders != 0u || resolved.tableMap == nullptr || !resolved.tableMap->owners.empty());
+                learn.refusal = !canFastStage ? "stage not memoizable" : badTable ? "image table owners" : placeholders ? "placeholders" : nullptr;
                 learn.plannable = learn.refusal == nullptr;
                 if (gpuServed && learn.plannable) {
                     if (auto* table = GpuImages::Installed(); table != nullptr) table->NoteEligible(false, true);
@@ -2515,6 +2576,7 @@ private:
                 learn.storageWrittenVersion = beforeStorageVer;
                 for (const auto& owner : resolved.owners) learn.owners.push_back(owner);
                 learn.imageUses.assign(imageUses.begin() + static_cast<std::ptrdiff_t>(beforeStageImageUses), imageUses.end());
+                if (hasTableMap && !gpuServed) learn.tableUses.assign(tableUses.begin() + static_cast<std::ptrdiff_t>(beforeStageTableUses), tableUses.end());
                 if (!resolved.owners.empty()) {
                     for (const auto& use : learn.imageUses) {
                         if (use.memory.bytes != 0u) learn.imageSpans.push_back(use.memory);

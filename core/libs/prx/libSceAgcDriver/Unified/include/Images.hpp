@@ -71,6 +71,7 @@ public:
     [[nodiscard]] virtual std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string& reason) = 0;
     [[nodiscard]] virtual std::uint32_t Layout() const = 0;
     [[nodiscard]] virtual std::uintptr_t NativeImageHandle() const noexcept { return 0; }
+    [[nodiscard]] virtual bool HasPendingClear() const noexcept { return false; }
     [[nodiscard]] virtual bool Matches(const Graphics::GuestTextureResource&) const { return false; }
     [[nodiscard]] virtual bool MatchesShape(const Graphics::GuestTextureResource&) const { return false; }
     virtual void Rebase(const Graphics::GuestTextureResource&) {}

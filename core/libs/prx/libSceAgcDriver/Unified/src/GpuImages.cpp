@@ -818,7 +818,7 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
             retired.erase(previous);
         }
         indexSource(key, result.source, static_cast<bool>(result.current));
-        entries[key] = {std::move(result), requests, now, false, 0u};
+        entries[key] = {std::move(result), requests, now, false, 0u, refused || requests.settled};
         ++spanVersion;
         ++bound;
     }
@@ -1768,6 +1768,7 @@ void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t
     if (entries.empty()) return;
     out.reserve(entries.size());
     for (const auto& [key, entry] : entries) {
+        if (entry.noBacking) continue;
         if (entry.bound.address == 0u || entry.bound.bytes == 0u) {
             unbounded = true;
             out.clear();

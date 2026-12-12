@@ -67,7 +67,7 @@ bool BuildSlotRequests(const ShaderRecompiler::CompiledShaderInfo& compiled, con
         for (std::size_t element = 0; element < binding.resources.size(); ++element) {
             ++slots;
             const auto resource = binding.resources[element];
-            SlotRequest request{kind, 0u, {}};
+            SlotRequest request{kind, 0u, {}, resource};
             if (samplerHeap) {
                 ++statistics.samplers;
                 if (resource >= snapshot.samplers.size()) {

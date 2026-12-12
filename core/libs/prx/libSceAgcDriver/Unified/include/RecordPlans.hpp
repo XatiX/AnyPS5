@@ -450,6 +450,8 @@ struct LearnedSet {
     std::uint64_t fault = 0;
     std::uint64_t epoch = 0;
     std::uint8_t flags = 0;
+    std::uint64_t tableMapBuffer = 0;
+    std::uint64_t tableMapEpoch = 0;
 };
 
 [[nodiscard]] bool LearnedSetCurrent(const LearnedSet& learned, const LearnedSet& now);
@@ -463,6 +465,9 @@ struct Plan {
     std::shared_ptr<void> pipeline;
     std::weak_ptr<void> drawPipeline;
     std::shared_ptr<const void> vertexInput;
+    std::array<std::uint8_t, 16> vertexAlignments{};
+    std::uint8_t vertexAlignmentCount = 0;
+    bool vertexAlignmentsValid = false;
     std::uint64_t pipelineHash = 0;
     std::uint64_t mainLayout = 0;
     std::uint64_t fragmentLayout = 0;

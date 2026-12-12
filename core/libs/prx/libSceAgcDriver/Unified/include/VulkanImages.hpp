@@ -35,6 +35,7 @@ public:
     [[nodiscard]] bool Attachable() const { return attachable; }
     [[nodiscard]] VkImage Image() const { return image; }
     [[nodiscard]] std::uintptr_t NativeImageHandle() const noexcept override { return reinterpret_cast<std::uintptr_t>(image); }
+    [[nodiscard]] bool HasPendingClear() const noexcept override { return pendingClear; }
     [[nodiscard]] VkFormat Format() const { return format; }
     [[nodiscard]] const Graphics::GuestTextureResource& Resource() const { return resource; }
     [[nodiscard]] const Graphics::SurfaceGeometry& Geometry() const { return geometry; }

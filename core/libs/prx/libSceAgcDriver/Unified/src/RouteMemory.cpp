@@ -353,13 +353,12 @@ void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uin
     ownedChangesScratch.clear();
     std::uint64_t current = generation;
     if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(ownedServesGen, ownedChangesScratch, current)) {
-        for (const auto& [addr, bytes] : ownedChangesScratch) {
-            if (bytes == 0u) continue;
-            const auto end = addr + bytes;
-            auto it = served.lower_bound(addr);
+        for (const auto& [begin, end] : ownedChangesScratch) {
+            if (end <= begin) continue;
+            auto it = served.lower_bound(begin);
             if (it != served.begin()) {
                 auto prev = std::prev(it);
-                if (prev->second.to > addr) it = prev;
+                if (prev->second.to > begin) it = prev;
             }
             while (it != served.end() && it->first < end) {
                 it = served.erase(it);
@@ -373,15 +372,45 @@ void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uin
 }
 
 void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t from, OwnedServe entry) {
-    const auto to = entry.to;
+    auto to = entry.to;
     auto it = served.lower_bound(from);
     if (it != served.begin()) {
         auto prev = std::prev(it);
-        if (prev->second.to > from) it = prev;
+        if (prev->second.to >= from) it = prev;
     }
-    while (it != served.end() && it->first < to) {
-        if (it->first < from && it->second.to >= to && it->second.removals == entry.removals && it->second.generation >= ownedOverflowGen) return;
-        it = served.erase(it);
+    while (it != served.end() && it->first <= to) {
+        const auto curFrom = it->first;
+        const auto curTo = it->second.to;
+        const bool curValid = it->second.removals == entry.removals && it->second.generation >= ownedOverflowGen;
+        if (curValid && curFrom <= from && curTo >= to) return;
+        const bool sameBacking = curValid && it->second.span.handle == entry.span.handle && (curFrom >= from ? it->second.span.address == entry.span.address + (curFrom - from) : entry.span.address == it->second.span.address + (from - curFrom));
+        if (sameBacking) {
+            if (curFrom < from) {
+                entry.span.address = it->second.span.address;
+                from = curFrom;
+            }
+            if (curTo > to) {
+                to = curTo;
+                entry.to = to;
+            }
+            if (!it->second.committed.empty()) {
+                entry.committed.insert(entry.committed.end(), it->second.committed.begin(), it->second.committed.end());
+                std::ranges::sort(entry.committed);
+                std::size_t out = 0;
+                for (const auto& [cBegin, cEnd] : entry.committed) {
+                    if (out != 0u && cBegin <= entry.committed[out - 1u].second) entry.committed[out - 1u].second = std::max(entry.committed[out - 1u].second, cEnd);
+                    else entry.committed[out++] = {cBegin, cEnd};
+                }
+                entry.committed.resize(out);
+            }
+            it = served.erase(it);
+            continue;
+        }
+        if (curFrom >= from && curTo <= to) {
+            it = served.erase(it);
+        } else {
+            ++it;
+        }
     }
     served.emplace(from, std::move(entry));
 }

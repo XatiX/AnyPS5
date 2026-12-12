@@ -241,9 +241,10 @@ HtileClears::Pass& HtileClears::passFor(VkFormat format, VkImageAspectFlags aspe
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachment.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-    attachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-    const VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_GENERAL};
+    const VkImageLayout layout = DepthOptimalLayoutEnabled() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    attachment.initialLayout = layout;
+    attachment.finalLayout = layout;
+    const VkAttachmentReference reference{0, layout};
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.pDepthStencilAttachment = &reference;
@@ -334,6 +335,7 @@ bool HtileClears::Apply(Graphics::Recorder& recorder, const std::shared_ptr<Dept
         }
         const auto commands = recorder.Commands();
         if (record->PendingClear()) record->FlushPendingClear(commands);
+        record->EnsureLayout(commands, DepthOptimalLayoutEnabled() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL);
         context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, resultRing->Handle(), resultOffset, 16, 0u);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         context.BindComputePipeline(commands, scan);

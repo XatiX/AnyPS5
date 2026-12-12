@@ -772,6 +772,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
             if (run.address < first || run.address >= last) protector.Open(run.address, run.size);
         }
         pages.EndGrow(grown);
+        writeFaultEpoch.fetch_add(1, std::memory_order_release);
         faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);
         writesOpened.fetch_add(1, std::memory_order_relaxed);
         lockFreeWrites.fetch_add(1, std::memory_order_relaxed);
@@ -825,6 +826,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     bool held = false;
     const auto protectStart = std::chrono::steady_clock::now();
     protector.Apply(changes, &held);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
     faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);
     writesOpened.fetch_add(1, std::memory_order_relaxed);
     return !held || declined(address, write, state, "opened, but a mapped view holds the page read-only");
@@ -833,6 +835,7 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
 void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     consumeEpoch.fetch_add(1, std::memory_order_release);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
     MemoryCoreHold lock(mutex);
@@ -883,6 +886,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         opens = true;
     }
     consumeEpoch.fetch_add(1, std::memory_order_release);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
     if (!opens) {
@@ -934,6 +938,7 @@ bool MemoryCore::OpenCleanForImport(std::uint64_t address, std::uint64_t size) {
         }
     }
     protector.Apply(changes);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
     return true;
 }
 

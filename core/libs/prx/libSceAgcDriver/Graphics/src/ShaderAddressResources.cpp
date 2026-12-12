@@ -298,73 +298,219 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
             }
         }
     });
-    for (int pass = 0; pass < 8; ++pass) {
-        bool changed = false;
-        forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
-            if (inst.size() < 4u) return;
-            const auto res = inst[2];
-            std::uint64_t nextMask = 0ull;
-            bool nextInternal = false;
-            const auto maskOf = [&](std::uint32_t id) {
-                const auto it = originMask.find(id);
-                return it != originMask.end() ? it->second : 0ull;
-            };
-            switch (static_cast<spv::Op>(opcode)) {
-                case spv::OpUConvert:
-                    if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
-                    nextMask |= maskOf(inst[3]);
-                    nextInternal = internalIds.contains(inst[3]) || zeroIds.contains(inst[3]);
-                    break;
-                case spv::OpShiftLeftLogical:
-                    nextMask = maskOf(inst[3]);
-                    nextInternal = internalIds.contains(inst[3]);
-                    break;
-                case spv::OpBitwiseOr:
-                case spv::OpBitwiseAnd:
-                case spv::OpIAdd:
-                case spv::OpISub:
-                    if (inst.size() >= 5u) {
-                        nextMask = maskOf(inst[3]) | maskOf(inst[4]);
-                        nextInternal = internalIds.contains(inst[3]) || internalIds.contains(inst[4]);
+    std::unordered_set<std::uint32_t> entryFuncs;
+    struct FuncBody {
+        std::uint32_t id = 0;
+        std::vector<std::uint32_t> params;
+        std::vector<std::span<const std::uint32_t>> insts;
+    };
+    std::vector<FuncBody> functions;
+    std::unordered_map<std::uint32_t, std::size_t> funcById;
+    bool inFunc = false;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
+        if (opcode == spv::OpEntryPoint && inst.size() > 2u) {
+            entryFuncs.insert(inst[2]);
+            return;
+        }
+        if (opcode == spv::OpFunction && inst.size() > 2u) {
+            funcById[inst[2]] = functions.size();
+            functions.push_back({inst[2], {}, {}});
+            inFunc = true;
+            return;
+        }
+        if (opcode == spv::OpFunctionEnd) {
+            inFunc = false;
+            return;
+        }
+        if (!inFunc) return;
+        auto& fn = functions.back();
+        if (opcode == spv::OpFunctionParameter && inst.size() > 2u) {
+            fn.params.push_back(inst[2]);
+            return;
+        }
+        fn.insts.push_back(inst);
+    });
+    if (entryFuncs.empty()) return 0ull;
+    struct HelperSummary {
+        std::uint64_t readParamMask = 0ull;
+        std::uint64_t storeParamMask = 0ull;
+        std::uint64_t returnParamMask = 0ull;
+        bool unattributedRead = false;
+    };
+    std::unordered_map<std::uint32_t, HelperSummary> helpers;
+    const auto propagateMask = [&](const std::vector<std::span<const std::uint32_t>>& insts, std::unordered_map<std::uint32_t, std::uint64_t>& maskMap, std::unordered_set<std::uint32_t>& intern, bool useKnownLoads, bool useHelpers) {
+        const auto maskOf = [&](std::uint32_t id) {
+            const auto it = maskMap.find(id);
+            return it != maskMap.end() ? it->second : 0ull;
+        };
+        for (int pass = 0; pass < 8; ++pass) {
+            bool changed = false;
+            for (const auto inst : insts) {
+                if (inst.size() < 4u) continue;
+                const auto opcode = inst[0] & 0xffffu;
+                const auto res = inst[2];
+                std::uint64_t nextMask = 0ull;
+                bool nextInternal = false;
+                switch (static_cast<spv::Op>(opcode)) {
+                    case spv::OpUConvert:
+                        if (useKnownLoads) {
+                            if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
+                        }
+                        nextMask |= maskOf(inst[3]);
+                        nextInternal = intern.contains(inst[3]) || zeroIds.contains(inst[3]);
+                        break;
+                    case spv::OpShiftLeftLogical:
+                        nextMask = maskOf(inst[3]);
+                        nextInternal = intern.contains(inst[3]);
+                        break;
+                    case spv::OpBitwiseOr:
+                    case spv::OpBitwiseAnd:
+                    case spv::OpIAdd:
+                    case spv::OpISub:
+                        if (inst.size() >= 5u) {
+                            nextMask = maskOf(inst[3]) | maskOf(inst[4]);
+                            nextInternal = intern.contains(inst[3]) || intern.contains(inst[4]);
+                        }
+                        break;
+                    case spv::OpSelect:
+                        if (inst.size() >= 6u) {
+                            nextMask = maskOf(inst[4]) | maskOf(inst[5]);
+                            nextInternal = intern.contains(inst[4]) || intern.contains(inst[5]);
+                        }
+                        break;
+                    case spv::OpPhi:
+                        for (std::size_t k = 3u; k + 1u < inst.size(); k += 2u) {
+                            nextMask |= maskOf(inst[k]);
+                            if (intern.contains(inst[k])) nextInternal = true;
+                        }
+                        break;
+                    case spv::OpCopyObject:
+                    case spv::OpBitcast:
+                    case spv::OpConvertUToPtr:
+                        nextMask = maskOf(inst[3]);
+                        nextInternal = intern.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3]));
+                        break;
+                    case spv::OpAccessChain:
+                    case spv::OpInBoundsAccessChain:
+                    case spv::OpPtrAccessChain:
+                        nextMask = maskOf(inst[3]);
+                        nextInternal = intern.contains(inst[3]);
+                        break;
+                    case spv::OpFunctionCall:
+                        if (useHelpers && inst.size() >= 4u) {
+                            if (const auto hit = helpers.find(inst[3]); hit != helpers.end() && hit->second.returnParamMask != 0ull) {
+                                for (std::size_t k = 4u; k < inst.size() && k - 4u < 64u; ++k) {
+                                    if ((hit->second.returnParamMask & (std::uint64_t{1} << (k - 4u))) != 0ull) nextMask |= maskOf(inst[k]);
+                                }
+                            }
+                        }
+                        break;
+                    default:
+                        continue;
+                }
+                if (nextMask != 0ull) {
+                    auto& cur = maskMap[res];
+                    if ((cur | nextMask) != cur) {
+                        cur |= nextMask;
+                        changed = true;
                     }
-                    break;
-                case spv::OpSelect:
-                    if (inst.size() >= 6u) {
-                        nextMask = maskOf(inst[4]) | maskOf(inst[5]);
-                        nextInternal = internalIds.contains(inst[4]) || internalIds.contains(inst[5]);
-                    }
-                    break;
-                case spv::OpPhi:
-                    for (std::size_t k = 3u; k + 1u < inst.size(); k += 2u) {
-                        nextMask |= maskOf(inst[k]);
-                        if (internalIds.contains(inst[k])) nextInternal = true;
-                    }
-                    break;
-                case spv::OpCopyObject:
-                case spv::OpBitcast:
-                case spv::OpConvertUToPtr:
-                    nextMask = maskOf(inst[3]);
-                    nextInternal = internalIds.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3]));
-                    break;
-                case spv::OpAccessChain:
-                case spv::OpInBoundsAccessChain:
-                case spv::OpPtrAccessChain:
-                    nextMask = maskOf(inst[3]);
-                    nextInternal = internalIds.contains(inst[3]);
-                    break;
-                default:
-                    return;
+                }
+                if (nextInternal && intern.insert(res).second) changed = true;
             }
-            if (nextMask != 0ull) {
-                auto& cur = originMask[res];
-                if ((cur | nextMask) != cur) {
-                    cur |= nextMask;
-                    changed = true;
+            if (!changed) break;
+        }
+    };
+    for (int round = 0; round < 3; ++round) {
+        for (const auto& fn : functions) {
+            if (entryFuncs.contains(fn.id)) continue;
+            std::unordered_map<std::uint32_t, std::uint64_t> pMask;
+            for (std::size_t p = 0; p < fn.params.size() && p < 64u; ++p) pMask[fn.params[p]] = std::uint64_t{1} << p;
+            auto localIntern = internalIds;
+            propagateMask(fn.insts, pMask, localIntern, false, round > 0);
+            HelperSummary sum;
+            const auto noteHelperRead = [&](std::uint32_t ptr) {
+                if (ptr == 0u || !physPtrs.contains(ptr) || localIntern.contains(ptr)) return;
+                const auto it = pMask.find(ptr);
+                const auto mask = it != pMask.end() ? it->second : 0ull;
+                if (mask == 0ull) sum.unattributedRead = true;
+                else sum.readParamMask |= mask;
+            };
+            const auto noteHelperStore = [&](std::uint32_t ptr) {
+                if (ptr == 0u || !physPtrs.contains(ptr) || localIntern.contains(ptr)) return;
+                if (const auto it = pMask.find(ptr); it != pMask.end()) sum.storeParamMask |= it->second;
+            };
+            for (const auto inst : fn.insts) {
+                if (inst.empty()) continue;
+                const auto opcode = inst[0] & 0xffffu;
+                switch (static_cast<spv::Op>(opcode)) {
+                    case spv::OpLoad:
+                    case spv::OpAtomicLoad:
+                        if (inst.size() > 3u) noteHelperRead(inst[3]);
+                        break;
+                    case spv::OpStore:
+                    case spv::OpAtomicStore:
+                        if (inst.size() > 1u) noteHelperStore(inst[1]);
+                        break;
+                    case spv::OpCopyMemory:
+                    case spv::OpCopyMemorySized:
+                        if (inst.size() > 2u) {
+                            noteHelperStore(inst[1]);
+                            noteHelperRead(inst[2]);
+                        }
+                        break;
+                    case spv::OpAtomicExchange:
+                    case spv::OpAtomicCompareExchange:
+                    case spv::OpAtomicCompareExchangeWeak:
+                    case spv::OpAtomicIIncrement:
+                    case spv::OpAtomicIDecrement:
+                    case spv::OpAtomicIAdd:
+                    case spv::OpAtomicISub:
+                    case spv::OpAtomicSMin:
+                    case spv::OpAtomicUMin:
+                    case spv::OpAtomicSMax:
+                    case spv::OpAtomicUMax:
+                    case spv::OpAtomicAnd:
+                    case spv::OpAtomicOr:
+                    case spv::OpAtomicXor:
+                    case spv::OpAtomicFlagTestAndSet:
+                    case spv::OpAtomicFMinEXT:
+                    case spv::OpAtomicFMaxEXT:
+                    case spv::OpAtomicFAddEXT:
+                        if (inst.size() > 3u) {
+                            noteHelperRead(inst[3]);
+                            noteHelperStore(inst[3]);
+                        }
+                        break;
+                    case spv::OpReturnValue:
+                        if (inst.size() > 1u) {
+                            if (const auto it = pMask.find(inst[1]); it != pMask.end()) sum.returnParamMask |= it->second;
+                        }
+                        break;
+                    case spv::OpFunctionCall:
+                        if (inst.size() >= 4u) {
+                            const auto hit = helpers.find(inst[3]);
+                            if (hit == helpers.end() || hit->second.unattributedRead) {
+                                if (round > 0) sum.unattributedRead = true;
+                            } else {
+                                for (std::size_t k = 4u; k < inst.size() && k - 4u < 64u; ++k) {
+                                    const auto bit = std::uint64_t{1} << (k - 4u);
+                                    const auto it = pMask.find(inst[k]);
+                                    const auto argM = it != pMask.end() ? it->second : 0ull;
+                                    if ((hit->second.readParamMask & bit) != 0ull) {
+                                        if (argM == 0ull && !localIntern.contains(inst[k])) sum.unattributedRead = true;
+                                        else sum.readParamMask |= argM;
+                                    }
+                                    if ((hit->second.storeParamMask & bit) != 0ull) sum.storeParamMask |= argM;
+                                }
+                            }
+                        }
+                        break;
+                    default:
+                        break;
                 }
             }
-            if (nextInternal && internalIds.insert(res).second) changed = true;
-        });
-        if (!changed) break;
+            helpers[fn.id] = sum;
+        }
     }
     std::uint64_t readMask = 0ull;
     std::uint64_t storedMask = 0ull;
@@ -380,56 +526,78 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
         if (ptr == 0u || !physPtrs.contains(ptr) || internalIds.contains(ptr)) return;
         if (const auto it = originMask.find(ptr); it != originMask.end()) storedMask |= it->second;
     };
-    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
-        switch (static_cast<spv::Op>(opcode)) {
-            case spv::OpLoad:
-            case spv::OpAtomicLoad:
-                if (inst.size() > 3u) noteRead(inst[3]);
-                break;
-            case spv::OpStore:
-            case spv::OpAtomicStore:
-                if (inst.size() > 1u) noteStore(inst[1]);
-                break;
-            case spv::OpCopyMemory:
-            case spv::OpCopyMemorySized:
-                if (inst.size() > 2u) {
-                    noteStore(inst[1]);
-                    noteRead(inst[2]);
-                }
-                break;
-            case spv::OpAtomicExchange:
-            case spv::OpAtomicCompareExchange:
-            case spv::OpAtomicCompareExchangeWeak:
-            case spv::OpAtomicIIncrement:
-            case spv::OpAtomicIDecrement:
-            case spv::OpAtomicIAdd:
-            case spv::OpAtomicISub:
-            case spv::OpAtomicSMin:
-            case spv::OpAtomicUMin:
-            case spv::OpAtomicSMax:
-            case spv::OpAtomicUMax:
-            case spv::OpAtomicAnd:
-            case spv::OpAtomicOr:
-            case spv::OpAtomicXor:
-            case spv::OpAtomicFlagTestAndSet:
-            case spv::OpAtomicFMinEXT:
-            case spv::OpAtomicFMaxEXT:
-            case spv::OpAtomicFAddEXT:
-                if (inst.size() > 3u) {
-                    noteRead(inst[3]);
-                    noteStore(inst[3]);
-                }
-                break;
-            case spv::OpExtInst:
-                for (std::size_t k = 5u; k < inst.size(); ++k) noteRead(inst[k]);
-                break;
-            case spv::OpFunctionCall:
-                for (std::size_t k = 4u; k < inst.size(); ++k) noteRead(inst[k]);
-                break;
-            default:
-                break;
+    for (const auto& fn : functions) {
+        if (!entryFuncs.contains(fn.id)) continue;
+        propagateMask(fn.insts, originMask, internalIds, true, true);
+        for (const auto inst : fn.insts) {
+            if (inst.empty()) continue;
+            const auto opcode = inst[0] & 0xffffu;
+            switch (static_cast<spv::Op>(opcode)) {
+                case spv::OpLoad:
+                case spv::OpAtomicLoad:
+                    if (inst.size() > 3u) noteRead(inst[3]);
+                    break;
+                case spv::OpStore:
+                case spv::OpAtomicStore:
+                    if (inst.size() > 1u) noteStore(inst[1]);
+                    break;
+                case spv::OpCopyMemory:
+                case spv::OpCopyMemorySized:
+                    if (inst.size() > 2u) {
+                        noteStore(inst[1]);
+                        noteRead(inst[2]);
+                    }
+                    break;
+                case spv::OpAtomicExchange:
+                case spv::OpAtomicCompareExchange:
+                case spv::OpAtomicCompareExchangeWeak:
+                case spv::OpAtomicIIncrement:
+                case spv::OpAtomicIDecrement:
+                case spv::OpAtomicIAdd:
+                case spv::OpAtomicISub:
+                case spv::OpAtomicSMin:
+                case spv::OpAtomicUMin:
+                case spv::OpAtomicSMax:
+                case spv::OpAtomicUMax:
+                case spv::OpAtomicAnd:
+                case spv::OpAtomicOr:
+                case spv::OpAtomicXor:
+                case spv::OpAtomicFlagTestAndSet:
+                case spv::OpAtomicFMinEXT:
+                case spv::OpAtomicFMaxEXT:
+                case spv::OpAtomicFAddEXT:
+                    if (inst.size() > 3u) {
+                        noteRead(inst[3]);
+                        noteStore(inst[3]);
+                    }
+                    break;
+                case spv::OpExtInst:
+                    for (std::size_t k = 5u; k < inst.size(); ++k) noteRead(inst[k]);
+                    break;
+                case spv::OpFunctionCall:
+                    if (inst.size() >= 4u) {
+                        const auto hit = helpers.find(inst[3]);
+                        if (hit == helpers.end() || hit->second.unattributedRead) {
+                            unattributedRead = true;
+                        } else {
+                            for (std::size_t k = 4u; k < inst.size() && k - 4u < 64u; ++k) {
+                                const auto bit = std::uint64_t{1} << (k - 4u);
+                                const auto it = originMask.find(inst[k]);
+                                const auto argM = it != originMask.end() ? it->second : 0ull;
+                                if ((hit->second.readParamMask & bit) != 0ull) {
+                                    if (argM == 0ull && !internalIds.contains(inst[k])) unattributedRead = true;
+                                    else readMask |= argM;
+                                }
+                                if ((hit->second.storeParamMask & bit) != 0ull) storedMask |= argM;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
         }
-    });
+    }
     if (unattributedRead) return 0ull;
     return storedMask & ~readMask;
 }

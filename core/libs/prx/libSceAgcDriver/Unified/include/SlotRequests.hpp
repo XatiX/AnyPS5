@@ -28,6 +28,7 @@ struct SlotRequest {
     std::uint32_t kind = 0;
     std::uint32_t flags = 0;
     std::array<std::uint32_t, 8> words{};
+    std::uint32_t resource = ~std::uint32_t{0};
 };
 
 struct SlotStatistics {

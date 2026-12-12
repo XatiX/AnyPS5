@@ -1058,7 +1058,8 @@ std::uint64_t Counted(Piece piece) {
 }
 
 bool LearnedSetCurrent(const LearnedSet& learned, const LearnedSet& now) {
-    if (learned.set == 0u || (learned.flags & SetTableMap) != 0u || learned.flags != now.flags) return false;
+    if (learned.set == 0u || learned.flags != now.flags) return false;
+    if ((learned.flags & SetTableMap) != 0u && (learned.tableMapBuffer == 0u || learned.tableMapBuffer != now.tableMapBuffer || learned.tableMapEpoch != now.tableMapEpoch)) return false;
     if (learned.ring != now.ring || learned.epoch != now.epoch) return false;
     if ((learned.flags & SetPageTable) != 0u && (now.pageTable == 0u || learned.pageTable != now.pageTable)) return false;
     return (learned.flags & SetFault) == 0u || (now.fault != 0u && learned.fault == now.fault);

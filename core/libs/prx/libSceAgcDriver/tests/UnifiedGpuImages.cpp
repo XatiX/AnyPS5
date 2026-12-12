@@ -225,7 +225,8 @@ void testServedCapture(const Fixture& served, const Fixture& cpu) {
     Expect(cpu.capture->snapshot.tables.tables.size() == 1u, "capture: the CPU stage lost its table snapshot");
     Expect(ShaderRecompiler::ResourceMaterializer::BindlessServesTables(served.capture->plan->info, served.capture->plan->stage), "capture: the served plan's tables are not all bindless");
     Expect(ReadLists::Ineligible(served.capture->snapshot) == nullptr, "capture: the served snapshot is ineligible for a read list");
-    Expect(ReadLists::Ineligible(cpu.capture->snapshot) != nullptr, "capture: the CPU snapshot with a table is eligible for a read list");
+    const bool tableReadLists = std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") == nullptr;
+    Expect((ReadLists::Ineligible(cpu.capture->snapshot) == nullptr) == tableReadLists, "capture: CPU table read list eligibility mismatch");
 }
 
 struct CountedReads {
@@ -246,15 +247,36 @@ ReadLists::ReadStatus CountedRead(void* context, std::uint64_t address, std::uin
 void testReadListEligibility(const Fixture& served, const Fixture& cpu) {
     const char* refusal = nullptr;
     const auto userWords = static_cast<std::uint32_t>(served.capture->snapshot.userData.size());
+    const bool tableReadLists = std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") == nullptr;
     const auto refused = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, false);
-    Expect(refused == nullptr && refusal != nullptr && std::string_view(refusal) == "image or sampler tables", std::string("read list: without the device table the shape was not refused for tables: ") + (refusal != nullptr ? refusal : "accepted"));
+    if (tableReadLists) {
+        Expect(refused != nullptr, "read list: without the device table the table-aware shape was not built");
+    } else {
+        Expect(refused == nullptr && refusal != nullptr && std::string_view(refusal) == "image or sampler tables", std::string("read list: without the device table the shape was not refused for tables: ") + (refusal != nullptr ? refusal : "accepted"));
+    }
     refusal = nullptr;
     const auto shape = ReadLists::ShapeFor(served.capture->plan, userWords, refusal, true);
     Expect(shape != nullptr, std::string("read list: the served stage's shape was refused: ") + (refusal != nullptr ? refusal : "?"));
     refusal = nullptr;
     const bool cpuServed = GpuImages::Served(cpu.result.get(), InfoOf(cpu));
     const auto cpuShape = ReadLists::ShapeFor(cpu.capture->plan, static_cast<std::uint32_t>(cpu.capture->snapshot.userData.size()), refusal, cpuServed);
-    Expect(!cpuServed && cpuShape == nullptr, "read list: a stage with CPU tables became eligible");
+    if (tableReadLists) {
+        Expect(!cpuServed && cpuShape != nullptr, "read list: a stage with CPU tables did not produce a table-aware shape");
+        if (cpuShape != nullptr) {
+            const auto cpuRegions = Regions(cpu);
+            refusal = nullptr;
+            const auto cpuList = ReadLists::Compile(cpuShape, cpu.capture->snapshot.userData, cpuRegions, &cpu.capture->snapshot, refusal);
+            Expect(cpuList != nullptr && cpuList->tableValidation != nullptr, std::string("read list: CPU table list did not compile: ") + (refusal != nullptr ? refusal : "?"));
+            if (cpuList != nullptr) {
+                CountedReads cpuCounted{Address(cpu.guest.heap.data()), Address(cpu.guest.heap.data()) + sizeof(cpu.guest.heap)};
+                ReadLists::RunState cpuState;
+                const auto cpuOutcome = ReadLists::Run(*cpuList, cpu.capture->snapshot.userData, ReadLists::Reader{&CountedRead, &cpuCounted}, cpuState);
+                Expect(cpuOutcome == ReadLists::Outcome::Hit, "read list: CPU table list missed on unchanged memory");
+            }
+        }
+    } else {
+        Expect(!cpuServed && cpuShape == nullptr, "read list: a stage with CPU tables became eligible");
+    }
     Expect(GpuImages::Served(served.result.get(), InfoOf(served)), "read list: the lowered stage does not count as served");
     if (shape == nullptr) return;
     const auto regions = Regions(served);

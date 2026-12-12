@@ -99,7 +99,7 @@ public:
     [[nodiscard]] bool Learned(const Fence& fence, std::uint64_t address) const;
     [[nodiscard]] bool HasLearnedBlocks() const noexcept { return learnedBlockCount.load(std::memory_order_acquire) != 0u; }
     void CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks = 256u) const;
-    void NoteInlineLanded(std::span<const std::uint64_t> blocks);
+    void NoteInlineLanded(std::span<const std::uint64_t> blocks, std::uint64_t bytes = 0u);
     [[nodiscard]] std::uint64_t Frame() const;
     [[nodiscard]] std::uint64_t FrameBytes() const;
     [[nodiscard]] bool Due(std::chrono::steady_clock::time_point now);
@@ -161,7 +161,7 @@ void BeforeRelease(std::span<const Fence> fences);
 void LandBeforeRelease(std::span<const Fence> fences);
 [[nodiscard]] bool HasLearnedBlocks();
 void CopyLearnedBlocks(std::vector<LearnedBlock>& out, std::size_t maxBlocks = 256u);
-void NoteInlineLanded(std::span<const std::uint64_t> blocks);
+void NoteInlineLanded(std::span<const std::uint64_t> blocks, std::uint64_t bytes = 0u);
 
 }
 

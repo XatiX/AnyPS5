@@ -4,6 +4,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "CompiledVariant.hpp"
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -88,7 +89,7 @@ struct GraphNode {
     std::uint64_t immediate = 0;
 };
 
-enum class Role : std::uint8_t { Buffer, KnownBuffer, KnownPointer, Image, Sampler, Flat, Guard };
+enum class Role : std::uint8_t { Buffer, KnownBuffer, KnownPointer, Image, Sampler, Flat, Guard, TableSource };
 
 struct GraphOutput {
     Role role = Role::Buffer;
@@ -115,6 +116,7 @@ struct ReadGraph {
     std::uint32_t flatGates = 0;
     std::vector<std::vector<std::uint32_t>> requiredBlocks;
     std::vector<std::uint32_t> imageSources;
+    std::vector<std::uint32_t> tableEvalSources;
     bool allBranches = false;
 };
 
@@ -155,6 +157,7 @@ struct Shape {
     std::vector<Patch> patches;
     std::vector<std::uint16_t> userChecks;
     std::vector<std::uint8_t> guardLeaves;
+    std::shared_ptr<const ShaderRecompiler::IrResourcePlan> plan;
 };
 
 [[nodiscard]] std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal);
@@ -175,6 +178,33 @@ struct ListRead {
     std::uint64_t learnedAddress = 0;
 };
 
+struct AtomicClockStamp {
+    mutable std::atomic<std::uint64_t> value{0};
+    AtomicClockStamp() = default;
+    explicit AtomicClockStamp(std::uint64_t initial) : value(initial) {}
+    AtomicClockStamp(const AtomicClockStamp& other) : value(other.value.load(std::memory_order_relaxed)) {}
+    AtomicClockStamp& operator=(const AtomicClockStamp& other) {
+        value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    [[nodiscard]] std::uint64_t Load() const noexcept { return value.load(std::memory_order_relaxed); }
+    void Store(std::uint64_t next) const noexcept { value.store(next, std::memory_order_relaxed); }
+};
+
+struct LearnedTableSource {
+    std::uint32_t source = 0;
+    std::uint32_t dwordCount = 0;
+    std::array<std::uint32_t, 8> dwords{};
+};
+
+struct TableValidation {
+    std::uint64_t shaderBase = 0;
+    std::uint64_t tableHash = 0;
+    std::vector<LearnedTableSource> learnedSources;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    mutable std::atomic<std::uint64_t> validSerial{0};
+};
+
 struct ReadList {
     std::shared_ptr<const Shape> shape;
     std::uint32_t userWords = 0;
@@ -182,17 +212,20 @@ struct ReadList {
     std::vector<Patch> patches;
     std::vector<std::uint32_t> learned;
     std::uint64_t signature = 0;
+    std::uint64_t shapeSignature = 0;
     std::shared_ptr<const ShaderRecompiler::CompiledVariant> variant;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> templateShape;
     ShaderRecompiler::TemplateWords words;
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
+    std::shared_ptr<const TableValidation> tableValidation;
     std::uint64_t allocationsGeneration = 0;
     bool registeredImages = false;
+    mutable AtomicClockStamp used{};
 };
 
-[[nodiscard]] std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal);
+[[nodiscard]] std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal, std::uint64_t capturedSerial = 0u);
 
 enum class ReadStatus : std::uint8_t { Ok, GpuOwned, Unreadable };
 
@@ -206,6 +239,7 @@ enum class Outcome : std::uint8_t { Hit, KeyChanged, ImageMoved, GpuOwned, Unrea
 struct RunState {
     std::array<std::uint32_t, MaxLeaves> values{};
     std::array<std::uint64_t, MaxReads> addresses{};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> extraReads;
     bool changed = false;
     bool guardChanged = false;
     bool imageMoved = false;
@@ -232,7 +266,7 @@ struct StageKey {
     [[nodiscard]] std::uint64_t Hash() const;
 };
 
-inline constexpr std::size_t Ways = 64;
+inline constexpr std::size_t Ways = 8;
 
 struct Found {
     std::array<std::shared_ptr<const ReadList>, Ways> lists;
@@ -240,6 +274,7 @@ struct Found {
 };
 
 [[nodiscard]] Found Lookup(const StageKey& key);
+void Touch(const ReadList& list);
 void Store(const StageKey& key, std::shared_ptr<const ReadList> list);
 
 enum class Count : std::uint8_t {

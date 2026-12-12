@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
@@ -159,10 +161,11 @@ private:
                 }
                 break;
             case Role::Sampler:
-            case Role::Guard: use.key = true; break;
+            case Role::Guard:
+            case Role::TableSource: use.key = true; break;
             case Role::Flat: break;
         }
-        if (output.role != Role::Sampler && output.role != Role::Guard && (output.role != Role::Image || output.dword <= 1u)) patches.push_back({output.role, output.index, output.dword, leaf, position});
+        if (output.role != Role::Sampler && output.role != Role::Guard && output.role != Role::TableSource && (output.role != Role::Image || output.dword <= 1u)) patches.push_back({output.role, output.index, output.dword, leaf, position});
     }
 
     void generic(std::uint32_t index, std::uint32_t depth) {
@@ -287,16 +290,38 @@ std::uint64_t mixHash(std::uint64_t hash, std::uint64_t value) {
     return hash;
 }
 
-std::uint64_t computeSignature(const Shape& shape, const std::vector<std::uint32_t>& learned) {
+std::uint64_t computeSignature(const Shape& shape, const std::vector<std::uint32_t>& learned, bool includeImageAddresses, std::uint64_t tableHash = 0u) {
     std::uint64_t signature = mixHash(0xcbf29ce484222325ull, reinterpret_cast<std::uintptr_t>(&shape));
     for (std::size_t leaf = 0; leaf < learned.size(); ++leaf) {
         const auto kind = shape.kinds[leaf];
         if (kind == LeafKind::Pass) continue;
         const auto mask = shape.keyMasks[leaf];
         signature = mixHash(signature, (static_cast<std::uint64_t>(leaf) << 40u) | (static_cast<std::uint64_t>(kind) << 33u) | ((learned[leaf] & ~mask) == 0u ? (std::uint64_t{1} << 32u) : 0u) | (learned[leaf] & mask));
-        if (kind == LeafKind::Image) signature = mixHash(signature, learned[leaf]);
+        if (includeImageAddresses && kind == LeafKind::Image) signature = mixHash(signature, learned[leaf]);
     }
+    if (tableHash != 0u) signature = mixHash(signature, tableHash);
     return signature;
+}
+
+bool tableReadListsEnabled() {
+    static const bool on = std::getenv("APS5_RECODE_NO_TABLE_READ_LISTS") == nullptr;
+    return on;
+}
+
+void coalesceRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    if (ranges.empty()) return;
+    std::ranges::sort(ranges);
+    std::size_t out = 0;
+    for (const auto& [begin, bytes] : ranges) {
+        if (bytes == 0u) continue;
+        if (out != 0u && begin <= ranges[out - 1u].first + ranges[out - 1u].second) {
+            const auto end = std::max(ranges[out - 1u].first + ranges[out - 1u].second, begin + bytes);
+            ranges[out - 1u].second = end - ranges[out - 1u].first;
+        } else {
+            ranges[out++] = {begin, bytes};
+        }
+    }
+    ranges.resize(out);
 }
 
 float float32(std::uint64_t bits) {
@@ -680,7 +705,8 @@ bool outputZero(const ShaderRecompiler::ResourceSnapshot& snapshot, const GraphO
         case Role::Image: return zero(snapshot.images);
         case Role::Sampler: return zero(snapshot.samplers);
         case Role::Flat: return output.index < snapshot.flattenedSrt.size() && snapshot.flattenedSrt[output.index] == 0u;
-        case Role::Guard: return true;
+        case Role::Guard:
+        case Role::TableSource: return true;
     }
     return true;
 }
@@ -959,7 +985,7 @@ std::shared_ptr<const Shape> Classify(ReadGraph graph, const char*& refusal) {
     return shape;
 }
 
-std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal) {
+std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, const ShaderRecompiler::ResourceSnapshot* snapshot, const char*& refusal, std::uint64_t capturedSerial) {
     refusal = nullptr;
     if (shape == nullptr) {
         refusal = "no shape";
@@ -1043,13 +1069,82 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
             }
         }
         for (const auto& output : graph.outputs) {
-            if (guarded && output.role != Role::Guard && !outputActive(output) && !outputZero(*snapshot, output)) {
+            if (guarded && output.role != Role::Guard && output.role != Role::TableSource && !outputActive(output) && !outputZero(*snapshot, output)) {
                 refusal = "a guarded output the capture evaluated";
                 return nullptr;
             }
         }
+        if (!snapshot->tables.tables.empty()) {
+            auto tv = std::make_shared<TableValidation>();
+            tv->shaderBase = snapshot->tables.shader;
+            tv->validSerial.store(capturedSerial != 0u ? capturedSerial : Events::Shared().Serial(), std::memory_order_release);
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(snapshot->tables.ranges.begin(), snapshot->tables.ranges.end());
+            std::uint64_t tableHash = 0xcbf29ce484222325ull;
+            for (const auto& col : snapshot->tables.tables) {
+                tableHash = mixHash(tableHash, col.base);
+                tableHash = mixHash(tableHash, col.size);
+                tableHash = mixHash(tableHash, (static_cast<std::uint64_t>(col.records) << 32u) | col.keys);
+                tableHash = mixHash(tableHash, col.codes.Hash());
+                tableHash = mixHash(tableHash, col.words.Hash());
+                const auto colRanges = col.readRanges.Span();
+                ranges.insert(ranges.end(), colRanges.begin(), colRanges.end());
+                for (const auto& rv : col.resourceViews) {
+                    if (!rv.identities.empty()) list->registeredImages = true;
+                }
+            }
+            if (!graph.tableEvalSources.empty()) {
+                if (shape->plan == nullptr) {
+                    refusal = "table sources without a plan";
+                    return nullptr;
+                }
+                struct CompileReadContext {
+                    std::span<const ShaderRecompiler::MemoryRegion> memory;
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>>* ranges = nullptr;
+                    bool failed = false;
+                } readCtx{memory, &ranges, false};
+                const auto readFn = [](void* raw, std::uint64_t address, std::uint32_t* outWord) -> bool {
+                    auto& ctx = *static_cast<CompileReadContext*>(raw);
+                    if (!learnedWord(ctx.memory, address, *outWord)) {
+                        ctx.failed = true;
+                        return false;
+                    }
+                    ctx.ranges->emplace_back(address, sizeof(std::uint32_t));
+                    return true;
+                };
+                ShaderRecompiler::SrtRuntime runtime;
+                runtime.userData = userData;
+                runtime.shaderBase = tv->shaderBase;
+                runtime.readMemory = readFn;
+                runtime.readSpecializationMemory = readFn;
+                runtime.userContext = &readCtx;
+                tv->learnedSources.reserve(graph.tableEvalSources.size());
+                for (const auto src : graph.tableEvalSources) {
+                    ShaderRecompiler::DescriptorValue val;
+                    try {
+                        ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(*shape->plan, src, runtime, val);
+                    } catch (const std::exception&) {
+                        refusal = "table source evaluation failed";
+                        return nullptr;
+                    }
+                    if (readCtx.failed) {
+                        refusal = "table source read missed capture";
+                        return nullptr;
+                    }
+                    LearnedTableSource learnedSrc{src, val.dwordCount, val.dwords};
+                    tableHash = mixHash(tableHash, (static_cast<std::uint64_t>(src) << 32u) | val.dwordCount);
+                    for (std::uint32_t d = 0; d < val.dwordCount && d < 8u; ++d) tableHash = mixHash(tableHash, val.dwords[d]);
+                    tv->learnedSources.push_back(learnedSrc);
+                }
+            }
+            coalesceRanges(ranges);
+            tv->ranges = std::move(ranges);
+            tv->tableHash = tableHash;
+            list->tableValidation = std::move(tv);
+        }
     }
-    list->signature = computeSignature(*shape, list->learned);
+    const auto tableHash = list->tableValidation != nullptr ? list->tableValidation->tableHash : 0u;
+    list->signature = computeSignature(*shape, list->learned, true, tableHash);
+    list->shapeSignature = computeSignature(*shape, list->learned, false, tableHash);
     return list;
 }
 
@@ -1062,6 +1157,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     const auto* kinds = shape.kinds.data();
     const auto* masks = shape.keyMasks.data();
     bool changed = false;
+    state.extraReads.clear();
     state.guardChanged = false;
     state.imageMoved = false;
     const auto miss = [&](std::uint16_t leaf, Outcome outcome) {
@@ -1125,6 +1221,62 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
             if (const auto outcome = check(leaf, value); outcome != Outcome::Hit) return miss(leaf, outcome);
         }
     }
+    if (list.tableValidation != nullptr) {
+        const auto& tv = *list.tableValidation;
+        if (!tv.learnedSources.empty()) {
+            if (shape.plan == nullptr) return Outcome::Unsafe;
+            struct RunReadContext {
+                const Reader* reader = nullptr;
+                std::vector<std::pair<std::uint64_t, std::uint64_t>>* extraReads = nullptr;
+                ReadStatus status = ReadStatus::Ok;
+            } readCtx{&reader, &state.extraReads, ReadStatus::Ok};
+            const auto readFn = [](void* raw, std::uint64_t address, std::uint32_t* outWord) -> bool {
+                auto& ctx = *static_cast<RunReadContext*>(raw);
+                const auto st = ctx.reader->read(ctx.reader->context, address, 0u, *outWord);
+                if (st != ReadStatus::Ok) {
+                    ctx.status = st;
+                    return false;
+                }
+                ctx.extraReads->emplace_back(address, sizeof(std::uint32_t));
+                return true;
+            };
+            ShaderRecompiler::SrtRuntime runtime;
+            runtime.userData = userData;
+            runtime.shaderBase = tv.shaderBase;
+            runtime.readMemory = readFn;
+            runtime.readSpecializationMemory = readFn;
+            runtime.userContext = &readCtx;
+            for (const auto& learnedSrc : tv.learnedSources) {
+                ShaderRecompiler::DescriptorValue val;
+                try {
+                    ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(*shape.plan, learnedSrc.source, runtime, val);
+                } catch (const std::exception&) {
+                    if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
+                    return Outcome::Unreadable;
+                }
+                if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
+                if (readCtx.status != ReadStatus::Ok) return Outcome::Unreadable;
+                if (val.dwordCount != learnedSrc.dwordCount) return Outcome::KeyChanged;
+                for (std::uint32_t d = 0; d < learnedSrc.dwordCount && d < 8u; ++d) {
+                    if (val.dwords[d] != learnedSrc.dwords[d]) return Outcome::KeyChanged;
+                }
+            }
+        }
+        auto& core = MemoryCore::Get();
+        const auto& written = core.Written();
+        const auto& pages = core.Pages();
+        const auto& events = Events::Shared();
+        const auto nowSerial = events.Serial();
+        const auto prevSerial = tv.validSerial.load(std::memory_order_acquire);
+        const bool anyWritten = !written.Empty();
+        for (const auto& [addr, bytes] : tv.ranges) {
+            if (bytes == 0u) continue;
+            if (!pages.NoGpuOwnedIn(addr, bytes) || (anyWritten && written.Any(addr, bytes))) return Outcome::GpuOwned;
+            if (nowSerial != prevSerial && events.ChangedSince(addr, bytes, prevSerial)) return Outcome::KeyChanged;
+            if (!pages.QuietIn(addr, bytes)) return Outcome::KeyChanged;
+        }
+        if (nowSerial != prevSerial) tv.validSerial.store(nowSerial, std::memory_order_release);
+    }
     state.changed = changed;
     return Outcome::Hit;
 }
@@ -1137,7 +1289,11 @@ std::shared_ptr<ReadList> CloneWithState(const ReadList& list, const RunState& s
     }
     copy->capture = std::move(capture);
     copy->words = words;
-    if (copy->shape != nullptr) copy->signature = computeSignature(*copy->shape, copy->learned);
+    if (copy->shape != nullptr) {
+        const auto tableHash = copy->tableValidation != nullptr ? copy->tableValidation->tableHash : 0u;
+        copy->signature = computeSignature(*copy->shape, copy->learned, true, tableHash);
+        copy->shapeSignature = computeSignature(*copy->shape, copy->learned, false, tableHash);
+    }
     return copy;
 }
 
@@ -1155,15 +1311,22 @@ void Apply(const ReadList& list, const RunState& state, ShaderRecompiler::Resour
 }
 
 void AppendReads(const ReadList& list, const RunState& state, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads) {
+    const auto appendSpan = [&](std::uint64_t address, std::uint64_t bytes) {
+        if (bytes == 0u) return;
+        if (!reads.empty() && reads.back().first + reads.back().second == address) {
+            reads.back().second += bytes;
+            return;
+        }
+        if (!reads.empty() && address >= reads.back().first && address + bytes <= reads.back().first + reads.back().second) return;
+        reads.emplace_back(address, bytes);
+    };
     for (std::size_t index = 0; index < list.reads.size(); ++index) {
         if (list.reads[index].mode >= ReadMode::BufferOutside) continue;
-        const auto address = state.addresses[index];
-        if (!reads.empty() && reads.back().first + reads.back().second == address) {
-            reads.back().second += sizeof(std::uint32_t);
-            continue;
-        }
-        if (!reads.empty() && address >= reads.back().first && address + sizeof(std::uint32_t) <= reads.back().first + reads.back().second) continue;
-        reads.emplace_back(address, sizeof(std::uint32_t));
+        appendSpan(state.addresses[index], sizeof(std::uint32_t));
+    }
+    for (const auto& [address, bytes] : state.extraReads) appendSpan(address, bytes);
+    if (list.tableValidation != nullptr) {
+        for (const auto& [address, bytes] : list.tableValidation->ranges) appendSpan(address, bytes);
     }
 }
 
@@ -1189,9 +1352,42 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
     }
     const auto& info = plan.info;
     const bool tables = std::ranges::any_of(info.images, [](const auto& image) { return image.table != ShaderRecompiler::NoTable; }) || std::ranges::any_of(info.samplers, [](const auto& sampler) { return sampler.table != ShaderRecompiler::NoTable; });
+    std::vector<std::uint32_t> tableSources;
     if (tables && (!gpuTables || !ShaderRecompiler::ResourceMaterializer::BindlessServesTables(info, plan.stage))) {
-        refusal = "image or sampler tables";
-        return graph;
+        if (!tableReadListsEnabled()) {
+            refusal = "image or sampler tables";
+            return graph;
+        }
+        const auto addTableSource = [&](std::uint32_t src) -> bool {
+            if (src >= plan.descriptorSources.size() || plan.descriptorSources[src].tableColumn.has_value()) return false;
+            tableSources.push_back(src);
+            return true;
+        };
+        const auto checkColumn = [&](std::uint32_t sourceIndex) -> bool {
+            if (sourceIndex >= plan.descriptorSources.size() || !plan.descriptorSources[sourceIndex].tableColumn.has_value()) return false;
+            const auto& col = *plan.descriptorSources[sourceIndex].tableColumn;
+            if (col.pointerKeyed) return false;
+            if (!addTableSource(col.heapSource)) return false;
+            if (col.selected && !addTableSource(col.selection)) return false;
+            for (const auto& domain : col.keyDomains) {
+                if (!addTableSource(domain.source)) return false;
+            }
+            return true;
+        };
+        for (const auto& image : info.images) {
+            if (image.table != ShaderRecompiler::NoTable && !checkColumn(image.source)) {
+                refusal = "image or sampler tables";
+                return graph;
+            }
+        }
+        for (const auto& sampler : info.samplers) {
+            if (sampler.table != ShaderRecompiler::NoTable && !checkColumn(sampler.source)) {
+                refusal = "image or sampler tables";
+                return graph;
+            }
+        }
+        std::ranges::sort(tableSources);
+        tableSources.erase(std::unique(tableSources.begin(), tableSources.end()), tableSources.end());
     }
     const auto* tape = ShaderRecompiler::Detail::SrtTape::For(plan);
     if (tape == nullptr) {
@@ -1272,6 +1468,21 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
             output.dword = dword;
             output.node = node;
             graph.outputs.push_back(output);
+        }
+    }
+    for (const auto tableSrc : tableSources) {
+        const auto& source = plan.descriptorSources[tableSrc];
+        bool inTape = tableSrc < sourceDwords.size() && source.dwordCount > 0u && source.dwordCount <= 8u;
+        for (std::uint32_t dword = 0; inTape && dword < source.dwordCount; ++dword) {
+            const auto node = sourceDwords[tableSrc][dword];
+            if (node == Tape::NoNode || node >= nodes.size()) inTape = false;
+        }
+        if (inTape) {
+            for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
+                graph.outputs.push_back({Role::TableSource, tableSrc, dword, sourceDwords[tableSrc][dword], guarded ? tableSrc : NoGate, NoGate});
+            }
+        } else {
+            graph.tableEvalSources.push_back(tableSrc);
         }
     }
     const auto& flatRoots = tape->FlatRoots();
@@ -1370,7 +1581,11 @@ std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompil
     }
     auto graph = GraphFromPlan(*plan, userWords, refusal, gpuTables);
     std::shared_ptr<const Shape> shape;
-    if (refusal == nullptr) shape = Classify(std::move(graph), refusal);
+    if (refusal == nullptr) {
+        auto built = std::const_pointer_cast<Shape>(Classify(std::move(graph), refusal));
+        if (built != nullptr && !built->graph.tableEvalSources.empty()) built->plan = plan;
+        shape = std::move(built);
+    }
     slot = {plan, userWords, gpuTables, allBranches, shape, refusal};
     return shape;
 }
@@ -1378,7 +1593,13 @@ std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompil
 const char* Ineligible(const ShaderRecompiler::ResourceSnapshot& snapshot) {
     if (!snapshot.srtPoison.empty()) return "poisoned SRT reads";
     if (snapshot.nullRootReads != 0u) return "null SRT roots";
-    if (!snapshot.tables.tables.empty() || !snapshot.tables.nested.empty() || !snapshot.tables.ranges.empty()) return "image tables";
+    if (!snapshot.tables.nested.empty()) return "nested image tables";
+    if (!snapshot.tables.tables.empty() || !snapshot.tables.ranges.empty()) {
+        if (!tableReadListsEnabled() || snapshot.tables.tables.empty()) return "image tables";
+        for (const auto& col : snapshot.tables.tables) {
+            if (col.nested || col.fault != 0u || col.pointerKeyed) return "image tables";
+        }
+    }
     if (snapshot.uniformFill.kind != ShaderRecompiler::UniformFillKind::None) return "uniform fill";
     if (snapshot.userData.size() > MaxUserWords) return "user data past 64 words";
     return nullptr;
@@ -1403,8 +1624,7 @@ Found Lookup(const StageKey& key) {
     std::lock_guard lock(held.stripes[set % Table::Stripes]);
     for (auto& entry : held.sets[set]) {
         if (entry.list == nullptr || !(entry.key == key)) continue;
-        if (found.count < Ways) matched[found.count++] = {entry.used, entry.list};
-        entry.used = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (found.count < Ways) matched[found.count++] = {entry.list->used.Load(), entry.list};
     }
     if (found.count > 1u) {
         std::sort(matched.begin(), matched.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
@@ -1413,6 +1633,10 @@ Found Lookup(const StageKey& key) {
     }
     for (std::size_t index = 0; index < found.count; ++index) found.lists[index] = std::move(matched[index].second);
     return found;
+}
+
+void Touch(const ReadList& list) {
+    list.used.Store(table().clock.fetch_add(1, std::memory_order_relaxed) + 1u);
 }
 
 void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
@@ -1439,7 +1663,7 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
         if (target == nullptr) return;
     } else {
         for (auto& entry : ways) {
-            if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || entry.list->signature == list->signature)) {
+            if (entry.list != nullptr && entry.key == key && (entry.list->shape == nullptr || entry.list->signature == list->signature || (!entry.list->registeredImages && !list->registeredImages && entry.list->shapeSignature == list->shapeSignature))) {
                 target = &entry;
                 break;
             }
@@ -1459,13 +1683,20 @@ void Store(const StageKey& key, std::shared_ptr<const ReadList> list) {
     }
     if (target == nullptr) {
         target = &ways[0];
+        auto oldest = target->list != nullptr ? target->list->used.Load() : target->used;
         for (auto& entry : ways) {
-            if (entry.used < target->used) target = &entry;
+            const auto entryUsed = entry.list != nullptr ? entry.list->used.Load() : entry.used;
+            if (entryUsed < oldest) {
+                target = &entry;
+                oldest = entryUsed;
+            }
         }
     }
+    const auto stamp = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+    list->used.Store(stamp);
     target->key = key;
     target->list = std::move(list);
-    target->used = held.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+    target->used = stamp;
 }
 
 void Note(Count count, std::uint64_t amount) {

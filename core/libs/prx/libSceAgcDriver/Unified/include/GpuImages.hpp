@@ -284,6 +284,7 @@ private:
         std::uint64_t lastUsed = 0;
         bool ordered = false;
         std::uint64_t cleanEvents = 0;
+        bool noBacking = false;
     };
     struct CheckedSet {
         std::uint64_t epoch = 0;

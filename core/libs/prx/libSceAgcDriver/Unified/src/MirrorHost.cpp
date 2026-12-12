@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -261,7 +262,9 @@ void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& conte
     auto copies = core.TakeWriteBacks(serial);
     if (copies.empty()) return;
     std::vector<std::pair<std::uint64_t, VkBufferCopy>> regions;
+    std::vector<std::uint64_t> copiedPages;
     regions.reserve(copies.size());
+    copiedPages.reserve(copies.size());
     for (const auto& copy : copies) {
         const auto span = ResidencyService::Get().MirrorSpan(copy.page, PageBytes);
         if (!span || span->handle == 0u || span->bytes < PageBytes) {
@@ -269,6 +272,7 @@ void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& conte
             continue;
         }
         regions.push_back({span->handle, VkBufferCopy{span->offset, static_cast<VkDeviceSize>(copy.slot) * PageBytes, PageBytes}});
+        copiedPages.push_back(copy.page);
     }
     if (regions.empty()) return;
     std::ranges::sort(regions, {}, &std::pair<std::uint64_t, VkBufferCopy>::first);
@@ -283,6 +287,9 @@ void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& conte
         first = last;
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    if (!copiedPages.empty()) {
+        Record::LandAfterBatch(recorder, [pages = std::move(copiedPages), serial] { MemoryCore::Get().LandStagedPages(pages, serial); });
+    }
     static auto lastReport = std::chrono::steady_clock::now();
     if (const auto now = std::chrono::steady_clock::now(); now - lastReport >= std::chrono::seconds(10)) {
         lastReport = now;

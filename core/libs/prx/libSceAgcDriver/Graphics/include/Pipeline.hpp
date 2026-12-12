@@ -63,6 +63,7 @@ public:
         bool clearDepth = false;
         bool clearStencil = false;
         VkClearDepthStencilValue clearDepthStencil{};
+        VkImageLayout depthLayout = VK_IMAGE_LAYOUT_GENERAL;
     };
     void Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, const BeginOps* beginOps = nullptr) const;
     // The same inside a render pass another pipeline of the same attachments began (compatible by

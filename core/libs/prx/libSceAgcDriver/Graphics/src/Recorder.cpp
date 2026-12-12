@@ -2204,12 +2204,14 @@ void Recorder::flushDeferredDispatchComputeOnly() {
     overlapFlushed.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool Recorder::runConflict(std::span<const RunAccess> accesses, RunImageReader imageReader) const {
+bool Recorder::runConflict(std::span<const RunAccess> accesses, RunImageReader imageReader, bool sameBarrierEpoch) const {
     constexpr std::uint64_t ImageWritten = RunAccessImage | RunAccessWritten;
     for (const auto& access : accesses) {
         if (open->runImageReader.overlaps != nullptr && (access[2] & ImageWritten) == ImageWritten && open->runImageReader.overlaps(open->runImageReader.context, access[0], access[1])) return true;
+        const bool skipBufferCheck = sameBarrierEpoch && ((access[2] & RunAccessBuffer) != 0u) && ((access[2] & RunAccessIndirect) == 0u);
         for (const auto& member : open->runAccess) {
             if (((access[2] ^ member[2]) & (RunAccessImage | RunAccessBuffer)) != 0) continue;
+            if (skipBufferCheck && ((member[2] & RunAccessIndirect) == 0u)) continue;
             if (!(access[0] < member[1] && member[0] < access[1])) continue;
             if (((access[2] | member[2]) & RunAccessWritten) != 0) return true;
         }
@@ -2222,10 +2224,20 @@ bool Recorder::runConflict(std::span<const RunAccess> accesses, RunImageReader i
     return false;
 }
 
+void Recorder::NoteComputeBarrier(std::uint32_t queueKey) {
+    ++queueBarrierEpochs[queueKey];
+}
+
 bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, RunImageReader imageReader) const {
     if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
-    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses, imageReader);
+    static const bool epochOverlap = [] {
+        const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    const auto foundEpoch = queueBarrierEpochs.find(queueKey);
+    const bool sameEpoch = epochOverlap && foundEpoch != queueBarrierEpochs.end() && foundEpoch->second == open->deferredDispatchEpoch;
+    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses, imageReader, sameEpoch);
 }
 
 VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess) {
@@ -2270,6 +2282,8 @@ void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void
         open->deferredRun.clear();
         open->runAccess.clear();
         open->runImageReader = {};
+        const auto foundEpoch = queueBarrierEpochs.find(queueKey);
+        open->deferredDispatchEpoch = foundEpoch != queueBarrierEpochs.end() ? foundEpoch->second : 0u;
     } else {
         overlapJoined.fetch_add(1, std::memory_order_relaxed);
     }

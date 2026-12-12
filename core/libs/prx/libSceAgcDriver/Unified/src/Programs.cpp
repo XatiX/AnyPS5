@@ -1032,6 +1032,7 @@ bool runReadLists(const ReadLists::StageKey& key, std::span<const std::uint32_t>
             cache = {};
             const auto outcome = ReadLists::Run(*list, userData, reader, hit.state, true);
             if (outcome == ReadLists::Outcome::Hit) {
+                ReadLists::Touch(*list);
                 hit.list = list;
                 if (hit.state.changed) ReadLists::Note(ReadLists::Count::PatchedHits);
                 finish(ReadLists::Count::Hits);
@@ -1107,7 +1108,7 @@ void verifyReadList(const ReadListHit& hit, const StageProgram& full, std::uint6
     }
 }
 
-std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage) {
+std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageKey& key, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::span<const ShaderRecompiler::MemoryRegion> memory, const StageProgram& stage, std::uint64_t capturedSerial) {
     const auto refuse = [&](const char* reason, bool compiled) -> std::shared_ptr<const ReadLists::ReadList> {
         if (compiled) ReadLists::NoteCompileRefused(reason);
         else ReadLists::NoteIneligible(reason);
@@ -1120,7 +1121,7 @@ std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageK
     const bool gpuTables = stage.variant != nullptr && capture->snapshot.tables.tables.empty() && GpuImages::Served(stage.result.get(), stage.variant->info);
     const auto shape = ReadLists::ShapeFor(capture->plan, static_cast<std::uint32_t>(capture->snapshot.userData.size()), refusal, gpuTables);
     if (shape == nullptr) return refuse(refusal, false);
-    auto list = ReadLists::Compile(shape, capture->snapshot.userData, memory, &capture->snapshot, refusal);
+    auto list = ReadLists::Compile(shape, capture->snapshot.userData, memory, &capture->snapshot, refusal, capturedSerial);
     if (list == nullptr) return refuse(refusal, true);
     list->variant = stage.variant;
     list->capture = capture;
@@ -1128,7 +1129,7 @@ std::shared_ptr<const ReadLists::ReadList> learnReadList(const ReadLists::StageK
     list->templateShape = stage.shape;
     list->words = stage.words;
     list->targetMerges = stage.targetMerges;
-    list->registeredImages = !capture->snapshot.registeredImages.empty();
+    if (!capture->snapshot.registeredImages.empty()) list->registeredImages = true;
     list->allocationsGeneration = capture->snapshot.imageAllocationGeneration;
     ReadLists::Note(ReadLists::Count::Compiles);
     if (!shape->graph.blocks.empty()) ReadLists::Note(ReadLists::Count::Guarded);
@@ -1545,7 +1546,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             verifyReadList(readHit, stage, snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
             readHit.list.reset();
         }
-        stage.readList = learnReadList(readKey, capture, out.memory, stage);
+        stage.readList = learnReadList(readKey, capture, out.memory, stage, capturedSerial);
     }
     if (!canMemo) {
         captureMemoTable().skipCanMemo.fetch_add(1, std::memory_order_relaxed);
