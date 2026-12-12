@@ -2720,9 +2720,10 @@ public:
             prepatchedSerial = serial;
         }
         bool anyPatched = false;
-        bool emittedComputePreBarrier = false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool drawsAnyCount = !indirectCountGuardEnabled();
+        thread_local std::vector<Graphics::Recorder::DrawArgumentBatchItem> gpuBatch;
+        gpuBatch.clear();
         for (const auto& item : items) {
             if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr || item.draw->state->stages.mesh.has_value()) continue;
             const auto& args = *item.parameters->indirect;
@@ -2744,13 +2745,7 @@ public:
             const std::uint32_t maxWork = drawsAnyCount ? 0xffffffffu : static_cast<std::uint32_t>(RefusedIndirectDrawWork);
             const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, maxWork, args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | (minOneInstance() ? 2u : 0u), args.InstanceDwordOffset() / 4u, args.instanceConstant};
             if (sourceDevice != 0u) {
-                if (!emittedComputePreBarrier) {
-                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-                    emittedComputePreBarrier = true;
-                }
-            }
-            if (sourceDevice != 0u && recorder->RecordDrawArguments(commands, sourceDevice, ringAddress + *placed, rules, false)) {
-                totals.checkedArguments++;
+                gpuBatch.push_back({sourceDevice, ringAddress + *placed, rules, 0u, 0u});
             } else {
                 PatchIndirectArguments(context, commands, args, argumentInput->buffer, argumentInput->offset, ring->Handle(), *placed);
                 if (minOneInstance()) {
@@ -2763,6 +2758,23 @@ public:
             prepatchedArguments.insert_or_assign(key, PrepatchedArgument{*placed, bytes, serial});
             totals.patchedArguments++;
             anyPatched = true;
+        }
+        if (!gpuBatch.empty()) {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            bool dispatchedBatch = false;
+            if (gpuBatch.size() > 1u) {
+                const auto batchBytes = std::as_bytes(std::span(gpuBatch));
+                if (const auto batchPlaced = ringWrite(batchBytes, serial, completed); batchPlaced.has_value()) {
+                    dispatchedBatch = recorder->RecordDrawArgumentsBatch(commands, ringAddress + *batchPlaced, static_cast<std::uint32_t>(gpuBatch.size()), false);
+                }
+            }
+            if (dispatchedBatch) {
+                totals.checkedArguments += gpuBatch.size();
+            } else {
+                for (const auto& entry : gpuBatch) {
+                    if (recorder->RecordDrawArguments(commands, entry.source, entry.arguments, entry.rules, false)) totals.checkedArguments++;
+                }
+            }
         }
         if (anyPatched) Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     }

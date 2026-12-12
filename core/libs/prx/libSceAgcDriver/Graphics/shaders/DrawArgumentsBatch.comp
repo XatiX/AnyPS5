@@ -1,0 +1,46 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
+struct Item {
+    Words source;
+    Words arguments;
+    uint count;
+    uint strideWords;
+    uint recordWords;
+    uint limit;
+    uint vertexConstantSet;
+    uint vertexWord;
+    uint vertexConstant;
+    uint instanceConstantSet;
+    uint instanceWord;
+    uint instanceConstant;
+    uint pad0;
+    uint pad1;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Items { Item items[]; };
+layout(push_constant) uniform Parameters {
+    Items items;
+    uint itemCount;
+} parameters;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= parameters.itemCount) return;
+    Item item = parameters.items.items[idx];
+    for (uint record = 0u; record < item.count; ++record) {
+        uint base = record * item.strideWords;
+        uint elements = item.source.words[base];
+        uint instances = item.source.words[base + 1u];
+        bool valid = instances == 0u || elements <= item.limit / instances;
+        for (uint word = 0u; word < item.recordWords; ++word) {
+            uint value = item.source.words[base + word];
+            if (item.vertexConstantSet != 0u && word == item.vertexWord) value = item.vertexConstant;
+            if ((item.instanceConstantSet & 1u) != 0u && word == item.instanceWord) value = item.instanceConstant;
+            if ((item.instanceConstantSet & 2u) != 0u && word == 1u && value == 0u) value = 1u;
+            if (word == 1u && !valid) value = 0u;
+            item.arguments.words[base + word] = value;
+        }
+    }
+}

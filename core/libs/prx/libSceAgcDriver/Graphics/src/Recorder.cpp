@@ -39,6 +39,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/DispatchArguments_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/DrawArguments_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/DrawArgumentsBatch_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include "BdaAbi.hpp"
 #include <algorithm>
@@ -1637,6 +1638,8 @@ Recorder::~Recorder() {
     }
     if (drawArgumentPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, drawArgumentPipeline, nullptr);
     if (drawArgumentLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, drawArgumentLayout, nullptr);
+    if (drawArgumentBatchPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, drawArgumentBatchPipeline, nullptr);
+    if (drawArgumentBatchLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, drawArgumentBatchLayout, nullptr);
     if (dispatchArgumentPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, dispatchArgumentPipeline, nullptr);
     if (dispatchArgumentLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, dispatchArgumentLayout, nullptr);
     if (storePageGatherPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, storePageGatherPipeline, nullptr);
@@ -3081,6 +3084,48 @@ bool Recorder::RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress sou
     const Parameters parameters{source, arguments, rules};
     function(cmdPushConstants, "vkCmdPushConstants")(commands, drawArgumentLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes, &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 1, 1, 1);
+    if (emitBarriers) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+    return true;
+}
+
+bool Recorder::RecordDrawArgumentsBatch(VkCommandBuffer commands, VkDeviceAddress itemsAddress, std::uint32_t itemCount, bool emitBarriers) {
+    if (itemCount == 0u || itemsAddress == 0u) return false;
+    struct BatchParameters {
+        VkDeviceAddress items;
+        std::uint32_t itemCount;
+        std::uint32_t pad;
+    };
+    constexpr std::uint32_t PushBytes = sizeof(BatchParameters);
+    if (drawArgumentBatchState == 0) {
+        drawArgumentBatchState = -1;
+        VkShaderModule module = VK_NULL_HANDLE;
+        try {
+            const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes};
+            VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            layoutInfo.pushConstantRangeCount = 1;
+            layoutInfo.pPushConstantRanges = &push;
+            Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &drawArgumentBatchLayout), "vkCreatePipelineLayout draw arguments batch");
+            module = CreateShaderModule(context, DRAW_ARGUMENTS_BATCH_SPV, sizeof(DRAW_ARGUMENTS_BATCH_SPV), "vkCreateShaderModule draw arguments batch");
+            VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            pipelineInfo.stage.module = module;
+            pipelineInfo.stage.pName = "main";
+            pipelineInfo.layout = drawArgumentBatchLayout;
+            Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &pipelineInfo, nullptr, &drawArgumentBatchPipeline), "vkCreateComputePipelines draw arguments batch");
+            context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
+            drawArgumentBatchState = 1;
+        } catch (const std::exception& error) {
+            if (module != VK_NULL_HANDLE) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
+            std::fprintf(stderr, "[gpu] batched indirect draw patching disabled: %s\n", error.what());
+        }
+    }
+    if (drawArgumentBatchState < 0) return false;
+    if (emitBarriers) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    context.BindComputePipeline(commands, drawArgumentBatchPipeline);
+    const BatchParameters parameters{itemsAddress, itemCount, 0u};
+    function(cmdPushConstants, "vkCmdPushConstants")(commands, drawArgumentBatchLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes, &parameters);
+    function(cmdDispatch, "vkCmdDispatch")(commands, (itemCount + 63u) / 64u, 1, 1);
     if (emitBarriers) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     return true;
 }

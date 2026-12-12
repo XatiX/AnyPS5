@@ -428,7 +428,16 @@ public:
         std::uint32_t instanceWord = 0;
         std::uint32_t instanceConstant = 0;
     };
+    struct DrawArgumentBatchItem {
+        VkDeviceAddress source = 0;
+        VkDeviceAddress arguments = 0;
+        DrawArgumentRules rules{};
+        std::uint32_t pad0 = 0;
+        std::uint32_t pad1 = 0;
+    };
+    static_assert(sizeof(DrawArgumentBatchItem) == 64u);
     bool RecordDrawArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const DrawArgumentRules& rules, bool emitBarriers = true);
+    bool RecordDrawArgumentsBatch(VkCommandBuffer commands, VkDeviceAddress itemsAddress, std::uint32_t itemCount, bool emitBarriers = true);
     struct IndirectSite {
         std::uint64_t program = 0;
         std::uint64_t variant = 0;
@@ -1086,6 +1095,9 @@ private:
     int drawArgumentState = 0;
     VkPipelineLayout drawArgumentLayout = VK_NULL_HANDLE;
     VkPipeline drawArgumentPipeline = VK_NULL_HANDLE;
+    int drawArgumentBatchState = 0;
+    VkPipelineLayout drawArgumentBatchLayout = VK_NULL_HANDLE;
+    VkPipeline drawArgumentBatchPipeline = VK_NULL_HANDLE;
     int dispatchArgumentState = 0;
     VkPipelineLayout dispatchArgumentLayout = VK_NULL_HANDLE;
     VkPipeline dispatchArgumentPipeline = VK_NULL_HANDLE;

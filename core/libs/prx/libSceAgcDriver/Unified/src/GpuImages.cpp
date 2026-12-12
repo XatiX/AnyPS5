@@ -371,7 +371,7 @@ struct DeviceTable::Rings {
 Settings ParseSettings(const char* enabled, const char* stages, const char* programs, const char* keys) {
     Settings settings;
     settings.enabled = enabled == nullptr || *enabled == '\0' || std::string_view(enabled) != "0";
-    settings.graphics = stages != nullptr && std::string_view(stages) == "all";
+    settings.graphics = stages == nullptr || *stages == '\0' || std::string_view(stages) != "compute";
     settings.keys = settings.enabled && (keys == nullptr || std::string_view(keys) != "0");
     if (programs != nullptr) settings.programs = programs;
     return settings;
