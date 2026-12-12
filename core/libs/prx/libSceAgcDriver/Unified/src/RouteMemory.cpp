@@ -382,8 +382,16 @@ void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::ui
         const auto curFrom = it->first;
         const auto curTo = it->second.to;
         const bool curValid = it->second.removals == entry.removals && it->second.generation >= ownedOverflowGen;
-        if (curValid && curFrom <= from && curTo >= to) return;
-        const bool sameBacking = curValid && it->second.span.handle == entry.span.handle && (curFrom >= from ? it->second.span.address == entry.span.address + (curFrom - from) : entry.span.address == it->second.span.address + (from - curFrom));
+        if (!curValid) {
+            if (curFrom < to && curTo > from) {
+                it = served.erase(it);
+                continue;
+            }
+            ++it;
+            continue;
+        }
+        if (curFrom <= from && curTo >= to) return;
+        const bool sameBacking = it->second.span.handle == entry.span.handle && (curFrom >= from ? it->second.span.address == entry.span.address + (curFrom - from) : entry.span.address == it->second.span.address + (from - curFrom));
         if (sameBacking) {
             if (curFrom < from) {
                 entry.span.address = it->second.span.address;
@@ -406,13 +414,13 @@ void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::ui
             it = served.erase(it);
             continue;
         }
-        if (curFrom >= from && curTo <= to) {
+        if (curFrom < to && curTo > from) {
             it = served.erase(it);
         } else {
             ++it;
         }
     }
-    served.emplace(from, std::move(entry));
+    served.insert_or_assign(from, std::move(entry));
 }
 
 }

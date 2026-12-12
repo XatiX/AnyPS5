@@ -174,13 +174,13 @@ private:
                     store(packet, opcode);
                     return;
                 }
-                if (sealsPassWrites(packet)) emit(OpKind::Marker, 0, 0, 0);
+                emit(OpKind::Marker, 0, 0, sealsPassWrites(packet) ? 1u : 0u);
                 break;
-            case 0x43: case 0x47:
-                emit(OpKind::Marker, 0, 0, 0);
+            case 0x42: case 0x43: case 0x47: case 0x4d:
+                emit(OpKind::Marker, 0, 0, 1u);
                 break;
             case 0x58:
-                emit(OpKind::Marker, 0, 0, 0);
+                emit(OpKind::Marker, 0, 0, 1u);
                 return;
             default: break;
         }
@@ -386,6 +386,7 @@ private:
         if (!label.has_value()) {
             const bool interrupts = !carriesFlip && ((packet[0] >> 8u) & 0xffu) == 0x49u && packet.size() >= 8u && ((packet[2] >> 24u) & 7u) != 0u && ((packet[2] >> 24u) & 7u) != 3u;
             if (interrupts) emit(OpKind::LabelStore, 0, 0, 0);
+            else if (((packet[0] >> 8u) & 0xffu) == 0x49u) emit(OpKind::Marker, 0, 0, 1u);
             return;
         }
         const auto bytes = label->Bytes();

@@ -1137,6 +1137,20 @@ std::shared_ptr<ReadList> Compile(const std::shared_ptr<const Shape>& shape, std
                 }
             }
             coalesceRanges(ranges);
+            auto& core = MemoryCore::Get();
+            const auto& written = core.Written();
+            if (!written.Empty()) {
+                for (const auto& [addr, bytes] : ranges) {
+                    if (bytes != 0u && written.Any(addr, bytes)) {
+                        refusal = "table memory has pending GPU writes";
+                        return nullptr;
+                    }
+                }
+            }
+            std::uint64_t uHash = 0xcbf29ce484222325ull;
+            uHash = mixHash(uHash, userData.size());
+            for (const auto w : userData) uHash = mixHash(uHash, w);
+            tv->userDataHash = uHash;
             tv->ranges = std::move(ranges);
             tv->tableHash = tableHash;
             list->tableValidation = std::move(tv);
@@ -1223,45 +1237,6 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
     }
     if (list.tableValidation != nullptr) {
         const auto& tv = *list.tableValidation;
-        if (!tv.learnedSources.empty()) {
-            if (shape.plan == nullptr) return Outcome::Unsafe;
-            struct RunReadContext {
-                const Reader* reader = nullptr;
-                std::vector<std::pair<std::uint64_t, std::uint64_t>>* extraReads = nullptr;
-                ReadStatus status = ReadStatus::Ok;
-            } readCtx{&reader, &state.extraReads, ReadStatus::Ok};
-            const auto readFn = [](void* raw, std::uint64_t address, std::uint32_t* outWord) -> bool {
-                auto& ctx = *static_cast<RunReadContext*>(raw);
-                const auto st = ctx.reader->read(ctx.reader->context, address, 0u, *outWord);
-                if (st != ReadStatus::Ok) {
-                    ctx.status = st;
-                    return false;
-                }
-                ctx.extraReads->emplace_back(address, sizeof(std::uint32_t));
-                return true;
-            };
-            ShaderRecompiler::SrtRuntime runtime;
-            runtime.userData = userData;
-            runtime.shaderBase = tv.shaderBase;
-            runtime.readMemory = readFn;
-            runtime.readSpecializationMemory = readFn;
-            runtime.userContext = &readCtx;
-            for (const auto& learnedSrc : tv.learnedSources) {
-                ShaderRecompiler::DescriptorValue val;
-                try {
-                    ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(*shape.plan, learnedSrc.source, runtime, val);
-                } catch (const std::exception&) {
-                    if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
-                    return Outcome::Unreadable;
-                }
-                if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
-                if (readCtx.status != ReadStatus::Ok) return Outcome::Unreadable;
-                if (val.dwordCount != learnedSrc.dwordCount) return Outcome::KeyChanged;
-                for (std::uint32_t d = 0; d < learnedSrc.dwordCount && d < 8u; ++d) {
-                    if (val.dwords[d] != learnedSrc.dwords[d]) return Outcome::KeyChanged;
-                }
-            }
-        }
         auto& core = MemoryCore::Get();
         const auto& written = core.Written();
         const auto& pages = core.Pages();
@@ -1271,9 +1246,53 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         const bool anyWritten = !written.Empty();
         for (const auto& [addr, bytes] : tv.ranges) {
             if (bytes == 0u) continue;
-            if (!pages.NoGpuOwnedIn(addr, bytes) || (anyWritten && written.Any(addr, bytes))) return Outcome::GpuOwned;
+            if (anyWritten && written.Any(addr, bytes)) return Outcome::GpuOwned;
             if (nowSerial != prevSerial && events.ChangedSince(addr, bytes, prevSerial)) return Outcome::KeyChanged;
             if (!pages.QuietIn(addr, bytes)) return Outcome::KeyChanged;
+        }
+        if (!tv.learnedSources.empty()) {
+            std::uint64_t uHash = 0xcbf29ce484222325ull;
+            uHash = mixHash(uHash, userData.size());
+            for (const auto w : userData) uHash = mixHash(uHash, w);
+            if (uHash != tv.userDataHash) {
+                if (shape.plan == nullptr) return Outcome::Unsafe;
+                struct RunReadContext {
+                    const Reader* reader = nullptr;
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>>* extraReads = nullptr;
+                    ReadStatus status = ReadStatus::Ok;
+                } readCtx{&reader, &state.extraReads, ReadStatus::Ok};
+                const auto readFn = [](void* raw, std::uint64_t address, std::uint32_t* outWord) -> bool {
+                    auto& ctx = *static_cast<RunReadContext*>(raw);
+                    const auto st = ctx.reader->read(ctx.reader->context, address, 0u, *outWord);
+                    if (st != ReadStatus::Ok) {
+                        ctx.status = st;
+                        return false;
+                    }
+                    ctx.extraReads->emplace_back(address, sizeof(std::uint32_t));
+                    return true;
+                };
+                ShaderRecompiler::SrtRuntime runtime;
+                runtime.userData = userData;
+                runtime.shaderBase = tv.shaderBase;
+                runtime.readMemory = readFn;
+                runtime.readSpecializationMemory = readFn;
+                runtime.userContext = &readCtx;
+                for (const auto& learnedSrc : tv.learnedSources) {
+                    ShaderRecompiler::DescriptorValue val;
+                    try {
+                        ShaderRecompiler::SrtWalker{}.EvaluateDescriptorSource(*shape.plan, learnedSrc.source, runtime, val);
+                    } catch (const std::exception&) {
+                        if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
+                        return Outcome::Unreadable;
+                    }
+                    if (readCtx.status == ReadStatus::GpuOwned) return Outcome::GpuOwned;
+                    if (readCtx.status != ReadStatus::Ok) return Outcome::Unreadable;
+                    if (val.dwordCount != learnedSrc.dwordCount) return Outcome::KeyChanged;
+                    for (std::uint32_t d = 0; d < learnedSrc.dwordCount && d < 8u; ++d) {
+                        if (val.dwords[d] != learnedSrc.dwords[d]) return Outcome::KeyChanged;
+                    }
+                }
+            }
         }
         if (nowSerial != prevSerial) tv.validSerial.store(nowSerial, std::memory_order_release);
     }

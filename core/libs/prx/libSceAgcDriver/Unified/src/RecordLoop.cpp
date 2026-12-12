@@ -1196,7 +1196,7 @@ private:
             case OpKind::RenderingWait: return;
             case OpKind::Marker:
                 stage("sealing pass writes");
-                sealPassWrites(*device);
+                sealPassWrites(*device, item.operation.value != 0u);
                 return;
         }
     }
@@ -1467,8 +1467,8 @@ private:
         }
     }
 
-    void sealPassWrites(VulkanDevice& device) {
-        const bool seal = queue == 0u && std::exchange(drawnSinceSeal, false);
+    void sealPassWrites(VulkanDevice& device, bool sealsPass = true) {
+        const bool seal = sealsPass && queue == 0u && std::exchange(drawnSinceSeal, false);
         auto* recorder = device.graphicsContextRef().recorder;
         if (!seal && recorder == nullptr) return;
         std::lock_guard lock(RecordMutex());

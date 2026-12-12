@@ -200,6 +200,7 @@ struct LearnedTableSource {
 struct TableValidation {
     std::uint64_t shaderBase = 0;
     std::uint64_t tableHash = 0;
+    std::uint64_t userDataHash = 0;
     std::vector<LearnedTableSource> learnedSources;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     mutable std::atomic<std::uint64_t> validSerial{0};

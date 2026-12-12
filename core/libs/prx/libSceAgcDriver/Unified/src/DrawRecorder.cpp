@@ -9282,8 +9282,9 @@ private:
             mergeRunAccesses(runAccessScratch);
         }
         const bool runWasOpen = runs && recorder->RunOpen();
+        const std::uint32_t dispatchQueueKey = static_cast<std::uint32_t>(dispatch.operation.queue) + 1u;
         VkAccessFlags covered = 0u;
-        const auto commands = runs ? recorder->OverlapCommands(DispatchRunKey, {}, runAccessScratch, &covered, joined, imageReader) : recorder->Commands(&covered);
+        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, imageReader) : recorder->Commands(&covered);
         if (joined) {
             totals.dispatchesOverlapped++;
         } else if (runWasOpen) {
@@ -9401,7 +9402,7 @@ private:
             }
         }
         watchOnGpu(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), dispatch.operation.queue, dispatch.operation.submission);
-        if (runs) recorder->DeferDispatchBarrier(DispatchRunKey, {}, runAccessScratch, imageReader);
+        if (runs) recorder->DeferDispatchBarrier(dispatchQueueKey, {}, runAccessScratch, imageReader);
         else Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_HOST_READ_BIT);
         finishHangMark(context, commands);
         if (hangMarking()) {
@@ -12725,7 +12726,11 @@ private:
                 }
             }
             if (depthRecord != nullptr && depthOk) {
-                if (depthRecord->PendingClear() && context.recorder != nullptr) depthRecord->FlushPendingClear(context.recorder->Commands());
+                if (depthRecord->PendingClear() && context.recorder != nullptr) {
+                    const auto clearCmd = context.recorder->Commands();
+                    depthRecord->FlushPendingClear(clearCmd);
+                    if (Images::DepthOptimalLayoutEnabled()) depthRecord->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                }
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
                 bool boundSlotOk = false;
@@ -12897,7 +12902,11 @@ private:
                         totals.depthLayersSampled++;
                     }
                 }
-                if (depth->PendingClear() && context.recorder != nullptr) depth->FlushPendingClear(context.recorder->Commands());
+                if (depth->PendingClear() && context.recorder != nullptr) {
+                    const auto clearCmd = context.recorder->Commands();
+                    depth->FlushPendingClear(clearCmd);
+                    if (Images::DepthOptimalLayoutEnabled()) depth->EnsureLayout(clearCmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                }
                 const auto depthView = !stencilPlane && arrayKind && gathersDepthArrays() ? depth->SampledArrayView() : depth->SampledView(stencilPlane);
                 const VkImageLayout depthSampleLayout = Images::DepthOptimalLayoutEnabled() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
                 std::uint32_t depthSlot = 0;
