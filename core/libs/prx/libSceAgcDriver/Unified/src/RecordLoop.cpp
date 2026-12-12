@@ -2014,18 +2014,37 @@ void runSharedThread() {
         if (chosen != nullptr) {
             auto& queue = QueueFor(chosen->Queue());
             std::uint32_t stepped = 0;
-            struct SharedEncoderBatch {
-                SharedEncoderBatch() { CommandEncoder::BeginBatch(); }
-                ~SharedEncoderBatch() { CommandEncoder::EndBatch(); }
-            } encoderBatch;
+            std::unique_lock<RecordMutexType> burstLock(RecordMutex(), std::defer_lock);
+            bool encoderBatch = false;
+            const auto closeBurstBatch = [&] {
+                if (encoderBatch) {
+                    encoderBatch = false;
+                    CommandEncoder::EndBatch();
+                }
+                if (burstLock.owns_lock()) burstLock.unlock();
+            };
+            struct CloseBurstGuard {
+                const decltype(closeBurstBatch)& close;
+                ~CloseBurstGuard() { close(); }
+            } closeBurstGuard{closeBurstBatch};
             for (std::uint32_t burst = 0; burst < 16u && !chosen->Parked(); ++burst) {
                 if (burst != 0u) {
                     const auto next = queue.FrontSubmission();
                     if (!next || *next != lowest) break;
-                    if (gpuSections().waiting.load(std::memory_order_relaxed) || (token.owns_lock() && RecordMutex().Waiters() != 0u)) break;
+                    if (gpuSections().waiting.load(std::memory_order_relaxed) || ((token.owns_lock() || burstLock.owns_lock()) && RecordMutex().Waiters() != 0u)) break;
                 }
                 auto item = queue.TryPop();
                 if (!item) break;
+                const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
+                if (graphicsOp) {
+                    if (!token.owns_lock() && !burstLock.owns_lock()) burstLock.lock();
+                    if (!encoderBatch) {
+                        CommandEncoder::BeginBatch();
+                        encoderBatch = true;
+                    }
+                } else {
+                    closeBurstBatch();
+                }
                 if (holdsToken() && !token.owns_lock()) {
                     token.lock();
                     tokenSince = TickClock::now();
