@@ -71,7 +71,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_VECTOR_LOADS` | `on` | `0` | Enables vectorized/batched guest buffer and descriptor loading. |
 | `APS5_RECODE_BLOCKING_WAITS` | `on` | `0` | Uses blocking condition waits on worker queues (`Waits.cpp`) instead of spinning. |
 | `APS5_RECODE_GPU_IMAGE_TABLE` | `on` | `0` | Enables the GPU-resident image descriptor table (`DeviceTable`/`Directory`) so image descriptors resolve on the GPU instead of rebinding on the CPU. |
-| `APS5_RECODE_GPU_IMAGE_TABLE_STAGES` | `all` | `compute` | Controls which shader stages use the GPU image table (`all` lowers compute and graphics stages by default; `compute` restricts to compute only). |
+| `APS5_RECODE_GPU_IMAGE_TABLE_STAGES` | `compute` | `all` | Controls which shader stages use the GPU image table (`compute` is default; `all` opts graphics stages back in). |
 | `APS5_RECODE_READBACK_AHEAD` | `on` | `0` | Prefetches/reads back GPU-written pages ahead of CPU consumption (`ReadbackAhead`). |
 | `APS5_RECODE_GROW_FAULTS` | `on` | `0` | Opens the rest of a 64 KiB chunk (or up to 1 MiB sampled-image source) on a write fault next to an already-hashed page. **Set `0` for Age of Mythology** (stops submitting after frame 1 with it on). |
 | `APS5_RECODE_GPU_IMAGE_FRAME_RING` | `on` | `0` | Frame-paced miss ring for GPU image table lookups. |

@@ -123,59 +123,6 @@ int APS5_VABI sceAgcCreatePrimState(ShaderRegister* cx_regs, ShaderRegister* uc_
         contextValues[1] = {ShaderRegs::VGT_GS_OUT_PRIM_TYPE, GraphicsPrimTypeToGsOut(prim_type)};
     }
     std::array<ShaderRegister, 3> primitiveValues{gsSpecials.ge_cntl, hs != nullptr ? hsSpecials.ge_user_vgpr_en : gsSpecials.ge_user_vgpr_en, ShaderRegister{ShaderRegs::VGT_PRIMITIVE_TYPE, prim_type}};
-    const bool patch = prim_type == static_cast<std::uint32_t>(ShaderRegs::PrimitiveType::Patch);
-    const bool resolves = patch == ((contextValues[0].value & ShaderRegs::VGT_SHADER_STAGES_HS_BIT) != 0);
-    if (AgcDriver::Unified::InterpolantCache::Enabled()) {
-        std::uint64_t ownBefore = 0;
-        const auto before = AgcDriverShaderPreparationEpoch_nid_no_patch(&ownBefore);
-        if (before != 0) {
-            if (!resolves) {
-                if (cx_regs != nullptr) std::copy_n(contextValues.begin(), contextValues.size(), cx_regs);
-                if (uc_regs != nullptr) std::copy_n(primitiveValues.begin(), primitiveValues.size(), uc_regs);
-                return 0;
-            }
-            PrimStateCacheKey key{};
-            std::memset(&key, 0, sizeof(key));
-            key.hs = reinterpret_cast<std::uintptr_t>(hs);
-            key.gs = reinterpret_cast<std::uintptr_t>(gs);
-            key.primType = prim_type;
-            if (hs != nullptr) std::memcpy(key.hsHeader.data(), &hsShader, sizeof(Shader));
-            std::memcpy(key.gsHeader.data(), &gsShader, sizeof(Shader));
-            key.contextValues = contextValues;
-            key.primitiveValues = primitiveValues;
-            const auto hash = HashPrimStateKey(key);
-            auto& cache = PrimStateCache();
-            const auto set = static_cast<std::size_t>(hash % PrimStateCacheTable::Sets);
-            {
-                std::lock_guard lock(cache.stripes[set % PrimStateCacheTable::Stripes]);
-                for (const auto& entry : cache.sets[set]) {
-                    if (!entry.valid || entry.hash != hash || entry.epoch != before || std::memcmp(&entry.key, &key, sizeof(PrimStateCacheKey)) != 0) continue;
-                    if (cx_regs != nullptr) std::copy_n(contextValues.begin(), contextValues.size(), cx_regs);
-                    if (uc_regs != nullptr) std::copy_n(primitiveValues.begin(), primitiveValues.size(), uc_regs);
-                    return 0;
-                }
-            }
-            const std::array<const Shader*, 2> stages{hs, gs};
-            AgcDriver::ShaderPreparationScope transaction({hs, gs});
-            AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span(stages).subspan(hs == nullptr ? 1u : 0u), contextValues, primitiveValues);
-            transaction.Commit();
-            std::uint64_t ownAfter = 0;
-            const auto after = AgcDriverShaderPreparationEpoch_nid_no_patch(&ownAfter);
-            if (after != 0 && after - before == ownAfter - ownBefore) {
-                std::lock_guard lock(cache.stripes[set % PrimStateCacheTable::Stripes]);
-                auto& way = cache.next[set];
-                auto& entry = cache.sets[set][way];
-                way = static_cast<std::uint8_t>((way + 1u) % PrimStateCacheTable::Ways);
-                entry.valid = true;
-                entry.epoch = after;
-                entry.hash = hash;
-                std::memcpy(&entry.key, &key, sizeof(PrimStateCacheKey));
-            }
-            if (cx_regs != nullptr) std::copy_n(contextValues.begin(), contextValues.size(), cx_regs);
-            if (uc_regs != nullptr) std::copy_n(primitiveValues.begin(), primitiveValues.size(), uc_regs);
-            return 0;
-        }
-    }
     std::optional<GuestArena::HostWrite> contextWrite;
     std::optional<GuestArena::HostWrite> primitiveWrite;
     if (cx_regs != nullptr && !OpenHostWrite(contextWrite, cx_regs, sizeof(contextValues))) {
@@ -184,11 +131,58 @@ int APS5_VABI sceAgcCreatePrimState(ShaderRegister* cx_regs, ShaderRegister* uc_
     if (uc_regs != nullptr && !OpenHostWrite(primitiveWrite, uc_regs, sizeof(primitiveValues))) {
         throw std::runtime_error(std::string(__func__) + ": uc_regs is not writable");
     }
-    const std::array<const Shader*, 2> stages{hs, gs};
+    const bool patch = prim_type == static_cast<std::uint32_t>(ShaderRegs::PrimitiveType::Patch);
+    const bool resolves = patch == ((contextValues[0].value & ShaderRegs::VGT_SHADER_STAGES_HS_BIT) != 0);
     if (resolves) {
-        AgcDriver::ShaderPreparationScope transaction({hs, gs});
-        AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span(stages).subspan(hs == nullptr ? 1u : 0u), contextValues, primitiveValues);
-        transaction.Commit();
+        bool resolvedFromCache = false;
+        std::uint64_t before = 0;
+        std::uint64_t ownBefore = 0;
+        std::uint64_t hash = 0;
+        std::size_t set = 0;
+        PrimStateCacheKey key{};
+        if (AgcDriver::Unified::InterpolantCache::Enabled()) {
+            before = AgcDriverShaderPreparationEpoch_nid_no_patch(&ownBefore);
+            if (before != 0) {
+                std::memset(&key, 0, sizeof(key));
+                key.hs = reinterpret_cast<std::uintptr_t>(hs);
+                key.gs = reinterpret_cast<std::uintptr_t>(gs);
+                key.primType = prim_type;
+                if (hs != nullptr) std::memcpy(key.hsHeader.data(), &hsShader, sizeof(Shader));
+                std::memcpy(key.gsHeader.data(), &gsShader, sizeof(Shader));
+                key.contextValues = contextValues;
+                key.primitiveValues = primitiveValues;
+                hash = HashPrimStateKey(key);
+                auto& cache = PrimStateCache();
+                set = static_cast<std::size_t>(hash % PrimStateCacheTable::Sets);
+                std::lock_guard lock(cache.stripes[set % PrimStateCacheTable::Stripes]);
+                for (const auto& entry : cache.sets[set]) {
+                    if (!entry.valid || entry.hash != hash || entry.epoch != before || std::memcmp(&entry.key, &key, sizeof(PrimStateCacheKey)) != 0) continue;
+                    resolvedFromCache = true;
+                    break;
+                }
+            }
+        }
+        if (!resolvedFromCache) {
+            const std::array<const Shader*, 2> stages{hs, gs};
+            AgcDriver::ShaderPreparationScope transaction({hs, gs});
+            AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span(stages).subspan(hs == nullptr ? 1u : 0u), contextValues, primitiveValues);
+            transaction.Commit();
+            if (before != 0) {
+                std::uint64_t ownAfter = 0;
+                const auto after = AgcDriverShaderPreparationEpoch_nid_no_patch(&ownAfter);
+                if (after != 0 && after - before == ownAfter - ownBefore) {
+                    auto& cache = PrimStateCache();
+                    std::lock_guard lock(cache.stripes[set % PrimStateCacheTable::Stripes]);
+                    auto& way = cache.next[set];
+                    auto& entry = cache.sets[set][way];
+                    way = static_cast<std::uint8_t>((way + 1u) % PrimStateCacheTable::Ways);
+                    entry.valid = true;
+                    entry.epoch = after;
+                    entry.hash = hash;
+                    std::memcpy(&entry.key, &key, sizeof(PrimStateCacheKey));
+                }
+            }
+        }
     }
     if (cx_regs != nullptr && !GuestCopyOut_nid_no_patch(cx_regs, contextValues.data(), sizeof(contextValues))) {
         throw std::runtime_error(std::string(__func__) + ": cx_regs is not writable");

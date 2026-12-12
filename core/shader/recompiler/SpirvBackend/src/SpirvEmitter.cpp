@@ -317,9 +317,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks) state.requirements.subgroupBallot = true;
     state.bindlessImages = target.bindlessImages && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto supports = [&](spv::Capability capability) { return std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != target.supportedCapabilities.end(); };
-    const auto bindlessStage = program.Resources().stage;
-    state.bindlessWaveUniform = state.bindlessImages && (bindlessStage == IrShaderStage::Compute || bindlessStage == IrShaderStage::Vertex || bindlessStage == IrShaderStage::Pixel) && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformBallot);
-    state.bindlessQuadUniform = state.bindlessImages && bindlessStage == IrShaderStage::Pixel && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot);
+    state.bindlessWaveUniform = state.bindlessImages && program.Resources().stage == IrShaderStage::Compute && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformBallot);
+    state.bindlessQuadUniform = state.bindlessImages && program.Resources().stage == IrShaderStage::Pixel && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot);
     if (state.bindlessQuadUniform) {
         state.requirements.subgroupBallot = true;
         state.requirements.subgroupLocalInvocationId = true;
