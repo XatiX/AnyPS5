@@ -2233,7 +2233,7 @@ bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> own
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
     static const bool epochOverlap = [] {
         const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     const auto foundEpoch = queueBarrierEpochs.find(queueKey);
     const bool sameEpoch = epochOverlap && foundEpoch != queueBarrierEpochs.end() && foundEpoch->second == open->deferredDispatchEpoch;

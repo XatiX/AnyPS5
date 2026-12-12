@@ -411,6 +411,12 @@ void RunBdaContractTests() {
         AgcDriver::Graphics::Require(!readAnalysis.unattributedStore && readAnalysis.writeOnlyMask == 0ull, "BDA read-only shader was flagged with an unattributed store");
         const auto writeAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0u, 0u);
         AgcDriver::Graphics::Require(writeAnalysis.unattributedStore, "unattributed BDA write shader was not flagged with unattributedStore");
+        const auto pureWriteAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0u, 1u);
+        AgcDriver::Graphics::Require(pureWriteAnalysis.writeOnlyMask == 1ull && !pureWriteAnalysis.unattributedRead && pureWriteAnalysis.unattributedStore, "pure-write BDA shader without BDA reads did not get writeOnlyMask");
+        const auto pureDwordWriteAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaDwordWriteTestShader(0x1000, static_cast<std::uint32_t>(stored.size()), stored.data()), 0u, 1u);
+        AgcDriver::Graphics::Require(pureDwordWriteAnalysis.writeOnlyMask == 1ull && !pureDwordWriteAnalysis.unattributedRead && pureDwordWriteAnalysis.unattributedStore, "pure-write BDA dword shader without BDA reads did not get writeOnlyMask");
+        const auto readOneAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaTestShader(0x1000, 32), 0u, 1u);
+        AgcDriver::Graphics::Require(readOneAnalysis.writeOnlyMask == 0ull && readOneAnalysis.unattributedRead && !readOneAnalysis.unattributedStore, "BDA read shader got non-zero writeOnlyMask");
         const auto headerOnlyAnalysis = SpirvAnalyzeKnownBuffers(headerOnly, 0u, 1u);
         AgcDriver::Graphics::Require(!headerOnlyAnalysis.unattributedStore && !headerOnlyAnalysis.unattributedRead, "header-only module flagged unattributed BDA access");
         const auto truncatedAnalysis = SpirvAnalyzeKnownBuffers(truncated, 0u, 1u);

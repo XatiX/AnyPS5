@@ -47,7 +47,7 @@ std::uint8_t touchedBanks(std::span<const std::uint32_t> packet, std::uint32_t o
 bool computeEpochOverlapEnabled() {
     static const bool on = [] {
         const char* value = std::getenv("APS5_RECODE_COMPUTE_EPOCH_OVERLAP");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return on;
 }

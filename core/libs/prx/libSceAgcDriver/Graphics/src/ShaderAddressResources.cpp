@@ -228,11 +228,21 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
     std::unordered_set<std::uint32_t> zeroIds;
     std::unordered_set<std::uint32_t> pushVars;
+    std::unordered_set<std::uint32_t> namedFaultVars;
+    std::unordered_set<std::uint32_t> internalFuncs;
     std::unordered_set<std::uint32_t> physPtrTypes;
     std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> defs;
     const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
         if (opcode == spv::OpDecorate && inst.size() == 4u && inst[2] == spv::DecorationDescriptorSet) sets[inst[1]] = inst[3];
         else if (opcode == spv::OpDecorate && inst.size() == 4u && inst[2] == spv::DecorationBinding) bindings[inst[1]] = inst[3];
+        else if (opcode == spv::OpName && inst.size() >= 3u) {
+            const auto* raw = reinterpret_cast<const char*>(inst.data() + 2u);
+            const auto maxBytes = (inst.size() - 2u) * sizeof(std::uint32_t);
+            const auto len = static_cast<std::size_t>(std::find(raw, raw + maxBytes, '\0') - raw);
+            const std::string_view name(raw, len);
+            if (name == "fault_buffer") namedFaultVars.insert(inst[1]);
+            else if (name == "bda_store_page_pointer") internalFuncs.insert(inst[1]);
+        }
         else if (opcode == spv::OpConstant && inst.size() == 4u) {
             constants[inst[2]] = inst[3];
             if (inst[3] == 0u) zeroIds.insert(inst[2]);
@@ -246,7 +256,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     if (physPtrTypes.empty()) return {0ull, false, false};
     if (count == 0u) return {0ull, false, SpirvStoresThroughAddresses(words)};
     std::unordered_set<std::uint32_t> shaderDataVars;
-    std::unordered_set<std::uint32_t> faultVars;
+    std::unordered_set<std::uint32_t> faultVars = std::move(namedFaultVars);
     std::unordered_set<std::uint32_t> headerVars;
     constexpr auto BindingCount = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
     constexpr auto MaxNativeBinding = ShaderRecompiler::RuntimeAbi::StageCount * BindingCount;
@@ -366,29 +376,40 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                 bool nextInternal = false;
                 switch (static_cast<spv::Op>(opcode)) {
                     case spv::OpUConvert:
-                        if (useKnownLoads) {
-                            if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
+                        if (intern.contains(inst[3])) {
+                            nextInternal = true;
+                        } else {
+                            if (useKnownLoads) {
+                                if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
+                            }
+                            nextMask |= maskOf(inst[3]);
                         }
-                        nextMask |= maskOf(inst[3]);
-                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
                         break;
                     case spv::OpShiftLeftLogical:
-                        nextMask = maskOf(inst[3]);
-                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
+                        if (intern.contains(inst[3])) {
+                            nextInternal = true;
+                        } else {
+                            nextMask = maskOf(inst[3]);
+                        }
                         break;
                     case spv::OpBitwiseOr:
                     case spv::OpBitwiseAnd:
                     case spv::OpIAdd:
                     case spv::OpISub:
                         if (inst.size() >= 5u) {
-                            nextMask = maskOf(inst[3]) | maskOf(inst[4]);
-                            nextInternal = nextMask == 0ull && (intern.contains(inst[3]) || intern.contains(inst[4]));
+                            if (intern.contains(inst[3]) || intern.contains(inst[4])) {
+                                nextInternal = true;
+                            } else {
+                                nextMask = maskOf(inst[3]) | maskOf(inst[4]);
+                            }
                         }
                         break;
                     case spv::OpSelect:
                         if (inst.size() >= 6u) {
+                            const bool i4 = intern.contains(inst[4]);
+                            const bool i5 = intern.contains(inst[5]);
                             nextMask = maskOf(inst[4]) | maskOf(inst[5]);
-                            nextInternal = nextMask == 0ull && (intern.contains(inst[4]) || intern.contains(inst[5]));
+                            nextInternal = nextMask == 0ull && (i4 || i5) && (i4 || zeroIds.contains(inst[4])) && (i5 || zeroIds.contains(inst[5]));
                         }
                         break;
                     case spv::OpCompositeConstruct:
@@ -418,14 +439,20 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                     case spv::OpCopyObject:
                     case spv::OpBitcast:
                     case spv::OpConvertUToPtr:
-                        nextMask = maskOf(inst[3]);
-                        nextInternal = nextMask == 0ull && (intern.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3])));
+                        if (intern.contains(inst[3]) || (opcode == spv::OpConvertUToPtr && zeroIds.contains(inst[3]))) {
+                            nextInternal = true;
+                        } else {
+                            nextMask = maskOf(inst[3]);
+                        }
                         break;
                     case spv::OpAccessChain:
                     case spv::OpInBoundsAccessChain:
                     case spv::OpPtrAccessChain:
-                        nextMask = maskOf(inst[3]);
-                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
+                        if (intern.contains(inst[3])) {
+                            nextInternal = true;
+                        } else {
+                            nextMask = maskOf(inst[3]);
+                        }
                         break;
                     case spv::OpFunctionCall:
                         if (useHelpers && inst.size() >= 4u) {
@@ -459,6 +486,10 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         bool helperChanged = false;
         for (const auto& fn : functions) {
             if (entryFuncs.contains(fn.id)) continue;
+            if (internalFuncs.contains(fn.id)) {
+                helpers[fn.id] = {};
+                continue;
+            }
             std::unordered_map<std::uint32_t, std::uint64_t> pMask;
             for (std::size_t p = 0; p < fn.params.size() && p < 64u; ++p) pMask[fn.params[p]] = std::uint64_t{1} << p;
             auto localIntern = internalIds;
@@ -518,6 +549,18 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                         if (inst.size() > 3u) {
                             noteHelperRead(inst[3]);
                             noteHelperStore(inst[3]);
+                        }
+                        break;
+                    case spv::OpCooperativeMatrixLoadKHR:
+                        if (inst.size() > 3u) noteHelperRead(inst[3]);
+                        break;
+                    case spv::OpCooperativeMatrixStoreKHR:
+                        if (inst.size() > 1u) noteHelperStore(inst[1]);
+                        break;
+                    case spv::OpExtInst:
+                        for (std::size_t k = 5u; k < inst.size(); ++k) {
+                            noteHelperRead(inst[k]);
+                            noteHelperStore(inst[k]);
                         }
                         break;
                     case spv::OpReturnValue:
@@ -682,6 +725,12 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                         noteStore(inst[3]);
                     }
                     break;
+                case spv::OpCooperativeMatrixLoadKHR:
+                    if (inst.size() > 3u) noteRead(inst[3]);
+                    break;
+                case spv::OpCooperativeMatrixStoreKHR:
+                    if (inst.size() > 1u) noteStore(inst[1]);
+                    break;
                 case spv::OpExtInst:
                     for (std::size_t k = 5u; k < inst.size(); ++k) {
                         noteRead(inst[k]);
@@ -690,10 +739,8 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                     break;
                 case spv::OpFunctionCall:
                     if (!interprocWriteOnly) {
-                        for (std::size_t k = 4u; k < inst.size(); ++k) {
-                            noteRead(inst[k]);
-                            noteStore(inst[k]);
-                        }
+                        unattributedRead = true;
+                        unattributedStore = true;
                     } else if (inst.size() >= 4u) {
                         const auto hit = helpers.find(inst[3]);
                         if (hit == helpers.end()) {
@@ -743,7 +790,10 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         }
         activeFallbackMask = 0ull;
     }
-    return {unattributedRead ? 0ull : (storedMask & ~readMask), unattributedRead, unattributedStore};
+    const std::uint64_t allMask = count == 64u ? ~0ull : ((std::uint64_t{1} << count) - 1ull);
+    const bool hasAnyStore = storedMask != 0ull || unattributedStore;
+    const std::uint64_t writeOnlyMask = (unattributedRead || !hasAnyStore) ? 0ull : ((~readMask) & allMask);
+    return {writeOnlyMask, unattributedRead, unattributedStore};
 }
 
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {
