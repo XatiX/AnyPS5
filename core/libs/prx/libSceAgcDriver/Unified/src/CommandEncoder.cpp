@@ -249,7 +249,7 @@ void publishHead(Ring& queue) {
 
 void sleepEncoder(Ring& queue) {
     const auto tail = queue.tail.load(std::memory_order_relaxed);
-    const auto spinUntil = Waits::Now() + 20000;
+    const auto spinUntil = Waits::Now() + 80000;
     for (;;) {
         for (int round = 0; round < 16; ++round) {
             if (queue.head.load(std::memory_order_acquire) != tail) {
@@ -363,7 +363,7 @@ void commit() {
         runRecords(queue.pendingHead);
         return;
     }
-    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 65536u) publishHead(queue);
+    if (queue.batchDepth == 0u || queue.pendingHead - queue.head.load(std::memory_order_relaxed) >= 262144u) publishHead(queue);
 }
 
 template<typename Pfn>
@@ -1235,7 +1235,15 @@ void EndBatch() {
 
 void Flush() {
     if (!enabledMode() || syncMode() || !onOwner()) return;
+    if (ring().batchDepth != 0u) return;
     publishHead(ring());
+}
+
+VkResult ResetCompletedDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags, PFN_vkResetDescriptorPool fallback) {
+    if (enabledMode()) {
+        if (const auto fn = real<PFN_vkResetDescriptorPool>(K_vkResetDescriptorPool); fn != nullptr) return fn(device, pool, flags);
+    }
+    return fallback != nullptr ? fallback(device, pool, flags) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 void Drain() {

@@ -60,11 +60,19 @@ std::chrono::microseconds waitSubmitInterval() {
     return interval;
 }
 constexpr auto WaitLongest = std::chrono::microseconds(1000);
+std::chrono::microseconds urgentLabelDeadline() {
+    static const auto deadline = [] {
+        const char* value = std::getenv("APS5_RECODE_URGENT_LABEL_DEADLINE_US");
+        const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
+        return std::chrono::microseconds(parsed != 0u ? parsed : 250u);
+    }();
+    return deadline;
+}
 std::chrono::microseconds recorderLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 250u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 2500u);
     }();
     return deadline;
 }
@@ -72,12 +80,12 @@ std::chrono::microseconds passLabelDeadline() {
     static const auto deadline = [] {
         const char* value = std::getenv("APS5_RECODE_PASS_LABEL_DEADLINE_US");
         const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0u;
-        return std::chrono::microseconds(parsed != 0u ? parsed : 2000u);
+        return std::chrono::microseconds(parsed != 0u ? parsed : 5000u);
     }();
     return deadline;
 }
 constexpr auto RecorderReapInterval = std::chrono::microseconds(1000);
-constexpr std::uint64_t RecorderBatchCap = 1024;
+constexpr std::uint64_t RecorderBatchCap = 2048;
 
 struct Totals {
     std::atomic<std::uint64_t> draws{0};
@@ -820,7 +828,7 @@ public:
         if (parkedForPipeline) {
             const auto device = Resolve::AttachedDevice();
             if (device != nullptr && parked->resolved != nullptr) {
-                const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContext(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContext(), *device, *parked->resolved);
+                const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContextRef(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContextRef(), *device, *parked->resolved);
                 if (pending) {
                     prebuildDrawsAhead(*device);
                     if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
@@ -918,7 +926,11 @@ private:
             keepRecorderMoving();
             stage("finishing an operation");
         }
-        if (!RecordMutex().HeldByThisThread() && gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
+        if (!RecordMutex().HeldByThisThread() && gpuSections().waiting.load(std::memory_order_acquire)) {
+            stage("present section");
+            runPendingGpuSection();
+            stage("finishing an operation");
+        }
     }
 
     void reportIdle() {
@@ -935,7 +947,7 @@ private:
             line += text;
         }
         const auto device = Resolve::AttachedDevice();
-        const auto* recorder = device != nullptr ? device->graphicsContext().recorder : nullptr;
+        const auto* recorder = device != nullptr ? device->graphicsContextRef().recorder : nullptr;
         std::fprintf(stderr, "[recode-loop] queue 0x%x idle %.1f s, recorder %s; last label stores:%s\n%s\n[recode-lanes] %s\n", queue, std::chrono::duration<double>(now - lastWork).count(), recorder == nullptr ? "none" : recorder->Idle() ? "idle" : "busy", line.c_str(), Releases::Line().c_str(), Resolve::LaneLine().c_str());
     }
 
@@ -945,7 +957,7 @@ private:
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
         std::lock_guard lock(RecordMutex());
-        auto* recorder = device->graphicsContext().recorder;
+        auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr) return;
         if (recorder->Submissions() < requested && !recorder->Idle()) recorder->Submit();
         auto expected = requested;
@@ -955,8 +967,14 @@ private:
     void keepRecorderMoving() {
         if (!KeepsRecorder()) return;
         const auto now = TickClock::now();
+        const auto urgentPending = Graphics::Recorder::PendingUrgentSince();
         const auto pending = Graphics::Recorder::PendingLabelSince();
-        const bool labelDue = pending.has_value() && std::chrono::steady_clock::now() - *pending >= recorderLabelDeadline();
+        bool labelDue = false;
+        if (urgentPending.has_value() || pending.has_value()) {
+            const auto steadyNow = std::chrono::steady_clock::now();
+            if (urgentPending.has_value() && steadyNow - *urgentPending >= urgentLabelDeadline()) labelDue = true;
+            else if (pending.has_value() && steadyNow - *pending >= recorderLabelDeadline()) labelDue = true;
+        }
         const bool capped = Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap;
         const bool completed = Graphics::Recorder::HasCompletedInFlight();
         const bool reapDue = completed || ((Graphics::Recorder::PendingCompletionLabels() != 0 || Graphics::Recorder::PendingWriteBackCompletions() != 0) && now - lastReap >= RecorderReapInterval);
@@ -966,11 +984,19 @@ private:
         std::unique_lock lock(RecordMutex(), std::defer_lock);
         if (labelDue || capped) lock.lock();
         else if (!lock.try_lock()) return;
-        auto* recorder = device->graphicsContext().recorder;
+        auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr) return;
+        const auto liveUrgent = Graphics::Recorder::PendingUrgentSince();
         const auto livePending = Graphics::Recorder::PendingLabelSince();
-        const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(recorderLabelDeadline(), passLabelDeadline()) : recorderLabelDeadline();
-        const bool submitForLabel = livePending.has_value() && std::chrono::steady_clock::now() - *livePending >= effectiveDeadline;
+        bool submitForLabel = false;
+        if (liveUrgent.has_value() || livePending.has_value()) {
+            const auto steadyNow = std::chrono::steady_clock::now();
+            if (liveUrgent.has_value() && steadyNow - *liveUrgent >= urgentLabelDeadline()) submitForLabel = true;
+            else if (livePending.has_value()) {
+                const auto effectiveDeadline = recorder->RenderPassOpen() ? std::max(recorderLabelDeadline(), passLabelDeadline()) : recorderLabelDeadline();
+                submitForLabel = steadyNow - *livePending >= effectiveDeadline;
+            }
+        }
         if (submitForLabel || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
             recorder->Submit();
             lastSubmit = now;
@@ -988,7 +1014,11 @@ private:
         reportIdle();
         honourSubmitRequest();
         keepRecorderMoving();
-        if (!RecordMutex().HeldByThisThread() && gpuSections().waiting.load(std::memory_order_acquire)) runPendingGpuSection();
+        if (!RecordMutex().HeldByThisThread() && gpuSections().waiting.load(std::memory_order_acquire)) {
+            stage("present section");
+            runPendingGpuSection();
+            stage("reaping while idle");
+        }
         const auto device = Resolve::AttachedDevice();
         if (device == nullptr) return;
         std::unique_lock lock(RecordMutex(), std::try_to_lock);
@@ -996,9 +1026,10 @@ private:
             lockMissed = true;
             return;
         }
-        auto* recorder = device->graphicsContext().recorder;
+        auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr || recorder->Idle()) return;
-        recorder->Submit();
+        const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && lastWork.time_since_epoch().count() != 0 && TickClock::now() - lastWork < std::chrono::microseconds(1500);
+        if (!deferIdleSubmit) recorder->Submit();
         if (recorder->Reap()) totals().idleReaps.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -1132,7 +1163,7 @@ private:
             Graphics::Recorder* recorder = nullptr;
             {
                 std::lock_guard lock(RecordMutex());
-                recorder = device.graphicsContext().recorder;
+                recorder = device.graphicsContextRef().recorder;
                 if (recorder != nullptr && !recorder->Idle()) {
                     recorder->Submit();
                     static_cast<void>(recorder->Reap());
@@ -1233,7 +1264,7 @@ private:
         ahead.clear();
         aheadScanned += QueueFor(queue).CollectLeadingDraws(aheadScanned, aheadLimit, ahead);
         for (const auto& next : ahead) {
-            if (Record::RecordDrawPipelinePending(device.graphicsContext(), *next)) ++aheadPending;
+            if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *next)) ++aheadPending;
         }
         ahead.clear();
     }
@@ -1243,7 +1274,7 @@ private:
             std::lock_guard lock(RecordMutex());
             stage("recording a metadata pass");
             std::string reason;
-            if (Record::RecordColorMetadataPass(device.graphicsContext(), *item.colorMetadataPass, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
+            if (Record::RecordColorMetadataPass(device.graphicsContextRef(), *item.colorMetadataPass, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
             else {
                 Record::RefuseUnrecorded("metadata pass", 0, reason);
                 totals().refused.fetch_add(1, std::memory_order_relaxed);
@@ -1266,14 +1297,14 @@ private:
         stage("building a draw pipeline");
         static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
         if (parkable && !buildsInline) {
-            if (Record::RecordDrawPipelinePending(device.graphicsContext(), *item.resolved)) {
+            if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved)) {
                 parkNext = true;
                 parkedForPipeline = true;
                 startAhead(device);
                 return;
             }
         } else {
-            Record::PrebuildDraw(device.graphicsContext(), *item.resolved);
+            Record::PrebuildDraw(device.graphicsContextRef(), *item.resolved);
         }
         std::lock_guard lock(RecordMutex());
         struct EncoderBatchGuard {
@@ -1286,7 +1317,7 @@ private:
             }
         } encoderBatch(!parkable);
         stage("recording a draw");
-        if (Record::NeedsIndirectPrepatch(device.graphicsContext(), *item.resolved, *item.parameters)) {
+        if (Record::NeedsIndirectPrepatch(device.graphicsContextRef(), *item.resolved, *item.parameters)) {
             const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
                 for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
                     if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
@@ -1302,25 +1333,49 @@ private:
                 return true;
             };
             if (item.resolved->state != nullptr && !hasNonTargetWrite(*item.resolved)) {
+                const auto& drawContext = device.graphicsContextRef();
+                const bool passOpen = drawContext.recorder != nullptr && drawContext.recorder->RenderPassOpen();
                 std::vector<Record::IndirectPrepatchItem> batch;
                 batch.reserve(256);
                 batch.push_back({item.resolved.get(), &*item.parameters});
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenTargets;
+                const auto collectTargets = [&](const Resolve::ResolvedDraw& resolved) {
+                    for (std::size_t index = resolved.targetBegin; index < resolved.targetEnd && index < resolved.uses.size(); ++index) {
+                        if (resolved.uses[index].size != 0u) writtenTargets.emplace_back(resolved.uses[index].address, resolved.uses[index].address + resolved.uses[index].size);
+                    }
+                };
+                const auto overlapsTargets = [&](std::uint64_t address, std::uint64_t bytes) {
+                    if (address == 0u || bytes == 0u) return false;
+                    const auto end = address + bytes;
+                    for (const auto& [tBegin, tEnd] : writtenTargets) {
+                        if (address < tEnd && tBegin < end) return true;
+                    }
+                    return false;
+                };
+                collectTargets(*item.resolved);
                 QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
                     if (batch.size() >= 256u) return false;
                     if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
                     if (next.colorMetadataPass != nullptr || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
                     if (next.operation.submission != item.operation.submission) return false;
-                    if (!samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
+                    if (passOpen && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
                     if (hasNonTargetWrite(*next.resolved)) return false;
-                    if (next.parameters->indirect.has_value() && Record::NeedsIndirectPrepatch(device.graphicsContext(), *next.resolved, *next.parameters)) {
-                        batch.push_back({next.resolved.get(), &*next.parameters});
+                    if (next.parameters->indirect.has_value()) {
+                        const auto& ind = *next.parameters->indirect;
+                        const auto indBytes = std::max<std::uint64_t>(static_cast<std::uint64_t>(ind.count) * ind.stride, ind.recordBytes);
+                        if (overlapsTargets(ind.arguments, indBytes)) return false;
+                        if (ind.countIndirect && overlapsTargets(ind.countAddress, 4u)) return false;
+                        if (Record::NeedsIndirectPrepatch(drawContext, *next.resolved, *next.parameters)) {
+                            batch.push_back({next.resolved.get(), &*next.parameters});
+                        }
                     }
+                    collectTargets(*next.resolved);
                     return true;
                 });
-                if (batch.size() >= 2u) Record::PrepatchIndirectArguments(device.graphicsContext(), batch);
+                if (batch.size() >= 2u) Record::PrepatchIndirectArguments(drawContext, batch);
             }
         }
-        if (Record::RecordResolved(device.graphicsContext(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
+        if (Record::RecordResolved(device.graphicsContextRef(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
         drawnSinceSeal = true;
     }
 
@@ -1338,7 +1393,7 @@ private:
             return;
         }
         if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, true);
-        const auto context = device.graphicsContext();
+        const auto& context = device.graphicsContextRef();
         std::string reason;
         if (!item.resolved->readHashes.empty()) {
             static std::atomic<std::uint32_t> changedLines{0};
@@ -1374,7 +1429,7 @@ private:
             }
         } encoderBatch(!parkable);
         stage("recording a dispatch");
-        if (Record::RecordDispatch(device.graphicsContext(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
+        if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
     }
 
     void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false) {
@@ -1527,12 +1582,12 @@ private:
             if (MemoryCore::Get().WithoutGpuWritten(source).empty()) {
                 static const bool ordersCopies = std::getenv("APS5_RECODE_NO_COPIES_IN_MIRROR") == nullptr;
                 std::lock_guard lock(RecordMutex());
-                auto* recorder = device.graphicsContext().recorder;
-                if (ordersCopies && recorder != nullptr && !recorder->Idle() && !LabelsPending(copy->destination, copy->bytes) && Record::CopyInMirror(device.graphicsContext(), *recorder, *copy)) {
+                auto* recorder = device.graphicsContextRef().recorder;
+                if (ordersCopies && recorder != nullptr && !recorder->Idle() && !LabelsPending(copy->destination, copy->bytes) && Record::CopyInMirror(device.graphicsContextRef(), *recorder, *copy)) {
                     totals().copiesOnGpu.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
-                if (recorder != nullptr) landing = Record::ReadMirrorAfterBatch(device.graphicsContext(), *recorder, copy->source, copy->bytes);
+                if (recorder != nullptr) landing = Record::ReadMirrorAfterBatch(device.graphicsContextRef(), *recorder, copy->source, copy->bytes);
             }
             if (landing != nullptr) {
                 settle(device, "settling for a copy read from the mirror");
@@ -1576,7 +1631,7 @@ private:
         const auto opcode = (item.words[0] >> 8u) & 0xffu;
         storeOpcode = opcode;
         std::unique_lock lock(RecordMutex());
-        const auto context = device.graphicsContext();
+        const auto& context = device.graphicsContextRef();
         if (opcode == 0x37u || opcode == 0x49u) {
             if (const auto label = Pm4::DecodeLabelWrite(item.words)) {
                 if (Record::CapturesLoopEvents()) {
@@ -1607,7 +1662,7 @@ private:
                                 deliverInterrupt(target, interrupt);
                                 ReadbackAhead::Released(fence);
                             });
-                        })) {
+                        }, true)) {
                         deliverInterrupt(target, interrupt);
                         ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
                     }
@@ -1711,7 +1766,7 @@ private:
             if (const auto now = TickClock::now(); now - lastWaitSubmit >= waitSubmitInterval()) {
                 lastWaitSubmit = now;
                 std::lock_guard lock(RecordMutex());
-                auto* recorder = device.graphicsContext().recorder;
+                auto* recorder = device.graphicsContextRef().recorder;
                 if (recorder != nullptr) {
                     recorder->Submit();
                     static_cast<void>(recorder->Reap());
@@ -1932,8 +1987,10 @@ std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool a
     for (const auto* runner : held) {
         if (!runner->Parked() && runner->LockMissed()) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::LockBusy);
     }
+    if (Graphics::Recorder::PendingUrgentSince().has_value()) pick(urgentLabelDeadline(), Waits::Timed::ParkedSubmit);
+    else if (Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(std::chrono::microseconds(1500), Waits::Timed::ParkedSubmit);
     if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
-        if (const auto* recorder = device->graphicsContext().recorder; recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
+        if (const auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
     }
     Waits::NoteTimed(reason);
     return std::max(limit, ShortestSleep);
@@ -1975,7 +2032,7 @@ void runSharedThread() {
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::unique_lock lock(RecordMutex(), std::defer_lock);
                 if (token.owns_lock() || lock.try_lock()) {
-                    if (auto* recorder = device->graphicsContext().recorder; recorder != nullptr && recorder->Reap()) {
+                    if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && recorder->Reap()) {
                         totals().keptReaps.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
@@ -2027,7 +2084,7 @@ void runSharedThread() {
                 const decltype(closeBurstBatch)& close;
                 ~CloseBurstGuard() { close(); }
             } closeBurstGuard{closeBurstBatch};
-            for (std::uint32_t burst = 0; burst < 16u && !chosen->Parked(); ++burst) {
+            for (std::uint32_t burst = 0; burst < 64u && !chosen->Parked(); ++burst) {
                 if (burst != 0u) {
                     const auto next = queue.FrontSubmission();
                     if (!next || *next != lowest) break;
@@ -2036,8 +2093,15 @@ void runSharedThread() {
                 auto item = queue.TryPop();
                 if (!item) break;
                 const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
+                const bool batchOp = graphicsOp || item->operation.kind == OpKind::LabelStore || item->operation.kind == OpKind::Marker;
                 if (graphicsOp) {
                     if (!token.owns_lock() && !burstLock.owns_lock()) burstLock.lock();
+                    if (!encoderBatch) {
+                        CommandEncoder::BeginBatch();
+                        encoderBatch = true;
+                    }
+                } else if (batchOp) {
+                    if (burstLock.owns_lock()) burstLock.unlock();
                     if (!encoderBatch) {
                         CommandEncoder::BeginBatch();
                         encoderBatch = true;
@@ -2078,7 +2142,7 @@ void runSharedThread() {
                     break;
                 }
             }
-            if (!anyRunnable) {
+            if (!anyRunnable && anyAwaitsOwn) {
                 lastParkedSubmit = TickClock::time_point{};
                 newlyParked = false;
             }
@@ -2091,7 +2155,7 @@ void runSharedThread() {
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
-                if (auto* recorder = device->graphicsContext().recorder; recorder != nullptr && !recorder->Idle()) {
+                if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->Idle()) {
                     recorder->Submit();
                     static_cast<void>(recorder->Reap());
                 }

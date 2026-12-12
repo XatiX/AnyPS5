@@ -932,8 +932,8 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     for (auto page = pageOf(address); page < end; page += PageBytes) {
         if (!written.Any(page, PageBytes) || pages.UnchangedOpenIn(page, PageBytes)) continue;
         const auto completed = current->Completed();
-        bool owned = false;
-        {
+        bool owned = pages.StateOf(page) == PageState::GpuOwned;
+        if (owned) {
             const bool timed = timesHolds();
             const auto lockStarted = timed ? holdNow() : 0;
             MemoryCoreHold lock(mutex);

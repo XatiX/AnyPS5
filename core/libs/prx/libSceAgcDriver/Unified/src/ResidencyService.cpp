@@ -38,7 +38,7 @@ namespace Abi = ShaderRecompiler::BdaAbi;
 constexpr std::size_t ImportSpacesKept = 8;
 constexpr unsigned UseGranuleShift = 21;
 constexpr std::size_t StagingMinBytes = std::size_t{1} << 20u;
-constexpr std::size_t StagingIdleBytes = std::size_t{64} << 20u;
+constexpr std::size_t StagingIdleBytes = std::size_t{24} << 20u;
 
 }
 

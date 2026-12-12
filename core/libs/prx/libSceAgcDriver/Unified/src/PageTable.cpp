@@ -230,6 +230,22 @@ void PageTable::EndWriteFault(std::uint64_t address) {
     region->opening[slot / 64].fetch_and(~(std::uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
 }
 
+bool PageTable::WaitOpening(std::uint64_t address) const {
+    const auto page = firstPage(address);
+    const auto* region = tracked(page);
+    if (region == nullptr) return false;
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) == 0u) return false;
+    for (int spin = 0; spin < 4096; ++spin) {
+        if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) == 0u) {
+            return region->states[slot].load(std::memory_order_acquire) == PageState::CpuDirty;
+        }
+        if ((spin & 63) == 63) std::this_thread::yield();
+    }
+    return false;
+}
+
 std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address) {
     std::vector<DirtyRange> runs;
     if (hasher == nullptr) return runs;
@@ -307,6 +323,25 @@ void PageTable::OpenWhole(std::uint64_t address, std::uint64_t size) {
             const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
             const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
             region->whole[at / 64].fetch_or(mask, std::memory_order_acq_rel);
+            at += span;
+        }
+    }
+}
+
+void PageTable::ClearWhole(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return;
+    std::lock_guard lock(mutex);
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        auto* region = regionOf(page, false);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        page += stop - slot;
+        if (region == nullptr) continue;
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            region->whole[at / 64].fetch_and(~mask, std::memory_order_acq_rel);
             at += span;
         }
     }
@@ -436,7 +471,9 @@ std::vector<ProtectionChange> PageTable::Unregister(std::uint64_t address, std::
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
         const auto slot = slotOf(page);
-        region->unchangedOpen[slot / 64].fetch_and(~(std::uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
+        const auto clearMask = ~(std::uint64_t{1} << (slot % 64));
+        region->unchangedOpen[slot / 64].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->whole[slot / 64].fetch_and(clearMask, std::memory_order_acq_rel);
         const auto state = region->states[slot].load(std::memory_order_acquire);
         if (state == PageState::Untracked) continue;
         if (protectionOf(state) != Protection::ReadWrite) appendChange(changes, page, Protection::ReadWrite);
@@ -725,7 +762,9 @@ std::vector<ProtectionChange> PageTable::MarkGpuOwned(std::uint64_t address, std
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
         const auto slot = slotOf(page);
-        region->unchangedOpen[slot / 64].fetch_and(~(std::uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
+        const auto clearMask = ~(std::uint64_t{1} << (slot % 64));
+        region->unchangedOpen[slot / 64].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->whole[slot / 64].fetch_and(clearMask, std::memory_order_acq_rel);
         const auto state = region->states[slot].load(std::memory_order_acquire);
         if (state == PageState::Untracked || state == PageState::GpuOwned || state == PageState::Reserved) continue;
         unlist(page);
@@ -1022,6 +1061,7 @@ void PageTable::NoteGpuWritten(std::uint64_t address, std::uint64_t size) {
         region->gpuWrittenPages.fetch_add(1, std::memory_order_release);
         ++counts.gpuWrittenPages;
         anyGpuWritten.store(true, std::memory_order_release);
+        gpuWrittenEpoch.fetch_add(1, std::memory_order_release);
     }
 }
 

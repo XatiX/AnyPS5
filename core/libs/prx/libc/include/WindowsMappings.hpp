@@ -200,7 +200,7 @@ public:
                 }
                 forgetClean(base, base + runBytes);
                 remember(freshRanges, base, base + runBytes);
-                if (protection != PAGE_READWRITE || coreCaps.lower_bound(base) != coreCaps.lower_bound(base + runBytes)) protectCapped(base, runBytes, protection, "protect resident guest pages");
+                if (protection != PAGE_READWRITE || coreCapAnyIn(base, base + runBytes)) protectCapped(base, runBytes, protection, "protect resident guest pages");
                 done += runBytes;
                 continue;
             }
@@ -357,8 +357,8 @@ public:
         invalidate(*view.page, written);
         protectSubpages(base, written, view.protection, "resume shared memory write", view.viewBytes);
         view.armed &= static_cast<std::uint8_t>(~written);
-        const auto cap = coreCaps.find(address & ~(subpageBytes - 1));
-        if (cap == coreCaps.end() || writable(capped(view.protection, cap->second))) return true;
+        const auto capValue = coreCapAt(address & ~(subpageBytes - 1));
+        if (capValue == CapNone || writable(capped(view.protection, capValue))) return true;
         thread_local std::uintptr_t cappedAgain = 0;
         thread_local std::uint32_t cappedRetries = 0;
         if (cappedAgain != address) {
@@ -426,7 +426,9 @@ public:
 
     std::size_t CoreCapped(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        return static_cast<std::size_t>(std::distance(coreCaps.lower_bound(address & ~(subpageBytes - 1)), coreCaps.lower_bound(address + bytes)));
+        const auto begin = address & ~(subpageBytes - 1);
+        const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
+        return coreCapCount(begin, end);
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
@@ -1427,12 +1429,7 @@ private:
     bool trackProtectLocked(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
-        if (cap == CapNone) {
-            coreCaps.erase(coreCaps.lower_bound(start), coreCaps.lower_bound(end));
-        } else {
-            auto hint = coreCaps.lower_bound(start);
-            for (auto page = start; page < end; page += subpageBytes) hint = std::next(coreCaps.insert_or_assign(hint, page, cap));
-        }
+        setCoreCap(start, end, cap);
         bool done = true;
         bool kept = false;
         for (auto cursor = start; cursor < end;) {
@@ -2042,21 +2039,21 @@ private:
 
     void protectCapped(std::uintptr_t start, std::size_t bytes, DWORD protection, const char* operation) {
         const auto end = start + bytes;
-        auto cap = coreCaps.lower_bound(start & ~(subpageBytes - 1));
+        auto cap = coreCaps.upper_bound(start & ~(subpageBytes - 1));
+        if (cap != coreCaps.begin() && std::prev(cap)->second.end > start) --cap;
         DWORD previous;
         if (cap == coreCaps.end() || cap->first >= end) {
             if (!VirtualProtect(reinterpret_cast<void*>(start), bytes, protection, &previous)) fail(operation);
             return;
         }
         for (auto cursor = start; cursor < end;) {
+            while (cap != coreCaps.end() && cap->second.end <= cursor) ++cap;
             auto stop = end;
             auto applied = protection;
             if (cap != coreCaps.end() && cap->first <= cursor) {
-                const auto value = cap->second;
-                stop = cap->first + subpageBytes;
-                for (++cap; cap != coreCaps.end() && cap->first == stop && cap->second == value && stop < end; ++cap) stop += subpageBytes;
-                stop = std::min(end, stop);
-                applied = capped(protection, value);
+                stop = std::min(end, cap->second.end);
+                applied = capped(protection, cap->second.cap);
+                if (stop >= cap->second.end) ++cap;
             } else if (cap != coreCaps.end()) {
                 stop = std::min(end, cap->first);
             }
@@ -2260,7 +2257,81 @@ private:
     std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
-    std::map<std::uintptr_t, std::uint8_t> coreCaps;
+    struct CoreCapRun {
+        std::uintptr_t end = 0;
+        std::uint8_t cap = 0;
+    };
+
+    std::uint8_t coreCapAt(std::uintptr_t page) const {
+        auto it = coreCaps.upper_bound(page);
+        if (it == coreCaps.begin()) return CapNone;
+        --it;
+        return page < it->second.end ? it->second.cap : CapNone;
+    }
+
+    bool coreCapAnyIn(std::uintptr_t begin, std::uintptr_t end) const {
+        if (begin >= end) return false;
+        auto it = coreCaps.upper_bound(begin);
+        if (it != coreCaps.begin() && std::prev(it)->second.end > begin) return true;
+        return it != coreCaps.end() && it->first < end;
+    }
+
+    std::size_t coreCapCount(std::uintptr_t begin, std::uintptr_t end) const {
+        if (begin >= end) return 0;
+        std::size_t count = 0;
+        auto it = coreCaps.upper_bound(begin);
+        if (it != coreCaps.begin() && std::prev(it)->second.end > begin) --it;
+        for (; it != coreCaps.end() && it->first < end; ++it) {
+            const auto lo = std::max(begin, it->first);
+            const auto hi = std::min(end, it->second.end);
+            if (hi > lo) count += (hi - lo) / subpageBytes;
+        }
+        return count;
+    }
+
+    void setCoreCap(std::uintptr_t start, std::uintptr_t end, std::uint8_t cap) {
+        if (start >= end) return;
+        std::uintptr_t tailStart = 0;
+        CoreCapRun tailRun{};
+        auto it = coreCaps.upper_bound(start);
+        if (it != coreCaps.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.end > start) {
+                if (prev->second.cap == cap && cap != CapNone && prev->second.end >= end) return;
+                if (prev->second.end > end) {
+                    tailStart = end;
+                    tailRun = prev->second;
+                }
+                if (prev->first == start) coreCaps.erase(prev);
+                else prev->second.end = start;
+            }
+        }
+        while (it != coreCaps.end() && it->first < end) {
+            if (it->second.end > end) {
+                tailStart = end;
+                tailRun = it->second;
+            }
+            it = coreCaps.erase(it);
+        }
+        if (tailStart != 0) coreCaps.emplace(tailStart, tailRun);
+        if (cap == CapNone) return;
+        auto inserted = coreCaps.emplace(start, CoreCapRun{end, cap}).first;
+        if (inserted != coreCaps.begin()) {
+            auto prev = std::prev(inserted);
+            if (prev->second.end == inserted->first && prev->second.cap == cap) {
+                prev->second.end = inserted->second.end;
+                coreCaps.erase(inserted);
+                inserted = prev;
+            }
+        }
+        auto next = std::next(inserted);
+        if (next != coreCaps.end() && inserted->second.end == next->first && next->second.cap == cap) {
+            inserted->second.end = next->second.end;
+            coreCaps.erase(next);
+        }
+    }
+
+    std::map<std::uintptr_t, CoreCapRun> coreCaps;
 
     using Views = std::map<std::uintptr_t, View>;
 

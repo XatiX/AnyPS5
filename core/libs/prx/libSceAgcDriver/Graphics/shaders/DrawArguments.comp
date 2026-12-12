@@ -23,7 +23,7 @@ void main() {
         uint base = record * parameters.strideWords;
         uint elements = parameters.source.words[base];
         uint instances = parameters.source.words[base + 1u];
-        bool valid = instances == 0u || elements <= parameters.limit / instances;
+        bool valid = parameters.limit == 0xffffffffu || instances == 0u || elements <= parameters.limit / instances;
         for (uint word = 0u; word < parameters.recordWords; ++word) {
             uint value = parameters.source.words[base + word];
             if (parameters.vertexConstantSet != 0u && word == parameters.vertexWord) value = parameters.vertexConstant;

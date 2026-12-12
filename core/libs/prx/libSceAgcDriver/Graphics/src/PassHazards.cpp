@@ -84,7 +84,11 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
 }
 
 void PassHazards::Add(const PassAccess& access) {
-    for (const auto& [begin, end] : access.reads) reads.Insert(begin, end);
+    if (anyReads || access.anyReads) {
+        if (!anyReads && access.anyReads) reads.Clear();
+    } else {
+        for (const auto& [begin, end] : access.reads) reads.Insert(begin, end);
+    }
     for (const auto& [begin, end] : access.writes) writes.Insert(begin, end);
     for (const auto& [begin, end] : access.writeOnly) writeOnly.Insert(begin, end);
     for (const auto& [image, written] : access.images) {

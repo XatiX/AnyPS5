@@ -5688,6 +5688,14 @@ Graphics::Context VulkanDevice::graphicsContext() const {
     return buildContext();
 }
 
+const Graphics::Context& VulkanDevice::graphicsContextRef() const {
+    static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
+    if (!noCache && state->contextReady) return state->context;
+    thread_local Graphics::Context fallback;
+    fallback = buildContext();
+    return fallback;
+}
+
 Graphics::Context VulkanDevice::buildContext() const {
     auto context = Graphics::Context{
         state->device,

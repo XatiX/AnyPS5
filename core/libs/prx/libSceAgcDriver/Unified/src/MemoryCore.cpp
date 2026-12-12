@@ -766,6 +766,10 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
         lockFreeWrites.fetch_add(1, std::memory_order_relaxed);
         return !held || declined(address, write, PageState::CpuClean, "opened without the lock, but a mapped view holds the page read-only");
     }
+    if (write && lockFreeFaults() && pages.WaitOpening(address)) {
+        staleFaults.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
     faultLockNanoseconds.fetch_add(since(entered), std::memory_order_relaxed);

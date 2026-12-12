@@ -850,7 +850,7 @@ bool heapPipelineLibraryEnabled() {
 
 bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State& state, const VertexInputLayout& input, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, bool narrow) {
     using Stage = ShaderRecompiler::ShaderStage;
-    if (!context.graphicsPipelineLibrary || (!heapPipelineLibraryEnabled() && resources.heap != VK_NULL_HANDLE) || state.rasterizerDiscard || context.pipelineExecutableInfo || BindlessHeapStages(shaders) != 0u || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders)) return false;
+    if (!context.graphicsPipelineLibrary || (!heapPipelineLibraryEnabled() && resources.heap != VK_NULL_HANDLE) || state.rasterizerDiscard || context.pipelineExecutableInfo || (resources.heap == VK_NULL_HANDLE && BindlessHeapStages(shaders) != 0u) || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders)) return false;
     keys = {};
     const bool splitLayout = resources.split;
     for (const auto& shader : shaders) {
@@ -2296,7 +2296,7 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         builds.queue.push_back(std::move(job));
         if (!builds.started) {
             builds.started = true;
-            const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
+            const auto workers = std::clamp(std::thread::hardware_concurrency() / 2u, 4u, 8u);
             for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
         }
     }

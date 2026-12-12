@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/shaders/HtileClearVert_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/HtileScan_spv.h"
@@ -77,7 +78,7 @@ struct HtileClears::PoolCache {
         {
             std::lock_guard lock(mutex);
             if (alive && freePools.size() < 16u) {
-                if (resetPool(device, handle, 0u) == VK_SUCCESS) {
+                if (CommandEncoder::ResetCompletedDescriptorPool(device, handle, 0u, resetPool) == VK_SUCCESS) {
                     freePools.push_back(handle);
                     return;
                 }

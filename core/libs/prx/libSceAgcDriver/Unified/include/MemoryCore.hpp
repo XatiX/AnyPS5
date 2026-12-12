@@ -207,6 +207,7 @@ public:
     void Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);
     void OpenWhole(std::uint64_t address, std::uint64_t size) { pages.OpenWhole(address, size); }
+    void ClearWhole(std::uint64_t address, std::uint64_t size) { pages.ClearWhole(address, size); }
     void MakeResident(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const { return pages.OwnedBy(address, size); }
     void Unregister(std::uint64_t address, std::uint64_t size);

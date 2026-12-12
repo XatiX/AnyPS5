@@ -33,7 +33,7 @@ void main() {
         uint base = record * item.strideWords;
         uint elements = item.source.words[base];
         uint instances = item.source.words[base + 1u];
-        bool valid = instances == 0u || elements <= item.limit / instances;
+        bool valid = item.limit == 0xffffffffu || instances == 0u || elements <= item.limit / instances;
         for (uint word = 0u; word < item.recordWords; ++word) {
             uint value = item.source.words[base + word];
             if (item.vertexConstantSet != 0u && word == item.vertexWord) value = item.vertexConstant;

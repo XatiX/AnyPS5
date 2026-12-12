@@ -105,8 +105,12 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | Variable | Example Value | What it does |
 |---|---|---|
 | `APS5_RECODE_INDIRECT_COUNT_GUARD` | `1` | Opt-in GPU indirect draw count guard (`> 2^24` elements x instances clamped to 0 instances); off by default (`APS5_RECODE_NO_INDIRECT_COUNT_GUARD` also disables). |
-| `APS5_RECODE_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending completion label (`0`/unset keeps `250`). |
-| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `2000` | Microseconds `keepRecorderMoving()` defers a pending-label submit while a render pass is open (`0`/unset keeps `2000`). |
+| `APS5_RECODE_URGENT_LABEL_DEADLINE_US` | `250` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending urgent EOP interrupt completion (`0`/unset keeps `250`). |
+| `APS5_RECODE_LABEL_DEADLINE_US` | `2500` | Microseconds before `keepRecorderMoving()` submits an open batch with a pending non-urgent completion label (`0`/unset keeps `2500`). |
+| `APS5_RECODE_PASS_LABEL_DEADLINE_US` | `5000` | Microseconds `keepRecorderMoving()` defers a non-urgent pending-label submit while a render pass is open (`0`/unset keeps `5000`). |
+| `APS5_RECODE_PARKED_RECORDS` / `PARKED_MIB` | `256` / `384` | Caps unused parked retired device images by record count and total MiB (lowered from `512` / `1024`). |
+| `APS5_RECODE_MIRROR_IDLE_FRAMES` | `180` | Idle frames before an untouched 2 MiB mirror granule is unbound (lowered from `300`). |
+| `APS5_RECODE_SPLIT_TIMERS` | `1` | Opt-in fine-grained per-substage `steady_clock` timers inside `DrawRecorder` hot loops (off by default). |
 | `APS5_RECODE_INDIRECT_GROUP_COUNTS` | `1` | Opt-in GPU readback of indirect dispatch group counts when `APS5_RECODE_DOWNGRADES` is active (off by default to avoid per-dispatch GPU drains). |
 | `APS5_TRACE_SUMMARY_EVERY` | `10` | Prints `[recode-stages]`, `[recode-frame]`, and `[recode-replay]` summaries every `N` seconds. |
 | `APS5_RECODE_DOWNGRADES` | `10` | Prints the per-program downgrade/refusal table every `N` seconds. |

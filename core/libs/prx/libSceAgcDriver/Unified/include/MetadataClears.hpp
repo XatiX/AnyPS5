@@ -68,6 +68,9 @@ private:
     };
 
     static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
+    static std::uint32_t spanBloomBit(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 56u); }
+    [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
+    void rebuildSpanFilterLocked();
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
     void detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
@@ -114,6 +117,9 @@ private:
     std::vector<std::uint64_t> pendingTargets;
     std::array<std::atomic<std::uint64_t>, 16> pendingMask{};
     std::atomic<std::uint32_t> pendingCount{0};
+    std::atomic<std::uint64_t> spanMin{~std::uint64_t{0}};
+    std::atomic<std::uint64_t> spanMax{0};
+    std::array<std::atomic<std::uint64_t>, 4> spanBloom{};
 };
 
 [[nodiscard]] bool MetadataClearsOn();

@@ -1279,7 +1279,8 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
         const auto events = Events::Shared().Serial();
         const bool passOpen = recorder.RenderPassOpen();
         const bool heapChanged = heapTag != nullptr && (!heapTagSeen || heapTag != checkedHeapTag);
-        if (prepareOnce && headerReady && !republish && ring != nullptr && ringBatch == open && frame == preparedFrame && !pendingCheck && !pendingUnsourced && unsourcedStamp == checkedUnsourcedStamp && !heapChanged && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u) {
+        const bool ringReady = ring != nullptr && (frameRing ? !ringNeedsSwap(frame) : (ringBatch == open));
+        if (prepareOnce && headerReady && !republish && ringReady && frame == preparedFrame && !pendingCheck && !pendingUnsourced && unsourcedStamp == checkedUnsourcedStamp && !heapChanged && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u && directory.Pending() == 0u) {
             bool allCurrent = true;
             for (const auto& stage : ordered) {
                 if (stage.keys != nullptr && !directory.SetCurrent(*stage.keys, events)) {
@@ -1288,6 +1289,13 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
                 }
             }
             if (allCurrent) {
+                if (keptBatch != open) {
+                    recorder.Keep(table);
+                    recorder.Keep(ring);
+                    recorder.Keep(used);
+                    keptBatch = open;
+                }
+                preparedBatch.store(open, std::memory_order_release);
                 ++directory.Mutable().prepareFast;
                 notes = {};
                 return true;
@@ -1394,6 +1402,18 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
     return true;
 }
 
+bool DeviceTable::ringHasMisses() const {
+    if (ring == nullptr) return true;
+    const auto* words = reinterpret_cast<const std::uint32_t*>(ring->Bytes().data());
+    return std::atomic_ref<const std::uint32_t>(words[Abi::RingCountWord]).load(std::memory_order_acquire) != 0u;
+}
+
+bool DeviceTable::ringNeedsSwap(std::uint64_t frame) const {
+    if (ring == nullptr || ringFrame == ~std::uint64_t{0}) return true;
+    if (ringHasMisses()) return true;
+    return frame >= ringFrame && frame - ringFrame >= 64u;
+}
+
 std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorder, std::uint64_t batch, std::uint64_t frame) {
     std::shared_ptr<Graphics::Buffer> retiring;
     if (frameRing) retiring = std::move(ring);
@@ -1409,6 +1429,7 @@ std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorde
     std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
     ringBatch = batch;
     ringFrame = frame;
+    ringStampFrame = frame;
     keptBatch = batch;
     preparedBatch.store(batch, std::memory_order_release);
     if (frameRing) {
@@ -1425,6 +1446,7 @@ std::array<std::uint32_t, 3> DeviceTable::assignRing(Graphics::Recorder& recorde
             std::lock_guard discardLock(mutex);
             republish = true;
             ringFrame = ~std::uint64_t{0};
+            ringStampFrame = ~std::uint64_t{0};
             keptBatch = 0;
             preparedBatch.store(0u, std::memory_order_release);
         });
@@ -1452,7 +1474,12 @@ void DeviceTable::PrepareBatch(Graphics::Recorder& recorder) {
     std::lock_guard lock(mutex);
     if (!headerReady || republish || recorder.RenderPassOpen()) return;
     const auto frame = ResidencyService::Get().Frame();
-    if (frameRing ? (ring != nullptr && ringFrame == frame) : (ringBatch == batch)) {
+    if (frameRing ? !ringNeedsSwap(frame) : (ringBatch == batch)) {
+        if (frameRing && frame != ringStampFrame) {
+            const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
+            if (mapped) writeHeader(Abi::HeaderFrameStamp, stamp);
+            ringStampFrame = frame;
+        }
         if (keptBatch != batch) {
             recorder.Keep(table);
             recorder.Keep(ring);
@@ -1488,7 +1515,7 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
     const auto batch = recorder.OpenSerial();
     const auto frame = directory.Now();
     const bool discarded = std::exchange(republish, false);
-    const bool assign = discarded || ring == nullptr || (frameRing ? ringFrame != frame : ringBatch != batch);
+    const bool assign = discarded || ring == nullptr || (frameRing ? ringNeedsSwap(frame) : ringBatch != batch);
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
     const bool rebuilt = grown || discarded || keys.Rebuilt() || keys.Layout() != tableLayout;
     auto changed = keys.TakeChanged();
@@ -1533,6 +1560,10 @@ bool DeviceTable::publish(Graphics::Recorder& recorder, bool& published) {
             recorder.Keep(table);
             recorder.Keep(ring);
             recorder.Keep(used);
+        } else if (frameRing && frame != ringStampFrame) {
+            const std::array<std::uint32_t, 1> stamp{Abi::FrameStamp(frame)};
+            writeHeader(Abi::HeaderFrameStamp, stamp);
+            ringStampFrame = frame;
         }
         const bool readback = usedPublished && used != nullptr && frame >= usedCopyFrame + UsedReadFrames;
         if (passOpen && (clear || readback)) {

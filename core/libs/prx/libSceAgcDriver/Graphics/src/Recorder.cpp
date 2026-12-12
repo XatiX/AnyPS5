@@ -559,6 +559,7 @@ constexpr std::int64_t NoPendingLabel = std::numeric_limits<std::int64_t>::min()
 constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
+std::atomic<std::int64_t> pendingUrgentSince{NoPendingLabel};
 std::atomic<std::uint64_t> oldestInFlightSerial{0};
 std::atomic<std::uint64_t> watchedReachedSerial{0};
 std::atomic<std::uint64_t> writeGeneration{0};
@@ -1583,6 +1584,7 @@ Recorder::~Recorder() {
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+        pendingUrgentSince.store(NoPendingLabel, std::memory_order_release);
         completionLabels.store(0, std::memory_order_release);
         completionStores.store(0, std::memory_order_release);
         writeBackCompletions.store(0, std::memory_order_release);
@@ -1657,6 +1659,12 @@ Recorder::~Recorder() {
 
 std::optional<std::chrono::steady_clock::time_point> Recorder::PendingLabelSince() {
     const auto since = pendingLabelSince.load(std::memory_order_acquire);
+    if (since == NoPendingLabel) return std::nullopt;
+    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since));
+}
+
+std::optional<std::chrono::steady_clock::time_point> Recorder::PendingUrgentSince() {
+    const auto since = pendingUrgentSince.load(std::memory_order_acquire);
     if (since == NoPendingLabel) return std::nullopt;
     return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since));
 }
@@ -2140,8 +2148,19 @@ Recorder::OverlapStatistics Recorder::OverlapCounts() {
 }
 
 void Recorder::flushDeferredDispatch() {
-    if (open == nullptr || open->deferredDispatchQueue == 0) return;
+    if (open == nullptr) return;
+    if (open->deferredDispatchQueue == 0) {
+        if (!open->deferredGraphicsBarrier) return;
+        open->deferredGraphicsBarrier = false;
+        constexpr VkPipelineStageFlags graphicsStages = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        constexpr VkAccessFlags graphicsAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+        recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, graphicsStages, VK_ACCESS_SHADER_WRITE_BIT, graphicsAccess);
+        CountBarriers(CommandClass::DispatchTrailing);
+        open->coveredAccess |= graphicsAccess;
+        return;
+    }
     open->deferredDispatchQueue = 0;
+    open->deferredGraphicsBarrier = false;
     open->deferredRun.clear();
     open->runAccess.clear();
     auto after = std::move(open->afterRun);
@@ -2162,6 +2181,25 @@ void Recorder::flushDeferredDispatch() {
         }
     }
     if (failure != nullptr) std::rethrow_exception(failure);
+}
+
+void Recorder::flushDeferredDispatchComputeOnly() {
+    if (open == nullptr || open->deferredDispatchQueue == 0) return;
+    if (!open->afterRun.empty()) {
+        flushDeferredDispatch();
+        return;
+    }
+    open->deferredDispatchQueue = 0;
+    open->deferredGraphicsBarrier = true;
+    open->deferredRun.clear();
+    open->runAccess.clear();
+    constexpr VkPipelineStageFlags computeStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    constexpr VkAccessFlags computeAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, computeStages, VK_ACCESS_SHADER_WRITE_BIT, computeAccess);
+    CountBarriers(CommandClass::DispatchTrailing);
+    open->coveredAccess = computeAccess;
+    open->hostReadOwed = true;
+    overlapFlushed.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
@@ -2204,7 +2242,15 @@ bool Recorder::CloseRunOwing(const void* owner) {
 VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
     overlapped = joinsRun(queueKey, owners, accesses);
-    if (!overlapped) return Commands(coveredAccess);
+    if (!overlapped) {
+        if (queueKey != 0 && open != nullptr && open->deferredDispatchQueue == queueKey && !open->renderPass.open && !open->run.open && open->afterRun.empty()) {
+            flushDeferredDispatchComputeOnly();
+            if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
+            open->coveredAccess = 0;
+            return open->commands;
+        }
+        return Commands(coveredAccess);
+    }
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
 }
@@ -5422,14 +5468,16 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
     }
 }
 
-bool Recorder::AfterRecordedWork(std::function<void()> action) {
+bool Recorder::AfterRecordedWork(std::function<void()> action, bool urgent) {
     if (Idle()) return false;
     Batch& batch = open != nullptr ? *open : *inFlight.back();
     batch.completions.push_back(std::move(action));
     ++batch.completionLabelCount;
     completionLabels.fetch_add(1, std::memory_order_acq_rel);
-    if (&batch == open.get() && activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+    if (&batch == open.get() && activeRecorder == this) {
+        const auto nowCount = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingLabelSince.store(nowCount, std::memory_order_release);
+        if (urgent && pendingUrgentSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingUrgentSince.store(nowCount, std::memory_order_release);
     }
     return true;
 }
@@ -5532,9 +5580,7 @@ void Recorder::Submit() {
     if (segments && pendingSamples.size() >= SampleFoldCapacity) foldSegments();
     if (BarrierValidate()) validateBatchEnds.fetch_add(1, std::memory_order_relaxed);
     if (open->hostReadOwed && !hostReadCovered) {
-        // A fence makes nothing visible to the host: a lean draw's writes (no download barrier of
-        // its own) get the batch's one here.
-        recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
     for (const auto& action : open->beforeSubmits) action(context, open->commands);
@@ -5643,7 +5689,10 @@ void Recorder::Submit() {
     inFlight.push_back(std::move(batch));
     publishOldestInFlight();
     inFlightKeptBytes += inFlight.back()->keptBytes;
-    if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (activeRecorder == this) {
+        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+        pendingUrgentSince.store(NoPendingLabel, std::memory_order_release);
+    }
 }
 
 std::uint64_t Recorder::SubmitAndEpoch() {
@@ -6359,7 +6408,10 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);
     if (batch->writeBackCompletionCount != 0) SubtractCount(writeBackCompletions, batch->writeBackCompletionCount);
     if (batch->validationCount != 0) SubtractCount(validationCompletions, batch->validationCount);
-    if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (activeRecorder == this) {
+        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+        pendingUrgentSince.store(NoPendingLabel, std::memory_order_release);
+    }
     release(*batch);
     try {
         publishPendingWrites();

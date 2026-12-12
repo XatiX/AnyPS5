@@ -2796,34 +2796,45 @@ void LogRegistrationPrepareDeferred() {
     APS5_LOG_OUT("%s", "process private memory and mapped shader cache files reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
 }
 
+std::atomic<std::uint32_t> pendingBackgroundPreparations{0};
+
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
     const auto* preparedKey = snapshot->prepared.get();
-    SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
-        PerformanceContext timingContext(FrameTiming::Preparation());
-        std::vector<PreparedShaders::Entry> entries;
-        std::exception_ptr failure;
-        bool deferred = false;
-        try {
-            if (RegistrationPrepareWithinMemoryBudget()) entries = PrepareRegistered(*plan);
-            else deferred = true;
-        } catch (const std::exception& error) {
-            APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
-            failure = std::current_exception();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        auto& prepared = *snapshot->prepared;
-        {
-            std::lock_guard lock(prepared.mutex);
-            prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
-            if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
-            prepared.deferred = prepared.deferred || deferred;
-            prepared.failure = failure;
-            prepared.pending = false;
-        }
-        if (deferred) LogRegistrationPrepareDeferred();
-        prepared.settled.notify_all();
-    }, preparedKey);
+    pendingBackgroundPreparations.fetch_add(1u, std::memory_order_acq_rel);
+    try {
+        SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
+            struct ClearPendingGuard {
+                ~ClearPendingGuard() { pendingBackgroundPreparations.fetch_sub(1u, std::memory_order_release); }
+            } clearPending;
+            PerformanceContext timingContext(FrameTiming::Preparation());
+            std::vector<PreparedShaders::Entry> entries;
+            std::exception_ptr failure;
+            bool deferred = false;
+            try {
+                if (RegistrationPrepareWithinMemoryBudget()) entries = PrepareRegistered(*plan);
+                else deferred = true;
+            } catch (const std::exception& error) {
+                APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
+                failure = std::current_exception();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            auto& prepared = *snapshot->prepared;
+            {
+                std::lock_guard lock(prepared.mutex);
+                prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+                if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
+                prepared.deferred = prepared.deferred || deferred;
+                prepared.failure = failure;
+                prepared.pending = false;
+            }
+            if (deferred) LogRegistrationPrepareDeferred();
+            prepared.settled.notify_all();
+        }, preparedKey);
+    } catch (...) {
+        pendingBackgroundPreparations.fetch_sub(1u, std::memory_order_release);
+        throw;
+    }
 }
 
 }
@@ -3372,6 +3383,15 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
 }
 
 void Driver::SettleShaderPreparations(std::span<const Shader* const> stages) {
+    if (pendingBackgroundPreparations.load(std::memory_order_acquire) == 0u) return;
+    bool anyStage = false;
+    for (const auto* shader : stages) {
+        if (shader != nullptr) {
+            anyStage = true;
+            break;
+        }
+    }
+    if (!anyStage) return;
     std::vector<std::shared_ptr<const ShaderSnapshot>> snapshots;
     {
         std::lock_guard lock(mutex);

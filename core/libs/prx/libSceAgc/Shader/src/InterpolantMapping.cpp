@@ -71,8 +71,12 @@ int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader*
     if (regs == nullptr) {
         throw std::runtime_error(std::string(fn) + ": regs is null");
     }
-    if (ps == nullptr && !fillIdentityTail) {
-        throw std::runtime_error(std::string(fn) + ": ps is null");
+    if (ps == nullptr) {
+        if (!fillIdentityTail) {
+            throw std::runtime_error(std::string(fn) + ": ps is null");
+        }
+        FillIdentityInterpolants(regs, 0);
+        return 0;
     }
     if (ps != nullptr && ps->num_input_semantics > 32) {
         throw std::runtime_error(std::string(fn) + ": input semantic count exceeds 32");

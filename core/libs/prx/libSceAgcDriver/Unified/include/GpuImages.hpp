@@ -375,6 +375,8 @@ private:
     struct Rings;
     bool publish(Graphics::Recorder& recorder, bool& published);
     std::array<std::uint32_t, 3> assignRing(Graphics::Recorder& recorder, std::uint64_t batch, std::uint64_t frame);
+    [[nodiscard]] bool ringHasMisses() const;
+    [[nodiscard]] bool ringNeedsSwap(std::uint64_t frame) const;
     void recordTableBarrier(void* commands, bool before) const;
     void writeBucket(std::uint32_t bucket);
     void writeHeader(std::uint32_t first, std::span<const std::uint32_t> fields);
@@ -414,6 +416,7 @@ private:
     std::uint64_t usedCopyFrame = 0;
     std::uint64_t ringBatch = 0;
     std::uint64_t ringFrame = ~std::uint64_t{0};
+    std::uint64_t ringStampFrame = ~std::uint64_t{0};
     std::uint64_t keptBatch = 0;
     std::uint64_t discardBatch = 0;
     bool republish = true;

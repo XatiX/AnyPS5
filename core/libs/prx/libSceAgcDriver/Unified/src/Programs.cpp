@@ -559,7 +559,7 @@ struct CaptureMemoTable {
     static constexpr std::size_t Ways = 4;
     static constexpr std::size_t Stripes = 64;
     static constexpr std::size_t MaskSlots = 8192;
-    static constexpr std::size_t MaxTotalWatchedBytes = std::size_t{128} << 20u;
+    static constexpr std::size_t MaxTotalWatchedBytes = std::size_t{48} << 20u;
     struct ArtifactMask {
         const void* artifact = nullptr;
         std::uint64_t mask = 0;

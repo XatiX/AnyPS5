@@ -77,7 +77,7 @@ std::uint64_t mirrorQuietFrames() {
 std::uint64_t mirrorIdleFrames() {
     static const std::uint64_t frames = [] {
         const char* value = std::getenv("APS5_RECODE_MIRROR_IDLE_FRAMES");
-        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{300};
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : std::uint64_t{180};
     }();
     return frames;
 }

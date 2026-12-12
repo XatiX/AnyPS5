@@ -111,7 +111,7 @@ std::size_t sweep(std::uint64_t frame, std::uint64_t frames) {
 
 bool overCap() {
     auto& all = table();
-    const std::size_t byteCap = CpuCacheProfile::CacheLocalityEnabled() ? CpuCacheProfile::Current().planCacheBudgetBytes : ByteCap;
+    const std::size_t byteCap = CpuCacheProfile::CacheLocalityEnabled() ? std::max<std::size_t>(CpuCacheProfile::Current().planCacheBudgetBytes, std::size_t{32} << 20u) : ByteCap;
     return all.plans.load(std::memory_order_relaxed) >= PlanCap || all.bytes.load(std::memory_order_relaxed) >= byteCap;
 }
 

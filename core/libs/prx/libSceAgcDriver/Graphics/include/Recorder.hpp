@@ -666,7 +666,7 @@ public:
     // completion store would land on memory the game may have reused by then (a stale label value
     // over a fresh command buffer). Debug aid: APS5_LABEL_STORE_ALWAYS=1 stores unconditionally.
     void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
-    bool AfterRecordedWork(std::function<void()> action);
+    bool AfterRecordedWork(std::function<void()> action, bool urgent = false);
     // A CPU store of GPU results into guest memory (GuestBufferMemory::WriteBack): recorded so a
     // completion label store can tell whether its bytes were overwritten. Under GuestMemory::
     // GpuMutex (every write-back runs inside finish() or a synchronous draw's wait): the first
@@ -684,6 +684,7 @@ public:
     // when the open batch received its first label (nullopt: none pending), so the label's
     // submission can be bounded (APS5_LABEL_FLUSH_US) without taking the mutex to look;
     static std::optional<std::chrono::steady_clock::time_point> PendingLabelSince();
+    static std::optional<std::chrono::steady_clock::time_point> PendingUrgentSince();
     // bumped by every note of a pending write into the open batch, so a poller learns that the
     // producer may have recorded the label it waits for;
     static std::uint64_t WriteGeneration();
@@ -990,6 +991,7 @@ private:
         // See Commands(): the accesses the last recorded command's trailing barrier covers.
         VkAccessFlags coveredAccess = 0;
         std::uint32_t deferredDispatchQueue = 0;
+        bool deferredGraphicsBarrier = false;
         std::vector<const void*> deferredRun;
         std::vector<RunAccess> runAccess;
         std::vector<std::function<void(Recorder&)>> afterRun;
@@ -1139,6 +1141,7 @@ private:
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();
+    void flushDeferredDispatchComputeOnly();
     bool runConflict(std::span<const RunAccess> accesses) const;
     bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
     void dropStaleHoldKept();

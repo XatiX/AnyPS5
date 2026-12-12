@@ -15,6 +15,7 @@ void BeginBatch();
 void EndBatch();
 void Flush();
 void Drain();
+VkResult ResetCompletedDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags, PFN_vkResetDescriptorPool fallback = nullptr);
 [[nodiscard]] std::string Line();
 
 }

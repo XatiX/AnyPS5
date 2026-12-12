@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -429,7 +430,7 @@ bool revivesFromWords() {
 std::size_t parkedRecordLimit() {
     static const std::size_t limit = [] {
         const char* text = std::getenv("APS5_RECODE_PARKED_RECORDS");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{512};
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{256};
     }();
     return limit;
 }
@@ -437,7 +438,7 @@ std::size_t parkedRecordLimit() {
 std::uint64_t parkedByteLimit() {
     static const std::uint64_t limit = [] {
         const char* text = std::getenv("APS5_RECODE_PARKED_MIB");
-        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 1024ull) << 20u;
+        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 384ull) << 20u;
     }();
     return limit;
 }
@@ -1118,8 +1119,13 @@ bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t
 }
 
 void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* why) {
+    std::uint64_t clearAddress = 0;
+    std::uint64_t clearBytes = 0;
+    {
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->retired) return;
+    clearAddress = surface->key.address;
+    clearBytes = surface->key.bytes;
     watchLife("retired", *surface, why);
     surface->retired = true;
     surface->gpuNewer = false;
@@ -1178,6 +1184,8 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
         newerCount.store(newer.size(), std::memory_order_release);
     }
     counts.retired++;
+    }
+    if (clearBytes != 0u && clearBytes <= (256ull << 10u)) MemoryCore::Get().ClearWhole(clearAddress, clearBytes);
 }
 
 std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surface) {

@@ -131,6 +131,7 @@ public:
     [[nodiscard]] bool CleanIn(std::uint64_t address, std::uint64_t size) const;
     void NoteGpuWritten(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::uint64_t GpuWrittenEpoch() const { return gpuWrittenEpoch.load(std::memory_order_acquire); }
     std::vector<ProtectionChange> Reclaim(std::uint64_t address, std::uint64_t size, bool forWrite);
     [[nodiscard]] PageState StateOf(std::uint64_t address) const;
     [[nodiscard]] bool Covers(std::uint64_t address, std::uint64_t size) const;
@@ -155,6 +156,7 @@ public:
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
     void EndWriteFault(std::uint64_t address);
+    [[nodiscard]] bool WaitOpening(std::uint64_t address) const;
     using Hasher = bool (*)(std::uint64_t page, std::uint64_t& hash);
     void SetHasher(Hasher next) { hasher = next; }
     void SetWindowed(bool next) { windowed = next; }
@@ -162,9 +164,10 @@ public:
     void StoreHash(std::uint64_t page, std::uint64_t hash);
     void EndGrow(std::span<const DirtyRange> runs);
     void OpenWhole(std::uint64_t address, std::uint64_t size);
+    void ClearWhole(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::vector<UnprovenPage> TakeRearmedUnproven();
     static constexpr std::size_t GrowChunkPages = 16;
-    static constexpr std::size_t WholeLimitPages = 256;
+    static constexpr std::size_t WholeLimitPages = 64;
     static constexpr std::size_t StreamPages = StreamRegionBytes / PageBytes;
     static constexpr std::uint32_t StreamWrites = 6;
     static constexpr std::uint32_t StreamIdleFrames = 32;
@@ -279,6 +282,7 @@ private:
     mutable std::vector<std::uint64_t> watchedRegions;
     std::atomic<std::uint64_t> gpuOwnedCount{0};
     std::atomic<bool> anyGpuWritten{false};
+    std::atomic<std::uint64_t> gpuWrittenEpoch{1};
     Hasher hasher = nullptr;
     std::atomic<std::uint64_t> grownFaults{0};
     std::atomic<std::uint64_t> grownPages{0};
