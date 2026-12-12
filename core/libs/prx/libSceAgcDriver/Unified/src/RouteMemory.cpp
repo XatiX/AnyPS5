@@ -366,6 +366,7 @@ void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uin
         }
         ownedServesGen = current;
     } else {
+        served.clear();
         ownedOverflowGen = current;
         ownedServesGen = current;
     }
@@ -468,10 +469,10 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
                 }
             }
             if (covers) {
-                bool current = kept.frame == frame;
                 static const bool requeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY") != nullptr;
                 static const bool countsRequeries = std::getenv("APS5_RECODE_OWNED_SERVE_REQUERY_COUNT") != nullptr;
                 const bool genValid = kept.generation >= ownedOverflowGen;
+                bool current = kept.frame == frame && genValid;
                 if (!current && keepsAcrossFrames && genValid && countsRequeries && GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) != kept.committed) totals.ownedRequeryMisses.fetch_add(1, std::memory_order_relaxed);
                 if (!current && keepsAcrossFrames && genValid && (!requeries || GuestMemory::CommittedRanges(found->first, static_cast<std::size_t>(kept.to - found->first)) == kept.committed)) {
                     kept.frame = frame;

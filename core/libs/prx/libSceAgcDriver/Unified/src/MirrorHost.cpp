@@ -287,7 +287,11 @@ void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& conte
         first = last;
     }
     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    if (!copiedPages.empty()) {
+    static const bool landStagedAfterBatch = [] {
+        const char* value = std::getenv("APS5_RECODE_LAND_STAGED_AFTER_BATCH");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    if (landStagedAfterBatch && !copiedPages.empty()) {
         Record::LandAfterBatch(recorder, [pages = std::move(copiedPages), serial] { MemoryCore::Get().LandStagedPages(pages, serial); });
     }
     static auto lastReport = std::chrono::steady_clock::now();

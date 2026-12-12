@@ -103,7 +103,9 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TABLE_READ_LISTS` | `off` | `1` | Experimental opt-in for Table-Aware `ReadLists` (`Role::TableSource`) on quiet CPU tables (`APS5_RECODE_NO_TABLE_READ_LISTS` overrides off). |
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
 | `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `off` | `1` | Experimental opt-in for overlapping buffer accesses of compute dispatches within the same guest PM4 barrier epoch. |
-| `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges` for partial surviving intervals (`0` restores immediate write-backs). |
+| `APS5_RECODE_PENDING_GHOSTS` | `off` | `1` | Experimental opt-in for live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges`. |
+| `APS5_RECODE_INTERPROC_WRITE_ONLY` | `off` | `1` | Experimental opt-in for interprocedural helper analysis in `SpirvKnownBufferWriteOnlyMask`. |
+| `APS5_RECODE_LAND_STAGED_AFTER_BATCH` | `off` | `1` | Experimental opt-in for eager `LandStagedPages` callbacks on the batch-reap thread. |
 | `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `off` | `1` | Experimental opt-in for optimal `DepthRecord` image layouts under dynamic rendering (`GENERAL` by default). |
 
 ---

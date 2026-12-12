@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -421,7 +422,11 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
             if (!changed) break;
         }
     };
-    for (int round = 0; round < 8; ++round) {
+    static const bool interprocWriteOnly = [] {
+        const char* value = std::getenv("APS5_RECODE_INTERPROC_WRITE_ONLY");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    for (int round = 0; interprocWriteOnly && round < 8; ++round) {
         bool helperChanged = false;
         for (const auto& fn : functions) {
             if (entryFuncs.contains(fn.id)) continue;
@@ -535,7 +540,7 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
     };
     for (const auto& fn : functions) {
         if (!entryFuncs.contains(fn.id)) continue;
-        propagateMask(fn.insts, originMask, internalIds, true, true);
+        propagateMask(fn.insts, originMask, internalIds, true, interprocWriteOnly);
         for (const auto inst : fn.insts) {
             if (inst.empty()) continue;
             const auto opcode = inst[0] & 0xffffu;
@@ -582,7 +587,9 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                     for (std::size_t k = 5u; k < inst.size(); ++k) noteRead(inst[k]);
                     break;
                 case spv::OpFunctionCall:
-                    if (inst.size() >= 4u) {
+                    if (!interprocWriteOnly) {
+                        for (std::size_t k = 4u; k < inst.size(); ++k) noteRead(inst[k]);
+                    } else if (inst.size() >= 4u) {
                         const auto hit = helpers.find(inst[3]);
                         if (hit == helpers.end() || hit->second.unattributedRead) {
                             unattributedRead = true;

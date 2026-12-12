@@ -70,15 +70,10 @@ bool collectUnchangedFaultDwords(const std::byte* view, const std::byte* latest,
     outMask.fill(0u);
     bool anyUnchanged = false;
     for (const auto rawOffset : offsets) {
-        const auto dwordOffset = static_cast<std::uint32_t>(rawOffset & ~std::uint16_t{3});
-        if (std::memcmp(view + dwordOffset, latest + dwordOffset, 4u) != 0) continue;
+        const auto lineOffset = static_cast<std::uint32_t>(rawOffset & ~std::uint16_t{63});
+        if (std::memcmp(view + lineOffset, latest + lineOffset, 64u) != 0) continue;
         anyUnchanged = true;
-        const auto block32Offset = static_cast<std::uint32_t>(rawOffset & ~std::uint16_t{31});
-        if (std::memcmp(view + block32Offset, latest + block32Offset, 32u) == 0) {
-            setDwordRange(outMask, block32Offset >> 2u, (block32Offset >> 2u) + 7u);
-        } else {
-            setDwordBit(outMask, dwordOffset >> 2u);
-        }
+        setDwordRange(outMask, lineOffset >> 2u, (lineOffset >> 2u) + 15u);
     }
     return anyUnchanged;
 }

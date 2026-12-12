@@ -3680,8 +3680,6 @@ public:
         ownedKnownCache.fill({});
         mirrorSpanCache.fill({});
         cleanConsumeCache.fill({});
-        cleanConsumePageCache.fill({});
-        decodeReadPageCache.fill({});
         staticSetCache.fill({});
         tableImages.clear();
         lineageLastId.clear();
@@ -9841,8 +9839,15 @@ private:
         }
         triggerShadows(readerRanges, 0u);
         if (!pendingGhosts.empty()) {
-            if (!readerRanges.empty()) flushPendingGhostsIn(context, *context.recorder, readerRanges);
-            if (!work.decodeReads.empty() && !pendingGhosts.empty()) flushPendingGhostsIn(context, *context.recorder, work.decodeReads);
+            const bool anyBdaStore = std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) {
+                return stage.program.result != nullptr && shaderStoresThroughAddresses(stage.program.result.get());
+            });
+            if (anyBdaStore) {
+                static_cast<void>(flushAllPendingGhosts(context, *context.recorder));
+            } else {
+                if (!readerRanges.empty()) flushPendingGhostsIn(context, *context.recorder, readerRanges);
+                if (!work.decodeReads.empty() && !pendingGhosts.empty()) flushPendingGhostsIn(context, *context.recorder, work.decodeReads);
+            }
         }
         if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
         for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
@@ -10020,11 +10025,10 @@ private:
         writtenRecords.clear();
         stageStorageImages.clear();
         if (planned.active && planned.verify && planned.tapping && planned.plan != nullptr && planned.plan->taped && RecordPlans::RecordsCurrent(planned.plan->records)) predictDraw(context, draw, parameters, *planned.plan);
-        const bool hasDirectDeferred = std::ranges::any_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return !stage.deferredImages.empty(); });
-        const bool plainImages = !hasDirectDeferred && std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return !tableImagesDeferred(stage); });
+        const bool plainImages = std::ranges::all_of(draw.stages, [](const Resolve::ResolvedStage& stage) { return stage.deferredImages.empty() && !tableImagesDeferred(stage); });
         if (planned.tape) {
             if (tapeReadsPending(draw, &parameters)) flushRunNotes(RecordPlans::Flush::Reader);
-            else if (hasDirectDeferred) flushRunNotes(RecordPlans::Flush::Images);
+            else if (!plainImages) flushRunNotes(RecordPlans::Flush::Images);
         }
         guardStream(draw, false);
         consumeForUses(draw);
@@ -13282,21 +13286,6 @@ private:
                 if (range.second == 0u) continue;
                 const auto& entry = cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)];
                 if (((entry.epoch != 0u && entry.epoch == epoch) || (submission != 0u && entry.submission == submission)) && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second, 32768u)) continue;
-                if (submission != 0u) {
-                    const auto firstPage = range.first >> 12u;
-                    const auto endPage = (range.first + range.second + 4095u) >> 12u;
-                    if (endPage > firstPage && endPage - firstPage <= 16u && pages.NoFaultsIn(range.first, range.second, 32768u)) {
-                        bool allCached = true;
-                        for (auto p = firstPage; p < endPage; ++p) {
-                            const auto& pEntry = cleanConsumePageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 52u) & (cleanConsumePageCache.size() - 1u)];
-                            if (pEntry.page != p || pEntry.submission != submission) {
-                                allCached = false;
-                                break;
-                            }
-                        }
-                        if (allCached) continue;
-                    }
-                }
                 ranges[kept++] = range;
             }
             ranges.resize(kept);
@@ -13308,15 +13297,6 @@ private:
                 if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), 32768u)) {
                     if (canCache && MemoryCore::Get().ConsumeEpoch() == epoch) {
                         cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch, submission};
-                        if (submission != 0u) {
-                            const auto firstPage = range.first >> 12u;
-                            const auto endPage = (range.first + range.second + 4095u) >> 12u;
-                            if (endPage > firstPage && endPage - firstPage <= 16u) {
-                                for (auto p = firstPage; p < endPage; ++p) {
-                                    cleanConsumePageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 52u) & (cleanConsumePageCache.size() - 1u)] = {p, submission};
-                                }
-                            }
-                        }
                     }
                     continue;
                 }
@@ -13331,15 +13311,6 @@ private:
             for (const auto& range : ranges) {
                 if (range.second == 0u || !pages.NoFaultsIn(range.first, range.second, 32768u)) continue;
                 cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, storedEpoch, submission};
-                if (submission != 0u) {
-                    const auto firstPage = range.first >> 12u;
-                    const auto endPage = (range.first + range.second + 4095u) >> 12u;
-                    if (endPage > firstPage && endPage - firstPage <= 16u) {
-                        for (auto p = firstPage; p < endPage; ++p) {
-                            cleanConsumePageCache[static_cast<std::size_t>((p * 11400714819323198485ull) >> 52u) & (cleanConsumePageCache.size() - 1u)] = {p, submission};
-                        }
-                    }
-                }
             }
         }
     }
@@ -13348,10 +13319,6 @@ private:
         std::uint64_t address = 0;
         std::uint64_t size = 0;
         std::uint64_t epoch = 0;
-        std::uint64_t submission = 0;
-    };
-    struct CleanConsumePageEntry {
-        std::uint64_t page = 0;
         std::uint64_t submission = 0;
     };
     struct StoresThroughAddrEntry {
@@ -13366,11 +13333,6 @@ private:
         entry = {result, stores};
         return stores;
     }
-    struct DecodeReadPageEntry {
-        std::uint64_t page = 0;
-        std::uint64_t writeEpoch = 0;
-        std::uint64_t removals = 0;
-    };
     void processDecodeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::uint64_t submission, bool splitTimers) {
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
@@ -13395,9 +13357,6 @@ private:
     }
     std::array<StoresThroughAddrEntry, 256> storesThroughAddrCache{};
     std::array<CleanConsumeEntry, 8192> cleanConsumeCache{};
-    std::array<CleanConsumePageEntry, 4096> cleanConsumePageCache{};
-    std::array<DecodeReadPageEntry, 2048> decodeReadPageCache{};
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> decodeReadUncachedScratch;
     std::unordered_map<std::uint64_t, LineageMap> lineageMaps;
     std::vector<VkBufferCopy> deltaRunsScratch;
     std::vector<std::uint32_t> deltaWordsScratch;
@@ -13620,7 +13579,7 @@ private:
     static bool pendingGhostsEnabled() {
         static const bool enabled = [] {
             const char* value = std::getenv("APS5_RECODE_PENDING_GHOSTS");
-            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
         }();
         return enabled;
     }
