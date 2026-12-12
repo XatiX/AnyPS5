@@ -189,30 +189,39 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
     return reportOnly;
 }
 
-std::uint64_t knownBufferWriteOnlyMaskCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
-    if (knownBufferCount == 0u) return 0ull;
+SpirvKnownBufferAnalysis analyzeKnownBuffersCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
     static std::mutex mutex;
-    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>, std::uint64_t> known;
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>, SpirvKnownBufferAnalysis> known;
     const auto hash = spirv.ContentHash();
     const std::tuple key{hash.low, hash.high, knownBufferDword, knownBufferCount};
     {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    const auto mask = SpirvKnownBufferWriteOnlyMask(spirv.Words(), knownBufferDword, knownBufferCount);
+    const auto analysis = SpirvAnalyzeKnownBuffers(spirv.Words(), knownBufferDword, knownBufferCount);
     std::lock_guard lock(mutex);
-    known.emplace(key, mask);
-    return mask;
+    known.emplace(key, analysis);
+    return analysis;
 }
 
+}
+
+SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+    return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount);
 }
 
 std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
-    return knownBufferWriteOnlyMaskCached(spirv, knownBufferDword, knownBufferCount);
+    if (knownBufferCount == 0u) return 0ull;
+    return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount).writeOnlyMask;
 }
 
 std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
-    if (knownBufferCount == 0u || words.size() < 5u || words[0] != spv::MagicNumber) return 0ull;
+    if (knownBufferCount == 0u) return 0ull;
+    return SpirvAnalyzeKnownBuffers(words, knownBufferDword, knownBufferCount).writeOnlyMask;
+}
+
+SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return {0ull, true, true};
     const auto count = std::min<std::uint32_t>(knownBufferCount, 64u);
     std::unordered_map<std::uint32_t, std::uint32_t> sets;
     std::unordered_map<std::uint32_t, std::uint32_t> bindings;
@@ -233,7 +242,9 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
         else if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && inst.size() > 2u && inst[2] == spv::StorageClassPhysicalStorageBuffer) physPtrTypes.insert(inst[1]);
         if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpIAdd || opcode == spv::OpISub) && inst.size() > 3u) defs[inst[2]] = inst;
     });
-    if (!readable || physPtrTypes.empty()) return 0ull;
+    if (!readable) return {0ull, true, true};
+    if (physPtrTypes.empty()) return {0ull, false, false};
+    if (count == 0u) return {0ull, false, SpirvStoresThroughAddresses(words)};
     std::unordered_set<std::uint32_t> shaderDataVars;
     std::unordered_set<std::uint32_t> faultVars;
     std::unordered_set<std::uint32_t> headerVars;
@@ -331,12 +342,13 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
         }
         fn.insts.push_back(inst);
     });
-    if (entryFuncs.empty()) return 0ull;
+    if (entryFuncs.empty()) return {0ull, false, false};
     struct HelperSummary {
         std::uint64_t readParamMask = 0ull;
         std::uint64_t storeParamMask = 0ull;
         std::uint64_t returnParamMask = 0ull;
         bool unattributedRead = false;
+        bool unattributedStore = false;
     };
     std::unordered_map<std::uint32_t, HelperSummary> helpers;
     const auto propagateMask = [&](const std::vector<std::span<const std::uint32_t>>& insts, std::unordered_map<std::uint32_t, std::uint64_t>& maskMap, std::unordered_set<std::uint32_t>& intern, bool useKnownLoads, bool useHelpers) {
@@ -377,6 +389,23 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                         if (inst.size() >= 6u) {
                             nextMask = maskOf(inst[4]) | maskOf(inst[5]);
                             nextInternal = nextMask == 0ull && (intern.contains(inst[4]) || intern.contains(inst[5]));
+                        }
+                        break;
+                    case spv::OpCompositeConstruct:
+                        for (std::size_t k = 3u; k < inst.size(); ++k) {
+                            nextMask |= maskOf(inst[k]);
+                            if (intern.contains(inst[k])) nextInternal = true;
+                        }
+                        if (nextMask != 0ull) nextInternal = false;
+                        break;
+                    case spv::OpCompositeExtract:
+                        nextMask = maskOf(inst[3]);
+                        nextInternal = nextMask == 0ull && intern.contains(inst[3]);
+                        break;
+                    case spv::OpVectorShuffle:
+                        if (inst.size() >= 5u) {
+                            nextMask = maskOf(inst[3]) | maskOf(inst[4]);
+                            nextInternal = nextMask == 0ull && (intern.contains(inst[3]) || intern.contains(inst[4]));
                         }
                         break;
                     case spv::OpPhi:
@@ -424,7 +453,7 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
     };
     static const bool interprocWriteOnly = [] {
         const char* value = std::getenv("APS5_RECODE_INTERPROC_WRITE_ONLY");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     for (int round = 0; interprocWriteOnly && round < 8; ++round) {
         bool helperChanged = false;
@@ -444,7 +473,10 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
             };
             const auto noteHelperStore = [&](std::uint32_t ptr) {
                 if (ptr == 0u || !physPtrs.contains(ptr) || localIntern.contains(ptr)) return;
-                if (const auto it = pMask.find(ptr); it != pMask.end()) sum.storeParamMask |= it->second;
+                const auto it = pMask.find(ptr);
+                const auto mask = it != pMask.end() ? it->second : 0ull;
+                if (mask == 0ull) sum.unattributedStore = true;
+                else sum.storeParamMask |= mask;
             };
             for (const auto inst : fn.insts) {
                 if (inst.empty()) continue;
@@ -496,9 +528,14 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                     case spv::OpFunctionCall:
                         if (inst.size() >= 4u) {
                             const auto hit = helpers.find(inst[3]);
-                            if (hit == helpers.end() || hit->second.unattributedRead) {
-                                if (round > 0) sum.unattributedRead = true;
+                            if (hit == helpers.end()) {
+                                if (round > 0) {
+                                    sum.unattributedRead = true;
+                                    sum.unattributedStore = true;
+                                }
                             } else {
+                                if (hit->second.unattributedRead) sum.unattributedRead = true;
+                                if (hit->second.unattributedStore) sum.unattributedStore = true;
                                 for (std::size_t k = 4u; k < inst.size() && k - 4u < 64u; ++k) {
                                     const auto bit = std::uint64_t{1} << (k - 4u);
                                     const auto it = pMask.find(inst[k]);
@@ -507,7 +544,10 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                                         if (argM == 0ull && !localIntern.contains(inst[k])) sum.unattributedRead = true;
                                         else sum.readParamMask |= argM;
                                     }
-                                    if ((hit->second.storeParamMask & bit) != 0ull) sum.storeParamMask |= argM;
+                                    if ((hit->second.storeParamMask & bit) != 0ull) {
+                                        if (argM == 0ull && !localIntern.contains(inst[k])) sum.unattributedStore = true;
+                                        else sum.storeParamMask |= argM;
+                                    }
                                 }
                             }
                         }
@@ -517,7 +557,7 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                 }
             }
             const auto prevIt = helpers.find(fn.id);
-            if (prevIt == helpers.end() || prevIt->second.readParamMask != sum.readParamMask || prevIt->second.storeParamMask != sum.storeParamMask || prevIt->second.returnParamMask != sum.returnParamMask || prevIt->second.unattributedRead != sum.unattributedRead) {
+            if (prevIt == helpers.end() || prevIt->second.readParamMask != sum.readParamMask || prevIt->second.storeParamMask != sum.storeParamMask || prevIt->second.returnParamMask != sum.returnParamMask || prevIt->second.unattributedRead != sum.unattributedRead || prevIt->second.unattributedStore != sum.unattributedStore) {
                 helpers[fn.id] = sum;
                 helperChanged = true;
             }
@@ -527,24 +567,83 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
     std::uint64_t readMask = 0ull;
     std::uint64_t storedMask = 0ull;
     bool unattributedRead = false;
+    bool unattributedStore = false;
+    std::uint64_t activeFallbackMask = 0ull;
     const auto noteRead = [&](std::uint32_t ptr) {
         if (ptr == 0u || !physPtrs.contains(ptr) || internalIds.contains(ptr)) return;
         const auto it = originMask.find(ptr);
         const auto mask = it != originMask.end() ? it->second : 0ull;
-        if (mask == 0ull) unattributedRead = true;
-        else readMask |= mask;
+        if (mask != 0ull) readMask |= mask;
+        else if (activeFallbackMask != 0ull) readMask |= activeFallbackMask;
+        else unattributedRead = true;
     };
     const auto noteStore = [&](std::uint32_t ptr) {
         if (ptr == 0u || !physPtrs.contains(ptr) || internalIds.contains(ptr)) return;
-        if (const auto it = originMask.find(ptr); it != originMask.end()) storedMask |= it->second;
+        const auto it = originMask.find(ptr);
+        const auto mask = it != originMask.end() ? it->second : 0ull;
+        if (mask != 0ull) storedMask |= mask;
+        else if (activeFallbackMask != 0ull) storedMask |= activeFallbackMask;
+        else unattributedStore = true;
     };
     for (const auto& fn : functions) {
         if (!entryFuncs.contains(fn.id)) continue;
         propagateMask(fn.insts, originMask, internalIds, true, interprocWriteOnly);
+        std::unordered_map<std::uint32_t, std::uint64_t> anchorNeZero;
+        std::unordered_map<std::uint32_t, std::uint64_t> anchorEqZero;
+        for (const auto inst : fn.insts) {
+            if (inst.size() < 4u) continue;
+            const auto opcode = inst[0] & 0xffffu;
+            if ((opcode == spv::OpINotEqual || opcode == spv::OpIEqual) && inst.size() >= 5u) {
+                const auto m3 = originMask.contains(inst[3]) ? originMask[inst[3]] : 0ull;
+                const auto m4 = originMask.contains(inst[4]) ? originMask[inst[4]] : 0ull;
+                std::uint64_t anchorMask = 0ull;
+                if (m3 != 0ull && zeroIds.contains(inst[4])) anchorMask = m3;
+                else if (m4 != 0ull && zeroIds.contains(inst[3])) anchorMask = m4;
+                if (anchorMask != 0ull) {
+                    if (opcode == spv::OpINotEqual) anchorNeZero[inst[2]] = anchorMask;
+                    else anchorEqZero[inst[2]] = anchorMask;
+                }
+            } else if (opcode == spv::OpLogicalNot) {
+                if (const auto it = anchorNeZero.find(inst[3]); it != anchorNeZero.end()) anchorEqZero[inst[2]] = it->second;
+                else if (const auto it2 = anchorEqZero.find(inst[3]); it2 != anchorEqZero.end()) anchorNeZero[inst[2]] = it2->second;
+            }
+        }
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> fallbackStack;
+        std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint64_t>> pendingFallback;
+        std::uint32_t lastMerge = 0u;
+        const auto refreshFallback = [&] {
+            activeFallbackMask = 0ull;
+            for (const auto& [mergeId, mask] : fallbackStack) activeFallbackMask |= mask;
+        };
         for (const auto inst : fn.insts) {
             if (inst.empty()) continue;
             const auto opcode = inst[0] & 0xffffu;
             switch (static_cast<spv::Op>(opcode)) {
+                case spv::OpLabel:
+                    if (inst.size() > 1u) {
+                        const auto lbl = inst[1];
+                        std::erase_if(fallbackStack, [lbl](const auto& entry) { return entry.first == lbl; });
+                        if (const auto hit = pendingFallback.find(lbl); hit != pendingFallback.end()) {
+                            fallbackStack.push_back(hit->second);
+                            pendingFallback.erase(hit);
+                        }
+                        refreshFallback();
+                    }
+                    lastMerge = 0u;
+                    break;
+                case spv::OpSelectionMerge:
+                    if (inst.size() > 1u) lastMerge = inst[1];
+                    break;
+                case spv::OpBranchConditional:
+                    if (lastMerge != 0u && inst.size() >= 4u) {
+                        if (const auto it = anchorNeZero.find(inst[1]); it != anchorNeZero.end()) {
+                            if (inst[3] != lastMerge) pendingFallback[inst[3]] = {lastMerge, it->second};
+                        } else if (const auto it2 = anchorEqZero.find(inst[1]); it2 != anchorEqZero.end()) {
+                            if (inst[2] != lastMerge) pendingFallback[inst[2]] = {lastMerge, it2->second};
+                        }
+                    }
+                    lastMerge = 0u;
+                    break;
                 case spv::OpLoad:
                 case spv::OpAtomicLoad:
                     if (inst.size() > 3u) noteRead(inst[3]);
@@ -584,25 +683,56 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                     }
                     break;
                 case spv::OpExtInst:
-                    for (std::size_t k = 5u; k < inst.size(); ++k) noteRead(inst[k]);
+                    for (std::size_t k = 5u; k < inst.size(); ++k) {
+                        noteRead(inst[k]);
+                        noteStore(inst[k]);
+                    }
                     break;
                 case spv::OpFunctionCall:
                     if (!interprocWriteOnly) {
-                        for (std::size_t k = 4u; k < inst.size(); ++k) noteRead(inst[k]);
+                        for (std::size_t k = 4u; k < inst.size(); ++k) {
+                            noteRead(inst[k]);
+                            noteStore(inst[k]);
+                        }
                     } else if (inst.size() >= 4u) {
                         const auto hit = helpers.find(inst[3]);
-                        if (hit == helpers.end() || hit->second.unattributedRead) {
-                            unattributedRead = true;
+                        if (hit == helpers.end()) {
+                            if (activeFallbackMask != 0ull) {
+                                readMask |= activeFallbackMask;
+                                storedMask |= activeFallbackMask;
+                            } else {
+                                unattributedRead = true;
+                                unattributedStore = true;
+                            }
                         } else {
+                            if (hit->second.unattributedRead) {
+                                if (activeFallbackMask != 0ull) readMask |= activeFallbackMask;
+                                else unattributedRead = true;
+                            }
+                            if (hit->second.unattributedStore) {
+                                if (activeFallbackMask != 0ull) storedMask |= activeFallbackMask;
+                                else unattributedStore = true;
+                            }
                             for (std::size_t k = 4u; k < inst.size() && k - 4u < 64u; ++k) {
                                 const auto bit = std::uint64_t{1} << (k - 4u);
                                 const auto it = originMask.find(inst[k]);
                                 const auto argM = it != originMask.end() ? it->second : 0ull;
                                 if ((hit->second.readParamMask & bit) != 0ull) {
-                                    if (argM == 0ull && !internalIds.contains(inst[k])) unattributedRead = true;
-                                    else readMask |= argM;
+                                    if (argM == 0ull && !internalIds.contains(inst[k])) {
+                                        if (activeFallbackMask != 0ull) readMask |= activeFallbackMask;
+                                        else unattributedRead = true;
+                                    } else {
+                                        readMask |= argM;
+                                    }
                                 }
-                                if ((hit->second.storeParamMask & bit) != 0ull) storedMask |= argM;
+                                if ((hit->second.storeParamMask & bit) != 0ull) {
+                                    if (argM == 0ull && !internalIds.contains(inst[k])) {
+                                        if (activeFallbackMask != 0ull) storedMask |= activeFallbackMask;
+                                        else unattributedStore = true;
+                                    } else {
+                                        storedMask |= argM;
+                                    }
+                                }
                             }
                         }
                     }
@@ -611,9 +741,9 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
                     break;
             }
         }
+        activeFallbackMask = 0ull;
     }
-    if (unattributedRead) return 0ull;
-    return storedMask & ~readMask;
+    return {unattributedRead ? 0ull : (storedMask & ~readMask), unattributedRead, unattributedStore};
 }
 
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {

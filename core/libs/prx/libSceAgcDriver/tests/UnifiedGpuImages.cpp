@@ -1085,6 +1085,35 @@ void testPrepareOnceSetCurrentAndPrimer(const Fixture& served) {
     Expect(nsPerOp < 200.0, "prepare once: unchanged op took " + std::to_string(nsPerOp) + " ns");
 }
 
+void testLiveSpansNoBacking(const Fixture& fixture) {
+    const auto uses = GpuImages::UsesOf(InfoOf(fixture), fixture.capture->snapshot);
+    Expect(!uses.empty(), "noBacking: expected at least one use");
+    GpuImages::Directory directory(1024u, 1024u);
+    directory.Advance(1u, 1u);
+    const auto activeKey = KeyOf(fixture, 0u, uses[0]);
+    Abi::Key refusedKey = activeKey;
+    for (std::size_t i = 0; i < 8u; ++i) refusedKey[i] = 0u;
+    GpuImages::KeySet set;
+    set.id = 999u;
+    set.keys.push_back(GpuImages::Hashed(activeKey));
+    set.keys.push_back(GpuImages::Hashed(refusedKey));
+    const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string&) {
+        out.slot = 1u;
+        out.samplerSlot = requests.sampled ? 2u : 0u;
+        if ((requests.image.flags & Heap::RequestFlag::Inactive) == 0u) {
+            out.address = 0x100000u;
+            out.bytes = 0x4000u;
+        }
+        return true;
+    };
+    directory.BindInOrder(set, binder, 1u, 1u);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    bool unbounded = true;
+    directory.CopyLiveSpans(spans, unbounded);
+    Expect(!unbounded, "noBacking: refused/inactive BindInOrder key made live spans unbounded");
+    Expect(spans.size() == 1u && spans[0].first == 0x100000u && spans[0].second == 0x104000u, "noBacking: live spans did not match active key range");
+}
+
 }
 
 int main() {
@@ -1110,6 +1139,7 @@ int main() {
         testOrderedCheck(*served);
         testBindBenchmark(*served);
         testPrepareOnceSetCurrentAndPrimer(*served);
+        testLiveSpansNoBacking(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;

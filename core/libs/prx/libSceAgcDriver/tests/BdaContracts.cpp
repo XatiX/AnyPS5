@@ -405,4 +405,15 @@ void RunBdaContractTests() {
         const auto loops = CallSites(shader, "write_bda_bytes");
         AgcDriver::Graphics::Require(lookups == 2u && loops == 1u, "the dword-by-dword fallback of a " + std::to_string(dwords) + "-dword write has " + std::to_string(lookups) + " write lookups and " + std::to_string(loops) + " byte-loop calls, not one dword store looped over its dwords");
     }
+    {
+        using AgcDriver::Graphics::SpirvAnalyzeKnownBuffers;
+        const auto readAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaTestShader(0x1000, 32), 0u, 0u);
+        AgcDriver::Graphics::Require(!readAnalysis.unattributedStore && readAnalysis.writeOnlyMask == 0ull, "BDA read-only shader was flagged with an unattributed store");
+        const auto writeAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0u, 0u);
+        AgcDriver::Graphics::Require(writeAnalysis.unattributedStore, "unattributed BDA write shader was not flagged with unattributedStore");
+        const auto headerOnlyAnalysis = SpirvAnalyzeKnownBuffers(headerOnly, 0u, 1u);
+        AgcDriver::Graphics::Require(!headerOnlyAnalysis.unattributedStore && !headerOnlyAnalysis.unattributedRead, "header-only module flagged unattributed BDA access");
+        const auto truncatedAnalysis = SpirvAnalyzeKnownBuffers(truncated, 0u, 1u);
+        AgcDriver::Graphics::Require(truncatedAnalysis.unattributedStore && truncatedAnalysis.unattributedRead, "truncated module was not conservatively flagged");
+    }
 }

@@ -102,12 +102,13 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 | `APS5_RECODE_TRACK_BDA_WRITES` | `off` (elision `on`) | `1` | Restores per-write device-scope `note_bda_write` atomics in Mirror-mode BDA stores/atomics (disabled by default when Mirror mode is active). |
 | `APS5_RECODE_TABLE_READ_LISTS` | `off` | `1` | Experimental opt-in for Table-Aware `ReadLists` (`Role::TableSource`) on quiet CPU tables (`APS5_RECODE_NO_TABLE_READ_LISTS` overrides off). |
 | `APS5_RECODE_TABLE_MAP_DELTA` | `off` | `1` | Experimental opt-in for persistent per-lineage GPU `TableMaps` delta patching via ring `vkCmdCopyBuffer`. |
-| `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `off` | `1` | Experimental opt-in for overlapping buffer accesses of compute dispatches within the same guest PM4 barrier epoch. |
-| `APS5_RECODE_PENDING_GHOSTS` | `off` | `1` | Experimental opt-in for live deferred ghost write-back queue (`<= 48` / `<= 384 MiB`) using `SurfaceDetiler::WriteBackRanges`. |
-| `APS5_RECODE_INTERPROC_WRITE_ONLY` | `off` | `1` | Experimental opt-in for interprocedural helper analysis in `SpirvKnownBufferWriteOnlyMask`. |
+| `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` | `on` | `0` | Overlaps buffer accesses of consecutive compute dispatches on the same guest queue within the same guest PM4 barrier epoch (image, indirect, and cross-queue hazards remain checked). |
+| `APS5_RECODE_PENDING_GHOSTS` | `on` | `0` | Defers write-only/partial-overlap/cleared-shape surface write-backs into a bounded live ghost queue (`<= 48` / `<= 384 MiB`), dropping clobbered ghosts and materializing surviving intervals via `SurfaceDetiler::WriteBackRanges` only if needed. |
+| `APS5_RECODE_INTERPROC_WRITE_ONLY` | `on` | `0` | Interprocedural helper and known-anchor fallback analysis in `SpirvAnalyzeKnownBuffers` / `SpirvKnownBufferWriteOnlyMask` to detect write-only buffers and unattributed BDA stores. |
 | `APS5_RECODE_LAND_STAGED_AFTER_BATCH` | `off` | `1` | Experimental opt-in for eager `LandStagedPages` callbacks on the batch-reap thread. |
 | `APS5_RECODE_DEPTH_OPTIMAL_LAYOUT` | `on` | `0` | Transitions `DepthRecord` images between `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_READ_ONLY_OPTIMAL` / `TRANSFER_*_OPTIMAL` under dynamic rendering so hardware HTILE stays active. |
 | `APS5_RECODE_COLOR_OPTIMAL_LAYOUT` | `on` | `0` | Creates non-storage color surfaces without `VK_IMAGE_USAGE_STORAGE_BIT` and with narrow `VkImageFormatListCreateInfo`, using `COLOR_ATTACHMENT_OPTIMAL` / `SHADER_READ_ONLY_OPTIMAL` / `TRANSFER_*_OPTIMAL` (with lazy promotion to storage/mutable) so hardware DCC stays active. |
+| `APS5_RECODE_OPTIMAL_METADATA_CLEARS` | `on` | `0` | Applies DCC and CMASK fast clears to non-storage color targets via fullscreen-triangle graphics passes in `COLOR_ATTACHMENT_OPTIMAL` without promoting targets to storage/mutable. |
 
 ---
 

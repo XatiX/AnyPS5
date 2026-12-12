@@ -94,6 +94,13 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+struct SpirvKnownBufferAnalysis {
+    std::uint64_t writeOnlyMask = 0;
+    bool unattributedRead = false;
+    bool unattributedStore = false;
+};
+SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
+SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
 std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
 std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
 void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);

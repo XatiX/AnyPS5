@@ -818,7 +818,7 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
             retired.erase(previous);
         }
         indexSource(key, result.source, static_cast<bool>(result.current));
-        entries[key] = {std::move(result), requests, now, false, 0u, refused || requests.settled};
+        entries[key] = {std::move(result), requests, now, false, 0u, refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u};
         ++spanVersion;
         ++bound;
     }
@@ -1097,7 +1097,7 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
             retired.erase(previous);
         }
         indexSource(streamKey.key, result.source, static_cast<bool>(result.current));
-        entries[streamKey.key] = {std::move(result), requests, now, true, events};
+        entries[streamKey.key] = {std::move(result), requests, now, true, events, refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u};
         ++spanVersion;
         ++counts.keysInserted;
         ++changed;
@@ -1770,7 +1770,7 @@ void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t
         return;
     }
     if (cachedUnboundedKey.has_value()) {
-        if (const auto found = entries.find(*cachedUnboundedKey); found != entries.end() && (found->second.bound.address == 0u || found->second.bound.bytes == 0u)) {
+        if (const auto found = entries.find(*cachedUnboundedKey); found != entries.end() && !found->second.noBacking && (found->second.bound.address == 0u || found->second.bound.bytes == 0u)) {
             unbounded = true;
             return;
         }
@@ -1778,6 +1778,7 @@ void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t
     }
     out.reserve(entries.size());
     for (const auto& [key, entry] : entries) {
+        if (entry.noBacking) continue;
         if (entry.bound.address == 0u || entry.bound.bytes == 0u) {
             cachedUnboundedKey = key;
             unbounded = true;

@@ -269,6 +269,7 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
 }
 
 VulkanSurface::~VulkanSurface() {
+    metadataFramebuffers.clear();
     const auto destroyView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
     for (const auto& [key, view] : views) destroyView(context.device, view, nullptr);
     for (const auto& [key, view] : storageViews) destroyView(context.device, view, nullptr);
@@ -572,6 +573,17 @@ VkImageView VulkanSurface::AttachmentView(VkFormat viewFormat, std::uint32_t lev
     }
     attachmentViews.emplace(key, created);
     return created;
+}
+
+std::shared_ptr<void> VulkanSurface::MetadataFramebuffer(VkRenderPass renderPass, VkFormat viewFormat, std::uint32_t layer) {
+    std::lock_guard lock(mutex);
+    const auto found = metadataFramebuffers.find({renderPass, viewFormat, layer});
+    return found != metadataFramebuffers.end() ? found->second : nullptr;
+}
+
+void VulkanSurface::SetMetadataFramebuffer(VkRenderPass renderPass, VkFormat viewFormat, std::uint32_t layer, std::shared_ptr<void> framebuffer) {
+    std::lock_guard lock(mutex);
+    metadataFramebuffers[{renderPass, viewFormat, layer}] = std::move(framebuffer);
 }
 
 VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer, std::uint32_t guestFormat) {

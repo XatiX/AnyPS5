@@ -1,0 +1,81 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Keys { uint words[]; } keys;
+layout(set = 0, binding = 1, std430) buffer Result { uint mixed; uint firstFromEnd; uint lastDiffering; uint differing; uint byPhase[8]; uint byCode[256]; uint clearCodes; uint otherCodes; } result;
+
+layout(push_constant) uniform Push {
+    uint base;
+    uint count;
+    uint overExpanded;
+    uint diag;
+} push;
+
+shared uint wgFirstKey;
+shared uint wgMixed;
+shared uint wgClearCodes;
+shared uint wgOtherCodes;
+
+uint keyAt(uint index) {
+    uint byteAddress = push.base + index;
+    return (keys.words[byteAddress / 4u] >> ((byteAddress % 4u) * 8u)) & 0xffu;
+}
+
+int slotOf(uint code) {
+    if (code == 0x00u) return 0;
+    if (code == 0x40u) return 1;
+    if (code == 0x80u) return 2;
+    if (code == 0xc0u) return 3;
+    if (code == 0x20u) return 4;
+    return -1;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+    if (gl_LocalInvocationIndex == 0u) {
+        wgFirstKey = keyAt(0u);
+        wgMixed = 0u;
+        wgClearCodes = 0u;
+        wgOtherCodes = 0u;
+    }
+    barrier();
+    uint baseIdx = index * 4u;
+    if (baseIdx < push.count) {
+        if (push.diag == 0u && push.overExpanded == 0u && (push.base & 3u) == 0u && baseIdx + 4u <= push.count) {
+            uint word = keys.words[(push.base + baseIdx) >> 2u];
+            uint firstWord = wgFirstKey * 0x01010101u;
+            if (word != firstWord) atomicOr(wgMixed, 1u);
+        } else {
+            uint endIdx = min(baseIdx + 4u, push.count);
+            for (uint cur = baseIdx; cur < endIdx; ++cur) {
+                uint key = keyAt(cur);
+                if (push.diag != 0u) {
+                    atomicAdd(result.byCode[key], 1u);
+                }
+                if (key != wgFirstKey) {
+                    atomicOr(wgMixed, 1u);
+                    if (push.diag != 0u) {
+                        atomicMax(result.firstFromEnd, push.count - cur);
+                        atomicMax(result.lastDiffering, cur);
+                        atomicAdd(result.differing, 1u);
+                        atomicAdd(result.byPhase[cur % 8u], 1u);
+                    }
+                }
+                if (push.overExpanded != 0u) {
+                    int s = slotOf(key);
+                    if (s >= 0) atomicOr(wgClearCodes, 1u << uint(s));
+                    else if (key != 0xffu) atomicOr(wgOtherCodes, 1u);
+                }
+            }
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        if (wgMixed != 0u && result.mixed == 0u) atomicOr(result.mixed, 1u);
+        if (push.overExpanded != 0u) {
+            if (wgClearCodes != 0u && (result.clearCodes & wgClearCodes) != wgClearCodes) atomicOr(result.clearCodes, wgClearCodes);
+            if (wgOtherCodes != 0u && result.otherCodes == 0u) atomicOr(result.otherCodes, 1u);
+        }
+    }
+}

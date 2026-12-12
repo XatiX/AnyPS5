@@ -50,6 +50,8 @@ public:
     [[nodiscard]] bool Line() const { return resource.dimension == Graphics::TextureDimension::k1D || resource.dimension == Graphics::TextureDimension::k1DArray; }
     [[nodiscard]] VkImageView ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer = 0, std::uint32_t guestFormat = 0);
     [[nodiscard]] VkImageView AttachmentView(VkFormat viewFormat, std::uint32_t level, std::uint32_t layer, std::uint32_t layers, std::string& reason);
+    [[nodiscard]] std::shared_ptr<void> MetadataFramebuffer(VkRenderPass renderPass, VkFormat viewFormat, std::uint32_t layer);
+    void SetMetadataFramebuffer(VkRenderPass renderPass, VkFormat viewFormat, std::uint32_t layer, std::shared_ptr<void> framebuffer);
     [[nodiscard]] bool Attachable() const { return attachable; }
     [[nodiscard]] VkImage Image() const { return image; }
     [[nodiscard]] const Graphics::Context& DeviceContext() const noexcept { return context; }
@@ -114,6 +116,7 @@ private:
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> storageViews;
     std::map<std::tuple<std::uint32_t, std::uint32_t, bool, bool, std::uint32_t, std::uint32_t>, VkImageView> shapedStorageViews;
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> attachmentViews;
+    std::map<std::tuple<VkRenderPass, VkFormat, std::uint32_t>, std::shared_ptr<void>> metadataFramebuffers;
     bool attachable = false;
 };
 

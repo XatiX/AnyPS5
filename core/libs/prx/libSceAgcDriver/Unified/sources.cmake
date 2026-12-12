@@ -3,7 +3,20 @@ if(ANYPS5_GPU_BACKEND STREQUAL "unified")
     file(GLOB agcUnifiedSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Unified/src/*.cpp)
     list(APPEND agcDriverSources ${agcUnifiedSources})
     set(agcUnifiedShaderDir ${CMAKE_CURRENT_BINARY_DIR}/generated/prx/libSceAgcDriver/Unified/shaders)
-    set(agcUnifiedShaders "DccClear.comp|DccClear|DCC_CLEAR_SPV" "DccClearVolume.comp|DccClearVolume|DCC_CLEAR_VOLUME_SPV""HtileScan.comp|HtileScan|HTILE_SCAN_SPV" "HtileClear.vert|HtileClearVert|HTILE_CLEAR_VERT_SPV")
+    set(agcUnifiedShaders
+        "DccClear.comp|DccClear|DCC_CLEAR_SPV"
+        "DccClearVolume.comp|DccClearVolume|DCC_CLEAR_VOLUME_SPV"
+        "DccScan.comp|DccScan|DCC_SCAN_SPV"
+        "DccColorClear.vert|DccColorClearVert|DCC_COLOR_CLEAR_VERT_SPV"
+        "DccColorClearFloat.frag|DccColorClearFloatFrag|DCC_COLOR_CLEAR_FLOAT_FRAG_SPV"
+        "DccColorClearUint.frag|DccColorClearUintFrag|DCC_COLOR_CLEAR_UINT_FRAG_SPV"
+        "DccColorClearSint.frag|DccColorClearSintFrag|DCC_COLOR_CLEAR_SINT_FRAG_SPV"
+        "CmaskColorClear.vert|CmaskColorClearVert|CMASK_COLOR_CLEAR_VERT_SPV"
+        "CmaskColorClearFloat.frag|CmaskColorClearFloatFrag|CMASK_COLOR_CLEAR_FLOAT_FRAG_SPV"
+        "CmaskColorClearUint.frag|CmaskColorClearUintFrag|CMASK_COLOR_CLEAR_UINT_FRAG_SPV"
+        "CmaskColorClearSint.frag|CmaskColorClearSintFrag|CMASK_COLOR_CLEAR_SINT_FRAG_SPV"
+        "HtileScan.comp|HtileScan|HTILE_SCAN_SPV"
+        "HtileClear.vert|HtileClearVert|HTILE_CLEAR_VERT_SPV")
     foreach(agcUnifiedShader IN LISTS agcUnifiedShaders)
         string(REPLACE "|" ";" agcUnifiedShaderParts "${agcUnifiedShader}")
         list(GET agcUnifiedShaderParts 0 agcUnifiedShaderFile)

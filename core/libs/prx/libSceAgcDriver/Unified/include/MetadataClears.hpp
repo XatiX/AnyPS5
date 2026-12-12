@@ -28,6 +28,8 @@ struct MetadataCounts {
     std::uint64_t pendingCmask = 0;
     std::uint64_t dccApplied = 0;
     std::uint64_t cmaskApplied = 0;
+    std::uint64_t dccOptimalApplied = 0;
+    std::uint64_t cmaskOptimalApplied = 0;
     std::uint64_t dccMixed = 0;
     std::uint64_t expanded = 0;
     std::uint64_t refused = 0;
@@ -47,6 +49,7 @@ public:
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     [[nodiscard]] bool AnyPending() const noexcept { return pendingCount.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] bool Pending(std::uint64_t target, std::uint64_t bytes) const;
+    [[nodiscard]] bool CanApplyOptimal(std::uint64_t target, const VulkanSurface& surface) const;
     bool Apply(Graphics::Recorder& recorder, std::uint64_t target, VulkanSurface& surface, std::string& reason);
     [[nodiscard]] MetadataCounts TakeCounts();
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeExpanded();
@@ -77,8 +80,19 @@ private:
     bool detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
     void noteWriteLocked(std::uint64_t address, std::uint64_t size);
     bool applyDcc(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
+    bool applyDccOptimal(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     bool applyCmask(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
+    bool applyCmaskOptimal(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     void createPipeline();
+    void createOptimalShared();
+    struct OptimalPass {
+        VkRenderPass renderPass = VK_NULL_HANDLE;
+        VkPipeline dcc = VK_NULL_HANDLE;
+        VkPipeline cmask = VK_NULL_HANDLE;
+    };
+    OptimalPass& optimalPassFor(VkFormat attachFormat, std::uint32_t kindIndex);
+    VkPipeline createOptimalGraphicsPipeline(VkRenderPass renderPass, VkPipelineLayout layout, VkShaderModule vert, VkShaderModule frag);
+    VkDescriptorSet allocateOptimalSet(Graphics::Recorder& recorder, VkDescriptorSetLayout layout, std::string& reason);
     void expand(Graphics::Recorder& recorder, VkBuffer buffer, std::uint64_t address, std::uint64_t offset, std::uint64_t bytes);
 
     const Graphics::Context context;
@@ -109,6 +123,20 @@ private:
     std::uint64_t poolBatch = 0;
     struct PoolCache;
     std::shared_ptr<PoolCache> poolCache;
+    VkDescriptorSetLayout dccOptSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout cmaskOptSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout dccScanLayout = VK_NULL_HANDLE;
+    VkPipelineLayout dccOptClearLayout = VK_NULL_HANDLE;
+    VkPipelineLayout cmaskOptClearLayout = VK_NULL_HANDLE;
+    VkPipeline dccScanPipeline = VK_NULL_HANDLE;
+    VkShaderModule dccOptVert = VK_NULL_HANDLE;
+    std::array<VkShaderModule, 3> dccOptFrags{};
+    VkShaderModule cmaskOptVert = VK_NULL_HANDLE;
+    std::array<VkShaderModule, 3> cmaskOptFrags{};
+    std::map<VkFormat, OptimalPass> optimalPasses;
+    VkDescriptorPool optPool = VK_NULL_HANDLE;
+    std::uint64_t optPoolBatch = 0;
+    std::shared_ptr<PoolCache> optPoolCache;
     std::shared_ptr<Graphics::Buffer> resultRing;
     std::uint64_t resultStride = 0;
     std::uint32_t nextResultSlot = 0;
@@ -124,6 +152,7 @@ private:
 };
 
 [[nodiscard]] bool MetadataClearsOn();
+[[nodiscard]] bool OptimalMetadataClearsOn();
 
 }
 
