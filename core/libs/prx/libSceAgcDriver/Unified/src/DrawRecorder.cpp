@@ -8246,21 +8246,22 @@ private:
     }
 
 
-    bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u) {
-        static const bool checked = std::getenv("APS5_CHECK_GPU_INDIRECT") != nullptr && std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") == nullptr;
-        if (!checked || ringAddress == 0u || source == 0u) return false;
+    bool checkDispatchArguments(Graphics::Recorder& recorder, VkCommandBuffer commands, std::uint64_t serial, std::uint64_t completed, VkDeviceAddress source, VkBuffer& buffer, VkDeviceSize& offset, std::uint32_t maxTotal = 0u, bool leadingBarrier = false) {
+        static const bool unchecked = std::getenv("APS5_RECODE_UNCHECKED_DISPATCH_ARGUMENTS") != nullptr;
+        if (unchecked || ringAddress == 0u || source == 0u) return false;
         constexpr std::array<std::byte, 3u * sizeof(std::uint32_t)> cleared{};
         const auto placed = ringWrite(std::span<const std::byte>(cleared), serial, completed);
-        if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal)) return false;
+        if (!placed.has_value() || !recorder.RecordDispatchArguments(commands, source, ringAddress + *placed, nullptr, maxTotal, leadingBarrier)) return false;
         buffer = ring->Handle();
         offset = *placed;
         return true;
     }
 
-    bool placeDispatchArguments(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t serial, std::uint64_t completed, VkBuffer& buffer, VkDeviceSize& offset, VkDeviceAddress& device, std::string& reason) {
+    bool placeDispatchArguments(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t serial, std::uint64_t completed, VkBuffer& buffer, VkDeviceSize& offset, VkDeviceAddress& device, std::uint32_t maxTotal, bool& cpuChecked, std::string& reason) {
         constexpr std::size_t bytes = 3u * sizeof(std::uint32_t);
         const auto* source = reinterpret_cast<const std::byte*>(address);
         device = 0u;
+        cpuChecked = false;
         const auto mirrorDevice = [&] {
             const auto span = ResidencyService::Get().MirrorSpan(address, bytes);
             return span.has_value() && span->handle == reinterpret_cast<std::uintptr_t>(buffer) && span->offset == offset ? span->address : 0u;
@@ -8283,7 +8284,16 @@ private:
             }
         }
         if (!Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) && recorder.PendingLeaseSerial(address, bytes) == 0u && !MemoryCore::Get().Pages().GpuWrittenIn(address, bytes) && !gpuPending(address, bytes) && MemoryCore::Get().Pages().GpuOwnedIn(address, bytes).empty() && GuestMemory::Accessible(source, bytes, false)) {
-            const auto placed = ringWrite(std::span(source, bytes), serial, completed);
+            std::array<std::uint32_t, 3> counts{};
+            std::memcpy(counts.data(), source, bytes);
+            const auto* limit = context.limits.maxComputeWorkGroupCount;
+            bool ok = counts[0] <= limit[0] && counts[1] <= limit[1] && counts[2] <= limit[2];
+            if (ok && maxTotal != 0u) {
+                const std::uint64_t xy = static_cast<std::uint64_t>(counts[0]) * static_cast<std::uint64_t>(counts[1]);
+                if (xy > maxTotal || (counts[2] != 0u && xy > maxTotal / counts[2])) ok = false;
+            }
+            if (!ok) counts = {0u, 0u, 0u};
+            const auto placed = ringWrite(std::as_bytes(std::span(counts)), serial, completed);
             if (!placed.has_value()) {
                 reason = "ring full";
                 return false;
@@ -8291,6 +8301,7 @@ private:
             buffer = ring->Handle();
             offset = *placed;
             device = ringAddress != 0u ? ringAddress + *placed : 0u;
+            cpuChecked = true;
             totals.snapshotArguments++;
             return true;
         }
@@ -8467,8 +8478,10 @@ private:
         VkBuffer argumentBuffer = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         VkDeviceAddress argumentDevice = 0u;
+        bool argumentCpuChecked = false;
+        const std::uint32_t dispatchMaxTotal = indirectMaxWorkgroups != 0u ? std::min(indirectMaxWorkgroups, RefusedIndirectDispatchGroups) : RefusedIndirectDispatchGroups;
         const auto argsStart = TickClock::now();
-        const bool argsOk = !indirect || placeDispatchArguments(context, *recorder, dispatch.operation.dispatch.indirectAddress, serial, completed, argumentBuffer, argumentOffset, argumentDevice, reason);
+        const bool argsOk = !indirect || placeDispatchArguments(context, *recorder, dispatch.operation.dispatch.indirectAddress, serial, completed, argumentBuffer, argumentOffset, argumentDevice, dispatchMaxTotal, argumentCpuChecked, reason);
         totals.knownSplit[3] += elapsed(argsStart);
         if (!argsOk) {
             return false;
@@ -8533,7 +8546,7 @@ private:
             const bool indirectStage = indirect || runs;
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
         }
-        if (indirect) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset, indirectMaxWorkgroups != 0u ? std::min(indirectMaxWorkgroups, RefusedIndirectDispatchGroups) : RefusedIndirectDispatchGroups));
+        if (indirect && !argumentCpuChecked) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset, dispatchMaxTotal, false));
         markHang(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), groups[0] * groups[1] * groups[2], dispatch);
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
         const auto pushFn = cmdPushConstantsFn != nullptr ? cmdPushConstantsFn : context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
@@ -11028,6 +11041,7 @@ private:
             if (willStartCleared && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
                 record->handedToWrite = true;
                 table.Retire(record, "replaced by cleared shape");
+                *replaced = true;
                 totals.shapesReplaced++;
                 continue;
             }
