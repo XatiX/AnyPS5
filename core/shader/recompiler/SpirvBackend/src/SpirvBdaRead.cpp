@@ -1035,18 +1035,18 @@ std::optional<KnownBdaTarget> KnownBdaTargetOf(SpirvValueEmitContext& ctx, const
 void EmitKnownBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t value, std::uint32_t bits) {
     auto& state = ctx.state;
     const auto bytes = bits / 8u;
-    const auto target = bits == 8u || bits == 16u || bits == 32u ? KnownBdaTargetOf(ctx, inst, base, address, bytes) : std::nullopt;
-    if (!target) {
+    const auto anchor = bits == 8u || bits == 16u || bits == 32u ? KnownBdaAnchor(state, ctx.Memory(inst)) : std::nullopt;
+    if (!anchor) {
         EmitBdaWrite(ctx, inst, address, value, bits);
         return;
     }
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
+    const auto relative = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpISub, u64, address, base));
+    std::uint32_t translated = 0;
+    const auto inside = BdaAnchorHolds(state, *anchor, relative, 0, bytes, translated);
     const auto accessMask = BdaAccessMask(state, inst);
-    const auto translated = target->translated;
-    const auto inside = target->inside;
-    const auto served = target->served;
     const auto storeBytes = [&] {
         const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
         const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
@@ -1058,10 +1058,20 @@ void EmitKnownBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uin
             state.module.AddFunction(spv::OpStore, pointer, Unary(state, spv::OpUConvert, byteType, shifted), accessMask, 1u);
         }
     };
-    EmitIfCondition(state, served, [&] {
+    const auto emitStore = [&] {
         EmitIfCondition(state, inside, [&] {
             if (bits != 32u) {
                 storeBytes();
+                return;
+            }
+            static const bool rawBufferAligned = std::getenv("APS5_NO_RAW_BUFFER_ALIGNED_READS") == nullptr;
+            const auto& memory = ctx.Memory(inst);
+            const bool isRawBuffer = memory.kind == ResourceKind::Buffer && !memory.formatted && memory.dataBits == 32u;
+            const bool rawAligned = isRawBuffer && (inst.Opcode() == IrOpcode::StoreBufferU32 || (state.fastMath && rawBufferAligned));
+            if (rawAligned) {
+                const auto pointer = state.module.AllocateId();
+                state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, translated);
+                state.module.AddFunction(spv::OpStore, pointer, value, accessMask, 4u);
                 return;
             }
             const auto unaligned = BdaAddressUnaligned(state, translated);
@@ -1072,93 +1082,14 @@ void EmitKnownBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uin
                 state.module.AddFunction(spv::OpStore, pointer, value, accessMask, 4u);
             });
         });
-    });
-    EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, served), [&] { EmitBdaWrite(ctx, inst, address, value, bits); });
-}
-
-void EmitPhysicalBdaDwordWrites(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t translated, std::uint32_t dwords, std::uint32_t value) {
-    auto& state = ctx.state;
-    const bool coherent = BdaCoherent(state, inst);
-    const auto key = std::make_pair(dwords, coherent);
-    auto found = state.physicalDwordWriteFunctions.find(key);
-    if (found == state.physicalDwordWriteFunctions.end()) {
-        const auto u32 = TypeU32(state);
-        const auto u64 = TypeScalarU64(state);
-        const auto boolean = TypeBool(state);
-        const auto voidType = state.module.Type(spv::OpTypeVoid);
-        const auto paramType = TypeU32Composite(state, dwords);
-        const auto vectorType = TypeU32Vector(state, dwords);
-        const auto accessMask = BdaAccessMask(coherent);
-        const auto id = state.module.AllocateId();
-        struct Restore {
-            SpirvEmitterState& state;
-            std::uint32_t label;
-            ~Restore() {
-                state.module.EndHelperFunction();
-                state.currentLabel = label;
-            }
-        };
-        state.module.BeginHelperFunction();
-        const Restore restore{state, state.currentLabel};
-        state.module.AddName(id, std::string("store_physical_dwords_x") + std::to_string(dwords) + (coherent ? "_coherent" : ""));
-        state.module.AddFunction(spv::OpFunction, voidType, id, spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, voidType, u64, paramType));
-        const auto addressParam = state.module.AllocateId();
-        const auto valueParam = state.module.AllocateId();
-        state.module.AddFunction(spv::OpFunctionParameter, u64, addressParam);
-        state.module.AddFunction(spv::OpFunctionParameter, paramType, valueParam);
-        EmitLabel(state, state.module.AllocateId());
-        std::array<std::uint32_t, 4> values{};
-        for (std::uint32_t dword = 0; dword < dwords; ++dword) {
-            values[dword] = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeExtract, u32, values[dword], valueParam, dword);
-        }
-        const auto unaligned = BdaAddressUnaligned(state, addressParam);
-        EmitIfCondition(state, unaligned, [&] {
-            const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
-            const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
-            for (std::uint32_t dword = 0; dword < dwords; ++dword) {
-                for (std::uint32_t byte = 0; byte < 4u; ++byte) {
-                    const auto offsetBytes = dword * 4u + byte;
-                    const auto element = offsetBytes == 0u ? addressParam : Binary(state, spv::OpIAdd, u64, addressParam, BdaConstant(state, offsetBytes));
-                    const auto pointer = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpConvertUToPtr, bytePointer, pointer, element);
-                    const auto shifted = byte == 0u ? values[dword] : Binary(state, spv::OpShiftRightLogical, u32, values[dword], ConstantU32(state, byte * 8u));
-                    state.module.AddFunction(spv::OpStore, pointer, Unary(state, spv::OpUConvert, byteType, shifted), accessMask, 1u);
-                }
-            }
-        });
-        EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, unaligned), [&] {
-            const auto separate = [&] {
-                for (std::uint32_t dword = 0; dword < dwords; ++dword) {
-                    const auto element = dword == 0u ? addressParam : Binary(state, spv::OpIAdd, u64, addressParam, BdaConstant(state, dword * 4u));
-                    const auto pointer = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, element);
-                    state.module.AddFunction(spv::OpStore, pointer, values[dword], accessMask, 4u);
-                }
-            };
-            if (dwords == 3u) {
-                separate();
-                return;
-            }
-            const auto vectorBytes = dwords * 4u;
-            const auto vectorAligned = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, addressParam, BdaConstant(state, vectorBytes - 1u)), BdaConstant(state, 0u));
-            EmitIfCondition(state, vectorAligned, [&] {
-                auto vectorValue = valueParam;
-                if (paramType != vectorType) {
-                    vectorValue = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpCompositeConstruct, vectorType, vectorValue, values[0], values[1]);
-                }
-                const auto pointer = state.module.AllocateId();
-                state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, vectorType), pointer, addressParam);
-                state.module.AddFunction(spv::OpStore, pointer, vectorValue, accessMask, vectorBytes);
-            });
-            EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, vectorAligned), separate);
-        });
-        state.module.AddFunction(spv::OpReturn);
-        state.module.AddFunction(spv::OpFunctionEnd);
-        found = state.physicalDwordWriteFunctions.emplace(key, id).first;
+    };
+    if (!KnownLookupFallback(state, *anchor)) {
+        emitStore();
+        return;
     }
-    state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), found->second, translated, value);
+    const auto served = Binary(state, spv::OpINotEqual, boolean, anchor->device, BdaConstant(state, 0u));
+    EmitIfCondition(state, served, emitStore);
+    EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, served), [&] { EmitBdaWrite(ctx, inst, address, value, bits); });
 }
 
 void DefineBdaByteWriteFunctions(SpirvEmitterState& state) {

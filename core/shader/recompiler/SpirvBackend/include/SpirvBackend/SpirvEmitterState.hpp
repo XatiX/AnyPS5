@@ -182,7 +182,6 @@ struct SpirvEmitterState {
     std::vector<std::uint32_t> memoryByteOffsets;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedBufferFunctions;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedGpuBufferFunctions;
-    std::map<std::pair<std::uint32_t, bool>, std::uint32_t> physicalDwordWriteFunctions;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
         std::uint32_t guard = 0;
