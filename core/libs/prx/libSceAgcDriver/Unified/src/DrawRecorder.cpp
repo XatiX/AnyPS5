@@ -2240,7 +2240,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     }
     const bool liveGpu = (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes) ||
         (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
-    const bool cpuOverridesGpuWritten = !quiet && !liveGpu && pages.NoGpuOwnedIn(address, bytes);
+    const bool cpuOverridesGpuWritten = !quiet && !liveGpu && pages.CpuDirtyTrackedIn(address, bytes);
     const bool gpu = liveGpu || (pages.GpuWrittenIn(address, bytes) && !cpuOverridesGpuWritten);
     const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
     if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
@@ -6546,11 +6546,10 @@ private:
         const bool fromGuest = pending && knownPendingFromGuest();
         const bool gpuWrittenPage = !fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes);
         bool cpuOverridesGpuWritten = false;
-        if (gpuWrittenPage && !pending && !isQuiet) {
-            if ((checkedNotOwned || (MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes) && (checkedNotOwned = true))) &&
-                (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
-                cpuOverridesGpuWritten = true;
-            }
+        if (gpuWrittenPage && !pending && !isQuiet && MemoryCore::Get().Pages().CpuDirtyTrackedIn(address, bytes) &&
+            (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
+            checkedNotOwned = true;
+            cpuOverridesGpuWritten = true;
         }
         if (gpuWrittenPage && !cpuOverridesGpuWritten) {
             if (outGpuWritten != nullptr) *outGpuWritten = true;

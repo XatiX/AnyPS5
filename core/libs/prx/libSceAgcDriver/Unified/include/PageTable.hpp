@@ -128,6 +128,7 @@ public:
     std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size, std::vector<std::uint64_t>* settledDirty = nullptr);
     std::vector<DirtyRange> GpuOwnedIn(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool NoGpuOwnedIn(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool CpuDirtyTrackedIn(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool CleanIn(std::uint64_t address, std::uint64_t size) const;
     void NoteGpuWritten(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool GpuWrittenIn(std::uint64_t address, std::uint64_t size) const;

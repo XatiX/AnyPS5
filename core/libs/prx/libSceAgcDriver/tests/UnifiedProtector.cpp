@@ -376,12 +376,33 @@ void testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen() {
 }
 #endif
 
+void testCpuDirtyTrackedIn() {
+    PageTable table;
+    constexpr std::uint64_t Base = 0x200000000ull;
+    Expect(!table.CpuDirtyTrackedIn(Base, PageBytes), "Untracked page returns false for CpuDirtyTrackedIn");
+    table.Reserve(Base, 4u * PageBytes);
+    Expect(!table.CpuDirtyTrackedIn(Base, PageBytes), "Reserved page returns false for CpuDirtyTrackedIn");
+    static_cast<void>(table.MakeResident(Base, 3u * PageBytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    Expect(!table.CpuDirtyTrackedIn(Base, PageBytes), "CpuClean page returns false for CpuDirtyTrackedIn");
+    Expect(table.HandleWrite(Base, changes), "HandleWrite marks page 0 CpuDirty");
+    Expect(table.CpuDirtyTrackedIn(Base, PageBytes), "CpuDirty page returns true for CpuDirtyTrackedIn");
+    Expect(table.CpuDirtyTrackedIn(Base, 2u * PageBytes), "Mixed CpuDirty + CpuClean returns true for CpuDirtyTrackedIn");
+    Expect(!table.CpuDirtyTrackedIn(Base, 4u * PageBytes), "Mixed CpuDirty + Reserved returns false for CpuDirtyTrackedIn");
+    static_cast<void>(table.MarkGpuOwned(Base + PageBytes, PageBytes));
+    Expect(!table.CpuDirtyTrackedIn(Base + PageBytes, PageBytes), "GpuOwned page returns false for CpuDirtyTrackedIn");
+    Expect(!table.CpuDirtyTrackedIn(Base, 2u * PageBytes), "Mixed CpuDirty + GpuOwned returns false for CpuDirtyTrackedIn");
+    Expect(!table.CpuDirtyTrackedIn(Base, 0u), "Zero bytes returns false for CpuDirtyTrackedIn");
+}
+
 }
 
 int main() {
     testTrackerTakesEveryChange();
     testReadableRangesSkipsNoAccessPages();
     testQueryReadableBatchAcrossLargeUnfaultedSpans();
+    testCpuDirtyTrackedIn();
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();

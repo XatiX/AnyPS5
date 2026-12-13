@@ -987,6 +987,29 @@ bool PageTable::NoGpuOwnedIn(std::uint64_t address, std::uint64_t bytes) const {
     return true;
 }
 
+bool PageTable::CpuDirtyTrackedIn(std::uint64_t address, std::uint64_t bytes) const {
+    if (bytes == 0u) return false;
+    const auto end = endPage(address, bytes);
+    if ((end - 1u) / RegionPages >= LeafCount * LeafRegions) return false;
+    bool anyDirty = false;
+    for (auto page = firstPage(address); page < end;) {
+        const auto* region = tracked(page);
+        if (region == nullptr) return false;
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        for (auto at = slot; at < stop; ++at) {
+            const auto state = region->states[at].load(std::memory_order_acquire);
+            if (state == PageState::CpuDirty) {
+                anyDirty = true;
+            } else if (state != PageState::CpuClean) {
+                return false;
+            }
+        }
+        page += stop - slot;
+    }
+    return anyDirty;
+}
+
 bool PageTable::CleanIn(std::uint64_t address, std::uint64_t size) const {
     if (size == 0) return false;
     std::lock_guard lock(mutex);
