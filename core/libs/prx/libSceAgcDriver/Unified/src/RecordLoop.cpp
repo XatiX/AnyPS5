@@ -2188,6 +2188,7 @@ void runSharedThread() {
     };
     auto now = TickClock::now();
     std::uint32_t opsSinceClock = 0;
+    std::uint32_t passOpenStreak = 0;
     const bool blocks = Waits::Enabled();
     if (blocks) Graphics::Recorder::SetProgressHook(&Wake);
     for (;;) {
@@ -2243,12 +2244,37 @@ void runSharedThread() {
         }
         Runner* chosen = nullptr;
         std::uint64_t lowest = ~std::uint64_t{0};
-        for (auto* runner : held) {
-            if (runner->Parked()) continue;
-            const auto front = QueueFor(runner->Queue()).FrontSubmission();
-            if (front && *front < lowest) {
-                lowest = *front;
-                chosen = runner;
+        Runner* passOpenRunner = nullptr;
+        if (passOpenStreak < 64u) {
+            if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
+                std::unique_lock lock(RecordMutex(), std::defer_lock);
+                if (token.owns_lock() || lock.try_lock()) {
+                    if (auto* activeRec = device->graphicsContextRef().recorder; activeRec != nullptr && activeRec->RenderPassOpen()) {
+                        for (auto* runner : held) {
+                            if (runner->Queue() == 0u && !runner->Parked()) {
+                                if (const auto front = QueueFor(0u).FrontSubmission(); front.has_value()) {
+                                    passOpenRunner = runner;
+                                    lowest = *front;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (passOpenRunner != nullptr) {
+            chosen = passOpenRunner;
+            ++passOpenStreak;
+        } else {
+            passOpenStreak = 0;
+            for (auto* runner : held) {
+                if (runner->Parked()) continue;
+                const auto front = QueueFor(runner->Queue()).FrontSubmission();
+                if (front && *front < lowest) {
+                    lowest = *front;
+                    chosen = runner;
+                }
             }
         }
         if (chosen != nullptr) {

@@ -70,6 +70,7 @@ public:
     void CompleteInlineReadBack(InlineReadBack& readBack);
     void ReleaseInlineReadBack(InlineReadBack& readBack);
     [[nodiscard]] bool Pending() const;
+    [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     std::size_t Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
     void AdvanceFrame();
     void SetKeep(Residency::Keep next);

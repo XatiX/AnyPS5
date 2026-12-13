@@ -2440,7 +2440,7 @@ private:
             const auto beforeStorageVer = storageWrittenVersion.load(std::memory_order_relaxed);
             auto partStarted = std::chrono::steady_clock::now();
             std::vector<KnownBufferMemo> knownMemo;
-            bufferUses(*stage.variant, stage.capture->snapshot, draw.uses, &knownMemo);
+            bufferUses(*stage.variant, stage.capture->plan.get(), stage.capture->snapshot, draw.uses, &knownMemo);
             counts.bufferNanoseconds += elapsed(partStarted);
             partStarted = std::chrono::steady_clock::now();
             auto& requests = requestsScratch;
@@ -2874,7 +2874,7 @@ private:
         return mapped;
     }
 
-    static void bufferUses(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo = nullptr) {
+    static void bufferUses(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::IrResourcePlan* plan, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo = nullptr) {
         const auto& buffers = variant.info.info.buffers;
         for (std::size_t index = 0; index < buffers.size() && index < snapshot.buffers.size(); ++index) {
             const auto& value = snapshot.buffers[index];
@@ -2889,9 +2889,11 @@ private:
         const std::size_t memoCount = knownMemo != nullptr ? variant.info.bindings.knownBufferCount : 0u;
         const std::size_t loopCount = std::max(snapshot.knownBuffers.size(), memoCount);
         const bool anyWrittenKnown = std::ranges::any_of(known, [](const ShaderRecompiler::KnownBuffer& info) { return info.written && !info.Pointer(); });
-        const std::uint64_t writeOnlyMask = anyWrittenKnown && variant.info.bindings.knownBufferCount != 0u
-            ? Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, variant.info.bindings.KnownBufferDword(), variant.info.bindings.knownBufferCount)
-            : 0ull;
+        std::uint64_t writeOnlyMask = 0ull;
+        if (anyWrittenKnown && variant.info.bindings.knownBufferCount != 0u) {
+            const auto guestBases = Graphics::CollectKnownBufferGuestBases(variant.info, plan);
+            writeOnlyMask = Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, variant.info.bindings.KnownBufferDword(), variant.info.bindings.knownBufferCount, guestBases);
+        }
         const bool memoActive = knownMemo != nullptr && knownBufferMemoEnabled();
         const std::uint64_t removals = memoActive ? ResidencyService::Get().Removals() : 0u;
         if (knownMemo != nullptr) {

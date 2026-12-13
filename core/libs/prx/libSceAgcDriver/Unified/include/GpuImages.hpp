@@ -260,6 +260,7 @@ public:
     [[nodiscard]] const Counts& Totals() const { return counts; }
     [[nodiscard]] Counts& Mutable() { return counts; }
     [[nodiscard]] std::uint64_t SpanVersion() const noexcept { return spanVersion; }
+    [[nodiscard]] bool OverlapsLive(std::uint64_t begin, std::uint64_t end) const;
     void CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, bool& unbounded) const;
 
 private:
@@ -301,6 +302,13 @@ private:
         Use use;
         std::uint64_t cursor = 0;
     };
+    struct LiveSpanCount {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint32_t count = 0;
+    };
+    static constexpr std::uint32_t LiveBucketShift = 22u;
+    static constexpr std::uint64_t LargeLiveSpanBytes = std::uint64_t{16} << 20u;
 
     std::size_t retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
     std::size_t retireKeys(std::span<const Key> dropped, std::uint64_t serial);
@@ -308,6 +316,8 @@ private:
     Recheck checkEntry(const Key& key, Entry& entry, std::uint64_t serial, const Binder& binder, bool creates, PassCause cause);
     void indexSource(const Key& key, const void* source, bool hasCurrent);
     void unindexSource(const Key& key, const void* source);
+    void indexLiveSpan(const Bound& bound, bool noBacking);
+    void unindexLiveSpan(const Bound& bound, bool noBacking);
     void noteInsertion(const Key& key, Graphics::DeviceImageKeys::Insertion insertion, PassCause cause);
     void noteCause(PassCause cause) { causes |= 1u << static_cast<std::uint32_t>(cause); }
     void rememberEvicted(std::span<const Key> evictedKeys);
@@ -334,7 +344,9 @@ private:
     bool clearSeen = false;
     std::uint64_t epoch = 1;
     std::uint64_t spanVersion = 1;
-    mutable std::optional<Key> cachedUnboundedKey;
+    std::size_t unboundedLiveCount = 0;
+    std::unordered_map<std::uint64_t, std::vector<LiveSpanCount>> liveBuckets;
+    std::vector<LiveSpanCount> largeLiveSpans;
     std::unordered_map<std::uint64_t, CheckedSet> checkedSets;
     std::vector<std::uint32_t> inserted;
     std::uint32_t causes = 0;
@@ -393,9 +405,6 @@ private:
     const Graphics::Context& context;
     mutable std::mutex mutex;
     Directory directory;
-    mutable std::uint64_t liveSpansVersion = ~std::uint64_t{0};
-    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> liveSpans;
-    mutable bool hasUnboundedLive = false;
     std::uint32_t ringCapacity;
     std::uint32_t seenSlots = 0;
     std::shared_ptr<Rings> rings;

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "IntermediateRepresentation/IrMetadata/CompiledShaderInfo.hpp"
 #include "BindlessImageAbi.hpp"
 #include "RuntimeAbi.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -189,16 +190,25 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
     return reportOnly;
 }
 
-SpirvKnownBufferAnalysis analyzeKnownBuffersCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+std::uint64_t hashGuestBases(std::span<const KnownBufferGuestBase> guestBases) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto& base : guestBases) {
+        const std::uint64_t packed = (static_cast<std::uint64_t>(base.knownIndex) << 40u) | (static_cast<std::uint64_t>(base.flattenedSrt ? 1u : 0u) << 39u) | (static_cast<std::uint64_t>(base.full64 ? 1u : 0u) << 38u) | (static_cast<std::uint64_t>(base.lowDword & 0x7ffffu) << 19u) | (base.highDword & 0x7ffffu);
+        hash = (hash ^ packed) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+SpirvKnownBufferAnalysis analyzeKnownBuffersCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
     static std::mutex mutex;
-    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>, SpirvKnownBufferAnalysis> known;
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t>, SpirvKnownBufferAnalysis> known;
     const auto hash = spirv.ContentHash();
-    const std::tuple key{hash.low, hash.high, knownBufferDword, knownBufferCount};
+    const std::tuple key{hash.low, hash.high, knownBufferDword, knownBufferCount, hashGuestBases(guestBases)};
     {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    const auto analysis = SpirvAnalyzeKnownBuffers(spirv.Words(), knownBufferDword, knownBufferCount);
+    const auto analysis = SpirvAnalyzeKnownBuffers(spirv.Words(), knownBufferDword, knownBufferCount, guestBases);
     std::lock_guard lock(mutex);
     known.emplace(key, analysis);
     return analysis;
@@ -206,21 +216,65 @@ SpirvKnownBufferAnalysis analyzeKnownBuffersCached(const ShaderRecompiler::Share
 
 }
 
-SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
-    return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount);
+std::vector<KnownBufferGuestBase> CollectKnownBufferGuestBases(const ShaderRecompiler::CompiledShaderInfo& info, const ShaderRecompiler::IrResourcePlan* plan) {
+    std::vector<KnownBufferGuestBase> out;
+    if (plan == nullptr || info.info.knownBuffers.empty()) return out;
+    const auto& regs = info.bindings.userDataRegisters;
+    const auto resolveUserData = [&](const ShaderRecompiler::IrValue* value, std::uint32_t& dwordOut) -> bool {
+        if (value == nullptr || value->HasImmediate() || value->Opcode() != ShaderRecompiler::IrOpcode::GetUserData) return false;
+        if (value->ArgumentCount() != 1u || value->Argument(0) == nullptr || value->Argument(0)->Type() != ShaderRecompiler::IrType::ScalarReg) return false;
+        const auto reg = static_cast<std::uint32_t>(value->Argument(0)->Register().index);
+        const auto found = std::lower_bound(regs.begin(), regs.end(), reg);
+        if (found == regs.end() || *found != reg) return false;
+        dwordOut = static_cast<std::uint32_t>(found - regs.begin());
+        return true;
+    };
+    std::unordered_map<const ShaderRecompiler::IrValue*, std::uint32_t> srtOffsets;
+    if (!plan->srtReads.empty()) {
+        srtOffsets.reserve(plan->srtReads.size());
+        for (const auto& read : plan->srtReads) {
+            if (read.value != nullptr) srtOffsets[read.value->Resolve()] = read.flatOffset;
+        }
+    }
+    const auto limit = std::min<std::size_t>(info.info.knownBuffers.size(), 64u);
+    out.reserve(limit);
+    for (std::size_t index = 0; index < limit; ++index) {
+        const auto& kb = info.info.knownBuffers[index];
+        if (kb.source >= plan->descriptorSources.size()) continue;
+        const auto& src = plan->descriptorSources[kb.source];
+        if (src.dwordCount < 2u || src.dwords[0] == nullptr || src.dwords[1] == nullptr) continue;
+        const auto* d0 = src.dwords[0]->Resolve();
+        const auto* d1 = src.dwords[1]->Resolve();
+        std::uint32_t lo = 0;
+        std::uint32_t hi = 0;
+        if (resolveUserData(d0, lo) && resolveUserData(d1, hi)) {
+            out.push_back({static_cast<std::uint32_t>(index), false, kb.Pointer(), lo, hi});
+        } else if (!srtOffsets.empty()) {
+            const auto it0 = srtOffsets.find(d0);
+            const auto it1 = srtOffsets.find(d1);
+            if (it0 != srtOffsets.end() && it1 != srtOffsets.end()) {
+                out.push_back({static_cast<std::uint32_t>(index), true, kb.Pointer(), it0->second, it1->second});
+            }
+        }
+    }
+    return out;
 }
 
-std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
+    return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount, guestBases);
+}
+
+std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
     if (knownBufferCount == 0u) return 0ull;
-    return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount).writeOnlyMask;
+    return analyzeKnownBuffersCached(spirv, knownBufferDword, knownBufferCount, guestBases).writeOnlyMask;
 }
 
-std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
     if (knownBufferCount == 0u) return 0ull;
-    return SpirvAnalyzeKnownBuffers(words, knownBufferDword, knownBufferCount).writeOnlyMask;
+    return SpirvAnalyzeKnownBuffers(words, knownBufferDword, knownBufferCount, guestBases).writeOnlyMask;
 }
 
-SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount) {
+SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
     if (words.size() < 5u || words[0] != spv::MagicNumber) return {0ull, true, true};
     const auto count = std::min<std::uint32_t>(knownBufferCount, 64u);
     std::unordered_map<std::uint32_t, std::uint32_t> sets;
@@ -230,7 +284,9 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     std::unordered_set<std::uint32_t> pushVars;
     std::unordered_set<std::uint32_t> namedFaultVars;
     std::unordered_set<std::uint32_t> internalFuncs;
+    std::unordered_set<std::uint32_t> lookupFuncs;
     std::unordered_set<std::uint32_t> physPtrTypes;
+    std::unordered_set<std::uint32_t> u64Types;
     std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> defs;
     const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
         if (opcode == spv::OpDecorate && inst.size() == 4u && inst[2] == spv::DecorationDescriptorSet) sets[inst[1]] = inst[3];
@@ -242,12 +298,16 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
             const std::string_view name(raw, len);
             if (name == "fault_buffer") namedFaultVars.insert(inst[1]);
             else if (name == "bda_store_page_pointer") internalFuncs.insert(inst[1]);
-        }
-        else if (opcode == spv::OpConstant && inst.size() == 4u) {
+            else if (name == "get_bda_pointer" || name == "probe_bda_pointer" || name == "get_bda_write_pointer" || name == "probe_bda_write_pointer" || name == "get_bda_atomic_pointer" || name == "bda_anchor_range") lookupFuncs.insert(inst[1]);
+        } else if (opcode == spv::OpTypeInt && inst.size() >= 4u && inst[2] == 64u) {
+            u64Types.insert(inst[1]);
+        } else if (opcode == spv::OpConstant && inst.size() == 4u) {
             constants[inst[2]] = inst[3];
             if (inst[3] == 0u) zeroIds.insert(inst[2]);
-        } else if (opcode == spv::OpConstant && inst.size() == 5u && inst[3] == 0u && inst[4] == 0u) zeroIds.insert(inst[2]);
-        else if (opcode == spv::OpConstantNull && inst.size() == 3u) zeroIds.insert(inst[2]);
+        } else if (opcode == spv::OpConstant && inst.size() == 5u && inst[4] == 0u) {
+            constants[inst[2]] = inst[3];
+            if (inst[3] == 0u) zeroIds.insert(inst[2]);
+        } else if (opcode == spv::OpConstantNull && inst.size() == 3u) zeroIds.insert(inst[2]);
         else if (opcode == spv::OpVariable && inst.size() >= 4u && inst[3] == spv::StorageClassPushConstant) pushVars.insert(inst[2]);
         else if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && inst.size() > 2u && inst[2] == spv::StorageClassPhysicalStorageBuffer) physPtrTypes.insert(inst[1]);
         if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpIAdd || opcode == spv::OpISub) && inst.size() > 3u) defs[inst[2]] = inst;
@@ -256,6 +316,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     if (physPtrTypes.empty()) return {0ull, false, false};
     if (count == 0u) return {0ull, false, SpirvStoresThroughAddresses(words)};
     std::unordered_set<std::uint32_t> shaderDataVars;
+    std::unordered_set<std::uint32_t> flattenedSrtVars;
     std::unordered_set<std::uint32_t> faultVars = std::move(namedFaultVars);
     std::unordered_set<std::uint32_t> headerVars;
     constexpr auto BindingCount = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
@@ -269,6 +330,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         } else if ((set == ShaderRecompiler::RuntimeAbi::DescriptorSet || set == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet) && binding < MaxNativeBinding) {
             const auto kind = binding % BindingCount;
             if (kind == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ShaderData)) shaderDataVars.insert(id);
+            else if (kind == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::FlattenedSrt)) flattenedSrtVars.insert(id);
             else if (kind == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::FaultBuffer)) faultVars.insert(id);
         }
     }
@@ -276,6 +338,9 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     std::unordered_map<std::uint32_t, std::uint64_t> originMask;
     std::unordered_set<std::uint32_t> internalIds;
     std::unordered_map<std::uint32_t, std::uint32_t> knownDwordLoad;
+    std::unordered_map<std::uint32_t, std::uint64_t> guestLoLoadMask;
+    std::unordered_map<std::uint32_t, std::uint64_t> guestHiLoadMask;
+    std::unordered_map<std::uint32_t, std::uint64_t> guestHiFullLoadMask;
     const auto resolveDwordIndex = [&](std::span<const std::uint32_t> chain, std::uint32_t& dwordIdx) -> bool {
         if (chain.size() != 6u) return false;
         const auto base = chain[3];
@@ -286,6 +351,10 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
             return true;
         }
         if (pushVars.contains(base)) {
+            if (const auto c = constants.find(chain[5]); c != constants.end()) {
+                dwordIdx = c->second;
+                return true;
+            }
             const auto addIt = defs.find(chain[5]);
             if (addIt == defs.end() || (addIt->second[0] & 0xffffu) != spv::OpIAdd || addIt->second.size() != 5u) return false;
             const auto checkSide = [&](std::uint32_t constOp, std::uint32_t subOp) {
@@ -299,6 +368,17 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         }
         return false;
     };
+    const auto recordGuestDword = [&](std::uint32_t loadId, bool fromSrt, std::uint32_t dwordIdx) {
+        for (const auto& base : guestBases) {
+            if (base.flattenedSrt != fromSrt || base.knownIndex >= count) continue;
+            const std::uint64_t bit = std::uint64_t{1} << base.knownIndex;
+            if (dwordIdx == base.lowDword) guestLoLoadMask[loadId] |= bit;
+            if (dwordIdx == base.highDword) {
+                guestHiLoadMask[loadId] |= bit;
+                if (base.full64) guestHiFullLoadMask[loadId] |= bit;
+            }
+        }
+    };
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> inst) {
         if (inst.size() > 2u && !definesNoPointerValue(opcode) && physPtrTypes.contains(inst[1])) physPtrs.insert(inst[2]);
         if (opcode == spv::OpLoad && inst.size() >= 4u) {
@@ -309,11 +389,18 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                     const auto var = chainIt->second[3];
                     if (headerVars.contains(var) || faultVars.contains(var)) {
                         internalIds.insert(inst[2]);
+                    } else if (flattenedSrtVars.contains(var) && chainIt->second.size() == 6u) {
+                        if (const auto c = constants.find(chainIt->second[5]); c != constants.end()) {
+                            recordGuestDword(inst[2], true, c->second);
+                        }
                     } else {
                         std::uint32_t dwordIdx = 0u;
-                        if (resolveDwordIndex(chainIt->second, dwordIdx) && dwordIdx >= knownBufferDword && dwordIdx < knownBufferDword + count * 4u) {
-                            const auto rem = (dwordIdx - knownBufferDword) % 4u;
-                            if (rem == 0u || rem == 1u) knownDwordLoad[inst[2]] = (dwordIdx - knownBufferDword) / 4u;
+                        if (resolveDwordIndex(chainIt->second, dwordIdx)) {
+                            if (dwordIdx >= knownBufferDword && dwordIdx < knownBufferDword + count * 4u) {
+                                const auto rem = (dwordIdx - knownBufferDword) % 4u;
+                                if (rem == 0u || rem == 1u) knownDwordLoad[inst[2]] = (dwordIdx - knownBufferDword) / 4u;
+                            }
+                            if (!guestBases.empty()) recordGuestDword(inst[2], false, dwordIdx);
                         }
                     }
                 }
@@ -323,7 +410,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     std::unordered_set<std::uint32_t> entryFuncs;
     struct FuncBody {
         std::uint32_t id = 0;
-        std::vector<std::uint32_t> params;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> params;
         std::vector<std::span<const std::uint32_t>> insts;
     };
     std::vector<FuncBody> functions;
@@ -347,7 +434,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         if (!inFunc) return;
         auto& fn = functions.back();
         if (opcode == spv::OpFunctionParameter && inst.size() > 2u) {
-            fn.params.push_back(inst[2]);
+            fn.params.emplace_back(inst[1], inst[2]);
             return;
         }
         fn.insts.push_back(inst);
@@ -366,6 +453,19 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
             const auto it = maskMap.find(id);
             return it != maskMap.end() ? it->second : 0ull;
         };
+        const auto mapLookup = [](const std::unordered_map<std::uint32_t, std::uint64_t>& m, std::uint32_t id) {
+            const auto it = m.find(id);
+            return it != m.end() ? it->second : 0ull;
+        };
+        const auto constEquals = [&](std::uint32_t id, std::uint32_t expected) {
+            const auto it = constants.find(id);
+            return it != constants.end() && it->second == expected;
+        };
+        std::unordered_map<std::uint32_t, std::uint64_t> hi16Mask;
+        std::unordered_map<std::uint32_t, std::uint64_t> u64LoMask;
+        std::unordered_map<std::uint32_t, std::uint64_t> u64HiPreMask;
+        std::unordered_map<std::uint32_t, std::uint64_t> u64HiShiftedMask;
+        const bool trackGuest = useKnownLoads && (!guestLoLoadMask.empty() || !guestHiLoadMask.empty());
         for (int pass = 0; pass < 8; ++pass) {
             bool changed = false;
             for (const auto inst : insts) {
@@ -374,6 +474,28 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                 const auto res = inst[2];
                 std::uint64_t nextMask = 0ull;
                 bool nextInternal = false;
+                if (trackGuest) {
+                    if (opcode == spv::OpBitFieldUExtract && inst.size() >= 6u && constEquals(inst[4], 0u) && constEquals(inst[5], 16u)) {
+                        if (const auto hm = mapLookup(guestHiLoadMask, inst[3]); hm != 0ull) {
+                            auto& dst = hi16Mask[res];
+                            if ((dst | hm) != dst) {
+                                dst |= hm;
+                                changed = true;
+                            }
+                        }
+                    } else if (opcode == spv::OpBitwiseAnd && inst.size() >= 5u) {
+                        std::uint64_t hm = 0ull;
+                        if (constEquals(inst[4], 0xffffu)) hm = mapLookup(guestHiLoadMask, inst[3]);
+                        else if (constEquals(inst[3], 0xffffu)) hm = mapLookup(guestHiLoadMask, inst[4]);
+                        if (hm != 0ull) {
+                            auto& dst = hi16Mask[res];
+                            if ((dst | hm) != dst) {
+                                dst |= hm;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
                 switch (static_cast<spv::Op>(opcode)) {
                     case spv::OpUConvert:
                         if (intern.contains(inst[3])) {
@@ -381,6 +503,23 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                         } else {
                             if (useKnownLoads) {
                                 if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
+                                if (trackGuest) {
+                                    if (const auto lm = mapLookup(guestLoLoadMask, inst[3]); lm != 0ull) {
+                                        auto& dst = u64LoMask[res];
+                                        if ((dst | lm) != dst) {
+                                            dst |= lm;
+                                            changed = true;
+                                        }
+                                    }
+                                    const auto hm = mapLookup(hi16Mask, inst[3]) | mapLookup(guestHiFullLoadMask, inst[3]);
+                                    if (hm != 0ull) {
+                                        auto& dst = u64HiPreMask[res];
+                                        if ((dst | hm) != dst) {
+                                            dst |= hm;
+                                            changed = true;
+                                        }
+                                    }
+                                }
                             }
                             nextMask |= maskOf(inst[3]);
                         }
@@ -389,6 +528,15 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                         if (intern.contains(inst[3])) {
                             nextInternal = true;
                         } else {
+                            if (trackGuest && inst.size() >= 5u && constEquals(inst[4], 32u)) {
+                                if (const auto hm = mapLookup(u64HiPreMask, inst[3]); hm != 0ull) {
+                                    auto& dst = u64HiShiftedMask[res];
+                                    if ((dst | hm) != dst) {
+                                        dst |= hm;
+                                        changed = true;
+                                    }
+                                }
+                            }
                             nextMask = maskOf(inst[3]);
                         }
                         break;
@@ -400,7 +548,10 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                             if (intern.contains(inst[3]) || intern.contains(inst[4])) {
                                 nextInternal = true;
                             } else {
-                                nextMask = maskOf(inst[3]) | maskOf(inst[4]);
+                                if (trackGuest && opcode == spv::OpBitwiseOr) {
+                                    nextMask |= (mapLookup(u64LoMask, inst[3]) & mapLookup(u64HiShiftedMask, inst[4])) | (mapLookup(u64LoMask, inst[4]) & mapLookup(u64HiShiftedMask, inst[3]));
+                                }
+                                nextMask |= maskOf(inst[3]) | maskOf(inst[4]);
                             }
                         }
                         break;
@@ -490,8 +641,37 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                 helpers[fn.id] = {};
                 continue;
             }
+            if (lookupFuncs.contains(fn.id) && !fn.params.empty()) {
+                bool touchesPhys = false;
+                for (const auto inst : fn.insts) {
+                    if (inst.empty()) continue;
+                    const auto op = inst[0] & 0xffffu;
+                    if ((op == spv::OpLoad || op == spv::OpAtomicLoad || op == spv::OpCooperativeMatrixLoadKHR) && inst.size() > 3u && physPtrs.contains(inst[3])) touchesPhys = true;
+                    else if ((op == spv::OpStore || op == spv::OpAtomicStore || op == spv::OpCooperativeMatrixStoreKHR) && inst.size() > 1u && physPtrs.contains(inst[1])) touchesPhys = true;
+                    else if ((op == spv::OpCopyMemory || op == spv::OpCopyMemorySized) && inst.size() > 2u && (physPtrs.contains(inst[1]) || physPtrs.contains(inst[2]))) touchesPhys = true;
+                    else if (op == spv::OpExtInst) {
+                        for (std::size_t k = 5u; k < inst.size(); ++k) {
+                            if (physPtrs.contains(inst[k])) touchesPhys = true;
+                        }
+                    }
+                    if (touchesPhys) break;
+                }
+                if (!touchesPhys) {
+                    const HelperSummary lookupSum{0ull, 0ull, 1ull, false, false};
+                    const auto prevIt = helpers.find(fn.id);
+                    if (prevIt == helpers.end() || prevIt->second.returnParamMask != 1ull || prevIt->second.readParamMask != 0ull || prevIt->second.storeParamMask != 0ull || prevIt->second.unattributedRead || prevIt->second.unattributedStore) {
+                        helpers[fn.id] = lookupSum;
+                        helperChanged = true;
+                    }
+                    continue;
+                }
+            }
             std::unordered_map<std::uint32_t, std::uint64_t> pMask;
-            for (std::size_t p = 0; p < fn.params.size() && p < 64u; ++p) pMask[fn.params[p]] = std::uint64_t{1} << p;
+            for (std::size_t p = 0; p < fn.params.size() && p < 64u; ++p) {
+                if (u64Types.contains(fn.params[p].first) || physPtrTypes.contains(fn.params[p].first)) {
+                    pMask[fn.params[p].second] = std::uint64_t{1} << p;
+                }
+            }
             auto localIntern = internalIds;
             propagateMask(fn.insts, pMask, localIntern, false, round > 0);
             HelperSummary sum;

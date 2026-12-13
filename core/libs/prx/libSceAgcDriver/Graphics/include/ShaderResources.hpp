@@ -29,6 +29,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ProofVerdict.hpp"
 #endif
 
+namespace ShaderRecompiler { struct CompiledShaderInfo; }
 namespace AgcDriver { class VulkanDevice; }
 namespace AgcDriver::GuestMemory { struct WriteSubscription; }
 
@@ -99,10 +100,18 @@ struct SpirvKnownBufferAnalysis {
     bool unattributedRead = false;
     bool unattributedStore = false;
 };
-SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
-SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
-std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
-std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount);
+struct KnownBufferGuestBase {
+    std::uint32_t knownIndex = 0;
+    bool flattenedSrt = false;
+    bool full64 = false;
+    std::uint32_t lowDword = 0;
+    std::uint32_t highDword = 0;
+};
+std::vector<KnownBufferGuestBase> CollectKnownBufferGuestBases(const ShaderRecompiler::CompiledShaderInfo& info, const ShaderRecompiler::IrResourcePlan* plan);
+SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
+SpirvKnownBufferAnalysis ShaderAnalyzeKnownBuffers(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
+std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
+std::uint64_t ShaderKnownBufferWriteOnlyMask(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases = {});
 void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 

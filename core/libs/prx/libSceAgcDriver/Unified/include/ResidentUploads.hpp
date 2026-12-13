@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -91,6 +92,7 @@ public:
     std::vector<PendingUpload> Take();
     void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
     [[nodiscard]] bool Pending() const;
+    [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     std::vector<GuestSpan> Release(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] UploadCounts Counts() const;

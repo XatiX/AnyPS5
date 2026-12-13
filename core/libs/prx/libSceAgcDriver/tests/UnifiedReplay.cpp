@@ -150,7 +150,7 @@ std::shared_ptr<const AgcDriver::DriverDetail::ShaderSnapshot> LookupProgram(con
     return address == ProgramAddress ? registered() : nullptr;
 }
 
-void BufferUses(const ShaderRecompiler::CompiledVariant&, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo) {
+void BufferUses(const ShaderRecompiler::CompiledVariant&, const ShaderRecompiler::IrResourcePlan*, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo) {
     for (const auto& value : snapshot.buffers) {
         if (value.dwordCount < 4u) continue;
         const auto address = static_cast<std::uint64_t>(value.dwords[0]) | (static_cast<std::uint64_t>(value.dwords[1] & 0xffffu) << 32u);
@@ -815,7 +815,7 @@ void testEquivalenceWithBuilders() {
             if (address != 0u && size != 0u) built.uses.push_back({address, size, false});
         }
         std::vector<KnownBufferMemo> known;
-        BufferUses(*program.variant, full->snapshot, built.uses, &known);
+        BufferUses(*program.variant, full->plan.get(), full->snapshot, built.uses, &known);
         built.stages.push_back({std::move(program), {}, {}, {}, {}, std::move(known)});
         built.imageBegin = built.uses.size();
         const auto difference = Plans::Difference(replayed, built);

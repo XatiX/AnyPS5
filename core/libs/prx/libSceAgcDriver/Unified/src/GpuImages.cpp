@@ -818,7 +818,11 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
             retired.erase(previous);
         }
         indexSource(key, result.source, static_cast<bool>(result.current));
-        entries[key] = {std::move(result), requests, now, false, 0u, refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u};
+        const bool noBacking = refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
+        if (const auto existing = entries.find(key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
+        auto& stored = entries[key];
+        stored = {std::move(result), requests, now, false, 0u, noBacking};
+        indexLiveSpan(stored.bound, stored.noBacking);
         ++spanVersion;
         ++bound;
     }
@@ -843,6 +847,67 @@ void Directory::unindexSource(const Key& key, const void* source) {
     if (bound.empty()) bySource.erase(found);
 }
 
+void Directory::indexLiveSpan(const Bound& bound, bool noBacking) {
+    if (noBacking) return;
+    if (bound.address == 0u || bound.bytes == 0u) {
+        ++unboundedLiveCount;
+        return;
+    }
+    const std::uint64_t begin = bound.address;
+    const std::uint64_t end = bound.bytes > (~std::uint64_t{0} - begin) ? ~std::uint64_t{0} : (begin + bound.bytes);
+    const auto addSpan = [begin, end](std::vector<LiveSpanCount>& list) {
+        for (auto& span : list) {
+            if (span.begin == begin && span.end == end) {
+                ++span.count;
+                return;
+            }
+        }
+        list.push_back({begin, end, 1u});
+    };
+    if (bound.bytes > LargeLiveSpanBytes) {
+        addSpan(largeLiveSpans);
+        return;
+    }
+    const std::uint64_t firstBucket = begin >> LiveBucketShift;
+    const std::uint64_t lastBucket = (end - 1u) >> LiveBucketShift;
+    for (std::uint64_t bucket = firstBucket; bucket <= lastBucket; ++bucket) {
+        addSpan(liveBuckets[bucket]);
+    }
+}
+
+void Directory::unindexLiveSpan(const Bound& bound, bool noBacking) {
+    if (noBacking) return;
+    if (bound.address == 0u || bound.bytes == 0u) {
+        if (unboundedLiveCount != 0u) --unboundedLiveCount;
+        return;
+    }
+    const std::uint64_t begin = bound.address;
+    const std::uint64_t end = bound.bytes > (~std::uint64_t{0} - begin) ? ~std::uint64_t{0} : (begin + bound.bytes);
+    const auto removeSpan = [begin, end](std::vector<LiveSpanCount>& list) {
+        for (std::size_t index = 0; index < list.size(); ++index) {
+            if (list[index].begin == begin && list[index].end == end) {
+                if (--list[index].count == 0u) {
+                    if (index + 1u < list.size()) list[index] = list.back();
+                    list.pop_back();
+                }
+                return;
+            }
+        }
+    };
+    if (bound.bytes > LargeLiveSpanBytes) {
+        removeSpan(largeLiveSpans);
+        return;
+    }
+    const std::uint64_t firstBucket = begin >> LiveBucketShift;
+    const std::uint64_t lastBucket = (end - 1u) >> LiveBucketShift;
+    for (std::uint64_t bucket = firstBucket; bucket <= lastBucket; ++bucket) {
+        const auto found = liveBuckets.find(bucket);
+        if (found == liveBuckets.end()) continue;
+        removeSpan(found->second);
+        if (found->second.empty()) liveBuckets.erase(found);
+    }
+}
+
 std::size_t Directory::retireKeys(std::span<const Key> dropped, std::uint64_t serial) {
     Graphics::DeviceImageValue gone;
     gone.samplerSlot = DeadSamplerSlot;
@@ -853,6 +918,7 @@ std::size_t Directory::retireKeys(std::span<const Key> dropped, std::uint64_t se
         static_cast<void>(keys.Insert(key, gone));
         dead.insert(key);
         unindexSource(key, found->second.bound.source);
+        unindexLiveSpan(found->second.bound, found->second.noBacking);
         held.push_back({serial, std::move(found->second.bound)});
         entries.erase(found);
         ++count;
@@ -968,8 +1034,10 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
     const bool oldHadCurrent = static_cast<bool>(entry.bound.current);
     Recheck outcome = Recheck::Refreshed;
     if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
+        unindexLiveSpan(entry.bound, entry.noBacking);
         if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
         entry.bound = std::move(fresh);
+        indexLiveSpan(entry.bound, entry.noBacking);
         ++counts.refreshes;
     } else {
         Graphics::DeviceImageValue value;
@@ -978,8 +1046,10 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
         value.samplerSlot = fresh.samplerSlot;
         if (keys.Insert(key, value) == Graphics::DeviceImageKeys::Insertion::Full) return Recheck::Failed;
         noteCause(cause);
+        unindexLiveSpan(entry.bound, entry.noBacking);
         held.push_back({serial, std::move(entry.bound)});
         entry.bound = std::move(fresh);
+        indexLiveSpan(entry.bound, entry.noBacking);
         ++counts.updates;
         outcome = Recheck::Updated;
     }
@@ -1097,7 +1167,11 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
             retired.erase(previous);
         }
         indexSource(streamKey.key, result.source, static_cast<bool>(result.current));
-        entries[streamKey.key] = {std::move(result), requests, now, true, events, refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u};
+        const bool noBacking = refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
+        if (const auto existing = entries.find(streamKey.key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
+        auto& stored = entries[streamKey.key];
+        stored = {std::move(result), requests, now, true, events, noBacking};
+        indexLiveSpan(stored.bound, stored.noBacking);
         ++spanVersion;
         ++counts.keysInserted;
         ++changed;
@@ -1762,25 +1836,47 @@ Counts DeviceTable::Totals() const {
     return counts;
 }
 
+bool Directory::OverlapsLive(std::uint64_t begin, std::uint64_t end) const {
+    if (end <= begin) return false;
+    if (unboundedLiveCount != 0u) return true;
+    if (largeLiveSpans.empty() && liveBuckets.empty()) return false;
+    for (const auto& span : largeLiveSpans) {
+        if (begin < span.end && span.begin < end) return true;
+    }
+    if (liveBuckets.empty()) return false;
+    const std::uint64_t firstBucket = begin >> LiveBucketShift;
+    const std::uint64_t lastBucket = (end - 1u) >> LiveBucketShift;
+    if (lastBucket - firstBucket <= liveBuckets.size()) {
+        for (std::uint64_t bucket = firstBucket; bucket <= lastBucket; ++bucket) {
+            const auto found = liveBuckets.find(bucket);
+            if (found == liveBuckets.end()) continue;
+            for (const auto& span : found->second) {
+                if (begin < span.end && span.begin < end) return true;
+            }
+        }
+    } else {
+        for (const auto& [bucket, spans] : liveBuckets) {
+            if (bucket < firstBucket || bucket > lastBucket) continue;
+            for (const auto& span : spans) {
+                if (begin < span.end && span.begin < end) return true;
+            }
+        }
+    }
+    return false;
+}
+
 void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, bool& unbounded) const {
     out.clear();
     unbounded = false;
-    if (entries.empty()) {
-        cachedUnboundedKey.reset();
+    if (entries.empty()) return;
+    if (unboundedLiveCount != 0u) {
+        unbounded = true;
         return;
-    }
-    if (cachedUnboundedKey.has_value()) {
-        if (const auto found = entries.find(*cachedUnboundedKey); found != entries.end() && !found->second.noBacking && (found->second.bound.address == 0u || found->second.bound.bytes == 0u)) {
-            unbounded = true;
-            return;
-        }
-        cachedUnboundedKey.reset();
     }
     out.reserve(entries.size());
     for (const auto& [key, entry] : entries) {
         if (entry.noBacking) continue;
         if (entry.bound.address == 0u || entry.bound.bytes == 0u) {
-            cachedUnboundedKey = key;
             unbounded = true;
             out.clear();
             return;
@@ -1802,18 +1898,7 @@ void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t
 bool DeviceTable::OverlapsLive(std::uint64_t begin, std::uint64_t end) const {
     if (end <= begin) return false;
     std::lock_guard lock(mutex);
-    const auto version = directory.SpanVersion();
-    if (liveSpansVersion != version) {
-        directory.CopyLiveSpans(liveSpans, hasUnboundedLive);
-        liveSpansVersion = version;
-    }
-    if (hasUnboundedLive) return true;
-    if (liveSpans.empty()) return false;
-    const auto it = std::upper_bound(liveSpans.begin(), liveSpans.end(), begin, [](std::uint64_t value, const std::pair<std::uint64_t, std::uint64_t>& span) {
-        return value < span.first;
-    });
-    if (it != liveSpans.begin() && std::prev(it)->second > begin) return true;
-    return it != liveSpans.end() && it->first < end;
+    return directory.OverlapsLive(begin, end);
 }
 
 void Install(DeviceTable* table) {

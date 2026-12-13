@@ -1008,6 +1008,13 @@ bool ResidencyService::Pending() const {
     return attached.load(std::memory_order_acquire) && pendingWork.load(std::memory_order_acquire);
 }
 
+bool ResidencyService::PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
+    if (!Pending()) return false;
+    std::lock_guard lock(mutex);
+    if (device != nullptr && device->Queued()) return true;
+    return uploads != nullptr && uploads->PendingOverlaps(overlaps);
+}
+
 void ResidencyService::SetBatchedBinds(bool enabled) {
     std::lock_guard lock(mutex);
     batchedBinds = enabled;

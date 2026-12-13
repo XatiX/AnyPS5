@@ -757,7 +757,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         }
         auto& program = programs[index];
         std::vector<KnownBufferMemo> knownMemo;
-        live.bufferUses(*program.variant, program.capture->snapshot, out.uses, &knownMemo);
+        live.bufferUses(*program.variant, program.capture->plan.get(), program.capture->snapshot, out.uses, &knownMemo);
         std::vector<Heap::DeferredImage> deferred = stage.deferredImages;
         if (index < stageMovedImage.size() && stageMovedImage[index]) {
             movedImageUses[index] = learn.imageUses;

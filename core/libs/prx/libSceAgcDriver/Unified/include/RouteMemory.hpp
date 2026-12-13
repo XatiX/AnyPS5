@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <cstdint>
 #include <memory>
@@ -75,6 +76,7 @@ bool ResidentDrawInputs();
 void NoteDriverStore(std::uint64_t address, std::uint64_t bytes);
 void NoteGpuWrites(GuestRanges ranges);
 bool UploadsPending();
+bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps);
 void ConsumeNow();
 std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);

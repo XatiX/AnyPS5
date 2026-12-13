@@ -136,6 +136,14 @@ bool ResidentUploads::Pending() const {
     return !pending.empty();
 }
 
+bool ResidentUploads::PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
+    std::lock_guard lock(mutex);
+    for (const auto& item : pending) {
+        if (item.dataSize != 0u && overlaps(item.guest, item.guest + item.dataSize)) return true;
+    }
+    return false;
+}
+
 std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     std::lock_guard lock(mutex);
     auto evicted = residency.Evict(frame);

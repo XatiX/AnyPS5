@@ -1112,6 +1112,62 @@ void testLiveSpansNoBacking(const Fixture& fixture) {
     directory.CopyLiveSpans(spans, unbounded);
     Expect(!unbounded, "noBacking: refused/inactive BindInOrder key made live spans unbounded");
     Expect(spans.size() == 1u && spans[0].first == 0x100000u && spans[0].second == 0x104000u, "noBacking: live spans did not match active key range");
+    Expect(directory.OverlapsLive(0x100000u, 0x101000u), "overlapsLive: active span missed");
+    Expect(!directory.OverlapsLive(0x0f0000u, 0x100000u), "overlapsLive: left boundary hit");
+    Expect(!directory.OverlapsLive(0x104000u, 0x108000u), "overlapsLive: right boundary hit");
+    Expect(directory.OverlapsLive(0u, ~std::uint64_t{0}), "overlapsLive: huge range missed active span");
+
+    auto dupKey = activeKey;
+    dupKey[0] += 0x100u;
+    auto largeKey = activeKey;
+    largeKey[0] += 0x200u;
+    auto unboundedKey = activeKey;
+    unboundedKey[0] += 0x300u;
+    auto movedKey = activeKey;
+    movedKey[0] += 0x400u;
+    bool movedValid = true;
+    std::uint64_t movedAddr = 0x50000000ull;
+    const auto bindMulti = [&](const GpuImages::Key& k, std::uint64_t addr, std::uint64_t bytes, bool trackMoved = false) {
+        GpuImages::KeySet single;
+        single.id = static_cast<std::uint64_t>(k[0]) + 10000u;
+        single.keys.push_back(GpuImages::Hashed(k));
+        directory.BindInOrder(single, [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string&) {
+            out.slot = 3u;
+            out.samplerSlot = requests.sampled ? 4u : 0u;
+            out.address = addr;
+            out.bytes = bytes;
+            if (trackMoved) out.current = [&] { return movedValid; };
+            return true;
+        }, 2u, 2u);
+    };
+    bindMulti(dupKey, 0x100000u, 0x4000u);
+    bindMulti(largeKey, 0x20000000ull, 32ull << 20u);
+    bindMulti(movedKey, movedAddr, 0x8000u, true);
+    Expect(directory.OverlapsLive(0x21ff0000ull, 0x22010000ull), "overlapsLive: large span missed");
+    Expect(!directory.OverlapsLive(0x22000000ull, 0x22100000ull), "overlapsLive: past large span hit");
+    Expect(directory.OverlapsLive(0x50001000ull, 0x50002000ull), "overlapsLive: moved span initial address missed");
+    movedValid = false;
+    movedAddr = 0x60000000ull;
+    directory.Check(3u, [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string&) {
+        out.slot = 5u;
+        out.samplerSlot = requests.sampled ? 4u : 0u;
+        out.address = movedAddr;
+        out.bytes = 0x8000u;
+        out.current = [] { return true; };
+        return true;
+    }, true);
+    Expect(!directory.OverlapsLive(0x50001000ull, 0x50002000ull), "overlapsLive: old moved span still overlapped");
+    Expect(directory.OverlapsLive(0x60001000ull, 0x60002000ull), "overlapsLive: new moved span missed");
+
+    static_cast<void>(directory.Retire([&](const GpuImages::Key& k) { return k == activeKey; }, 4u));
+    Expect(directory.OverlapsLive(0x100000u, 0x104000u), "overlapsLive: duplicate refcount dropped early");
+    static_cast<void>(directory.Retire([&](const GpuImages::Key& k) { return k == dupKey; }, 5u));
+    Expect(!directory.OverlapsLive(0x100000u, 0x104000u), "overlapsLive: retired span still overlapped");
+
+    bindMulti(unboundedKey, 0u, 0u);
+    Expect(directory.OverlapsLive(0x99990000ull, 0x99991000ull), "overlapsLive: active unbounded entry did not overlap");
+    static_cast<void>(directory.Retire([&](const GpuImages::Key& k) { return k == unboundedKey; }, 6u));
+    Expect(!directory.OverlapsLive(0x99990000ull, 0x99991000ull), "overlapsLive: retired unbounded entry still overlapped");
 }
 
 }

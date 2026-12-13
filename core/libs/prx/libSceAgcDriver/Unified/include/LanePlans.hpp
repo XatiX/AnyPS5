@@ -202,7 +202,7 @@ void Clear();
 [[nodiscard]] bool SameLists(const Plan& left, const Plan& right);
 
 using ProgramLookup = std::shared_ptr<const DriverDetail::ShaderSnapshot> (*)(const void* registry, std::uint64_t address, std::uint8_t type);
-using BufferUseFunction = void (*)(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo);
+using BufferUseFunction = void (*)(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::IrResourcePlan* plan, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo);
 
 struct Live {
     const Operation* operation = nullptr;

@@ -654,6 +654,10 @@ bool UploadsPending() {
     return ServesOwned() && ResidencyService::Get().Pending();
 }
 
+bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) {
+    return ServesOwned() && ResidencyService::Get().PendingOverlaps(overlaps);
+}
+
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
     if (!ServesOwned()) return 0;
     const auto start = std::chrono::steady_clock::now();

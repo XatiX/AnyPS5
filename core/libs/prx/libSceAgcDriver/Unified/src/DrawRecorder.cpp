@@ -9370,15 +9370,40 @@ private:
         }
 
         markHangPhase(context, *recorder, 1u);
-        if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
-        if (recorder->HasQueuedStores()) recorder->FlushStores();
+        const bool computeHasQueuedStores = recorder->HasQueuedKeyStores() || recorder->HasQueuedStores();
+        const auto computeTouches = [&](std::uint64_t begin, std::uint64_t end) -> bool {
+            for (const auto& use : dispatch.uses) {
+                if (use.size != 0u && begin < use.address + use.size && use.address < end) return true;
+            }
+            for (const auto& [rBegin, rBytes] : dispatch.decodeReads) {
+                if (rBytes != 0u && begin < rBegin + rBytes && rBegin < end) return true;
+            }
+            if (indirect) {
+                const auto argAddr = dispatch.operation.dispatch.indirectAddress;
+                if (begin < argAddr + 3u * sizeof(std::uint32_t) && argAddr < end) return true;
+            }
+            return false;
+        };
+        bool computeBdaChecked = false;
+        bool computeUnattributedBda = false;
+        const auto computeNeedsFullFlush = [&]() -> bool {
+            if (!computeBdaChecked) {
+                computeBdaChecked = true;
+                computeUnattributedBda = pageTableHandle != VK_NULL_HANDLE && shaderHasUnattributedBdaAccess(stage);
+            }
+            return computeUnattributedBda;
+        };
+        if (computeHasQueuedStores) {
+            if (recorder->HasQueuedKeyStores() && (computeNeedsFullFlush() || recorder->AnyQueuedKeyStore(computeTouches))) recorder->FlushKeyStores();
+            if (recorder->HasQueuedStores() && (computeNeedsFullFlush() || recorder->AnyQueuedStore(computeTouches))) recorder->FlushStores();
+        }
         if (!depthsInAttachmentLayout.empty()) transitionDepthsForSampling(*recorder);
         if (!colorsInAttachmentLayout.empty()) transitionColorsForSampling(context, *recorder);
         markHangPhase(context, *recorder, 2u);
         if (pageTableHandle != VK_NULL_HANDLE && !dispatch.decodeReads.empty()) {
             processDecodeReads(dispatch.decodeReads, dispatch.operation.submission, splitTimers);
         }
-        if (RouteMemory::UploadsPending()) {
+        if (RouteMemory::UploadsPending() && (!recorder->RunOpen() || computeNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(computeTouches))) {
             const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
             std::vector<std::shared_ptr<void>> kept;
             if (RouteMemory::RecordUploads(recorder->Commands(), kept) != 0u) totals.residencyLands++;
@@ -10497,6 +10522,7 @@ private:
         vertexOffsets.clear();
         inputCopies.clear();
         inputRanges.clear();
+        inputUnionsScratch.clear();
         planned.vertexAlignmentsValid = false;
         planned.vertexZeroNullMask = 0;
         planned.vertexFormatKey = 0;
@@ -11348,15 +11374,45 @@ private:
 
         markHangPhase(context, *recorder, 1u);
         const auto storesStarted = TickClock::now();
-        if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
-        if (recorder->HasQueuedStores()) recorder->FlushStores();
+        const auto drawTouches = [&](std::uint64_t begin, std::uint64_t end) -> bool {
+            for (const auto& use : draw.uses) {
+                if (use.size != 0u && begin < use.address + use.size && use.address < end) return true;
+            }
+            for (const auto& [rBegin, rBytes] : draw.decodeReads) {
+                if (rBytes != 0u && begin < rBegin + rBytes && rBegin < end) return true;
+            }
+            for (const auto& [vBegin, vEnd] : inputUnionsScratch) {
+                if (vEnd > vBegin && begin < vEnd && vBegin < end) return true;
+            }
+            if (parameters.indexed && parameters.indexAddress != 0u && parameters.indexCount != 0u && parameters.indexSize != 0u) {
+                const auto idxEnd = parameters.indexAddress + static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize;
+                if (begin < idxEnd && parameters.indexAddress < end) return true;
+            }
+            if (parameters.indirect.has_value()) {
+                const auto argBytes = parameters.indirect->RangeBytes();
+                if (parameters.indirect->arguments != 0u && argBytes != 0u && begin < parameters.indirect->arguments + argBytes && parameters.indirect->arguments < end) return true;
+                if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u && begin < parameters.indirect->countAddress + sizeof(std::uint32_t) && parameters.indirect->countAddress < end) return true;
+            }
+            return false;
+        };
+        bool drawBdaChecked = false;
+        bool drawUnattributedBda = false;
+        const auto drawNeedsFullFlush = [&]() -> bool {
+            if (!drawBdaChecked) {
+                drawBdaChecked = true;
+                drawUnattributedBda = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
+            }
+            return drawUnattributedBda;
+        };
+        if (recorder->HasQueuedKeyStores() && (drawNeedsFullFlush() || recorder->AnyQueuedKeyStore(drawTouches))) recorder->FlushKeyStores();
+        if (recorder->HasQueuedStores() && (drawNeedsFullFlush() || recorder->AnyQueuedStore(drawTouches))) recorder->FlushStores();
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
         const auto readsStarted = TickClock::now();
         if (pageTableHandle != VK_NULL_HANDLE && !draw.decodeReads.empty()) {
             processDecodeReads(draw.decodeReads, draw.operation.submission, splitTimers);
         }
-        if (RouteMemory::UploadsPending()) {
+        if (RouteMemory::UploadsPending() && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(drawTouches))) {
             phase = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
             const auto uploadCommands = recorder->Commands();
@@ -13691,6 +13747,7 @@ private:
     struct UnattributedBdaEntry {
         const ShaderRecompiler::RecompileResult* result = nullptr;
         const ShaderRecompiler::CompiledVariant* variant = nullptr;
+        const ShaderRecompiler::IrResourcePlan* plan = nullptr;
         bool unattributedRead = false;
         bool unattributedStore = false;
     };
@@ -13706,15 +13763,17 @@ private:
         const auto* result = stage.program.result.get();
         if (result == nullptr) return false;
         const auto* variant = stage.program.variant.get();
+        const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
         bool unattributed = false;
-        auto& entry = unattributedBdaCache[((reinterpret_cast<std::uintptr_t>(result) ^ reinterpret_cast<std::uintptr_t>(variant)) >> 4u) & (unattributedBdaCache.size() - 1u)];
-        if (entry.result == result && entry.variant == variant) {
+        auto& entry = unattributedBdaCache[((reinterpret_cast<std::uintptr_t>(result) ^ reinterpret_cast<std::uintptr_t>(variant) ^ reinterpret_cast<std::uintptr_t>(plan)) >> 4u) & (unattributedBdaCache.size() - 1u)];
+        if (entry.result == result && entry.variant == variant && entry.plan == plan) {
             unattributed = entry.unattributedRead || entry.unattributedStore;
         } else {
             const std::uint32_t kbDword = variant != nullptr ? variant->info.bindings.KnownBufferDword() : 0u;
             const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
-            const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount);
-            entry = {result, variant, analysis.unattributedRead, analysis.unattributedStore};
+            const auto guestBases = variant != nullptr ? Graphics::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Graphics::KnownBufferGuestBase>{};
+            const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
+            entry = {result, variant, plan, analysis.unattributedRead, analysis.unattributedStore};
             unattributed = analysis.unattributedRead || analysis.unattributedStore;
         }
         if (unattributed) return true;
@@ -13957,9 +14016,6 @@ private:
         std::uint64_t address = 0;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
-        std::uint32_t depth = 0;
-        std::uint32_t mips = 0;
-        std::uint32_t format = 0;
         bool operator==(const StorageShapeKey&) const = default;
     };
     struct StorageShapeKeyHash {
@@ -13967,12 +14023,11 @@ private:
             std::uint64_t h = k.address * 0x9e3779b97f4a7c15ull;
             h ^= (static_cast<std::uint64_t>(k.width) << 32u) | k.height;
             h *= 0xbf58476d1ce4e5b9ull;
-            h ^= (static_cast<std::uint64_t>(k.format) << 32u) | (k.mips << 16u) | (k.depth & 0xffffu);
             return static_cast<std::size_t>(h ^ (h >> 31u));
         }
     };
     static StorageShapeKey storageShapeKeyOf(const Images::SurfaceKey& key) {
-        return {key.address, key.width, key.height, key.depth, key.mips, key.format};
+        return {key.address, key.width, key.height};
     }
 
     std::vector<std::shared_ptr<Images::Surface>> colorsInAttachmentLayout;
@@ -14154,7 +14209,7 @@ private:
     static bool pendingGhostsEnabled() {
         static const bool enabled = [] {
             const char* value = std::getenv("APS5_RECODE_PENDING_GHOSTS");
-            return value != nullptr && std::strcmp(value, "1") == 0;
+            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
         }();
         return enabled;
     }
