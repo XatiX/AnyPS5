@@ -21107,6 +21107,25 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     Require(!overlapped, "a dispatch rewriting the template's data joined a run whose earlier dispatch still reads it");
     recorder.Submit();
     recorder.Sync();
+    const std::array<std::array<std::uint64_t, 3>, 1> wildcardWrite{{{0u, ~std::uint64_t{0}, Recorder::RunAccessBuffer | Recorder::RunAccessWritten}}};
+    const std::array<std::array<std::uint64_t, 3>, 1> wildcardRead{{{0u, ~std::uint64_t{0}, Recorder::RunAccessBuffer}}};
+    const std::array<std::array<std::uint64_t, 3>, 1> narrowRead{{{0x10000u, 0x11000u, Recorder::RunAccessBuffer}}};
+    const std::array<std::array<std::uint64_t, 3>, 1> narrowWrite{{{0x20000u, 0x21000u, Recorder::RunAccessBuffer | Recorder::RunAccessWritten}}};
+    static_cast<void>(recorder.Commands());
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), wildcardWrite);
+    overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), narrowRead, nullptr, overlapped));
+    Require(!overlapped, "a dispatch reading a buffer overlapped an earlier unattributed BDA writer");
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), narrowWrite);
+    overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), wildcardRead, nullptr, overlapped));
+    Require(!overlapped, "a dispatch with unattributed BDA reads overlapped an earlier buffer writer");
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), wildcardRead);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), narrowRead, nullptr, overlapped));
+    Require(overlapped, "two read-only dispatches failed to overlap when one had unattributed BDA reads");
+    recorder.Submit();
+    recorder.Sync();
     std::cout << "data run accesses checked\n";
 }
 

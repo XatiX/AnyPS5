@@ -1322,6 +1322,53 @@ void CheckKnownZeroMarks() {
     CloseHandle(section);
 }
 
+void CheckCoreCapNoAccessResidentDemoteAndEvict() {
+    constexpr std::size_t Large = 2 * Bytes;
+    auto& mappings = Mappings::Get();
+    auto* resident = static_cast<unsigned char*>(mappings.Reserve(nullptr, Large));
+    HANDLE demoteSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Large, nullptr);
+    HANDLE evictSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Large, nullptr);
+    Require(resident && demoteSection && evictSection, "cannot allocate CapNoAccess resident test memory");
+    const auto address = reinterpret_cast<std::uintptr_t>(resident);
+    const auto protectOf = [&](std::size_t offset) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(resident + offset, &info, sizeof(info)) == sizeof(info), "cannot query resident page protection");
+        return info.Protect & 0xffu;
+    };
+    bool held = true;
+
+    mappings.Map(resident, Large, demoteSection, 0, PAGE_READWRITE, true, true);
+    resident[Small] = 0x5a;
+    resident[Bytes + Small] = 0xa5;
+    Require(mappings.TrackProtect(address + Small, Small, Mappings::CapNoAccess, &held) && !held, "cannot apply CapNoAccess before resident demote");
+    Require(protectOf(Small) == PAGE_NOACCESS, "CapNoAccess did not fence resident page before demote");
+    auto* alias = static_cast<unsigned char*>(mappings.MapAlias(address, Large));
+    Require(alias != nullptr, "MapAlias failed to demote resident run with CapNoAccess");
+    Require(alias[Small] == 0x5a && alias[Bytes + Small] == 0xa5, "demoted resident run lost bytes on CapNoAccess page");
+    Require(protectOf(Small) == PAGE_NOACCESS, "demote dropped CapNoAccess protection on shared page");
+    mappings.UnmapAlias(alias);
+    Require(mappings.TrackProtect(address, Large, Mappings::CapNone, &held), "cannot clear CapNoAccess after demote");
+    mappings.Reset(resident, Large);
+    mappings.ForgetSection(demoteSection);
+
+    mappings.Map(resident, Large, evictSection, 0, PAGE_READWRITE, true, true);
+    resident[Small] = 0x3c;
+    resident[Bytes + 2 * Small] = 0xc3;
+    Require(mappings.TrackProtect(address + Small, Small, Mappings::CapNoAccess, &held) && !held, "cannot apply CapNoAccess before resident evict");
+    Require(protectOf(Small) == PAGE_NOACCESS, "CapNoAccess did not fence resident page before evict");
+    mappings.Reset(resident, Large);
+    mappings.TrackProtect(address, Large, Mappings::CapNone, &held);
+    Require(mappings.CoreCapped(address, Large) == 0, "CapNoAccess remained after clearing post-evict");
+    mappings.Map(resident, Large, evictSection, 0, PAGE_READWRITE, true, true);
+    Require(resident[Small] == 0x3c && resident[Bytes + 2 * Small] == 0xc3, "evicted resident run lost bytes on CapNoAccess page");
+    mappings.Reset(resident, Large);
+    mappings.ForgetSection(evictSection);
+
+    VirtualFree(resident, 0, MEM_RELEASE);
+    CloseHandle(evictSection);
+    CloseHandle(demoteSection);
+}
+
 int main(int argc, char** argv) {
     auto* handler = AddVectoredExceptionHandler(1, HandleWrite);
     try {
@@ -1369,6 +1416,7 @@ int main(int argc, char** argv) {
         CheckKnownZeroReadsSkipFirstReadReports();
         CheckKnownZeroMarks();
         CheckResidentRunNoAccessTransitions();
+        CheckCoreCapNoAccessResidentDemoteAndEvict();
         std::cout << "Windows deferred write-watch tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

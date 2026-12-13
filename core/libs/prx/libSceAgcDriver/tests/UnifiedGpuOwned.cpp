@@ -82,6 +82,7 @@ public:
     std::atomic<std::uint64_t> uploads{0};
     std::atomic<bool> bypass{false};
     std::atomic<bool> hidden{false};
+    std::atomic<bool> viewBusy{false};
     std::atomic<std::uint64_t> split{0};
 
     std::uint64_t Completed() override { return completed.load(); }
@@ -97,6 +98,12 @@ public:
         return true;
     }
     std::byte* View(std::uint64_t address, std::size_t bytes) override {
+        if (viewBusy.load()) return nullptr;
+        const auto boundary = split.load();
+        if (hidden.load() || (address < boundary && address + bytes > boundary)) return nullptr;
+        return shadow.data() + (address - base);
+    }
+    std::byte* PatientView(std::uint64_t address, std::size_t bytes) override {
         const auto boundary = split.load();
         if (hidden.load() || (address < boundary && address + bytes > boundary)) return nullptr;
         return shadow.data() + (address - base);
@@ -240,6 +247,27 @@ void testOwnedPagesLandOnFault() {
     const std::array aheadPieces{MemoryCore::MirrorPiece{base + 2 * PageBytes, aheadPiece}};
     core.ApplyLandAhead(due, aheadPieces);
     Expect(fake.shadow[2 * PageBytes + 7] == std::byte{0x9d} && core.Pages().StateOf(base + 2 * PageBytes) == PageState::CpuClean && !core.Written().Any(base + 2 * PageBytes, PageBytes), "batched ApplyLandAhead lands the hot page from the mirror piece");
+
+    const auto staleBefore = core.Counts().faultsOpenedStale;
+    static_cast<void>(core.NoteGpuWrite(base + 6 * PageBytes, PageBytes, 16));
+    std::memset(fake.shadow.data() + 6 * PageBytes, 0x00, PageBytes);
+    std::memset(fake.mirror.data() + 6 * PageBytes, 0xa5, PageBytes);
+    fake.completed.store(16);
+    fake.viewBusy.store(true);
+    std::thread busyReader([&] {
+        const auto v = *reinterpret_cast<volatile std::uint8_t*>(base + 6 * PageBytes + 0x10);
+        static_cast<void>(v);
+    });
+    busyReader.join();
+    Expect(fake.shadow[6 * PageBytes + 0x10] == std::byte{0xa5} && core.Pages().StateOf(base + 6 * PageBytes) == PageState::CpuClean && !core.Written().Any(base + 6 * PageBytes, PageBytes) && core.Counts().faultsOpenedStale == staleBefore, "resolvePage lands via PatientView when View() is contended");
+
+    static_cast<void>(core.NoteGpuWrite(base + 7 * PageBytes, PageBytes, 17));
+    std::memset(fake.shadow.data() + 7 * PageBytes, 0x00, PageBytes);
+    std::memset(fake.mirror.data() + 7 * PageBytes, 0x5a, PageBytes);
+    fake.completed.store(17);
+    core.FlushGpuWrites(base + 7 * PageBytes, PageBytes);
+    fake.viewBusy.store(false);
+    Expect(fake.shadow[7 * PageBytes + 0x20] == std::byte{0x5a} && core.Pages().StateOf(base + 7 * PageBytes) == PageState::CpuClean && !core.Written().Any(base + 7 * PageBytes, PageBytes), "FlushGpuWrites lands via PatientView when View() is contended");
 
     RemoveVectoredExceptionHandler(handler);
     core.SetHost(nullptr);

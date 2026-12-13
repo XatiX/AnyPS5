@@ -50,6 +50,8 @@ struct WriteIndexOutcomes {
     std::uint64_t builds = 0;
 };
 WriteIndexOutcomes WriteIndexOutcomesCounted();
+using ExternalTextureCacheReclaimer = std::uint64_t (*)(std::uint64_t bytes);
+void SetExternalTextureCacheReclaimer(ExternalTextureCacheReclaimer reclaimer);
 std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage = false);
 std::uint64_t StorageReclaimScans();
 struct StorageTextureBudgetSnapshot {

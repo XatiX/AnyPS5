@@ -48,6 +48,7 @@ public:
     void Free(const PooledMemory& allocation);
     [[nodiscard]] PoolCounts Counts() const;
     [[nodiscard]] VkDevice Device() const { return device; }
+    [[nodiscard]] std::uint64_t ReleaseSpares();
 
 private:
     struct Block {
@@ -84,6 +85,7 @@ private:
 [[nodiscard]] PoolCounts TotalPoolCounts();
 [[nodiscard]] bool PoolsImages();
 [[nodiscard]] std::uint64_t TakePressureReliefBytes();
+[[nodiscard]] std::uint64_t ReleaseAllSpares();
 
 }
 

@@ -1492,6 +1492,7 @@ struct Recorder::ProgressWatcher {
                 if (result == VK_TIMEOUT) continue;
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
+                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     watching.store(false, std::memory_order_release);
                     return;
                 }

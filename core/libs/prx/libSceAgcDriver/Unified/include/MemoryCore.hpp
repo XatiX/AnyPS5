@@ -96,6 +96,7 @@ public:
     void lock();
     bool try_lock();
     void unlock();
+    static bool HeldByThisThread() noexcept;
 
 private:
 #ifdef _WIN32
@@ -302,6 +303,8 @@ private:
     };
 
     static std::uint64_t PageHash(std::uint64_t page);
+    static bool tryPageHash(std::uint64_t page, std::uint64_t& hash);
+    static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
     static bool checksResidentFirst();
     bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
@@ -321,13 +324,13 @@ private:
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
     void landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
-    void openWithPreImage(std::uint64_t page);
+    void openWithPreImage(std::uint64_t page, std::byte* preResolvedView = nullptr);
     void keepSharedPreImage(std::uint64_t page);
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
     void noteHot(std::uint64_t page);
     void noteWriteBack(std::uint64_t page);
     const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
-    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {});
+    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr);
     void resolverLoop();
 
     std::mutex hashMutex;
@@ -345,6 +348,7 @@ private:
         std::uint64_t page = 0;
         std::uint64_t gen = 0;
         std::uint64_t allocGen = 0;
+        std::uint64_t mapGen = 0;
     };
     std::array<ReadablePageEntry, 4096> readablePageFast{};
     std::atomic<std::uint64_t> consumeEpoch{1};

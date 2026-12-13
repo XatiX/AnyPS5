@@ -235,12 +235,35 @@ static void CheckStress() {
     ReleaseRegion(mappings, region);
 }
 
+static void CheckThreadExitReleasesPlainSlot() {
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * Granule, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory) + 64;
+    const std::size_t threadsToRun = GuestArena::WindowsMappings::PlainThreads + 32;
+    std::atomic<std::size_t> successes{0};
+    for (std::size_t index = 0; index < threadsToRun; ++index) {
+        std::thread worker([&] {
+            if (mappings.TryBeginPlainHostWrite(address, 16)) {
+                if (mappings.PlainWriteOpen(address, 16) && mappings.EndPlainHostWrite(address, 16)) {
+                    successes.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+        worker.join();
+    }
+    Require(successes.load() == threadsToRun);
+    Require(!mappings.PlainWriteOpen(address, 16));
+    Require(VirtualFree(memory, 0, MEM_RELEASE));
+}
+
 int main() {
     try {
         CheckPrivateMemoryIsPlain();
         CheckViewsAreInterest();
         CheckZeroMarksAndCollect();
         CheckOwnedArmingRacesPlainWrites();
+        CheckThreadExitReleasesPlainSlot();
         CheckStress();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

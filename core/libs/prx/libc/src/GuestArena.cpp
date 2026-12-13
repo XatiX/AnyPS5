@@ -921,6 +921,11 @@ bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, 
     return OwnedByGuest(source, bytes) && (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
 }
 
+bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    return destination != nullptr && bytes <= std::numeric_limits<std::uintptr_t>::max() - source && (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
+}
+
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal) {
     if (!OwnedByGuest(source, bytes)) return false;
     const auto result = (HasAvx2() ? GuardedCompareAvx2 : GuardedCompare)(source, expected, bytes);

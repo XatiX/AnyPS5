@@ -912,6 +912,7 @@ void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer
     const auto patch = replaceRange(pointer, bytes, false, readable, writable, gpu, gpuWritable);
     for (const auto& [begin, end] : patch.extents) recordReplaced(mutation, begin, end);
     StagedPatch staged(patch);
+    mapGeneration.fetch_add(1, std::memory_order_acq_rel);
     apply();
     staged.apply();
     noteMapChange(mutation);
@@ -946,6 +947,7 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !allocationRemains(range, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);
+        mapGeneration.fetch_add(1, std::memory_order_acq_rel);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         staged.apply();
         noteMapChange(mutation);

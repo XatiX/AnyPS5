@@ -50,13 +50,16 @@ class PipelineCacheSynchronization {
 public:
     using PipelineUseLock = std::shared_lock<std::shared_mutex>;
     using SnapshotLock = std::unique_lock<std::shared_mutex>;
+    using GraphicsPipelineCreateLock = std::unique_lock<std::mutex>;
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
     SnapshotLock TryLockForSnapshot() const { return SnapshotLock(mutex, std::try_to_lock); }
+    GraphicsPipelineCreateLock LockForGraphicsPipelineCreate() const { return GraphicsPipelineCreateLock(graphicsCreateMutex); }
 
 private:
     mutable PrimedSharedMutex mutex;
+    mutable std::mutex graphicsCreateMutex;
 };
 
 inline void Require(bool condition, const std::string& reason) {
@@ -375,6 +378,9 @@ struct Context {
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {
         return pipelineCacheSynchronization != nullptr ? pipelineCacheSynchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
+    }
+    PipelineCacheSynchronization::GraphicsPipelineCreateLock LockGraphicsPipelineCreate() const {
+        return pipelineCacheSynchronization != nullptr && pipelineCache != VK_NULL_HANDLE ? pipelineCacheSynchronization->LockForGraphicsPipelineCreate() : PipelineCacheSynchronization::GraphicsPipelineCreateLock{};
     }
     VertexInputCache* vertexInputs = nullptr;
     VertexBufferFormats* vertexFormats = nullptr;

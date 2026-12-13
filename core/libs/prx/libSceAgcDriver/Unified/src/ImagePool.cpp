@@ -310,6 +310,12 @@ std::uint64_t ImagePool::releaseSpares() {
     return released;
 }
 
+std::uint64_t ImagePool::ReleaseSpares() {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0u;
+    return releaseSpares() * blockBytes;
+}
+
 void ImagePool::Free(const PooledMemory& allocation) {
     if (allocation.memory == VK_NULL_HANDLE) return;
     if (allocation.dedicated) {
@@ -399,6 +405,21 @@ std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context) {
 bool PoolsImages() {
     static const bool pooled = std::getenv("APS5_RECODE_NO_IMAGE_POOL") == nullptr;
     return pooled;
+}
+
+std::uint64_t ReleaseAllSpares() {
+    auto& registry = poolRegistry();
+    std::vector<std::shared_ptr<ImagePool>> live;
+    {
+        std::unique_lock lock(registry.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return 0u;
+        for (const auto& [device, held] : registry.pools) {
+            if (auto pool = held.lock()) live.push_back(std::move(pool));
+        }
+    }
+    std::uint64_t freed = 0;
+    for (const auto& pool : live) freed += pool->ReleaseSpares();
+    return freed;
 }
 
 }

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include <algorithm>
@@ -361,6 +362,67 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     return Found{surface, false};
 }
 
+namespace {
+
+struct SurfaceTableRegistry {
+    std::mutex mutex;
+    std::vector<SurfaceTable*> tables;
+};
+
+SurfaceTableRegistry& surfaceTableRegistry() {
+    static auto* registry = new SurfaceTableRegistry;
+    return *registry;
+}
+
+std::uint64_t reclaimAllSurfaceTables(std::uint64_t bytes) {
+    if (bytes == 0u) return 0u;
+    auto& registry = surfaceTableRegistry();
+    std::unique_lock lock(registry.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0u;
+    std::uint64_t reclaimed = 0;
+    for (SurfaceTable* table : registry.tables) {
+        if (reclaimed >= bytes) break;
+        reclaimed += table->Reclaim(bytes - reclaimed);
+    }
+    return reclaimed + ReleaseAllSpares();
+}
+
+}
+
+SurfaceTable::SurfaceTable(SurfaceDevice& device, const Events::ChangeLog& shared, const Events::ChangeLog& gpuWrites, std::uint64_t budgetBytes) : device(device), shared(shared), gpuWrites(gpuWrites), budget(budgetBytes) {
+    auto& registry = surfaceTableRegistry();
+    std::lock_guard lock(registry.mutex);
+    registry.tables.push_back(this);
+    Graphics::SetExternalTextureCacheReclaimer(reclaimAllSurfaceTables);
+}
+
+SurfaceTable::~SurfaceTable() {
+    auto& registry = surfaceTableRegistry();
+    std::lock_guard lock(registry.mutex);
+    std::erase(registry.tables, this);
+}
+
+std::uint64_t SurfaceTable::Reclaim(std::uint64_t bytes) {
+    if (bytes == 0u) return 0u;
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0u;
+    return reclaimLocked(bytes);
+}
+
+void SurfaceTable::evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface) {
+    watchLife("evicted", *surface);
+    surface->retired = true;
+    RaiseGeneration(*surface);
+    retiredSurfaces.push_back(surface);
+    const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
+    retiredLog.emplace_back(serial, surface.get());
+    if (retiredLog.size() > RetiredLogEntries) retiredLog.pop_front();
+    dropStale(*surface);
+    unindexSurface(*surface);
+    heldBytes -= key.bytes;
+    counts.evicted++;
+}
+
 void SurfaceTable::evict() {
     std::vector<std::pair<std::uint64_t, SurfaceKey>> order;
     order.reserve(surfaces.size());
@@ -374,32 +436,42 @@ void SurfaceTable::evict() {
             counts.evictionsKept++;
             continue;
         }
-        watchLife("evicted", *found->second);
-        found->second->retired = true;
-        RaiseGeneration(*found->second);
-        retiredSurfaces.push_back(found->second);
-        const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
-        retiredLog.emplace_back(serial, found->second.get());
-        if (retiredLog.size() > RetiredLogEntries) retiredLog.pop_front();
-        dropStale(*found->second);
-        unindexSurface(*found->second);
-        heldBytes -= key.bytes;
+        evictEntryLocked(key, found->second);
         surfaces.erase(found);
-        counts.evicted++;
     }
 }
 
-void SurfaceTable::reclaimLocked(std::uint64_t bytes) {
+std::uint64_t SurfaceTable::reclaimLocked(std::uint64_t bytes) {
     std::uint64_t reclaimed = 0;
     for (auto it = parked.begin(); it != parked.end() && reclaimed < bytes;) {
         if (it->second.use_count() == 1) {
             reclaimed += it->first.bytes;
             parkedBytes -= it->first.bytes;
+            counts.releasedForMemory++;
             it = parked.erase(it);
         } else {
             ++it;
         }
     }
+    if (reclaimed < bytes && surfaces.size() > 1u) {
+        std::vector<std::pair<std::uint64_t, SurfaceKey>> order;
+        order.reserve(surfaces.size());
+        for (const auto& [key, surface] : surfaces) {
+            if (!surface->gpuNewer && !surface->refreshing && surface->state == State::Ready && surface->device != nullptr && surface->device.use_count() == 1) {
+                order.emplace_back(surface->used, key);
+            }
+        }
+        std::ranges::sort(order, {}, &std::pair<std::uint64_t, SurfaceKey>::first);
+        for (const auto& [used, key] : order) {
+            if (reclaimed >= bytes || surfaces.size() <= 1u) break;
+            const auto found = surfaces.find(key);
+            if (found == surfaces.end()) continue;
+            evictEntryLocked(key, found->second);
+            surfaces.erase(found);
+            reclaimed += key.bytes;
+        }
+    }
+    return reclaimed;
 }
 
 std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeWork() {

@@ -70,6 +70,7 @@ struct IndirectPrepatchItem {
     const Resolve::ResolvedDraw* draw = nullptr;
     const Pm4::DrawParameters* parameters = nullptr;
 };
+[[nodiscard]] bool DrawHasNonTargetWrite(const Resolve::ResolvedDraw& draw);
 [[nodiscard]] bool NeedsIndirectPrepatch(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
 void PrepatchIndirectArguments(const Graphics::Context& context, std::span<const IndirectPrepatchItem> items);
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>& reads, std::string& reason);

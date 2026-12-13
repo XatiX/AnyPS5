@@ -183,7 +183,10 @@ void PrintLifeOver(std::uint64_t address, std::uint64_t bytes, std::size_t limit
 
 class SurfaceTable {
 public:
-    SurfaceTable(SurfaceDevice& device, const Events::ChangeLog& shared, const Events::ChangeLog& gpuWrites, std::uint64_t budgetBytes = 0) : device(device), shared(shared), gpuWrites(gpuWrites), budget(budgetBytes) {}
+    SurfaceTable(SurfaceDevice& device, const Events::ChangeLog& shared, const Events::ChangeLog& gpuWrites, std::uint64_t budgetBytes = 0);
+    ~SurfaceTable();
+    SurfaceTable(const SurfaceTable&) = delete;
+    SurfaceTable& operator=(const SurfaceTable&) = delete;
 
     [[nodiscard]] std::optional<Found> Find(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason);
     [[nodiscard]] std::optional<Found> FindResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason);
@@ -216,6 +219,7 @@ public:
     [[nodiscard]] std::shared_ptr<Surface> Seed(const std::shared_ptr<Surface>& surface);
     [[nodiscard]] std::string OwnersLine() const;
     [[nodiscard]] TableCounts TakeCounts();
+    [[nodiscard]] std::uint64_t Reclaim(std::uint64_t bytes);
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::uint64_t HeldBytes() const;
     [[nodiscard]] std::uint64_t ParkedMemory() const;
@@ -247,7 +251,8 @@ private:
     };
 
     void evict();
-    void reclaimLocked(std::uint64_t bytes);
+    void evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface);
+    std::uint64_t reclaimLocked(std::uint64_t bytes);
     void dropStale(Surface& surface);
     void indexSurface(const std::shared_ptr<Surface>& surface);
     void unindexSurface(const Surface& surface);

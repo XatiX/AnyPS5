@@ -262,6 +262,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         lock.unlock();
         VkResult created;
         {
+            auto graphicsCreateLock = context.LockGraphicsPipelineCreate();
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
             created = context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
         }
@@ -307,6 +308,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
     VkPipeline pipeline = VK_NULL_HANDLE;
     lock.unlock();
     {
+        auto graphicsCreateLock = context.LockGraphicsPipelineCreate();
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline), "vkCreateGraphicsPipelines link");
     }
@@ -337,6 +339,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
             create.layout = libraryLayout;
             VkPipeline result = VK_NULL_HANDLE;
             const auto pipelineCreationResult = [&] {
+                auto graphicsCreateLock = cacheSynchronization != nullptr && cache != VK_NULL_HANDLE ? cacheSynchronization->LockForGraphicsPipelineCreate() : PipelineCacheSynchronization::GraphicsPipelineCreateLock{};
                 auto pipelineCacheLock = cacheSynchronization != nullptr ? cacheSynchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
                 return createPipelines(slot->device, cache, 1, &create, nullptr, &result);
             }();

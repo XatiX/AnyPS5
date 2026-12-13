@@ -2238,7 +2238,10 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         source = InputSource::Mirrored;
         return input;
     }
-    const bool gpu = pages.GpuWrittenIn(address, bytes) || (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes);
+    const bool liveGpu = (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes) ||
+        (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
+    const bool cpuOverridesGpuWritten = !quiet && !liveGpu && pages.NoGpuOwnedIn(address, bytes);
+    const bool gpu = liveGpu || (pages.GpuWrittenIn(address, bytes) && !cpuOverridesGpuWritten);
     const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
     if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
         source = InputSource::Written;
@@ -2254,7 +2257,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
                 return input;
             }
             const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
-            const auto consumed = RouteMemory::ConsumeIn(range);
+            const auto consumed = RouteMemory::ConsumeIn(range, true);
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
             if (!rehashEveryDraw && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u)) && pages.NoFaultsIn(address, bytes, 32768u)) {
                 cEntry = {address, bytes, consumed == 0u ? epoch : 0u, submission};
@@ -2879,15 +2882,83 @@ public:
         return false;
     }
 
+    static bool prepatchPagesSafe(std::uint64_t address, std::uint64_t bytes) {
+        if (bytes == 0u) return false;
+        const auto& pages = MemoryCore::Get().Pages();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
+        if (!pages.NoDirtyIn(span, 32768u)) return false;
+        const auto first = address & ~(PageBytes - 1u);
+        const auto end = address + bytes;
+        for (auto page = first; page < end; page += PageBytes) {
+            const auto state = pages.StateOf(page);
+            if (state == PageState::CpuDirty || state == PageState::Reserved) return false;
+        }
+        return true;
+    }
+
+    template<typename TVisit>
+    static void forEachStageKnownBuffer(const Resolve::ResolvedStage& stage, TVisit&& visit) {
+        if (!stage.knownBuffers.empty()) {
+            for (const auto& kb : stage.knownBuffers) visit(kb.address, kb.bytes, kb.written);
+            return;
+        }
+        const auto* variant = stage.program.variant.get();
+        const auto* capture = stage.program.capture.get();
+        if (variant == nullptr || capture == nullptr) return;
+        const auto& infos = variant->info.info.knownBuffers;
+        const auto& values = capture->snapshot.knownBuffers;
+        for (std::size_t index = 0; index < infos.size() && index < values.size(); ++index) {
+            const auto [address, bytes] = Resolve::KnownBufferSpan(infos[index], values[index]);
+            visit(address, bytes, infos[index].written);
+        }
+    }
+
+    static bool layoutUsesGds(const Bindings::Layout& layout) {
+        for (const auto& binding : layout.bindings) {
+            if (binding.source == Bindings::Source::Gds) return true;
+        }
+        return false;
+    }
+
+    bool DrawHasNonTargetWrite(const Resolve::ResolvedDraw& draw) {
+        if (!draw.complete || layoutUsesGds(draw.layout)) return true;
+        for (std::size_t index = 0; index < draw.uses.size(); ++index) {
+            if (draw.uses[index].write && draw.uses[index].size != 0u && !(index >= draw.targetBegin && index < draw.targetEnd)) return true;
+        }
+        for (const auto& stage : draw.stages) {
+            for (const auto& kb : stage.knownBuffers) {
+                if (kb.written) return true;
+            }
+            if (stage.knownBuffers.empty() && stage.program.variant != nullptr) {
+                for (const auto& info : stage.program.variant->info.info.knownBuffers) {
+                    if (info.written) return true;
+                }
+            }
+        }
+        std::lock_guard lock(mutex);
+        for (const auto& stage : draw.stages) {
+            if (shaderStoresThroughAddresses(stage.program.result.get())) return true;
+        }
+        return false;
+    }
+
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {
         if (!indirectPrepatchEnabled() || context.recorder == nullptr || !parameters.indirect || draw.state == nullptr || draw.state->stages.mesh.has_value()) return false;
         const auto& args = *parameters.indirect;
-        if (args.countIndirect || args.RangeBytes() == 0u || !PatchableArguments(args)) return false;
+        const auto rangeBytes = args.RangeBytes();
+        if (args.countIndirect || rangeBytes == 0u || !PatchableArguments(args)) return false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
         const bool drawsAnyCount = !indirectCountGuardEnabled();
         if (!(rewritten || minOneInstance() || !drawsAnyCount)) return false;
+        if (!prepatchPagesSafe(args.arguments, rangeBytes)) return false;
+        if (context.recorder->QueuedStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes)) || context.recorder->QueuedKeyStoreOverlaps(args.arguments, static_cast<std::size_t>(rangeBytes))) return false;
+        if (auto* table = Resolve::Surfaces(); table != nullptr && !table->StaleOverlapping(args.arguments, rangeBytes).empty()) return false;
         std::lock_guard lock(mutex);
+        if (!pendingGhosts.empty()) {
+            const std::pair<std::uint64_t, std::uint64_t> range{args.arguments, rangeBytes};
+            if (pendingGhostsOverlap(std::span(&range, 1))) return false;
+        }
         const auto serial = context.recorder->OpenBatchSerial();
         const PrepatchedArgumentKey key{draw.operation.queue, draw.operation.submission, draw.operation.packetOffset};
         if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) return false;
@@ -2901,6 +2972,11 @@ public:
         if (!attach(context, attachReason) || ring == nullptr || !space.has_value() || ringAddress == 0u) return;
         auto* recorder = context.recorder;
         const auto commands = recorder->Commands();
+        if (RouteMemory::UploadsPending()) {
+            std::vector<std::shared_ptr<void>> kept;
+            if (RouteMemory::RecordUploads(commands, kept) != 0u) totals.residencyLands++;
+            for (auto& object : kept) recorder->Keep(std::move(object));
+        }
         const auto serial = recorder->OpenBatchSerial();
         const auto completed = recorder->CompletedThrough();
         if (prepatchedSerial != serial) {
@@ -2912,6 +2988,7 @@ public:
         const bool drawsAnyCount = !indirectCountGuardEnabled();
         thread_local std::vector<Graphics::Recorder::DrawArgumentBatchItem> gpuBatch;
         gpuBatch.clear();
+        auto* surfaceTable = Resolve::Surfaces();
         for (const auto& item : items) {
             if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr || item.draw->state->stages.mesh.has_value()) continue;
             const auto& args = *item.parameters->indirect;
@@ -2919,6 +2996,13 @@ public:
             if (bytes == 0u || args.countIndirect || !PatchableArguments(args)) continue;
             const bool rewritten = args.vertexRule == Rule::Constant || args.instanceRule == Rule::Constant;
             if (!(rewritten || minOneInstance() || !drawsAnyCount)) continue;
+            if (!prepatchPagesSafe(args.arguments, bytes)) continue;
+            if (recorder->QueuedStoreOverlaps(args.arguments, bytes) || recorder->QueuedKeyStoreOverlaps(args.arguments, bytes)) continue;
+            if (surfaceTable != nullptr && !surfaceTable->StaleOverlapping(args.arguments, bytes).empty()) continue;
+            if (!pendingGhosts.empty()) {
+                const std::pair<std::uint64_t, std::uint64_t> range{args.arguments, bytes};
+                if (pendingGhostsOverlap(std::span(&range, 1))) continue;
+            }
             const PrepatchedArgumentKey key{item.draw->operation.queue, item.draw->operation.submission, item.draw->operation.packetOffset};
             if (const auto found = prepatchedArguments.find(key); found != prepatchedArguments.end() && found->second.serial == serial) continue;
             if (!mirrorPart("args")) continue;
@@ -2943,6 +3027,7 @@ public:
                     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
                 }
             }
+            recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
             prepatchedArguments.insert_or_assign(key, PrepatchedArgument{*placed, bytes, serial});
             totals.patchedArguments++;
             anyPatched = true;
@@ -4932,6 +5017,14 @@ private:
             }
             if (serveTimers) totals.serveSub[3] += elapsed(mappedMark);
             if (mapped != 0u) {
+                if (cpuDirty && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
+                    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
+                    if (RouteMemory::ConsumeIn(dirtySpan, true) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
+                        std::vector<std::shared_ptr<void>> kept;
+                        static_cast<void>(RouteMemory::RecordUploads(context.recorder->Commands(), kept));
+                        for (auto& object : kept) context.recorder->Keep(std::move(object));
+                    }
+                }
                 totals.knownMapped++;
                 noteKnownPath("mapped", address, bytes);
                 tallyKnownPath(stage, "mapped");
@@ -6451,7 +6544,15 @@ private:
             }
         }
         const bool fromGuest = pending && knownPendingFromGuest();
-        if (!fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes)) {
+        const bool gpuWrittenPage = !fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes);
+        bool cpuOverridesGpuWritten = false;
+        if (gpuWrittenPage && !pending && !isQuiet) {
+            if ((checkedNotOwned || (MemoryCore::Get().Pages().NoGpuOwnedIn(address, bytes) && (checkedNotOwned = true))) &&
+                (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
+                cpuOverridesGpuWritten = true;
+            }
+        }
+        if (gpuWrittenPage && !cpuOverridesGpuWritten) {
             if (outGpuWritten != nullptr) *outGpuWritten = true;
             totals.knownGpuWritten++;
             return 0u;
@@ -9149,8 +9250,15 @@ private:
             if (GuestMemory::Accessible(record, 32u, false)) std::memcpy(lastArgumentsCpu.data(), record, 32u);
             lastArgumentsGpu = MemoryCore::Get().Pages().GpuWrittenIn(address, bytes) || gpuPending(address, bytes);
         }
+        const auto consumeCpuArg = [&] {
+            const auto& pages = MemoryCore::Get().Pages();
+            if (pages.GpuWrittenIn(address, bytes) || !pages.NoGpuOwnedIn(address, bytes) || gpuPending(address, bytes)) return;
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> argSpan{{{address, static_cast<std::uint64_t>(bytes)}}};
+            if (!pages.NoDirtyIn(argSpan, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(argSpan, true));
+        };
         const bool stream = streamServes() && MemoryCore::Get().Pages().StreamIn(address, bytes);
         if (mirrorPart("args") && argumentsFromMirror() && !stream) {
+            consumeCpuArg();
             if (const auto input = mirrorInput(address, bytes)) {
                 buffer = input->buffer;
                 offset = input->offset;
@@ -9183,6 +9291,7 @@ private:
         }
         if (stream) StreamMemory::Demote(address, bytes, StreamReason::MirrorArguments);
         if (mirrorPart("args")) {
+            consumeCpuArg();
             if (const auto input = mirrorInput(address, bytes)) {
                 buffer = input->buffer;
                 offset = input->offset;
@@ -9371,10 +9480,23 @@ private:
 
         markHangPhase(context, *recorder, 1u);
         const bool computeHasQueuedStores = recorder->HasQueuedKeyStores() || recorder->HasQueuedStores();
+        const bool dispatchUsesGds = layoutUsesGds(dispatch.layout);
+        const bool dispatchUsesGpuImages = gpuImagesProgram(dispatch) != nullptr;
+        const auto* dispatchGpuTable = dispatchUsesGpuImages ? GpuImages::Installed() : nullptr;
         const auto computeTouches = [&](std::uint64_t begin, std::uint64_t end) -> bool {
+            if (dispatchUsesGds) {
+                const auto gds = Pm4::GdsAddress();
+                if (begin < gds + Pm4::GdsBytes && gds < end) return true;
+            }
+            if (dispatchUsesGpuImages && (dispatchGpuTable == nullptr || dispatchGpuTable->OverlapsLive(begin, end))) return true;
             for (const auto& use : dispatch.uses) {
                 if (use.size != 0u && begin < use.address + use.size && use.address < end) return true;
             }
+            bool kbHit = false;
+            forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool) {
+                if (!kbHit && address != 0u && bytes != 0u && begin < address + bytes && address < end) kbHit = true;
+            });
+            if (kbHit) return true;
             for (const auto& [rBegin, rBytes] : dispatch.decodeReads) {
                 if (rBytes != 0u && begin < rBegin + rBytes && rBegin < end) return true;
             }
@@ -9385,13 +9507,22 @@ private:
             return false;
         };
         bool computeBdaChecked = false;
-        bool computeUnattributedBda = false;
-        const auto computeNeedsFullFlush = [&]() -> bool {
+        bool computeUnattributedRead = false;
+        bool computeUnattributedStore = false;
+        const auto checkComputeBda = [&]() {
             if (!computeBdaChecked) {
                 computeBdaChecked = true;
-                computeUnattributedBda = pageTableHandle != VK_NULL_HANDLE && shaderHasUnattributedBdaAccess(stage);
+                if (pageTableHandle != VK_NULL_HANDLE) {
+                    const auto [reads, stores] = shaderUnattributedBdaAccess(stage);
+                    computeUnattributedRead = reads;
+                    computeUnattributedStore = stores;
+                }
             }
-            return computeUnattributedBda;
+        };
+        const auto computeNeedsFullFlush = [&]() -> bool {
+            if (!dispatch.complete) return true;
+            checkComputeBda();
+            return computeUnattributedRead || computeUnattributedStore;
         };
         if (computeHasQueuedStores) {
             if (recorder->HasQueuedKeyStores() && (computeNeedsFullFlush() || recorder->AnyQueuedKeyStore(computeTouches))) recorder->FlushKeyStores();
@@ -9403,6 +9534,7 @@ private:
         if (pageTableHandle != VK_NULL_HANDLE && !dispatch.decodeReads.empty()) {
             processDecodeReads(dispatch.decodeReads, dispatch.operation.submission, splitTimers);
         }
+        consumeLargeKnownReads(std::span<const Resolve::ResolvedStage>(&stage, 1u), dispatch.operation.submission, splitTimers);
         if (RouteMemory::UploadsPending() && (!recorder->RunOpen() || computeNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(computeTouches))) {
             const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
             std::vector<std::shared_ptr<void>> kept;
@@ -9450,6 +9582,23 @@ private:
                 } else {
                     runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessImage});
                 }
+            }
+            if (dispatchUsesGds) {
+                const auto gds = Pm4::GdsAddress();
+                runAccessScratch.push_back({gds, gds + Pm4::GdsBytes, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+            }
+            forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool isWritten) {
+                if (address != 0u && bytes != 0u) {
+                    runAccessScratch.push_back({address, address + bytes, Graphics::Recorder::RunAccessBuffer | (isWritten ? Graphics::Recorder::RunAccessWritten : 0u)});
+                }
+            });
+            if (!dispatch.complete) {
+                runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+                runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessImage | Graphics::Recorder::RunAccessWritten});
+            } else if (pageTableHandle != VK_NULL_HANDLE) {
+                checkComputeBda();
+                if (computeUnattributedStore) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+                else if (computeUnattributedRead) runAccessScratch.push_back({0u, ~std::uint64_t{0}, Graphics::Recorder::RunAccessBuffer});
             }
             mergeRunAccesses(runAccessScratch);
         }
@@ -11245,6 +11394,11 @@ private:
                 const auto readInput = [&](std::uint64_t address, std::uint64_t size, bool& mirrored) -> std::optional<DrawInput> {
                     mirrored = false;
                     if (mirrorPart("args")) {
+                        const auto& pages = MemoryCore::Get().Pages();
+                        if (!pages.GpuWrittenIn(address, size) && pages.NoGpuOwnedIn(address, size) && !gpuPending(address, size)) {
+                            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> argSpan{{{address, size}}};
+                            if (!pages.NoDirtyIn(argSpan, 32768u)) static_cast<void>(RouteMemory::ConsumeIn(argSpan, true));
+                        }
                         if (auto input = mirrorInput(address, size)) {
                             mirrored = true;
                             return input;
@@ -11374,9 +11528,24 @@ private:
 
         markHangPhase(context, *recorder, 1u);
         const auto storesStarted = TickClock::now();
+        const bool drawUsesGds = layoutUsesGds(draw.layout);
+        const bool drawUsesGpuImages = gpuImagesProgram(draw) != nullptr;
+        const auto* drawGpuTable = drawUsesGpuImages ? GpuImages::Installed() : nullptr;
         const auto drawTouches = [&](std::uint64_t begin, std::uint64_t end) -> bool {
+            if (drawUsesGds) {
+                const auto gds = Pm4::GdsAddress();
+                if (begin < gds + Pm4::GdsBytes && gds < end) return true;
+            }
+            if (drawUsesGpuImages && (drawGpuTable == nullptr || drawGpuTable->OverlapsLive(begin, end))) return true;
             for (const auto& use : draw.uses) {
                 if (use.size != 0u && begin < use.address + use.size && use.address < end) return true;
+            }
+            bool kbHit = false;
+            for (const auto& stage : stages) {
+                forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool) {
+                    if (!kbHit && address != 0u && bytes != 0u && begin < address + bytes && address < end) kbHit = true;
+                });
+                if (kbHit) return true;
             }
             for (const auto& [rBegin, rBytes] : draw.decodeReads) {
                 if (rBytes != 0u && begin < rBegin + rBytes && rBegin < end) return true;
@@ -11393,11 +11562,23 @@ private:
                 if (parameters.indirect->arguments != 0u && argBytes != 0u && begin < parameters.indirect->arguments + argBytes && parameters.indirect->arguments < end) return true;
                 if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u && begin < parameters.indirect->countAddress + sizeof(std::uint32_t) && parameters.indirect->countAddress < end) return true;
             }
+            for (const auto& color : state.colors) {
+                if (color.dccAddress != 0u) {
+                    const auto dccBytes = Graphics::DccKeyBytes(color.bytes);
+                    if (dccBytes != 0u && begin < color.dccAddress + dccBytes && color.dccAddress < end) return true;
+                }
+                if (color.cmaskAddress != 0u && color.cmaskBytes != 0u && begin < color.cmaskAddress + color.cmaskBytes && color.cmaskAddress < end) return true;
+            }
+            if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u) {
+                const auto htileBytes = depthRecord->HtileBytes();
+                if (begin < state.depth->htileAddress + htileBytes && state.depth->htileAddress < end) return true;
+            }
             return false;
         };
         bool drawBdaChecked = false;
         bool drawUnattributedBda = false;
         const auto drawNeedsFullFlush = [&]() -> bool {
+            if (!draw.complete) return true;
             if (!drawBdaChecked) {
                 drawBdaChecked = true;
                 drawUnattributedBda = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
@@ -11412,6 +11593,7 @@ private:
         if (pageTableHandle != VK_NULL_HANDLE && !draw.decodeReads.empty()) {
             processDecodeReads(draw.decodeReads, draw.operation.submission, splitTimers);
         }
+        consumeLargeKnownReads(stages, draw.operation.submission, splitTimers);
         if (RouteMemory::UploadsPending() && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(drawTouches))) {
             phase = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
@@ -13740,6 +13922,7 @@ private:
         std::uint64_t epoch = 0;
         std::uint64_t submission = 0;
     };
+
     struct StoresThroughAddrEntry {
         const ShaderRecompiler::RecompileResult* result = nullptr;
         bool stores = false;
@@ -13759,28 +13942,50 @@ private:
         entry = {result, stores};
         return stores;
     }
-    bool shaderHasUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
+    std::pair<bool, bool> shaderUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
         const auto* result = stage.program.result.get();
-        if (result == nullptr) return false;
+        if (result == nullptr) return {false, false};
         const auto* variant = stage.program.variant.get();
         const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
-        bool unattributed = false;
+        bool unattributedRead = false;
+        bool unattributedStore = false;
         auto& entry = unattributedBdaCache[((reinterpret_cast<std::uintptr_t>(result) ^ reinterpret_cast<std::uintptr_t>(variant) ^ reinterpret_cast<std::uintptr_t>(plan)) >> 4u) & (unattributedBdaCache.size() - 1u)];
         if (entry.result == result && entry.variant == variant && entry.plan == plan) {
-            unattributed = entry.unattributedRead || entry.unattributedStore;
+            unattributedRead = entry.unattributedRead;
+            unattributedStore = entry.unattributedStore;
         } else {
             const std::uint32_t kbDword = variant != nullptr ? variant->info.bindings.KnownBufferDword() : 0u;
             const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
             const auto guestBases = variant != nullptr ? Graphics::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Graphics::KnownBufferGuestBase>{};
             const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
             entry = {result, variant, plan, analysis.unattributedRead, analysis.unattributedStore};
-            unattributed = analysis.unattributedRead || analysis.unattributedStore;
+            unattributedRead = analysis.unattributedRead;
+            unattributedStore = analysis.unattributedStore;
         }
-        if (unattributed) return true;
-        for (const auto& kb : stage.knownBuffers) {
-            if (kb.pointer && kb.address != 0u && kb.bytes == 0u) return true;
+        if (!stage.knownBuffers.empty()) {
+            for (const auto& kb : stage.knownBuffers) {
+                if (kb.pointer && kb.address != 0u && kb.bytes == 0u) {
+                    unattributedRead = true;
+                    if (kb.written) unattributedStore = true;
+                }
+            }
+        } else if (variant != nullptr && stage.program.capture != nullptr) {
+            const auto& infos = variant->info.info.knownBuffers;
+            const auto& values = stage.program.capture->snapshot.knownBuffers;
+            for (std::size_t index = 0; index < infos.size() && index < values.size(); ++index) {
+                if (!infos[index].Pointer()) continue;
+                const auto [address, bytes] = Resolve::KnownBufferSpan(infos[index], values[index]);
+                if (address != 0u && bytes == 0u) {
+                    unattributedRead = true;
+                    if (infos[index].written) unattributedStore = true;
+                }
+            }
         }
-        return false;
+        return {unattributedRead, unattributedStore};
+    }
+    bool shaderHasUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
+        const auto [reads, stores] = shaderUnattributedBdaAccess(stage);
+        return reads || stores;
     }
     void processDecodeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::uint64_t submission, bool splitTimers) {
         auto& core = MemoryCore::Get();
@@ -13797,6 +14002,26 @@ private:
         }
         static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
         pages.DirtyRangesIn(decodeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
+        if (!dirtyDecodeReadsScratch.empty()) {
+            if (splitTimers) hMark = TickClock::now();
+            consumeDirtyReads(dirtyDecodeReadsScratch, submission);
+            if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
+        }
+    }
+    void consumeLargeKnownReads(std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers) {
+        largeKnownReadsScratch.clear();
+        for (const auto& stage : stages) {
+            forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool written) {
+                if (written || address == 0u || bytes <= KnownCopyLimitBytes) return;
+                largeKnownReadsScratch.emplace_back(address, bytes);
+            });
+        }
+        if (largeKnownReadsScratch.empty()) return;
+        const auto& pages = MemoryCore::Get().Pages();
+        auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
+        static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
+        pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
         if (!dirtyDecodeReadsScratch.empty()) {
             if (splitTimers) hMark = TickClock::now();
@@ -13842,6 +14067,7 @@ private:
     bool hasStageOverrides = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readerRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyDecodeReadsScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> largeKnownReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passWritesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> drawTargetsScratch;
@@ -16022,6 +16248,10 @@ void NoteKernel(Kernel kernel) {
 bool IdleStores() {
     static const bool idle = !RecordActive() || std::getenv("APS5_RECODE_IDLE_STORE") != nullptr;
     return idle;
+}
+
+bool DrawHasNonTargetWrite(const Resolve::ResolvedDraw& draw) {
+    return shared().DrawHasNonTargetWrite(draw);
 }
 
 bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters) {

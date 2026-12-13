@@ -1461,10 +1461,7 @@ private:
         const bool selfNeedsPrepatch = Record::NeedsIndirectPrepatch(drawContext, *item.resolved, *item.parameters);
         if ((selfNeedsPrepatch || !passOpen) && item.resolved->state != nullptr) {
             const auto hasNonTargetWrite = [](const Resolve::ResolvedDraw& resolved) {
-                for (std::size_t index = 0; index < resolved.uses.size(); ++index) {
-                    if (resolved.uses[index].write && resolved.uses[index].size != 0u && !(index >= resolved.targetBegin && index < resolved.targetEnd)) return true;
-                }
-                return false;
+                return Record::DrawHasNonTargetWrite(resolved);
             };
             const auto samePassTargets = [](const Graphics::State& a, const Graphics::State& b) {
                 if (a.colors.size() != b.colors.size() || a.depth.has_value() != b.depth.has_value()) return false;
@@ -1597,7 +1594,7 @@ private:
         if (Record::RecordDispatch(device.graphicsContextRef(), *item.resolved, item.groups, reason)) totals().dispatches.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false) {
+    void storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream = false, std::unique_lock<RecordMutexType>* heldLock = nullptr) {
         if (const auto traced = tracedStoreAddress(); traced != 0u && traced >= address && traced < address + bytes.size() && stallsOpen().load(std::memory_order_relaxed) > 0) traceStore(address, bytes);
         notePendingLabel(address, bytes.size());
         const auto stamp = Labels::Table().Note(address, bytes, queue);
@@ -1614,6 +1611,7 @@ private:
                 dropPendingLabel(address, bytes.size());
                 return;
             }
+            if (heldLock != nullptr && heldLock->owns_lock()) heldLock->unlock();
             GuestMemory::Write(address, bytes, 4);
             dropPendingLabel(address, bytes.size());
             totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
@@ -1847,7 +1845,7 @@ private:
                 Record::RefuseUnrecorded("loop constant RAM dump", 0, "the dump's constant RAM words were not resolved at decode");
                 return;
             }
-            storeBytes(context, dump.destination, item.payload, true);
+            storeBytes(context, dump.destination, item.payload, true, &lock);
             return;
         }
         if (opcode == 0x46u) {
@@ -2301,9 +2299,11 @@ void runSharedThread() {
                 }
                 auto item = queue.TryPop();
                 if (!item) break;
+                const bool guarded = !item->guards.empty();
                 const bool graphicsOp = IsDraw(item->operation.kind) || IsDispatch(item->operation.kind);
                 const bool simpleLabelStore = item->operation.kind == OpKind::LabelStore && (item->operation.opcode == 0x37u || item->operation.opcode == 0x49u);
-                const bool keepBatchOp = graphicsOp || (encoderBatch && (item->operation.kind == OpKind::Marker || simpleLabelStore));
+                const bool maySettle = guarded || item->operation.kind == OpKind::Copy || item->operation.kind == OpKind::Fill || (item->operation.kind == OpKind::LabelStore && !simpleLabelStore);
+                const bool keepBatchOp = !guarded && (graphicsOp || (encoderBatch && (item->operation.kind == OpKind::Marker || simpleLabelStore)));
                 if (keepBatchOp) {
                     if (!token.owns_lock() && !burstLock.owns_lock()) burstLock.lock();
                     if (!encoderBatch) {
@@ -2312,8 +2312,9 @@ void runSharedThread() {
                     }
                 } else {
                     closeBurstBatch();
+                    if (maySettle) releaseToken();
                 }
-                if (holdsToken() && !token.owns_lock()) {
+                if (!maySettle && holdsToken() && !token.owns_lock()) {
                     token.lock();
                     tokenSince = TickClock::now();
                 }

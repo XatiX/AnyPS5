@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -163,7 +165,7 @@ bool onOwner() {
     VALUE(vkCmdBindPipeline) VALUE(vkCmdBindIndexBuffer) VALUE(vkCmdFillBuffer) VALUE(vkCmdEndRenderPass) VALUE(vkCmdEndRendering) \
     VALUE(vkCmdEndRenderingKHR) VALUE(vkCmdNextSubpass) VALUE(vkCmdBeginQuery) VALUE(vkCmdEndQuery) VALUE(vkCmdResetQueryPool) \
     VALUE(vkCmdWriteTimestamp) VALUE(vkCmdCopyQueryPoolResults) VALUE(vkCmdSetEvent) VALUE(vkCmdResetEvent) VALUE(vkCmdResetEvent2) \
-    VALUE(vkCmdResetEvent2KHR) VALUE(vkCmdWriteBufferMarkerAMD) VALUE(vkCmdWriteBufferMarker2AMD) VALUE(vkCmdSetCheckpointNV) \
+    VALUE(vkCmdResetEvent2KHR) VALUE(vkCmdWriteBufferMarkerAMD) VALUE(vkCmdWriteBufferMarker2AMD) \
     VALUE(vkCmdSetDepthBias) VALUE(vkCmdSetDepthBounds) VALUE(vkCmdSetStencilCompareMask) VALUE(vkCmdSetStencilWriteMask) \
     VALUE(vkCmdSetStencilReference) VALUE(vkCmdSetCullMode) VALUE(vkCmdSetCullModeEXT) VALUE(vkCmdSetFrontFace) VALUE(vkCmdSetFrontFaceEXT) \
     VALUE(vkCmdSetDepthTestEnable) VALUE(vkCmdSetDepthTestEnableEXT) VALUE(vkCmdSetDepthWriteEnable) VALUE(vkCmdSetDepthWriteEnableEXT) \
@@ -178,7 +180,7 @@ bool onOwner() {
     CUSTOM(vkCmdBeginRendering) CUSTOM(vkCmdBeginRenderingKHR) CUSTOM(vkAllocateCommandBuffers) CUSTOM(vkFreeCommandBuffers) CUSTOM(vkBeginCommandBuffer) \
     LOCKED(vkCmdPipelineBarrier2) LOCKED(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
     LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) LOCKED(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
-    CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) \
+    CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) CUSTOM(vkCmdSetCheckpointNV) \
     LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) LOCKED(vkResetCommandBuffer) \
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
     LOCKED(vkFreeDescriptorSets) \
@@ -427,6 +429,7 @@ void direct(A... args) {
 
 void failDeferred(const char* call, VkResult result) {
     std::fprintf(stderr, "[recode-encoder] deferred %s failed: %d\n", call, static_cast<int>(result));
+    if (result == VK_ERROR_DEVICE_LOST) Graphics::ReportDeviceLost();
     std::fflush(stderr);
     std::abort();
 }
@@ -1031,6 +1034,17 @@ struct BeginRendering {
     }
 };
 
+void replaySetCheckpointNV(const std::byte* at) {
+    In in{at};
+    const auto commands = in.value<VkCommandBuffer>();
+    const auto marker = in.value<const void*>();
+    if (CheckpointKindOf(marker) == CheckpointKind::none) {
+        const auto token = static_cast<FaultToken>(reinterpret_cast<std::uintptr_t>(marker));
+        if (token != 0u) Graphics::NoteRecordedCheckpoint(commands, token);
+    }
+    real<PFN_vkCmdSetCheckpointNV>(K_vkCmdSetCheckpointNV)(commands, marker);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL allocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* buffers) {
     Drain();
     std::lock_guard lock(poolMutex());
@@ -1141,6 +1155,7 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkWaitForFences: return reinterpret_cast<PFN_vkVoidFunction>(&waitForFences);
     case K_vkWaitSemaphores: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphores>);
     case K_vkWaitSemaphoresKHR: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphoresKHR>);
+    case K_vkCmdSetCheckpointNV: replays[kind] = &replaySetCheckpointNV; return reinterpret_cast<PFN_vkVoidFunction>(&ValueCommand<PFN_vkCmdSetCheckpointNV>::template thunk<K_vkCmdSetCheckpointNV>);
     default: return nullptr;
     }
 }

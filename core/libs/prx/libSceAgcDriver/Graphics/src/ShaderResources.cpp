@@ -2261,6 +2261,16 @@ void ClearCachedTextures(VkDevice device) {
     }
 }
 
+namespace {
+
+std::atomic<ExternalTextureCacheReclaimer> externalReclaimer{nullptr};
+
+}
+
+void SetExternalTextureCacheReclaimer(ExternalTextureCacheReclaimer reclaimer) {
+    externalReclaimer.store(reclaimer, std::memory_order_release);
+}
+
 std::uint64_t StorageReclaimScans() {
     return StorageTextures().reclaimScans.load(std::memory_order_relaxed);
 }
@@ -2393,6 +2403,13 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         }
     }
     freed = ImageMemoryReleasedBytes() - releasedBefore;
+    std::uint64_t externalFreed = 0;
+    if (freed < bytes) {
+        if (const auto reclaimer = externalReclaimer.load(std::memory_order_acquire); reclaimer != nullptr) {
+            externalFreed = reclaimer(bytes - freed);
+            freed += externalFreed;
+        }
+    }
     static std::atomic<std::uint64_t> zeroReleases{0};
     bool report = true;
     char emptySuffix[64] = "";
@@ -2405,8 +2422,10 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     }
     if (report) {
         char kept[192] = "";
+        char externalSuffix[64] = "";
         if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
-        std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept, emptySuffix);
+        if (externalFreed != 0) std::snprintf(externalSuffix, sizeof(externalSuffix), ", %llu MiB recode surfaces", static_cast<unsigned long long>(externalFreed >> 20u));
+        std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", externalSuffix, kept, emptySuffix);
     }
     if (profile) LookupOutcomes::Add(LookupOutcomes::Release, releaseStart);
     return freed;

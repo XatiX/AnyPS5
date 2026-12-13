@@ -71,6 +71,7 @@ bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t byt
 bool GuestArenaCoreWatchReset_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaCoreWatchPoll_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
+bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
 bool GuestArenaOwned_nid_no_patch(std::uintptr_t source, std::size_t bytes);
 bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);

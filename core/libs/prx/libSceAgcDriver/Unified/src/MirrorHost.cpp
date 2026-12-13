@@ -48,7 +48,7 @@ void noteLongWait(std::uint64_t serial, std::chrono::steady_clock::time_point st
 }
 
 constexpr int ViewSpins = 64;
-constexpr auto ViewWaitLimit = std::chrono::milliseconds(10);
+constexpr auto ViewWaitLimit = std::chrono::milliseconds(25);
 constexpr std::uint64_t UnviewedRegionBytes = 64u * 1024u;
 constexpr std::uint64_t PieceHolePages = 64;
 
@@ -59,6 +59,8 @@ std::atomic<std::uint64_t> viewWaitMicroseconds{0};
 
 struct UnviewedRegions {
     std::mutex mutex;
+    std::uint64_t generation = 0;
+    std::uint64_t mapGeneration = 0;
     std::unordered_set<std::uint64_t> regions;
 };
 
@@ -67,15 +69,27 @@ UnviewedRegions& unviewedRegions() {
     return shared;
 }
 
+void syncUnviewedGeneration(UnviewedRegions& known) {
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto mapGeneration = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    if (known.generation != generation || known.mapGeneration != mapGeneration) {
+        known.regions.clear();
+        known.generation = generation;
+        known.mapGeneration = mapGeneration;
+    }
+}
+
 bool knownUnviewed(std::uint64_t address) {
     auto& known = unviewedRegions();
     std::lock_guard lock(known.mutex);
+    syncUnviewedGeneration(known);
     return known.regions.contains(address / UnviewedRegionBytes);
 }
 
 void noteUnviewed(std::uint64_t address) {
     auto& known = unviewedRegions();
     std::lock_guard lock(known.mutex);
+    syncUnviewedGeneration(known);
     known.regions.insert(address / UnviewedRegionBytes);
 }
 

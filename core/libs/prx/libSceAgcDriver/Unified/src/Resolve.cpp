@@ -1153,7 +1153,7 @@ public:
             mirror = std::make_unique<Tables::TableMirror>(*refill, Events::Shared(), Events::Images());
             if (imagesRouted() && surfaces == nullptr) {
                 surfaceDevice = std::make_unique<Images::VulkanSurfaceDevice>(*context);
-                surfaces = std::make_unique<Images::SurfaceTable>(*surfaceDevice, Events::Shared(), Events::GpuWrites(), surfaceBudget());
+                surfaces = std::make_unique<Images::SurfaceTable>(*surfaceDevice, Events::Shared(), Events::GpuWrites(), surfaceBudget(*context));
                 targetViews = std::make_unique<Images::TargetViews>(*context);
                 publishedSurfaces.store(surfaces.get(), std::memory_order_release);
             }
@@ -2936,10 +2936,15 @@ private:
         return enabled;
     }
 
-    static std::uint64_t surfaceBudget() {
+    static std::uint64_t surfaceBudget(const Graphics::Context& context) {
         const auto* value = std::getenv("APS5_RECODE_SURFACE_MB");
-        const std::uint64_t megabytes = value == nullptr || *value == '\0' ? 4096u : std::strtoull(value, nullptr, 10);
-        return megabytes << 20u;
+        if (value != nullptr && *value != '\0') return std::strtoull(value, nullptr, 10) << 20u;
+        std::uint64_t deviceLocal = 0u;
+        for (std::uint32_t i = 0; i < context.memory.memoryHeapCount; ++i) {
+            const auto& heap = context.memory.memoryHeaps[i];
+            if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) deviceLocal = std::max<std::uint64_t>(deviceLocal, heap.size);
+        }
+        return std::clamp<std::uint64_t>(deviceLocal * 3u / 8u, std::uint64_t{4096} << 20u, std::uint64_t{6144} << 20u);
     }
 
     static std::uint64_t templateBudget() {

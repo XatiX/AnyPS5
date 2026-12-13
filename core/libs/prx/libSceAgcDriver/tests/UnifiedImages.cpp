@@ -2,6 +2,12 @@
 #include <array>
 #include <cstdio>
 
+namespace AgcDriver::Graphics {
+
+std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage = false);
+
+}
+
 using namespace AgcDriver::Unified;
 using namespace AgcDriver::Unified::Images;
 
@@ -342,9 +348,40 @@ void testCpuWrittenRecordIsDetiledAgain() {
     Expect(!table.RefreshIfChanged(record), "a GPU-written record keeps its content");
 }
 
+void testReclaimEvictsIdleReadySurfaces() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto oldest = table.Create(Key(0xd00000000ull), words, reason);
+    const auto gpuWritten = table.Create(Key(0xd00010000ull), words, reason);
+    const auto heldExternally = table.Create(Key(0xd00020000ull), words, reason);
+    const auto newest = table.Create(Key(0xd00030000ull), words, reason);
+    table.MarkReady(*oldest, shared.Serial(), gpuWrites.Serial());
+    table.MarkReady(*gpuWritten, shared.Serial(), gpuWrites.Serial());
+    table.MarkGpuWritten(*gpuWritten);
+    table.MarkReady(*heldExternally, shared.Serial(), gpuWrites.Serial());
+    table.MarkReady(*newest, shared.Serial(), gpuWrites.Serial());
+    auto pinDevice = heldExternally->device;
+    Expect(table.Size() == 4u && table.HeldBytes() == 0x40000u, "all four test surfaces start in the table");
+
+    const auto reclaimed = table.Reclaim(0x10000u);
+    Expect(reclaimed == 0x10000u, "Reclaim evicts one idle ready surface when parked is empty");
+    Expect(oldest->retired && !gpuWritten->retired && !heldExternally->retired && !newest->retired, "Reclaim evicts only the oldest unpinned non-gpuNewer surface");
+    Expect(table.Size() == 3u && table.HeldBytes() == 0x30000u, "table size and held bytes reflect the evicted surface");
+
+    const auto externalFreed = AgcDriver::Graphics::ReleaseTextureCaches(0x20000u);
+    Expect(externalFreed == 0x10000u, "ReleaseTextureCaches evicts the remaining eligible surface via the external reclaimer");
+    Expect(newest->retired && !gpuWritten->retired && !heldExternally->retired, "ReleaseTextureCaches leaves gpuNewer and externally pinned surfaces alive");
+    Expect(table.Size() == 2u && table.HeldBytes() == 0x20000u, "two non-evictable surfaces remain in the table");
+    static_cast<void>(pinDevice);
+}
+
 int main() {
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
+    testReclaimEvictsIdleReadySurfaces();
     testGpuWrittenSurfacesAreLeftToTheExistingCache();
     testImageSetNotesAreNotGpuWrites();
     testSurfacesAreSharedAndQueued();

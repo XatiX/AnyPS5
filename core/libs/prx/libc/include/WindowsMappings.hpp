@@ -344,6 +344,7 @@ public:
     }
 
     bool HandleWrite(std::uintptr_t address) {
+        if (LockHeld()) return false;
         std::lock_guard lock(mutex);
         const auto base = address & ~(pageBytes - 1);
         const auto found = views.find(base);
@@ -369,6 +370,7 @@ public:
     }
 
     bool HandleRead(std::uintptr_t address) {
+        if (LockHeld()) return false;
         std::lock_guard lock(mutex);
         if (!views.contains(address & ~(pageBytes - 1))) return false;
         const auto memory = query(address);
@@ -1093,31 +1095,31 @@ private:
         std::array<PlainWrite, PlainDepth> writes;
     };
 
+    static void WINAPI releasePlainSlot(PVOID data) {
+        if (data == nullptr || reinterpret_cast<std::uintptr_t>(data) == 1u) return;
+        auto* slot = static_cast<PlainSlot*>(data);
+        for (auto& write : slot->writes) write.first.store(0, std::memory_order_release);
+        slot->owner.store(0, std::memory_order_release);
+    }
+
     PlainSlot* plainSlot() {
-        struct Claim {
-            PlainSlot* slot = nullptr;
-            bool tried = false;
-            Claim() = default;
-            Claim(const Claim&) = delete;
-            Claim& operator=(const Claim&) = delete;
-            ~Claim() {
-                if (slot == nullptr) return;
-                for (auto& write : slot->writes) write.first.store(0, std::memory_order_release);
-                slot->owner.store(0, std::memory_order_release);
-            }
-        };
-        thread_local Claim claim;
-        if (claim.tried) return claim.slot;
-        claim.tried = true;
+        if (plainFlsIndex == FLS_OUT_OF_INDEXES) return nullptr;
+        if (void* raw = FlsGetValue(plainFlsIndex); raw != nullptr) {
+            return reinterpret_cast<std::uintptr_t>(raw) == 1u ? nullptr : static_cast<PlainSlot*>(raw);
+        }
         for (std::size_t index = 0; index < plainSlots.size(); ++index) {
             std::uint32_t expected = 0;
             if (!plainSlots[index].owner.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) continue;
             auto high = plainHigh.load(std::memory_order_seq_cst);
             while (high < index + 1 && !plainHigh.compare_exchange_weak(high, index + 1, std::memory_order_seq_cst)) {}
-            claim.slot = &plainSlots[index];
-            break;
+            if (!FlsSetValue(plainFlsIndex, &plainSlots[index])) {
+                plainSlots[index].owner.store(0, std::memory_order_release);
+                return nullptr;
+            }
+            return &plainSlots[index];
         }
-        return claim.slot;
+        FlsSetValue(plainFlsIndex, reinterpret_cast<void*>(std::uintptr_t{1}));
+        return nullptr;
     }
 
     template<class TVisit>
@@ -1860,7 +1862,8 @@ private:
             if (indexed) staged.emplace(std::make_pair(run->second.key, view.offset), slot);
             created.emplace_back(std::move(shared), std::move(slot));
         }
-        protectCapped(start, stop - start, PAGE_READONLY, "fence resident guest pages");
+        DWORD previous = 0;
+        if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("fence resident guest pages");
         const auto section = views.at(start).section;
         auto window = open(section->handle, views.at(start).offset, stop - start);
         if (query(reinterpret_cast<std::uintptr_t>(window.bytes)).State == MEM_RESERVE && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) fail("commit direct memory pages");
@@ -1905,7 +1908,8 @@ private:
         disown(start, stop);
         forgetOwnedPending(start, stop);
         forgetZero(start, stop);
-        protectCapped(start, stop - start, PAGE_READONLY, "open resident guest pages");
+        DWORD previous = 0;
+        if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("open resident guest pages");
         const auto entry = indexEntry(run);
         const bool indexed = entry != residentIndex.end();
         std::vector<void*> dirty;
@@ -2117,6 +2121,11 @@ private:
         SYSTEM_INFO system{};
         GetSystemInfo(&system);
         granularity = system.dwAllocationGranularity;
+        plainFlsIndex = FlsAlloc(&releasePlainSlot);
+    }
+
+    ~WindowsMappings() {
+        if (plainFlsIndex != FLS_OUT_OF_INDEXES) FlsFree(plainFlsIndex);
     }
 
     [[noreturn]] static void fail(const char* operation) {
@@ -2370,6 +2379,7 @@ private:
     Lock mutex;
     std::array<PlainSlot, PlainThreads> plainSlots;
     std::atomic<std::size_t> plainHigh{0};
+    DWORD plainFlsIndex = FLS_OUT_OF_INDEXES;
     std::array<std::atomic<std::atomic<std::uint64_t>*>, plainLeaves> interestLeaves{};
     HANDLE zeroSection = nullptr;
     AllocateFunction allocate = nullptr;

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #else
 #include <sys/mman.h>
@@ -178,11 +180,18 @@ void testDeferredChangesFlushAsRuns() {
 }
 
 std::atomic<int> routed{0};
+std::atomic<int> recoveredReads{0};
 
 LONG WINAPI routeToGuestArena(EXCEPTION_POINTERS* info) {
-    if (!GuestArena::GuestArenaHandleGpuFault_nid_no_patch(info)) return EXCEPTION_CONTINUE_SEARCH;
-    routed.fetch_add(1);
-    return EXCEPTION_CONTINUE_EXECUTION;
+    if (GuestArena::GuestArenaHandleGpuFault_nid_no_patch(info)) {
+        routed.fetch_add(1);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) {
+        recoveredReads.fetch_add(1);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void testWriteFaultOpensACleanPage() {
@@ -225,6 +234,146 @@ void testWriteFaultOpensACleanPage() {
     Expect(protectionAt(base) == PAGE_READWRITE, "unregistering opens the pages");
     release(base);
 }
+
+void testCoreMutexReentrancyDeclinesFault() {
+    const auto base = reserve();
+    if (base == 0) return;
+    auto& core = MemoryCore::Get();
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    Expect(!CoreMutex::HeldByThisThread(), "core mutex is not held initially");
+    CoreMutex lock;
+    lock.lock();
+    Expect(CoreMutex::HeldByThisThread(), "locking core mutex marks it held on this thread");
+    Expect(!core.HandleFault(base, false), "HandleFault declines immediately instead of self-deadlocking while the core mutex is held");
+    lock.unlock();
+    Expect(!CoreMutex::HeldByThisThread(), "unlocking core mutex clears the thread hold flag");
+    Expect(lock.try_lock() && CoreMutex::HeldByThisThread(), "try_lock also tracks the thread hold flag");
+    lock.unlock();
+    Expect(!CoreMutex::HeldByThisThread(), "unlocking after try_lock clears the thread hold flag");
+    core.Unregister(base, PageBytes);
+    release(base);
+}
+
+std::uint64_t noAccessTargetPage = 0;
+
+bool protectAndBlockTargetPage(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
+    if (held != nullptr) *held = false;
+    const DWORD flags = protection == static_cast<std::uint32_t>(Protection::ReadWrite) ? PAGE_READWRITE
+        : protection == static_cast<std::uint32_t>(Protection::ReadOnly) ? PAGE_READONLY : PAGE_NOACCESS;
+    DWORD previous = 0;
+    const bool ok = VirtualProtect(reinterpret_cast<void*>(address), bytes, flags, &previous) != 0;
+    if (noAccessTargetPage != 0 && protection == static_cast<std::uint32_t>(Protection::ReadOnly)
+        && address <= noAccessTargetPage && address + bytes >= noAccessTargetPage + PageBytes) {
+        VirtualProtect(reinterpret_cast<void*>(noAccessTargetPage), PageBytes, PAGE_NOACCESS, &previous);
+    }
+    return ok;
+}
+
+void testRearmedUnprovenPageMadeNoAccessDoesNotDeadlock() {
+    const auto base = reserve();
+    if (base == 0) return;
+    auto& core = MemoryCore::Get();
+    _putenv_s("APS5_NO_PROTECT_TRACKING", "");
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    Expect(core.Install(), "write faults installed for rearmed-unproven test");
+    core.Protection().Track(nullptr);
+    core.Register(base, Pages * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    *reinterpret_cast<volatile std::uint8_t*>(base + 8) = 0x11;
+    *reinterpret_cast<volatile std::uint8_t*>(base + PageBytes + 8) = 0x22;
+    Expect(protectionAt(base + 2 * PageBytes) == PAGE_READWRITE, "adjacent write faults grew into page 2 as unproven");
+    noAccessTargetPage = base + 2 * PageBytes;
+    core.Protection().Track(protectAndBlockTargetPage);
+    const auto unreadableBefore = core.Counts().unreadableHashes;
+    static_cast<void>(core.ConsumeDirty());
+    core.Protection().Track(nullptr);
+    noAccessTargetPage = 0;
+    RemoveVectoredExceptionHandler(handler);
+    core.Uninstall();
+    Expect(core.Counts().unreadableHashes > unreadableBefore, "rearmed unproven page turned PAGE_NOACCESS during protector.Apply is skipped without deadlocking");
+    DWORD previous = 0;
+    VirtualProtect(reinterpret_cast<void*>(base + 2 * PageBytes), PageBytes, PAGE_READWRITE, &previous);
+    core.Unregister(base, Pages * PageBytes);
+    release(base);
+}
+
+void testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen() {
+    const auto base = reserve();
+    if (base == 0) return;
+    auto& core = MemoryCore::Get();
+    _putenv_s("APS5_NO_PROTECT_TRACKING", "");
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    Expect(core.Install(), "write faults installed for guarded-read recovery test");
+    core.Protection().Track(nullptr);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+
+    *reinterpret_cast<std::uint64_t*>(base) = 0x1122334455667788ull;
+    std::uint64_t copied = 0;
+    Expect(GuestArena::GuestArenaCopyGuarded_nid_no_patch(base, &copied, sizeof(copied)) && copied == 0x1122334455667788ull, "GuestArenaCopyGuarded copies readable memory");
+    DWORD previous = 0;
+    Expect(VirtualProtect(reinterpret_cast<void*>(base + 4 * PageBytes), PageBytes, PAGE_NOACCESS, &previous) != 0, "probe page marked no-access");
+    const auto recoveredBeforeCopy = recoveredReads.load();
+    Expect(!GuestArena::GuestArenaCopyGuarded_nid_no_patch(base + 4 * PageBytes, &copied, sizeof(copied)), "GuestArenaCopyGuarded returns false on PAGE_NOACCESS");
+    Expect(recoveredReads.load() > recoveredBeforeCopy, "GuestArenaCopyGuarded fault was recovered by GuestArenaRecoverRead");
+    VirtualProtect(reinterpret_cast<void*>(base + 4 * PageBytes), PageBytes, PAGE_READWRITE, &previous);
+
+    void* allocPage = reinterpret_cast<void*>(base + 8 * PageBytes);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(allocPage, PageBytes, true, true, true);
+    }
+    const auto mapGenBefore = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    std::uint64_t mapGenInsideProtect = 0;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(allocPage, PageBytes, false, false, false, [&] {
+            mapGenInsideProtect = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+            DWORD oldProt = 0;
+            VirtualProtect(allocPage, PageBytes, PAGE_NOACCESS, &oldProt);
+        });
+    }
+    const auto mapGenAfter = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    Expect(mapGenInsideProtect > mapGenBefore && mapGenAfter > mapGenInsideProtect, "GuestAllocations::Protect advances mapGeneration both before apply() and at mutation end");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Unmap(allocPage, PageBytes, [&](const void*, std::size_t, const void*, bool) {
+            DWORD oldProt = 0;
+            VirtualProtect(allocPage, PageBytes, PAGE_READWRITE, &oldProt);
+        });
+    }
+
+    core.Register(base, 2 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    for (int round = 0; round < 3; ++round) {
+        *reinterpret_cast<volatile std::uint8_t*>(base + 16) = static_cast<std::uint8_t>(round + 1);
+        static_cast<void>(core.ConsumeDirty());
+    }
+    Expect(core.Pages().StateOf(base) == PageState::CpuDirty, "page 0 stays busy and dirty after repeated writes");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
+    *reinterpret_cast<volatile std::uint32_t*>(base + 32) = 0x11223344u;
+    const auto sameEpochRewrite = core.ConsumeDirtyIn(span, true);
+    Expect(sameEpochRewrite.empty(), "ConsumeDirtyIn does not rehash busy page mid-submission within same consumeEpoch");
+    core.BumpConsumeEpoch();
+    const auto nextEpochRewrite = core.ConsumeDirtyIn(span, true);
+    Expect(nextEpochRewrite.size() == 1u && nextEpochRewrite[0].address == base && nextEpochRewrite[0].size == PageBytes, "ConsumeDirtyIn detects rewrite to busy page after consumeEpoch advances");
+    core.BumpConsumeEpoch();
+    const auto unchangedRewrite = core.ConsumeDirtyIn(span, true);
+    Expect(unchangedRewrite.empty(), "ConsumeDirtyIn reports empty when busy page is unchanged in new consumeEpoch");
+    core.BumpConsumeEpoch();
+    Expect(VirtualProtect(reinterpret_cast<void*>(base), PageBytes, PAGE_NOACCESS, &previous) != 0, "busy page forced PAGE_NOACCESS without advancing mapGeneration");
+    const auto unreadableBefore = core.Counts().unreadableHashes;
+    const auto recoveredBeforeConsume = recoveredReads.load();
+    static_cast<void>(core.ConsumeDirtyIn(span, true));
+    Expect(core.Counts().unreadableHashes > unreadableBefore && recoveredReads.load() > recoveredBeforeConsume, "ConsumeDirtyIn recovers from a hardware fault under MemoryCore::mutex when readablePageFast is stale");
+
+    RemoveVectoredExceptionHandler(handler);
+    core.Uninstall();
+    VirtualProtect(reinterpret_cast<void*>(base), PageBytes, PAGE_READWRITE, &previous);
+    core.Unregister(base, 2 * PageBytes);
+    release(base);
+}
 #endif
 
 }
@@ -237,6 +386,9 @@ int main() {
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();
     testWriteFaultOpensACleanPage();
+    testCoreMutexReentrancyDeclinesFault();
+    testRearmedUnprovenPageMadeNoAccessDoesNotDeadlock();
+    testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
