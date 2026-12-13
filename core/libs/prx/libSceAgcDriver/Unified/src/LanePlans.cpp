@@ -336,31 +336,39 @@ void NoteFlip() {
 Found Lookup(std::uint64_t key, std::uint64_t frame) {
     Found found;
     auto& shard = shardOf(key);
-    std::lock_guard lock(shard.mutex);
-    const auto at = shard.entries.find(key);
-    if (at == shard.entries.end()) return found;
-    auto& entry = at->second;
-    if (entry.poisonedUntil > frame) {
-        found.poisoned = true;
-        return found;
-    }
-    for (std::size_t index = 0; index < entry.plans.size();) {
-        auto& plan = entry.plans[index];
-        if (plan == nullptr) {
-            entry.plans[index] = std::move(entry.plans.back());
-            entry.plans.pop_back();
-            continue;
+    {
+        std::lock_guard lock(shard.mutex);
+        const auto at = shard.entries.find(key);
+        if (at == shard.entries.end()) return found;
+        auto& entry = at->second;
+        if (entry.poisonedUntil > frame) {
+            found.poisoned = true;
+            return found;
         }
-        if (plan->refusal != nullptr && plan->until <= frame) {
-            release(plan);
-            entry.plans[index] = std::move(entry.plans.back());
-            entry.plans.pop_back();
-            continue;
+        for (std::size_t index = 0; index < entry.plans.size();) {
+            auto& plan = entry.plans[index];
+            if (plan == nullptr) {
+                entry.plans[index] = std::move(entry.plans.back());
+                entry.plans.pop_back();
+                continue;
+            }
+            if (plan->refusal != nullptr && plan->until <= frame) {
+                release(plan);
+                entry.plans[index] = std::move(entry.plans.back());
+                entry.plans.pop_back();
+                continue;
+            }
+            if (found.count < Ways) found.plans[found.count++] = plan;
+            ++index;
         }
-        if (found.count < Ways) found.plans[found.count++] = plan;
-        ++index;
     }
-    if (found.count > 1u) {
+    if (found.count == 2u) {
+        const auto a0 = found.plans[0]->lastAccess.load(std::memory_order_relaxed);
+        const auto a1 = found.plans[1]->lastAccess.load(std::memory_order_relaxed);
+        if (a1 > a0 || (a1 == a0 && found.plans[1]->used.load(std::memory_order_relaxed) > found.plans[0]->used.load(std::memory_order_relaxed))) {
+            std::swap(found.plans[0], found.plans[1]);
+        }
+    } else if (found.count > 2u) {
         std::sort(found.plans.begin(), found.plans.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
             const auto leftAccess = left->lastAccess.load(std::memory_order_relaxed);
             const auto rightAccess = right->lastAccess.load(std::memory_order_relaxed);

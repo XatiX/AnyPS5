@@ -70,10 +70,10 @@ bool collectUnchangedFaultDwords(const std::byte* view, const std::byte* latest,
     outMask.fill(0u);
     bool anyUnchanged = false;
     for (const auto rawOffset : offsets) {
-        const auto lineOffset = static_cast<std::uint32_t>(rawOffset & ~std::uint16_t{63});
-        if (std::memcmp(view + lineOffset, latest + lineOffset, 64u) != 0) continue;
+        const auto lineOffset = static_cast<std::uint32_t>(rawOffset & ~std::uint16_t{31});
+        if (std::memcmp(view + lineOffset, latest + lineOffset, 32u) != 0) continue;
         anyUnchanged = true;
-        setDwordRange(outMask, lineOffset >> 2u, (lineOffset >> 2u) + 15u);
+        setDwordRange(outMask, lineOffset >> 2u, (lineOffset >> 2u) + 7u);
     }
     return anyUnchanged;
 }
@@ -976,9 +976,9 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
                         unchangedFaultStreak.erase(at);
                         unchangedOpenPromotions.fetch_add(1, std::memory_order_relaxed);
                     }
-                } else {
+                } else if (at == page) {
                     unchangedFaultStreak.erase(at);
-                    if (at == page) watchedUnchangedDwords.erase(at);
+                    watchedUnchangedDwords.erase(at);
                 }
             } else {
                 unchangedFaults.fetch_add(1, std::memory_order_relaxed);

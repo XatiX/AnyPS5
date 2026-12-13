@@ -341,6 +341,12 @@ private:
         std::uint64_t epoch = 0;
     };
     std::array<BusyHashEntry, 4096> busyHashFast{};
+    struct ReadablePageEntry {
+        std::uint64_t page = 0;
+        std::uint64_t gen = 0;
+        std::uint64_t allocGen = 0;
+    };
+    std::array<ReadablePageEntry, 4096> readablePageFast{};
     std::atomic<std::uint64_t> consumeEpoch{1};
     std::atomic<std::uint64_t> writeFaultEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;

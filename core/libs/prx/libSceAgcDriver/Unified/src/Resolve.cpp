@@ -1496,15 +1496,27 @@ private:
 
     std::shared_ptr<Images::Surface> storageRecordFor(const Heap::SlotRequest& request) {
         if (!storageRecordsOn() || surfaces == nullptr) return nullptr;
-        if (!recordStorageAtomics(request.flags)) return noteRecordRefusal("atomic storage");
-        if (!recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes)) return noteRecordRefusal("storage shape");
+        if (!recordStorageAtomics(request.flags)) return noteStaticRecordRefusal(StaticRefusalAtomic, "atomic storage");
+        if (!recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes)) return noteStaticRecordRefusal(StaticRefusalShape, "storage shape");
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
         if (!key.has_value()) return noteRecordRefusal("storage key: " + why);
         const auto found = surfaces->Find(key->surface, request.words, why);
         if (!found.has_value()) return noteRecordRefusal("storage surface: " + why);
-        if (found->surface == nullptr) return noteRecordRefusal("storage written by another owner");
+        if (found->surface == nullptr) return noteStaticRecordRefusal(StaticRefusalOtherOwner, "storage written by another owner");
         return found->surface;
+    }
+
+    static constexpr std::size_t StaticRefusalAtomic = 0;
+    static constexpr std::size_t StaticRefusalShape = 1;
+    static constexpr std::size_t StaticRefusalOtherOwner = 2;
+    static constexpr std::size_t StaticRefusalCount = 3;
+
+    std::shared_ptr<Images::Surface> noteStaticRecordRefusal(std::size_t slot, const char* why) {
+        if (staticRefusalCounts[slot].fetch_add(1, std::memory_order_relaxed) == 0u) {
+            std::fprintf(stderr, "[recode-resolve] first storage record refusal: %s\n", why);
+        }
+        return nullptr;
     }
 
     std::shared_ptr<Images::Surface> noteRecordRefusal(const std::string& why) {
@@ -1515,6 +1527,8 @@ private:
         }
         return nullptr;
     }
+
+    std::array<std::atomic<std::uint64_t>, StaticRefusalCount> staticRefusalCounts{};
 
     std::array<std::atomic<std::uint64_t>, SampledClassCount> sampledAhead{};
     std::array<std::atomic<std::uint64_t>, SampledClassCount> sampledAtRecord{};
@@ -2774,8 +2788,18 @@ public:
         line += "; existing-cache sampled textures bound when resolved " + taken(sampledAhead) + "; bound when recorded " + taken(sampledAtRecord);
         line += "; their views " + std::to_string(viewChoices[ChoicePlain].exchange(0, std::memory_order_relaxed)) + " plain, " + std::to_string(viewChoices[ChoiceFirstLayer].exchange(0, std::memory_order_relaxed)) + " first layer, " + std::to_string(viewChoices[ChoiceArray].exchange(0, std::memory_order_relaxed)) + " array, " + std::to_string(viewChoices[ChoiceMismatch].exchange(0, std::memory_order_relaxed)) + " of another type than the slot";
         {
+            static constexpr std::array<const char*, StaticRefusalCount> staticNames{"atomic storage", "storage shape", "storage written by another owner"};
+            std::array<std::uint64_t, StaticRefusalCount> staticTotals{};
+            std::uint64_t staticSum = 0;
+            for (std::size_t idx = 0; idx < StaticRefusalCount; ++idx) {
+                staticTotals[idx] = staticRefusalCounts[idx].load(std::memory_order_relaxed);
+                staticSum += staticTotals[idx];
+            }
             std::lock_guard recordLock(recordMutex);
-            line += "; storage images on recode surfaces " + std::to_string(storageRecords) + ", " + std::to_string(storageRecordRefusals) + " refused";
+            line += "; storage images on recode surfaces " + std::to_string(storageRecords) + ", " + std::to_string(storageRecordRefusals + staticSum) + " refused";
+            for (std::size_t idx = 0; idx < StaticRefusalCount; ++idx) {
+                if (staticTotals[idx] != 0u) line += " [" + std::string(staticNames[idx]) + " " + std::to_string(staticTotals[idx]) + "]";
+            }
             for (const auto& [why, count] : recordRefusalReasons) line += " [" + why + " " + std::to_string(count) + "]";
         }
         const auto packets = handoff.TakeCounts();

@@ -249,6 +249,7 @@ bool MemoryCore::checksResidentFirst() {
 
 void MemoryCore::Reserve(std::uint64_t address, std::uint64_t size) {
     if (checksResidentFirst() && !pages.NeedsReserve(address, size)) return;
+    readableGen.fetch_add(1, std::memory_order_release);
     pages.Reserve(address, size);
 }
 
@@ -300,7 +301,20 @@ std::uint64_t MemoryCore::PageHash(std::uint64_t page) {
 bool MemoryCore::pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd) {
     okBegin = 0;
     okEnd = 0;
-    return Protector::Readable(address);
+    const auto page = address / PageBytes;
+    const auto gen = readableGen.load(std::memory_order_acquire);
+    const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    auto& entry = readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
+    if (page != 0u && entry.page == page && entry.gen == gen && entry.allocGen == allocGen) {
+        const auto state = pages.StateOf(page * PageBytes);
+        if (state == PageState::CpuClean || state == PageState::CpuDirty) return true;
+    }
+    if (!Protector::Readable(address)) return false;
+    const auto state = pages.StateOf(page * PageBytes);
+    if (page != 0u && (state == PageState::CpuClean || state == PageState::CpuDirty)) {
+        entry = {page, gen, allocGen};
+    }
+    return true;
 }
 
 bool MemoryCore::readableHash(std::uint64_t page, std::uint64_t& hash) {
@@ -526,17 +540,37 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         batchIndices.clear();
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+        const auto curReadableGen = readableGen.load(std::memory_order_acquire);
+        const auto curAllocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         for (std::size_t i = 0; i < dirtyPages.size(); ++i) {
             if (i < checkMask.size() && checkMask[i] == 0u) continue;
             const auto page = dirtyPages[i];
             const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
             if (!rehashEveryDraw && page != 0u && fast.page == page && fast.epoch == epoch) continue;
+            const auto& rEntry = readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> 52u];
+            if (page != 0u && rEntry.page == page && rEntry.gen == curReadableGen && rEntry.allocGen == curAllocGen) {
+                const auto state = pages.StateOf(page * PageBytes);
+                if (state == PageState::CpuClean || state == PageState::CpuDirty) {
+                    batchReadable[i] = 1u;
+                    continue;
+                }
+            }
             batchIndices.push_back(i);
             batchAddrs.push_back(page * PageBytes);
         }
         if (!batchAddrs.empty()) {
             Protector::QueryReadableBatch(batchAddrs, batchOut);
-            for (std::size_t k = 0; k < batchIndices.size(); ++k) batchReadable[batchIndices[k]] = batchOut[k];
+            for (std::size_t k = 0; k < batchIndices.size(); ++k) {
+                const auto idx = batchIndices[k];
+                batchReadable[idx] = batchOut[k];
+                if (batchOut[k] != 0u) {
+                    const auto page = dirtyPages[idx];
+                    const auto state = pages.StateOf(page * PageBytes);
+                    if (page != 0u && (state == PageState::CpuClean || state == PageState::CpuDirty)) {
+                        readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> 52u] = {page, curReadableGen, curAllocGen};
+                    }
+                }
+            }
         }
     };
     std::vector<DirtyRange> watchedRanges;
