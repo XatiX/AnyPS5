@@ -1515,7 +1515,7 @@ private:
                     collectTargets(*next.resolved);
                     return true;
                 });
-                if (batch.size() >= 2u || (!passOpen && !selfNeedsPrepatch && !batch.empty())) Record::PrepatchIndirectArguments(drawContext, batch);
+                if (!batch.empty() && (batch.size() >= 2u || !passOpen)) Record::PrepatchIndirectArguments(drawContext, batch);
             }
         }
         if (Record::RecordResolved(device.graphicsContextRef(), *item.resolved, *item.parameters, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);

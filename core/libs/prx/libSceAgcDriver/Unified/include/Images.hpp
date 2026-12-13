@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -236,6 +237,9 @@ public:
     [[nodiscard]] bool Occupied(std::uint64_t address, std::uint64_t bytes) const { return occupancy.Occupied(address, bytes); }
     [[nodiscard]] bool OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::uint64_t OccupiedBlocks() const { return occupancy.Blocks(); }
+    void NoteStorageShape(const SurfaceKey& key);
+    [[nodiscard]] bool NeedsStorageShape(const SurfaceKey& key) const;
+    void ClearStorageShapes();
 
 private:
     struct KeyHash {
@@ -298,6 +302,31 @@ private:
     std::atomic<std::size_t> staleCount{0};
     std::atomic<std::size_t> newerCount{0};
     std::uint64_t staleSpan = 0;
+    struct StorageShapeKey {
+        std::uint64_t address = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t depth = 0;
+        std::uint32_t mips = 0;
+        std::uint32_t format = 0;
+        bool operator==(const StorageShapeKey&) const = default;
+    };
+    struct StorageShapeKeyHash {
+        std::size_t operator()(const StorageShapeKey& k) const noexcept {
+            std::uint64_t h = k.address * 0x9e3779b97f4a7c15ull;
+            h ^= (static_cast<std::uint64_t>(k.width) << 32u) | k.height;
+            h *= 0xbf58476d1ce4e5b9ull;
+            h ^= (static_cast<std::uint64_t>(k.depth) << 32u) | (static_cast<std::uint64_t>(k.mips) << 16u) | k.format;
+            h *= 0x94d049bb133111ebull;
+            return static_cast<std::size_t>(h ^ (h >> 31u));
+        }
+    };
+    static StorageShapeKey storageShapeKeyOf(const SurfaceKey& key) {
+        return {key.address, key.width, key.height, key.depth, key.mips, key.format};
+    }
+
+    std::unordered_set<StorageShapeKey, StorageShapeKeyHash> storageShapes;
+    std::atomic<std::size_t> storageShapeCount{0};
     TableCounts counts;
     std::uint64_t budget = 0;
     std::uint64_t heldBytes = 0;

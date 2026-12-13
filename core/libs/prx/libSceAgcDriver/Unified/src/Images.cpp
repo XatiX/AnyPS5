@@ -270,11 +270,13 @@ std::shared_ptr<DeviceSurface> SurfaceDevice::CreateFromResource(const SurfaceKe
 }
 
 std::optional<Found> SurfaceTable::Find(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
-    return findWith(key, [&](std::string& why) { return device.Create(key, words, why); }, reason);
+    const bool needStorage = NeedsStorageShape(key);
+    return findWith(key, [&](std::string& why) { return needStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why); }, reason);
 }
 
 std::optional<Found> SurfaceTable::FindResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
-    return findWith(key, [&](std::string& why) { return device.CreateFromResource(key, resource, why); }, reason);
+    const bool needStorage = NeedsStorageShape(key);
+    return findWith(key, [&](std::string& why) { return needStorage ? device.CreateFromResourceWithUsage(key, resource, true, why) : device.CreateFromResource(key, resource, why); }, reason);
 }
 
 template<typename TCreate>
@@ -517,21 +519,23 @@ void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<De
 }
 
 std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason, bool requireStorage) {
+    const bool needStorage = requireStorage || NeedsStorageShape(key);
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
         if (revivesFromWords()) {
             const auto decoded = Graphics::TryDecodeTextureResource(words);
             if (decoded.rejection == nullptr) {
-                if (auto revived = takeParked(key, decoded.resource, requireStorage)) return revived;
+                if (auto revived = takeParked(key, decoded.resource, needStorage)) return revived;
             }
         }
-        return requireStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why);
+        return needStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why);
     }, reason);
 }
 
 std::shared_ptr<Surface> SurfaceTable::CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason, bool requireStorage) {
+    const bool needStorage = requireStorage || NeedsStorageShape(key);
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
-        if (auto revived = takeParked(key, resource, requireStorage)) return revived;
-        return device.CreateFromResourceWithUsage(key, resource, requireStorage, why);
+        if (auto revived = takeParked(key, resource, needStorage)) return revived;
+        return device.CreateFromResourceWithUsage(key, resource, needStorage, why);
     }, reason);
 }
 
@@ -1022,6 +1026,25 @@ bool Occupancy::Occupied(std::uint64_t address, std::uint64_t bytes) const {
 
 bool SurfaceTable::OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     return std::ranges::any_of(ranges, [&](const auto& range) { return occupancy.Occupied(range.first, range.second); });
+}
+
+void SurfaceTable::NoteStorageShape(const SurfaceKey& key) {
+    std::lock_guard lock(mutex);
+    if (storageShapes.size() >= 65536u) storageShapes.clear();
+    storageShapes.insert(storageShapeKeyOf(key));
+    storageShapeCount.store(storageShapes.size(), std::memory_order_release);
+}
+
+bool SurfaceTable::NeedsStorageShape(const SurfaceKey& key) const {
+    if (storageShapeCount.load(std::memory_order_acquire) == 0u) return false;
+    std::lock_guard lock(mutex);
+    return storageShapes.contains(storageShapeKeyOf(key));
+}
+
+void SurfaceTable::ClearStorageShapes() {
+    std::lock_guard lock(mutex);
+    storageShapes.clear();
+    storageShapeCount.store(0u, std::memory_order_release);
 }
 
 void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {

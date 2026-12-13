@@ -694,9 +694,24 @@ bool MetadataClears::mayOverlapSpans(std::uint64_t address, std::uint64_t size) 
 
 void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0u) return;
+    const bool mayOverlap = mayOverlapSpans(address, size);
     const bool plausibleEarly = keepsEarlyWrites() && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u);
-    if (!plausibleEarly && !mayOverlapSpans(address, size)) return;
+    if (!plausibleEarly && !mayOverlap) return;
     std::lock_guard lock(mutex);
+    if (!mayOverlap && !mayOverlapSpans(address, size)) {
+        const auto end = address + size;
+        if (!earlyWrites.empty()) {
+            const auto lastIdx = earlyWrites.size() < EarlyWrites ? earlyWrites.size() - 1u : (earlyNext + EarlyWrites - 1u) % EarlyWrites;
+            if (earlyWrites[lastIdx].first == address && earlyWrites[lastIdx].second == end) return;
+        }
+        if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, end);
+        else {
+            earlyWrites[earlyNext % EarlyWrites] = {address, end};
+            earlyNext = (earlyNext + 1u) % EarlyWrites;
+        }
+        ++earlyWriteSerial;
+        return;
+    }
     noteWriteLocked(address, size);
 }
 
@@ -714,7 +729,22 @@ void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::ui
     if (!anyWork) return;
     std::lock_guard lock(mutex);
     for (const auto& [address, size] : ranges) {
-        if (size != 0u) noteWriteLocked(address, size);
+        if (size == 0u) continue;
+        if (mayOverlapSpans(address, size)) {
+            noteWriteLocked(address, size);
+        } else if (trackEarly && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u)) {
+            const auto end = address + size;
+            if (!earlyWrites.empty()) {
+                const auto lastIdx = earlyWrites.size() < EarlyWrites ? earlyWrites.size() - 1u : (earlyNext + EarlyWrites - 1u) % EarlyWrites;
+                if (earlyWrites[lastIdx].first == address && earlyWrites[lastIdx].second == end) continue;
+            }
+            if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, end);
+            else {
+                earlyWrites[earlyNext % EarlyWrites] = {address, end};
+                earlyNext = (earlyNext + 1u) % EarlyWrites;
+            }
+            ++earlyWriteSerial;
+        }
     }
 }
 

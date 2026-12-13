@@ -3723,7 +3723,7 @@ public:
         surfaceDetiler.reset();
         depthsInAttachmentLayout.clear();
         colorsInAttachmentLayout.clear();
-        storageSurfaceShapes.clear();
+        if (auto* table = Resolve::Surfaces(); table != nullptr) table->ClearStorageShapes();
         pendingGhosts.clear();
         pendingGhostBytes = 0;
         pendingGhostCount.store(0u, std::memory_order_release);
@@ -12184,7 +12184,7 @@ private:
             askOrigin = "target";
             auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed, &replaced);
             if (owned == nullptr && ownedWhy.empty()) {
-                const bool needStorage = !Images::ColorOptimalLayoutEnabled() || storageSurfaceShapes.contains(storageShapeKeyOf(ownedKey->surface));
+                const bool needStorage = !Images::ColorOptimalLayoutEnabled();
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, needStorage);
                 poisonRecord(context, adopted.get());
                 if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
@@ -13374,7 +13374,7 @@ private:
         if (record == nullptr && !creates) return false;
         if (record == nullptr && why.empty()) {
             layer = 0;
-            const bool needStorage = (!Images::ColorOptimalLayoutEnabled() && Graphics::BlockWidth(surface.format) == 1u) || storageSurfaceShapes.contains(storageShapeKeyOf(surface));
+            const bool needStorage = !Images::ColorOptimalLayoutEnabled() && Graphics::BlockWidth(surface.format) == 1u;
             record = table->Create(surface, deferred.request.words, why, needStorage);
             poisonRecord(context, record.get());
             record = table->Seed(record);
@@ -13778,7 +13778,7 @@ private:
         }
         if (unattributed) return true;
         for (const auto& kb : stage.knownBuffers) {
-            if (kb.address != 0u && kb.bytes == 0u) return true;
+            if (kb.pointer && kb.address != 0u && kb.bytes == 0u) return true;
         }
         return false;
     }
@@ -14012,26 +14012,7 @@ private:
         depthsInAttachmentLayout.resize(kept);
     }
 
-    struct StorageShapeKey {
-        std::uint64_t address = 0;
-        std::uint32_t width = 0;
-        std::uint32_t height = 0;
-        bool operator==(const StorageShapeKey&) const = default;
-    };
-    struct StorageShapeKeyHash {
-        std::size_t operator()(const StorageShapeKey& k) const noexcept {
-            std::uint64_t h = k.address * 0x9e3779b97f4a7c15ull;
-            h ^= (static_cast<std::uint64_t>(k.width) << 32u) | k.height;
-            h *= 0xbf58476d1ce4e5b9ull;
-            return static_cast<std::size_t>(h ^ (h >> 31u));
-        }
-    };
-    static StorageShapeKey storageShapeKeyOf(const Images::SurfaceKey& key) {
-        return {key.address, key.width, key.height};
-    }
-
     std::vector<std::shared_ptr<Images::Surface>> colorsInAttachmentLayout;
-    std::unordered_set<StorageShapeKey, StorageShapeKeyHash> storageSurfaceShapes;
 
     void noteColorInAttachmentLayout(const std::shared_ptr<Images::Surface>& record) {
         if (record == nullptr || !Images::ColorOptimalLayoutEnabled()) return;
@@ -14115,8 +14096,7 @@ private:
         if (record == nullptr || record->device == nullptr) return;
         auto* oldVulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (oldVulkan == nullptr || (oldVulkan->SupportsStorage() && oldVulkan->AllowsAllFormats())) return;
-        if (storageSurfaceShapes.size() >= 65536u) storageSurfaceShapes.clear();
-        storageSurfaceShapes.insert(storageShapeKeyOf(record->key));
+        if (auto* table = Resolve::Surfaces(); table != nullptr) table->NoteStorageShape(record->key);
         auto replacement = std::make_shared<Images::VulkanSurface>(oldVulkan->DeviceContext(), oldVulkan->Resource(), oldVulkan->Geometry(), oldVulkan->Format(), true);
         if (context.recorder != nullptr) {
             const auto commands = context.recorder->Commands();
@@ -14179,6 +14159,10 @@ public:
         if (vulkan == nullptr) return;
         if (vulkan->PendingClear() && context.recorder != nullptr) vulkan->FlushPendingClear(context.recorder->Commands());
         if (vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED && context.recorder != nullptr) vulkan->EnsureLayout(context.recorder->Commands(), vulkan->DefaultLayout());
+        if (vulkan->OptimalLayout() && vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && context.recorder != nullptr) {
+            vulkan->EnsureLayout(context.recorder->Commands(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            std::erase_if(colorsInAttachmentLayout, [&](const std::shared_ptr<Images::Surface>& held) { return held.get() == record.get(); });
+        }
         if (needsR32UintView && !vulkan->AllowsFormat(VK_FORMAT_R32_UINT)) {
             promoteSurfaceToStorage(context, record, 5u);
             vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());

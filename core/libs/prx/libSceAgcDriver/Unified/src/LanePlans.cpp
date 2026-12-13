@@ -652,7 +652,9 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         }
         if (VertexFormatHash(vertices[index]) != plan.stages[index].program.vertexKey) return fail(Check::Vertex);
     }
-    std::vector<StageProgram> programs(stageCount);
+    thread_local std::vector<StageProgram> programs;
+    programs.clear();
+    programs.resize(stageCount);
     std::array<bool, 8> stageMovedImage{};
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
@@ -734,7 +736,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     }
     std::size_t imageCount = 0;
     std::size_t tableUseCount = 0;
-    std::array<std::vector<Heap::ImageUse>, 8> movedImageUses{};
+    thread_local std::array<std::vector<Heap::ImageUse>, 8> movedImageUses{};
+    for (std::size_t i = 0; i < movedImageUses.size(); ++i) movedImageUses[i].clear();
     out.stages.reserve(stageCount);
     for (std::size_t index = 0; index < stageCount; ++index) {
         const auto& stage = plan.stages[index];
