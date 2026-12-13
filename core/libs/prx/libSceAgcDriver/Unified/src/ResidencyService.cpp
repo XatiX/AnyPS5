@@ -678,6 +678,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
         }
         ++settleReadBacks;
     } else {
+        lock.unlock();
         Graphics::CommandBatch batch(*context);
         Graphics::RecordMemoryBarrier(*context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
         const auto copy = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
@@ -689,6 +690,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
         }
         Graphics::RecordMemoryBarrier(*context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         batch.SubmitAndWait();
+        lock.lock();
     }
     staging.Invalidate();
     const auto bytes = staging.Bytes();
