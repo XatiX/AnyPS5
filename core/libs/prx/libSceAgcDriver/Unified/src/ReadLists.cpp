@@ -1554,7 +1554,7 @@ ReadGraph GraphFromPlan(const ShaderRecompiler::IrResourcePlan& plan, std::uint3
                 graph.nodes.clear();
                 return graph;
             }
-            to.condition = from.condition != nullptr && condition != Tape::NoNode ? condition : NoNode;
+            to.condition = condition != Tape::NoNode ? condition : NoNode;
             to.successors = from.successors;
             bool inside = true;
             for (const auto source : from.sources) {
