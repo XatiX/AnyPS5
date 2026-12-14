@@ -369,12 +369,25 @@ Found Lookup(std::uint64_t key, std::uint64_t frame) {
             std::swap(found.plans[0], found.plans[1]);
         }
     } else if (found.count > 2u) {
-        std::sort(found.plans.begin(), found.plans.begin() + static_cast<std::ptrdiff_t>(found.count), [](const auto& left, const auto& right) {
-            const auto leftAccess = left->lastAccess.load(std::memory_order_relaxed);
-            const auto rightAccess = right->lastAccess.load(std::memory_order_relaxed);
-            if (leftAccess != rightAccess) return leftAccess > rightAccess;
-            return left->used.load(std::memory_order_relaxed) > right->used.load(std::memory_order_relaxed);
+        struct RankedPlan {
+            std::uint64_t access = 0u;
+            std::uint64_t used = 0u;
+            std::shared_ptr<const Plan> plan;
+        };
+        std::array<RankedPlan, Ways> ranked{};
+        for (std::size_t index = 0; index < found.count; ++index) {
+            ranked[index] = {
+                found.plans[index]->lastAccess.load(std::memory_order_relaxed),
+                found.plans[index]->used.load(std::memory_order_relaxed),
+                std::move(found.plans[index])};
+        }
+        std::sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(found.count), [](const RankedPlan& left, const RankedPlan& right) {
+            if (left.access != right.access) return left.access > right.access;
+            return left.used > right.used;
         });
+        for (std::size_t index = 0; index < found.count; ++index) {
+            found.plans[index] = std::move(ranked[index].plan);
+        }
     }
     return found;
 }
