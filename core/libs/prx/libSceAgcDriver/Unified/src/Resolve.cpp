@@ -1251,7 +1251,7 @@ public:
                 job->wave64 = computeWave64;
                 {
                     std::lock_guard pendingLock(pendingMutex);
-                    pendingBuilds[operation.queue].push_back(job);
+                    pushPendingLocked(operation.queue, job);
                 }
                 builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); });
                 drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a dispatch");
@@ -1332,7 +1332,7 @@ public:
             takeAttempt(*job, std::move(attempt));
             {
                 std::lock_guard pendingLock(pendingMutex);
-                pendingBuilds[operation.queue].push_back(job);
+                pushPendingLocked(operation.queue, job);
             }
             builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); });
             drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a draw");
@@ -1813,6 +1813,12 @@ private:
     void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch) {
         const auto queue = operation.queue;
         auto item = loopItem(operation, resolved, state);
+        if (queue < FastQueueCounts && inFlightQueueCounts[queue].load(std::memory_order_acquire) == 0u) {
+            finishReplayed(operation, *resolved, dispatch);
+            Loop::QueueFor(queue).Push(std::move(item));
+            notePushed(operation);
+            return;
+        }
         struct Pending {
             Resolver* resolver;
             std::uint32_t queue;
@@ -1833,7 +1839,7 @@ private:
             job->done.store(true, std::memory_order_release);
             {
                 std::lock_guard pendingLock(pendingMutex);
-                pendingBuilds[queue].push_back(std::move(job));
+                pushPendingLocked(queue, std::move(job));
             }
             askCommit(queue);
         }, [&] {
@@ -1983,6 +1989,7 @@ private:
     }
 
     bool deferBehindBuilds(const Operation& operation, const ResolveInput& state) {
+        if (operation.queue < FastQueueCounts && pendingQueueCounts[operation.queue].load(std::memory_order_acquire) == 0u) return false;
         auto job = std::make_shared<BuiltDrawJob>();
         job->operation = operation;
         job->passthrough = true;
@@ -1995,7 +2002,7 @@ private:
         job->item = loopItem(operation, nullptr, state);
         {
             std::lock_guard pendingLock(pendingMutex);
-            pendingBuilds[operation.queue].push_back(job);
+            pushPendingLocked(operation.queue, std::move(job));
         }
         askCommit(operation.queue);
         return true;
@@ -2045,6 +2052,7 @@ private:
         }
         auto job = std::move(found->second.front());
         found->second.pop_front();
+        if (queue < FastQueueCounts) pendingQueueCounts[queue].fetch_sub(1u, std::memory_order_acq_rel);
         return job;
     }
 
@@ -2160,6 +2168,7 @@ private:
             std::shared_ptr<BuiltDrawJob> waitFor;
             auto job = takeReady(queue, 0u, waitFor);
             if (job == nullptr) break;
+            const InFlightRelease release{this, queue};
             try {
                 commitJob(queue, *job);
             } catch (const std::exception& error) {
@@ -2173,14 +2182,29 @@ private:
     }
 
     void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false, const char* why = nullptr) {
+        if (queue < FastQueueCounts) {
+            if (onlyReady) {
+                if (pendingQueueCounts[queue].load(std::memory_order_acquire) == 0u) return;
+            } else if (keepLimit == 0u) {
+                if (inFlightQueueCounts[queue].load(std::memory_order_acquire) == 0u) return;
+            } else {
+                if (pendingQueueCounts[queue].load(std::memory_order_acquire) <= keepLimit) return;
+            }
+        }
         auto& commitMutex = commitMutexFor(queue);
         for (;;) {
             std::shared_ptr<BuiltDrawJob> waitFor;
             {
-                std::lock_guard commitLock(commitMutex);
+                std::unique_lock commitLock(commitMutex, std::defer_lock);
+                if (onlyReady) {
+                    if (!commitLock.try_lock()) return;
+                } else {
+                    commitLock.lock();
+                }
                 for (;;) {
                     auto job = takeReady(queue, keepLimit, waitFor);
                     if (job == nullptr) break;
+                    const InFlightRelease release{this, queue};
                     commitJob(queue, *job);
                 }
             }
@@ -3152,6 +3176,23 @@ private:
     std::unique_ptr<Heap::Memo> memo;
     std::unique_ptr<Heap::Refill> refill;
     std::atomic<bool> hasRefill{false};
+    static constexpr std::size_t FastQueueCounts = 64u;
+    std::array<std::atomic<std::size_t>, FastQueueCounts> pendingQueueCounts{};
+    std::array<std::atomic<std::size_t>, FastQueueCounts> inFlightQueueCounts{};
+    struct InFlightRelease {
+        Resolver* resolver;
+        std::uint32_t queue;
+        ~InFlightRelease() {
+            if (queue < FastQueueCounts) resolver->inFlightQueueCounts[queue].fetch_sub(1u, std::memory_order_release);
+        }
+    };
+    void pushPendingLocked(std::uint32_t queue, std::shared_ptr<BuiltDrawJob> job) {
+        pendingBuilds[queue].push_back(std::move(job));
+        if (queue < FastQueueCounts) {
+            pendingQueueCounts[queue].fetch_add(1u, std::memory_order_release);
+            inFlightQueueCounts[queue].fetch_add(1u, std::memory_order_release);
+        }
+    }
     std::mutex pendingMutex;
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
     std::map<std::uint32_t, std::unique_ptr<std::mutex>> commitMutexes;
