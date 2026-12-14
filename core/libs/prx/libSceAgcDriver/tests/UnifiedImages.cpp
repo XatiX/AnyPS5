@@ -378,6 +378,42 @@ void testReclaimEvictsIdleReadySurfaces() {
     static_cast<void>(pinDevice);
 }
 
+void testBucketOverlapBoundariesAndLargeQueries() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+
+    auto multiBucketKey = Key(0xe0003f000ull);
+    multiBucketKey.bytes = 1024u * 1024u;
+    const auto multi = table.Create(multiBucketKey, words, reason);
+
+    auto adjacentKey = Key(0xe00200000ull);
+    adjacentKey.bytes = 0x10000u;
+    const auto adjacent = table.Create(adjacentKey, words, reason);
+
+    auto largeKey = Key(0xe01000000ull);
+    largeKey.bytes = 8u * 1024u * 1024u;
+    const auto largeSurface = table.Create(largeKey, words, reason);
+
+    Expect(multi != nullptr && adjacent != nullptr && largeSurface != nullptr, "test surfaces created");
+
+    const auto tailHits = table.Overlapping(0xe00040000ull, 0x100000u);
+    Expect(tailHits.size() == 1u && tailHits[0] == multi, "multi-bucket surface visited once on cross-bucket query");
+
+    const auto hugeHits = table.Overlapping(0xe00000000ull, 512ull * 1024ull * 1024ull);
+    Expect(hugeHits.size() == 3u, "huge 512 MiB query returns all 3 surfaces without duplicates");
+
+    Expect(table.Holds(0xe00080000ull, 0x1000u), "Holds hits interior bucket of multi-bucket surface");
+    Expect(!table.Holds(0xe00180000ull, 0x1000u), "Holds misses gap between surfaces");
+
+    table.MarkReady(*multi, shared.Serial(), gpuWrites.Serial());
+    Expect(table.Reclaim(multiBucketKey.bytes) == multiBucketKey.bytes, "multi-bucket surface evicted");
+    Expect(!table.Holds(0xe00080000ull, 0x1000u), "Holds returns false after multi-bucket eviction");
+    Expect(table.Overlapping(0xe00000000ull, 512ull * 1024ull * 1024ull).size() == 2u, "huge query omits evicted multi-bucket surface");
+}
+
 int main() {
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
@@ -395,6 +431,7 @@ int main() {
     testStaleMirrorIndex();
     testOverlapQuery();
     testRecordsHoldTheirRangesAndRefusalsAreCounted();
+    testBucketOverlapBoundariesAndLargeQueries();
     if (failures != 0) return 1;
     std::printf("unified images tests passed\n");
     return 0;

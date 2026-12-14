@@ -2223,7 +2223,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     auto& cEntry = consumeCache[consumeSlot];
     const auto epoch = !rehashEveryDraw ? MemoryCore::Get().ConsumeEpoch() : 0u;
     if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes) {
-        if (cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFaultsIn(address, bytes, 32768u)) {
+        if (cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
             source = InputSource::Mirrored;
             return input;
         }
@@ -2232,7 +2232,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     const bool quiet = quietFirst && pages.QuietIn(address, bytes);
     static const bool copiesSmall = std::getenv("APS5_RECODE_MIRROR_INPUTS_COPY_SMALL") != nullptr;
     if (quiet && !copiesSmall) {
-        if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFaultsIn(address, bytes, 32768u)) {
+        if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
             cEntry = {address, bytes, epoch, submission};
         }
         source = InputSource::Mirrored;
@@ -2257,18 +2257,18 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
             RouteMemory::ConsumeNow();
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
-            if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFaultsIn(address, bytes, 32768u)) {
+            if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
                 source = InputSource::Mirrored;
                 return input;
             }
             const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
             const auto consumed = RouteMemory::ConsumeIn(range, true);
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
-            if (!rehashEveryDraw && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u)) && pages.NoFaultsIn(address, bytes, 32768u)) {
+            if (!rehashEveryDraw && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u)) && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
                 cEntry = {address, bytes, consumed == 0u ? epoch : 0u, submission};
             }
         }
-    } else if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFaultsIn(address, bytes, 32768u)) {
+    } else if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
         cEntry = {address, bytes, quiet ? epoch : 0u, submission};
     }
     source = InputSource::Mirrored;
@@ -3118,7 +3118,8 @@ public:
         tapeRun.open = false;
         RecordPlans::SharedRuns().Close();
         RecordPlans::NoteFlip();
-        static_cast<void>(RecordPlans::Shared().EndFrame(RecordPlans::Frame()));
+        const auto planFrame = RecordPlans::Frame();
+        if ((planFrame & 7u) == 0u) static_cast<void>(RecordPlans::Shared().EndFrame(planFrame));
     }
 
     bool RecordColorMetadataPass(const Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason) {
@@ -7829,7 +7830,6 @@ private:
         }
         const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
-        bool seededFromPred = false;
         if (entryPtr == nullptr) {
             auto found = tableImages.find(tableKey);
             if (found == tableImages.end() && base->lineage != 0u) {
@@ -7875,7 +7875,15 @@ private:
                             seeded.depthPositions = pred.depthPositions;
                             seeded.hasUnowned = pred.hasUnowned;
                             found = tableImages.emplace(tableKey, std::move(seeded)).first;
-                            seededFromPred = true;
+                            if (!sweepsAll) {
+                                auto& inserted = found->second;
+                                for (std::size_t pos = 0; pos < inserted.records.size(); ++pos) {
+                                    const auto* surface = inserted.records[pos].get();
+                                    if (surface == nullptr) continue;
+                                    inserted.indexedRecords[pos] = surface;
+                                    recordTables[surface].emplace_back(tableKey, pos);
+                                }
+                            }
                         }
                     }
                 }
@@ -8231,6 +8239,18 @@ private:
                 entry.retiredPositions.clear();
             }
         };
+        const auto indexRecordPos = [&](std::size_t position) {
+            if (sweepsAll || position >= entry.records.size()) return;
+            if (entry.indexedRecords.size() < entry.records.size()) entry.indexedRecords.resize(entry.records.size(), nullptr);
+            const auto* surface = entry.records[position].get();
+            if (surface == nullptr) {
+                entry.indexedRecords[position] = nullptr;
+                return;
+            }
+            if (entry.indexedRecords[position] == surface) return;
+            entry.indexedRecords[position] = surface;
+            recordTables[surface].emplace_back(tableKey, position);
+        };
         for (std::size_t rebindIndex = 0; rebindIndex < rebind.size(); ++rebindIndex) {
             const auto position = rebind[rebindIndex];
             const auto& deferred = entry.elements[position];
@@ -8253,6 +8273,7 @@ private:
                     retireOwnerBlockAt(position);
                     entry.owners[position].reset();
                     entry.records[position].reset();
+                    indexRecordPos(position);
                     if (prevSlot != 0u || !prevRecordNull) anyOverrideChanged = true;
                     if (prevOwner != nullptr) anyOwnerChanged = true;
                     absorbPromotedPositions(position);
@@ -8275,6 +8296,7 @@ private:
                 }
                 entry.owners[position] = record->device;
                 entry.records[position] = std::move(record);
+                indexRecordPos(position);
                 absorbPromotedPositions(position);
                 continue;
             }
@@ -8305,6 +8327,7 @@ private:
                 if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
                 entry.owners[position].reset();
                 entry.records[position].reset();
+                indexRecordPos(position);
                 totals.tableOverwrittenKept++;
             }
             const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr, nullptr, feedbackDepthAddress, feedbackStencilAddress);
@@ -8333,6 +8356,7 @@ private:
                 }
             }
             if (entry.memory[position].address != prevMemory.address || entry.memory[position].bytes != prevMemory.bytes) memoryChanged = true;
+            indexRecordPos(position);
             absorbPromotedPositions(position);
         }
         if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
@@ -8358,23 +8382,7 @@ private:
             }
         }
         if (!sweepsAll) {
-            if (entry.indexedRecords.size() < entry.records.size()) entry.indexedRecords.resize(entry.records.size(), nullptr);
-            if (seededFromPred) {
-                for (std::size_t position = 0; position < entry.records.size(); ++position) {
-                    const auto* surface = entry.records[position].get();
-                    if (surface == nullptr || entry.indexedRecords[position] == surface) continue;
-                    entry.indexedRecords[position] = surface;
-                    recordTables[surface].emplace_back(tableKey, position);
-                }
-            } else {
-                for (const auto position : rebind) {
-                    if (position >= entry.records.size()) continue;
-                    const auto* surface = entry.records[position].get();
-                    if (surface == nullptr || entry.indexedRecords[position] == surface) continue;
-                    entry.indexedRecords[position] = surface;
-                    recordTables[surface].emplace_back(tableKey, position);
-                }
-            }
+            for (const auto position : rebind) indexRecordPos(position);
         }
         entry.reportsStores = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
         if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
@@ -13901,17 +13909,54 @@ private:
         std::uint64_t mapped = 0;
         std::uint64_t gpuWrittenEpoch = 0;
     };
+    static constexpr std::uint64_t CleanConsumePageLimit = 262144u;
+    static std::uint64_t dirtyEpoch(const MemoryCore& core, const PageTable& pages) noexcept {
+        return core.WriteFaultEpoch() + pages.DirtyMutationEpoch();
+    }
+    std::size_t cleanConsumeSlot(std::uint64_t address, std::uint64_t size) const {
+        return static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (size * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u);
+    }
+    bool rangeCachedClean(std::uint64_t address, std::uint64_t size, std::uint64_t epoch, std::uint64_t submission, std::uint64_t wfEpoch) {
+        if (size == 0u || epoch == 0u) return false;
+        auto& entry = cleanConsumeCache[cleanConsumeSlot(address, size)];
+        if (entry.address != address || entry.size != size || entry.epoch != epoch) return false;
+        auto& core = MemoryCore::Get();
+        const auto& pages = core.Pages();
+        if (submission != 0u && entry.submission == submission) {
+            if (entry.writeFaultEpoch != 0u && entry.writeFaultEpoch == wfEpoch && !pages.HasPendingFaults()) return true;
+            const auto wfBefore = dirtyEpoch(core, pages);
+            if (pages.NoFreshDirtyIn(address, size, CleanConsumePageLimit)) {
+                if (core.ConsumeEpoch() != epoch || dirtyEpoch(core, pages) != wfBefore || pages.HasPendingFaults()) return false;
+                entry.writeFaultEpoch = wfBefore;
+                return true;
+            }
+            return false;
+        }
+        if (entry.crossSubmission) {
+            if (entry.writeFaultEpoch != 0u && entry.writeFaultEpoch == wfEpoch && !pages.HasPendingFaults()) return true;
+            const auto wfBefore = dirtyEpoch(core, pages);
+            const std::pair<std::uint64_t, std::uint64_t> span{address, size};
+            if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&span, 1u), CleanConsumePageLimit)) {
+                if (core.ConsumeEpoch() != epoch || dirtyEpoch(core, pages) != wfBefore || pages.HasPendingFaults()) return false;
+                entry.writeFaultEpoch = wfBefore;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
     void consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u) {
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         const bool canCache = !rehashEveryDraw;
-        const auto& pages = MemoryCore::Get().Pages();
-        const auto epoch = canCache ? MemoryCore::Get().ConsumeEpoch() : 0u;
+        auto& core = MemoryCore::Get();
+        const auto& pages = core.Pages();
+        const auto epoch = canCache ? core.ConsumeEpoch() : 0u;
+        const auto wfEpoch = canCache ? dirtyEpoch(core, pages) : 0u;
         if (canCache) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 if (range.second == 0u) continue;
-                const auto& entry = cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)];
-                if (((entry.epoch != 0u && entry.epoch == epoch) || (submission != 0u && entry.submission == submission)) && entry.address == range.first && entry.size == range.second && pages.NoFaultsIn(range.first, range.second, 32768u)) continue;
+                if (rangeCachedClean(range.first, range.second, epoch, submission, wfEpoch)) continue;
                 ranges[kept++] = range;
             }
             ranges.resize(kept);
@@ -13920,9 +13965,10 @@ private:
         if (!rehashEveryDraw) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
-                if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), 32768u)) {
-                    if (canCache && MemoryCore::Get().ConsumeEpoch() == epoch) {
-                        cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, epoch, submission};
+                const auto wfCheck = dirtyEpoch(core, pages);
+                if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit)) {
+                    if (canCache && core.ConsumeEpoch() == epoch && dirtyEpoch(core, pages) == wfCheck && !pages.HasPendingFaults()) {
+                        cleanConsumeCache[cleanConsumeSlot(range.first, range.second)] = {range.first, range.second, epoch, submission, wfCheck, true};
                     }
                     continue;
                 }
@@ -13932,11 +13978,16 @@ private:
             if (ranges.empty()) return;
         }
         const auto consumed = RouteMemory::ConsumeIn(ranges, true);
-        if (canCache && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u))) {
-            const auto storedEpoch = consumed == 0u ? epoch : 0u;
+        const auto postEpoch = core.ConsumeEpoch();
+        if (canCache && postEpoch == epoch && (consumed == 0u || submission != 0u)) {
             for (const auto& range : ranges) {
-                if (range.second == 0u || !pages.NoFaultsIn(range.first, range.second, 32768u)) continue;
-                cleanConsumeCache[static_cast<std::size_t>(((range.first * 11400714819323198485ull) ^ (range.second * 14029467366897019727ull)) >> 51u) & (cleanConsumeCache.size() - 1u)] = {range.first, range.second, storedEpoch, submission};
+                if (range.second == 0u) continue;
+                const auto wfCheck = dirtyEpoch(core, pages);
+                if (!pages.NoFreshDirtyIn(range.first, range.second, CleanConsumePageLimit)) continue;
+                const bool allowCross = (consumed == 0u) && pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit);
+                if (!allowCross && submission == 0u) continue;
+                if (core.ConsumeEpoch() != epoch || dirtyEpoch(core, pages) != wfCheck || pages.HasPendingFaults()) break;
+                cleanConsumeCache[cleanConsumeSlot(range.first, range.second)] = {range.first, range.second, epoch, submission, wfCheck, allowCross};
             }
         }
     }
@@ -13946,6 +13997,8 @@ private:
         std::uint64_t size = 0;
         std::uint64_t epoch = 0;
         std::uint64_t submission = 0;
+        std::uint64_t writeFaultEpoch = 0;
+        bool crossSubmission = false;
     };
 
     struct StoresThroughAddrEntry {
@@ -14025,8 +14078,36 @@ private:
             totals.hotSplit[0] += elapsed(hMark);
             hMark = TickClock::now();
         }
+        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+        const auto epoch = !rehashEveryDraw ? core.ConsumeEpoch() : 0u;
+        const auto wfEpoch = !rehashEveryDraw ? dirtyEpoch(core, pages) : 0u;
+        std::span<const std::pair<std::uint64_t, std::uint64_t>> rangesToCheck = decodeReads;
+        if (!rehashEveryDraw) {
+            uncachedDecodeReadsScratch.clear();
+            for (const auto& range : decodeReads) {
+                if (range.first == 0u || range.second == 0u) continue;
+                if (rangeCachedClean(range.first, range.second, epoch, submission, wfEpoch)) {
+                    totals.quietDecodeReads++;
+                    continue;
+                }
+                uncachedDecodeReadsScratch.push_back(range);
+            }
+            if (uncachedDecodeReadsScratch.empty()) {
+                if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
+                return;
+            }
+            rangesToCheck = uncachedDecodeReadsScratch;
+        }
         static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
-        pages.DirtyRangesIn(decodeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        const auto wfBefore = dirtyEpoch(core, pages);
+        pages.DirtyRangesIn(rangesToCheck, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        if (!rehashEveryDraw && quietFirst && dirtyDecodeReadsScratch.size() < rangesToCheck.size() && core.ConsumeEpoch() == epoch && dirtyEpoch(core, pages) == wfBefore && !pages.HasPendingFaults()) {
+            for (const auto& range : rangesToCheck) {
+                if (range.second <= CleanConsumePageLimit * PageBytes && std::ranges::find(dirtyDecodeReadsScratch, range) == dirtyDecodeReadsScratch.end()) {
+                    cleanConsumeCache[cleanConsumeSlot(range.first, range.second)] = {range.first, range.second, epoch, submission, wfBefore, true};
+                }
+            }
+        }
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
         if (!dirtyDecodeReadsScratch.empty()) {
             if (splitTimers) hMark = TickClock::now();
@@ -14043,10 +14124,35 @@ private:
             });
         }
         if (largeKnownReadsScratch.empty()) return;
-        const auto& pages = MemoryCore::Get().Pages();
+        if (largeKnownReadsScratch.size() > 1u) {
+            std::sort(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end());
+            largeKnownReadsScratch.erase(std::unique(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end()), largeKnownReadsScratch.end());
+        }
+        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+        auto& core = MemoryCore::Get();
+        const auto& pages = core.Pages();
+        const auto epoch = !rehashEveryDraw ? core.ConsumeEpoch() : 0u;
+        const auto wfEpoch = !rehashEveryDraw ? dirtyEpoch(core, pages) : 0u;
+        if (!rehashEveryDraw) {
+            std::size_t kept = 0;
+            for (const auto& range : largeKnownReadsScratch) {
+                if (rangeCachedClean(range.first, range.second, epoch, submission, wfEpoch)) continue;
+                largeKnownReadsScratch[kept++] = range;
+            }
+            largeKnownReadsScratch.resize(kept);
+            if (largeKnownReadsScratch.empty()) return;
+        }
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
         static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
+        const auto wfBefore = dirtyEpoch(core, pages);
         pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        if (!rehashEveryDraw && quietFirst && dirtyDecodeReadsScratch.size() < largeKnownReadsScratch.size() && core.ConsumeEpoch() == epoch && dirtyEpoch(core, pages) == wfBefore && !pages.HasPendingFaults()) {
+            for (const auto& range : largeKnownReadsScratch) {
+                if (range.second <= CleanConsumePageLimit * PageBytes && std::ranges::find(dirtyDecodeReadsScratch, range) == dirtyDecodeReadsScratch.end()) {
+                    cleanConsumeCache[cleanConsumeSlot(range.first, range.second)] = {range.first, range.second, epoch, submission, wfBefore, true};
+                }
+            }
+        }
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
         if (!dirtyDecodeReadsScratch.empty()) {
             if (splitTimers) hMark = TickClock::now();
@@ -14092,6 +14198,7 @@ private:
     bool hasStageOverrides = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readerRangesScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyDecodeReadsScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncachedDecodeReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> largeKnownReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passReadsScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> passWritesScratch;
@@ -14387,12 +14494,13 @@ private:
                 }
             }
         };
+        static const bool sweepsAll = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
         if (const auto rt = recordTables.find(record.get()); rt != recordTables.end()) {
             for (const auto& [lineage, position] : rt->second) {
                 if (const auto held = tableImages.find(lineage); held != tableImages.end()) invalidateTablePos(held->second, position);
             }
             recordTables.erase(rt);
-        } else {
+        } else if (sweepsAll) {
             for (auto& [lineage, held] : tableImages) {
                 for (std::size_t pos = 0; pos < held.records.size(); ++pos) invalidateTablePos(held, pos);
             }

@@ -219,7 +219,10 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
     if (size == 0) return mark;
     for (auto prev = lastGpuWriteSerial.load(std::memory_order_relaxed); serial > prev && !lastGpuWriteSerial.compare_exchange_weak(prev, serial, std::memory_order_release, std::memory_order_relaxed);) {
     }
-    if (pages.StreamIn(address, size)) pages.DemoteStream(address, size, StreamReason::GpuWrite);
+    if (pages.StreamIn(address, size)) {
+        pages.DemoteStream(address, size, StreamReason::GpuWrite);
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+    }
     auto* current = host.load(std::memory_order_acquire);
     const bool hasPatientView = current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr;
     static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
@@ -572,7 +575,11 @@ void MemoryCore::openWithPreImage(std::uint64_t page, std::byte* preResolvedView
     } else {
         written.Discard(page, PageBytes);
     }
+    consumeEpoch.fetch_add(1, std::memory_order_release);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.Reclaim(page, PageBytes, true));
+    consumeEpoch.fetch_add(1, std::memory_order_release);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Events::Shared().Note(page, PageBytes, 0, "pre-image opens");
 }
 
@@ -912,9 +919,17 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
     }
     written.Take(page, PageBytes, completed);
     const auto protectStarted = timesHolds() ? holdNow() : 0;
+    if (write) {
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+        writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    }
     auto changes = pages.Reclaim(page, PageBytes, write);
     if (!write) tryPromoteToWatch(changes);
     protector.Apply(changes);
+    if (write) {
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+        writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    }
     if (protectStarted != 0) ThreadFlushCosts().protect += static_cast<std::uint64_t>(holdNow() - protectStarted);
     ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
     writeBackLanded.fetch_add(1, std::memory_order_relaxed);
@@ -1043,6 +1058,10 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
                 }
             }
             written.Take(at, PageBytes, completed);
+            if (at == page && write) {
+                consumeEpoch.fetch_add(1, std::memory_order_release);
+                writeFaultEpoch.fetch_add(1, std::memory_order_release);
+            }
             const auto reclaimed = pages.Reclaim(at, PageBytes, at == page && write);
             changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
             ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
@@ -1050,6 +1069,10 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
         }
         tryPromoteToWatch(changes);
         protector.Apply(changes);
+        if (write) {
+            consumeEpoch.fetch_add(1, std::memory_order_release);
+            writeFaultEpoch.fetch_add(1, std::memory_order_release);
+        }
         if (pages.StateOf(page) != PageState::GpuOwned) {
             noteHot(page);
             return true;

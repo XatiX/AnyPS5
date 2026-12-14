@@ -1121,36 +1121,67 @@ void SurfaceTable::ClearStorageShapes() {
 
 void SurfaceTable::indexSurface(const std::shared_ptr<Surface>& surface) {
     occupancy.Add(surface->key.address, surface->key.bytes);
-    if (surface->key.bytes > IndexedSurfaceBytes) {
+    if (surface->key.bytes == 0u) return;
+    const auto firstBucket = surface->key.address >> AddressBucketShift;
+    const auto lastBucket = (surface->key.address + surface->key.bytes - 1u) >> AddressBucketShift;
+    if (surface->key.bytes > IndexedSurfaceBytes || (lastBucket - firstBucket + 1u) > AddressBucketSpanLimit) {
         large.push_back(surface);
         return;
     }
-    byAddress.emplace(surface->key.address, surface);
-    widest = std::max(widest, surface->key.bytes);
+    for (auto b = firstBucket; b <= lastBucket; ++b) addressBuckets[b].push_back(surface);
 }
 
 void SurfaceTable::unindexSurface(const Surface& surface) {
     occupancy.Remove(surface.key.address, surface.key.bytes);
     std::erase_if(large, [&](const std::shared_ptr<Surface>& held) { return held.get() == &surface; });
-    const auto [first, last] = byAddress.equal_range(surface.key.address);
-    for (auto at = first; at != last; ++at) {
-        if (at->second.get() != &surface) continue;
-        byAddress.erase(at);
-        break;
+    if (surface.key.bytes != 0u && surface.key.bytes <= IndexedSurfaceBytes) {
+        const auto firstBucket = surface.key.address >> AddressBucketShift;
+        const auto lastBucket = (surface.key.address + surface.key.bytes - 1u) >> AddressBucketShift;
+        if ((lastBucket - firstBucket + 1u) <= AddressBucketSpanLimit) {
+            for (auto b = firstBucket; b <= lastBucket; ++b) {
+                const auto it = addressBuckets.find(b);
+                if (it == addressBuckets.end()) continue;
+                auto& bucket = it->second;
+                for (std::size_t i = 0; i < bucket.size(); ++i) {
+                    if (bucket[i].get() != &surface) continue;
+                    bucket[i] = std::move(bucket.back());
+                    bucket.pop_back();
+                    break;
+                }
+                if (bucket.empty()) addressBuckets.erase(it);
+            }
+        }
     }
     Events::Images().Note(surface.key.address, surface.key.bytes, Events::ImageSetOwner);
 }
 
 template<typename TVisit>
 bool SurfaceTable::visitOverlapping(std::uint64_t address, std::uint64_t bytes, TVisit&& visit) const {
-    if (!occupancy.Occupied(address, bytes)) return false;
+    if (bytes == 0u || !occupancy.Occupied(address, bytes)) return false;
     const auto end = address + bytes;
     for (const auto& surface : large) {
         if (surface->key.address < end && address < surface->key.address + surface->key.bytes && visit(surface)) return true;
     }
-    for (auto at = byAddress.lower_bound(address > widest ? address - widest : 0u); at != byAddress.end() && at->first < end; ++at) {
-        const auto& key = at->second->key;
-        if (address < key.address + key.bytes && visit(at->second)) return true;
+    if (addressBuckets.empty()) return false;
+    const auto firstBucket = address >> AddressBucketShift;
+    const auto lastBucket = (end - 1u) >> AddressBucketShift;
+    const auto visitBucket = [&](std::uint64_t b, const std::vector<std::shared_ptr<Surface>>& bucket) {
+        for (const auto& surface : bucket) {
+            const auto& key = surface->key;
+            if (b > firstBucket && (key.address >> AddressBucketShift) < b) continue;
+            if (key.address < end && address < key.address + key.bytes && visit(surface)) return true;
+        }
+        return false;
+    };
+    if ((lastBucket - firstBucket) < addressBuckets.size()) {
+        for (auto b = firstBucket; b <= lastBucket; ++b) {
+            const auto it = addressBuckets.find(b);
+            if (it != addressBuckets.end() && visitBucket(b, it->second)) return true;
+        }
+    } else {
+        for (const auto& [b, bucket] : addressBuckets) {
+            if (b >= firstBucket && b <= lastBucket && visitBucket(b, bucket)) return true;
+        }
     }
     return false;
 }

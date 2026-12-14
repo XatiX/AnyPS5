@@ -144,6 +144,9 @@ public:
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
+    [[nodiscard]] bool NoFreshDirtyIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 262144u, bool includeWatched = true) const;
+    [[nodiscard]] bool HasBusyIn(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::uint64_t DirtyMutationEpoch() const noexcept { return dirtyMutationEpoch.load(std::memory_order_acquire); }
     void MarkWatched(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     void ClearWatched(std::uint64_t address, std::uint64_t size);
     void NoteWatchedWrite(std::uint64_t page, std::uint64_t frame);
@@ -153,7 +156,7 @@ public:
     [[nodiscard]] std::vector<DirtyRange> WatchedRunsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) const;
     std::vector<ProtectionChange> DemoteIdleWatched(std::uint64_t frame, std::uint64_t idleFrames);
     [[nodiscard]] std::size_t DirtyPages() const;
-    [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0; }
+    [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0u || openingFaults.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
     void EndWriteFault(std::uint64_t address);
@@ -219,6 +222,7 @@ private:
         std::array<std::uint32_t, RegionPages> busyUntil{};
         std::array<std::uint32_t, RegionPages> lastConsume{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> listed{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> busy{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> watched{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unchangedOpen{};
         std::array<std::uint64_t, RegionPages> watchedLastWrite{};
@@ -271,6 +275,7 @@ private:
     void drainFaults();
     void list(std::uint64_t page);
     void unlist(std::uint64_t page);
+    void setBusy(Region& region, std::size_t slot, std::uint32_t until);
     static Protection protectionOf(PageState state);
     static void appendChange(std::vector<ProtectionChange>& changes, std::uint64_t page, Protection protection);
 
@@ -280,6 +285,8 @@ private:
     std::vector<std::pair<std::uint64_t, std::unique_ptr<Region>>> regions;
     std::unordered_map<std::uint64_t, Region*> farRegions;
     std::atomic<std::uint64_t> pendingFaults{0};
+    std::atomic<std::uint64_t> openingFaults{0};
+    std::atomic<std::uint64_t> dirtyMutationEpoch{1};
     std::atomic<std::uint64_t> totalWatchedPages{0};
     mutable std::vector<std::uint64_t> watchedRegions;
     std::atomic<std::uint64_t> gpuOwnedCount{0};

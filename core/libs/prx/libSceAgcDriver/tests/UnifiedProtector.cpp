@@ -417,6 +417,145 @@ void testNoFaultsInRejectsWatchedPages() {
     Expect(pages.NoFaultsIn(largeBase, largeSize, 32768u), "NoFaultsIn 2 MiB restored after ClearWatched");
 }
 
+void testNoFreshDirtyInAndFaultDrainToListed() {
+    PageTable pages;
+    const std::uint64_t base = 0x60000000ull;
+    const std::uint64_t size = 16u * 1024u;
+    pages.NoteGpuWritten(base, size);
+    Expect(pages.NoFreshDirtyIn(base, size), "NoFreshDirtyIn clean range");
+    pages.MarkWatched(base, size, 1u);
+    Expect(!pages.NoFaultsIn(base, size), "NoFaultsIn rejects watched range");
+    Expect(!pages.NoFreshDirtyIn(base, size), "NoFreshDirtyIn defaults to rejecting watched range");
+    Expect(pages.NoFreshDirtyIn(base, size, 262144u, false), "NoFreshDirtyIn allows watched range when includeWatched=false");
+    Expect(!pages.NoFreshDirtyIn(base, size, 262144u, true), "NoFreshDirtyIn rejects watched range when includeWatched=true");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> watchedSpan{{{base, size}}};
+    Expect(!pages.NoDirtyIn(watchedSpan, 262144u), "NoDirtyIn rejects watched range when dirtyPages==0");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> watchedDirtyOut;
+    std::uint64_t watchedQuiet = 0;
+    std::uint64_t watchedLocked = 0;
+    pages.DirtyRangesIn(watchedSpan, true, watchedDirtyOut, watchedQuiet, watchedLocked);
+    Expect(watchedDirtyOut.size() == 1u && watchedDirtyOut[0].first == base, "DirtyRangesIn reports watched range dirty when dirtyPages==0");
+    pages.ClearWatched(base, size);
+
+    constexpr std::uint64_t trackedBase = 0x220000000ull;
+    pages.Reserve(trackedBase, 4u * PageBytes);
+    static_cast<void>(pages.MakeResident(trackedBase, 4u * PageBytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(pages.ConsumeDirty(changes));
+    Expect(pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes), "NoFreshDirtyIn clean resident range");
+
+    const auto epochBeforeFault = pages.DirtyMutationEpoch();
+    Expect(pages.BeginWriteFault(trackedBase), "BeginWriteFault on P0 succeeds");
+    Expect(pages.DirtyMutationEpoch() > epochBeforeFault, "BeginWriteFault bumps DirtyMutationEpoch");
+    Expect(pages.HasPendingFaults(), "HasPendingFaults true while opening");
+    Expect(!pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes), "NoFreshDirtyIn rejects opening/faulted page");
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyOut;
+    std::uint64_t quietCount = 0;
+    std::uint64_t lockedCount = 0;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> r0{{{trackedBase, PageBytes}}};
+    pages.DirtyRangesIn(r0, true, dirtyOut, quietCount, lockedCount);
+    Expect(dirtyOut.size() == 1u && dirtyOut[0].first == trackedBase, "DirtyRangesIn reports opening page dirty");
+
+    pages.EndWriteFault(trackedBase);
+    Expect(pages.HasPendingFaults(), "HasPendingFaults true while faulted bit still set");
+    Expect(!pages.NoFreshDirtyIn(trackedBase, PageBytes), "NoFreshDirtyIn rejects faulted P0");
+
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> r1{{{trackedBase + PageBytes, PageBytes}}};
+    static_cast<void>(pages.ConsumeDirtyIn(r1, changes));
+    Expect(!pages.HasPendingFaults(), "Sibling ConsumeDirtyIn on P1 drained P0 fault into listed");
+    Expect(!pages.NoFreshDirtyIn(trackedBase, PageBytes), "NoFreshDirtyIn STILL rejects P0 after fault drained to listed");
+
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> r0Exact{{{trackedBase, PageBytes}}};
+    static_cast<void>(pages.ConsumeDirtyIn(r0Exact, changes));
+    Expect(pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes), "NoFreshDirtyIn restored after ConsumeDirtyIn consumes P0");
+
+    pages.AdvanceFrame();
+    for (std::uint8_t w = 0; w < PageTable::BusyAfterWrites; ++w) {
+        Expect(pages.HandleWrite(trackedBase + 2u * PageBytes, changes), "HandleWrite on P2 succeeds");
+        static_cast<void>(pages.ConsumeDirtyIn(std::array<std::pair<std::uint64_t, std::uint64_t>, 1>{{{trackedBase + 2u * PageBytes, PageBytes}}}, changes));
+    }
+    Expect(pages.HasBusyIn(trackedBase, 4u * PageBytes), "HasBusyIn true while P2 is busy");
+    Expect(pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes, 262144u, false), "NoFreshDirtyIn allows busy P2 when no fresh dirty pages");
+    Expect(pages.HandleWrite(trackedBase + 3u * PageBytes, changes), "HandleWrite on P3 succeeds");
+    Expect(!pages.NoFreshDirtyIn(trackedBase, 4u * PageBytes, 262144u, false), "NoFreshDirtyIn rejects range when sibling P3 is fresh dirty beside busy P2");
+    for (std::uint32_t f = 0; f < PageTable::QuietEpochs; ++f) pages.AdvanceFrame();
+    static_cast<void>(pages.ConsumeDirty(changes, [](std::uint64_t, bool) { return false; }));
+    Expect(!pages.HasBusyIn(trackedBase, 4u * PageBytes), "HasBusyIn false after ConsumeDirty rearms");
+
+    const std::uint64_t hugeBase = 0x800000000ull;
+    const std::uint64_t hugeSize = 256ull * 1024ull * 1024ull;
+    Expect(pages.NoFreshDirtyIn(hugeBase, hugeSize), "NoFreshDirtyIn supports 256 MiB under default pageLimit");
+}
+
+void testConsumeDirtyInOverlappingUnsortedSpans() {
+    PageTable pages;
+    constexpr std::uint64_t base = 0x240000000ull;
+    pages.Reserve(base, 8u * PageBytes);
+    static_cast<void>(pages.MakeResident(base, 8u * PageBytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(pages.ConsumeDirty(changes));
+
+    Expect(pages.HandleWrite(base + 0u * PageBytes, changes), "HandleWrite page 0");
+    Expect(pages.HandleWrite(base + 1u * PageBytes, changes), "HandleWrite page 1");
+    Expect(pages.HandleWrite(base + 4u * PageBytes, changes), "HandleWrite page 4");
+    Expect(pages.HandleWrite(base + 5u * PageBytes, changes), "HandleWrite page 5");
+
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> spans{{
+        {base + 4u * PageBytes, 3u * PageBytes},
+        {base + 0u * PageBytes, 3u * PageBytes},
+        {base + 1u * PageBytes, 4u * PageBytes},
+        {base + 4u * PageBytes, 2u * PageBytes},
+    }};
+    const auto dirty = pages.ConsumeDirtyIn(spans, changes);
+    Expect(dirty.size() == 2u, "ConsumeDirtyIn merges overlapping unsorted spans into two coalesced runs");
+    if (dirty.size() == 2u) {
+        Expect(dirty[0].address == base && dirty[0].size == 2u * PageBytes, "first coalesced dirty run matches pages 0..1");
+        Expect(dirty[1].address == base + 4u * PageBytes && dirty[1].size == 2u * PageBytes, "second coalesced dirty run matches pages 4..5");
+    }
+}
+
+#ifdef _WIN32
+void testListedDirtyTransitionsBumpDirtyEpoch() {
+    const auto base = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Expect(base != 0u, "VirtualAlloc for dirtyEpoch test");
+    if (base == 0u) return;
+    auto& core = MemoryCore::Get();
+    const auto dirtyEpoch = [&] { return core.WriteFaultEpoch() + core.Pages().DirtyMutationEpoch(); };
+    const auto d0 = dirtyEpoch();
+    core.Register(base, PageBytes);
+    const auto d1 = dirtyEpoch();
+    Expect(d1 > d0, "MemoryCore::Register bumps dirty epoch");
+    Expect(!core.Pages().NoFreshDirtyIn(base, PageBytes), "NoFreshDirtyIn rejects registered dirty page");
+
+    core.Reserve(base + PageBytes, PageBytes);
+    core.MakeResident(base + PageBytes, PageBytes);
+    const auto d2 = dirtyEpoch();
+    Expect(d2 > d1, "MemoryCore::MakeResident bumps dirty epoch");
+    Expect(!core.Pages().NoFreshDirtyIn(base + PageBytes, PageBytes), "NoFreshDirtyIn rejects resident dirty page");
+
+    static_cast<void>(core.ConsumeDirtyQuick());
+    const auto cBefore = core.ConsumeEpoch();
+    const auto d3 = dirtyEpoch();
+    Expect(core.OpenCleanForImport(base, PageBytes), "OpenCleanForImport opens CpuClean page");
+    const auto d4 = dirtyEpoch();
+    Expect(core.ConsumeEpoch() > cBefore, "MemoryCore::OpenCleanForImport bumps ConsumeEpoch");
+    Expect(d4 > d3, "MemoryCore::OpenCleanForImport bumps dirty epoch");
+    Expect(!core.Pages().NoFreshDirtyIn(base, PageBytes), "NoFreshDirtyIn rejects OpenCleanForImport dirty page");
+
+    static_cast<void>(core.ConsumeDirtyQuick());
+    const auto cHostBefore = core.ConsumeEpoch();
+    const auto dHostBefore = dirtyEpoch();
+    Expect(core.TryPrepareHostWrite(base, PageBytes), "TryPrepareHostWrite on clean page succeeds");
+    Expect(core.ConsumeEpoch() > cHostBefore, "TryPrepareHostWrite bumps ConsumeEpoch");
+    Expect(dirtyEpoch() > dHostBefore, "TryPrepareHostWrite bumps dirty epoch");
+    Expect(!core.Pages().NoFreshDirtyIn(base, PageBytes), "NoFreshDirtyIn rejects TryPrepareHostWrite dirty page");
+
+    core.Unregister(base, 2u * PageBytes);
+    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+}
+#endif
+
 }
 
 int main() {
@@ -425,6 +564,8 @@ int main() {
     testQueryReadableBatchAcrossLargeUnfaultedSpans();
     testCpuDirtyTrackedIn();
     testNoFaultsInRejectsWatchedPages();
+    testNoFreshDirtyInAndFaultDrainToListed();
+    testConsumeDirtyInOverlappingUnsortedSpans();
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();
@@ -432,6 +573,7 @@ int main() {
     testCoreMutexReentrancyDeclinesFault();
     testRearmedUnprovenPageMadeNoAccessDoesNotDeadlock();
     testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen();
+    testListedDirtyTransitionsBumpDirtyEpoch();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
