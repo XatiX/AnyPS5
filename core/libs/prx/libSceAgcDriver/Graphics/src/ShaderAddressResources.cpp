@@ -220,6 +220,52 @@ std::vector<KnownBufferGuestBase> CollectKnownBufferGuestBases(const ShaderRecom
     std::vector<KnownBufferGuestBase> out;
     if (plan == nullptr || info.info.knownBuffers.empty()) return out;
     const auto& regs = info.bindings.userDataRegisters;
+    const auto limit = std::min<std::size_t>(info.info.knownBuffers.size(), 64u);
+    out.reserve(limit);
+    if (!plan->compact.values.empty()) {
+        const auto& compact = plan->compact;
+        const auto resolveCompactUserData = [&](std::uint32_t valueId, std::uint32_t& dwordOut) -> bool {
+            if (valueId >= compact.values.size()) return false;
+            const auto& v = compact.values[valueId];
+            if (v.hasImmediate || v.opcode != ShaderRecompiler::IrOpcode::GetUserData || v.argumentCount != 1u || v.firstArgument >= compact.arguments.size()) return false;
+            const auto argId = compact.arguments[v.firstArgument];
+            if (argId >= compact.values.size() || compact.values[argId].type != ShaderRecompiler::IrType::ScalarReg) return false;
+            const auto reg = compact.values[argId].registerIndex;
+            const auto found = std::lower_bound(regs.begin(), regs.end(), reg);
+            if (found == regs.end() || *found != reg) return false;
+            dwordOut = static_cast<std::uint32_t>(found - regs.begin());
+            return true;
+        };
+        std::unordered_map<std::uint32_t, std::uint32_t> srtCompactOffsets;
+        const auto srtCount = std::min(plan->srtReads.size(), compact.srtReads.size());
+        if (srtCount != 0u) {
+            srtCompactOffsets.reserve(srtCount);
+            for (std::size_t slot = 0; slot < srtCount; ++slot) {
+                const auto valueId = compact.srtReads[slot];
+                if (valueId != ShaderRecompiler::CompactResourcePlan::NoValue) srtCompactOffsets[valueId] = plan->srtReads[slot].flatOffset;
+            }
+        }
+        for (std::size_t index = 0; index < limit; ++index) {
+            const auto& kb = info.info.knownBuffers[index];
+            if (kb.source >= plan->descriptorSources.size() || plan->descriptorSources[kb.source].dwordCount < 2u) continue;
+            if (kb.source * 8u + 1u >= compact.sourceDwords.size()) continue;
+            const auto d0 = compact.sourceDwords[kb.source * 8u];
+            const auto d1 = compact.sourceDwords[kb.source * 8u + 1u];
+            if (d0 == ShaderRecompiler::CompactResourcePlan::NoValue || d1 == ShaderRecompiler::CompactResourcePlan::NoValue) continue;
+            std::uint32_t lo = 0;
+            std::uint32_t hi = 0;
+            if (resolveCompactUserData(d0, lo) && resolveCompactUserData(d1, hi)) {
+                out.push_back({static_cast<std::uint32_t>(index), false, kb.Pointer(), lo, hi});
+            } else if (!srtCompactOffsets.empty()) {
+                const auto it0 = srtCompactOffsets.find(d0);
+                const auto it1 = srtCompactOffsets.find(d1);
+                if (it0 != srtCompactOffsets.end() && it1 != srtCompactOffsets.end()) {
+                    out.push_back({static_cast<std::uint32_t>(index), true, kb.Pointer(), it0->second, it1->second});
+                }
+            }
+        }
+        return out;
+    }
     const auto resolveUserData = [&](const ShaderRecompiler::IrValue* value, std::uint32_t& dwordOut) -> bool {
         if (value == nullptr || value->HasImmediate() || value->Opcode() != ShaderRecompiler::IrOpcode::GetUserData) return false;
         if (value->ArgumentCount() != 1u || value->Argument(0) == nullptr || value->Argument(0)->Type() != ShaderRecompiler::IrType::ScalarReg) return false;
@@ -236,8 +282,6 @@ std::vector<KnownBufferGuestBase> CollectKnownBufferGuestBases(const ShaderRecom
             if (read.value != nullptr) srtOffsets[read.value->Resolve()] = read.flatOffset;
         }
     }
-    const auto limit = std::min<std::size_t>(info.info.knownBuffers.size(), 64u);
-    out.reserve(limit);
     for (std::size_t index = 0; index < limit; ++index) {
         const auto& kb = info.info.knownBuffers[index];
         if (kb.source >= plan->descriptorSources.size()) continue;

@@ -802,6 +802,9 @@ ItemReaper& itemReaper() {
 class Runner {
 public:
     explicit Runner(std::uint32_t queue) : queue(queue) {}
+    ~Runner() { setDispatchPipelineWait(false); }
+    Runner(const Runner&) = delete;
+    Runner& operator=(const Runner&) = delete;
 
     void Run() {
         char name[16];
@@ -925,7 +928,7 @@ public:
         if (parkedForPipeline) {
             const auto device = Resolve::AttachedDevice();
             if (device != nullptr && parked->resolved != nullptr) {
-                const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContextRef(), *parked->resolved) : Record::RecordDispatchPipelinePending(device->graphicsContextRef(), *device, *parked->resolved);
+                const bool pending = IsDraw(operation.kind) ? Record::RecordDrawPipelinePending(device->graphicsContextRef(), *parked->resolved, true) : Record::RecordDispatchPipelinePending(device->graphicsContextRef(), *device, *parked->resolved);
                 if (pending) {
                     prebuildDrawsAhead(*device);
                     if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
@@ -936,6 +939,7 @@ public:
                 }
             }
             parkedForPipeline = false;
+            setDispatchPipelineWait(false);
             auto item = std::move(*parked);
             parked.reset();
             Step(std::move(item));
@@ -1399,11 +1403,12 @@ private:
     void prebuildDrawsAhead(VulkanDevice& device) {
         if (!prebuildsAhead()) return;
         constexpr std::size_t aheadLimit = 512;
-        thread_local std::vector<std::shared_ptr<const Resolve::ResolvedDraw>> ahead;
+        thread_local std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>> ahead;
         ahead.clear();
-        aheadScanned += QueueFor(queue).CollectLeadingDraws(aheadScanned, aheadLimit, ahead);
-        for (const auto& next : ahead) {
-            if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *next)) ++aheadPending;
+        aheadScanned += QueueFor(queue).CollectLeadingPipelineOps(aheadScanned, aheadLimit, ahead);
+        for (const auto& [isDispatch, next] : ahead) {
+            if (isDispatch) Record::PrebuildDispatch(device.graphicsContextRef(), device, *next);
+            else if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *next)) ++aheadPending;
         }
         ahead.clear();
     }
@@ -1436,7 +1441,7 @@ private:
         stage("building a draw pipeline");
         static const bool buildsInline = std::getenv("APS5_RECODE_DRAW_PIPELINES_INLINE") != nullptr;
         if (parkable && !buildsInline) {
-            if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved)) {
+            if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
                 parkNext = true;
                 parkedForPipeline = true;
                 startAhead(device);
@@ -1569,6 +1574,7 @@ private:
             }
         }
         if (parkable && Record::RecordDispatchPipelinePending(context, device, *item.resolved)) {
+            setDispatchPipelineWait(true);
             parkNext = true;
             parkedForPipeline = true;
             startAhead(device);
@@ -2081,7 +2087,15 @@ private:
     bool parkedMissed = false;
     std::optional<Item> parked;
     std::shared_ptr<std::atomic<bool>> renderingDone;
+    void setDispatchPipelineWait(bool active) {
+        if (dispatchPipelineWaitNoted == active) return;
+        dispatchPipelineWaitNoted = active;
+        if (active) Record::BeginDispatchPipelineWait();
+        else Record::EndDispatchPipelineWait();
+    }
+
     bool parkedForPipeline = false;
+    bool dispatchPipelineWaitNoted = false;
     std::size_t aheadScanned = 0;
     std::uint64_t aheadPending = 0;
     TickClock::time_point parkedSince{};

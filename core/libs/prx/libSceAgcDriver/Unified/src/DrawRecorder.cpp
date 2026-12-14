@@ -2240,8 +2240,13 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     }
     const bool liveGpu = (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes) ||
         (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
-    const bool cpuOverridesGpuWritten = !quiet && !liveGpu && pages.CpuDirtyTrackedIn(address, bytes);
-    const bool gpu = liveGpu || (pages.GpuWrittenIn(address, bytes) && !cpuOverridesGpuWritten);
+    const bool gpu = liveGpu || pages.GpuWrittenIn(address, bytes);
+    if (consumes && gpu && !liveGpu && !quiet) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
+        if (!pages.NoDirtyIn(dirtySpan, 32768u)) {
+            static_cast<void>(RouteMemory::ConsumeIn(dirtySpan, true));
+        }
+    }
     const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
     if (consumes && !gpu && (copiesSmall || dirty) && copiesInputs() && bytes <= InputCopyLimitBytes && !globalConsume) {
         source = InputSource::Written;
@@ -2532,7 +2537,6 @@ struct DrawPipelineBuilds {
     std::unordered_set<std::uint64_t> built;
     std::uint32_t activeWorkers = 0;
     std::uint64_t unsavedNanoseconds = 0;
-    bool saving = false;
     bool started = false;
 };
 
@@ -2550,7 +2554,7 @@ void runDrawPipelineBuilds() {
         std::unique_ptr<DrawPipelineJob> job;
         {
             std::unique_lock lock(builds.mutex);
-            builds.wake.wait(lock, [&] { return !builds.saving && !builds.queue.empty(); });
+            builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
             job = std::move(builds.queue.front());
             builds.queue.pop_front();
             builds.activeWorkers++;
@@ -2571,32 +2575,18 @@ void runDrawPipelineBuilds() {
             if (built >= ColdDrawBuildFloorNanoseconds) builds.unsavedNanoseconds += built;
             const bool thresholdMet = builds.unsavedNanoseconds >= DrawSaveThresholdNanoseconds;
             const bool burstDone = builds.queue.empty() && builds.activeWorkers == 0u && builds.unsavedNanoseconds != 0u;
-            if (!builds.saving && (thresholdMet || burstDone) && job->owner != nullptr) {
-                builds.saving = true;
+            if ((thresholdMet || burstDone) && job->owner != nullptr) {
                 builds.unsavedNanoseconds = 0;
                 saveOwner = job->owner;
-                builds.drain.wait(lock, [&] { return builds.activeWorkers == 0u; });
-            } else if (builds.activeWorkers == 0u) {
-                builds.drain.notify_all();
             }
+            if (builds.activeWorkers == 0u) builds.drain.notify_all();
         }
         if (Waits::Enabled()) Loop::Wake();
-        if (saveOwner != nullptr) {
-            try {
-                saveOwner->SavePipelineCache();
-            } catch (...) {
-            }
-            {
-                std::lock_guard lock(builds.mutex);
-                builds.saving = false;
-            }
-            builds.wake.notify_all();
-            builds.drain.notify_all();
-        }
+        if (saveOwner != nullptr) saveOwner->RequestPipelineCacheSave();
     }
 }
 
-bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owner, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders) {
+bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owner, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders, bool prioritize = false) {
     thread_local std::vector<std::byte> key;
     Graphics::BuildPipelineStoreKey(key, context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL);
     if (key.empty()) return false;
@@ -2615,7 +2605,21 @@ bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owne
     auto& builds = drawPipelineBuilds();
     std::lock_guard lock(builds.mutex);
     if (builds.built.contains(hash)) return false;
-    if (builds.pending.contains(hash)) return true;
+    if (builds.pending.contains(hash)) {
+        if (prioritize) {
+            for (auto it = builds.queue.begin(); it != builds.queue.end(); ++it) {
+                if ((*it)->hash == hash) {
+                    if (it != builds.queue.begin()) {
+                        auto moved = std::move(*it);
+                        builds.queue.erase(it);
+                        builds.queue.push_front(std::move(moved));
+                    }
+                    break;
+                }
+            }
+        }
+        return true;
+    }
     auto job = std::make_unique<DrawPipelineJob>();
     job->hash = hash;
     job->context = context;
@@ -2635,7 +2639,11 @@ bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owne
         job->shaders.push_back(shader);
     }
     builds.pending.insert(hash);
-    builds.queue.push_back(std::move(job));
+    if (prioritize) {
+        builds.queue.push_front(std::move(job));
+    } else {
+        builds.queue.push_back(std::move(job));
+    }
     if (!builds.started) {
         builds.started = true;
         const auto workers = std::clamp(std::thread::hardware_concurrency() / 4u, 2u, 4u);
@@ -2748,7 +2756,7 @@ public:
         static_cast<void>(drawPipeline(context, draw, false));
     }
 
-    bool DrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw) {
+    bool DrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw, bool prioritize = false) {
         const auto* heap = Resolve::HeapDevice();
         if (heap == nullptr) return false;
         if (draw.lanePlan != nullptr) {
@@ -2763,7 +2771,7 @@ public:
             const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(raw) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(raw) >> 17u)) & (builtCache.size() - 1u);
             const auto& entry = builtCache[slot];
             if (entry.device == context.device && entry.heap == heap->Layout() && entry.raw == raw && !entry.plan.expired() && !entry.plan.owner_before(draw.lanePlan) && !draw.lanePlan.owner_before(entry.plan)) return false;
-            const bool pending = drawPipeline(context, draw, true);
+            const bool pending = drawPipeline(context, draw, true, prioritize);
             if (!pending) builtCache[slot] = {context.device, heap->Layout(), raw, draw.lanePlan};
             return pending;
         }
@@ -2817,7 +2825,7 @@ public:
                     }
                     if (stagesMatch) return false;
                 }
-                const bool pending = drawPipeline(context, draw, true);
+                const bool pending = drawPipeline(context, draw, true, prioritize);
                 if (!pending) {
                     auto& dst = drawBuiltCache[slot];
                     dst.device = context.device;
@@ -2839,10 +2847,10 @@ public:
                 return pending;
             }
         }
-        return drawPipeline(context, draw, true);
+        return drawPipeline(context, draw, true, prioritize);
     }
 
-    bool drawPipeline(const Context& context, const Resolve::ResolvedDraw& draw, bool deferred) {
+    bool drawPipeline(const Context& context, const Resolve::ResolvedDraw& draw, bool deferred, bool prioritize = false) {
         const auto* heap = Resolve::HeapDevice();
         if (heap == nullptr || draw.state == nullptr || draw.stages.empty()) return false;
         std::array<Graphics::CompiledShader, 6> shadersStorage{};
@@ -2872,7 +2880,7 @@ public:
         sets.heap = heap->Layout();
         const auto started = TickClock::now();
         if (deferred) {
-            const bool pending = queueDrawPipelineBuild(context, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders);
+            const bool pending = queueDrawPipelineBuild(context, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders, prioritize);
             drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
             if (pending) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
             return pending;
@@ -3157,9 +3165,25 @@ public:
         if (computePipelines.contains(key) || failedPipelines.contains(key)) return false;
         if (!queuePipeline(context, owner, dispatch, key, reason)) return false;
         const auto queued = std::ranges::find_if(pipelineJobs, [&](const PipelineJob& job) { return job.key == key; });
-        if (queued != pipelineJobs.end() && queued != pipelineJobs.begin()) std::rotate(pipelineJobs.begin(), queued, std::next(queued));
+        if (queued != pipelineJobs.end() && queued != pipelineJobs.begin()) {
+            std::rotate(pipelineJobs.begin(), queued, std::next(queued));
+            jobsReady.notify_all();
+        }
         totals.pipelinesParked++;
         return true;
+    }
+
+    void BeginDispatchPipelineWait() {
+        std::lock_guard pipelineLock(pipelineMutex);
+        ++framesWaiting;
+        const std::size_t wanted = std::min<std::size_t>(BuildBudget::Threads(BuildBudget::Host()), pipelineJobs.size() + runningBuilds.builds);
+        while (builders.size() < wanted) builders.emplace_back([this] { buildPipelines(); });
+        jobsReady.notify_all();
+    }
+
+    void EndDispatchPipelineWait() {
+        std::lock_guard pipelineLock(pipelineMutex);
+        if (framesWaiting != 0u) --framesWaiting;
     }
 
     bool DispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {
@@ -3692,7 +3716,7 @@ public:
             builds.pending.clear();
             builds.built.clear();
             builds.unsavedNanoseconds = 0;
-            builds.drain.wait(buildLock, [&] { return builds.activeWorkers == 0u && !builds.saving; });
+            builds.drain.wait(buildLock, [&] { return builds.activeWorkers == 0u; });
         }
         {
             std::unique_lock jobs(pipelineMutex);
@@ -5017,9 +5041,10 @@ private:
             }
             if (serveTimers) totals.serveSub[3] += elapsed(mappedMark);
             if (mapped != 0u) {
-                if (cpuDirty && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
+                const bool needsMirrorMerge = cpuDirty || (gpuWritten && !pageState.QuietIn(address, bytes));
+                if (needsMirrorMerge && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
-                    if (RouteMemory::ConsumeIn(dirtySpan, true) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
+                    if (!pageState.NoDirtyIn(dirtySpan, 32768u) && RouteMemory::ConsumeIn(dirtySpan, true) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
                         std::vector<std::shared_ptr<void>> kept;
                         static_cast<void>(RouteMemory::RecordUploads(context.recorder->Commands(), kept));
                         for (auto& object : kept) context.recorder->Keep(std::move(object));
@@ -5685,7 +5710,7 @@ private:
         tapeUseRanges(work, false);
         if (!pendingGhosts.empty()) {
             if (pendingGhostsOverlap(tapeReadersScratch, tapeWritersScratch) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads))) return false;
-            if (std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); })) return false;
+            if (!work.complete || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); })) return false;
         }
         if (RecordPlans::PreciseTapeChecksEnabled()) std::erase_if(tapeWritersScratch, [](const auto& range) { return wideWrite(range.second); });
         if (!Images::DepthRecordsOn()) {
@@ -5709,7 +5734,7 @@ private:
             std::erase_if(writers, [](const auto& range) { return wideWrite(range.second); });
             acted = !table->StaleOverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !table->GpuNewerOverlappingIn(writers).empty());
             if (!acted && !pendingGhosts.empty()) {
-                acted = pendingGhostsOverlap(tapeReadersScratch, writers) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads)) || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
+                acted = pendingGhostsOverlap(tapeReadersScratch, writers) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads)) || !work.complete || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
             }
             if (!acted && Images::DepthRecordsOn()) acted = !Images::Depths().OverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !Images::Depths().OverlappingAspectsIn(writers).empty());
         }
@@ -6545,13 +6570,7 @@ private:
         }
         const bool fromGuest = pending && knownPendingFromGuest();
         const bool gpuWrittenPage = !fromGuest && refusesGpuWrittenCopies() && MemoryCore::Get().Pages().GpuWrittenIn(address, bytes);
-        bool cpuOverridesGpuWritten = false;
-        if (gpuWrittenPage && !pending && !isQuiet && MemoryCore::Get().Pages().CpuDirtyTrackedIn(address, bytes) &&
-            (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
-            checkedNotOwned = true;
-            cpuOverridesGpuWritten = true;
-        }
-        if (gpuWrittenPage && !cpuOverridesGpuWritten) {
+        if (gpuWrittenPage) {
             if (outGpuWritten != nullptr) *outGpuWritten = true;
             totals.knownGpuWritten++;
             return 0u;
@@ -10183,7 +10202,7 @@ private:
         triggerShadows(readerRanges, 0u);
         if (!pendingGhosts.empty()) {
             std::uint64_t unattributedProgram = 0u;
-            bool anyUnattributedAccess = false;
+            bool anyUnattributedAccess = !work.complete;
             for (const auto& stage : work.stages) {
                 if (shaderHasUnattributedBdaAccess(stage)) {
                     anyUnattributedAccess = true;
@@ -10395,7 +10414,7 @@ private:
                     }
                     std::uint64_t overlapBytes = 0;
                     for (const auto& [lo, hi] : overlap) overlapBytes += hi - lo;
-                    const bool unattributed = std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) {
+                    const bool unattributed = !work.complete || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) {
                         return shaderHasUnattributedBdaAccess(stage);
                     });
                     if (!unattributed && !overlap.empty() && overlapBytes * 4u <= record->key.bytes * 3u && handOverPartialAndDeferGhost(context, *table, record, overlap, why)) {
@@ -10425,17 +10444,24 @@ private:
         guardStream(draw, false);
         consumeForUses(draw);
         if (!pendingGhosts.empty() && context.recorder != nullptr) {
-            std::array<std::pair<std::uint64_t, std::uint64_t>, 3> drawReadRanges{};
-            std::size_t drawReadCount = 0;
+            thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> drawReadRanges;
+            drawReadRanges.clear();
+            if (!draw.stages.empty()) {
+                for (const auto& attribute : draw.stages.front().program.vertexAttributes) {
+                    const auto address = vertexAddress(attribute);
+                    const auto extent = Graphics::VertexBufferExtent(attribute);
+                    if (address != 0u && extent != 0u) drawReadRanges.emplace_back(address, extent);
+                }
+            }
             if (parameters.indirect.has_value()) {
                 const auto argBytes = parameters.indirect->RangeBytes();
-                if (parameters.indirect->arguments != 0u && argBytes != 0u) drawReadRanges[drawReadCount++] = {parameters.indirect->arguments, argBytes};
-                if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u) drawReadRanges[drawReadCount++] = {parameters.indirect->countAddress, sizeof(std::uint32_t)};
+                if (parameters.indirect->arguments != 0u && argBytes != 0u) drawReadRanges.emplace_back(parameters.indirect->arguments, argBytes);
+                if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u) drawReadRanges.emplace_back(parameters.indirect->countAddress, sizeof(std::uint32_t));
             }
             if (parameters.indexed && parameters.indexAddress != 0u && parameters.indexCount != 0u && parameters.indexSize != 0u) {
-                drawReadRanges[drawReadCount++] = {parameters.indexAddress, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize};
+                drawReadRanges.emplace_back(parameters.indexAddress, static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize);
             }
-            if (drawReadCount != 0u) flushPendingGhostsIn(context, *context.recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>>(drawReadRanges.data(), drawReadCount));
+            if (!drawReadRanges.empty()) flushPendingGhostsIn(context, *context.recorder, drawReadRanges);
         }
         auto preMark = TickClock::now();
         if (planned.tape && tapePreClear(context, draw) && tapeTargetsClear(context, draw)) {
@@ -16322,9 +16348,9 @@ void PrebuildDraw(const Context& context, const Resolve::ResolvedDraw& draw) {
     shared().PrebuildDraw(context, draw);
 }
 
-bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw) {
+bool RecordDrawPipelinePending(const Context& context, const Resolve::ResolvedDraw& draw, bool prioritize) {
     if (!RecordActive()) return false;
-    return shared().DrawPipelinePending(context, draw);
+    return shared().DrawPipelinePending(context, draw, prioritize);
 }
 
 bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::string& reason) {
@@ -16333,6 +16359,14 @@ bool RecordDispatchPrecheck(const Context& context, VulkanDevice& owner, const R
 
 bool RecordDispatchPipelinePending(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
     return shared().DispatchPipelinePending(context, owner, dispatch);
+}
+
+void BeginDispatchPipelineWait() {
+    shared().BeginDispatchPipelineWait();
+}
+
+void EndDispatchPipelineWait() {
+    shared().EndDispatchPipelineWait();
 }
 
 bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {

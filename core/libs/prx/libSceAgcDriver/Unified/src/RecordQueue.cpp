@@ -122,6 +122,19 @@ std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit
     return end - skip;
 }
 
+std::size_t RecordQueue::CollectLeadingPipelineOps(std::size_t skip, std::size_t limit, std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>& out) const {
+    std::lock_guard lock(mutex);
+    if (skip >= items.size()) return 0u;
+    const auto end = skip + std::min(limit, items.size() - skip);
+    for (auto at = skip; at < end; ++at) {
+        const auto& item = items[at];
+        if (item.resolved == nullptr) continue;
+        if (IsDraw(item.operation.kind) && item.colorMetadataPass == nullptr) out.emplace_back(false, item.resolved);
+        else if (IsDispatch(item.operation.kind)) out.emplace_back(true, item.resolved);
+    }
+    return end - skip;
+}
+
 std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     std::unique_lock lock(mutex);
     if (items.empty() && !closed) {

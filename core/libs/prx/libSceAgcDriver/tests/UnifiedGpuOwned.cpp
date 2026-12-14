@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -84,6 +85,7 @@ public:
     std::atomic<bool> hidden{false};
     std::atomic<bool> viewBusy{false};
     std::atomic<std::uint64_t> split{0};
+    std::function<void()> onReadMirror;
 
     std::uint64_t Completed() override { return completed.load(); }
     bool WaitFor(std::uint64_t serial) override {
@@ -95,6 +97,7 @@ public:
     }
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
         std::memcpy(out.data(), mirror.data() + (address - base), out.size());
+        if (onReadMirror) onReadMirror();
         return true;
     }
     std::byte* View(std::uint64_t address, std::size_t bytes) override {
@@ -268,6 +271,24 @@ void testOwnedPagesLandOnFault() {
     core.FlushGpuWrites(base + 7 * PageBytes, PageBytes);
     fake.viewBusy.store(false);
     Expect(fake.shadow[7 * PageBytes + 0x20] == std::byte{0x5a} && core.Pages().StateOf(base + 7 * PageBytes) == PageState::CpuClean && !core.Written().Any(base + 7 * PageBytes, PageBytes), "FlushGpuWrites lands via PatientView when View() is contended");
+
+    static_cast<void>(core.NoteGpuWrite(base + 9 * PageBytes, PageBytes, 20));
+    std::memset(fake.shadow.data() + 9 * PageBytes, 0x00, PageBytes);
+    std::memset(fake.mirror.data() + 9 * PageBytes, 0xc3, PageBytes);
+    fake.completed.store(20);
+    std::uint64_t nextSerial = 20;
+    fake.onReadMirror = [&] {
+        static_cast<void>(core.NoteGpuWrite(base + 9 * PageBytes, PageBytes, ++nextSerial));
+    };
+    std::thread contendedReader([&] {
+        const auto v = *reinterpret_cast<volatile std::uint8_t*>(base + 9 * PageBytes + 0x10);
+        static_cast<void>(v);
+    });
+    contendedReader.join();
+    fake.onReadMirror = {};
+    Expect(fake.shadow[9 * PageBytes + 0x10] == std::byte{0xc3}, "resolvePage lands completed mirror bytes on fallback when newer writes race");
+    Expect(core.Pages().StateOf(base + 9 * PageBytes) != PageState::GpuOwned, "resolvePage fallback opens page out of GpuOwned");
+    Expect(core.Written().Any(base + 9 * PageBytes, PageBytes), "resolvePage fallback preserves newer uncompleted GPU writes");
 
     RemoveVectoredExceptionHandler(handler);
     core.SetHost(nullptr);

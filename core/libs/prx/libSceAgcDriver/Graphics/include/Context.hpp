@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <optional>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -50,16 +52,64 @@ class PipelineCacheSynchronization {
 public:
     using PipelineUseLock = std::shared_lock<std::shared_mutex>;
     using SnapshotLock = std::unique_lock<std::shared_mutex>;
-    using GraphicsPipelineCreateLock = std::unique_lock<std::mutex>;
+
+    class GraphicsPipelineCreateLock {
+    public:
+        GraphicsPipelineCreateLock() = default;
+        GraphicsPipelineCreateLock(const GraphicsPipelineCreateLock&) = delete;
+        GraphicsPipelineCreateLock& operator=(const GraphicsPipelineCreateLock&) = delete;
+        GraphicsPipelineCreateLock(GraphicsPipelineCreateLock&& other) noexcept
+            : owner(std::exchange(other.owner, nullptr)) {}
+        GraphicsPipelineCreateLock& operator=(GraphicsPipelineCreateLock&& other) noexcept {
+            if (this != &other) {
+                release();
+                owner = std::exchange(other.owner, nullptr);
+            }
+            return *this;
+        }
+        ~GraphicsPipelineCreateLock() { release(); }
+
+    private:
+        friend class PipelineCacheSynchronization;
+        explicit GraphicsPipelineCreateLock(const PipelineCacheSynchronization* owner) : owner(owner) {}
+        void release() {
+            if (owner != nullptr) std::exchange(owner, nullptr)->unlockGraphicsPipelineCreate();
+        }
+        const PipelineCacheSynchronization* owner = nullptr;
+    };
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
     SnapshotLock TryLockForSnapshot() const { return SnapshotLock(mutex, std::try_to_lock); }
-    GraphicsPipelineCreateLock LockForGraphicsPipelineCreate() const { return GraphicsPipelineCreateLock(graphicsCreateMutex); }
+    GraphicsPipelineCreateLock LockForGraphicsPipelineCreate() const {
+        std::unique_lock lock(graphicsCreateGate);
+        ++foregroundGraphicsWaiters;
+        graphicsCreateReady.wait(lock, [&] { return !graphicsCreateBusy; });
+        graphicsCreateBusy = true;
+        --foregroundGraphicsWaiters;
+        return GraphicsPipelineCreateLock(this);
+    }
+    GraphicsPipelineCreateLock LockForBackgroundGraphicsPipelineCreate() const {
+        std::unique_lock lock(graphicsCreateGate);
+        graphicsCreateReady.wait(lock, [&] { return !graphicsCreateBusy && foregroundGraphicsWaiters == 0u; });
+        graphicsCreateBusy = true;
+        return GraphicsPipelineCreateLock(this);
+    }
 
 private:
+    void unlockGraphicsPipelineCreate() const {
+        {
+            std::lock_guard lock(graphicsCreateGate);
+            graphicsCreateBusy = false;
+        }
+        graphicsCreateReady.notify_all();
+    }
+
     mutable PrimedSharedMutex mutex;
-    mutable std::mutex graphicsCreateMutex;
+    mutable std::mutex graphicsCreateGate;
+    mutable std::condition_variable graphicsCreateReady;
+    mutable std::uint32_t foregroundGraphicsWaiters = 0;
+    mutable bool graphicsCreateBusy = false;
 };
 
 struct OverBudgetReclaimScope {

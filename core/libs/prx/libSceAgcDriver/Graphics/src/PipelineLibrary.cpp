@@ -371,7 +371,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
             create.layout = libraryLayout;
             VkPipeline result = VK_NULL_HANDLE;
             const auto pipelineCreationResult = [&] {
-                auto graphicsCreateLock = cacheSynchronization != nullptr && cache != VK_NULL_HANDLE ? cacheSynchronization->LockForGraphicsPipelineCreate() : PipelineCacheSynchronization::GraphicsPipelineCreateLock{};
+                auto graphicsCreateLock = cacheSynchronization != nullptr && cache != VK_NULL_HANDLE ? cacheSynchronization->LockForBackgroundGraphicsPipelineCreate() : PipelineCacheSynchronization::GraphicsPipelineCreateLock{};
                 auto pipelineCacheLock = cacheSynchronization != nullptr ? cacheSynchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
                 return createPipelines(slot->device, cache, 1, &create, nullptr, &result);
             }();

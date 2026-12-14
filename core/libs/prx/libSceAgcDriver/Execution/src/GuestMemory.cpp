@@ -4412,9 +4412,10 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
 }
 
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
-    if (flushHook.load(std::memory_order_relaxed) == nullptr) return;
+    if (flushHook.load(std::memory_order_relaxed) == nullptr && mirrorFlushHook.load(std::memory_order_relaxed) == nullptr) return;
     if (flushHookRetiringGeneration != 0 && flushHookRetiringGeneration == flushHookGeneration.load(std::memory_order_seq_cst)) {
         if (const auto hook = flushHook.load(std::memory_order_acquire)) hook(address, bytes);
+        if (const auto hook = mirrorFlushHook.load(std::memory_order_acquire)) hook(address, bytes);
         return;
     }
     flushHooksRunning.fetch_add(1, std::memory_order_seq_cst);

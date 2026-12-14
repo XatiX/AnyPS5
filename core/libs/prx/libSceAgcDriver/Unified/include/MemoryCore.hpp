@@ -162,7 +162,7 @@ public:
     static constexpr std::size_t HotPages = 512;
     static constexpr std::uint32_t HotLifetime = 4096;
     static constexpr std::uint64_t SmallReadBytes = 256;
-    static constexpr int ResolveAttempts = 3;
+    static constexpr int ResolveAttempts = 8;
     static constexpr std::uint64_t UnviewedReports = 8;
     static constexpr std::uint64_t LandedDiffBudgetBytes = 32u * 1024u * 1024u;
     static constexpr std::uint64_t DiffReports = 16;

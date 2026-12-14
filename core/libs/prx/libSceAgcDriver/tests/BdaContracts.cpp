@@ -531,4 +531,54 @@ void RunBdaContractTests() {
         const auto fragWrongOffset = SpirvAnalyzeKnownBuffers(fragModule.words, 45u, 1u);
         AgcDriver::Graphics::Require(fragWrongOffset.unattributedRead && !fragWrongOffset.unattributedStore, "outlined fragment helper reading unknown shader_data dword was not flagged unattributedRead");
     }
+    {
+        ShaderRecompiler::CompiledShaderInfo compiled{};
+        compiled.bindings.userDataRegisters = {2u, 3u, 8u};
+        ShaderRecompiler::KnownBuffer udBuffer{};
+        udBuffer.source = 0u;
+        ShaderRecompiler::KnownBuffer srtBuffer{};
+        srtBuffer.source = 1u;
+        srtBuffer.written = true;
+        ShaderRecompiler::KnownBuffer missingBuffer{};
+        missingBuffer.source = 2u;
+        compiled.info.knownBuffers = {udBuffer, srtBuffer, missingBuffer};
+
+        ShaderRecompiler::IrResourcePlan plan{};
+        plan.descriptorSources.resize(3u);
+        plan.descriptorSources[0].dwordCount = 4u;
+        plan.descriptorSources[1].dwordCount = 4u;
+        plan.descriptorSources[2].dwordCount = 4u;
+        plan.srtReads.resize(2u);
+        plan.srtReads[0].flatOffset = 10u;
+        plan.srtReads[1].flatOffset = 11u;
+
+        auto& compact = plan.compact;
+        compact.values.resize(6u);
+        compact.values[0].type = ShaderRecompiler::IrType::ScalarReg;
+        compact.values[0].registerIndex = 2u;
+        compact.values[1].type = ShaderRecompiler::IrType::ScalarReg;
+        compact.values[1].registerIndex = 8u;
+        compact.values[2].opcode = ShaderRecompiler::IrOpcode::GetUserData;
+        compact.values[2].type = ShaderRecompiler::IrType::U32;
+        compact.values[2].firstArgument = 0u;
+        compact.values[2].argumentCount = 1u;
+        compact.values[3].opcode = ShaderRecompiler::IrOpcode::GetUserData;
+        compact.values[3].type = ShaderRecompiler::IrType::U32;
+        compact.values[3].firstArgument = 1u;
+        compact.values[3].argumentCount = 1u;
+        compact.values[4].type = ShaderRecompiler::IrType::U32;
+        compact.values[5].type = ShaderRecompiler::IrType::U32;
+        compact.arguments = {0u, 1u};
+        compact.srtReads = {4u, 5u};
+        compact.sourceDwords.assign(24u, ShaderRecompiler::CompactResourcePlan::NoValue);
+        compact.sourceDwords[0] = 2u;
+        compact.sourceDwords[1] = 3u;
+        compact.sourceDwords[8] = 4u;
+        compact.sourceDwords[9] = 5u;
+
+        const auto bases = AgcDriver::Graphics::CollectKnownBufferGuestBases(compiled, &plan);
+        AgcDriver::Graphics::Require(bases.size() == 2u, "compact plan known buffer guest bases count");
+        AgcDriver::Graphics::Require(bases[0].knownIndex == 0u && !bases[0].flattenedSrt && bases[0].lowDword == 0u && bases[0].highDword == 2u, "compact plan user-data known buffer base");
+        AgcDriver::Graphics::Require(bases[1].knownIndex == 1u && bases[1].flattenedSrt && bases[1].lowDword == 10u && bases[1].highDword == 11u, "compact plan SRT known buffer base");
+    }
 }

@@ -759,10 +759,42 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges)
 void MemoryCore::TrackGpuShared(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return;
     MemoryCoreHold lock(mutex);
-    for (std::uint64_t page = address & ~(PageBytes - 1u); page < address + size; page += PageBytes) {
+    const std::uint64_t startPage = address & ~(PageBytes - 1u);
+    const std::uint64_t endPage = (address + size + PageBytes - 1u) & ~(PageBytes - 1u);
+    for (std::uint64_t page = startPage; page < endPage; page += PageBytes) {
         sharedPages.insert(page);
         const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
         sharedFilter[bit / 64u].fetch_or(std::uint64_t{1} << (bit % 64u), std::memory_order_seq_cst);
+    }
+    if (pages.AnyWatched()) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{startPage, endPage - startPage}}};
+        const auto watchedRuns = pages.WatchedRunsIn(span);
+        if (!watchedRuns.empty()) {
+            std::vector<DirtyRange> watchedRanges;
+            std::vector<ProtectionChange> fallbackRearm;
+            pollWatchedRuns(watchedRuns, watchedRanges, fallbackRearm);
+            std::unordered_set<std::uint64_t> dirtyPages;
+            for (const auto& range : watchedRanges) {
+                const auto rangeBegin = range.address & ~(PageBytes - 1u);
+                const auto rangeEnd = (range.address + range.size + PageBytes - 1u) & ~(PageBytes - 1u);
+                for (std::uint64_t p = rangeBegin; p < rangeEnd; p += PageBytes) dirtyPages.insert(p);
+            }
+            std::vector<ProtectionChange> demote;
+            for (const auto& [runAddress, runBytes] : watchedRuns) {
+                pages.ClearWatched(runAddress, runBytes);
+                for (std::uint64_t page = runAddress; page < runAddress + runBytes; page += PageBytes) {
+                    if (dirtyPages.contains(page)) {
+                        std::vector<ProtectionChange> ignored;
+                        static_cast<void>(pages.HandleWrite(page, ignored));
+                    } else if (!demote.empty() && demote.back().address + demote.back().size == page) {
+                        demote.back().size += PageBytes;
+                    } else {
+                        demote.push_back({page, PageBytes, Protection::ReadOnly});
+                    }
+                }
+            }
+            if (!demote.empty()) protector.Apply(demote);
+        }
     }
 }
 
@@ -823,7 +855,20 @@ void MemoryCore::tryPromoteToWatch(std::vector<ProtectionChange>& changes) {
     std::size_t kept = 0;
     for (std::size_t index = 0; index < changes.size(); ++index) {
         const auto& change = changes[index];
-        if (change.protection == Protection::ReadOnly && change.size != 0u && GuestArena::GuestArenaCoreWatchReset_nid_no_patch(change.address, change.size)) {
+        bool hasShared = false;
+        if (!sharedPages.empty() && change.protection == Protection::ReadOnly && change.size != 0u) {
+            const std::uint64_t startPage = change.address & ~(PageBytes - 1u);
+            const std::uint64_t stopPage = (change.address + change.size + PageBytes - 1u) & ~(PageBytes - 1u);
+            for (std::uint64_t page = startPage; page < stopPage; page += PageBytes) {
+                const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
+                if ((sharedFilter[bit / 64u].load(std::memory_order_relaxed) & (std::uint64_t{1} << (bit % 64u))) != 0u
+                    && sharedPages.contains(page)) {
+                    hasShared = true;
+                    break;
+                }
+            }
+        }
+        if (!hasShared && change.protection == Protection::ReadOnly && change.size != 0u && GuestArena::GuestArenaCoreWatchReset_nid_no_patch(change.address, change.size)) {
             pages.MarkWatched(change.address, change.size, frame);
             continue;
         }

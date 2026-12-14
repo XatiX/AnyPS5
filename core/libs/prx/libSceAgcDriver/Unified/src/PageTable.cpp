@@ -1440,7 +1440,8 @@ bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint6
                 const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
                 const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
                 const auto bits = region->faulted[at / 64u].load(std::memory_order_acquire)
-                                | region->opening[at / 64u].load(std::memory_order_acquire);
+                                | region->opening[at / 64u].load(std::memory_order_acquire)
+                                | region->watched[at / 64u].load(std::memory_order_acquire);
                 if ((bits & mask) != 0u) return false;
                 at += span;
             }
@@ -1448,14 +1449,16 @@ bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint6
             if (fullWords >= 4u) {
                 const auto wordIndex = at / 64u;
                 if (CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords)
-                    || CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords)) {
+                    || CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords)
+                    || CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->watched[wordIndex]), fullWords)) {
                     return false;
                 }
             } else {
                 for (std::size_t w = 0; w < fullWords; ++w) {
                     const auto wordIndex = at / 64u + w;
                     const auto bits = region->faulted[wordIndex].load(std::memory_order_acquire)
-                                    | region->opening[wordIndex].load(std::memory_order_acquire);
+                                    | region->opening[wordIndex].load(std::memory_order_acquire)
+                                    | region->watched[wordIndex].load(std::memory_order_acquire);
                     if (bits != 0u) return false;
                 }
             }
@@ -1464,7 +1467,8 @@ bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint6
                 const auto span = stop - at;
                 const auto mask = (std::uint64_t{1} << span) - 1u;
                 const auto bits = region->faulted[at / 64u].load(std::memory_order_acquire)
-                                | region->opening[at / 64u].load(std::memory_order_acquire);
+                                | region->opening[at / 64u].load(std::memory_order_acquire)
+                                | region->watched[at / 64u].load(std::memory_order_acquire);
                 if ((bits & mask) != 0u) return false;
             }
         }

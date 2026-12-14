@@ -396,6 +396,27 @@ void testCpuDirtyTrackedIn() {
     Expect(!table.CpuDirtyTrackedIn(Base, 0u), "Zero bytes returns false for CpuDirtyTrackedIn");
 }
 
+void testNoFaultsInRejectsWatchedPages() {
+    PageTable pages;
+    const std::uint64_t base = 0x50000000ull;
+    const std::uint64_t size = 16u * 1024u;
+    pages.NoteGpuWritten(base, size);
+    Expect(pages.NoFaultsIn(base, size, 32768u), "NoFaultsIn clean range");
+    pages.MarkWatched(base, size, 1u);
+    Expect(!pages.NoFaultsIn(base, size, 32768u), "NoFaultsIn rejects watched range");
+    pages.ClearWatched(base, size);
+    Expect(pages.NoFaultsIn(base, size, 32768u), "NoFaultsIn restored after ClearWatched");
+
+    const std::uint64_t largeBase = 0x51000000ull;
+    const std::uint64_t largeSize = 512u * 4096u;
+    pages.NoteGpuWritten(largeBase, largeSize);
+    Expect(pages.NoFaultsIn(largeBase, largeSize, 32768u), "NoFaultsIn clean 2 MiB range");
+    pages.MarkWatched(largeBase, largeSize, 1u);
+    Expect(!pages.NoFaultsIn(largeBase, largeSize, 32768u), "NoFaultsIn rejects watched 2 MiB range");
+    pages.ClearWatched(largeBase, largeSize);
+    Expect(pages.NoFaultsIn(largeBase, largeSize, 32768u), "NoFaultsIn 2 MiB restored after ClearWatched");
+}
+
 }
 
 int main() {
@@ -403,6 +424,7 @@ int main() {
     testReadableRangesSkipsNoAccessPages();
     testQueryReadableBatchAcrossLargeUnfaultedSpans();
     testCpuDirtyTrackedIn();
+    testNoFaultsInRejectsWatchedPages();
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();

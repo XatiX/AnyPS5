@@ -1197,13 +1197,13 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return true;
     }
+#if ANYPS5_UNIFIED
+    const bool alreadyRecording = Unified::Loop::RecordMutex().HeldByThisThread();
+#else
+    const bool alreadyRecording = false;
+#endif
     if (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes)) {
         hookLocks.fetch_add(1, std::memory_order_relaxed);
-#if ANYPS5_UNIFIED
-        const bool alreadyRecording = Unified::Loop::RecordMutex().HeldByThisThread();
-#else
-        const bool alreadyRecording = false;
-#endif
         std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
         if (drawRecorder == nullptr && !alreadyRecording) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
@@ -1237,14 +1237,16 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     // publish is all FlushPending would do (one registry scan, not two).
     bool stored = false;
     std::size_t images = 0, evicted = 0;
-    const bool deferred = StorageTexture::DeferToMirror(address, bytes);
-    const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
-    if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
-        stored = StorageTexture::WaitForFlushing(address, bytes);
-        published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
-        if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
-    } else {
-        stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
+    if (!alreadyRecording || GuestMemory::GpuMutex().HeldByThisThread()) {
+        const bool deferred = StorageTexture::DeferToMirror(address, bytes);
+        const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
+        if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
+            stored = StorageTexture::WaitForFlushing(address, bytes);
+            published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
+            if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
+        } else {
+            stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
+        }
     }
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
     if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
@@ -1254,11 +1256,6 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         // that batch ([lock] 'locked GPU waits'). Inside a completion action the store must land
         // before the completing batch's CPU write-back (an older result under a newer one), which
         // only the full Sync() gives there.
-#if ANYPS5_UNIFIED
-        const bool alreadyRecording = Unified::Loop::RecordMutex().HeldByThisThread();
-#else
-        const bool alreadyRecording = false;
-#endif
         std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
         if (!alreadyRecording) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
@@ -1514,7 +1511,6 @@ struct Recorder::ProgressWatcher {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     watching.store(false, std::memory_order_release);
-                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     return;
                 }
                 std::uint64_t value = target;
@@ -1997,8 +1993,16 @@ bool Recorder::RecordQueuedLabelsOver(std::uint64_t address, std::size_t bytes) 
 }
 
 void Recorder::SubmitActiveBatch() {
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
-    std::lock_guard gpu(GuestMemory::GpuMutex());
+#if ANYPS5_UNIFIED
+    const bool alreadyRecording = Unified::Loop::RecordMutex().HeldByThisThread();
+#else
+    const bool alreadyRecording = false;
+#endif
+    std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
+    if (!alreadyRecording) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
+        gpu.lock();
+    }
     if (auto* recorder = Active(); recorder != nullptr) recorder->Submit();
 }
 

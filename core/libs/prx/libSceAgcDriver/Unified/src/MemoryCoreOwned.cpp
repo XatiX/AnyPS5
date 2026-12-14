@@ -933,6 +933,8 @@ std::uint64_t ownedReadAround() {
 bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets) {
     auto* current = host.load(std::memory_order_acquire);
     const char* why = current == nullptr ? "no mirror host" : "a newer write was pending after every attempt";
+    std::vector<std::byte> lastMirrorPage;
+    std::uint64_t lastMirrorSerial = 0;
     for (int attempt = 0; current != nullptr && attempt < ResolveAttempts; ++attempt) {
         std::uint64_t count = 0;
         std::uint64_t serial = 0;
@@ -976,12 +978,18 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
         const auto readStarted = std::chrono::steady_clock::now();
+        const auto readCompleted = current->Completed();
         const bool read = timedReadMirror(*current, first, mirror);
         resolveReadNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count()), std::memory_order_relaxed);
         resolveReadPages.fetch_add(count, std::memory_order_relaxed);
         if (!read) {
             why = "the mirror read failed";
             break;
+        }
+        if (page >= first && page < first + count * PageBytes) {
+            const auto offset = static_cast<std::size_t>(page - first);
+            lastMirrorPage.assign(mirror.data() + offset, mirror.data() + offset + PageBytes);
+            lastMirrorSerial = readCompleted;
         }
         std::vector<std::byte*> views(static_cast<std::size_t>(count), nullptr);
         for (std::uint64_t index = 0; index < count; ++index) {
@@ -1050,8 +1058,15 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
     auto* fallbackView = current != nullptr ? current->PatientView(page, PageBytes) : nullptr;
     MemoryCoreHold lock(mutex);
     if (pages.StateOf(page) == PageState::GpuOwned) {
-        openWithPreImage(page, fallbackView);
-        if (faultsOpenedStale.fetch_add(1, std::memory_order_relaxed) < 50u) std::fprintf(stderr, "[recode-owned-stale] %s fault on page 0x%llx opened with its old bytes: %s (pending serial %llu, completed %llu)\n", write ? "write" : "read", static_cast<unsigned long long>(page), why, static_cast<unsigned long long>(written.Pending(page, PageBytes)), static_cast<unsigned long long>(current != nullptr ? current->Completed() : 0u));
+        if (!lastMirrorPage.empty() && fallbackView != nullptr) {
+            std::memcpy(fallbackView, lastMirrorPage.data(), PageBytes);
+            written.Take(page, PageBytes, lastMirrorSerial);
+            ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+            openWithPreImage(page, fallbackView);
+        } else {
+            openWithPreImage(page, fallbackView);
+            if (faultsOpenedStale.fetch_add(1, std::memory_order_relaxed) < 50u) std::fprintf(stderr, "[recode-owned-stale] %s fault on page 0x%llx opened with its old bytes: %s (pending serial %llu, completed %llu)\n", write ? "write" : "read", static_cast<unsigned long long>(page), why, static_cast<unsigned long long>(written.Pending(page, PageBytes)), static_cast<unsigned long long>(current != nullptr ? current->Completed() : 0u));
+        }
     }
     return true;
 }
