@@ -390,6 +390,7 @@ struct SpirvTarget {
     bool fastMath = false;
     bool skipBdaWriteTracking = false;
     bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool depthRangeRemap = false;
@@ -415,6 +416,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct BindingLayout {
@@ -752,6 +754,7 @@ struct DescriptorBinding {
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
+    std::vector<std::uint32_t> bufferReadBound;
     std::vector<ImageOverwrite> imageOverwrites;
 };
 
@@ -958,6 +961,7 @@ struct CompiledShaderArtifact {
     std::uint32_t hostSubgroupSize = 0;
     bool fullSubgroups = false;
     bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     bool dispatchThreadLimit = false;

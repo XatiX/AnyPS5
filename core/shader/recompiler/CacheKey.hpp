@@ -394,6 +394,7 @@ private:
         if (value.fastMath) key.push_back(0x464d5448u);
         if (value.skipBdaWriteTracking) key.push_back(0x4e4f4257u);
         append(key, value.windowSelects);
+        append(key, value.splitWaveGroups);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
         append(key, value.waveLdsMemoryBarriers);
@@ -418,6 +419,7 @@ private:
         append(key, value.bindlessImages);
         if (value.bindlessImages) append(key, DeviceImageTableAbi::Version);
         append(key, value.twoLaneSpanReadInline);
+        append(key, value.allowBdaLookupUnroll);
     }
 };
 

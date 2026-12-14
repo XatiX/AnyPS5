@@ -1623,11 +1623,13 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
 }
 
 std::uint32_t EmitFPRecipSqrt32(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    const auto device = EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    return ExactReciprocal() ? HardwareRootReciprocal32(state, arg0, device) : device;
 }
 
 std::uint32_t EmitFPSqrt(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    const auto device = EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    return ExactReciprocal() ? HardwareRoot32(state, arg0, device) : device;
 }
 
 std::uint32_t Exp2SeriesNearZero(SpirvEmitterState& state, std::uint32_t value) {
@@ -1640,6 +1642,7 @@ std::uint32_t Exp2SeriesNearZero(SpirvEmitterState& state, std::uint32_t value) 
 }
 
 std::uint32_t EmitFPExp2(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPExp2, arg0);
     const auto value = EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
     if (state.fastMath) return value;
     const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {arg0}), ConstantF32(state, 0x3e000000u));
@@ -1658,6 +1661,7 @@ std::uint32_t Log2SeriesNearOne(SpirvEmitterState& state, std::uint32_t differen
 }
 
 std::uint32_t EmitFPLog2(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPLog2, arg0);
     const auto value = EmitExt(state, TypeF32(state), GLSLstd450Log2, {arg0});
     if (state.fastMath) return value;
     const auto difference = ExactSub(state, arg0, ConstantF32(state, 0x3f800000u));
@@ -1705,6 +1709,7 @@ std::uint32_t TrigLinearNearZero(SpirvEmitterState& state, std::uint32_t value, 
 }
 
 std::uint32_t EmitFPSin(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPSin, arg0);
     if (state.fastMath) {
         const auto cycle = EmitTrigCycleF32(state, arg0, false);
         return EmitExt(state, TypeF32(state), GLSLstd450Sin, {Binary(state, spv::OpFMul, TypeF32(state), cycle, ConstantF32(state, 0x40c90fdbu))});
@@ -1739,6 +1744,7 @@ std::uint32_t EmitFPSin(SpirvEmitterState& state, std::uint32_t arg0) {
 }
 
 std::uint32_t EmitFPCos(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPCos, arg0);
     const auto cycle = EmitTrigCycleF32(state, arg0, false);
     if (state.fastMath) {
         return EmitExt(state, TypeF32(state), GLSLstd450Cos, {Binary(state, spv::OpFMul, TypeF32(state), cycle, ConstantF32(state, 0x40c90fdbu))});
@@ -1948,7 +1954,7 @@ std::uint32_t EmitBallot(SpirvValueEmitContext& ctx, const IrValue* predicate) {
 std::uint32_t NarrowReadFirstLaneSlot(SpirvEmitterState& state, std::uint32_t index, std::uint32_t slots) {
     if (state.narrowReadFirstLaneVariable == 0u) {
         state.narrowReadFirstLaneVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, slots), spv::StorageClassWorkgroup);
-        state.module.AddName(state.narrowReadFirstLaneVariable, "wave32_readfirstlane_exchange");
+        state.module.AddName(state.narrowReadFirstLaneVariable, state.program.WaveSize() == 32u ? "wave32_readfirstlane_exchange" : "wave64_readfirstlane_exchange");
     }
     const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.narrowReadFirstLaneVariable, index);
@@ -1965,12 +1971,13 @@ std::uint32_t EmitNarrowReadFirstLane(SpirvValueEmitContext& ctx, const IrValue&
     const auto* workgroup = ShaderWorkgroupInput(state);
     const auto size = WorkgroupLocalSize(state, *workgroup);
     const auto threads = size[0] * size[1] * size[2];
-    const auto waves = (threads + 31u) / 32u;
+    const auto waveSize = state.program.WaveSize();
+    const auto waves = (threads + waveSize - 1u) / waveSize;
     const auto slots = threads + waves;
     const auto local = EmitLocalInvocationIndex(state);
-    const auto lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state), local, ConstantU32(state, 31u));
-    const auto wave = Binary(state, spv::OpShiftRightLogical, TypeU32(state), local, ConstantU32(state, 5u));
-    const auto base = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), wave, ConstantU32(state, 5u));
+    const auto lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state), local, ConstantU32(state, waveSize - 1u));
+    const auto wave = Binary(state, spv::OpUDiv, TypeU32(state), local, ConstantU32(state, waveSize));
+    const auto base = Binary(state, spv::OpIMul, TypeU32(state), wave, ConstantU32(state, waveSize));
     const auto firstPointer = NarrowReadFirstLaneSlot(state, EmitAddU32(state, ConstantU32(state, threads), wave), slots);
     const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
     const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);

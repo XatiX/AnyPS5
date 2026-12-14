@@ -49,7 +49,7 @@ public:
         std::uint32_t baseMask = ~std::uint32_t{0};
         std::array<std::uint32_t, 5> arguments{};
         std::uint64_t immediate = 0;
-        const IrValue* source = nullptr;
+        const void* source = nullptr;
     };
     const std::vector<Node>& NodeList() const { return nodes; }
     const std::vector<std::array<std::uint32_t, 8>>& SourceDwords() const { return sourceDwords; }
@@ -57,6 +57,7 @@ public:
     const std::vector<std::uint32_t>& ConditionRoots() const { return conditionRoots; }
 
 private:
+    template<typename TNode>
     friend class SrtTapeCompiler;
     static std::shared_ptr<const SrtTape> Compile(const IrResourcePlan& plan);
     struct Frame;

@@ -9608,7 +9608,7 @@ private:
         const bool runWasOpen = runs && recorder->RunOpen();
         const std::uint32_t dispatchQueueKey = computeEpochOverlap ? (static_cast<std::uint32_t>(dispatch.operation.queue) + 1u) : DispatchRunKey;
         VkAccessFlags covered = 0u;
-        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, imageReader) : recorder->Commands(&covered);
+        const auto commands = runs ? recorder->OverlapCommands(dispatchQueueKey, {}, runAccessScratch, &covered, joined, Graphics::PassBreak::Dispatch, imageReader) : recorder->Commands(&covered);
         if (joined) {
             totals.dispatchesOverlapped++;
         } else if (runWasOpen) {

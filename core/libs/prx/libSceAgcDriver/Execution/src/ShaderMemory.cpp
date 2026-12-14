@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace AgcDriver {
 namespace {
@@ -842,6 +844,7 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
     // A page is either mapped whole or read word by word where the guest mapped less than a page,
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
+        if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels) && GuestMemory::RecordQueuedWrites(base, PageBytes)) queuedWritesRecorded = true;
         const auto spanStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool spanPending = WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None;
         if (prepareTimer.on) ThreadCostsOf().spanNanoseconds += NanosecondsSince(spanStarted);
@@ -976,6 +979,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         if (policy == PendingWrite::KnownValue || policy == PendingWrite::VerifyKnownValue) {
             // The query stored the known dword in `word`.
             ++CaptureTotals().wordsKnown;
+            self.servedKnown = true;
             if (policy == PendingWrite::VerifyKnownValue) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();
@@ -1080,6 +1084,7 @@ bool ShaderMemory::KeepTable(std::uint64_t address) {
     GuestMemory::CopyGuestBytes(copy.data(), reinterpret_cast<const void*>(address), KeepBytes);
     if (!quiet()) return false;
     for (auto base = address & ~static_cast<std::uint64_t>(PageBytes - 1); base < end; base += PageBytes) static_cast<void>(page(base));
+    if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
     if (!place(address, copy.data(), Words, true, true)) return false;
     for (auto cursor = address; cursor < end;) {
         const auto base = cursor & ~static_cast<std::uint64_t>(PageBytes - 1);
@@ -1515,7 +1520,14 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.normalizeImageView = &normalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
-    auto capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
+    try {
+        capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+    } catch (...) {
+        if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+        throw;
+    }
+    if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
         totals.resolveNanoseconds += capture->sourceNanoseconds;

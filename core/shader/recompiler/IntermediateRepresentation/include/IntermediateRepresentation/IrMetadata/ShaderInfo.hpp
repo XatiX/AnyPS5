@@ -5,6 +5,8 @@
 #include "IntermediateRepresentation/IrMetadata/StageIO.hpp"
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -21,6 +23,31 @@ struct KnownBuffer {
     bool operator==(const KnownBuffer& other) const = default;
 };
 
+class ImageModeList {
+public:
+    ImageModeList() = default;
+    ImageModeList(std::vector<ImageResource> modes) : modes(std::make_shared<const std::vector<ImageResource>>(std::move(modes))) {}
+    explicit ImageModeList(std::shared_ptr<const std::vector<ImageResource>> modes) : modes(std::move(modes)) {}
+
+    [[nodiscard]] const std::vector<ImageResource>& Modes() const {
+        static const std::vector<ImageResource> none;
+        return modes != nullptr ? *modes : none;
+    }
+    [[nodiscard]] const ImageResource* data() const { return Modes().data(); }
+    [[nodiscard]] auto begin() const { return Modes().begin(); }
+    [[nodiscard]] auto end() const { return Modes().end(); }
+    [[nodiscard]] std::size_t size() const { return Modes().size(); }
+    [[nodiscard]] bool empty() const { return Modes().empty(); }
+    [[nodiscard]] const ImageResource& front() const { return Modes().front(); }
+    [[nodiscard]] const ImageResource& at(std::size_t index) const { return Modes().at(index); }
+    [[nodiscard]] const ImageResource& operator[](std::size_t index) const { return Modes()[index]; }
+
+    bool operator==(const ImageModeList& other) const { return modes == other.modes || Modes() == other.Modes(); }
+
+private:
+    std::shared_ptr<const std::vector<ImageResource>> modes;
+};
+
 struct ShaderInfo {
     std::uint32_t scratchDwords = 0;
     std::uint32_t sharedMemoryBytes = 0;
@@ -31,7 +58,7 @@ struct ShaderInfo {
     std::vector<BufferResource> buffers;
     std::vector<KnownBuffer> knownBuffers;
     std::vector<ImageResource> images;
-    std::vector<std::vector<ImageResource>> runtimeImageModes;
+    std::vector<ImageModeList> runtimeImageModes;
     std::vector<SamplerResource> samplers;
     std::vector<SampledResourcePair> sampledPairs;
     std::vector<StageInput> inputs;

@@ -35,6 +35,7 @@ struct SpirvTargetOptions {
     bool fastMath = false;
     bool skipBdaWriteTracking = false;
     bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -63,11 +64,13 @@ struct SpirvTargetOptions {
     bool narrowReadFirstLaneExchange = true;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct SpirvEmitInfo {
     bool fullSubgroups = false;
     bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
