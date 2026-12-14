@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -554,6 +555,33 @@ void testListedDirtyTransitionsBumpDirtyEpoch() {
     core.Unregister(base, 2u * PageBytes);
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
+
+void testPageHashGuarded() {
+    const auto base = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Expect(base != 0u, "VirtualAlloc for testPageHashGuarded");
+    if (base == 0u) return;
+
+    std::memset(reinterpret_cast<void*>(base), 0x5a, PageBytes);
+    std::array<std::uint64_t, 4> lanesA{1u, 2u, 3u, 4u};
+    std::array<std::uint64_t, 4> lanesB = lanesA;
+    Expect(GuestArena::GuestArenaPageHashGuarded_nid_no_patch(base, lanesA.data(), PageBytes), "GuestArenaPageHashGuarded hashes committed page");
+    Expect(GuestArena::GuestArenaPageHashGuarded_nid_no_patch(base, lanesB.data(), PageBytes), "GuestArenaPageHashGuarded second hash succeeds");
+    Expect(lanesA == lanesB, "GuestArenaPageHashGuarded is deterministic");
+
+    *reinterpret_cast<volatile std::uint8_t*>(base + 123u) = 0x11u;
+    std::array<std::uint64_t, 4> lanesC{1u, 2u, 3u, 4u};
+    Expect(GuestArena::GuestArenaPageHashGuarded_nid_no_patch(base, lanesC.data(), PageBytes), "GuestArenaPageHashGuarded hashes modified page");
+    Expect(lanesC != lanesA, "GuestArenaPageHashGuarded detects single-byte change");
+
+    DWORD oldProtect = 0;
+    Expect(VirtualProtect(reinterpret_cast<void*>(base + PageBytes), PageBytes, PAGE_NOACCESS, &oldProtect) != 0, "VirtualProtect PAGE_NOACCESS succeeds");
+    std::array<std::uint64_t, 4> lanesGuard{7u, 8u, 9u, 10u};
+    const auto savedGuard = lanesGuard;
+    Expect(!GuestArena::GuestArenaPageHashGuarded_nid_no_patch(base + PageBytes, lanesGuard.data(), PageBytes), "GuestArenaPageHashGuarded rejects PAGE_NOACCESS page");
+    Expect(lanesGuard == savedGuard, "GuestArenaPageHashGuarded leaves lanes untouched on fault");
+
+    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+}
 #endif
 
 }
@@ -574,6 +602,7 @@ int main() {
     testRearmedUnprovenPageMadeNoAccessDoesNotDeadlock();
     testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen();
     testListedDirtyTransitionsBumpDirtyEpoch();
+    testPageHashGuarded();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

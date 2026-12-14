@@ -657,6 +657,9 @@ extern const char GuardedReadFailedAvx2[];
 int GuardedDigestStripes(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
 extern const char GuardedDigestLoads[];
 extern const char GuardedDigestLoadsEnd[];
+int GuardedPageHashCrc32(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
+extern const char GuardedPageHashLoads[];
+extern const char GuardedPageHashLoadsEnd[];
 int GuardedStore(std::uintptr_t destination, const void* source, std::size_t bytes);
 extern const char GuardedStoreWideStore[];
 extern const char GuardedStoreByteStore[];
@@ -824,6 +827,35 @@ asm(".section .rdata,\"dr\"\n"
     ".seh_endproc\n");
 
 asm(".text\n"
+    ".seh_proc GuardedPageHashCrc32\n"
+    "GuardedPageHashCrc32:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    movq %rdx, %xmm0\n"
+    "    movq (%rdx), %r8\n"
+    "    movq 8(%rdx), %r10\n"
+    "    movq 16(%rdx), %r11\n"
+    "    movq 24(%rdx), %rdx\n"
+    "    jmp 2f\n"
+    "GuardedPageHashLoads:\n"
+    "1:  crc32q (%rcx), %r8\n"
+    "    crc32q 8(%rcx), %r10\n"
+    "    crc32q 16(%rcx), %r11\n"
+    "    crc32q 24(%rcx), %rdx\n"
+    "    addq $32, %rcx\n"
+    "GuardedPageHashLoadsEnd:\n"
+    "2:  cmpq %r9, %rcx\n"
+    "    jb 1b\n"
+    "    movq %xmm0, %rax\n"
+    "    movq %r8, (%rax)\n"
+    "    movq %r10, 8(%rax)\n"
+    "    movq %r11, 16(%rax)\n"
+    "    movq %rdx, 24(%rax)\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    ".seh_endproc\n");
+
+asm(".text\n"
     ".seh_proc GuardedStore\n"
     "GuardedStore:\n"
     ".seh_endprologue\n"
@@ -976,6 +1008,13 @@ bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* 
     return lanes != nullptr && bytes % 32 == 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - source && GuardedDigestStripes(source, lanes, bytes) == 0;
 }
 
+bool GuestArenaPageHashGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (lanes == nullptr || bytes % 32 != 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - source) return false;
+    static const bool hasCrc32 = __builtin_cpu_supports("sse4.2");
+    return (hasCrc32 ? GuardedPageHashCrc32(source, lanes, bytes) : GuardedDigestStripes(source, lanes, bytes)) == 0;
+}
+
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
     return (OwnedByGuest(destination, bytes) || (fastHostWrites() && ownStack(destination, bytes))) && GuardedStore(destination, source, bytes) == 0;
 }
@@ -1001,7 +1040,8 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     const auto at = reinterpret_cast<const char*>(context->Rip);
     const bool avx2 = at == GuardedCopyAvx2Load || at == GuardedCopyAvx2HighLoad || at == GuardedCompareAvx2Load || at == GuardedCompareAvx2HighLoad;
     const auto rip = reinterpret_cast<std::uintptr_t>(at);
-    const bool digest = rip >= reinterpret_cast<std::uintptr_t>(GuardedDigestLoads) && rip < reinterpret_cast<std::uintptr_t>(GuardedDigestLoadsEnd);
+    const bool digest = (rip >= reinterpret_cast<std::uintptr_t>(GuardedDigestLoads) && rip < reinterpret_cast<std::uintptr_t>(GuardedDigestLoadsEnd))
+        || (rip >= reinterpret_cast<std::uintptr_t>(GuardedPageHashLoads) && rip < reinterpret_cast<std::uintptr_t>(GuardedPageHashLoadsEnd));
     if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;

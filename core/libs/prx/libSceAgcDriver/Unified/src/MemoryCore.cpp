@@ -325,8 +325,8 @@ bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash) {
 #ifdef _WIN32
     std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
     const ProbeReadGuard guard;
-    if (!GuestArena::GuestArenaDigestGuarded_nid_no_patch(static_cast<std::uintptr_t>(page * PageBytes), lanes.data(), PageBytes)) return false;
-    hash = lanes[0] ^ (lanes[1] * 31u) ^ (lanes[2] * 131u) ^ (lanes[3] * 1031u);
+    if (!GuestArena::GuestArenaPageHashGuarded_nid_no_patch(static_cast<std::uintptr_t>(page * PageBytes), lanes.data(), PageBytes)) return false;
+    hash = lanes[0] ^ (lanes[1] << 16u) ^ (lanes[2] << 32u) ^ (lanes[3] << 48u) ^ (lanes[1] >> 48u) ^ (lanes[2] >> 32u) ^ (lanes[3] >> 16u);
     return true;
 #else
     if (!Protector::Readable(page * PageBytes)) return false;
