@@ -117,8 +117,14 @@ public:
     [[nodiscard]] bool BusyHashDue() const;
     bool HandleWrite(std::uint64_t address, std::vector<ProtectionChange>& changes);
     using WriteCheck = std::function<bool(std::uint64_t page, bool proven)>;
+    struct ConsumeCallbacks {
+        void* context = nullptr;
+        bool (*written)(void* context, std::uint64_t page, bool proven, std::size_t pageIndex) = nullptr;
+        void (*prepare)(void* context, std::span<const std::uint64_t> pages, std::span<const std::uint8_t> checkMask) = nullptr;
+    };
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const ConsumeCallbacks& callbacks);
     void AdvanceFrame();
     std::vector<ProtectionChange> MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     void MarkUnchangedOpen(std::uint64_t page);
@@ -298,6 +304,8 @@ private:
     std::atomic<std::uint64_t> wholeFaults{0};
     std::vector<UnprovenPage> rearmedUnproven;
     std::vector<std::uint64_t> consumePagesScratch;
+    std::vector<Region*> consumeRegionsScratch;
+    std::vector<std::uint16_t> consumeSlotsScratch;
     std::vector<std::uint8_t> consumeCheckScratch;
     std::atomic<std::uint64_t> adjacentFaults{0};
     std::atomic<std::uint64_t> chunkFirstFaults{0};

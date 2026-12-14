@@ -365,6 +365,8 @@ private:
     std::vector<std::uint64_t> consumeBatchAddrsScratch;
     std::vector<std::size_t> consumeBatchIndicesScratch;
     std::vector<std::uint8_t> consumeBatchOutScratch;
+    std::vector<DirtyRange> consumeWatchedScratch;
+    std::vector<ProtectionChange> consumeFallbackScratch;
     Protector protector;
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};

@@ -595,6 +595,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
@@ -604,63 +605,77 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     std::unique_lock lock(timedMutex);
     auto& changes = consumeChangesScratch;
     changes.clear();
-    std::uint64_t okBegin = 0;
-    std::uint64_t okEnd = 0;
-    auto& batchReadable = consumeBatchReadableScratch;
-    auto& batchAddrs = consumeBatchAddrsScratch;
-    auto& batchIndices = consumeBatchIndicesScratch;
-    auto& batchOut = consumeBatchOutScratch;
-    batchReadable.clear();
-    std::size_t pageCursor = 0;
-    const auto prepare = [&](std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
-        batchReadable.assign(dirtyPages.size(), 2u);
-        batchAddrs.clear();
-        batchIndices.clear();
-        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        const auto epoch = consumeEpoch.load(std::memory_order_acquire);
-        const auto curReadableGen = readableGen.load(std::memory_order_acquire);
+    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+    struct ConsumeInCtx {
+        MemoryCore* self;
+        std::uint64_t okBegin;
+        std::uint64_t okEnd;
+        std::uint64_t epoch;
+        std::vector<std::uint8_t>& batchReadable;
+        std::vector<std::uint64_t>& batchAddrs;
+        std::vector<std::size_t>& batchIndices;
+        std::vector<std::uint8_t>& batchOut;
+    };
+    consumeBatchReadableScratch.clear();
+    ConsumeInCtx ctx{this, 0u, 0u, epoch, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
+    const auto prepareFn = [](void* context, std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
+        auto* c = static_cast<ConsumeInCtx*>(context);
+        auto* self = c->self;
+        c->batchReadable.assign(dirtyPages.size(), 2u);
+        c->batchAddrs.clear();
+        c->batchIndices.clear();
+        const auto curReadableGen = self->readableGen.load(std::memory_order_acquire);
         const auto curAllocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto curMapGen = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
         for (std::size_t i = 0; i < dirtyPages.size(); ++i) {
             if (i < checkMask.size() && checkMask[i] == 0u) continue;
             const auto page = dirtyPages[i];
-            const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-            if (!rehashEveryDraw && page != 0u && fast.page == page && fast.epoch == epoch) continue;
-            const auto& rEntry = readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+            const auto& fast = self->busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+            if (!rehashEveryDraw && page != 0u && fast.page == page && fast.epoch == c->epoch) continue;
+            const auto& rEntry = self->readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
             if (page != 0u && rEntry.page == page && rEntry.gen == curReadableGen && rEntry.allocGen == curAllocGen && rEntry.mapGen == curMapGen) {
-                const auto state = pages.StateOf(page * PageBytes);
+                const auto state = self->pages.StateOf(page * PageBytes);
                 if (state == PageState::CpuClean || state == PageState::CpuDirty) {
-                    batchReadable[i] = 1u;
+                    c->batchReadable[i] = 1u;
                     continue;
                 }
             }
-            batchIndices.push_back(i);
-            batchAddrs.push_back(page * PageBytes);
+            c->batchIndices.push_back(i);
+            c->batchAddrs.push_back(page * PageBytes);
         }
-        if (!batchAddrs.empty()) {
-            Protector::QueryReadableBatch(batchAddrs, batchOut);
+        if (!c->batchAddrs.empty()) {
+            Protector::QueryReadableBatch(c->batchAddrs, c->batchOut);
             const bool mapStable = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix() == curMapGen;
-            for (std::size_t k = 0; k < batchIndices.size(); ++k) {
-                const auto idx = batchIndices[k];
-                batchReadable[idx] = batchOut[k];
-                if (mapStable && batchOut[k] != 0u) {
+            for (std::size_t k = 0; k < c->batchIndices.size(); ++k) {
+                const auto idx = c->batchIndices[k];
+                c->batchReadable[idx] = c->batchOut[k];
+                if (mapStable && c->batchOut[k] != 0u) {
                     const auto page = dirtyPages[idx];
-                    const auto state = pages.StateOf(page * PageBytes);
+                    const auto state = self->pages.StateOf(page * PageBytes);
                     if (page != 0u && (state == PageState::CpuClean || state == PageState::CpuDirty)) {
-                        readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift] = {page, curReadableGen, curAllocGen, curMapGen};
+                        self->readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift] = {page, curReadableGen, curAllocGen, curMapGen};
                     }
                 }
             }
         }
     };
-    std::vector<DirtyRange> watchedRanges;
-    std::vector<ProtectionChange> fallbackRearm;
-    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
-    const PageTable::WriteCheck written = [this, &okBegin, &okEnd, &batchReadable, &pageCursor](std::uint64_t page, bool proven) {
-        const int hint = pageCursor < batchReadable.size() && batchReadable[pageCursor] != 2u ? static_cast<int>(batchReadable[pageCursor]) : -1;
-        return rehash(page, proven, okBegin, okEnd, hint);
+    const auto writtenFn = [](void* context, std::uint64_t page, bool proven, std::size_t pageIndex) -> bool {
+        auto* c = static_cast<ConsumeInCtx*>(context);
+        auto* self = c->self;
+        if (!proven && !rehashEveryDraw && page != 0u) {
+            const auto& fast = self->busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+            if (fast.page == page && fast.epoch == self->consumeEpoch.load(std::memory_order_acquire)) return false;
+        }
+        const int hint = pageIndex < c->batchReadable.size() && c->batchReadable[pageIndex] != 2u ? static_cast<int>(c->batchReadable[pageIndex]) : -1;
+        return self->rehash(page, proven, c->okBegin, c->okEnd, hint);
     };
-    auto ranges = pages.ConsumeDirtyIn(spans, changes, written, prepare, &pageCursor);
+    auto& watchedRanges = consumeWatchedScratch;
+    auto& fallbackRearm = consumeFallbackScratch;
+    watchedRanges.clear();
+    fallbackRearm.clear();
+    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
+    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn};
+    auto ranges = pages.ConsumeDirtyIn(spans, changes, callbacks);
     if (changes.empty() && ranges.empty() && watchedRanges.empty() && fallbackRearm.empty()) return {};
     tryPromoteToWatch(changes);
     if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());

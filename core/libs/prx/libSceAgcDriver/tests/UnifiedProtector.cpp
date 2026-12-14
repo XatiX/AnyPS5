@@ -1,10 +1,12 @@
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -584,6 +586,123 @@ void testPageHashGuarded() {
 }
 #endif
 
+void testAnyBitSetAndNot64() {
+    for (std::size_t count = 0; count <= 20u; ++count) {
+        std::array<std::uint64_t, 20> bits{};
+        std::array<std::uint64_t, 20> mask{};
+        for (std::size_t i = 0; i < count; ++i) {
+            bits[i] = 0xaaaaaaaaaaaaaaaaull ^ (static_cast<std::uint64_t>(i) * 0x101010101ull);
+            mask[i] = bits[i];
+        }
+        Expect(!CpuCacheProfile::AnyBitSetAndNot64With(bits.data(), mask.data(), count, false), "AnyBitSetAndNot64 scalar returns false when masked out");
+        Expect(!CpuCacheProfile::AnyBitSetAndNot64With(bits.data(), mask.data(), count, true), "AnyBitSetAndNot64 avx2 returns false when masked out");
+        for (std::size_t target = 0; target < count; ++target) {
+            for (std::size_t i = 0; i < count; ++i) mask[i] = bits[i];
+            bits[target] |= std::uint64_t{1} << ((target * 7u) % 64u);
+            mask[target] &= ~(std::uint64_t{1} << ((target * 7u) % 64u));
+            Expect(CpuCacheProfile::AnyBitSetAndNot64With(bits.data(), mask.data(), count, false), "AnyBitSetAndNot64 scalar detects unmasked bit");
+            Expect(CpuCacheProfile::AnyBitSetAndNot64With(bits.data(), mask.data(), count, true), "AnyBitSetAndNot64 avx2 detects unmasked bit");
+        }
+    }
+}
+
+void testPageTableFastScansAndConsumeCallbacks() {
+    PageTable table;
+    constexpr std::uint64_t base = 0x270000000ull;
+    constexpr std::size_t pageCount = 512u;
+    constexpr std::uint64_t bytes = pageCount * PageBytes;
+    const auto target = base + 300u * PageBytes;
+    table.Reserve(base, bytes);
+    static_cast<void>(table.MakeResident(base, bytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> fullSpan{{{base, bytes}}};
+    std::atomic<bool> probeActive{false};
+    std::atomic<bool> stopReader{false};
+    std::atomic<std::uint64_t> badClean{0};
+    std::thread reader([&] {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+        while (!stopReader.load(std::memory_order_acquire)) {
+            if (!probeActive.load(std::memory_order_acquire)) continue;
+            if (table.NoDirtyIn(fullSpan, 262144u) && probeActive.load(std::memory_order_acquire)) {
+                badClean.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (!probeActive.load(std::memory_order_acquire)) continue;
+            if (table.NoFreshDirtyIn(base, bytes, 262144u, true) && probeActive.load(std::memory_order_acquire)) {
+                badClean.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (!probeActive.load(std::memory_order_acquire)) continue;
+            if (table.NoFaultsIn(base, bytes, 262144u) && probeActive.load(std::memory_order_acquire)) {
+                badClean.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (!probeActive.load(std::memory_order_acquire)) continue;
+            std::uint64_t q = 0;
+            std::uint64_t l = 0;
+            table.DirtyRangesIn(fullSpan, true, out, q, l);
+            if (q != 0u && probeActive.load(std::memory_order_acquire)) {
+                badClean.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    for (int iter = 0; iter < 500; ++iter) {
+        Expect(table.BeginWriteFault(target), "DAG stress BeginWriteFault succeeds");
+        probeActive.store(true, std::memory_order_release);
+        table.EndWriteFault(target);
+        table.MarkWatched(target, PageBytes, 1u);
+        probeActive.store(false, std::memory_order_release);
+        table.ClearWatched(target, PageBytes);
+        changes.clear();
+        static_cast<void>(table.ConsumeDirty(changes));
+    }
+    stopReader.store(true, std::memory_order_release);
+    reader.join();
+    Expect(badClean.load(std::memory_order_acquire) == 0u, "zero false-clean results across concurrent DAG transitions");
+
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> targetSpan{{{target, PageBytes}}};
+    table.AdvanceFrame();
+    for (unsigned step = 0; step < PageTable::BusyAfterWrites; ++step) {
+        table.AdvanceFrame();
+        changes.clear();
+        Expect(table.HandleWrite(target, changes), "HandleWrite promotes target to busy");
+        static_cast<void>(table.ConsumeDirty(changes));
+        if (step + 1u == PageTable::BusyAfterWrites) {
+            Expect(!table.NoDirtyIn(targetSpan, 262144u), "ConsumeDirty keeps busy page listed continuously");
+        }
+    }
+    Expect(table.HasBusyIn(base, bytes), "HasBusyIn detects busy page in region");
+
+    struct TestCbState {
+        std::size_t prepareCalls = 0;
+        std::size_t writtenCalls = 0;
+        std::uint64_t lastPage = 0;
+        std::size_t lastIndex = ~std::size_t{0};
+    } cbState{};
+    PageTable::ConsumeCallbacks cb{};
+    cb.context = &cbState;
+    cb.prepare = [](void* context, std::span<const std::uint64_t> pages, std::span<const std::uint8_t>) {
+        auto* s = static_cast<TestCbState*>(context);
+        ++s->prepareCalls;
+        if (!pages.empty()) s->lastPage = pages.front();
+    };
+    cb.written = [](void* context, std::uint64_t page, bool, std::size_t pageIndex) -> bool {
+        auto* s = static_cast<TestCbState*>(context);
+        ++s->writtenCalls;
+        s->lastPage = page;
+        s->lastIndex = pageIndex;
+        return false;
+    };
+    changes.clear();
+    static_cast<void>(table.ConsumeDirtyIn(targetSpan, changes, cb));
+    Expect(cbState.writtenCalls == 1u && cbState.lastIndex == 0u && cbState.lastPage == target / PageBytes, "ConsumeCallbacks.written receives matching page and index");
+    Expect(!table.NoDirtyIn(targetSpan, 262144u), "NoDirtyIn still sees busy listed page");
+    Expect(table.HasBusyIn(base, bytes), "HasBusyIn stays true after unchanged busy consume");
+
+    static_cast<void>(table.MarkGpuOwned(target, PageBytes));
+    Expect(!table.HasBusyIn(base, bytes), "MarkGpuOwned clears busy");
+}
+
 }
 
 int main() {
@@ -594,6 +713,8 @@ int main() {
     testNoFaultsInRejectsWatchedPages();
     testNoFreshDirtyInAndFaultDrainToListed();
     testConsumeDirtyInOverlappingUnsortedSpans();
+    testAnyBitSetAndNot64();
+    testPageTableFastScansAndConsumeCallbacks();
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();

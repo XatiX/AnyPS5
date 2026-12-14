@@ -298,6 +298,13 @@ bool anyBitSet64Scalar(const std::uint64_t* words, std::size_t count) noexcept {
     return false;
 }
 
+bool anyBitSetAndNot64Scalar(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count) noexcept {
+    for (std::size_t i = 0; i < count; ++i) {
+        if ((bits[i] & ~maskOut[i]) != 0u) return true;
+    }
+    return false;
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 [[gnu::target("avx2")]] bool allBytesEqualAvx2(const std::uint8_t* ptr, std::size_t bytes, std::uint8_t value) noexcept {
     const __m256i target = _mm256_set1_epi8(static_cast<char>(value));
@@ -319,6 +326,19 @@ bool anyBitSet64Scalar(const std::uint64_t* words, std::size_t count) noexcept {
         count -= 4;
     }
     return anyBitSet64Scalar(words, count);
+}
+
+[[gnu::target("avx2")]] bool anyBitSetAndNot64Avx2(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count) noexcept {
+    while (count >= 4u) {
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits));
+        const __m256i m = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(maskOut));
+        const __m256i diff = _mm256_andnot_si256(m, b);
+        if (_mm256_testz_si256(diff, diff) == 0) return true;
+        bits += 4;
+        maskOut += 4;
+        count -= 4;
+    }
+    return anyBitSetAndNot64Scalar(bits, maskOut, count);
 }
 #endif
 
@@ -510,6 +530,16 @@ bool AnyBitSet64With(const std::uint64_t* words, std::size_t count, bool avx2) n
     return anyBitSet64Scalar(words, count);
 }
 
+bool AnyBitSetAndNot64With(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count, bool avx2) noexcept {
+    if (count == 0u) return false;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (avx2 && count >= 4u) return anyBitSetAndNot64Avx2(bits, maskOut, count);
+#else
+    static_cast<void>(avx2);
+#endif
+    return anyBitSetAndNot64Scalar(bits, maskOut, count);
+}
+
 bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noexcept {
     static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
     return AllBytesEqualWith(data, bytes, value, useAvx2);
@@ -518,6 +548,11 @@ bool AllBytesEqual(const void* data, std::size_t bytes, std::uint8_t value) noex
 bool AnyBitSet64(const std::uint64_t* words, std::size_t count) noexcept {
     static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
     return AnyBitSet64With(words, count, useAvx2);
+}
+
+bool AnyBitSetAndNot64(const std::uint64_t* bits, const std::uint64_t* maskOut, std::size_t count) noexcept {
+    static const bool useAvx2 = SimdEnabled() && Current().hardware.isa.avx2;
+    return AnyBitSetAndNot64With(bits, maskOut, count, useAvx2);
 }
 
 }
