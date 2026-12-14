@@ -3847,6 +3847,9 @@ public:
         tableImagesSweepAt = TableImagesExpiredSweepMin;
         lastTableLineage = 0;
         lastTableEntry = nullptr;
+        colorPromoteCreations = ~std::uint64_t{0};
+        colorPromoteMetaGen = ~std::uint64_t{0};
+        colorPromoteCount = 0;
         depthPrimaryGeneration = ~std::uint64_t{0};
         surfaceDetiler.reset();
         depthsInAttachmentLayout.clear();
@@ -4392,6 +4395,27 @@ private:
         totals.mapRetired++;
     }
 
+    bool drainRetiredMaps(std::uint64_t completed) {
+        bool destroyedAny = false;
+        for (std::size_t index = 0; index < retiredMaps.size();) {
+            if (retiredMaps[index].serial > completed) {
+                ++index;
+                continue;
+            }
+            auto retired = std::move(retiredMaps[index]);
+            retiredMaps[index] = std::move(retiredMaps.back());
+            retiredMaps.pop_back();
+            const auto retiredBytes = retired.buffer->Bytes().size();
+            if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
+                spareMaps[retiredBytes].push_back(std::move(retired.buffer));
+                spareMapBytes += retiredBytes;
+            } else {
+                destroyedAny = true;
+            }
+        }
+        return destroyedAny;
+    }
+
     VkBuffer mapBuffer(const Context& context, const Tables::Mirror& mirror, std::uint64_t serial, std::uint64_t completed) {
         if (tableMapDeltaEnabled() && mirror.lineage != 0u && context.recorder != nullptr && ring != nullptr && space.has_value()) {
             auto& lin = lineageMaps[mirror.lineage];
@@ -4571,6 +4595,7 @@ private:
                     retiredMaps.push_back({std::move(lin.buffer), serial, lin.lastUse});
                     mapRetireEpoch++;
                 }
+                if (!retiredMaps.empty() && drainRetiredMaps(completed)) mapRetireEpoch++;
                 std::shared_ptr<Graphics::Buffer> buffer;
                 if (const auto bucket = spareMaps.find(allocBytes); bucket != spareMaps.end() && !bucket->second.empty()) {
                     buffer = std::move(bucket->second.back());
@@ -4610,23 +4635,7 @@ private:
             lastMapEntry = &found->second;
             return lastMapHandle;
         }
-        bool destroyedAny = false;
-        for (std::size_t index = 0; index < retiredMaps.size();) {
-            if (retiredMaps[index].serial > completed) {
-                ++index;
-                continue;
-            }
-            auto retired = std::move(retiredMaps[index]);
-            retiredMaps[index] = std::move(retiredMaps.back());
-            retiredMaps.pop_back();
-            const auto retiredBytes = retired.buffer->Bytes().size();
-            if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
-                spareMaps[retiredBytes].push_back(std::move(retired.buffer));
-                spareMapBytes += retiredBytes;
-            } else {
-                destroyedAny = true;
-            }
-        }
+        bool destroyedAny = drainRetiredMaps(completed);
         if (mapBytes > MapBudgetBytes) {
             const auto targetBytes = (MapBudgetBytes * 3u) / 4u;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> evictable;
@@ -9584,10 +9593,9 @@ private:
         if (!depthsInAttachmentLayout.empty()) transitionDepthsForSampling(*recorder);
         if (!colorsInAttachmentLayout.empty()) transitionColorsForSampling(context, *recorder);
         markHangPhase(context, *recorder, 2u);
-        if (pageTableHandle != VK_NULL_HANDLE && !dispatch.decodeReads.empty()) {
-            processDecodeReads(dispatch.decodeReads, dispatch.operation.submission, splitTimers);
+        if (pageTableHandle != VK_NULL_HANDLE || !stage.knownBuffers.empty() || stage.program.capture != nullptr) {
+            consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(dispatch.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, std::span<const Resolve::ResolvedStage>(&stage, 1u), dispatch.operation.submission, splitTimers);
         }
-        consumeLargeKnownReads(std::span<const Resolve::ResolvedStage>(&stage, 1u), dispatch.operation.submission, splitTimers);
         if (RouteMemory::UploadsPending() && (!recorder->RunOpen() || computeNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(computeTouches))) {
             const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
             std::vector<std::shared_ptr<void>> kept;
@@ -10521,27 +10529,66 @@ private:
         if (Images::ColorOptimalLayoutEnabled() && draw.state != nullptr && !draw.state->colors.empty()) {
             if (auto* surfaceTable = Resolve::Surfaces(); surfaceTable != nullptr) {
                 const bool anyMetaPending = metadataClears != nullptr && metadataClears->AnyPending();
+                const auto metaGen = metadataClears != nullptr ? metadataClears->PendingGeneration() : std::uint64_t{0};
+                bool anyColorRead = false;
                 for (const auto& color : draw.state->colors) {
                     if (color.address == 0u || color.bytes == 0u) continue;
                     const auto colorEnd = color.address + color.bytes;
-                    bool colorRead = false;
                     for (std::size_t idx = 0; idx < draw.uses.size(); ++idx) {
                         if (idx >= draw.targetBegin && idx < draw.targetEnd) continue;
                         const auto& use = draw.uses[idx];
                         if (!use.write && use.size != 0u && use.address < colorEnd && color.address < use.address + use.size) {
-                            colorRead = true;
+                            anyColorRead = true;
                             break;
                         }
                     }
-                    if (!colorRead && !anyMetaPending) continue;
-                    for (const auto& overlap : surfaceTable->Overlapping(color.address, color.bytes)) {
-                        if (overlap == nullptr || overlap->retired || overlap->device == nullptr) continue;
-                        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(overlap->device.get());
-                        if (vulkan == nullptr || (vulkan->SupportsStorage() && vulkan->AllowsAllFormats())) continue;
-                        const bool needsFormatPromote = !vulkan->AllowsFormat(color.format);
-                        const bool needsMetaPromote = anyMetaPending && metadataClears->Pending(overlap->key.address, overlap->key.bytes) && !metadataClears->CanApplyOptimal(overlap->key.address, *vulkan);
-                        if (colorRead || needsFormatPromote || needsMetaPromote) {
-                            promoteSurfaceToStorage(context, overlap, colorRead ? 1u : needsFormatPromote ? 2u : 0u);
+                    if (anyColorRead) break;
+                }
+                const auto creations = surfaceTable->Creations();
+                bool skipPromoteCheck = !anyMetaPending && !anyColorRead;
+                if (!skipPromoteCheck && !anyColorRead && anyMetaPending && draw.state->colors.size() <= colorPromoteKeys.size() && creations == colorPromoteCreations && metaGen == colorPromoteMetaGen && draw.state->colors.size() == colorPromoteCount) {
+                    skipPromoteCheck = true;
+                    for (std::size_t ci = 0; ci < draw.state->colors.size(); ++ci) {
+                        const auto& c = draw.state->colors[ci];
+                        if (colorPromoteKeys[ci].address != c.address || colorPromoteKeys[ci].bytes != c.bytes || colorPromoteKeys[ci].format != c.format) {
+                            skipPromoteCheck = false;
+                            break;
+                        }
+                    }
+                }
+                if (!skipPromoteCheck) {
+                    for (const auto& color : draw.state->colors) {
+                        if (color.address == 0u || color.bytes == 0u) continue;
+                        const auto colorEnd = color.address + color.bytes;
+                        bool colorRead = false;
+                        for (std::size_t idx = 0; idx < draw.uses.size(); ++idx) {
+                            if (idx >= draw.targetBegin && idx < draw.targetEnd) continue;
+                            const auto& use = draw.uses[idx];
+                            if (!use.write && use.size != 0u && use.address < colorEnd && color.address < use.address + use.size) {
+                                colorRead = true;
+                                break;
+                            }
+                        }
+                        if (!colorRead && !anyMetaPending) continue;
+                        surfaceTable->OverlappingInto(color.address, color.bytes, colorOverlapScratch);
+                        for (const auto& overlap : colorOverlapScratch) {
+                            if (overlap == nullptr || overlap->retired || overlap->device == nullptr) continue;
+                            auto* vulkan = dynamic_cast<Images::VulkanSurface*>(overlap->device.get());
+                            if (vulkan == nullptr || (vulkan->SupportsStorage() && vulkan->AllowsAllFormats())) continue;
+                            const bool needsFormatPromote = !vulkan->AllowsFormat(color.format);
+                            const bool needsMetaPromote = anyMetaPending && metadataClears->Pending(overlap->key.address, overlap->key.bytes) && !metadataClears->CanApplyOptimal(overlap->key.address, *vulkan);
+                            if (colorRead || needsFormatPromote || needsMetaPromote) {
+                                promoteSurfaceToStorage(context, overlap, colorRead ? 1u : needsFormatPromote ? 2u : 0u);
+                            }
+                        }
+                    }
+                    if (!anyColorRead && draw.state->colors.size() <= colorPromoteKeys.size()) {
+                        colorPromoteCreations = creations;
+                        colorPromoteMetaGen = metaGen;
+                        colorPromoteCount = static_cast<std::uint8_t>(draw.state->colors.size());
+                        for (std::size_t ci = 0; ci < draw.state->colors.size(); ++ci) {
+                            const auto& c = draw.state->colors[ci];
+                            colorPromoteKeys[ci] = {c.address, c.bytes, c.format};
                         }
                     }
                 }
@@ -11650,10 +11697,7 @@ private:
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
         const auto readsStarted = TickClock::now();
-        if (pageTableHandle != VK_NULL_HANDLE && !draw.decodeReads.empty()) {
-            processDecodeReads(draw.decodeReads, draw.operation.submission, splitTimers);
-        }
-        consumeLargeKnownReads(stages, draw.operation.submission, splitTimers);
+        consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers);
         if (RouteMemory::UploadsPending() && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(drawTouches))) {
             phase = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
@@ -14021,11 +14065,9 @@ private:
         const auto [reads, stores] = shaderUnattributedBdaAccess(stage);
         return reads || stores;
     }
-    void processDecodeReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::uint64_t submission, bool splitTimers) {
-        auto& core = MemoryCore::Get();
-        const auto& pages = core.Pages();
+    void consumeCombinedReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers) {
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        if (servesFaultPages()) {
+        if (!decodeReads.empty() && servesFaultPages()) {
             if (const auto unmapped = ResidencyService::Get().UnmappedPagesIn(decodeReads); !unmapped.empty()) {
                 RouteMemory::ServeFaultPages(unmapped);
             }
@@ -14034,18 +14076,8 @@ private:
             totals.hotSplit[0] += elapsed(hMark);
             hMark = TickClock::now();
         }
-        static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
-        pages.DirtyRangesIn(decodeReads, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
-        if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
-        if (!dirtyDecodeReadsScratch.empty()) {
-            if (splitTimers) hMark = TickClock::now();
-            consumeDirtyReads(dirtyDecodeReadsScratch, submission, !rehashEveryDraw && quietFirst);
-            if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
-        }
-    }
-    void consumeLargeKnownReads(std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers) {
         largeKnownReadsScratch.clear();
+        if (!decodeReads.empty()) largeKnownReadsScratch.insert(largeKnownReadsScratch.end(), decodeReads.begin(), decodeReads.end());
         for (const auto& stage : stages) {
             forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool written) {
                 if (written || address == 0u || bytes <= KnownCopyLimitBytes) return;
@@ -14058,10 +14090,9 @@ private:
             largeKnownReadsScratch.erase(std::unique(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end()), largeKnownReadsScratch.end());
         }
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+        static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
-        auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-        static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
         pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
         if (!dirtyDecodeReadsScratch.empty()) {
@@ -15122,6 +15153,17 @@ private:
     std::size_t tableImagesSweepAt = TableImagesExpiredSweepMin;
     std::uint64_t lastTableLineage = 0;
     TableImages* lastTableEntry = nullptr;
+    struct ColorPromoteKey {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        bool operator==(const ColorPromoteKey&) const = default;
+    };
+    std::vector<std::shared_ptr<Images::Surface>> colorOverlapScratch;
+    std::uint64_t colorPromoteCreations = ~std::uint64_t{0};
+    std::uint64_t colorPromoteMetaGen = ~std::uint64_t{0};
+    std::uint8_t colorPromoteCount = 0;
+    std::array<ColorPromoteKey, 8> colorPromoteKeys{};
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;

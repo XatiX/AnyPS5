@@ -676,7 +676,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         const auto& list = *learned.readList;
         if (list.registeredImages && list.allocationsGeneration != live.allocationsGeneration) return Miss::Allocations;
         if (live.cache != nullptr) *live.cache = {};
-        const bool allowImageMove = false;
+        const bool allowImageMove = stage.allDirectImagesDeferred;
         if (const auto outcome = ReadLists::Run(list, userData[index], live.reader, runState, allowImageMove); outcome != ReadLists::Outcome::Hit) return MissOf(outcome);
         auto& program = programs[index];
         TakeReadList(list, runState, program, out.decodeReads);
@@ -692,6 +692,10 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
                     if (curImages[img] == oldImages[img]) continue;
                     const bool tracked = std::ranges::any_of(stage.deferredImageIndex, [&](std::uint16_t mapped) { return mapped == img; });
                     if (!tracked) return fail(Check::Slots);
+                    if ((curImages[img].dwords[1] & ~0xffu) != (oldImages[img].dwords[1] & ~0xffu)) return fail(Check::Slots);
+                    for (std::size_t w = 2u; w < 8u; ++w) {
+                        if (curImages[img].dwords[w] != oldImages[img].dwords[w]) return fail(Check::Slots);
+                    }
                     const bool curNull = curImages[img].dwords[0] == 0u && (curImages[img].dwords[1] & 0xffu) == 0u;
                     const bool oldNull = oldImages[img].dwords[0] == 0u && (oldImages[img].dwords[1] & 0xffu) == 0u;
                     if (curNull != oldNull) return fail(Check::Slots);

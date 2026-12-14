@@ -28,6 +28,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#if defined(__SSE4_2__) || defined(__AVX2__)
+#include <nmmintrin.h>
+#endif
 #include <cstdio>
 #include <set>
 #include <spirv/unified1/spirv.hpp>
@@ -495,6 +498,31 @@ SpanDigest digestBytes(const void* data, std::size_t size) {
     std::uint64_t h2 = 0x94d049bb133111ebull ^ (size * 0x9e3779b97f4a7c15ull);
     std::uint64_t h3 = 0x517cc1b727220a95ull ^ (size * 0xbf58476d1ce4e5b9ull);
     std::size_t offset = 0;
+#if defined(__SSE4_2__) || defined(__AVX2__)
+    while (offset + 32u <= size) {
+        std::uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, ptr + offset, 8u);
+        std::memcpy(&w1, ptr + offset + 8u, 8u);
+        std::memcpy(&w2, ptr + offset + 16u, 8u);
+        std::memcpy(&w3, ptr + offset + 24u, 8u);
+        h0 = _mm_crc32_u64(h0, w0);
+        h1 = _mm_crc32_u64(h1, w1);
+        h2 = _mm_crc32_u64(h2, w2);
+        h3 = _mm_crc32_u64(h3, w3);
+        offset += 32u;
+    }
+    while (offset + 8u <= size) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, ptr + offset, 8u);
+        h0 = _mm_crc32_u64(h0, word);
+        offset += 8u;
+    }
+    if (offset < size) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, ptr + offset, size - offset);
+        h1 = _mm_crc32_u64(h1, tail);
+    }
+#else
     while (offset + 32u <= size) {
         std::uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
         std::memcpy(&w0, ptr + offset, 8u);
@@ -518,6 +546,7 @@ SpanDigest digestBytes(const void* data, std::size_t size) {
         std::memcpy(&tail, ptr + offset, size - offset);
         h1 = (h1 ^ tail) * 0xc2b2ae3d27d4eb4full;
     }
+#endif
     h0 ^= h2 ^ (h0 >> 29u);
     h1 ^= h3 ^ (h1 >> 31u);
     h0 *= 0xff51afd7ed558ccdull;

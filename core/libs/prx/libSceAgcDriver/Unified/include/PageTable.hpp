@@ -214,6 +214,10 @@ private:
     static constexpr std::size_t LeafCount = std::size_t{1} << 13;
 
     struct Region {
+        std::atomic<std::uint32_t> openingPages{0};
+        std::atomic<std::uint32_t> faultedPages{0};
+        std::atomic<std::uint32_t> dirtyPages{0};
+        std::atomic<std::uint32_t> watchedPages{0};
         std::array<std::atomic<PageState>, RegionPages> states{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> faulted{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> opening{};
@@ -236,8 +240,6 @@ private:
         std::array<std::uint64_t, RegionPages / 64> written{};
         std::array<std::uint64_t, RegionPages / 64> device{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
-        std::atomic<std::uint32_t> dirtyPages{0};
-        std::atomic<std::uint32_t> watchedPages{0};
         std::uint32_t trackedPages = 0;
         std::uint32_t writablePages = 0;
         std::atomic<std::uint32_t> untrackedPages{RegionPages};

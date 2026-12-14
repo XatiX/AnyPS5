@@ -703,6 +703,41 @@ void testPageTableFastScansAndConsumeCallbacks() {
     Expect(!table.HasBusyIn(base, bytes), "MarkGpuOwned clears busy");
 }
 
+void testRegionFaultIsolationAndDirtyRangesNarrowing() {
+    PageTable table;
+    const std::uint64_t base = 0x900000000ull;
+    const std::uint64_t totalBytes = 8u * RegionBytes;
+    table.Register(base, totalBytes);
+    table.Reserve(base, totalBytes);
+    static_cast<void>(table.MakeResident(base, totalBytes));
+    std::vector<ProtectionChange> initChanges;
+    static_cast<void>(table.ConsumeDirty(initChanges));
+    const std::uint64_t region4 = base + 4u * RegionBytes;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> r4Span{{{region4, RegionBytes}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> fullSpan{{{base, totalBytes}}};
+
+    Expect(table.BeginWriteFault(base), "BeginWriteFault in region 0");
+    Expect(table.HasPendingFaults(), "global HasPendingFaults true while region 0 opening");
+    Expect(table.NoDirtyIn(r4Span, RegionPages), "per-region openingPages isolates clean region 4 in NoDirtyIn");
+    Expect(table.NoFreshDirtyIn(region4, RegionBytes), "per-region openingPages isolates clean region 4 in NoFreshDirtyIn");
+    Expect(table.NoFaultsIn(region4, RegionBytes), "per-region openingPages isolates clean region 4 in NoFaultsIn");
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyOut;
+    std::uint64_t quiet = 0;
+    std::uint64_t locked = 0;
+    table.DirtyRangesIn(r4Span, true, dirtyOut, quiet, locked);
+    Expect(dirtyOut.empty() && quiet == 1u, "DirtyRangesIn skips clean region 4 while region 0 opening");
+
+    table.DirtyRangesIn(fullSpan, true, dirtyOut, quiet, locked);
+    Expect(dirtyOut.size() == 1u && dirtyOut[0].first == base && dirtyOut[0].second == RegionBytes, "DirtyRangesIn narrows 16 MiB span to dirty region 0 only");
+
+    table.EndWriteFault(base);
+    Expect(table.BeginWriteFault(base + RegionBytes), "BeginWriteFault in region 1");
+    table.EndWriteFault(base + RegionBytes);
+    table.DirtyRangesIn(fullSpan, true, dirtyOut, quiet, locked);
+    Expect(dirtyOut.size() == 1u && dirtyOut[0].first == base && dirtyOut[0].second == 2u * RegionBytes, "DirtyRangesIn coalesces adjacent dirty regions 0 and 1");
+}
+
 }
 
 int main() {
@@ -715,6 +750,7 @@ int main() {
     testConsumeDirtyInOverlappingUnsortedSpans();
     testAnyBitSetAndNot64();
     testPageTableFastScansAndConsumeCallbacks();
+    testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();

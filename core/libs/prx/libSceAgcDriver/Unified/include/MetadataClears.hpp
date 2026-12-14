@@ -48,6 +48,7 @@ public:
     void NoteWrite(std::uint64_t address, std::uint64_t size);
     void NoteWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     [[nodiscard]] bool AnyPending() const noexcept { return pendingCount.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] std::uint64_t PendingGeneration() const noexcept { return pendingGeneration.load(std::memory_order_acquire); }
     [[nodiscard]] bool Pending(std::uint64_t target, std::uint64_t bytes) const;
     [[nodiscard]] bool CanApplyOptimal(std::uint64_t target, const VulkanSurface& surface) const;
     bool Apply(Graphics::Recorder& recorder, std::uint64_t target, VulkanSurface& surface, std::string& reason);
@@ -72,6 +73,7 @@ private:
 
     static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
     static std::uint32_t spanBloomBit(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 56u); }
+    static std::uint32_t regionBloomBit(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 56u); }
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
     void rebuildSpanFilterLocked();
     void addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end);
@@ -146,9 +148,11 @@ private:
     std::vector<std::uint64_t> pendingTargets;
     std::array<std::atomic<std::uint64_t>, 16> pendingMask{};
     std::atomic<std::uint32_t> pendingCount{0};
+    std::atomic<std::uint64_t> pendingGeneration{0};
     std::atomic<std::uint64_t> spanMin{~std::uint64_t{0}};
     std::atomic<std::uint64_t> spanMax{0};
     std::array<std::atomic<std::uint64_t>, 4> spanBloom{};
+    std::array<std::atomic<std::uint64_t>, 4> regionBloom{};
 };
 
 [[nodiscard]] bool MetadataClearsOn();

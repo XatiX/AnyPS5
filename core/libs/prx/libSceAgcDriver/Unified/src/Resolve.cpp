@@ -1939,7 +1939,7 @@ private:
                 deferredUseIndex.reserve(resolved.deferredImages.size());
                 std::vector<std::uint8_t> useClaimed(learned.imageUses.size(), 0u);
                 for (const auto& deferred : resolved.deferredImages) {
-                    if (deferred.request.resource >= imageCount || deferred.request.resource > 0xfffeu) {
+                    if ((deferred.request.flags & Heap::RequestFlag::Written) != 0u || deferred.request.resource >= imageCount || deferred.request.resource > 0xfffeu) {
                         allDirectImagesDeferred = false;
                         break;
                     }
