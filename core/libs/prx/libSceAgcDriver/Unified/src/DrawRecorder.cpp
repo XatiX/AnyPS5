@@ -529,7 +529,8 @@ constexpr std::uint32_t StaticPoolSets = 4096;
 constexpr std::uint32_t StaticPoolBuffers = 16384;
 constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
 constexpr std::uint64_t SpareMapBudgetBytes = 64ull << 20u;
-constexpr std::size_t TableImagesBound = 1024;
+constexpr std::size_t TableImagesBound = 512;
+constexpr std::size_t TableImagesExpiredSweepMin = 256;
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
 
 bool tableMapDeltaEnabled() {
@@ -634,6 +635,24 @@ private:
 TableReaper& tableReaper() {
     static auto* reaper = new TableReaper();
     return *reaper;
+}
+
+void retireTableBatch(Graphics::Recorder* recorder, TableReaper::RetiredBatch&& batch) {
+    if (batch.tables.empty() && batch.owners.empty() && batch.records.empty() && batch.bound == nullptr && batch.bounds.empty()) return;
+    if (recorder == nullptr) {
+        tableReaper().Enqueue(std::move(batch));
+        return;
+    }
+    auto* raw = new TableReaper::RetiredBatch(std::move(batch));
+    std::shared_ptr<void> holder(raw, [](void* ptr) {
+        auto* owned = static_cast<TableReaper::RetiredBatch*>(ptr);
+        TableReaper::RetiredBatch moved = std::move(*owned);
+        delete owned;
+        tableReaper().Enqueue(std::move(moved));
+    });
+    if (!recorder->KeepWithOutstanding(holder)) {
+        recorder->Keep(std::move(holder));
+    }
 }
 
 struct FaultBuffer {
@@ -3825,7 +3844,7 @@ public:
         tableImages.clear();
         lineageLastId.clear();
         recordTables.clear();
-        tableImagesSweepAt = TableImagesBound;
+        tableImagesSweepAt = TableImagesExpiredSweepMin;
         lastTableLineage = 0;
         lastTableEntry = nullptr;
         depthPrimaryGeneration = ~std::uint64_t{0};
@@ -3958,7 +3977,16 @@ private:
             }
         }
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || !table->HasWork()) return;
+        if (table == nullptr) return;
+        if (table->HasEvicted()) {
+            auto evicted = table->TakeEvicted();
+            if (!evicted.empty()) {
+                TableReaper::RetiredBatch batch;
+                batch.records = std::move(evicted);
+                retireTableBatch(&recorder, std::move(batch));
+            }
+        }
+        if (!table->HasWork()) return;
         auto work = table->TakeWork();
         if (work.empty()) return;
         if (!pendingGhosts.empty()) {
@@ -7708,7 +7736,7 @@ private:
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> ages;
                 ages.reserve(tableImages.size());
                 for (const auto& [k, v] : tableImages) ages.emplace_back(v.lastUse, k);
-                const std::size_t evictCount = tableImages.size() - TableImagesBound / 2u;
+                const std::size_t evictCount = tableImages.size() - (TableImagesBound * 3u) / 4u;
                 std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evictCount), ages.end());
                 for (std::size_t i = 0; i < evictCount; ++i) {
                     if (const auto it = tableImages.find(ages[i].second); it != tableImages.end()) {
@@ -7724,9 +7752,9 @@ private:
             if (!batch.tables.empty()) {
                 lastTableLineage = 0;
                 lastTableEntry = nullptr;
-                tableReaper().Enqueue(std::move(batch));
+                retireTableBatch(context.recorder, std::move(batch));
             }
-            tableImagesSweepAt = std::max<std::size_t>(TableImagesBound, tableImages.size() + 128u);
+            tableImagesSweepAt = std::max<std::size_t>(TableImagesExpiredSweepMin, tableImages.size() + 64u);
         }
         const auto* surfaces = Resolve::Surfaces();
         const auto retirements = surfaces != nullptr ? surfaces->Retirements() : std::uint64_t{0};
@@ -7899,7 +7927,7 @@ private:
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
         if (!retiredBatch.records.empty() || !retiredBatch.owners.empty() || !retiredBatch.bounds.empty() || !retiredBatch.tables.empty()) {
-            tableReaper().Enqueue(std::move(retiredBatch));
+            retireTableBatch(context.recorder, std::move(retiredBatch));
         }
         if (splitTimers) {
             totals.tableSplit[0] += elapsed(tMark);
@@ -8187,7 +8215,7 @@ private:
                     if (block != nullptr) batch.owners.push_back(std::move(block));
                 }
                 entry.ownerBlocks.clear();
-                tableReaper().Enqueue(std::move(batch));
+                retireTableBatch(context.recorder, std::move(batch));
             }
             entry.owners = std::move(owners);
             entry.records = std::move(records);
@@ -8409,7 +8437,7 @@ private:
         entry.feedbackStencil = feedbackStencilAddress;
         if (!anyOverrideChanged && !anyOwnerChanged && entry.bound != nullptr) {
             if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty() || ownerBlockRetired.bound != nullptr) {
-                tableReaper().Enqueue(std::move(ownerBlockRetired));
+                retireTableBatch(context.recorder, std::move(ownerBlockRetired));
             }
             outTableMap = entry.bound;
             totals.tableImageBinds += rebind.size();
@@ -8472,7 +8500,7 @@ private:
             ownerBlockRetired.bound = std::move(entry.bound);
         }
         if (!ownerBlockRetired.owners.empty() || !ownerBlockRetired.records.empty() || ownerBlockRetired.bound != nullptr) {
-            tableReaper().Enqueue(std::move(ownerBlockRetired));
+            retireTableBatch(context.recorder, std::move(ownerBlockRetired));
         }
         entry.bound = bound;
         outTableMap = std::move(bound);
@@ -15091,7 +15119,7 @@ private:
     std::unordered_map<std::uint64_t, TableImages> tableImages;
     std::unordered_map<std::uint64_t, std::uint64_t> lineageLastId;
     std::uint64_t tableImagesClock = 0;
-    std::size_t tableImagesSweepAt = TableImagesBound;
+    std::size_t tableImagesSweepAt = TableImagesExpiredSweepMin;
     std::uint64_t lastTableLineage = 0;
     TableImages* lastTableEntry = nullptr;
     std::uint64_t tableRetirements = 0;

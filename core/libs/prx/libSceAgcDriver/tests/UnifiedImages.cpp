@@ -296,6 +296,9 @@ void testBudgetDropsLeastRecentlyUsed() {
     static_cast<void>(table.Find(Key(0x830000000ull), words, reason));
     Expect(table.Size() == 2u && table.HeldBytes() == 0x20000u, "going over the budget drops down to seven eighths of it");
     Expect(table.TakeCounts().evicted == 2u, "the drops are counted");
+    Expect(table.HasEvicted(), "evicted surfaces wait for GPU hand-off");
+    const auto evicted = table.TakeEvicted();
+    Expect(evicted.size() == 2u && !table.HasEvicted(), "TakeEvicted returns the evicted surfaces and clears the queue");
     Expect(table.Find(Key(0x800000000ull), words, reason)->surface == first->surface, "the surface used last before the new one stays");
     const auto work = table.TakeWork();
     Expect(work.size() == 2u, "dropped surfaces leave the work queue");
@@ -304,6 +307,20 @@ void testBudgetDropsLeastRecentlyUsed() {
     const auto created = device.created;
     static_cast<void>(table.Find(Key(0x810000000ull), words, reason));
     Expect(device.created == created + 1u, "a dropped surface is created again on its next lookup");
+    const auto heldDevice = first->surface->device;
+    static_cast<void>(table.Find(Key(0x840000000ull), words, reason));
+    Expect(table.Size() == 2u && table.Find(Key(0x800000000ull), words, reason)->surface == first->surface,
+           "externally referenced surfaces are kept during budget eviction");
+    const auto heldSecond = table.Find(Key(0x840000000ull), words, reason)->surface->device;
+    const auto heldThird = table.Find(Key(0x850000000ull), words, reason)->surface->device;
+    static_cast<void>(table.TakeCounts());
+    static_cast<void>(table.Find(Key(0x860000000ull), words, reason));
+    Expect(table.TakeCounts().evictionsKept == 3u && table.HeldBytes() == 0x30000u, "pinned surfaces above target arm eviction cooldown");
+    static_cast<void>(table.Find(Key(0x870000000ull), words, reason));
+    Expect(table.TakeCounts().evictionsKept == 0u && table.Size() == 4u, "eviction cooldown skips repeated scans until held bytes grow");
+    static_cast<void>(heldDevice);
+    static_cast<void>(heldSecond);
+    static_cast<void>(heldThird);
 }
 
 }

@@ -978,21 +978,27 @@ std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
         ++stagingCreated;
         return std::make_shared<Graphics::Buffer>(*context, rounded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     }
+    std::shared_ptr<Graphics::Buffer> reused;
     std::size_t idle = 0;
     for (const auto& buffer : stagingPool) {
         if (buffer.use_count() != 1) continue;
-        if (buffer->Bytes().size() == rounded) {
-            ++stagingReused;
-            return buffer;
+        if (reused == nullptr && buffer->Bytes().size() == rounded) {
+            reused = buffer;
+            continue;
         }
         idle += buffer->Bytes().size();
     }
-    if (idle + rounded > StagingIdleBytes) {
+    const std::size_t needed = reused != nullptr ? 0u : rounded;
+    if (idle + needed > StagingIdleBytes) {
         std::erase_if(stagingPool, [&](const std::shared_ptr<Graphics::Buffer>& buffer) {
-            if (idle + rounded <= StagingIdleBytes || buffer.use_count() != 1) return false;
+            if (idle + needed <= StagingIdleBytes || buffer == reused || buffer.use_count() != 1) return false;
             idle -= buffer->Bytes().size();
             return true;
         });
+    }
+    if (reused != nullptr) {
+        ++stagingReused;
+        return reused;
     }
     auto created = std::make_shared<Graphics::Buffer>(*context, rounded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     stagingPool.push_back(created);

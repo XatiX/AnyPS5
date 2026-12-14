@@ -357,7 +357,7 @@ std::optional<Found> SurfaceTable::findWith(const SurfaceKey& key, TCreate&& cre
     watchLife("created for a lookup", *surface);
     counts.created++;
     counts.pending++;
-    if (budget != 0u && heldBytes > budget) evict();
+    if (budget != 0u && heldBytes > budget && heldBytes >= evictRetryBytes) evict();
     if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return Found{surface, false};
 }
@@ -432,13 +432,26 @@ void SurfaceTable::evict() {
     for (const auto& [used, key] : order) {
         if (heldBytes <= target || surfaces.size() <= 1u) break;
         const auto found = surfaces.find(key);
-        if (found->second->gpuNewer) {
+        if (found == surfaces.end()) continue;
+        if (found->second->gpuNewer || found->second->refreshing ||
+            (found->second->device != nullptr && found->second->device.use_count() > 1)) {
             counts.evictionsKept++;
             continue;
         }
         evictEntryLocked(key, found->second);
+        evictedHold.push_back(std::move(found->second));
+        hasEvicted.store(true, std::memory_order_release);
         surfaces.erase(found);
     }
+    evictRetryBytes = heldBytes > target ? std::max(budget, heldBytes) + (std::uint64_t{128} << 20u) : 0u;
+}
+
+std::vector<std::shared_ptr<Surface>> SurfaceTable::TakeEvicted() {
+    std::lock_guard lock(mutex);
+    std::vector<std::shared_ptr<Surface>> taken;
+    taken.swap(evictedHold);
+    hasEvicted.store(false, std::memory_order_release);
+    return taken;
 }
 
 std::uint64_t SurfaceTable::reclaimLocked(std::uint64_t bytes) {
@@ -471,6 +484,7 @@ std::uint64_t SurfaceTable::reclaimLocked(std::uint64_t bytes) {
             reclaimed += key.bytes;
         }
     }
+    if (budget != 0u && heldBytes <= budget - budget / 8u) evictRetryBytes = 0u;
     return reclaimed;
 }
 
@@ -504,7 +518,7 @@ bool revivesFromWords() {
 std::size_t parkedRecordLimit() {
     static const std::size_t limit = [] {
         const char* text = std::getenv("APS5_RECODE_PARKED_RECORDS");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{256};
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{128};
     }();
     return limit;
 }
@@ -512,7 +526,7 @@ std::size_t parkedRecordLimit() {
 std::uint64_t parkedByteLimit() {
     static const std::uint64_t limit = [] {
         const char* text = std::getenv("APS5_RECODE_PARKED_MIB");
-        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 384ull) << 20u;
+        return (text != nullptr ? std::strtoull(text, nullptr, 10) : 128ull) << 20u;
     }();
     return limit;
 }
@@ -668,7 +682,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     counts.created++;
     createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, key.address);
     if (createdLog.size() > RetiredLogEntries) createdLog.pop_front();
-    if (budget != 0u && heldBytes > budget) evict();
+    if (budget != 0u && heldBytes > budget && heldBytes >= evictRetryBytes) evict();
     if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return surface;
 }
@@ -1306,6 +1320,7 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
     if (found != surfaces.end() && found->second == surface) {
         unindexSurface(*surface);
         heldBytes -= surface->key.bytes;
+        if (budget != 0u && heldBytes <= budget - budget / 8u) evictRetryBytes = 0u;
         surfaces.erase(found);
     }
     if (!newer.empty() && std::erase_if(newer, [&](const std::shared_ptr<Surface>& other) { return other == surface; }) != 0u) {

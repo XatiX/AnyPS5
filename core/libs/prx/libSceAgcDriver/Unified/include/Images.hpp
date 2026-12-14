@@ -241,6 +241,8 @@ public:
     [[nodiscard]] bool Occupied(std::uint64_t address, std::uint64_t bytes) const { return occupancy.Occupied(address, bytes); }
     [[nodiscard]] bool OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::uint64_t OccupiedBlocks() const { return occupancy.Blocks(); }
+    [[nodiscard]] bool HasEvicted() const noexcept { return hasEvicted.load(std::memory_order_acquire); }
+    [[nodiscard]] std::vector<std::shared_ptr<Surface>> TakeEvicted();
     void NoteStorageShape(const SurfaceKey& key);
     [[nodiscard]] bool NeedsStorageShape(const SurfaceKey& key) const;
     void ClearStorageShapes();
@@ -283,6 +285,8 @@ private:
     Occupancy occupancy;
     std::vector<std::shared_ptr<Surface>> work;
     std::atomic<bool> hasWork{false};
+    std::vector<std::shared_ptr<Surface>> evictedHold;
+    std::atomic<bool> hasEvicted{false};
     std::vector<std::shared_ptr<Surface>> newer;
     mutable std::vector<std::weak_ptr<Surface>> retiredSurfaces;
     std::deque<std::pair<SurfaceKey, std::shared_ptr<DeviceSurface>>> parked;
@@ -336,6 +340,7 @@ private:
     TableCounts counts;
     std::uint64_t budget = 0;
     std::uint64_t heldBytes = 0;
+    std::uint64_t evictRetryBytes = 0;
     std::uint64_t clock = 0;
 };
 
