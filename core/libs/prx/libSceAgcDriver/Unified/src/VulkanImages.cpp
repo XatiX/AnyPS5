@@ -79,7 +79,10 @@ bool hasCompressedSibling(VkFormat format) {
 }
 
 bool blockStores() {
-    static const bool enabled = std::getenv("APS5_RECODE_BLOCK_STORES") != nullptr;
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_BLOCK_STORES");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
     return enabled;
 }
 

@@ -2402,7 +2402,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     maintenance8Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
     maintenance8Features.maintenance8 = VK_TRUE;
     VkPhysicalDeviceMaintenance6FeaturesKHR maintenance6Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
-    if (const char* blockStores = std::getenv("APS5_RECODE_BLOCK_STORES"); blockStores != nullptr && *blockStores != '\0' && *blockStores != '0' && hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME)) {
+    if (const char* blockStores = std::getenv("APS5_RECODE_BLOCK_STORES"); (blockStores == nullptr || *blockStores == '\0' || std::strcmp(blockStores, "0") != 0) && hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance6Features};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
         VkPhysicalDeviceMaintenance6PropertiesKHR maintenance6Properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR};

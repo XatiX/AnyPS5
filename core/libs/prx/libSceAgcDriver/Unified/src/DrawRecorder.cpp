@@ -13246,7 +13246,7 @@ private:
         std::fprintf(stderr, "[recode-newest] %s by %016llx asked 0x%llx %ux%u fmt %u: same-backing record %ux%u fmt %u tile %u (gpu %d stamp %llu) is older than overlapping 0x%llx %ux%u fmt %u tile %u (stamp %llu)\n", askOrigin, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), static_cast<unsigned long long>(key.address), key.width, key.height, key.format, a.width, a.height, a.format, a.tileMode, first->gpuNewer ? 1 : 0, static_cast<unsigned long long>(first->imageStamp), static_cast<unsigned long long>(b.address), b.width, b.height, b.format, b.tileMode, static_cast<unsigned long long>(newest->imageStamp));
     }
 
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false) {
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr) {
         auto ownedMark = TickClock::now();
         thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
         struct OverlapGuard {
@@ -13340,14 +13340,17 @@ private:
             }
             if (replaced == nullptr && keepsWrittenSizesForReads() && record->gpuNewer && record->key.width != key.width && record->key.height != key.height) {
                 totals.readSizesKeptOverWrites++;
+                if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 continue;
             }
             if (replaced == nullptr && keepsWrittenOffsetsForReads() && record->gpuNewer && unrelatedPlacement(record->key, key)) {
                 totals.readOffsetsKeptOverWrites++;
+                if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 continue;
             }
             if (replaced == nullptr && record->gpuNewer && overlapsDrawTargets(*record)) {
                 totals.targetsKeptForReads++;
+                if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 continue;
             }
             if (Downgrades::Active() && firstShapePair(key, record->key)) {
@@ -14243,13 +14246,17 @@ private:
         std::uint32_t layer = 0;
         Absorbed absorbed;
         askOrigin = "sampled";
-        auto record = creates ? ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain) : heldRecord(context, *table, surface, layer);
+        bool skippedGpuNewer = false;
+        auto record = creates ? ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain, &skippedGpuNewer) : heldRecord(context, *table, surface, layer);
         if (record == nullptr && !creates) return false;
         if (record == nullptr && why.empty()) {
             layer = 0;
             const bool needStorage = !Images::ColorOptimalLayoutEnabled() && Graphics::BlockWidth(surface.format) == 1u;
             record = table->Create(surface, deferred.request.words, why, needStorage);
             poisonRecord(context, record.get());
+            if (skippedGpuNewer && clearsTransientWrites() && record != nullptr && context.recorder != nullptr) {
+                startCleared(context, *context.recorder, *table, *record);
+            }
             record = table->Seed(record);
             if (record != nullptr) {
                 if (context.recorder != nullptr && (hoist == nullptr || !hoist->deferDrain || !absorbed.empty())) drainSurfaces(context, *context.recorder);
