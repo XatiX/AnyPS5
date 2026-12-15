@@ -518,7 +518,7 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
     }
 }
 
-constexpr std::uint64_t RingBytes = 64ull << 20u;
+constexpr std::uint64_t RingBytes = 128ull << 20u;
 constexpr std::uint64_t RingZeroBytes = 65536u;
 constexpr std::uint64_t DynamicWordsRange = 65536u;
 constexpr std::uint32_t DynamicLayoutBit = 0x80000000u;
@@ -2238,14 +2238,13 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
         std::uint64_t epoch = 0;
-        std::uint64_t submission = 0;
     };
     thread_local std::array<InputConsumeEntry, 2048> consumeCache{};
     const std::size_t consumeSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (consumeCache.size() - 1u);
     auto& cEntry = consumeCache[consumeSlot];
     const auto epoch = !rehashEveryDraw ? MemoryCore::Get().ConsumeEpoch() : 0u;
     if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes) {
-        if (cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
+        if (cEntry.address == address && cEntry.bytes == bytes && cEntry.epoch != 0u && cEntry.epoch == epoch && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
             source = InputSource::Mirrored;
             return input;
         }
@@ -2255,7 +2254,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     static const bool copiesSmall = std::getenv("APS5_RECODE_MIRROR_INPUTS_COPY_SMALL") != nullptr;
     if (quiet && !copiesSmall) {
         if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-            cEntry = {address, bytes, epoch, submission};
+            cEntry = {address, bytes, epoch};
         }
         source = InputSource::Mirrored;
         return input;
@@ -2279,19 +2278,19 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
             RouteMemory::ConsumeNow();
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
-            if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && ((cEntry.epoch != 0u && cEntry.epoch == epoch) || (submission != 0u && cEntry.submission == submission)) && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
+            if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && cEntry.epoch != 0u && cEntry.epoch == epoch && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
                 source = InputSource::Mirrored;
                 return input;
             }
             const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
             const auto consumed = RouteMemory::ConsumeIn(range, true);
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
-            if (!rehashEveryDraw && ((consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch) || (consumed != 0u && submission != 0u)) && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-                cEntry = {address, bytes, consumed == 0u ? epoch : 0u, submission};
+            if (!rehashEveryDraw && consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
+                cEntry = {address, bytes, epoch};
             }
         }
     } else if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-        cEntry = {address, bytes, quiet ? epoch : 0u, submission};
+        cEntry = {address, bytes, quiet ? epoch : 0u};
     }
     source = InputSource::Mirrored;
     return input;
@@ -3844,7 +3843,6 @@ public:
         storesThroughAddrCache.fill({});
         unattributedBdaCache.fill({});
         staticSetCache.fill({});
-        consumedBusyCache.fill({});
         tableImages.clear();
         lineageLastId.clear();
         recordTables.clear();
@@ -13990,19 +13988,11 @@ private:
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
-        const auto cacheSlot = [](std::uint64_t address, std::uint64_t bytes) -> std::size_t {
-            return static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & std::size_t{2047};
-        };
-        const auto epoch = !rehashEveryDraw ? core.ConsumeEpoch() : std::uint64_t{0};
-        if (!rehashEveryDraw) {
+        if (!rehashEveryDraw && !alreadyFiltered) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 if (range.second == 0u) continue;
-                if (!alreadyFiltered && pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit)) {
-                    continue;
-                }
-                const auto& entry = consumedBusyCache[cacheSlot(range.first, range.second)];
-                if (entry.address == range.first && entry.bytes == range.second && entry.epoch == epoch && pages.NoFreshDirtyIn(range.first, range.second, 32768u, true)) {
+                if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit)) {
                     continue;
                 }
                 ranges[kept++] = range;
@@ -14010,14 +14000,7 @@ private:
             ranges.resize(kept);
             if (ranges.empty()) return;
         }
-        const auto consumed = RouteMemory::ConsumeIn(ranges, true);
-        if (!rehashEveryDraw && consumed == 0u && core.ConsumeEpoch() == epoch) {
-            for (const auto& range : ranges) {
-                if (range.second != 0u && pages.NoFreshDirtyIn(range.first, range.second, 32768u, true)) {
-                    consumedBusyCache[cacheSlot(range.first, range.second)] = {range.first, range.second, epoch};
-                }
-            }
-        }
+        static_cast<void>(RouteMemory::ConsumeIn(ranges, true));
     }
 
     struct StoresThroughAddrEntry {
@@ -15183,12 +15166,6 @@ private:
     std::uint64_t colorPromoteMetaGen = ~std::uint64_t{0};
     std::uint8_t colorPromoteCount = 0;
     std::array<ColorPromoteKey, 8> colorPromoteKeys{};
-    struct ConsumedBusyEntry {
-        std::uint64_t address = 0;
-        std::uint64_t bytes = 0;
-        std::uint64_t epoch = 0;
-    };
-    std::array<ConsumedBusyEntry, 2048> consumedBusyCache{};
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;

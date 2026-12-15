@@ -1245,6 +1245,7 @@ private:
                 noteComputeBarrier(*device);
                 stage("storing");
                 store(*device, item);
+                if (item.operation.kind == OpKind::Copy || item.operation.kind == OpKind::Fill) MemoryCore::Get().BumpConsumeEpoch();
                 return;
             case OpKind::Wait:
                 noteComputeBarrier(*device);
