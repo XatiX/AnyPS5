@@ -2233,29 +2233,10 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     }
     static const bool consumes = std::getenv("APS5_RECODE_NO_INPUT_CONSUME") == nullptr;
     static const bool globalConsume = std::getenv("APS5_RECODE_INPUT_CONSUME") != nullptr && std::string_view(std::getenv("APS5_RECODE_INPUT_CONSUME")) == "global";
-    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-    struct InputConsumeEntry {
-        std::uint64_t address = 0;
-        std::uint64_t bytes = 0;
-        std::uint64_t epoch = 0;
-    };
-    thread_local std::array<InputConsumeEntry, 2048> consumeCache{};
-    const std::size_t consumeSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & (consumeCache.size() - 1u);
-    auto& cEntry = consumeCache[consumeSlot];
-    const auto epoch = !rehashEveryDraw ? MemoryCore::Get().ConsumeEpoch() : 0u;
-    if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes) {
-        if (cEntry.address == address && cEntry.bytes == bytes && cEntry.epoch != 0u && cEntry.epoch == epoch && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-            source = InputSource::Mirrored;
-            return input;
-        }
-    }
     static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
     const bool quiet = quietFirst && pages.QuietIn(address, bytes);
     static const bool copiesSmall = std::getenv("APS5_RECODE_MIRROR_INPUTS_COPY_SMALL") != nullptr;
     if (quiet && !copiesSmall) {
-        if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-            cEntry = {address, bytes, epoch};
-        }
         source = InputSource::Mirrored;
         return input;
     }
@@ -2278,19 +2259,10 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
             RouteMemory::ConsumeNow();
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
-            if (!rehashEveryDraw && cEntry.address == address && cEntry.bytes == bytes && cEntry.epoch != 0u && cEntry.epoch == epoch && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-                source = InputSource::Mirrored;
-                return input;
-            }
             const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
-            const auto consumed = RouteMemory::ConsumeIn(range, true);
+            static_cast<void>(RouteMemory::ConsumeIn(range, true));
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
-            if (!rehashEveryDraw && consumed == 0u && MemoryCore::Get().ConsumeEpoch() == epoch && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-                cEntry = {address, bytes, epoch};
-            }
         }
-    } else if (consumes && !globalConsume && !rehashEveryDraw && bytes > InputCopyLimitBytes && pages.NoFreshDirtyIn(address, bytes, 32768u, true)) {
-        cEntry = {address, bytes, quiet ? epoch : 0u};
     }
     source = InputSource::Mirrored;
     return input;

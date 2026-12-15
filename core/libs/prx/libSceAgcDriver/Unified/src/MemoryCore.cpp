@@ -385,11 +385,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
 }
 
 bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint) {
-    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
-    auto& fast = busyHashFast[slot];
-    if (!rehashEveryDraw && !proven && page != 0u && fast.page == page && fast.epoch == epoch) return false;
     const auto address = page * PageBytes;
     const bool isReadable = readableHint >= 0 ? (readableHint != 0) : pageReadableCached(address, okBegin, okEnd);
     std::uint64_t hash = 0;
@@ -402,10 +398,8 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
 }
 
 bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash) {
-    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     const auto epoch = consumeEpoch.load(std::memory_order_acquire);
     auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-    if (!rehashEveryDraw && !proven && page != 0u && fast.page == page && fast.epoch == epoch) return false;
     if (page != 0u && fast.page == page) {
         if (!proven && fast.hash == hash) {
             fast.epoch = epoch;
@@ -595,7 +589,6 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
-    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
@@ -605,19 +598,17 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     std::unique_lock lock(timedMutex);
     auto& changes = consumeChangesScratch;
     changes.clear();
-    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
     struct ConsumeInCtx {
         MemoryCore* self;
         std::uint64_t okBegin;
         std::uint64_t okEnd;
-        std::uint64_t epoch;
         std::vector<std::uint8_t>& batchReadable;
         std::vector<std::uint64_t>& batchAddrs;
         std::vector<std::size_t>& batchIndices;
         std::vector<std::uint8_t>& batchOut;
     };
     consumeBatchReadableScratch.clear();
-    ConsumeInCtx ctx{this, 0u, 0u, epoch, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
+    ConsumeInCtx ctx{this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
     const auto prepareFn = [](void* context, std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
@@ -630,8 +621,6 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         for (std::size_t i = 0; i < dirtyPages.size(); ++i) {
             if (i < checkMask.size() && checkMask[i] == 0u) continue;
             const auto page = dirtyPages[i];
-            const auto& fast = self->busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-            if (!rehashEveryDraw && page != 0u && fast.page == page && fast.epoch == c->epoch) continue;
             const auto& rEntry = self->readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
             if (page != 0u && rEntry.page == page && rEntry.gen == curReadableGen && rEntry.allocGen == curAllocGen && rEntry.mapGen == curMapGen) {
                 const auto state = self->pages.StateOf(page * PageBytes);
@@ -662,10 +651,6 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     const auto writtenFn = [](void* context, std::uint64_t page, bool proven, std::size_t pageIndex) -> bool {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
-        if (!proven && !rehashEveryDraw && page != 0u) {
-            const auto& fast = self->busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-            if (fast.page == page && fast.epoch == self->consumeEpoch.load(std::memory_order_acquire)) return false;
-        }
         const int hint = pageIndex < c->batchReadable.size() && c->batchReadable[pageIndex] != 2u ? static_cast<int>(c->batchReadable[pageIndex]) : -1;
         return self->rehash(page, proven, c->okBegin, c->okEnd, hint);
     };
