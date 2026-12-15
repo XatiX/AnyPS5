@@ -1094,7 +1094,10 @@ bool servesFaultPages() {
 }
 
 bool overlapsDispatches() {
-    static const bool overlaps = std::getenv("APS5_RECODE_NO_DISPATCH_OVERLAP") == nullptr;
+    static const bool overlaps = [] {
+        const char* value = std::getenv("APS5_RECODE_NO_DISPATCH_OVERLAP");
+        return value != nullptr && std::strcmp(value, "0") == 0;
+    }();
     return overlaps;
 }
 
@@ -3841,6 +3844,7 @@ public:
         storesThroughAddrCache.fill({});
         unattributedBdaCache.fill({});
         staticSetCache.fill({});
+        consumedBusyCache.fill({});
         tableImages.clear();
         lineageLastId.clear();
         recordTables.clear();
@@ -9677,7 +9681,7 @@ private:
             totals.dispatchesInConflict++;
             const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
             if ((covered & needed) != needed) {
-                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT, needed);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
             }
         } else {
             if (runs) totals.dispatchesAfterOther++;
@@ -13986,11 +13990,19 @@ private:
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
-        if (!rehashEveryDraw && !alreadyFiltered) {
+        const auto cacheSlot = [](std::uint64_t address, std::uint64_t bytes) -> std::size_t {
+            return static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & std::size_t{2047};
+        };
+        const auto epoch = !rehashEveryDraw ? core.ConsumeEpoch() : std::uint64_t{0};
+        if (!rehashEveryDraw) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 if (range.second == 0u) continue;
-                if (pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit)) {
+                if (!alreadyFiltered && pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit)) {
+                    continue;
+                }
+                const auto& entry = consumedBusyCache[cacheSlot(range.first, range.second)];
+                if (entry.address == range.first && entry.bytes == range.second && entry.epoch == epoch && pages.NoFreshDirtyIn(range.first, range.second, 32768u, true)) {
                     continue;
                 }
                 ranges[kept++] = range;
@@ -13998,7 +14010,14 @@ private:
             ranges.resize(kept);
             if (ranges.empty()) return;
         }
-        static_cast<void>(RouteMemory::ConsumeIn(ranges, true));
+        const auto consumed = RouteMemory::ConsumeIn(ranges, true);
+        if (!rehashEveryDraw && consumed == 0u && core.ConsumeEpoch() == epoch) {
+            for (const auto& range : ranges) {
+                if (range.second != 0u && pages.NoFreshDirtyIn(range.first, range.second, 32768u, true)) {
+                    consumedBusyCache[cacheSlot(range.first, range.second)] = {range.first, range.second, epoch};
+                }
+            }
+        }
     }
 
     struct StoresThroughAddrEntry {
@@ -15164,6 +15183,12 @@ private:
     std::uint64_t colorPromoteMetaGen = ~std::uint64_t{0};
     std::uint8_t colorPromoteCount = 0;
     std::array<ColorPromoteKey, 8> colorPromoteKeys{};
+    struct ConsumedBusyEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t epoch = 0;
+    };
+    std::array<ConsumedBusyEntry, 2048> consumedBusyCache{};
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
