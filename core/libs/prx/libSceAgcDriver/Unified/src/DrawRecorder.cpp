@@ -4722,7 +4722,7 @@ private:
     static bool reportsTableStores() {
         static const bool enabled = [] {
             const char* text = std::getenv("APS5_RECODE_TABLE_STORE_REPORTS");
-            return text != nullptr && *text != '\0' && *text != '0';
+            return text == nullptr || *text == '\0' || std::strcmp(text, "0") != 0;
         }();
         return enabled;
     }
@@ -4811,6 +4811,7 @@ private:
         for (const auto descriptor : pendingTableStores) {
             std::array<std::uint32_t, 8> words{};
             std::uint64_t base = 0;
+            std::optional<Images::ImageKey> key;
             if (GuestMemory::Accessible(reinterpret_cast<const std::byte*>(descriptor), sizeof(words), false)) {
                 std::memcpy(words.data(), reinterpret_cast<const void*>(descriptor), sizeof(words));
                 try {
@@ -4818,11 +4819,18 @@ private:
                 } catch (const std::exception&) {
                     base = 0;
                 }
+                std::string keyWhy;
+                key = Images::KeyOf(words, keyWhy);
             }
             std::uint32_t marked = 0;
             if (table != nullptr && base != 0u) {
                 for (const auto& record : table->Overlapping(base, 1u)) {
-                    if (record->retired || record->key.address != base) continue;
+                    if (record->retired) continue;
+                    if (key.has_value()) {
+                        if (!Images::SameBacking(record->key, key->surface)) continue;
+                    } else if (record->key.address != base) {
+                        continue;
+                    }
                     const auto owner = Images::OwnerOf(*record);
                     static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, owner));
                     static_cast<void>(Events::Shared().Note(record->key.address, record->key.bytes, owner));
@@ -8785,6 +8793,7 @@ private:
             entry.indexedRecords[position] = surface;
             recordTables[surface].emplace_back(tableKey, position);
         };
+        const bool speculativeStorage = entry.storagePositions.size() > 1u && tableStoresReported(*base);
         for (std::size_t rebindIndex = 0; rebindIndex < rebind.size(); ++rebindIndex) {
             const auto position = rebind[rebindIndex];
             const auto& deferred = entry.elements[position];
@@ -8796,7 +8805,7 @@ private:
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
                 if (context.recorder != nullptr && hoist.table != nullptr && hoist.table->HasWork()) drainSurfaces(context, *context.recorder);
                 const auto storageMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-                auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist);
+                auto record = ownedStorage(context, deferred.request, entry.slots[position], stage.program.codeAddress, nullptr, nullptr, &hoist, speculativeStorage);
                 if (splitTimers) totals.rebindSub[3] += elapsed(storageMark);
                 if (record == nullptr && tableStoresReported(*base)) {
                     const auto why = "table storage element without a record (" + (refusedImage.empty() ? std::string("not held") : refusedImage) + "): a store to it faults";
@@ -8918,7 +8927,8 @@ private:
         if (!sweepsAll) {
             for (const auto position : rebind) indexRecordPos(position);
         }
-        entry.reportsStores = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
+        const bool anyRejectedStorage = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
+        entry.reportsStores = tableStoresReported(*base) && (entry.storagePositions.size() > 1u || anyRejectedStorage);
         if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
         if (needsIndexBuild) entry.index.Build(entry.memory);
         else if (memoryChanged) entry.index.Update(entry.memory, rebind);
@@ -9425,7 +9435,7 @@ private:
         }
     }
 
-    void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record, bool deferAttachmentClear = false) {
+    void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record, bool deferAttachmentClear = false, bool clobberGhosts = true) {
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
         if (vulkan == nullptr || vulkan->Compressed() || record.state == Images::State::Ready) return;
         if (deferAttachmentClear && loadOpClearEnabled() && context.graphicsPipelineLibrary && record.key.mips == 1u && vulkan->Slices(0u) == 1u) {
@@ -9433,8 +9443,9 @@ private:
         } else {
             clearRecord(context, recorder, *vulkan, VkClearColorValue{});
         }
+        if (!clobberGhosts) record.speculative = true;
         table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
-        if (!pendingGhosts.empty()) {
+        if (clobberGhosts && !pendingGhosts.empty()) {
             const std::pair<std::uint64_t, std::uint64_t> cleared{record.key.address, record.key.bytes};
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&cleared, 1u));
         }
@@ -13246,7 +13257,7 @@ private:
         std::fprintf(stderr, "[recode-newest] %s by %016llx asked 0x%llx %ux%u fmt %u: same-backing record %ux%u fmt %u tile %u (gpu %d stamp %llu) is older than overlapping 0x%llx %ux%u fmt %u tile %u (stamp %llu)\n", askOrigin, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), static_cast<unsigned long long>(key.address), key.width, key.height, key.format, a.width, a.height, a.format, a.tileMode, first->gpuNewer ? 1 : 0, static_cast<unsigned long long>(first->imageStamp), static_cast<unsigned long long>(b.address), b.width, b.height, b.format, b.tileMode, static_cast<unsigned long long>(newest->imageStamp));
     }
 
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr) {
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false) {
         auto ownedMark = TickClock::now();
         thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
         struct OverlapGuard {
@@ -13314,6 +13325,10 @@ private:
             std::uint32_t first = 0;
             if (absorbed != nullptr && layerRunIn(*record, key, first)) {
                 absorbed->emplace_back(record, first);
+                continue;
+            }
+            if (replaced == nullptr && keepOverlapping && record->gpuNewer) {
+                if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
                 continue;
             }
             if (willStartCleared && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
@@ -13625,7 +13640,7 @@ private:
         if (auto* table = Resolve::Surfaces(); table != nullptr && ownsImages()) table->NoteRefused(why);
     }
 
-    std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut = nullptr, bool* keptOut = nullptr, const SampledHoist* hoist = nullptr) {
+    std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut = nullptr, bool* keptOut = nullptr, const SampledHoist* hoist = nullptr, bool speculativeTable = false) {
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return nullptr;
         const bool wide = (request.flags & Heap::RequestFlag::Atomic64) != 0u;
@@ -13739,6 +13754,8 @@ private:
         std::uint32_t layer = 0;
         Absorbed absorbed;
         bool replaced = false;
+        const bool directWrite = !wide && !speculativeTable && (request.flags & Heap::RequestFlag::Written) != 0u;
+        bool skippedGpuNewer = false;
         askOrigin = "storage";
         totals.storageSplit[0] += elapsed(missMark);
         missMark = TickClock::now();
@@ -13750,7 +13767,7 @@ private:
                 }
             }
         }
-        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, !wide && (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
+        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable);
         totals.storageSplit[1] += elapsed(missMark);
         missMark = TickClock::now();
         bool created = false;
@@ -13759,7 +13776,8 @@ private:
             record = table->Create(surface, request.words, why, true);
             created = record != nullptr;
             poisonRecord(context, record.get());
-            if (!wide && (replaced || ((request.flags & Heap::RequestFlag::Written) != 0u && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u))) && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
+            const bool clearNew = !wide && (replaced || (directWrite && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u)) || (speculativeTable && skippedGpuNewer && clearsTransientWrites()));
+            if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
             record = table->Seed(record);
             if (record != nullptr) {
                 if (seedsStorageRecords() && context.recorder != nullptr) {
@@ -13780,12 +13798,13 @@ private:
                 return nullptr;
             }
         }
+        if (!wide && speculativeTable && record != nullptr && !record->gpuNewer) record->speculative = true;
         if (record != nullptr && record->device != nullptr && !record->device->SupportsStorage()) {
             promoteSurfaceToStorage(context, record, 3u);
         }
         applyMetadataClear(context, record, program);
         flushPendingSurfaceClear(context, record);
-        if (created && (request.flags & Heap::RequestFlag::Written) != 0u && metadataClears != nullptr) metadataClears->Forget(surface.address);
+        if (created && !speculativeTable && (request.flags & Heap::RequestFlag::Written) != 0u && metadataClears != nullptr) metadataClears->Forget(surface.address);
         const std::weak_ptr<Images::Surface> asked = record;
         totals.storageSplit[2] += elapsed(missMark);
         missMark = TickClock::now();
@@ -14255,7 +14274,7 @@ private:
             record = table->Create(surface, deferred.request.words, why, needStorage);
             poisonRecord(context, record.get());
             if (skippedGpuNewer && clearsTransientWrites() && record != nullptr && context.recorder != nullptr) {
-                startCleared(context, *context.recorder, *table, *record);
+                startCleared(context, *context.recorder, *table, *record, false, false);
             }
             record = table->Seed(record);
             if (record != nullptr) {

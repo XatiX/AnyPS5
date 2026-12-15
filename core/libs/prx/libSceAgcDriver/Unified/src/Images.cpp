@@ -706,6 +706,7 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
     surface.state = State::Ready;
     surface.refreshing = false;
     surface.gpuNewer = true;
+    surface.speculative = false;
     surface.stamp = shared.Serial();
     surface.imageStamp = gpuWrites.Serial();
     counts.ownWrites++;
@@ -947,6 +948,10 @@ bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
     if (surface == nullptr || surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
     const auto serial = shared.Serial();
     if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
+    if (surface->speculative && !shared.ChangedByCpuSince(surface->key.address, surface->key.bytes, surface->stamp)) {
+        surface->stamp = serial;
+        return false;
+    }
     static const bool coarse = std::getenv("APS5_RECODE_REFRESH_COARSE") != nullptr;
     if (!coarse && !shared.ChangedSincePrecise(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) {
         surface->stamp = serial;
