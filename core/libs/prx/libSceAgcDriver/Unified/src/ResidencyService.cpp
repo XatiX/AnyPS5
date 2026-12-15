@@ -34,6 +34,14 @@ bool lockFreeMapped() {
     return on;
 }
 
+bool evictsMirrorOnBudget() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_RECODE_MIRROR_EVICT");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 namespace Abi = ShaderRecompiler::BdaAbi;
 
 constexpr unsigned UseGranuleShift = 21;
@@ -1177,7 +1185,7 @@ void ResidencyService::AdvanceFrame() {
     if (!Attached()) return;
     if (bindBlocked.load(std::memory_order_acquire)) return;
     ledger->SetBudget(device->BudgetBytes());
-    uploads->Evict(now);
+    if (!MirrorAddressing() || evictsMirrorOnBudget()) uploads->Evict(now);
     refreshPendingLocked();
 }
 

@@ -4727,6 +4727,34 @@ private:
         return enabled;
     }
 
+    static bool isFloatingSurfaceFormat(VkFormat format) {
+        return format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R32G32B32A32_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R32_SFLOAT || format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R16_SFLOAT || format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    }
+
+    static bool isBindlessStorageTable(const TableImages& entry) {
+        if (entry.storagePositions.size() < 16u) return false;
+        std::array<std::uint64_t, 8> seen{};
+        std::size_t count = 0;
+        for (const auto pos : entry.storagePositions) {
+            if (pos >= entry.elements.size()) continue;
+            const auto& words = entry.elements[pos].request.words;
+            const auto addr = (static_cast<std::uint64_t>(words[1] & 0xFFu) << 32u) | words[0];
+            if (addr == 0u) continue;
+            bool found = false;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (seen[i] == addr) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                seen[count++] = addr;
+                if (count == 8u) return true;
+            }
+        }
+        return false;
+    }
+
     static bool tableStoresReported(const Tables::Mirror& mirror) {
         namespace Abi = ShaderRecompiler::ImageTableAbi;
         const auto& map = mirror.source != nullptr ? mirror.source->map : mirror.map;
@@ -8793,7 +8821,8 @@ private:
             entry.indexedRecords[position] = surface;
             recordTables[surface].emplace_back(tableKey, position);
         };
-        const bool speculativeStorage = entry.storagePositions.size() > 1u && tableStoresReported(*base);
+        const bool bindlessStorage = isBindlessStorageTable(entry);
+        const bool speculativeStorage = bindlessStorage && tableStoresReported(*base);
         for (std::size_t rebindIndex = 0; rebindIndex < rebind.size(); ++rebindIndex) {
             const auto position = rebind[rebindIndex];
             const auto& deferred = entry.elements[position];
@@ -8928,7 +8957,7 @@ private:
             for (const auto position : rebind) indexRecordPos(position);
         }
         const bool anyRejectedStorage = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
-        entry.reportsStores = tableStoresReported(*base) && (entry.storagePositions.size() > 1u || anyRejectedStorage);
+        entry.reportsStores = tableStoresReported(*base) && (bindlessStorage || anyRejectedStorage);
         if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
         if (needsIndexBuild) entry.index.Build(entry.memory);
         else if (memoryChanged) entry.index.Update(entry.memory, rebind);
@@ -13257,7 +13286,7 @@ private:
         std::fprintf(stderr, "[recode-newest] %s by %016llx asked 0x%llx %ux%u fmt %u: same-backing record %ux%u fmt %u tile %u (gpu %d stamp %llu) is older than overlapping 0x%llx %ux%u fmt %u tile %u (stamp %llu)\n", askOrigin, static_cast<unsigned long long>(Downgrades::ProgramHash(recordingProgram)), static_cast<unsigned long long>(key.address), key.width, key.height, key.format, a.width, a.height, a.format, a.tileMode, first->gpuNewer ? 1 : 0, static_cast<unsigned long long>(first->imageStamp), static_cast<unsigned long long>(b.address), b.width, b.height, b.format, b.tileMode, static_cast<unsigned long long>(newest->imageStamp));
     }
 
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false) {
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr) {
         auto ownedMark = TickClock::now();
         thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
         struct OverlapGuard {
@@ -13329,6 +13358,7 @@ private:
             }
             if (replaced == nullptr && keepOverlapping && record->gpuNewer) {
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
+                if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
                 continue;
             }
             if (willStartCleared && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
@@ -13356,16 +13386,19 @@ private:
             if (replaced == nullptr && keepsWrittenSizesForReads() && record->gpuNewer && record->key.width != key.width && record->key.height != key.height) {
                 totals.readSizesKeptOverWrites++;
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
+                if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
                 continue;
             }
             if (replaced == nullptr && keepsWrittenOffsetsForReads() && record->gpuNewer && unrelatedPlacement(record->key, key)) {
                 totals.readOffsetsKeptOverWrites++;
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
+                if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
                 continue;
             }
             if (replaced == nullptr && record->gpuNewer && overlapsDrawTargets(*record)) {
                 totals.targetsKeptForReads++;
                 if (skippedGpuNewer != nullptr) *skippedGpuNewer = true;
+                if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
                 continue;
             }
             if (Downgrades::Active() && firstShapePair(key, record->key)) {
@@ -14266,7 +14299,8 @@ private:
         Absorbed absorbed;
         askOrigin = "sampled";
         bool skippedGpuNewer = false;
-        auto record = creates ? ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain, &skippedGpuNewer) : heldRecord(context, *table, surface, layer);
+        std::uint64_t skippedStamp = 0;
+        auto record = creates ? ownedRecord(context, *table, surface, why, &layer, &absorbed, nullptr, hoist != nullptr && hoist->deferDrain, &skippedGpuNewer, false, &skippedStamp) : heldRecord(context, *table, surface, layer);
         if (record == nullptr && !creates) return false;
         if (record == nullptr && why.empty()) {
             layer = 0;
@@ -14274,7 +14308,10 @@ private:
             record = table->Create(surface, deferred.request.words, why, needStorage);
             poisonRecord(context, record.get());
             if (skippedGpuNewer && clearsTransientWrites() && record != nullptr && context.recorder != nullptr) {
-                startCleared(context, *context.recorder, *table, *record, false, false);
+                const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get());
+                if (vulkan != nullptr && !vulkan->Compressed() && isFloatingSurfaceFormat(vulkan->Format()) && !Events::Shared().ChangedByCpuSince(surface.address, surface.bytes, skippedStamp)) {
+                    startCleared(context, *context.recorder, *table, *record, false, false);
+                }
             }
             record = table->Seed(record);
             if (record != nullptr) {
