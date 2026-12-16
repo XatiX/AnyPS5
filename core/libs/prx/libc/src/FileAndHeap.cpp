@@ -735,7 +735,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     return stream.release();
 }
 
-static FileStream* OpenFileStream(const char* filename, const char* mode) {
+static FileStream* OpenFileStream(const char* filename, const char* mode, std::string& guestName) {
     if (!mode) throw std::runtime_error(std::string("fopen_nid_postfix: ") + FOPEN_MSG_NULL_ARG);
     [[maybe_unused]] const int callerErrno = errno;
     const auto parsed = ParseFileMode(mode);
@@ -744,7 +744,6 @@ static FileStream* OpenFileStream(const char* filename, const char* mode) {
         return nullptr;
     }
     if (!filename) return nullptr;
-    std::string guestName;
     if (const int error = CopyGuestPath_nid_no_patch(filename, guestName)) {
         errno = error;
         return nullptr;
@@ -792,8 +791,9 @@ static FileStream* OpenFileStream(const char* filename, const char* mode) {
 }
 
 FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    FileStream* const stream = OpenFileStream(filename, mode);
-    if (StoryOn()) StoryFileOpen_nid_no_patch("fopen", stream != nullptr ? filename : "", stream == nullptr);
+    std::string guestName;
+    FileStream* const stream = OpenFileStream(filename, mode, guestName);
+    if (StoryOn()) StoryFileOpen_nid_no_patch("fopen", stream != nullptr ? guestName.c_str() : "", stream == nullptr);
     return stream;
 }
 
