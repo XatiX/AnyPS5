@@ -47,6 +47,71 @@ bool fakeTracker(std::uintptr_t address, std::size_t bytes, std::uint32_t protec
     return true;
 }
 
+#ifdef __linux__
+void testRepeatedVertexHashes() {
+    auto* data = static_cast<unsigned char*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(data != MAP_FAILED, "vertex hash fixture mapped");
+    if (data == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(data);
+    auto& core = MemoryCore::Get();
+    core.Pages().SetWindowed(true);
+    core.Register(base, PageBytes);
+    for (unsigned i = 0; i < PageTable::BusyAfterWrites; ++i) {
+        core.AdvanceFrame();
+        core.PrepareHostWrite(base, PageBytes);
+        Expect(!core.ConsumeDirty().empty(), "vertex promotion write reported");
+    }
+    const bool busy = core.Pages().HasBusyIn(base, PageBytes);
+    Expect(busy, "vertex page remains writable during repeated consumes");
+    if (busy) {
+        VertexPageHashes cache;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
+        const auto consume = [&](bool changed) {
+            const auto ranges = core.ConsumeDirtyIn(span, true, &cache);
+            Expect(changed ? ranges.size() == 1 && ranges.front() == DirtyRange{base, PageBytes} : ranges.empty(),
+                "vertex consume reports exactly the changed input");
+        };
+        for (unsigned i = 0; i < 32; ++i) consume(false);
+        const auto initial = cache.hashed;
+        Expect(initial + cache.reused == 32 && cache.failed == 0, "every busy vertex visit sampled");
+        for (const auto at : std::array<std::size_t, 3>{0, PageBytes / 2, PageBytes - 1}) {
+            data[at] = 73;
+            consume(true);
+            consume(false);
+            data[at] = 0;
+            consume(true);
+        }
+        Expect(cache.hashed + cache.reused == 41, "changed and restored bytes still sampled");
+        const auto before = cache.hashed;
+        ++cache.generation.mapping;
+        consume(false);
+        ++cache.generation.allocation;
+        consume(false);
+        ++cache.generation.residency;
+        consume(false);
+        Expect(cache.hashed == before + 3, "mapping, allocation and binding changes recompute the hash");
+        const auto prior = cache.hashed;
+        Expect(::mprotect(data, PageBytes, PROT_NONE) == 0, "vertex page made unreadable");
+        consume(false);
+        Expect(cache.failed == 1 && cache.hashed == prior, "failed sample cannot reuse a hash");
+        if (::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0) {
+            consume(false);
+            Expect(cache.hashed == prior + 1, "failed sample invalidates the prior copy");
+            data[PageBytes - 1] = 18;
+            Expect(!core.ConsumeDirtyIn(span, true).empty(), "uncached consume sees a change");
+            data[PageBytes - 1] = 0;
+            consume(true);
+        } else {
+            Expect(false, "vertex page restored");
+        }
+        Expect(initial == 1 && cache.reused >= 31, "32 equal vertex reads require only one hash");
+    }
+    core.Unregister(base, PageBytes);
+    core.Pages().SetWindowed(false);
+    ::munmap(data, PageBytes);
+}
+#endif
+
 void testTrackerTakesEveryChange() {
     Protector protector;
     protector.Track(fakeTracker);
@@ -867,6 +932,9 @@ int main() {
     PageTableScanTest::run();
     testPageTableFastScansAndConsumeCallbacks();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
+#ifdef __linux__
+    testRepeatedVertexHashes();
+#endif
 #ifdef _WIN32
     testApplySkipsNeverArmedPages();
     testDeferredChangesFlushAsRuns();

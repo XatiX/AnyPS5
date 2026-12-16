@@ -394,16 +394,18 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
     return rehash(page, proven, okBegin, okEnd);
 }
 
-bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint) {
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex) {
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
     const auto address = page * PageBytes;
     const bool isReadable = readableHint >= 0 ? (readableHint != 0) : pageReadableCached(address, okBegin, okEnd);
     std::uint64_t hash = 0;
     if (!isReadable || !tryPageHash(page, hash)) {
+        if (vertex) ++vertex->failed;
         if (isReadable) readablePageFast[slot].page = 0u;
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
         return proven;
     }
+    if (vertex) ++vertex->hashed;
     return rehashKnown(page, proven, hash);
 }
 
@@ -597,7 +599,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     return narrowed;
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
     if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
@@ -609,6 +611,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     auto& changes = consumeChangesScratch;
     changes.clear();
     struct ConsumeInCtx {
+        VertexPageHashes* vertex;
         MemoryCore* self;
         std::uint64_t okBegin;
         std::uint64_t okEnd;
@@ -618,7 +621,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         std::vector<std::uint8_t>& batchOut;
     };
     consumeBatchReadableScratch.clear();
-    ConsumeInCtx ctx{this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
+    ConsumeInCtx ctx{vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
     const auto prepareFn = [](void* context, std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
@@ -662,7 +665,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
         const int hint = pageIndex < c->batchReadable.size() && c->batchReadable[pageIndex] != 2u ? static_cast<int>(c->batchReadable[pageIndex]) : -1;
-        return self->rehash(page, proven, c->okBegin, c->okEnd, hint);
+        return self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex);
     };
     auto& watchedRanges = consumeWatchedScratch;
     auto& fallbackRearm = consumeFallbackScratch;

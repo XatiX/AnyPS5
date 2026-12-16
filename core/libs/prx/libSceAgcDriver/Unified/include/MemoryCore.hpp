@@ -24,6 +24,20 @@
 
 namespace AgcDriver::Unified {
 
+struct VertexPageHashes {
+    struct Generation {
+        std::uint64_t mapping = 0;
+        std::uint64_t allocation = 0;
+        std::uint64_t residency = 0;
+
+        bool operator==(const Generation&) const = default;
+    };
+    Generation generation;
+    std::uint64_t hashed = 0;
+    std::uint64_t reused = 0;
+    std::uint64_t failed = 0;
+};
+
 struct MemoryCoreCounts {
     std::uint64_t writesOpened = 0;
     std::uint64_t hostWritesOpened = 0;
@@ -215,7 +229,7 @@ public:
     std::vector<DirtyRange> ConsumeDirty();
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr);
     void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t WriteFaultEpoch() const noexcept { return writeFaultEpoch.load(std::memory_order_acquire); }
@@ -311,7 +325,7 @@ private:
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
-    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1);
+    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr);
     bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash);
     bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);

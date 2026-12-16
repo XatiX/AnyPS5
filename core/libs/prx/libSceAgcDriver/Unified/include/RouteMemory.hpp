@@ -24,6 +24,10 @@ namespace AgcDriver {
 class VulkanDevice;
 }
 
+namespace AgcDriver::Unified {
+struct VertexPageHashes;
+}
+
 namespace AgcDriver::Unified::RouteMemory {
 
 struct Totals {
@@ -78,7 +82,7 @@ void NoteGpuWrites(GuestRanges ranges);
 bool UploadsPending();
 bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps);
 void ConsumeNow();
-std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false);
+std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr);
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
 void AdvanceFrame();
 std::string WriteAuditLine();
