@@ -1315,6 +1315,35 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
     return true;
 }
 
+PageTable::DirtyScan::DirtyScan(const Region& source, Mode mode, bool includeWatched, bool checkFaults)
+    : region(source),
+      opening(checkFaults || region.openingPages.load(std::memory_order_acquire) != 0u),
+      faulted(opening || region.faultedPages.load(std::memory_order_acquire) != 0u),
+      listed(mode != Mode::Faults && (faulted || region.dirtyPages.load(std::memory_order_acquire) != 0u)),
+      watched(includeWatched && region.watchedPages.load(std::memory_order_acquire) != 0u),
+      maskBusy(mode == Mode::Fresh) {}
+
+bool PageTable::DirtyScan::any(std::size_t slot, std::size_t stop) const {
+    if ((!faulted && !listed && !watched) || slot >= stop) return false;
+    const auto first = slot / 64u;
+    const auto last = (stop - 1u) / 64u;
+    for (auto word = first; word <= last; ++word) {
+        std::uint64_t bits = 0u;
+        if (opening) bits |= region.opening[word].load(std::memory_order_acquire);
+        if (faulted) bits |= region.faulted[word].load(std::memory_order_acquire);
+        if (listed) {
+            auto dirty = region.listed[word].load(std::memory_order_acquire);
+            if (maskBusy) dirty &= ~region.busy[word].load(std::memory_order_acquire);
+            bits |= dirty;
+        }
+        if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
+        if (word == first) bits &= ~std::uint64_t{0} << (slot % 64u);
+        if (word == last) bits &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+        if (bits != 0u) return true;
+    }
+    return false;
+}
+
 bool PageTable::quietForConsume(std::uint64_t address, std::uint64_t bytes, bool checkFaults) const {
     if (bytes == 0) return true;
     const auto end = endPage(address, bytes);
@@ -1322,51 +1351,7 @@ bool PageTable::quietForConsume(std::uint64_t address, std::uint64_t bytes, bool
         const auto* region = tracked(page);
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        if (region != nullptr) {
-            const bool anyOpening = checkFaults || region->openingPages.load(std::memory_order_acquire) != 0u;
-            const bool anyFaulted = anyOpening || region->faultedPages.load(std::memory_order_acquire) != 0u;
-            const bool anyListed = anyFaulted || region->dirtyPages.load(std::memory_order_acquire) != 0u;
-            const bool anyWatched = region->watchedPages.load(std::memory_order_acquire) != 0u;
-            if (!anyListed && !anyWatched) {
-                page += stop - slot;
-                continue;
-            }
-            const auto scanWord = [&](std::size_t w) {
-                std::uint64_t bits = 0u;
-                if (anyOpening) bits |= region->opening[w].load(std::memory_order_acquire);
-                if (anyFaulted) bits |= region->faulted[w].load(std::memory_order_acquire);
-                if (anyListed) bits |= region->listed[w].load(std::memory_order_acquire);
-                if (anyWatched) bits |= region->watched[w].load(std::memory_order_acquire);
-                return bits;
-            };
-            auto at = slot;
-            if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
-                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                if ((scanWord(at / 64u) & mask) != 0u) return false;
-                at += span;
-            }
-            const auto fullWords = (stop - at) / 64u;
-            if (fullWords >= 4u) {
-                const auto wordIndex = at / 64u;
-                if ((anyOpening && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords))
-                    || (anyFaulted && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords))
-                    || (anyListed && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->listed[wordIndex]), fullWords))
-                    || (anyWatched && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->watched[wordIndex]), fullWords))) {
-                    return false;
-                }
-            } else {
-                for (std::size_t w = 0; w < fullWords; ++w) {
-                    if (scanWord(at / 64u + w) != 0u) return false;
-                }
-            }
-            at += fullWords * 64u;
-            if (at < stop) {
-                const auto span = stop - at;
-                const auto mask = (std::uint64_t{1} << span) - 1u;
-                if ((scanWord(at / 64u) & mask) != 0u) return false;
-            }
-        }
+        if (region != nullptr && DirtyScan(*region, DirtyScan::Mode::All, true, checkFaults).any(slot, stop)) return false;
         page += stop - slot;
     }
     return true;
@@ -1430,65 +1415,16 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                 const auto slot = slotOf(page);
                 const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
                 const auto stop = slot + count;
-                if (region != nullptr) {
-                    const bool anyOpening = region->openingPages.load(std::memory_order_acquire) != 0u;
-                    const bool anyFaulted = anyOpening || region->faultedPages.load(std::memory_order_acquire) != 0u;
-                    const bool anyListed = anyFaulted || region->dirtyPages.load(std::memory_order_acquire) != 0u;
-                    const bool anyWatched = region->watchedPages.load(std::memory_order_acquire) != 0u;
-                    if (anyListed || anyWatched) {
-                        const auto scanWord = [&](std::size_t w) {
-                            std::uint64_t bits = 0u;
-                            if (anyOpening) bits |= region->opening[w].load(std::memory_order_acquire);
-                            if (anyFaulted) bits |= region->faulted[w].load(std::memory_order_acquire);
-                            if (anyListed) bits |= region->listed[w].load(std::memory_order_acquire);
-                            if (anyWatched) bits |= region->watched[w].load(std::memory_order_acquire);
-                            return bits;
-                        };
-                        bool regionDirty = false;
-                        auto at = slot;
-                        if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
-                            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-                            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                            if ((scanWord(at / 64u) & mask) != 0u) regionDirty = true;
-                            at += span;
+                if (region != nullptr && DirtyScan(*region, DirtyScan::Mode::All).any(slot, stop)) {
+                    const auto subBegin = std::max(range.first, page * PageBytes);
+                    const auto subEnd = std::min(rangeEnd, (page + count) * PageBytes);
+                    if (subEnd > subBegin) {
+                        if (!dirty.empty() && dirty.back().first + dirty.back().second == subBegin) {
+                            dirty.back().second += subEnd - subBegin;
+                        } else {
+                            dirty.emplace_back(subBegin, subEnd - subBegin);
                         }
-                        if (!regionDirty) {
-                            const auto fullWords = (stop - at) / 64u;
-                            if (fullWords >= 4u) {
-                                const auto wordIndex = at / 64u;
-                                if ((anyOpening && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords))
-                                    || (anyFaulted && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords))
-                                    || (anyListed && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->listed[wordIndex]), fullWords))
-                                    || (anyWatched && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->watched[wordIndex]), fullWords))) {
-                                    regionDirty = true;
-                                }
-                            } else {
-                                for (std::size_t w = 0; w < fullWords; ++w) {
-                                    if (scanWord(at / 64u + w) != 0u) {
-                                        regionDirty = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            at += fullWords * 64u;
-                        }
-                        if (!regionDirty && at < stop) {
-                            const auto span = stop - at;
-                            const auto mask = (std::uint64_t{1} << span) - 1u;
-                            if ((scanWord(at / 64u) & mask) != 0u) regionDirty = true;
-                        }
-                        if (regionDirty) {
-                            const auto subBegin = std::max(range.first, page * PageBytes);
-                            const auto subEnd = std::min(rangeEnd, (page + count) * PageBytes);
-                            if (subEnd > subBegin) {
-                                if (!dirty.empty() && dirty.back().first + dirty.back().second == subBegin) {
-                                    dirty.back().second += subEnd - subBegin;
-                                } else {
-                                    dirty.emplace_back(subBegin, subEnd - subBegin);
-                                }
-                                anyDirty = true;
-                            }
-                        }
+                        anyDirty = true;
                     }
                 }
                 page += count;
@@ -1520,51 +1456,7 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
             const auto* region = tracked(page);
             const auto slot = slotOf(page);
             const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-            if (region != nullptr) {
-                const bool anyOpening = region->openingPages.load(std::memory_order_acquire) != 0u;
-                const bool anyFaulted = anyOpening || region->faultedPages.load(std::memory_order_acquire) != 0u;
-                const bool anyListed = anyFaulted || region->dirtyPages.load(std::memory_order_acquire) != 0u;
-                const bool anyWatched = region->watchedPages.load(std::memory_order_acquire) != 0u;
-                if (!anyListed && !anyWatched) {
-                    page += stop - slot;
-                    continue;
-                }
-                const auto scanWord = [&](std::size_t w) {
-                    std::uint64_t bits = 0u;
-                    if (anyOpening) bits |= region->opening[w].load(std::memory_order_acquire);
-                    if (anyFaulted) bits |= region->faulted[w].load(std::memory_order_acquire);
-                    if (anyListed) bits |= region->listed[w].load(std::memory_order_acquire);
-                    if (anyWatched) bits |= region->watched[w].load(std::memory_order_acquire);
-                    return bits;
-                };
-                auto at = slot;
-                if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
-                    const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-                    const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                    if ((scanWord(at / 64u) & mask) != 0u) return false;
-                    at += span;
-                }
-                const auto fullWords = (stop - at) / 64u;
-                if (fullWords >= 4u) {
-                    const auto wordIndex = at / 64u;
-                    if ((anyOpening && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords))
-                        || (anyFaulted && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords))
-                        || (anyListed && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->listed[wordIndex]), fullWords))
-                        || (anyWatched && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->watched[wordIndex]), fullWords))) {
-                        return false;
-                    }
-                } else {
-                    for (std::size_t w = 0; w < fullWords; ++w) {
-                        if (scanWord(at / 64u + w) != 0u) return false;
-                    }
-                }
-                at += fullWords * 64u;
-                if (at < stop) {
-                    const auto span = stop - at;
-                    const auto mask = (std::uint64_t{1} << span) - 1u;
-                    if ((scanWord(at / 64u) & mask) != 0u) return false;
-                }
-            }
+            if (region != nullptr && DirtyScan(*region, DirtyScan::Mode::All).any(slot, stop)) return false;
             page += stop - slot;
         }
     }
@@ -1581,54 +1473,7 @@ bool PageTable::NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint6
         const auto* region = tracked(page);
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        if (region != nullptr) {
-            const bool anyOpening = region->openingPages.load(std::memory_order_acquire) != 0u;
-            const bool anyFaulted = anyOpening || region->faultedPages.load(std::memory_order_acquire) != 0u;
-            const bool anyWatched = region->watchedPages.load(std::memory_order_acquire) != 0u;
-            if (!anyFaulted && !anyWatched) {
-                page += stop - slot;
-                continue;
-            }
-            auto at = slot;
-            if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
-                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                std::uint64_t bits = 0u;
-                if (anyOpening) bits |= region->opening[at / 64u].load(std::memory_order_acquire);
-                if (anyFaulted) bits |= region->faulted[at / 64u].load(std::memory_order_acquire);
-                if (anyWatched) bits |= region->watched[at / 64u].load(std::memory_order_acquire);
-                if ((bits & mask) != 0u) return false;
-                at += span;
-            }
-            const auto fullWords = (stop - at) / 64u;
-            if (fullWords >= 4u) {
-                const auto wordIndex = at / 64u;
-                if ((anyOpening && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords))
-                    || (anyFaulted && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords))
-                    || (anyWatched && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->watched[wordIndex]), fullWords))) {
-                    return false;
-                }
-            } else {
-                for (std::size_t w = 0; w < fullWords; ++w) {
-                    const auto wordIndex = at / 64u + w;
-                    std::uint64_t bits = 0u;
-                    if (anyOpening) bits |= region->opening[wordIndex].load(std::memory_order_acquire);
-                    if (anyFaulted) bits |= region->faulted[wordIndex].load(std::memory_order_acquire);
-                    if (anyWatched) bits |= region->watched[wordIndex].load(std::memory_order_acquire);
-                    if (bits != 0u) return false;
-                }
-            }
-            at += fullWords * 64u;
-            if (at < stop) {
-                const auto span = stop - at;
-                const auto mask = (std::uint64_t{1} << span) - 1u;
-                std::uint64_t bits = 0u;
-                if (anyOpening) bits |= region->opening[at / 64u].load(std::memory_order_acquire);
-                if (anyFaulted) bits |= region->faulted[at / 64u].load(std::memory_order_acquire);
-                if (anyWatched) bits |= region->watched[at / 64u].load(std::memory_order_acquire);
-                if ((bits & mask) != 0u) return false;
-            }
-        }
+        if (region != nullptr && DirtyScan(*region, DirtyScan::Mode::Faults).any(slot, stop)) return false;
         page += stop - slot;
     }
     return true;
@@ -1644,53 +1489,7 @@ bool PageTable::NoFreshDirtyIn(std::uint64_t address, std::uint64_t size, std::u
         const auto* region = tracked(page);
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        if (region != nullptr) {
-            const bool anyOpening = region->openingPages.load(std::memory_order_acquire) != 0u;
-            const bool anyFaulted = anyOpening || region->faultedPages.load(std::memory_order_acquire) != 0u;
-            const bool anyListed = anyFaulted || region->dirtyPages.load(std::memory_order_acquire) != 0u;
-            const bool anyWatched = includeWatched && region->watchedPages.load(std::memory_order_acquire) != 0u;
-            if (!anyListed && !anyWatched) {
-                page += stop - slot;
-                continue;
-            }
-            const auto wordBits = [anyOpening, anyFaulted, anyListed, anyWatched](const Region& current, std::size_t w) {
-                std::uint64_t bits = 0u;
-                if (anyOpening) bits |= current.opening[w].load(std::memory_order_acquire);
-                if (anyFaulted) bits |= current.faulted[w].load(std::memory_order_acquire);
-                if (anyListed) {
-                    bits |= current.listed[w].load(std::memory_order_acquire) & ~current.busy[w].load(std::memory_order_acquire);
-                }
-                if (anyWatched) bits |= current.watched[w].load(std::memory_order_acquire);
-                return bits;
-            };
-            auto at = slot;
-            if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
-                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                if ((wordBits(*region, at / 64u) & mask) != 0u) return false;
-                at += span;
-            }
-            const auto fullWords = (stop - at) / 64u;
-            if (fullWords >= 4u) {
-                const auto wordIndex = at / 64u;
-                if ((anyOpening && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->opening[wordIndex]), fullWords))
-                    || (anyFaulted && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->faulted[wordIndex]), fullWords))
-                    || (anyListed && CpuCacheProfile::AnyBitSetAndNot64(reinterpret_cast<const std::uint64_t*>(&region->listed[wordIndex]), reinterpret_cast<const std::uint64_t*>(&region->busy[wordIndex]), fullWords))
-                    || (anyWatched && CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region->watched[wordIndex]), fullWords))) {
-                    return false;
-                }
-            } else {
-                for (std::size_t w = 0; w < fullWords; ++w) {
-                    if (wordBits(*region, at / 64u + w) != 0u) return false;
-                }
-            }
-            at += fullWords * 64u;
-            if (at < stop) {
-                const auto span = stop - at;
-                const auto mask = (std::uint64_t{1} << span) - 1u;
-                if ((wordBits(*region, at / 64u) & mask) != 0u) return false;
-            }
-        }
+        if (region != nullptr && DirtyScan(*region, DirtyScan::Mode::Fresh, includeWatched).any(slot, stop)) return false;
         page += stop - slot;
     }
     return true;

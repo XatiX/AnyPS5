@@ -261,6 +261,22 @@ private:
         std::array<std::atomic<std::uint64_t>, 2> streamCopied{};
     };
 
+    friend struct PageTableScanTest;
+
+    struct DirtyScan {
+        enum class Mode { All, Fresh, Faults };
+
+        DirtyScan(const Region& source, Mode mode, bool includeWatched = true, bool checkFaults = false);
+        [[nodiscard]] bool any(std::size_t slot, std::size_t stop) const;
+
+        const Region& region;
+        bool opening;
+        bool faulted;
+        bool listed;
+        bool watched;
+        bool maskBusy;
+    };
+
     struct Leaf {
         std::array<std::atomic<Region*>, LeafRegions> regions{};
     };

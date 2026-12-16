@@ -800,6 +800,57 @@ void testRegionFaultIsolationAndDirtyRangesNarrowing() {
 
 }
 
+namespace AgcDriver::Unified {
+
+struct PageTableScanTest {
+    static void run() {
+        PageTable table;
+        constexpr std::uint64_t base = 0x270000000ull;
+        constexpr std::size_t slot = 300u;
+        constexpr auto target = base + slot * PageBytes;
+        table.Reserve(base, RegionBytes);
+        static_cast<void>(table.MakeResident(base, RegionBytes));
+        std::vector<ProtectionChange> changes;
+        static_cast<void>(table.ConsumeDirty(changes));
+        const auto* region = table.tracked(target / PageBytes);
+        Expect(region != nullptr, "scan transition has a resident region");
+        if (region == nullptr) return;
+
+        using Scan = PageTable::DirtyScan;
+        const auto detected = [](const Scan& scan) {
+            return scan.any(0, RegionPages) && scan.any(slot, slot + 1u);
+        };
+        Expect(table.BeginWriteFault(target), "start opening to watched transition");
+        const Scan all(*region, Scan::Mode::All);
+        Expect(all.opening && detected(all), "opening visible before transition");
+        table.EndWriteFault(target);
+        const Scan faults(*region, Scan::Mode::Faults);
+        Expect(!faults.opening && faults.faulted && detected(faults), "fault visible before transition");
+        table.MarkWatched(target, PageBytes, 1u);
+        const bool fromOpening = detected(all);
+        const bool fromFault = detected(faults);
+        Expect(!table.HasPendingFaults() && !table.NoFaultsIn(target, PageBytes, 1u), "watched replaces the fault");
+        Expect(!all.any(0, slot) && !all.any(slot + 1u, RegionPages), "scan excludes both adjacent ranges");
+
+        table.ClearWatched(target, PageBytes);
+        Expect(table.BeginWriteFault(target), "start listed to watched transition");
+        table.EndWriteFault(target);
+        static_cast<void>(table.Counts());
+        const Scan fresh(*region, Scan::Mode::Fresh);
+        const Scan ignoreWatched(*region, Scan::Mode::Fresh, false);
+        Expect(!fresh.faulted && fresh.listed && detected(fresh) && detected(ignoreWatched), "listed before transition");
+        table.MarkWatched(target, PageBytes, 2u);
+        const bool fromListed = detected(fresh);
+        Expect(!ignoreWatched.any(0, RegionPages), "explicit watched exclusion survives transition");
+        std::printf("watched transitions opening=%d fault=%d listed=%d\n", fromOpening, fromFault, fromListed);
+        Expect(fromOpening, "opening scan must follow a move to watched");
+        Expect(fromFault, "fault scan must follow a move to watched");
+        Expect(fromListed, "listed scan must follow a move to watched");
+    }
+};
+
+}
+
 int main() {
     testTrackerTakesEveryChange();
     testRefusedArmKeepsStackPagesDirty();
@@ -813,6 +864,7 @@ int main() {
     testNoFreshDirtyInAndFaultDrainToListed();
     testConsumeDirtyInOverlappingUnsortedSpans();
     testAnyBitSetAndNot64();
+    PageTableScanTest::run();
     testPageTableFastScansAndConsumeCallbacks();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef _WIN32
