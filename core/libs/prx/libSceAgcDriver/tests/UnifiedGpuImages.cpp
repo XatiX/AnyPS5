@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
@@ -270,6 +271,30 @@ void testStorageGate(std::span<const std::uint32_t> code, bool wide) {
         }
     }
     Expect(active == 1u, "one active storage slot per direct atomic");
+}
+
+VkFormatFeatureFlags wideFeatures = 0;
+
+VKAPI_ATTR void VKAPI_CALL WideProperties(VkPhysicalDevice, VkFormat format, VkFormatProperties* out) {
+    *out = {};
+    if (format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R32G32_UINT) out->optimalTilingFeatures = wideFeatures;
+}
+
+void testAtomic64Formats() {
+    AgcDriver::Graphics::Context context{};
+    context.formatProperties = WideProperties;
+    context.imageInt64Atomics = true;
+    wideFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    Expect(Images::Atomic64StorageFormat(context) == VK_FORMAT_UNDEFINED, "native shader requires format atomic support");
+    wideFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+    Expect(Images::Atomic64StorageFormat(context) == VK_FORMAT_R64_UINT, "native atomic uses one 64-bit component");
+    context.imageInt64Atomics = false;
+    Expect(Images::Atomic64StorageFormat(context) == VK_FORMAT_UNDEFINED, "locked shader requires a lock table");
+    context.atomicLockTable = 4096u;
+    wideFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    Expect(Images::Atomic64StorageFormat(context) == VK_FORMAT_R32G32_UINT, "locked atomic uses two 32-bit components");
+    wideFeatures = 0;
+    Expect(Images::Atomic64StorageFormat(context) == VK_FORMAT_UNDEFINED, "locked shader requires storage support");
 }
 
 void testDirectStorage() {
@@ -1263,6 +1288,10 @@ void testLiveSpansNoBacking(const Fixture& fixture) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "atomic-formats") {
+            testAtomic64Formats();
+            return failures == 0 ? 0 : 1;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "direct-storage") {
             testDirectStorage();
             return failures == 0 ? 0 : 1;

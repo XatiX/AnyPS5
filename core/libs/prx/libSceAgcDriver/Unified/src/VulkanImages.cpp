@@ -586,7 +586,24 @@ void VulkanSurface::SetMetadataFramebuffer(VkRenderPass renderPass, VkFormat vie
     metadataFramebuffers[{renderPass, viewFormat, layer}] = std::move(framebuffer);
 }
 
-VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer, std::uint32_t guestFormat) {
+bool Atomic64Resource(const Graphics::GuestTextureResource& resource) {
+    const auto format = Graphics::ResolveTextureFormat(resource.format);
+    const bool pair = format == VK_FORMAT_R32G32_UINT || format == VK_FORMAT_R32G32_SINT || format == VK_FORMAT_R32G32_SFLOAT;
+    return pair && resource.dimension == Graphics::TextureDimension::k2D && resource.samples == 1u &&
+        resource.mipCount == 1u && resource.baseLevel == 0u && resource.lastLevel == 0u && resource.baseArray == 0u &&
+        resource.depthOrLastArray == 0u && resource.dccAddress == 0u && resource.fmaskCmaskAddress == 0u;
+}
+
+VkFormat Atomic64StorageFormat(const Graphics::Context& context) {
+    if (context.formatProperties == nullptr || (!context.imageInt64Atomics && context.atomicLockTable == 0u)) return VK_FORMAT_UNDEFINED;
+    const auto format = context.imageInt64Atomics ? VK_FORMAT_R64_UINT : VK_FORMAT_R32G32_UINT;
+    VkFormatProperties properties{};
+    context.formatProperties(context.physical, format, &properties);
+    const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | (context.imageInt64Atomics ? VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT : 0u);
+    return (properties.optimalTilingFeatures & required) == required ? format : VK_FORMAT_UNDEFINED;
+}
+
+VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer, std::uint32_t guestFormat, bool atomic64) {
     if (compressed && !blockStorage) {
         reason = "storage view of a compressed surface";
         return VK_NULL_HANDLE;
@@ -622,7 +639,14 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
         reason = "storage view past the layers";
         return VK_NULL_HANDLE;
     }
-    const auto key = std::make_tuple(level, static_cast<std::uint32_t>(shape), uintView, atomic, layer, effectiveFormat);
+    const auto wideFormat = atomic64 ? Atomic64StorageFormat(context) : VK_FORMAT_UNDEFINED;
+    if (atomic64 && (atomic || uintView || !storageUsage || shape != StorageShape::Flat || level != 0u || layer != 0u ||
+        !Atomic64Resource(resource) || effectiveFormat != resource.format || storageFormat != format ||
+        wideFormat == VK_FORMAT_UNDEFINED || !AllowsFormat(wideFormat))) {
+        reason = "incompatible 64-bit atomic storage view";
+        return VK_NULL_HANDLE;
+    }
+    const auto key = std::make_tuple(level, static_cast<std::uint32_t>(shape), uintView, atomic, layer, effectiveFormat, atomic64);
     std::lock_guard lock(mutex);
     if (const auto found = shapedStorageViews.find(key); found != shapedStorageViews.end()) return found->second;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
@@ -633,7 +657,7 @@ VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape s
     info.viewType = shape == StorageShape::Volume ? VK_IMAGE_VIEW_TYPE_3D : shape == StorageShape::Array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : shape == StorageShape::Line ? VK_IMAGE_VIEW_TYPE_1D : shape == StorageShape::LineArray ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     const auto packed = packedStorageView(storageFormat);
     const auto uintFormat = uintView ? uintStorageView(storageFormat) : VK_FORMAT_UNDEFINED;
-    info.format = blockStorage ? blockStorageView(format) : atomic ? VK_FORMAT_R32_UINT : packed != VK_FORMAT_UNDEFINED ? packed : uintFormat != VK_FORMAT_UNDEFINED ? uintFormat : storageFormat;
+    info.format = atomic64 ? wideFormat : blockStorage ? blockStorageView(format) : atomic ? VK_FORMAT_R32_UINT : packed != VK_FORMAT_UNDEFINED ? packed : uintFormat != VK_FORMAT_UNDEFINED ? uintFormat : storageFormat;
     info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1u, layer, arrayed ? imageLayers - layer : 1u};
     VkImageView created = VK_NULL_HANDLE;
     if (context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &info, nullptr, &created) != VK_SUCCESS) {
