@@ -4,6 +4,7 @@
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -65,11 +66,15 @@ public:
         std::lock_guard lock(mutex);
         noted.insert({address, address + bytes});
         cover(address, address + bytes, 1);
-        for (auto it = owned.lower_bound(pageDown(address)); it != owned.end() && it->first < address + bytes; it = owned.erase(it)) {
+        for (auto it = owned.lower_bound(pageDown(address)); it != owned.end() && it->first < address + bytes;) {
             const auto* changing = changingAt(it->first);
-            ::mprotect(reinterpret_cast<void*>(it->first), PageBytes, changing != nullptr ? changing->protection : it->second.guest);
+            if (::mprotect(reinterpret_cast<void*>(it->first), PageBytes, changing != nullptr ? changing->protection : it->second.guest) != 0) {
+                ++it;
+                continue;
+            }
             if (!lifted.empty() && lifted.back().second == it->first) lifted.back().second += PageBytes;
             else lifted.emplace_back(it->first, it->first + PageBytes);
+            it = owned.erase(it);
         }
         return lifted;
     }
@@ -134,9 +139,37 @@ public:
         const int error = change();
         if (error != 0) return error;
         std::lock_guard lock(mutex);
+        int restoreError = 0;
         for (auto it = owned.lower_bound(pageDown(address)); it != owned.end() && it->first < address + bytes; ++it) {
             it->second.guest = protection;
-            ::mprotect(reinterpret_cast<void*>(it->first), PageBytes, capped(protection, it->second.cap));
+            if (::mprotect(reinterpret_cast<void*>(it->first), PageBytes, capped(protection, it->second.cap)) != 0 && restoreError == 0) restoreError = errno;
+        }
+        return restoreError;
+    }
+
+    // Remapping the same physical bytes must preserve active tracking even
+    // while MAP_FIXED replaces the host mapping. Map each run with its cap.
+    int RemapDirect(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset) {
+        std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        auto next = owned.lower_bound(address);
+        for (auto at = address; at < end;) {
+            const auto first = next;
+            int target = protection;
+            auto stop = end;
+            if (next != owned.end() && next->first < end) {
+                stop = next->first;
+                if (stop == at) {
+                    target = capped(protection, next->second.cap);
+                    while (next != owned.end() && next->first == stop && stop < end && capped(protection, next->second.cap) == target) {
+                        stop += PageBytes;
+                        ++next;
+                    }
+                }
+            }
+            if (::mmap(reinterpret_cast<void*>(at), stop - at, target, MAP_SHARED | MAP_FIXED, file, static_cast<off_t>(offset + (at - address))) == MAP_FAILED) return errno;
+            for (auto it = first; it != next; ++it) it->second.guest = protection;
+            at = stop;
         }
         return 0;
     }
@@ -150,15 +183,7 @@ public:
         std::lock_guard lock(mutex);
         pins.push_back({address, address + bytes, false});
         active.store(pins.size(), std::memory_order_release);
-        for (auto it = owned.lower_bound(pageDown(address)); it != owned.end() && it->first < address + bytes;) {
-            if (it->second.cap == CapNoAccess) {
-                ++it;
-                continue;
-            }
-            const auto* changing = changingAt(it->first);
-            ::mprotect(reinterpret_cast<void*>(it->first), PageBytes, changing != nullptr ? changing->protection : it->second.guest);
-            it = owned.erase(it);
-        }
+        // The preparation hook opens the page after it records the write.
     }
 
     bool Unpin(std::uintptr_t address, std::size_t bytes) {

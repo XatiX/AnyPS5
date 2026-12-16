@@ -1753,6 +1753,10 @@ void gpuFault(int signal, siginfo_t* info, void* context) {
 }
 
 #ifdef __linux__
+int GuestArenaRemapDirect_nid_no_patch(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset) {
+    return protectionOwner().RemapDirect(address, bytes, protection, file, offset);
+}
+
 void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
     protectionOwner().Forget(address, bytes);
 }

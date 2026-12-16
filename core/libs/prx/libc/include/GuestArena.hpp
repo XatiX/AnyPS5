@@ -123,6 +123,7 @@ bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size
 void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write));
 #ifdef __linux__
+int GuestArenaRemapDirect_nid_no_patch(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset);
 void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);
 std::uint64_t GuestArenaArmSerial_nid_no_patch();

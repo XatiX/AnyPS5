@@ -1219,7 +1219,17 @@ void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int
     for (auto cursor = phys; cursor < last; ++it) {
         const auto runEnd = std::min(last, it->second.end);
         const auto bytes = static_cast<std::size_t>(runEnd - cursor);
-        it->second.backing->Map(address + (cursor - phys), bytes, cursor - it->second.base, nativeProt);
+#ifdef __linux__
+        if (!records) {
+            const auto& backing = *it->second.backing;
+            const auto offset = backing.FileOffset() + (cursor - it->second.base);
+            if (const int error = GuestArena::GuestArenaRemapDirect_nid_no_patch(address + (cursor - phys), bytes, nativeProt, backing.File(), offset); error != 0)
+                throw std::system_error(error, std::generic_category(), "remap direct memory backing");
+        } else
+#endif
+        {
+            it->second.backing->Map(address + (cursor - phys), bytes, cursor - it->second.base, nativeProt);
+        }
         if (records) InsertMapping(address + (cursor - phys), DirectMapping{address + (cursor - phys) + bytes, cursor, nativeProt, it->second.backing});
         cursor = runEnd;
     }
