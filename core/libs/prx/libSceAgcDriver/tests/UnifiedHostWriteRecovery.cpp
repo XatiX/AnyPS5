@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <sys/mman.h>
@@ -87,7 +88,16 @@ void interruptedWrites(MemoryCore& core) {
         const auto mapping = HostMapping::Find(second, "retry before consume");
         Expect(!retry.Open() || (mapping && mapping->writable), "a retry must not report a protected page as writable");
     }
-    Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{second, PageBytes}} && tracked(second), "refused write must rearm without a leaked pin");
+    const auto before = core.Pages().Counts().keptBusy;
+    const bool reported = core.ConsumeDirty() == std::vector<DirtyRange>{{second, PageBytes}};
+    const auto kept = core.Pages().Counts().keptBusy - before;
+    const bool busy = core.Pages().HasBusyIn(second, PageBytes);
+    const auto access = HostMapping::Find(second, "refused write");
+    const bool armed = tracked(second);
+    std::printf("refused write reported=%d busy=%d kept=%llu read_only=%d tracked=%d\n", reported, busy,
+                static_cast<unsigned long long>(kept), access && access->readable && !access->writable, armed);
+    Expect(!busy && kept == 0, "failed openings must not promote a page to busy");
+    Expect(reported && armed, "refused write must rearm without a leaked pin");
     {
         GuestArena::HostWrite retry(reinterpret_cast<void*>(second), 1);
         const auto mapping = HostMapping::Find(second, "retry after consume");
@@ -99,6 +109,29 @@ void interruptedWrites(MemoryCore& core) {
            *reinterpret_cast<volatile std::uint8_t*>(second) == 0x5a, "recovered write must survive consumption");
     core.Unregister(first, 2 * PageBytes);
     ::munmap(memory, 2 * PageBytes);
+}
+
+void refusedInFrame(MemoryCore& core) {
+    void* memory = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Expect(memory != MAP_FAILED, "map frame test page");
+    if (memory == MAP_FAILED) return;
+    const auto page = reinterpret_cast<std::uintptr_t>(memory);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{page, PageBytes}}};
+    core.Register(page, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.AdvanceFrame();
+    for (unsigned i = 0; i < PageTable::BusyAfterWrites; ++i) {
+        core.Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool*) { return false; });
+        const bool opened = core.TryPrepareHostWrite(page, 1);
+        core.Protection().Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
+        Expect(!opened, "same-frame tracker refusal must reach the caller");
+        const auto dirty = core.ConsumeDirtyIn(span);
+        const bool rearmed = tracked(page) && !core.Pages().HasBusyIn(page, PageBytes);
+        Expect(dirty == std::vector<DirtyRange>{{page, PageBytes}} && rearmed, "ranged consume must rearm same-frame refusals");
+        if (!rearmed) break;
+    }
+    core.Unregister(page, PageBytes);
+    ::munmap(memory, PageBytes);
 }
 
 void sameOffset(MemoryCore& core) {
@@ -147,6 +180,7 @@ int main() {
     if (!core.Install()) return 1;
     sameOffset(core);
     interruptedWrites(core);
+    refusedInFrame(core);
     core.Uninstall();
     if (failures != 0) return 1;
     std::puts("host write recovery and direct remap passed");

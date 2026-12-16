@@ -478,6 +478,17 @@ void testLockHolderWaitsForAnOpeningPage() {
     Expect(table.Counts().writeFaults == 1 && table.Counts().gpuOwnedPages == 1, "both changes are counted");
 }
 
+void testCompetingWriteFault() {
+    PageTable table;
+    armed(table, 1);
+    Expect(table.BeginWriteFault(Base), "first writer acquires the page");
+    Expect(!table.BeginWriteFault(Base + 1), "a competing writer must not acquire the same page");
+    table.EndWriteFault(Base);
+    Expect(!table.HasOpeningFaults(), "the first writer must finish after a competing fault");
+    std::vector<ProtectionChange> changes;
+    Expect(table.ConsumeDirty(changes) == std::vector<DirtyRange>{{Base, PageBytes}}, "competing faults must report one dirty page");
+}
+
 void testWritersAgainstAConsumer() {
     constexpr std::uint64_t Pages = 512;
     constexpr int Writers = 4;
@@ -697,6 +708,7 @@ int main() {
     testLockFreeWriteFaultIsReportedAtTheNextConsume();
     testGpuTakeSeesAnUndrainedFaultAsDirty();
     testLockHolderWaitsForAnOpeningPage();
+    testCompetingWriteFault();
     testWritersAgainstAConsumer();
     testDeviceWrittenPagesReportOnlyCpuWrites();
     testCollectReportsWritesOnce();
