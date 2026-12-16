@@ -18,6 +18,7 @@ inline constexpr std::uint32_t Storage = 8u;
 inline constexpr std::uint32_t Written = 16u;
 inline constexpr std::uint32_t Atomic = 32u;
 inline constexpr std::uint32_t Atomic64 = 64u;
+inline constexpr std::uint32_t TableColor = 128u;
 inline constexpr std::uint32_t UintView = 256u;
 inline constexpr std::uint32_t Compare = 512u;
 inline constexpr std::uint32_t Unnormalized = 1024u;

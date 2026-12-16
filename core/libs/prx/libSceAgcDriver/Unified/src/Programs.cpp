@@ -33,6 +33,7 @@
 #endif
 #include <cstdio>
 #include <set>
+#include <stdexcept>
 #include <spirv/unified1/spirv.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -249,6 +250,32 @@ void noteTemplateMiss(std::uint64_t codeAddress, const ShaderRecompiler::Resourc
         std::string line = "[recode-template-misses] (cumulative) builds compared with the program's previous build " + std::to_string(misses.compared) + ", none of these parts changed " + std::to_string(misses.nothingChanged) + "; changed:";
         for (std::size_t index = 0; index < parts.size(); ++index) line += std::string(" ") + MissPartNames[index] + " " + std::to_string(misses.changed[index]) + ";";
         std::fprintf(stderr, "%s\n", line.c_str());
+    }
+}
+
+void captureBorderColors(const QueueState& queue, ProgramSet& out) {
+    out.borderColors.clear();
+    for (const auto& stage : out.stages) {
+        if (!stage.result->directHeap || stage.capture->snapshot.samplers.empty()) continue;
+        const auto& samplers = stage.capture->snapshot.samplers;
+        for (const auto& binding : stage.variant->info.bindings.descriptors) {
+            if (binding.kind != ShaderRecompiler::DescriptorBindingKind::Samplers) continue;
+            for (const auto resource : binding.resources) {
+                if (resource >= samplers.size()) continue;
+                const auto index = Graphics::BorderColorTableIndex(std::span(samplers[resource].dwords).first(4));
+                if (!index || std::ranges::any_of(out.borderColors, [&](const auto& entry) { return entry.first == *index; })) continue;
+                const auto base = stage.stage == Stage::Compute
+                    ? Graphics::BorderColorTableBase(queue.userConfig, Graphics::ComputeBorderColorBase)
+                    : Graphics::BorderColorTableBase(queue.context, Graphics::GraphicsBorderColorBase);
+                if (!base) throw std::runtime_error("sampler reads border color table entry " + std::to_string(*index) + ", but the table base register was never written");
+                const auto address = Graphics::BorderColorTableEntry(*base, *index);
+                Graphics::BorderColor color{};
+                const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
+                GuestMemory::Read(address, std::as_writable_bytes(std::span(color)), 4);
+                out.decodeReads.emplace_back(address, sizeof(color));
+                out.borderColors.emplace_back(*index, color);
+            }
+        }
     }
 }
 
@@ -2012,6 +2039,7 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
         out.stages.push_back(std::move(built));
         pushCursor += static_cast<std::uint32_t>(out.stages.back().result->pushConstants.size());
     }
+    captureBorderColors(inputs.queue, out);
     appendMaterializedReads(out.memory, initialMemory, out.decodeReads);
     if (static std::atomic<std::uint32_t> lines{0}; state.stages.mesh && Downgrades::Active() && lines.fetch_add(1, std::memory_order_relaxed) < 4u) std::fprintf(stderr, "[recode-mesh] program set built: mesh %016llx\n", static_cast<unsigned long long>(Downgrades::ProgramHash(out.stages.front().codeAddress)));
     return true;
@@ -2083,6 +2111,7 @@ bool BuildComputeProgram(const ProgramInputs& inputs, const DispatchFacts& facts
     built.pushOffset = 0u;
     FormGpuKeys(built, request.context.userData);
     out.stages.push_back(std::move(built));
+    captureBorderColors(inputs.queue, out);
     appendMaterializedReads(out.memory, initialMemory, out.decodeReads);
     return true;
 } catch (const std::exception& error) {
