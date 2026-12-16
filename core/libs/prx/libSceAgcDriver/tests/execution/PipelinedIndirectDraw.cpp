@@ -24,6 +24,25 @@
 #include <utility>
 #include <vector>
 
+#ifdef AGC_TRIANGLE_VISIBILITY
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cstring>
+#include <string_view>
+#endif
+
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -69,9 +88,9 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-void AppendState(std::vector<std::uint32_t>& commands) {
+void AppendState(std::vector<std::uint32_t>& commands, const std::uint32_t* fragment = PixelCode.data()) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
-    const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
+    const auto pixel = reinterpret_cast<std::uintptr_t>(fragment);
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
@@ -137,6 +156,211 @@ void SameAsDirect(const std::array<std::byte, 1024>& memory, const std::string& 
 void Flush(const std::array<std::byte, 1024>& memory) {
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(memory.data()), memory.size());
 }
+
+#ifdef AGC_TRIANGLE_VISIBILITY
+namespace Unified = AgcDriver::Unified;
+namespace Graphics = AgcDriver::Graphics;
+
+constexpr std::size_t PlaneBytes = 65536;
+constexpr std::uint32_t Width = 64;
+constexpr std::uint32_t Height = 4;
+constexpr std::uint32_t Seed = 0xff404040u;
+constexpr std::uint32_t Red = 0x000000ffu;
+using Pixels = std::array<std::uint32_t, Width * Height>;
+
+constexpr std::uint32_t Sentinel = 0x13579bdfu;
+
+std::uint32_t* Target(std::string_view mode) {
+    alignas(PlaneBytes) static std::array<std::uint32_t, PlaneBytes / sizeof(std::uint32_t)> storage{};
+    auto* plane = storage.data();
+    if (mode == "--arena") {
+        plane = static_cast<std::uint32_t*>(GuestArena::GuestArenaAllocate_nid_postfix(PlaneBytes, PlaneBytes));
+        Require(plane != nullptr, "missing guest plane");
+        GuestArena::GuestArenaCommit_nid_postfix(plane, PlaneBytes, 0x04, PlaneBytes);
+    } else if (mode == "--direct") {
+        std::int64_t physical = -1;
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, PlaneBytes, PlaneBytes, 0, &physical) == 0, "direct allocation failed");
+        void* mapping = nullptr;
+        Require(sceKernelMapDirectMemory(&mapping, PlaneBytes, 0x33, 0, physical, PlaneBytes) == 0 && mapping != nullptr, "direct mapping failed");
+        plane = static_cast<std::uint32_t*>(mapping);
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    Require(address % PlaneBytes == 0, "misaligned target");
+    std::fill_n(plane, storage.size(), Sentinel);
+    if (mode == "--arena") GuestAllocations::Mutation().Add(plane, PlaneBytes, true, true, true);
+    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false);
+    const bool arena = GuestArena::GuestArenaContains_nid_postfix(plane, PlaneBytes);
+    const bool view = AgcDriver::GuestMemory::OwnStoreTarget(address, sizeof(Pixels)) != plane;
+    std::cerr << "target " << mode << " arena=" << arena << " registered=" << bool(range) << " alias=" << view << '\n';
+    Require(bool(range) == (mode != "--static"), "unexpected target registration");
+    if (range) Require(range->address == address && range->bytes >= PlaneBytes && range->readable && range->writable, "incomplete target allocation");
+    Require(mode != "--arena" || arena, "missing arena allocation");
+    Require(view == (mode == "--direct"), "unexpected target alias");
+    Require(std::all_of(plane, plane + storage.size(), [](auto value) { return value == Sentinel; }), "CPU target seed failed");
+    return plane;
+}
+
+void ReadTarget(const Graphics::Context& context, const std::uint32_t* plane, Pixels& pixels) {
+    const auto access = Unified::Resolve::TrySurfaces();
+    auto* table = access.table;
+    Require(table && access.device && access.device->graphicsContextRef().device == context.device, "missing matching owned surface table");
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const auto records = table->Overlapping(address, sizeof(pixels));
+    Require(records.size() == 1, "expected one live colour record per plane");
+    const auto& record = *records.front();
+    Require(record.key.address == address && record.key.bytes >= sizeof(pixels) && record.key.bytes <= PlaneBytes &&
+            record.key.width == Width && record.key.height == Height && record.key.mips == 1, "unexpected colour record geometry");
+    Require(record.gpuNewer && !record.retired && record.state == Unified::Images::State::Ready && !table->ChangedSinceWrite(record), "no current GPU-written colour record");
+    std::cerr << "GPU surface bytes=" << record.key.bytes << " pitch=" << record.key.pitch << " tile=" << record.key.tileMode
+              << " newer=" << record.gpuNewer << " staleMirror=" << record.mirrorStale << '\n';
+    auto* image = dynamic_cast<Unified::Images::VulkanSurface*>(record.device.get());
+    Require(image && image->DeviceContext().device == context.device && image->Format() == VK_FORMAT_R8G8B8A8_UNORM &&
+            image->Resource().samples == 1 && image->Geometry().imageLayers == 1, "unexpected colour image or device");
+    const auto layout = image->CurrentLayout();
+    Require(image->Initialized() && !image->PendingClear() && layout != VK_IMAGE_LAYOUT_UNDEFINED, "colour image not materialized");
+    Graphics::Buffer buffer(context, sizeof(pixels), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Graphics::CommandBatch batch(context);
+    image->EnsureLayout(batch.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {Width, Height, 1}};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), image->Image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.Handle(), 1, &region);
+    image->EnsureLayout(batch.Handle(), layout);
+    const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    batch.SubmitAndWait();
+    buffer.Invalidate();
+    std::memcpy(pixels.data(), buffer.Bytes().data(), sizeof(pixels));
+}
+
+Pixels DrawTriangle(std::uint32_t* plane, const std::uint32_t* pixel, bool seed) {
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    std::vector<std::uint32_t> commands;
+    AppendState(commands, pixel);
+    Append(commands, 0x76, {0x8c, 0u});
+    Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(address >> 8u)});
+    Append(commands, 0x69, {0x390, static_cast<std::uint32_t>(address >> 40u)});
+    if (seed) {
+        Append(commands, 0x69, {0x10f, std::bit_cast<std::uint32_t>(64.0f), std::bit_cast<std::uint32_t>(64.0f),
+                                std::bit_cast<std::uint32_t>(-4.0f), 0u});
+    }
+    Append(commands, 0x2d, {3, 2});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto [accepted, completed] = driver.SerialProgress();
+    Require(accepted == completed, "prior work outstanding");
+    const auto before = Unified::Loop::Counts();
+    const bool stampsBefore = Graphics::Recorder::BatchStampsEnabled();
+    Require(!stampsBefore, "batch timestamps enabled before coverage submission");
+    const auto attempts = AgcDriver::PacketCounters::Sum().draws;
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, "coverage submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const auto [submitted, finished] = driver.SerialProgress();
+    const auto after = Unified::Loop::Counts();
+    const auto worker = AgcDriver::PacketCounters::Sum().draws - attempts;
+    const auto draws = after.draws - before.draws;
+    const auto refused = after.refused - before.refused;
+    const bool stampsAfter = Graphics::Recorder::BatchStampsEnabled();
+    const auto line = Unified::Record::RecordLine();
+    std::cerr << line.substr(0, line.find("; ring ")) << '\n';
+    const auto clears = line.find(", records started cleared over them ");
+    if (clears != std::string::npos) std::cerr << line.substr(clears + 2, line.find(';', clears) - clears - 2) << '\n';
+    std::cerr << (seed ? "seed" : "measure")
+              << " stamps=" << stampsBefore << "/" << stampsAfter << " primitive=4 inputs=3 accepted=" << submitted - accepted << " finished=" << finished - completed
+              << " worker=" << worker << " recorded=" << draws << " refused=" << refused << '\n';
+    Require(!stampsAfter, "batch timestamps enabled during coverage submission");
+    Require(submitted == accepted + 1 && finished == submitted, "coverage submission did not finish");
+    Require(worker == 0 && draws == 1 && refused == 0, "expected one unified draw without refusals");
+    Require(line.starts_with("[recode-record] 1 recorded, 0 dropped, 0 to the existing path,"), "unexpected or reset draw counters");
+    Require(line.find("; 0 indirect (") != std::string::npos, "wrong indirect draw count");
+    Require(seed || line.find(", records started cleared over them 0;") != std::string::npos, "measured draw cleared the verified attachment");
+    std::cerr << "primaryWindow=" << (address >= Unified::MirrorGuestBase() && address + PlaneBytes <= Unified::MirrorWindowEnd()) << '\n';
+    Pixels pixels{};
+    Unified::Record::DrainHostCopies();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        std::lock_guard lock(Unified::Loop::RecordMutex());
+        const auto device = Unified::Resolve::AttachedDevice();
+        Require(device != nullptr, "missing attached device");
+        const auto& context = device->graphicsContextRef();
+        Require(context.recorder && context.recorder == Graphics::Recorder::Active() && context.recorder->Idle(), "expected the idle driver recorder");
+        ReadTarget(context, plane, pixels);
+    }
+    return pixels;
+}
+
+void CheckAttachmentExclusion() {
+    auto access = Unified::Resolve::TrySurfaces();
+    Require(access.table && access.device && access.hold.owns_lock(), "missing live surface attachment");
+    auto* mutex = access.hold.mutex();
+    auto attempt = std::async(std::launch::async, [mutex] {
+        std::unique_lock replacement(*mutex, std::try_to_lock);
+        return replacement.owns_lock();
+    });
+    Require(!attempt.get(), "attachment replacement entered while a reader held the table");
+    access = {};
+    {
+        std::lock_guard replacement(*mutex);
+        auto reader = std::async(std::launch::async, [] {
+            const auto blocked = Unified::Resolve::TrySurfaces();
+            return !blocked.table && !blocked.device && !blocked.hold.owns_lock();
+        });
+        Require(reader.get(), "a reader observed the attachment during replacement");
+    }
+    const auto after = Unified::Resolve::TrySurfaces();
+    Require(after.table && after.device, "surface attachment remained unavailable after release");
+}
+
+void CheckTriangle(std::string_view mode) {
+    Require(std::getenv("APS5_RECODE_NOTE_RECORD_RANGES") == nullptr && !Unified::Record::IdleStores(), "expected default image ownership");
+    Require(Unified::Intake::Takes() && Unified::Record::RecordActive() && Unified::Loop::OwnsLoop(), "expected unified intake, recording and loop");
+    alignas(256) static constexpr std::array<std::uint32_t, 8> greyPixel{
+        0x7e0002ffu, 0x3e800000u, 0x7e0202f2u, 0xf800180fu, 0x01000000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+    };
+    alignas(256) static constexpr std::array<std::uint32_t, 8> redPixel{
+        0x7e000200u, 0x7e020280u, 0xf800180fu, 0x01010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+    };
+    alignas(8) static Header greyHeader{};
+    Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(greyHeader, greyPixel.data(), sizeof(greyPixel), 1);
+    Registered(PixelHeader, redPixel.data(), sizeof(redPixel), 1);
+    auto* plane = Target(mode);
+    const auto initial = DrawTriangle(plane, greyPixel.data(), true);
+    Require(std::count(initial.begin(), initial.end(), Seed) == Width * Height, "GPU grey seed failed");
+    std::cerr << "verified 256 grey seed texels on GPU\n";
+    const auto pixels = DrawTriangle(plane, redPixel.data(), false);
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const bool inside = (2u * x + 1u) * Height < (2u * y + 1u) * Width;
+            const auto i = y * Width + x;
+            Require(pixels[i] == (inside ? Red : Seed), "GPU triangle mismatch at texel " + std::to_string(i) + " got " + std::to_string(pixels[i]));
+        }
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const auto& written = Unified::MemoryCore::Get().Written();
+    std::cerr << "GPU triangle matched 128 red and 128 grey, writtenBefore=" << written.Any(address, sizeof(pixels)) << '\n';
+    AgcDriver::GuestMemory::FlushGpuWrites(address, sizeof(pixels));
+    std::cerr << "flushed 1024 bytes, writtenAfter=" << written.Any(address, sizeof(pixels)) << '\n';
+    Pixels guest{};
+    std::memcpy(guest.data(), plane, sizeof(guest));
+    const auto mismatch = std::mismatch(guest.begin(), guest.end(), pixels.begin());
+    std::cerr << "guest red=" << std::count(guest.begin(), guest.end(), Red) << " grey=" << std::count(guest.begin(), guest.end(), Seed)
+              << " sentinel=" << std::count(guest.begin(), guest.end(), Sentinel) << " firstMismatch=" << (mismatch.first - guest.begin()) << '\n';
+    Require(guest == pixels, "guest target after idle and flush differs from verified GPU triangle");
+    const auto next = DrawTriangle(plane, greyPixel.data(), true);
+    Require(next == initial, "replacement draw did not restore the grey target");
+    constexpr std::size_t offset = 3;
+    constexpr std::size_t count = 311;
+    AgcDriver::GuestMemory::FlushGpuWrites(address + offset, count);
+    std::memcpy(reinterpret_cast<std::byte*>(guest.data()) + offset, reinterpret_cast<const std::byte*>(next.data()) + offset, count);
+    Require(std::memcmp(plane, guest.data(), sizeof(guest)) == 0, "unaligned guest flush changed bytes outside its range or missed live bytes");
+    plane[2] = Sentinel;
+    AgcDriver::GuestMemory::FlushGpuWrites(address, sizeof(guest));
+    guest = next;
+    guest[2] = Sentinel;
+    Require(std::memcmp(plane, guest.data(), sizeof(guest)) == 0, "overlapping flush replayed already published bytes or missed either side");
+    CheckAttachmentExclusion();
+    std::cerr << "partial and overlapping guest flushes matched with a later CPU word preserved\n";
+}
+#endif
 
 struct Blocker {
     struct State {
@@ -246,12 +470,30 @@ void IndirectDrawWaitsForItsQueuedRecordWrite() {
 
 }
 
-int main() {
+int main(int argc, [[maybe_unused]] char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "1");
 #else
     setenv("APS5_PIPELINED_DRAWS", "1", 1);
 #endif
+    if (argc != 1) {
+#ifdef AGC_TRIANGLE_VISIBILITY
+        if (argc != 2) return 2;
+        int status = 0;
+        try {
+            const std::string_view mode = argv[1];
+            Require(mode == "--arena" || mode == "--static" || mode == "--direct", "unknown triangle target mode");
+            CheckTriangle(mode);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            status = 1;
+        }
+        AgcDriverShutdown_nid_postfix();
+        return status;
+#else
+        return 2;
+#endif
+    }
     try {
         {
             const auto device = OpenVulkanTestDevice();

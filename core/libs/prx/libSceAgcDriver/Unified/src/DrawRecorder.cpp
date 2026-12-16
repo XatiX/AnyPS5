@@ -9382,6 +9382,7 @@ private:
             const std::pair<std::uint64_t, std::uint64_t> written{record.key.address, record.key.bytes};
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&written, 1u));
         }
+        record.targetGeneration = 0;
         table.MarkGpuWritten(record);
         record.lastWriter = Downgrades::ProgramHash(recordingProgram);
         watchRecordEvent("written", record, record.lastWriter);
@@ -12476,6 +12477,10 @@ private:
                         record->lastWriter = Downgrades::ProgramHash(recordingProgram);
                     } else {
                         markRecordWritten(*recorder, *surfaceTable, *record);
+                    }
+                    if (record->key.tileMode == static_cast<std::uint32_t>(Graphics::TextureTileMode::kLinear)) {
+                        record->targetGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                        record->published.clear();
                     }
                 }
                 if (diagnosticsOn) {

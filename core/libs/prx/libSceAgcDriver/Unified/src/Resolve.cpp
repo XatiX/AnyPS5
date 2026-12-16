@@ -1098,7 +1098,7 @@ public:
     void Attach(const std::shared_ptr<VulkanDevice>& device) {
         if (device.get() == attachedDevice.load(std::memory_order_acquire)) return;
         drainAllQueues();
-        std::lock_guard lock(mutex);
+        std::scoped_lock lock(mutex, attachmentMutex);
         if (device.get() == attached.get()) return;
         if (attached != nullptr && surfaces != nullptr) {
             publishedSurfaces.store(nullptr, std::memory_order_release);
@@ -1413,6 +1413,12 @@ public:
     PacketTable<ResolvedDraw>& Table() { return handoff; }
     PacketTable<ResolvedDraw>& DispatchTable() { return dispatchHandoff; }
     const Heap::VulkanHeapDevice* Device() const { return published.load(std::memory_order_acquire); }
+    SurfaceAccess TrySurfaces() {
+        std::unique_lock hold(attachmentMutex, std::try_to_lock);
+        if (!hold) return {};
+        return {std::move(hold), SurfaceTableOf(), attached};
+    }
+
     Images::SurfaceTable* SurfaceTableOf() const { return publishedSurfaces.load(std::memory_order_acquire); }
 
     struct DecodedSpanEntry {
@@ -3170,6 +3176,7 @@ private:
     }
 
     std::mutex mutex;
+    Mutex attachmentMutex;
     std::shared_ptr<VulkanDevice> attached;
     std::atomic<const VulkanDevice*> attachedDevice{nullptr};
     std::atomic<std::shared_ptr<VulkanDevice>> attachedShared;
@@ -3485,6 +3492,10 @@ const Heap::VulkanHeapDevice* HeapDevice() {
 
 std::shared_ptr<VulkanDevice> AttachedDevice() {
     return shared().AttachedDevice();
+}
+
+SurfaceAccess TrySurfaces() {
+    return shared().TrySurfaces();
 }
 
 Images::SurfaceTable* Surfaces() {
