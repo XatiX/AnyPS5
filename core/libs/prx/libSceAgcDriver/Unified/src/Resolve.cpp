@@ -2332,7 +2332,7 @@ private:
         for (auto& stage : programs.stages) {
             const Downgrades::ProgramScope programScope(stage.codeAddress);
             const bool allowStorage = storageDispatches() && (&counts == &dispatchTotals || storageDraws());
-            const bool canFastStage = fastStagesEnabled() && stage.targetMerges.empty() && stage.capture != nullptr && stage.variant != nullptr && stage.result != nullptr;
+            const bool canFastStage = programs.borderColors.empty() && fastStagesEnabled() && stage.targetMerges.empty() && stage.capture != nullptr && stage.variant != nullptr && stage.result != nullptr;
             const auto* capturePtr = stage.capture.get();
             const auto* variantPtr = stage.variant.get();
             const auto* resultPtr = stage.result.get();
@@ -2464,6 +2464,21 @@ private:
                     refuse(counts, reason);
                     noteSlots(counts, slotsStarted);
                     return nullptr;
+                }
+            }
+            if (!programs.borderColors.empty()) {
+                for (auto& request : requests) {
+                    if (!(request.flags & Heap::RequestFlag::Sampler)) continue;
+                    const auto index = Graphics::BorderColorTableIndex(std::span(request.words).first(4));
+                    if (!index) continue;
+                    const auto found = std::ranges::find_if(programs.borderColors, [&](const auto& entry) { return entry.first == *index; });
+                    if (found == programs.borderColors.end()) {
+                        refuse(counts, "missing captured border color");
+                        noteSlots(counts, slotsStarted);
+                        return nullptr;
+                    }
+                    request.flags |= Heap::RequestFlag::TableColor;
+                    std::ranges::copy(found->second, request.words.begin() + 4);
                 }
             }
             counts.requestNanoseconds += elapsed(partStarted);
@@ -3123,7 +3138,10 @@ private:
     std::optional<Heap::ResolvedSampler> sampler(const Heap::SlotRequest& request) {
         if (context->samplerCache == nullptr) return std::nullopt;
         try {
-            const auto found = context->samplerCache->Get(*context, std::span<const std::uint32_t>(request.words).first(4), (request.flags & Heap::RequestFlag::Compare) != 0u, (request.flags & Heap::RequestFlag::Unnormalized) != 0u, true, false);
+            Graphics::BorderColor color{};
+            const bool captured = (request.flags & Heap::RequestFlag::TableColor) != 0u;
+            if (captured) std::ranges::copy(std::span(request.words).last(4), color.begin());
+            const auto found = context->samplerCache->Get(*context, std::span<const std::uint32_t>(request.words).first(4), (request.flags & Heap::RequestFlag::Compare) != 0u, (request.flags & Heap::RequestFlag::Unnormalized) != 0u, true, false, std::nullopt, captured ? &color : nullptr);
             if (found == nullptr) return std::nullopt;
             return Heap::ResolvedSampler{reinterpret_cast<std::uint64_t>(found->Handle()), found};
         } catch (const std::exception& error) {

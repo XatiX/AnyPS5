@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_PROGRAMS_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Operation.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Templates.hpp"
@@ -63,6 +64,7 @@ struct ProgramSet {
     std::vector<ShaderRecompiler::MemoryRegion> memory;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> decodeReads;
     std::vector<StageProgram> stages;
+    std::vector<std::pair<std::uint32_t, Graphics::BorderColor>> borderColors;
     std::array<std::uint64_t, PhaseCount> nanoseconds{};
     std::uint32_t templateMismatches = 0;
     const char* templateMismatch = nullptr;
