@@ -36,6 +36,13 @@ using SharedBackingRunsResolver = bool (*)(std::uintptr_t address, std::size_t b
 
 enum class HostWriteCount : std::size_t { Calls, Stack, Plain, Slow, SlowCore, SlowMappings, SlowStackDepth, SampledBegins, BeginNanoseconds, SampledEnds, EndNanoseconds, Count };
 
+#ifdef __linux__
+struct PlaneSpan {
+    std::uintptr_t address;
+    std::size_t bytes;
+};
+#endif
+
 extern "C" {
 
 bool GuestArenaAvailable_nid_postfix();
@@ -123,6 +130,7 @@ bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size
 void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write));
 #ifdef __linux__
+bool GuestArenaTryArmPlanes_nid_no_patch(const PlaneSpan* planes, std::size_t count);
 int GuestArenaRemapDirect_nid_no_patch(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset);
 void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);

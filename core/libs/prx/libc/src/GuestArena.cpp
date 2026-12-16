@@ -1583,7 +1583,9 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     if (bytes != 0 && pointer != nullptr && bytes <= UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(pointer) && fastHostWrites()) return beginFastHostWrite(pointer, bytes);
 #elif defined(__linux__)
-    if (const auto gpu = gpuHostWriteHook.load(std::memory_order_acquire); gpu != nullptr && bytes != 0) {
+    const auto gate = gpuHostWriteGate.load(std::memory_order_acquire);
+    const auto gpu = gpuHostWriteHook.load(std::memory_order_acquire);
+    if ((gate != nullptr || gpu != nullptr) && bytes != 0) {
         const auto address = reinterpret_cast<std::uintptr_t>(pointer);
         if (pointer == nullptr || bytes > UINTPTR_MAX - address) return false;
         auto& owner = protectionOwner();
@@ -1591,7 +1593,16 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
         if (pin == ProtectionOwner::PinResult::ReadOnly) return false;
         try {
             const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
-            if (quick == nullptr || !quick(address, bytes)) gpu(address, bytes);
+            if (quick == nullptr || !quick(address, bytes)) {
+                if (gate != nullptr) {
+                    if (!gate(address, bytes)) {
+                        owner.Unpin(address, bytes);
+                        return false;
+                    }
+                } else {
+                    gpu(address, bytes);
+                }
+            }
             if (pin == ProtectionOwner::PinResult::Capped) {
                 for (auto at = address; at < address + bytes;) {
                     const auto access = HostMapping::FindProtection(at, "host write");
@@ -1798,6 +1809,10 @@ bool GuestArenaStackIn_nid_postfix(std::uintptr_t address, std::size_t bytes, st
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
     if (protection > ProtectionOwner::CapNoAccess) return false;
     return protectionOwner().TrackProtect(address, bytes, protection, held);
+}
+
+bool GuestArenaTryArmPlanes_nid_no_patch(const PlaneSpan* planes, std::size_t count) {
+    return planes != nullptr && count != 0 && protectionOwner().TryArmPlanes({planes, count});
 }
 
 std::uint64_t GuestArenaArmSerial_nid_no_patch() {

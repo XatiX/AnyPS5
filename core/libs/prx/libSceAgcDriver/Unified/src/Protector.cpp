@@ -15,6 +15,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <link.h>
+#include "prx/libc/include/GuestArena.hpp"
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #endif
@@ -606,6 +607,24 @@ bool Protector::ArmPlanes(std::span<const ProtectionChange> prior) {
         }
 #endif
     }
+#if defined(__linux__)
+    if (tracker.load(std::memory_order_acquire) == GuestArena::GuestArenaTrackProtect_nid_no_patch) {
+        try {
+            std::vector<GuestArena::PlaneSpan> planes;
+            planes.reserve(prior.size());
+            for (const auto& change : prior) planes.push_back({change.address, change.size});
+            const bool armed = GuestArena::GuestArenaTryArmPlanes_nid_no_patch(planes.data(), planes.size());
+            ++counts.calls;
+            ++counts.tracked;
+            for (const auto& change : prior) counts.bytes += change.size;
+            if (!armed) ++counts.failures;
+            return armed;
+        } catch (...) {
+            ++counts.failures;
+            return false;
+        }
+    }
+#endif
     for (std::size_t index = 0; index < prior.size(); ++index) {
         const auto& change = prior[index];
         const auto skipped = counts.skippedBytes;
