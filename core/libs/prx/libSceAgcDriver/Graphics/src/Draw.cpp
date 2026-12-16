@@ -3356,8 +3356,14 @@ std::function<void()> indirectRecordCheck(const IndirectRecord* indirect) {
 std::atomic<std::uint32_t> spaceKeepFailures{0};
 std::atomic<int> stopAfterResolve{0};
 
-std::shared_ptr<std::shared_ptr<const void>> reserveSpaceKeep(Recorder& recorder, const ShaderResources& resources) {
-    if (!resources.SpaceReuse()) return nullptr;
+std::shared_ptr<std::shared_ptr<const void>> reserveSpaceKeep(Recorder& recorder, const std::shared_ptr<ShaderResources>& resources) {
+    if (!resources->SpaceReuse()) {
+        if (resources->HoldsLease()) {
+            recorder.ReserveRetention(1);
+            recorder.Retain(resources);
+        }
+        return nullptr;
+    }
     if (spaceKeepFailures.load(std::memory_order_relaxed) != 0) {
         spaceKeepFailures.fetch_sub(1, std::memory_order_relaxed);
         throw std::bad_alloc();
@@ -3856,7 +3862,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
-    if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
+    if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, record.resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
     outcome.passContinued = continued;
@@ -4203,7 +4209,7 @@ struct DrawWork {
 void keepHeldSpace(DrawWork& prepared) {
     const auto& resources = prepared.resolved.resources;
     if (prepared.spaceKeep != nullptr || prepared.recorder == nullptr || resources == nullptr || !resources->SpaceReuse() || !resources->SpaceHeld()) return;
-    prepared.spaceKeep = reserveSpaceKeep(*prepared.recorder, *resources);
+    prepared.spaceKeep = reserveSpaceKeep(*prepared.recorder, resources);
 }
 
 bool ShapeMemoEnabled() {
@@ -5554,7 +5560,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
     const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
-    if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
+    if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, resources);
     std::optional<CommandState> batchRecording;
     if (!recorded) batchRecording.emplace().Begin(commands, false);
     auto& recording = recorded ? recorder->GraphicsState() : *batchRecording;

@@ -9,6 +9,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceAgcDriver/tests/execution/VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/tests/GuestMemoryLifetimeSupport.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#endif
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +22,16 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+
+#if ANYPS5_UNIFIED
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+#endif
 
 namespace {
 
@@ -63,6 +77,51 @@ void Fill(AgcDriver::VulkanDevice& device, void* pointer, std::size_t bytes = Fi
     Require(device.FillBuffer(Address(pointer), bytes, Pattern), "Vulkan device did not import the guest allocation");
     Require(Imported(device, pointer, bytes), "GPU fill did not create a host import");
 }
+
+#if ANYPS5_UNIFIED
+void CheckImportLease(AgcDriver::VulkanDevice& device) {
+    void* mapping = nullptr;
+    Require(sceKernelMapFlexibleMemory(&mapping, BlockBytes, 0x33, 0) == 0, "guest flexible mapping failed");
+    std::memset(mapping, 0, BlockBytes);
+    auto* overlap = static_cast<std::byte*>(mapping) + FillBytes;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        auto& service = AgcDriver::Unified::ResidencyService::Get();
+        Require(recorder != nullptr && recorder == context.recorder && service.Attach(context), "import lease needs an active recorder and residency service");
+        auto memory = std::make_shared<AgcDriver::Graphics::GuestBufferMemory>(context);
+        memory->AcquireRegistered();
+        std::uint64_t serial = 0;
+        auto ranges = memory->SpaceRanges(serial);
+        Require(ranges && serial != 0 && std::any_of(ranges->begin(), ranges->end(), [&](const auto& range) {
+            return range.begin <= Address(overlap) && Address(overlap) + FillBytes <= range.end;
+        }), "address space does not cover the guest fill");
+        const auto owners = ranges.use_count();
+        service.MapImports(serial, ranges);
+        service.MapImports(serial, ranges);
+        const auto extra = ranges.use_count() - owners;
+        Require(service.Translate(Address(overlap), FillBytes).has_value(), "import did not make the guest range resident");
+        std::weak_ptr<const void> space = ranges;
+        std::weak_ptr<AgcDriver::Graphics::GuestBufferMemory> batchOwner = memory;
+        ranges.reset();
+        Fill(device, overlap);
+        Require(recorder->Recording(), "fill did not open a batch");
+        recorder->Keep(std::move(memory));
+        auto completed = std::make_shared<bool>(false);
+        recorder->OnComplete([completed, space, batchOwner] { *completed = !space.expired() && !batchOwner.expired(); });
+        recorder->Submit();
+        Require(recorder->InFlightBatches() != 0 && !batchOwner.expired() && !space.expired() && !*completed, "submitted fill lost its lease");
+        std::fprintf(stderr, "import lease: extra owners %ld, waiting for overlapping bytes\n", extra);
+        GuestAllocations::Mutation().RequireUnpinned(overlap, FillBytes);
+        Require(*completed && recorder->Idle(), "overlap released before fill completion");
+        Require(extra == 0 && space.expired(), "import kept the address space after completion");
+        CheckPattern(overlap);
+    }
+    Require(sceKernelMunmap(Address(mapping), BlockBytes) == 0, "guest flexible unmap failed");
+    Require(!Imported(device, mapping), "host import survived flexible unmap");
+}
+#endif
 
 void CheckMappings(AgcDriver::VulkanDevice& device) {
     auto* mapping = Map();
@@ -238,7 +297,7 @@ void CheckDirectRelease(AgcDriver::VulkanDevice& device) {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc <= 2, "expected mappings, heap, locked, copy or direct test mode");
+        Require(argc <= 2, "expected at most one guest memory lifetime test mode");
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!GuestMemoryLifetimeHasHostImports(device->Device())) return VulkanTestSkipped;
@@ -248,6 +307,9 @@ int main(int argc, char** argv) {
         else if (mode == "locked") CheckLockedMutation(*device);
         else if (mode == "copy") CheckCopy(*device);
         else if (mode == "direct") CheckDirectRelease(*device);
+#if ANYPS5_UNIFIED
+        else if (mode == "import_lease") CheckImportLease(*device);
+#endif
         else throw std::runtime_error("unknown guest memory lifetime test mode");
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());

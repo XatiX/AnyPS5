@@ -7,7 +7,6 @@
 #include "BdaAbi.hpp"
 #include <array>
 #include <atomic>
-#include <deque>
 #include <functional>
 #include <map>
 #include <span>
@@ -134,7 +133,6 @@ private:
     std::uint64_t idleReleases = 0;
     std::uint64_t idleReleasedBytes = 0;
     std::uint64_t imageReleasedBytes = 0;
-    std::deque<std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>> importSpaces;
     std::uint64_t importSerial = 0;
     std::array<std::pair<std::uint64_t, std::uint64_t>, 8> importStamps{};
     std::size_t importStampNext = 0;

@@ -1184,8 +1184,14 @@ private:
     // it is the target), the timeline wait with the mutex released, then the completions up to it.
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
+    struct ReadyBatch {
+        std::unique_ptr<Batch> batch;
+        VkResult result;
+        const char* failedWait;
+    };
     // `source` is the CountSync source the wait is attributed to.
-    void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
+    ReadyBatch takeFinished(bool wait, int source);
+    void finish(ReadyBatch ready, bool releaseNow, bool publishActions = true);
     void DrainValidationFailure();
     void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;

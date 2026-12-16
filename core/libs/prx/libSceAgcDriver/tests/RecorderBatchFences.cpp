@@ -540,7 +540,7 @@ void SubmitFailure(Mode mode) {
         mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
         bool failed = false;
         try {
-            Batch(*recorder, 1);
+            Batch(*recorder, 1, true);
         } catch (const std::exception& error) {
             failed = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
         }
@@ -549,6 +549,8 @@ void SubmitFailure(Mode mode) {
         mock.submitResult = VK_SUCCESS;
         Batch(*recorder, 2);
         if (mode != Mode::NoTimeline) Expect(mode, mock.queue.size() == 2 && mock.queue.back().signal == 2, "the submission after a failed one did not take the next serial");
+        Expect(mode, mock.queue.back().held, "a failed submission consumed the next semaphore wait");
+        ReleaseHeld();
         CompleteAll();
         Expect(mode, Settled(*recorder, 0) && Settled(*recorder, 2) && recorder->Reap() && recorder->Idle(), "the batches around a failed submission did not complete");
         if (mode == Mode::Fenceless) Expect(mode, mock.fenceCreates == 0, "a failed submission made a fence");
@@ -579,6 +581,34 @@ void FailedWait(Mode mode, VkResult result) {
         recorder->Sync();
         Expect(mode, recorder->Idle(), "a sync after a failed wait left batches in flight");
     }
+    ExpectNoLeaks(mode);
+}
+
+void UnconfirmedWait(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::weak_ptr<int> kept;
+    {
+        const auto recorder = Make(mode);
+        auto owner = std::make_shared<int>(0);
+        kept = owner;
+        recorder->Keep(std::move(owner));
+        Batch(*recorder, 0);
+        mock.waitResult = mock.idleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        bool failed = false;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            failed = std::string_view(error.what()).find("vkDeviceWaitIdle after recorder fence failure") != std::string_view::npos;
+        }
+        mock.waitResult = mock.idleResult = VK_SUCCESS;
+        Expect(mode, failed && mock.idleWaits == 1, "the failed fallback wait was not reported");
+        Expect(mode, !kept.expired() && recorder->InFlightBatches() == 1 && recorder->CompletedThrough() == 0, "an unconfirmed batch lost its owner or counted as complete");
+        recorder->Sync();
+        recorder->FlushDeferredReleases();
+        Expect(mode, recorder->Idle() && recorder->CompletedThrough() == 1 && mock.queue.front().done, "retry did not finish the original batch");
+    }
+    Expect(mode, kept.expired(), "the completed batch retained its owner");
     ExpectNoLeaks(mode);
 }
 
@@ -864,6 +894,7 @@ int main() {
             SubmitFailure(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
+            UnconfirmedWait(mode);
             FailedPoll(mode);
         }
         TimelineCreationFails();

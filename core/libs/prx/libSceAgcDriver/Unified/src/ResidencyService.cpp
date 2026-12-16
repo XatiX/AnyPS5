@@ -35,7 +35,6 @@ bool lockFreeMapped() {
 
 namespace Abi = ShaderRecompiler::BdaAbi;
 
-constexpr std::size_t ImportSpacesKept = 8;
 constexpr unsigned UseGranuleShift = 21;
 constexpr std::size_t StagingMinBytes = std::size_t{1} << 20u;
 constexpr std::size_t StagingChunkBytes = std::size_t{8} << 20u;
@@ -152,7 +151,6 @@ void ResidencyService::Detach() {
     served.clear();
     imageServed.clear();
     ++servedVersion;
-    importSpaces.clear();
     cmdCopyBufferFn = nullptr;
     activeStaging.reset();
     activeStagingOffset = 0;
@@ -369,8 +367,6 @@ void ResidencyService::MapImports(std::uint64_t serial, std::shared_ptr<const st
     if (serial == importSerial) return;
     serveSpaces(commits);
     importSerial = serial;
-    importSpaces.push_back(std::move(ranges));
-    while (importSpaces.size() > ImportSpacesKept) importSpaces.pop_front();
     ++importMaps;
 }
 

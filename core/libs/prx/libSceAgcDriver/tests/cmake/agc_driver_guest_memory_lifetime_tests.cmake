@@ -1,6 +1,16 @@
 target_link_libraries(agc_driver_guest_memory_lifetime_tests PRIVATE libkernel)
 
 if(BUILD_TESTING)
+    if(ANYPS5_GPU_BACKEND STREQUAL "unified")
+        add_test(NAME agc_driver_guest_memory_lifetime_import_lease COMMAND agc_driver_guest_memory_lifetime_tests import_lease)
+        set_tests_properties(agc_driver_guest_memory_lifetime_import_lease PROPERTIES
+                ENVIRONMENT "ANYPS5_REQUIRE_VULKAN=1;ANYPS5_NO_SHADER_CACHE=1;APS5_RECODE_ROUTE=1;APS5_PROTECT_TRACKING=1"
+                TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(agc_driver_guest_memory_lifetime_import_lease PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
     set(agcGuestMemoryLifetimeTests agc_driver_guest_memory_lifetime)
     foreach(mode IN ITEMS copy direct locked heap heap_uncached)
         set(testName agc_driver_guest_memory_lifetime_${mode})
