@@ -1040,6 +1040,47 @@ void CheckTransactionInvalidation() {
     Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the transaction resource releases");
 }
 
+void CheckCancelDropsPreparedWrites() {
+    SceSaveDataDirName names[3]{};
+    std::strcpy(names[0].data, "cancel-a");
+    std::strcpy(names[1].data, "cancel-b");
+    std::strcpy(names[2].data, "cancel-other");
+    SaveDataMountResult mounted[3]{};
+    SaveDataPrepareParam shared{}, other{};
+    shared.resource = sceSaveDataCreateTransactionResource(0);
+    other.resource = sceSaveDataCreateTransactionResource(0);
+    Check(shared.resource > 0 && other.resource > 0 && shared.resource != other.resource, "distinct cancel resources");
+    std::filesystem::path live[3];
+    for (std::size_t i = 0; i < 3; ++i) {
+        Check(MountSave(&names[i], MountReadWrite | MountCreate2, &mounted[i]), "mount a save before cancel");
+        live[i] = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data);
+        WriteText(live[i] / "keep", "base");
+        Check(sceSaveDataPrepare(&mounted[i].mount_point, i < 2 ? &shared : &other) == 0, "prepare before cancel");
+        const auto active = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data);
+        WriteText(active / "keep", "changed");
+        WriteText(active / "extra", "new");
+        Check(ReadText(live[i] / "keep") == "base", "prepared writes stay private");
+    }
+    Check(sceSaveDataCancel(static_cast<std::uint32_t>(shared.resource)) == 0, "cancel shared resource");
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto active = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data);
+        Check(ReadText(active / "keep") == "base" && !std::filesystem::exists(active / "extra"), "cancel restores each live mount");
+    }
+    const auto pending = ResolveDiskPath_nid_no_patch(mounted[2].mount_point.data);
+    Check(ReadText(pending / "keep") == "changed" && ReadText(live[2] / "keep") == "base", "cancel leaves another resource prepared");
+    Check(sceSaveDataUmount2(1, &mounted[0].mount_point) == 0, "unmount after cancel");
+    Check(ReadText(live[0] / "keep") == "base" && !std::filesystem::exists(live[0] / "extra"), "unmount cannot publish cancelled data");
+    SaveDataCommitParam commit{};
+    commit.resource = shared.resource;
+    Check(sceSaveDataCommit(&commit) == 0, "commit after cancel");
+    Check(ReadText(live[1] / "keep") == "base" && !std::filesystem::exists(live[1] / "extra"), "commit cannot publish cancelled data");
+    commit.resource = other.resource;
+    Check(sceSaveDataCommit(&commit) == 0 && ReadText(live[2] / "keep") == "changed", "the other resource can still commit");
+    Check(sceSaveDataUmount2(0, &mounted[1].mount_point) == 0 && sceSaveDataUmount2(0, &mounted[2].mount_point) == 0, "release remaining mounts");
+    Check(sceSaveDataDeleteTransactionResource(shared.resource) == 0, "release cancelled resource");
+    Check(sceSaveDataDeleteTransactionResource(other.resource) == 0, "release independent resource");
+}
+
 bool BlockPublicationAndRollback(const char* step, const char* path) {
     if (std::strcmp(step, "transaction.rollback") == 0) return false;
     return std::strcmp(step, "transaction.place") != 0 || !std::string_view(path).ends_with("/recovery-b.param");
@@ -1073,6 +1114,7 @@ void CheckFailedPublicationRecovery() {
     Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "the failed publication and its failed rollback are reported");
     Check(ReadText(live[0] / "payload") == "pending" && !std::filesystem::exists(live[1].string() + ".param"),
           "the interrupted publication left both saves in need of recovery");
+    Check(sceSaveDataCancel(static_cast<std::uint32_t>(prepare.resource)) == SaveDataErrorInternal, "cancel refuses to expose an unrecovered publication");
     Check(sceSaveDataUmount2(2, &mounted[0].mount_point) == SaveDataErrorInternal, "invalidate refuses to drop the mount before recovery succeeds");
     Check(ReadText(staged[0] / "payload") == "pending" && ReadText(staged[1] / "payload") == "pending", "failed recovery keeps both prepared copies");
     ClearFailingStep();
@@ -1369,6 +1411,7 @@ int main() {
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
     CheckTransactionInvalidation();
+    CheckCancelDropsPreparedWrites();
     CheckFailedPublicationRecovery();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
     CheckStartupPublicationRecovery();
