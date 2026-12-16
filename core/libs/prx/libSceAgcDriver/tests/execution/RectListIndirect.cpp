@@ -182,7 +182,11 @@ void ReadTarget(const Graphics::Context& context, const std::uint32_t* plane, Pi
     std::memcpy(pixels.data(), buffer.Bytes().data(), sizeof(pixels));
 }
 
-Pixels DrawCoverage(std::uint32_t* plane, const std::uint32_t* pixel, std::uint32_t primitive, bool seed, bool indirect) {
+enum class CoverageStep { SeedPlane, Measure, MeasureTimed };
+
+Pixels DrawCoverage(std::uint32_t* plane, const std::uint32_t* pixel, std::uint32_t primitive, CoverageStep step, bool indirect) {
+    const bool seed = step == CoverageStep::SeedPlane;
+    const bool timed = step == CoverageStep::MeasureTimed;
     const auto address = reinterpret_cast<std::uintptr_t>(plane);
     auto commands = RectListCommands(pixel, primitive);
     Append(commands, 0x76, {0x8c, 0u});
@@ -206,8 +210,10 @@ Pixels DrawCoverage(std::uint32_t* plane, const std::uint32_t* pixel, std::uint3
     const auto [accepted, completed] = driver.SerialProgress();
     Require(accepted == completed, "prior work outstanding");
     const auto before = Unified::Loop::Counts();
+    if (timed) Graphics::Recorder::RequestBatchStamps();
     const bool stampsBefore = Graphics::Recorder::BatchStampsEnabled();
-    Require(!stampsBefore, "batch timestamps enabled before coverage submission");
+    Require(stampsBefore == timed, "unexpected batch timestamp setting before coverage submission");
+    const auto stampedBefore = Graphics::Recorder::StampedBatches().first;
     const auto attempts = AgcDriver::PacketCounters::Sum().draws;
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "coverage submission failed");
     AgcDriverWaitIdle_nid_postfix();
@@ -217,6 +223,7 @@ Pixels DrawCoverage(std::uint32_t* plane, const std::uint32_t* pixel, std::uint3
     const auto draws = after.draws - before.draws;
     const auto refused = after.refused - before.refused;
     const bool stampsAfter = Graphics::Recorder::BatchStampsEnabled();
+    const auto stampedAfter = Graphics::Recorder::StampedBatches().first;
     const auto line = Unified::Record::RecordLine();
     std::cerr << line.substr(0, line.find("; ring ")) << '\n';
     const auto clears = line.find(", records started cleared over them ");
@@ -224,7 +231,13 @@ Pixels DrawCoverage(std::uint32_t* plane, const std::uint32_t* pixel, std::uint3
     std::cerr << (seed ? "seed" : "measure") << " indirect=" << indirect
               << " stamps=" << stampsBefore << "/" << stampsAfter << " primitive=" << primitive << " inputs=3 accepted=" << submitted - accepted << " finished=" << finished - completed
               << " worker=" << worker << " recorded=" << draws << " refused=" << refused << '\n';
-    Require(!stampsAfter, "batch timestamps enabled during coverage submission");
+    Require(stampsAfter == timed, "unexpected batch timestamp setting during coverage submission");
+    if (timed) {
+        Require(stampedAfter > stampedBefore, "no completed GPU batch timestamps for the measured draw");
+        std::cerr << "timed batches completed during draw: " << stampedAfter - stampedBefore << '\n';
+    } else {
+        Require(stampedAfter == stampedBefore, "unexpected timed batch during untimed draw");
+    }
     Require(submitted == accepted + 1 && finished == submitted, "coverage submission did not finish");
     Require(worker == 0 && draws == 1 && refused == 0, "expected one unified draw without refusals");
     Require(line.starts_with("[recode-record] 1 recorded, 0 dropped, 0 to the existing path,"), "unexpected or reset draw counters");
@@ -245,7 +258,7 @@ Pixels DrawCoverage(std::uint32_t* plane, const std::uint32_t* pixel, std::uint3
     return pixels;
 }
 
-void SubmittedCoverage(std::uint32_t primitive, bool indirect) {
+void SubmittedCoverage(std::uint32_t primitive, bool indirect, bool timed) {
     Require(Unified::Intake::Takes() && Unified::Record::RecordActive() && Unified::Loop::OwnsLoop(), "expected unified intake, recording and loop");
     alignas(256) static constexpr std::array<std::uint32_t, 8> greyPixel{
         0x7e0002ffu, 0x3e800000u, 0x7e0202f2u, 0xf800180fu, 0x01000000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
@@ -258,12 +271,12 @@ void SubmittedCoverage(std::uint32_t primitive, bool indirect) {
     Registered(greyHeader, greyPixel.data(), sizeof(greyPixel), 1);
     Registered(PixelHeader, redPixel.data(), sizeof(redPixel), 1);
     auto* plane = GuestPlane(0x13579bdfu);
-    const auto initial = DrawCoverage(plane, greyPixel.data(), 4u, true, false);
+    const auto initial = DrawCoverage(plane, greyPixel.data(), 4u, CoverageStep::SeedPlane, false);
     for (std::size_t i = 0; i < initial.size(); ++i) {
         Require(initial[i] == Seed, "GPU grey seed failed at texel " + std::to_string(i) + " got " + std::to_string(initial[i]));
     }
     std::cerr << "verified opaque grey on all " << initial.size() << " texels before measurement\n";
-    const auto pixels = DrawCoverage(plane, redPixel.data(), primitive, false, indirect);
+    const auto pixels = DrawCoverage(plane, redPixel.data(), primitive, timed ? CoverageStep::MeasureTimed : CoverageStep::Measure, indirect);
     std::size_t beyond = 0;
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
@@ -443,8 +456,9 @@ int main(int argc, char** argv) {
         if (argc == 2) {
             const std::string_view mode = argv[1];
             const bool indirect = mode == "--indirect_triangle" || mode == "--indirect_rect17";
-            if (indirect || mode == "--triangle" || mode == "--rect7" || mode == "--rect17") {
-                SubmittedCoverage(mode == "--triangle" || mode == "--indirect_triangle" ? 4u : mode == "--rect7" ? 7u : 17u, indirect);
+            const bool triangle = mode == "--triangle" || mode == "--indirect_triangle" || mode == "--timed_triangle";
+            if (triangle || mode == "--rect7" || mode == "--rect17" || mode == "--indirect_rect17") {
+                SubmittedCoverage(triangle ? 4u : mode == "--rect7" ? 7u : 17u, indirect, mode == "--timed_triangle");
                 AgcDriverShutdown_nid_postfix();
                 return 0;
             }
