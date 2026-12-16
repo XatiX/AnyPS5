@@ -4,6 +4,10 @@
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
+#ifdef __linux__
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -301,8 +305,7 @@ void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("sse4.2")))
-static std::uint64_t pageHashCrc32(std::uint64_t page) {
-    const auto* words = reinterpret_cast<const std::uint64_t*>(page * PageBytes);
+static std::uint64_t pageHashCrc32(const std::uint64_t* words) {
     std::uint64_t h0 = 0x9e3779b97f4a7c15ull;
     std::uint64_t h1 = 0xc2b2ae3d27d4eb4full;
     std::uint64_t h2 = 0x165667b19e3779f9ull;
@@ -317,18 +320,46 @@ static std::uint64_t pageHashCrc32(std::uint64_t page) {
 }
 #endif
 
-std::uint64_t MemoryCore::PageHash(std::uint64_t page) {
+static std::uint64_t hashPageWords(const std::uint64_t* words) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static const bool hasCrc32 = __builtin_cpu_supports("sse4.2");
-    if (hasCrc32) return pageHashCrc32(page);
+    if (hasCrc32) return pageHashCrc32(words);
 #endif
-    const auto* words = reinterpret_cast<const std::uint64_t*>(page * PageBytes);
     std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
     for (std::size_t i = 0; i < PageBytes / sizeof(std::uint64_t); i += lanes.size()) {
         for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = (lanes[lane] ^ words[i + lane]) * 0x100000001b3ull + (lanes[lane] >> 29u);
     }
     return lanes[0] ^ (lanes[1] * 31u) ^ (lanes[2] * 131u) ^ (lanes[3] * 1031u);
 }
+
+std::uint64_t MemoryCore::PageHash(std::uint64_t page) {
+    return hashPageWords(reinterpret_cast<const std::uint64_t*>(page * PageBytes));
+}
+
+#ifdef __linux__
+static bool readVertexHash(VertexPageHashes& cache, std::uint64_t page, std::uint64_t& hash) {
+    auto& entry = cache.entries[page % VertexPageHashes::Slots];
+    VertexPageHashes::Words current;
+    const iovec local{current.data(), PageBytes};
+    const iovec remote{reinterpret_cast<void*>(page * PageBytes), PageBytes};
+    if (::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(PageBytes)) {
+        entry.page = 0;
+        return false;
+    }
+    if (entry.page == page && entry.generation == cache.generation && current == entry.words) {
+        ++cache.reused;
+        hash = entry.hash;
+        return true;
+    }
+    ++cache.hashed;
+    hash = hashPageWords(current.data());
+    entry.words = current;
+    entry.hash = hash;
+    entry.generation = cache.generation;
+    entry.page = page;
+    return true;
+}
+#endif
 
 bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash) {
     if (page == 0u) return false;
@@ -394,16 +425,24 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
     return rehash(page, proven, okBegin, okEnd);
 }
 
-bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint) {
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex) {
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
     const auto address = page * PageBytes;
     const bool isReadable = readableHint >= 0 ? (readableHint != 0) : pageReadableCached(address, okBegin, okEnd);
     std::uint64_t hash = 0;
+#ifdef __linux__
+    if (vertex && vertex->entries && page != 0u) {
+        if (isReadable && readVertexHash(*vertex, page, hash)) return rehashKnown(page, proven, hash);
+        vertex->entries[page % VertexPageHashes::Slots].page = 0;
+    }
+#endif
     if (!isReadable || !tryPageHash(page, hash)) {
+        if (vertex) ++vertex->failed;
         if (isReadable) readablePageFast[slot].page = 0u;
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
         return proven;
     }
+    if (vertex) ++vertex->hashed;
     return rehashKnown(page, proven, hash);
 }
 
@@ -597,7 +636,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     return narrowed;
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
     if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
@@ -609,6 +648,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     auto& changes = consumeChangesScratch;
     changes.clear();
     struct ConsumeInCtx {
+        VertexPageHashes* vertex;
         MemoryCore* self;
         std::uint64_t okBegin;
         std::uint64_t okEnd;
@@ -618,7 +658,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         std::vector<std::uint8_t>& batchOut;
     };
     consumeBatchReadableScratch.clear();
-    ConsumeInCtx ctx{this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
+    ConsumeInCtx ctx{vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
     const auto prepareFn = [](void* context, std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
@@ -662,7 +702,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
         const int hint = pageIndex < c->batchReadable.size() && c->batchReadable[pageIndex] != 2u ? static_cast<int>(c->batchReadable[pageIndex]) : -1;
-        return self->rehash(page, proven, c->okBegin, c->okEnd, hint);
+        return self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex);
     };
     auto& watchedRanges = consumeWatchedScratch;
     auto& fallbackRearm = consumeFallbackScratch;

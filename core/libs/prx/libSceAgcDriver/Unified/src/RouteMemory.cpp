@@ -634,9 +634,9 @@ void ConsumeNow() {
     if (Active()) consumeMemory();
 }
 
-std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck) {
+std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex) {
     if (!Active() || !Installed() || !Mirror::WritesEnabled()) return 0;
-    const auto ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck);
+    const auto ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex);
     if (ranges.empty()) return 0;
     const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
     UploadClash::CheckUploads(upload);
