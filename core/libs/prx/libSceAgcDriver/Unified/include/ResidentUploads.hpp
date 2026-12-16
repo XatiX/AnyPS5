@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -47,6 +48,10 @@ public:
         return storage.get() + start;
     }
 
+    void Truncate(std::size_t size) {
+        if (size < used) used = size;
+    }
+
     void Clear(std::size_t maxRetain = std::size_t{16} << 20u) {
         used = 0;
         if (cap > maxRetain) {
@@ -73,6 +78,9 @@ struct UploadCounts {
     std::uint64_t evictedRanges = 0;
 };
 
+class MemoryCore;
+class GpuWritten;
+
 class ResidentUploads {
 public:
     using Committed = std::vector<std::pair<std::uint64_t, std::uint64_t>> (*)(std::uint64_t address, std::size_t bytes, bool writable);
@@ -80,12 +88,11 @@ public:
     using View = const std::byte* (*)(std::uint64_t address, std::size_t bytes);
     using Accessible = bool (*)(const void* pointer, std::size_t bytes, bool writable);
 
-    explicit ResidentUploads(Residency& residency, Committed committed = nullptr);
+    explicit ResidentUploads(Residency& residency, Committed committed = nullptr, const GpuWritten* written = nullptr);
 
+    void TrackBusy(MemoryCore& core) { busy = &core; }
     void SetView(View next);
     void SetAccessible(Accessible next);
-    using Reader = void (*)(std::uint64_t address, std::span<std::byte> destination);
-    void SetReader(Reader next);
     void NoteDirty(std::span<const DirtyRange> ranges);
     bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
@@ -98,14 +105,19 @@ public:
     [[nodiscard]] UploadCounts Counts() const;
 
 private:
-    void snapshot(std::uint64_t address, std::uint64_t size, bool full);
+    void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
+    void retryDue();
+    void trim(const std::vector<GuestSpan>& released);
 
+    MemoryCore* busy = nullptr;
     Residency& residency;
     Committed committed;
     View view = nullptr;
     Accessible accessible = nullptr;
-    Reader reader = nullptr;
-    void copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const;
+    const GpuWritten* written;
+    std::map<std::uint64_t, std::uint64_t> due;
+    std::map<std::uint64_t, std::uint64_t> deferred;
+    bool copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const;
     mutable std::mutex mutex;
     std::vector<FlatUpload> pending;
     UploadByteSlab pendingBytes;

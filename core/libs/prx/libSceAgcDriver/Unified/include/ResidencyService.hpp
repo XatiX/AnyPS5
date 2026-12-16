@@ -7,7 +7,6 @@
 #include "BdaAbi.hpp"
 #include <array>
 #include <atomic>
-#include <deque>
 #include <functional>
 #include <map>
 #include <span>
@@ -71,7 +70,8 @@ public:
     void ReleaseInlineReadBack(InlineReadBack& readBack);
     [[nodiscard]] bool Pending() const;
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
-    std::size_t Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
+    [[nodiscard]] std::optional<std::size_t> Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required = false);
+    [[nodiscard]] VkResult BindFailure() const { return bindFailure.load(std::memory_order_acquire); }
     void AdvanceFrame();
     void SetKeep(Residency::Keep next);
     void SetBatchedBinds(bool enabled);
@@ -92,6 +92,7 @@ public:
 
 private:
     ResidencyService() = default;
+    struct BindLock;
     std::shared_ptr<Graphics::Buffer> staging(std::size_t bytes);
     struct SpaceCommit {
         std::uint64_t address = 0;
@@ -132,7 +133,6 @@ private:
     std::uint64_t idleReleases = 0;
     std::uint64_t idleReleasedBytes = 0;
     std::uint64_t imageReleasedBytes = 0;
-    std::deque<std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>> importSpaces;
     std::uint64_t importSerial = 0;
     std::array<std::pair<std::uint64_t, std::uint64_t>, 8> importStamps{};
     std::size_t importStampNext = 0;
@@ -146,6 +146,8 @@ private:
     std::uint64_t ownerRanges = 0;
     std::atomic<std::uint64_t> frame{1};
     std::atomic<bool> attached{false};
+    std::atomic<bool> bindBlocked{false};
+    std::atomic<VkResult> bindFailure{VK_SUCCESS};
     std::atomic<bool> pendingWork{false};
     std::atomic<bool> refused{false};
     std::atomic<std::uint64_t> detaches{0};
@@ -154,7 +156,6 @@ private:
     std::vector<std::shared_ptr<Graphics::Buffer>> stagingPool;
     std::shared_ptr<Graphics::Buffer> activeStaging;
     std::size_t activeStagingOffset = 0;
-    VkCommandBuffer activeStagingKeptCmd = VK_NULL_HANDLE;
     std::uint64_t stagingCreated = 0;
     std::uint64_t stagingReused = 0;
     std::mutex readBackStagingMutex;

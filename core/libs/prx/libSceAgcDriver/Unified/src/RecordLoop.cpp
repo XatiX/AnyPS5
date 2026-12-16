@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordTape.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
@@ -31,12 +32,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
+#include <stdexcept>
+#include "prx/libc/include/Shutdown.hpp"
 #include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -334,7 +339,7 @@ struct CompletedHook {
 };
 
 std::atomic<Hook*> interruptHook{nullptr};
-std::atomic<CompletedHook*> completionHook{nullptr};
+std::atomic<const CompletedHook*> completionHook{nullptr};
 
 std::mutex progressMutex;
 std::map<std::uint32_t, std::unique_ptr<Progress>> progresses;
@@ -799,6 +804,41 @@ ItemReaper& itemReaper() {
     return *reaper;
 }
 
+struct SparseFailure {
+    std::uint64_t submission;
+    VkResult result;
+};
+
+void requireResidency(std::uint64_t submission = 0) {
+    const auto result = ResidencyService::Get().BindFailure();
+    if (result != VK_SUCCESS) throw SparseFailure{submission, result};
+}
+
+void submitRecorder(Graphics::Recorder& recorder) {
+    requireResidency();
+    recorder.Submit();
+}
+
+template<class Run>
+void runRecordWorker(Run run) {
+    SparseFailure failure{};
+    try {
+        run();
+        return;
+    } catch (const SparseFailure& stopped) {
+        failure = stopped;
+    } catch (...) {
+        failure.result = ResidencyService::Get().BindFailure();
+        if (failure.result == VK_SUCCESS) throw;
+    }
+    if (const auto* hook = completionHook.load(std::memory_order_acquire); hook && hook->hook) {
+        const auto reason = std::string("terminal sparse residency failure: Vulkan result ") + std::to_string(failure.result);
+        hook->hook(hook->owner, failure.submission, std::make_exception_ptr(std::runtime_error(reason)));
+    } else {
+        std::fprintf(stderr, "[recode-loop] sparse bind failed without a completion hook: %d\n", static_cast<int>(failure.result));
+    }
+}
+
 class Runner {
 public:
     explicit Runner(std::uint32_t queue) : queue(queue) {}
@@ -852,6 +892,8 @@ public:
     }
 
     void Step(Item item) {
+        if (renderingStopped) return;
+        requireResidency(item.operation.submission);
         auto& progress = *busy;
         stage("operation");
         if (item.operation.submission != lastSubmission) {
@@ -869,6 +911,11 @@ public:
             if (item.guards.empty() || guardsPass(item)) handle(item);
             else if (item.operation.kind == OpKind::Flip) releaseFlip(item);
             else trace(item, "skip");
+            if (renderingStopped) {
+                progress.busySince.store(0, std::memory_order_release);
+                return;
+            }
+            requireResidency(item.operation.submission);
             if (parkNext) {
                 parkNext = false;
                 parkedPending = notesParkSites() && item.operation.kind == OpKind::Wait && LabelsPending(item.operation.address, static_cast<std::size_t>(item.operation.size));
@@ -886,6 +933,7 @@ public:
             }
             stage("finishing an operation");
         } catch (const std::exception& error) {
+            requireResidency(item.operation.submission);
             Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
             totals().refused.fetch_add(1, std::memory_order_relaxed);
         }
@@ -930,6 +978,7 @@ public:
     }
 
     bool resumeParked() {
+        requireResidency(parked->operation.submission);
         const auto& operation = parked->operation;
         if (parkedForPipeline) {
             const auto device = Resolve::AttachedDevice();
@@ -952,14 +1001,17 @@ public:
             return true;
         }
         if (operation.kind == OpKind::RenderingWait) {
-            if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) {
+            if (!renderingReady(*parked)) {
+                if (renderingStopped) {
+                    parked.reset();
+                    return true;
+                }
                 if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
                     parkedWarned = now;
                     std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for rendering (packet offset %llu; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.packetOffset), static_cast<unsigned long long>(operation.submission));
                 }
                 return false;
             }
-            renderingDone.reset();
         } else if (!probeWait(operation, parkedSince)) {
             if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
                 parkedWarned = now;
@@ -1038,6 +1090,7 @@ private:
     }
 
     void finish(const Item& item) {
+        requireResidency(item.operation.submission);
         auto& progress = *busy;
         progress.busySince.store(0, std::memory_order_release);
         progress.offset.store(item.operation.packetOffset, std::memory_order_relaxed);
@@ -1096,7 +1149,7 @@ private:
         auto* recorder = device->graphicsContextRef().recorder;
         if (recorder == nullptr) return;
         if (recorder->Submissions() < requested && !recorder->Idle()) {
-            recorder->Submit();
+            submitRecorder(*recorder);
             noteSharedSubmit(TickClock::now());
         }
         auto expected = requested;
@@ -1137,7 +1190,7 @@ private:
             }
         }
         if (submitForLabel || (capped && Graphics::Recorder::RecordedWorkSinceSubmit() >= RecorderBatchCap)) {
-            recorder->Submit();
+            submitRecorder(*recorder);
             lastSubmit = now;
             noteSharedSubmit(now);
             totals().keptSubmits.fetch_add(1, std::memory_order_relaxed);
@@ -1149,6 +1202,7 @@ private:
     }
 
     void settleIdle() {
+        requireResidency();
         lockMissed = false;
         if (Record::RunNotesPending()) Record::FlushRunNotes();
         reportIdle();
@@ -1172,7 +1226,7 @@ private:
         const auto now = TickClock::now();
         const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < idleSubmitDelay();
         if (!deferIdleSubmit) {
-            recorder->Submit();
+            submitRecorder(*recorder);
             noteSharedSubmit(now);
         }
         if (recorder->Reap()) totals().idleReaps.fetch_add(1, std::memory_order_relaxed);
@@ -1193,6 +1247,41 @@ private:
         std::fprintf(stderr, "[recode-loop-trace] %s runner 0x%x q%u kind %u submission %llu offset %u opcode 0x%x address 0x%llx size %llu value 0x%llx function %u words %zu interrupt %u context 0x%x\n", stage, queue, operation.queue, static_cast<unsigned>(operation.kind), static_cast<unsigned long long>(operation.submission), operation.packetOffset, operation.opcode, static_cast<unsigned long long>(operation.address), static_cast<unsigned long long>(operation.size), static_cast<unsigned long long>(operation.value), static_cast<unsigned>(operation.function), item.words.size(), select, context);
     }
 
+    bool renderingReady(const Item& item) {
+        try {
+            if (renderingDone.valid()) {
+                if (renderingDone.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                renderingDone.get();
+                return true;
+            }
+            if (!item.submission) throw std::runtime_error("missing rendering submission");
+            const auto& wait = item.submission->renderingWaits.at(item.operation.packetOffset);
+            if (!wait) throw std::runtime_error("missing rendering ticket");
+            if (!parkable) {
+                wait->Wait();
+                return true;
+            }
+            if (const auto ready = wait->Poll()) return *ready;
+            std::packaged_task<void()> task([ticket = wait] { ticket->Wait(); });
+            renderingDone = task.get_future();
+            std::thread([task = std::move(task)]() mutable {
+                task();
+                Wake();
+            }).detach();
+            return false;
+        } catch (const ProcessShutdown&) {
+            renderingStopped = true;
+        } catch (...) {
+            renderingStopped = true;
+            if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) {
+                hook->hook(hook->owner, item.operation.submission, std::current_exception());
+            } else {
+                std::fprintf(stderr, "[recode-loop] queue 0x%x rendering wait failed without a completion hook\n", queue);
+            }
+        }
+        return false;
+    }
+
     void handle(const Item& item) {
         trace(item, "take");
         if (Record::RunNotesPending()) {
@@ -1202,27 +1291,12 @@ private:
         }
         if (item.operation.predicated && item.guards.empty()) totals().predicated.fetch_add(1, std::memory_order_relaxed);
         if (item.operation.kind == OpKind::SubmissionEnd) {
-            if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) hook->hook(hook->owner, item.operation.submission);
+            if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) hook->hook(hook->owner, item.operation.submission, nullptr);
             return;
         }
         if (item.operation.kind == OpKind::RenderingWait) {
             stage("waiting for rendering");
-            if (item.submission != nullptr) {
-                if (const auto found = item.submission->renderingWaits.find(item.operation.packetOffset); found != item.submission->renderingWaits.end() && found->second != nullptr) {
-                    if (!parkable) {
-                        found->second->Wait();
-                    } else {
-                        auto done = std::make_shared<std::atomic<bool>>(false);
-                        renderingDone = done;
-                        std::thread([wait = found->second, done] {
-                            wait->Wait();
-                            done->store(true, std::memory_order_release);
-                            Wake();
-                        }).detach();
-                        parkNext = true;
-                    }
-                }
-            }
+            parkNext = !renderingReady(item) && !renderingStopped;
             return;
         }
         if (item.operation.kind == OpKind::Flip) {
@@ -1315,7 +1389,7 @@ private:
                 std::lock_guard lock(RecordMutex());
                 recorder = device.graphicsContextRef().recorder;
                 if (recorder != nullptr && !recorder->Idle()) {
-                    recorder->Submit();
+                    submitRecorder(*recorder);
                     static_cast<void>(recorder->Reap());
                     idle = recorder->Idle();
                     submitted = recorder->Submissions();
@@ -1727,7 +1801,7 @@ private:
         }
         lastSubmit = now;
         noteSharedSubmit(now);
-        recorder.Submit();
+        submitRecorder(recorder);
     }
 
     static void writeCopy(std::uint64_t destination, std::span<const std::byte> bytes) {
@@ -1949,7 +2023,7 @@ private:
                 std::lock_guard lock(RecordMutex());
                 auto* recorder = device.graphicsContextRef().recorder;
                 if (recorder != nullptr) {
-                    recorder->Submit();
+                    submitRecorder(*recorder);
                     static_cast<void>(recorder->Reap());
                 }
             }
@@ -2096,7 +2170,8 @@ private:
     std::int64_t parkedSteady = 0;
     bool parkedMissed = false;
     std::optional<Item> parked;
-    std::shared_ptr<std::atomic<bool>> renderingDone;
+    std::future<void> renderingDone;
+    bool renderingStopped = false;
     void setDispatchPipelineWait(bool active) {
         if (dispatchPipelineWaitNoted == active) return;
         dispatchPipelineWaitNoted = active;
@@ -2222,11 +2297,12 @@ void runSharedThread() {
         }
         const auto wakeSeen = WakeSerial();
         if (const auto requested = submitRequest().load(std::memory_order_acquire); requested != 0u) {
+            requireResidency();
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr) {
                     if (recorder->Submissions() < requested && !recorder->Idle()) {
-                        recorder->Submit();
+                        submitRecorder(*recorder);
                         noteSharedSubmit(TickClock::now());
                     }
                     auto expected = requested;
@@ -2389,12 +2465,13 @@ void runSharedThread() {
         const bool urgentPending = Graphics::Recorder::PendingUrgentSince().has_value();
         const auto parkedInterval = (!ran && !anyRunnable && (anyAwaitsOwn || urgentPending)) ? std::min(waitSubmitInterval(), std::chrono::microseconds(1500)) : (!anyRunnable ? waitSubmitInterval() : std::max(waitSubmitInterval(), std::chrono::microseconds(16000)));
         if (anyParked && now - lastSubmitAt >= parkedInterval) {
+            requireResidency();
             lastParkedSubmit = now;
             if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
                 std::lock_guard lock(RecordMutex());
                 if (auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->Idle()) {
                     if (!recorder->RenderPassOpen() || !anyRunnable || urgentPending || now - lastSubmitAt >= passLabelDeadline()) {
-                        recorder->Submit();
+                        submitRecorder(*recorder);
                         noteSharedSubmit(now);
                         static_cast<void>(recorder->Reap());
                     }
@@ -2423,6 +2500,7 @@ void runSharedThread() {
             }
         }
         if (ran) continue;
+        requireResidency();
         CommandEncoder::Flush();
         releaseToken();
         Runner* settler = nullptr;
@@ -2451,7 +2529,7 @@ void ensureShared(std::uint32_t queue) {
     shared.registered.fetch_add(1, std::memory_order_release);
     if (shared.started) return;
     shared.started = true;
-    std::thread(runSharedThread).detach();
+    std::thread([] { runRecordWorker(runSharedThread); }).detach();
 }
 
 }
@@ -2482,9 +2560,7 @@ void SetInterruptHook(InterruptHook hook, void* owner) {
 }
 
 void SetCompletionHook(CompletionHook hook, void* owner) {
-    static CompletedHook held;
-    held.hook = hook;
-    held.owner = owner;
+    static const CompletedHook held{hook, owner};
     completionHook.store(&held, std::memory_order_release);
 }
 
@@ -2538,7 +2614,7 @@ void Ensure(std::uint32_t queue) {
         if (presentsOnLoop()) GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
         return;
     }
-    runners.emplace(queue, std::thread([queue] { Runner(queue).Run(); }));
+    runners.emplace(queue, std::thread([queue] { runRecordWorker([queue] { Runner(queue).Run(); }); }));
     runners[queue].detach();
     if (presentsOnLoop()) GuestMemory::SetGpuSectionRunner(&runGpuSectionOnLoop);
 }
@@ -2639,6 +2715,7 @@ bool KeepsRecorder() {
 }
 
 void RequestSubmit(std::uint64_t serial) {
+    if (ResidencyService::Get().BindFailure() != VK_SUCCESS) return;
     auto& requested = submitRequest();
     auto current = requested.load(std::memory_order_acquire);
     while (current < serial && !requested.compare_exchange_weak(current, serial, std::memory_order_acq_rel)) {

@@ -167,7 +167,7 @@ void Residency::Remove(std::uint64_t address) {
     std::lock_guard lock(mutex);
     const auto it = rangeOf(address);
     if (it == ranges.end()) return;
-    release(it->second);
+    if (!release(it->second)) return;
     ++removals;
     unbinds.fetch_add(1, std::memory_order_acq_rel);
     ranges.erase(it);
@@ -265,27 +265,31 @@ void Residency::trimPools() {
     }
 }
 
-std::uint64_t Residency::release(Range& range) {
-    if (range.heldChunks == 0) return 0;
+bool Residency::release(Range& range) {
+    if (range.heldChunks == 0) return true;
     const auto* segment = segmentOf(range.origin);
+    if (segment == nullptr) return false;
     std::vector<ChunkBind> binds;
     for (std::size_t index = 0; index < range.held.size(); ++index) {
         if (!range.held[index]) continue;
-        range.held[index] = false;
         const auto chunk = range.origin + index * ChunkBytes;
         const auto found = bound.find(chunk);
-        if (found == bound.end()) continue;
+        if (found == bound.end()) return false;
+        if (found->second.holders == 1u) binds.push_back({chunk - segmentBase(chunk), found->second.chunk, false});
+    }
+    if (!binds.empty() && !device.Bind(segment->handle, binds)) return false;
+    for (std::size_t index = 0; index < range.held.size(); ++index) {
+        if (!range.held[index]) continue;
+        range.held[index] = false;
+        const auto found = bound.find(range.origin + index * ChunkBytes);
         if (--found->second.holders != 0) continue;
-        binds.push_back({chunk - segmentBase(chunk), found->second.chunk, false});
         put(found->second.chunk);
         bound.erase(found);
     }
-    if (segment != nullptr && !binds.empty()) device.Bind(segment->handle, binds);
     if (!binds.empty()) trimPools();
-    const auto released = binds.size() * ChunkBytes;
-    boundBytes -= released;
+    boundBytes -= binds.size() * ChunkBytes;
     range.heldChunks = 0;
-    return released;
+    return true;
 }
 
 std::vector<GuestSpan> Residency::MakeResident(std::uint64_t address, std::uint64_t size, std::uint64_t frame) {
@@ -531,7 +535,7 @@ std::vector<GuestSpan> Residency::Evict(std::uint64_t frame) {
             if (oldest == ranges.end() || it->second.lastUse < oldest->second.lastUse) oldest = it;
         }
         if (oldest == ranges.end()) break;
-        release(oldest->second);
+        if (!release(oldest->second)) break;
         ++evictedCount;
         unbinds.fetch_add(1, std::memory_order_acq_rel);
         evicted.push_back({oldest->first, oldest->second.end - oldest->first});
@@ -599,16 +603,26 @@ std::vector<GuestSpan> Residency::ReleaseChunks(const std::vector<GuestSpan>& sp
                 if (kept(chunk)) continue;
                 const auto found = bound.find(chunk);
                 if (found == bound.end() || found->second.holders != 1u) continue;
-                range.held[index] = false;
-                --range.heldChunks;
                 binds.push_back({chunk - segmentBase(chunk), found->second.chunk, false});
-                put(found->second.chunk);
-                bound.erase(found);
+            }
+            if (binds.empty()) continue;
+            const auto* segment = segmentOf(range.origin);
+            if (segment == nullptr || !device.Bind(segment->handle, binds)) {
+                if (!released.empty()) {
+                    trimPools();
+                    unbinds.fetch_add(1, std::memory_order_acq_rel);
+                }
+                return released;
+            }
+            for (const auto& bind : binds) {
+                const auto chunk = segmentBase(range.origin) + bind.offset;
+                range.held[(chunk - range.origin) / ChunkBytes] = false;
+                --range.heldChunks;
+                put(bind.chunk);
+                bound.erase(chunk);
                 if (!released.empty() && released.back().address + released.back().size == chunk) released.back().size += ChunkBytes;
                 else released.push_back({chunk, ChunkBytes});
             }
-            if (binds.empty()) continue;
-            if (const auto* segment = segmentOf(range.origin)) device.Bind(segment->handle, binds);
             boundBytes -= binds.size() * ChunkBytes;
         }
     }

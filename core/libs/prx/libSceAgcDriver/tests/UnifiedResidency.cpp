@@ -1,6 +1,18 @@
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <cstdio>
+#include <stdexcept>
+#include <string_view>
 #include <cstring>
 #include <vector>
 #include <map>
@@ -145,6 +157,365 @@ struct GuestBlock {
         return MirrorSegmentBase(first) == MirrorSegmentBase(first + 4 * ChunkBytes - 1) ? first : first + 4 * ChunkBytes;
     }
 };
+
+void testRejectedEvictionKeepsBytesAndSlot() {
+    FakeDevice device;
+    Residency residency(device, ChunkBytes);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    for (auto index : {0u, 1u, 2u}) residency.Add(guest.base + index * ChunkBytes, ChunkBytes);
+    std::memset(guest.At(0), 0x57, ChunkBytes);
+    Expect(uploads.Prepare(guest.base, ChunkBytes, 1), "old range is prepared");
+    Expect(uploads.Prepare(guest.base + ChunkBytes, ChunkBytes, 2), "current range is prepared");
+    std::memset(guest.At(0), 0xa3, ChunkBytes);
+    const auto before = Residency::Unbinds();
+    const auto calls = device.bindCalls;
+    device.failBind = true;
+    Expect(uploads.Evict(2).empty(), "a rejected unbind cannot evict the oldest range");
+    Expect(device.bindCalls == calls + 1 && Residency::Unbinds() == before, "eviction stops on rejection without publishing an unbind");
+    Expect(residency.Counts().boundBytes == 2 * ChunkBytes && residency.Counts().evicted == 0 && uploads.Counts().evictedRanges == 0,
+           "rejected eviction preserves residency accounting");
+    Expect(residency.Translate(guest.base, ChunkBytes).has_value(), "rejected eviction retains the old mapping");
+    device.failBind = false;
+    Expect(uploads.Prepare(guest.base + 2 * ChunkBytes, ChunkBytes, 2), "new range is prepared after rejection");
+    std::set<std::pair<std::uint32_t, std::uint32_t>> slots;
+    for (const auto& entry : device.bound) slots.insert(entry.second);
+    Expect(slots.size() == 3, "the still bound slot cannot be assigned to another guest chunk");
+    const auto taken = uploads.Take();
+    Expect(taken.size() == 3 && taken.front().guest == guest.base && taken.front().bytes.size() == ChunkBytes &&
+           taken.front().bytes.front() == std::byte{0x57} && taken.front().bytes.back() == std::byte{0x57},
+           "rejected eviction keeps the original upload snapshot");
+    const auto retried = uploads.Evict(2);
+    Expect(retried.size() == 1 && retried.front().address == guest.base && device.bound.size() == 2, "next eviction retries the original victim once");
+}
+
+void testRejectedRemovePreservesSharedHolder() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    constexpr std::uint64_t base = 0x30000000;
+    const auto edge = base + ChunkBytes + ChunkBytes / 2;
+    residency.Add(base, edge - base);
+    residency.Add(edge, ChunkBytes / 2);
+    residency.MakeResident(base, edge - base, 1);
+    residency.MakeResident(edge, ChunkBytes / 2, 1);
+    const auto before = residency.Removals();
+    device.failBind = true;
+    residency.Remove(base);
+    Expect(residency.Removals() == before && residency.Translate(base, 2 * ChunkBytes).has_value(), "failed remove retains both holders and the private chunk");
+    device.failBind = false;
+    residency.Remove(edge);
+    Expect(device.bound.size() == 2 && residency.Translate(base, edge - base).has_value(), "the shared chunk is still owned after the other holder leaves");
+    residency.Remove(base);
+    Expect(device.bound.empty() && residency.Counts().boundBytes == 0, "successful removal retires both chunks");
+}
+
+void testReleaseKeepsPendingSlices() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    residency.Add(guest.base, 3 * ChunkBytes);
+    *guest.At(0) = std::byte{0x12};
+    *guest.At(2 * ChunkBytes) = std::byte{0x34};
+    Expect(uploads.Prepare(guest.base, 3 * ChunkBytes, 1), "three contiguous chunks are prepared");
+    const std::vector<GuestSpan> middle{{guest.base + ChunkBytes, ChunkBytes}};
+    std::memset(guest.At(0), 0xee, 3 * ChunkBytes);
+    device.failBind = true;
+    Expect(uploads.Release(middle, {}).empty() && residency.Translate(guest.base, 3 * ChunkBytes).has_value(), "failed partial release preserves the whole upload");
+    device.failBind = false;
+    const auto released = uploads.Release(middle, {});
+    Expect(released.size() == 1 && released.front().address == middle.front().address && released.front().size == ChunkBytes, "retry releases just the middle chunk");
+    const auto taken = uploads.Take();
+    Expect(taken.size() == 2 && taken[0].bytes.size() == ChunkBytes && taken[1].bytes.size() == ChunkBytes &&
+           taken[0].guest == guest.base && taken[1].guest == guest.base + 2 * ChunkBytes && taken[0].offset == guest.Mirror(0) &&
+           taken[1].offset == guest.Mirror(2 * ChunkBytes) && taken[0].bytes.front() == std::byte{0x12} && taken[1].bytes.front() == std::byte{0x34},
+           "only still bound slices retain their original guest bytes and offsets");
+}
+
+template<class Core, class Uploads>
+void trackStaging(Core& core, Uploads& uploads, bool enabled) {
+    if constexpr (requires { core.SetStagedHashes(enabled); uploads.TrackBusy(core); }) {
+        core.SetStagedHashes(enabled);
+        if (enabled) uploads.TrackBusy(core);
+    }
+}
+
+void testBusyUploadReceipts() {
+    GuestBlock guest;
+    const auto base = guest.base;
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    auto* core = &MemoryCore::Get();
+    trackStaging(*core, uploads, true);
+    Expect(residency.Add(base, ChunkBytes), "the test buffer is mapped");
+    Expect(uploads.Prepare(base, PageBytes, 1), "the test page is resident");
+    static_cast<void>(uploads.Take());
+    core->Register(base, PageBytes);
+    const std::array span{std::pair{base, PageBytes}};
+    const auto consume = [&] {
+        const auto dirty = core->ConsumeDirtyIn(span);
+        return core->WithoutGpuWritten(dirty);
+    };
+    const auto send = [&](const std::vector<DirtyRange>& ranges) {
+        uploads.NoteDirty(ranges);
+        return uploads.Take();
+    };
+    const auto firstByte = [&](const std::vector<PendingUpload>& pending, std::byte value) {
+        for (const auto& part : pending) {
+            if (part.guest == base && !part.bytes.empty() && part.bytes.front() == value) return true;
+        }
+        return false;
+    };
+    for (unsigned frame = 1; frame <= 3; ++frame) {
+        core->AdvanceFrame();
+        core->PrepareHostWrite(base, 1);
+        *guest.At(0) = static_cast<std::byte>(frame);
+        Expect(firstByte(send(consume()), static_cast<std::byte>(frame)), "a new CPU byte reaches staging during setup");
+    }
+    if (!core->Pages().HasBusyIn(base, PageBytes)) {
+        Expect(false, "the third write made the page busy");
+        core->Unregister(base, PageBytes);
+        trackStaging(*core, uploads, false);
+        return;
+    }
+    Expect(consume().empty(), "an unchanged busy page needs no upload");
+
+    const auto whole = [&](const std::vector<PendingUpload>& parts) {
+        return parts.size() == 1 && parts.front().guest == base && parts.front().bytes.size() == PageBytes &&
+            std::memcmp(parts.front().bytes.data(), guest.At(0), PageBytes) == 0;
+    };
+    for (unsigned i = 0; i < 100; ++i) {
+        const auto a = static_cast<std::byte>(i + 4);
+        *guest.At(PageBytes - 1) = a;
+        const auto dirty = consume();
+        *guest.At(PageBytes - 1) = std::byte{0xfe};
+        uploads.NoteDirty(std::array{DirtyRange{base + PageBytes, 1}});
+        uploads.NoteDirty(dirty);
+        *guest.At(PageBytes - 1) = a;
+        const auto restored = consume();
+        const auto pending = uploads.Take();
+        Expect(pending.size() == 2 && pending.back().guest == base && pending.back().bytes.size() == PageBytes &&
+            pending.back().bytes.back() == std::byte{0xfe}, "unaligned pending slab contains B");
+        Expect(whole(send(restored)), "pending B cannot suppress restored A");
+        Expect(consume().empty(), "matching staged A keeps its observation");
+    }
+    *guest.At(0) = std::byte{0xa3};
+    const auto failed = consume();
+    uploads.SetView([](std::uint64_t, std::size_t) -> const std::byte* { throw std::runtime_error("rejected snapshot"); });
+    bool rejected = false;
+    try {
+        uploads.NoteDirty(failed);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "rejected snapshot";
+    }
+    uploads.SetView(nullptr);
+    Expect(rejected && uploads.Take().empty(), "failed copy queued no bytes");
+    Expect(whole(send(consume())), "failed copy must not suppress another attempt");
+    Expect(consume().empty(), "retried full page is settled");
+    const auto before = *guest.At(0);
+    *guest.At(0) = std::byte{0xf1};
+    const auto partial = send({DirtyRange{base, 1}});
+    *guest.At(0) = before;
+    Expect(firstByte(partial, std::byte{0xf1}) && whole(send(consume())), "partial staging invalidates full page equality");
+    Expect(consume().empty(), "full page after a fragment is settled");
+    const auto released = uploads.Release({GuestSpan{base, ChunkBytes}}, {});
+    Expect(!released.empty() && !consume().empty(), "release retires the busy digest");
+    core->Unregister(base, PageBytes);
+    trackStaging(*core, uploads, false);
+}
+
+struct UploadViews {
+    GuestBlock original;
+    GuestBlock replacement;
+    bool moving = true;
+    bool omitted = false;
+    bool alternate = false;
+
+    static UploadViews* current;
+
+    static const std::byte* Resolve(std::uint64_t address, std::size_t bytes) {
+        auto& state = *current;
+        const auto offset = address - state.original.base;
+        if (state.moving && offset < 2 * PageBytes && offset + bytes > PageBytes) {
+            state.alternate = !state.alternate;
+            if (state.alternate) return state.original.At(offset);
+        }
+        return state.replacement.At(offset);
+    }
+
+    static std::vector<std::pair<std::uint64_t, std::uint64_t>> Committed(std::uint64_t address, std::size_t bytes, bool) {
+        if (current->omitted) return {};
+        return {{address, address + bytes}};
+    }
+};
+
+UploadViews* UploadViews::current = nullptr;
+
+void testSupersededUpload(bool retry) {
+    FakeDevice device;
+    Residency residency(device, 0);
+    GpuWritten written;
+    ResidentUploads uploads(residency, UploadViews::Committed, &written);
+    UploadViews views;
+    UploadViews::current = &views;
+    uploads.SetView(UploadViews::Resolve);
+    const auto base = views.original.base;
+    const auto missing = base + PageBytes;
+    views.moving = false;
+    std::memset(views.replacement.At(0), 0x41, ChunkBytes);
+    residency.Add(base, ChunkBytes);
+    uploads.Prepare(base, ChunkBytes, 1);
+    views.moving = true;
+    uploads.NoteDirty(std::vector<DirtyRange>{{missing, PageBytes}});
+    views.moving = false;
+    std::memset(views.replacement.At(PageBytes), 0x42, PageBytes);
+    if (retry) {
+        written.Note(missing + 256, 64, 7);
+        uploads.Evict(2);
+    }
+    std::vector<FlatUpload> flat;
+    UploadByteSlab bytes;
+    uploads.TakeFlat(flat, bytes);
+    std::vector<unsigned> visits(ChunkBytes);
+    bool exact = true;
+    for (const auto& upload : flat) {
+        const auto offset = upload.guest - base;
+        if (offset >= ChunkBytes || upload.dataSize > ChunkBytes - offset || upload.offset != views.original.Mirror(offset) ||
+            upload.dataOffset > bytes.Size() || upload.dataSize > bytes.Size() - upload.dataOffset) {
+            exact = false;
+            continue;
+        }
+        for (std::size_t i = 0; i < upload.dataSize; ++i) {
+            ++visits[offset + i];
+            if (bytes.Data()[upload.dataOffset + i] != *views.replacement.At(offset + i)) exact = false;
+        }
+    }
+    for (std::size_t i = 0; i < visits.size(); ++i) {
+        const bool failed = i >= PageBytes && i < 2 * PageBytes;
+        const bool gpu = i >= PageBytes + 256 && i < PageBytes + 320;
+        if (visits[i] != unsigned(!failed || (retry && !gpu))) exact = false;
+    }
+    Expect(exact, retry ? "no queued copy overwrites a GPU slice or duplicates a recovered byte" : "the old upload omits a failed page before retry");
+    UploadViews::current = nullptr;
+}
+
+void testChangingUploadView(bool full) {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency, UploadViews::Committed);
+    UploadViews views;
+    UploadViews::current = &views;
+    uploads.SetView(UploadViews::Resolve);
+    const auto base = views.original.base;
+    const auto missing = base + PageBytes;
+    const auto first = full ? base : base + 13;
+    const auto end = full ? base + ChunkBytes : base + 3 * PageBytes - 17;
+    std::memset(views.original.At(0), 0x31, ChunkBytes);
+    std::memset(views.replacement.At(0), 0x42, ChunkBytes);
+    residency.Add(base, ChunkBytes);
+    if (full) {
+        Expect(uploads.Prepare(base, ChunkBytes, 1), "initial binding succeeds");
+    } else {
+        Expect(uploads.PrepareFilled(base, ChunkBytes, 1), "dirty binding succeeds");
+        uploads.NoteDirty(std::vector<DirtyRange>{{first, end - first}});
+    }
+    const auto sent = uploads.Take();
+    Expect(sent.size() == 2 && sent[0].guest == first && sent[0].bytes == std::vector<std::byte>(missing - first, std::byte{0x42}) &&
+               sent[1].guest == missing + PageBytes && sent[1].offset == views.original.Mirror(2 * PageBytes) &&
+               sent[1].bytes == std::vector<std::byte>(end - missing - PageBytes, std::byte{0x42}),
+           "a changing alias omits only the unstable page, including on first bind");
+    Expect(!uploads.Pending(), "a failed read cannot spin within a frame");
+    const auto due = [&] {
+        return uploads.PendingOverlaps([&](auto begin, auto stop) { return begin == missing && stop == missing + PageBytes; });
+    };
+    views.omitted = true;
+    uploads.Evict(2);
+    Expect(uploads.Pending() && due(), "only the failed page becomes due");
+    Expect(uploads.Take().empty() && !uploads.Pending(), "an absent page is neither uploaded nor polled again this frame");
+    views.omitted = false;
+    views.moving = false;
+    std::memset(views.replacement.At(PageBytes), 0x59, PageBytes);
+    uploads.Evict(3);
+    Expect(due(), "a later commitment gap cannot erase an earlier failure");
+    std::vector<FlatUpload> flat;
+    UploadByteSlab bytes;
+    uploads.TakeFlat(flat, bytes);
+    Expect(flat.size() == 1 && flat[0].guest == missing && flat[0].offset == views.original.Mirror(PageBytes) && flat[0].dataSize == PageBytes &&
+               std::memcmp(bytes.Data() + flat[0].dataOffset, views.replacement.At(PageBytes), PageBytes) == 0,
+           "the replacement page reaches staging without another dirty note");
+    uploads.Evict(4);
+    Expect(!uploads.Pending() && uploads.Take().empty(), "recovered bytes are consumed once");
+    UploadViews::current = nullptr;
+}
+
+#if defined(_WIN32) || defined(__linux__)
+bool protectUploadPage(std::byte* page, bool close) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    return VirtualProtect(page, PageBytes, close ? PAGE_NOACCESS : PAGE_READWRITE, &previous) != 0;
+#else
+    return ::mprotect(page, PageBytes, close ? PROT_NONE : (PROT_READ | PROT_WRITE)) == 0;
+#endif
+}
+
+void testUnavailableUpload(bool alias) {
+    FakeDevice device;
+    Residency residency(device, 0);
+    GpuWritten written;
+    ResidentUploads uploads(residency, UploadViews::Committed, &written);
+    UploadViews views;
+    UploadViews::current = &views;
+    views.moving = false;
+    if (alias) uploads.SetView(UploadViews::Resolve);
+    const auto base = views.original.base;
+    const auto missing = base + PageBytes;
+    auto* source = (alias ? views.replacement : views.original).At(0);
+    residency.Add(base, ChunkBytes);
+    uploads.PrepareFilled(base, ChunkBytes, 1);
+    std::memset(source, 0x35, 3 * PageBytes);
+    const bool closed = protectUploadPage(source + PageBytes, true);
+    Expect(closed, "test page became inaccessible");
+    if (!closed) return;
+    uploads.NoteDirty(std::vector<DirtyRange>{{base + 7, 3 * PageBytes - 11}});
+    const auto sent = uploads.Take();
+    const bool restored = protectUploadPage(source + PageBytes, false);
+    Expect(restored, "test page became accessible");
+    if (!restored) return;
+    Expect(sent.size() == 2 && sent[0].guest == base + 7 && sent[0].bytes == std::vector<std::byte>(PageBytes - 7, std::byte{0x35}) &&
+               sent[1].guest == missing + PageBytes && sent[1].bytes == std::vector<std::byte>(PageBytes - 4, std::byte{0x35}),
+           "an inaccessible source is excluded from direct and alias copies");
+    std::memset(source + PageBytes, 0x54, PageBytes);
+    written.Note(missing + 256, 64, 7);
+    uploads.Evict(2);
+    uploads.NoteDirty(std::vector<DirtyRange>{{missing, 32}});
+    const auto retry = uploads.Take();
+    Expect(retry.size() == 3 && retry[0].guest == missing && retry[0].bytes == std::vector<std::byte>(32, std::byte{0x54}) &&
+               retry[1].guest == missing + 32 && retry[1].bytes == std::vector<std::byte>(224, std::byte{0x54}) &&
+               retry[2].guest == missing + 320 && retry[2].bytes == std::vector<std::byte>(PageBytes - 320, std::byte{0x54}),
+           "fresh CPU bytes are not retried and a GPU overwrite splits the retry");
+    written.Discard(missing + 256, 64);
+    uploads.Evict(3);
+    Expect(!uploads.Pending(), "retired GPU bytes do not return as CPU retries");
+    UploadViews::current = nullptr;
+}
+#endif
+
+void testPartialUploadRelease() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    residency.Add(guest.base, 3 * ChunkBytes);
+    std::memset(guest.At(2 * ChunkBytes), 0x69, ChunkBytes);
+    uploads.Prepare(guest.base, 3 * ChunkBytes, 1);
+    const auto released = uploads.Release({{guest.base + ChunkBytes, ChunkBytes}}, {});
+    const auto sent = uploads.Take();
+    Expect(released.size() == 1 && sent.size() == 2 && sent[0].guest == guest.base && sent[0].bytes.size() == ChunkBytes &&
+               sent[1].guest == guest.base + 2 * ChunkBytes && sent[1].offset == guest.Mirror(2 * ChunkBytes) &&
+               sent[1].bytes == std::vector<std::byte>(ChunkBytes, std::byte{0x69}),
+           "a released middle chunk splits a queued copy and preserves both surviving offsets");
+}
 
 void testUploadsFollowResidency() {
     FakeDevice device;
@@ -401,6 +772,19 @@ void testReleaseKeepsExcludedAndSharedChunks() {
 }
 
 int main() {
+    testRejectedEvictionKeepsBytesAndSlot();
+    testRejectedRemovePreservesSharedHolder();
+    testReleaseKeepsPendingSlices();
+    testBusyUploadReceipts();
+    testSupersededUpload(false);
+    testSupersededUpload(true);
+    testChangingUploadView(true);
+    testChangingUploadView(false);
+    testPartialUploadRelease();
+#if defined(_WIN32) || defined(__linux__)
+    testUnavailableUpload(false);
+    testUnavailableUpload(true);
+#endif
     testReleasedChunksAreUploadedAgainWhenNeeded();
     testReleaseKeepsExcludedAndSharedChunks();
     testHeldPrefixStopsAtTheFirstUnboundChunk();

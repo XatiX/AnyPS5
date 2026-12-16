@@ -35,12 +35,16 @@ public:
     [[nodiscard]] std::uint64_t BudgetBytes() const;
     void SetBatched(bool enabled);
     [[nodiscard]] bool Queued() const;
-    std::optional<std::pair<VkSemaphore, std::uint64_t>> Flush();
+    [[nodiscard]] VkResult Flush(Graphics::Recorder* recorder, bool required);
+    [[nodiscard]] bool Blocked() const;
+    [[nodiscard]] VkResult Failure() const;
     [[nodiscard]] BindCounts TakeCounts();
 
 private:
-    bool submit(std::span<const VkSparseBufferMemoryBindInfo> buffers, VkSemaphore signal, std::uint64_t value);
-    VkSemaphore timeline();
+    VkResult flush(Graphics::Recorder* recorder);
+    VkResult stop(VkResult result);
+    VkResult submit(std::span<const VkSparseBufferMemoryBindInfo> buffers, VkSemaphore signal, std::uint64_t value);
+    VkResult timeline();
 
     Graphics::Context context;
     mutable std::mutex mutex;
@@ -50,6 +54,11 @@ private:
     std::map<std::uint64_t, std::vector<VkSparseMemoryBind>> queued;
     VkSemaphore bindTimeline = VK_NULL_HANDLE;
     std::uint64_t bindValue = 0;
+    std::optional<std::pair<VkSemaphore, std::uint64_t>> outstanding;
+    bool blocked = false;
+    bool recorderSignal = false;
+    VkResult failure = VK_SUCCESS;
+    VkFence unresolved = VK_NULL_HANDLE;
     BindCounts counts;
 };
 

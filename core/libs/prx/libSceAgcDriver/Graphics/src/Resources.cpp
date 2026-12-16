@@ -18,6 +18,10 @@
 #include <cstring>
 #endif
 
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#endif
+
 namespace AgcDriver::Graphics {
 void WriteCheckpointSentinel(const Context& context, VkCommandBuffer commands);
 
@@ -486,6 +490,9 @@ void CommandBatch::Submit() {
     submission.pCommandBuffers = &commands;
     timing.Mark("command_end");
     DestroyDeferredAtIdle(context);
+#if ANYPS5_UNIFIED
+    Check(Unified::ResidencyService::Get().BindFailure(), "sparse residency before submit");
+#endif
     Check([&] { std::shared_lock gate(GuestMemory::SubmitGate()); return context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence); }(), "vkQueueSubmit graphics");
     pending = true;
     submitted = true;

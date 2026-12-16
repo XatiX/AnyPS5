@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -23,6 +25,13 @@ class IRenderingWait {
 public:
     virtual ~IRenderingWait() = default;
     virtual void Wait() = 0;
+    virtual std::optional<bool> Poll() { return std::nullopt; }
+    void ExcludeUnsubmitted(std::uint64_t ticket) {
+        if (ticket != 0) unsubmitted.push_back(ticket);
+    }
+
+protected:
+    std::vector<std::uint64_t> unsubmitted;
 };
 
 struct FlipInfo {
@@ -40,6 +49,7 @@ public:
 class IFlipRequest {
 public:
     virtual ~IFlipRequest() = default;
+    virtual std::uint64_t ReuseTicket() const noexcept { return 0; }
     virtual void GpuReady(const std::shared_ptr<FrameTiming>& timing) = 0;
     virtual void Fail(std::exception_ptr error) noexcept = 0;
 };

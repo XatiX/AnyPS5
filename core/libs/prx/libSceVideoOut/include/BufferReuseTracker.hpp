@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
+#include <span>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -19,9 +21,13 @@ public:
         return ticket;
     }
     std::uint64_t Capture() const { return _issued; }
-    bool IsComplete(std::uint64_t through) const {
+    bool IsComplete(std::uint64_t through, std::span<const std::uint64_t> unsubmitted = {}) const {
         if (through > _issued) throw std::invalid_argument("VideoOut: unissued buffer fence");
-        return _pending.empty() || *_pending.begin() > through;
+        for (const auto ticket : _pending) {
+            if (ticket > through) break;
+            if (std::find(unsubmitted.begin(), unsubmitted.end(), ticket) == unsubmitted.end()) return false;
+        }
+        return true;
     }
     void Complete(std::uint64_t ticket) noexcept {
         if (_pending.erase(ticket) != 1) std::terminate();

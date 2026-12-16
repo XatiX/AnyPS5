@@ -210,6 +210,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     std::chrono::steady_clock::time_point queuedAt;
 
     ~FlipRequest() override;
+    std::uint64_t ReuseTicket() const noexcept override { return reuseTicket; }
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) override;
     void Fail(std::exception_ptr error) noexcept override;
     void Cancel() noexcept;
