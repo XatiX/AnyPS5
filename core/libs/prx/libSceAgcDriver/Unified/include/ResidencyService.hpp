@@ -71,7 +71,8 @@ public:
     void ReleaseInlineReadBack(InlineReadBack& readBack);
     [[nodiscard]] bool Pending() const;
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
-    std::size_t Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept);
+    [[nodiscard]] std::optional<std::size_t> Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required = false);
+    [[nodiscard]] VkResult BindFailure() const { return bindFailure.load(std::memory_order_acquire); }
     void AdvanceFrame();
     void SetKeep(Residency::Keep next);
     void SetBatchedBinds(bool enabled);
@@ -147,6 +148,8 @@ private:
     std::uint64_t ownerRanges = 0;
     std::atomic<std::uint64_t> frame{1};
     std::atomic<bool> attached{false};
+    std::atomic<bool> bindBlocked{false};
+    std::atomic<VkResult> bindFailure{VK_SUCCESS};
     std::atomic<bool> pendingWork{false};
     std::atomic<bool> refused{false};
     std::atomic<std::uint64_t> detaches{0};

@@ -661,7 +661,10 @@ bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
     if (!ServesOwned()) return 0;
     const auto start = std::chrono::steady_clock::now();
-    const auto recorded = ResidencyService::Get().Record(commands, kept);
+    auto& service = ResidencyService::Get();
+    const auto result = service.Record(commands, kept, true);
+    if (!result) Graphics::Check(service.BindFailure(), "sparse residency before recording");
+    const auto recorded = result.value();
     if (recorded != 0) {
         auto& totals = Counts();
         totals.ownedRecords.fetch_add(1, std::memory_order_relaxed);

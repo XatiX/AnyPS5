@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@ VkBuffer bufferOf(std::uint64_t handle) {
 VulkanResidency::VulkanResidency(const Graphics::Context& context) : context(context) {}
 
 VulkanResidency::~VulkanResidency() {
+    if (unresolved != VK_NULL_HANDLE || (outstanding && failure != VK_ERROR_DEVICE_LOST)) return;
     if (bindTimeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, bindTimeline, nullptr);
     for (const auto memory : poolMemory) {
         if (memory != VK_NULL_HANDLE) Graphics::MemoryAccounting::Free(context, memory);
@@ -42,7 +44,7 @@ bool VulkanResidency::Supported(const Graphics::Context& context) {
 
 bool VulkanResidency::CreatePool(std::uint32_t pool) {
     std::lock_guard lock(mutex);
-    if (!type) return false;
+    if (failure != VK_SUCCESS || !type) return false;
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
     info.allocationSize = PoolBytes;
@@ -56,7 +58,7 @@ bool VulkanResidency::CreatePool(std::uint32_t pool) {
 
 void VulkanResidency::DestroyPool(std::uint32_t pool) {
     std::lock_guard lock(mutex);
-    if (pool >= poolMemory.size() || poolMemory[pool] == VK_NULL_HANDLE) return;
+    if (unresolved != VK_NULL_HANDLE || (outstanding && failure != VK_ERROR_DEVICE_LOST) || pool >= poolMemory.size() || poolMemory[pool] == VK_NULL_HANDLE) return;
     Graphics::MemoryAccounting::Free(context, poolMemory[pool]);
     poolMemory[pool] = VK_NULL_HANDLE;
 }
@@ -102,43 +104,48 @@ std::optional<DeviceBuffer> VulkanResidency::CreateBuffer(std::uint64_t bytes) {
 }
 
 void VulkanResidency::DestroyBuffer(std::uint64_t handle) {
-    if (handle != 0) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, bufferOf(handle), nullptr);
+    if (unresolved == VK_NULL_HANDLE && (!outstanding || failure == VK_ERROR_DEVICE_LOST) && handle != 0) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, bufferOf(handle), nullptr);
 }
 
 bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> binds) {
     if (binds.empty()) return true;
     std::vector<VkSparseMemoryBind> sparse;
     sparse.reserve(binds.size());
-    {
-        std::lock_guard lock(mutex);
-        for (const auto& bind : binds) {
-            if (bind.bound && (bind.chunk.pool >= poolMemory.size() || poolMemory[bind.chunk.pool] == VK_NULL_HANDLE)) return false;
-            const auto memory = bind.bound ? poolMemory[bind.chunk.pool] : VK_NULL_HANDLE;
-            sparse.push_back({bind.offset, ChunkBytes, memory, bind.bound ? bind.chunk.index * ChunkBytes : 0, 0});
-        }
-        if (batched && std::ranges::all_of(binds, &ChunkBind::bound)) {
-            auto& list = queued[handle];
-            list.insert(list.end(), sparse.begin(), sparse.end());
-            counts.queued += sparse.size();
-            return true;
-        }
+    std::lock_guard lock(mutex);
+    if (failure != VK_SUCCESS) return false;
+    for (const auto& bind : binds) {
+        if (bind.bound && (bind.chunk.pool >= poolMemory.size() || poolMemory[bind.chunk.pool] == VK_NULL_HANDLE)) return false;
+        const auto memory = bind.bound ? poolMemory[bind.chunk.pool] : VK_NULL_HANDLE;
+        sparse.push_back({bind.offset, ChunkBytes, memory, bind.bound ? bind.chunk.index * ChunkBytes : 0, 0});
     }
-    const auto pending = Flush();
+    if (batched && std::ranges::all_of(binds, &ChunkBind::bound)) {
+        auto& list = queued[handle];
+        list.insert(list.end(), sparse.begin(), sparse.end());
+        counts.queued += sparse.size();
+        return true;
+    }
+    blocked = flush(nullptr) != VK_SUCCESS;
+    if (blocked) return false;
     const VkSparseBufferMemoryBindInfo bufferBinds{bufferOf(handle), static_cast<std::uint32_t>(sparse.size()), sparse.data()};
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
     bind.bufferBindCount = 1;
     bind.pBufferBinds = &bufferBinds;
     VkTimelineSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    if (pending) {
+    if (recorderSignal) {
         waitInfo.waitSemaphoreValueCount = 1;
-        waitInfo.pWaitSemaphoreValues = &pending->second;
+        waitInfo.pWaitSemaphoreValues = &bindValue;
         bind.waitSemaphoreCount = 1;
-        bind.pWaitSemaphores = &pending->first;
+        bind.pWaitSemaphores = &bindTimeline;
         bind.pNext = &waitInfo;
     }
     const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
-    if (context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) return false;
+    const auto created = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence);
+    if (created != VK_SUCCESS) {
+        if (created == VK_ERROR_DEVICE_LOST) stop(created);
+        return false;
+    }
+    const auto waitFence = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     VkResult submitted = VK_SUCCESS;
     VkResult waited = VK_SUCCESS;
@@ -152,17 +159,37 @@ bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> bind
             std::shared_lock gate(GuestMemory::SubmitGate());
             return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         }();
-        if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (submitted == VK_SUCCESS) {
+            waited = waitFence(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST) waited = waitFence(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
     }
-    context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
-    {
-        std::lock_guard lock(mutex);
-        ++counts.syncCalls;
-        ++counts.calls;
-        counts.chunks += sparse.size();
-        counts.nanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-    }
+    ++counts.syncCalls;
+    ++counts.calls;
+    counts.chunks += sparse.size();
+    counts.nanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST) unresolved = fence;
+    else context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
+    if (submitted == VK_ERROR_DEVICE_LOST) stop(submitted);
+    if (waited != VK_SUCCESS) stop(waited);
+    if (submitted == VK_SUCCESS && waited == VK_SUCCESS) recorderSignal = false;
     return submitted == VK_SUCCESS && waited == VK_SUCCESS;
+}
+
+VkResult VulkanResidency::stop(VkResult result) {
+    failure = result;
+    if (result == VK_ERROR_DEVICE_LOST) Graphics::ReportDeviceLost();
+    return result;
+}
+
+bool VulkanResidency::Blocked() const {
+    std::lock_guard lock(mutex);
+    return blocked || failure != VK_SUCCESS;
+}
+
+VkResult VulkanResidency::Failure() const {
+    std::lock_guard lock(mutex);
+    return failure;
 }
 
 void VulkanResidency::SetBatched(bool enabled) {
@@ -172,52 +199,76 @@ void VulkanResidency::SetBatched(bool enabled) {
 
 bool VulkanResidency::Queued() const {
     std::lock_guard lock(mutex);
-    return !queued.empty();
+    return !queued.empty() || outstanding.has_value();
 }
 
-VkSemaphore VulkanResidency::timeline() {
-    if (bindTimeline != VK_NULL_HANDLE) return bindTimeline;
+VkResult VulkanResidency::timeline() {
+    if (bindTimeline != VK_NULL_HANDLE) return VK_SUCCESS;
     VkSemaphoreTypeCreateInfo typeInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     typeInfo.initialValue = 0;
     const VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &typeInfo};
-    if (context.Function<PFN_vkCreateSemaphore>("vkCreateSemaphore")(context.device, &info, nullptr, &bindTimeline) != VK_SUCCESS) bindTimeline = VK_NULL_HANDLE;
-    return bindTimeline;
+    const auto result = context.Function<PFN_vkCreateSemaphore>("vkCreateSemaphore")(context.device, &info, nullptr, &bindTimeline);
+    if (result != VK_SUCCESS) bindTimeline = VK_NULL_HANDLE;
+    return result;
 }
 
-std::optional<std::pair<VkSemaphore, std::uint64_t>> VulkanResidency::Flush() {
-    std::map<std::uint64_t, std::vector<VkSparseMemoryBind>> taken;
-    VkSemaphore signal = VK_NULL_HANDLE;
-    std::uint64_t value = 0;
-    {
-        std::lock_guard lock(mutex);
-        if (queued.empty()) return std::nullopt;
-        signal = timeline();
-        if (signal == VK_NULL_HANDLE) return std::nullopt;
-        taken.swap(queued);
-        value = ++bindValue;
-    }
-    std::vector<VkSparseBufferMemoryBindInfo> buffers;
-    std::size_t chunks = 0;
-    for (const auto& [handle, list] : taken) {
-        buffers.push_back({bufferOf(handle), static_cast<std::uint32_t>(list.size()), list.data()});
-        chunks += list.size();
-    }
-    const auto start = std::chrono::steady_clock::now();
-    const bool sent = submit(buffers, signal, value);
+VkResult VulkanResidency::Flush(Graphics::Recorder* recorder, bool required) {
     std::lock_guard lock(mutex);
-    ++counts.calls;
-    counts.chunks += chunks;
-    counts.nanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-    if (!sent) return std::nullopt;
-    return std::pair{signal, value};
+    auto result = flush(recorder);
+    if (required && result != VK_SUCCESS && failure == VK_SUCCESS) {
+        result = flush(recorder);
+        if (result != VK_SUCCESS && failure == VK_SUCCESS) stop(result);
+    }
+    blocked = result != VK_SUCCESS;
+    return result;
 }
 
-bool VulkanResidency::submit(std::span<const VkSparseBufferMemoryBindInfo> buffers, VkSemaphore signal, std::uint64_t value) {
+VkResult VulkanResidency::flush(Graphics::Recorder* recorder) {
+    if (failure != VK_SUCCESS) return failure;
+    if (!queued.empty() && !outstanding) {
+        const auto created = timeline();
+        if (created != VK_SUCCESS) return created == VK_ERROR_DEVICE_LOST ? stop(created) : created;
+        std::vector<VkSparseBufferMemoryBindInfo> buffers;
+        std::size_t chunks = 0;
+        for (const auto& [handle, list] : queued) {
+            buffers.push_back({bufferOf(handle), static_cast<std::uint32_t>(list.size()), list.data()});
+            chunks += list.size();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const auto sent = submit(buffers, bindTimeline, bindValue + 1);
+        ++counts.calls;
+        counts.chunks += chunks;
+        counts.nanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        if (sent != VK_SUCCESS) return sent == VK_ERROR_DEVICE_LOST ? stop(sent) : sent;
+        queued.clear();
+        outstanding.emplace(bindTimeline, ++bindValue);
+    }
+    if (!outstanding) return VK_SUCCESS;
+    const auto& [signal, value] = *outstanding;
+    if (recorder != nullptr) {
+        recorder->HoldNextSubmit(signal, value);
+    } else {
+        const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &signal, &value};
+        const auto waited = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, UINT64_MAX);
+        if (waited != VK_SUCCESS) return waited == VK_ERROR_DEVICE_LOST ? stop(waited) : waited;
+    }
+    recorderSignal = recorder != nullptr;
+    outstanding.reset();
+    return queued.empty() ? VK_SUCCESS : flush(recorder);
+}
+
+VkResult VulkanResidency::submit(std::span<const VkSparseBufferMemoryBindInfo> buffers, VkSemaphore signal, std::uint64_t value) {
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
     bind.bufferBindCount = static_cast<std::uint32_t>(buffers.size());
     bind.pBufferBinds = buffers.data();
     VkTimelineSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    if (bindValue != 0) {
+        signalInfo.waitSemaphoreValueCount = 1;
+        signalInfo.pWaitSemaphoreValues = &bindValue;
+        bind.waitSemaphoreCount = 1;
+        bind.pWaitSemaphores = &signal;
+    }
     signalInfo.signalSemaphoreValueCount = 1;
     signalInfo.pSignalSemaphoreValues = &value;
     bind.signalSemaphoreCount = 1;
@@ -229,7 +280,7 @@ bool VulkanResidency::submit(std::span<const VkSparseBufferMemoryBindInfo> buffe
     if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
     else if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) recordLock.lock();
     std::shared_lock gate(GuestMemory::SubmitGate());
-    return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, VK_NULL_HANDLE) == VK_SUCCESS;
+    return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, VK_NULL_HANDLE);
 }
 
 BindCounts VulkanResidency::TakeCounts() {

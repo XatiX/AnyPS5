@@ -73,6 +73,10 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #endif
 
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#endif
+
 namespace AgcDriver::Graphics {
 
 namespace {
@@ -5757,6 +5761,9 @@ void Recorder::Submit() {
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
+#if ANYPS5_UNIFIED
+    Check(Unified::ResidencyService::Get().BindFailure(), "sparse residency before recording submission");
+#endif
     flushDeferredDispatch();
     if (!open->keyStores.empty()) recordKeyStores(false);
     if (open->renderPass.open) endOpenRenderPass(PassBreak::NewBatch);
@@ -5835,6 +5842,9 @@ void Recorder::Submit() {
     const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     DestroyDeferredAtIdle(context);
+#if ANYPS5_UNIFIED
+    Check(Unified::ResidencyService::Get().BindFailure(), "sparse residency before submit");
+#endif
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = [&] {

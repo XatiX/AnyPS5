@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <span>
@@ -12,7 +13,7 @@
 namespace AgcDriver::Unified::Loop {
 
 using InterruptHook = void (*)(void* owner, std::uint32_t queue, std::uint32_t context);
-using CompletionHook = void (*)(void* owner, std::uint64_t serial);
+using CompletionHook = void (*)(void* owner, std::uint64_t serial, std::exception_ptr failure);
 
 struct LoopCounts {
     std::uint64_t draws = 0;

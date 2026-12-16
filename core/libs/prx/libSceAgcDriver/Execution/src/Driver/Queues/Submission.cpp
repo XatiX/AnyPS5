@@ -1280,8 +1280,12 @@ void Driver::enqueue(Submission submission) {
         const bool routeOwned = Unified::Record::RecordActive() && Unified::Loop::OwnsLoop() && submission.rewindTail == nullptr;
         if (routeOwned) {
             Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) { static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context); }, this);
-            Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial) {
+            Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial, std::exception_ptr error) {
                 auto* self = static_cast<Driver*>(owner);
+                if (error) {
+                    if (!self->Failed()) self->ReportFailure(error);
+                    return;
+                }
                 self->markCompleted(serial);
                 if (self->completedWaiters.load(std::memory_order_seq_cst) != 0u) {
                     {

@@ -44,10 +44,11 @@ struct Probe {
     VkFence fence{};
     VkResult syncResult = VK_SUCCESS;
     VkResult fenceResult = VK_SUCCESS;
+    unsigned graphics{};
     unsigned syncBinds{}, unbinds{}, fenceWaits{}, destroyed{};
     VkBuffer source{};
     VkDeviceSize sourceOffset{};
-    bool wrongOwner{}, dedicated{};
+    bool wrongOwner{}, dedicated{}, transientFence{}, transientBind{};
 } probe;
 
 template<class T> T handle() { return reinterpret_cast<T>(probe.next++); }
@@ -108,6 +109,7 @@ VkResult bindSparse(VkQueue queue, std::uint32_t count, const VkBindSparseInfo* 
     require(signal && signal->signalSemaphoreValueCount == 1 && info->signalSemaphoreCount == 1 &&
             info->pSignalSemaphores[0] == probe.timeline, "missing bind signal");
     ++probe.attempts;
+    if (probe.transientBind && probe.attempts == 2) probe.bindResult = VK_SUCCESS;
     if (probe.bindResult == VK_SUCCESS) {
         require(signal->pSignalSemaphoreValues[0] != 0, "zero signal value");
         probe.accepted = {info->pSignalSemaphores[0], signal->pSignalSemaphoreValues[0]};
@@ -142,6 +144,18 @@ void copyBuffer(VkCommandBuffer, VkBuffer src, VkBuffer dst, std::uint32_t count
 PFN_vkVoidFunction resolve(VkDevice, const char* name) {
     const std::string_view key(name);
 #define ENTRY(symbol, fn) if (key == #symbol) return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_##symbol>(fn))
+    ENTRY(vkAllocateCommandBuffers, [](VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* out) {
+        *out = handle<VkCommandBuffer>();
+        return VK_SUCCESS;
+    });
+    ENTRY(vkFreeCommandBuffers, [](VkDevice, VkCommandPool, std::uint32_t, const VkCommandBuffer*) {});
+    ENTRY(vkBeginCommandBuffer, [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; });
+    ENTRY(vkEndCommandBuffer, [](VkCommandBuffer) { return VK_SUCCESS; });
+    ENTRY(vkResetFences, [](VkDevice, std::uint32_t, const VkFence*) { return VK_SUCCESS; });
+    ENTRY(vkQueueSubmit, [](VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence) {
+        ++probe.graphics;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    });
     ENTRY(vkCreateBuffer, createBuffer);
     ENTRY(vkGetBufferMemoryRequirements, requirements);
     ENTRY(vkAllocateMemory, allocate);
@@ -169,6 +183,7 @@ PFN_vkVoidFunction resolve(VkDevice, const char* name) {
             require(count == 1 && fences[0] == probe.fence, "wait on wrong fence");
             ++probe.fenceWaits;
         }
+        if (probe.transientFence && probe.fenceWaits == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
         return probe.fenceResult;
     });
     ENTRY(vkDestroyFence, [](VkDevice, VkFence, const VkAllocationCallbacks*) { ++probe.destroyed; });

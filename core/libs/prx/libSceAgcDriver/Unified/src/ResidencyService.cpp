@@ -98,6 +98,8 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
         std::fputs("[recode-residency] the device has no sparse residency buffers or device addresses; residency off\n", stderr);
         return false;
     }
+    bindBlocked.store(false, std::memory_order_release);
+    bindFailure.store(VK_SUCCESS, std::memory_order_release);
     context.emplace(graphics);
     device = std::make_unique<VulkanResidency>(*context);
     device->SetBatched(batchedBinds);
@@ -249,7 +251,7 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached()) return;
     const MemoryCore::OpensOwnedReads opens;
     uploads->NoteDirty(ranges);
-    if (served.empty()) {
+    if (served.empty() || bindBlocked.load(std::memory_order_acquire)) {
         refreshPendingLocked();
         return;
     }
@@ -267,6 +269,7 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
     if (!Attached() || size == 0) return std::nullopt;
     BindLock lock(*this, BindLock::Work::Prepare);
     if (!Attached()) return std::nullopt;
+    if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
     struct PendingSync {
         ResidencyService& service;
         ~PendingSync() { service.refreshPendingLocked(); }
@@ -310,6 +313,7 @@ bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocati
     if (!Attached()) return false;
     BindLock lock(*this, BindLock::Work::Prepare);
     if (!Attached()) return false;
+    if (bindBlocked.load(std::memory_order_acquire)) return false;
     struct PendingSync {
         ResidencyService& service;
         ~PendingSync() { service.refreshPendingLocked(); }
@@ -356,6 +360,7 @@ void ResidencyService::MapImports(std::uint64_t serial, std::shared_ptr<const st
     }
     BindLock lock(*this, BindLock::Work::Prepare);
     if (!Attached()) return;
+    if (bindBlocked.load(std::memory_order_acquire)) return;
     const auto now = frame.load(std::memory_order_relaxed);
     if (std::find(importStamps.begin(), importStamps.end(), std::pair(serial, now)) == importStamps.end()) {
         importStamps[importStampNext++ % importStamps.size()] = {serial, now};
@@ -374,7 +379,7 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address
     if (!Attached() || size == 0) return missing;
     std::lock_guard lock(mutex);
     for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
-        if (!ledger->Translate(page, ChunkBytes)) missing.push_back(page);
+        if (bindBlocked.load(std::memory_order_acquire) || !ledger->Translate(page, ChunkBytes)) missing.push_back(page);
     }
     return missing;
 }
@@ -401,7 +406,7 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
             }
             if (!allHit) break;
         }
-        if (allHit) return missing;
+        if (allHit && !bindBlocked.load(std::memory_order_acquire)) return missing;
     }
     std::lock_guard lock(mutex);
     if (ledger == nullptr) return missing;
@@ -416,6 +421,10 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
         if (address == 0 || size == 0) continue;
         for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
             const auto slot = (page / ChunkBytes) & (mappedChunkCache.size() - 1u);
+            if (bindBlocked.load(std::memory_order_acquire)) {
+                if (std::ranges::find(missing, page) == missing.end()) missing.push_back(page);
+                continue;
+            }
             if (mappedChunkCache[slot].load(std::memory_order_relaxed) == (page | 1u)) continue;
             if (ledger->Translate(page, ChunkBytes)) {
                 mappedChunkCache[slot].store(page | 1u, std::memory_order_release);
@@ -430,6 +439,7 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
 std::shared_ptr<Graphics::Buffer> ResidencyService::MirrorTable() const {
     if (!Attached()) return nullptr;
     std::lock_guard lock(mutex);
+    if (bindBlocked.load(std::memory_order_acquire)) return nullptr;
     return mirrorTable;
 }
 
@@ -483,6 +493,7 @@ void ResidencyService::ensureSettleFunctions(const Graphics::Context& c) {
 std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (!Attached() || ranges.empty() || !ReadsOffGpuMutex()) return std::nullopt;
     std::unique_lock lock(mutex);
+    if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
     std::vector<PendingUpload> pieces;
     std::size_t total = 0;
     for (const auto& [address, bytes] : ranges) {
@@ -642,6 +653,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
     std::vector<PendingUpload> pieces;
     if (!Attached() || ranges.empty()) return pieces;
     std::unique_lock lock(mutex);
+    if (bindBlocked.load(std::memory_order_acquire)) return pieces;
     std::size_t total = 0;
     for (const auto& [address, bytes] : ranges) {
         const auto end = address + bytes;
@@ -749,6 +761,7 @@ std::optional<ResidencyService::InlineReadBack> ResidencyService::RecordInlineRe
     std::size_t total = 0;
     {
         std::lock_guard lock(mutex);
+        if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
         for (const auto& [address, bytes] : ranges) {
             const auto end = address + bytes;
             for (auto at = address; at < end;) {
@@ -867,6 +880,7 @@ bool ResidencyService::Prepare(std::uint64_t address, std::uint64_t size) {
     if (!Attached()) return false;
     BindLock lock(*this, BindLock::Work::Prepare);
     if (!Attached()) return false;
+    if (bindBlocked.load(std::memory_order_acquire)) return false;
     const MemoryCore::OpensOwnedReads opens;
     const bool ready = uploads->Prepare(address, size, frame.load(std::memory_order_relaxed));
     refreshPendingLocked();
@@ -918,6 +932,7 @@ std::uint64_t ResidencyService::ReleaseIdle(std::uint64_t idleFrames, std::vecto
     if (found.empty()) return 0;
     BindLock lock(*this, BindLock::Work::Submit);
     if (!Attached()) return 0;
+    if (bindBlocked.load(std::memory_order_acquire)) return 0;
     std::vector<GuestSpan> idle;
     for (auto [granule, stamp] : found) {
         if (!useStamps[granule].compare_exchange_strong(stamp, 0u, std::memory_order_relaxed)) continue;
@@ -927,7 +942,10 @@ std::uint64_t ResidencyService::ReleaseIdle(std::uint64_t idleFrames, std::vecto
     }
     if (idle.empty()) return 0;
     const auto released = uploads->Release(idle, merged);
-    if (released.empty()) return 0;
+    if (released.empty()) {
+        refreshPendingLocked();
+        return 0;
+    }
     std::uint64_t total = 0;
     for (const auto& span : released) total += span.size;
     ++idleReleases;
@@ -940,6 +958,7 @@ std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std
     if (!Attached()) return std::nullopt;
     NoteUse(address, size);
     std::lock_guard lock(mutex);
+    if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
     return ledger->Translate(address, size);
 }
 
@@ -952,7 +971,7 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     if (!Attached() || size == 0) return {0u, 0u};
     const auto windowStart = MirrorGuestBase();
     if (address < windowStart || address + size > MirrorWindowEnd()) return {0u, 0u};
-    if (lockFreeMapped()) {
+    if (lockFreeMapped() && !bindBlocked.load(std::memory_order_acquire)) {
         const auto unbinds = Residency::Unbinds();
         const auto detachGen = detaches.load(std::memory_order_acquire);
         const auto device = windowDevice.load(std::memory_order_acquire);
@@ -965,13 +984,14 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
                     break;
                 }
             }
-            if (allHit && Residency::Unbinds() == unbinds) {
+            if (allHit && Residency::Unbinds() == unbinds && !bindBlocked.load(std::memory_order_acquire)) {
                 NoteUse(address, size);
                 return {device + (address - windowStart), size};
             }
         }
     }
     std::lock_guard lock(mutex);
+    if (bindBlocked.load(std::memory_order_acquire)) return {0u, 0u};
     NoteUse(address, size);
     const auto held = ledger->HeldPrefix(address, size);
     if (held == 0u) return {0u, 0u};
@@ -1030,6 +1050,10 @@ std::shared_ptr<Graphics::Buffer> ResidencyService::staging(std::size_t bytes) {
 }
 
 void ResidencyService::refreshPendingLocked() {
+    if (device && device->Blocked()) {
+        bindBlocked.store(true, std::memory_order_release);
+        if (const auto failure = device->Failure(); failure != VK_SUCCESS) bindFailure.store(failure, std::memory_order_release);
+    }
     pendingWork.store((uploads != nullptr && uploads->Pending()) || (device != nullptr && device->Queued()), std::memory_order_release);
 }
 
@@ -1050,18 +1074,17 @@ void ResidencyService::SetBatchedBinds(bool enabled) {
     if (device) device->SetBatched(enabled);
 }
 
-std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
+std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required) {
     if (!Attached()) return 0;
     BindLock lock(*this, BindLock::Work::Submit);
     if (!Attached()) return 0;
-    if (const auto hold = device->Flush()) {
-        if (context->recorder != nullptr) {
-            context->recorder->HoldNextSubmit(hold->first, hold->second);
-        } else {
-            const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &hold->first, &hold->second};
-            context->Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context->device, &wait, UINT64_MAX);
-        }
+    if (BindFailure() != VK_SUCCESS) return std::nullopt;
+    const auto ordered = device->Flush(context->recorder, required);
+    if (ordered != VK_SUCCESS) {
+        refreshPendingLocked();
+        return std::nullopt;
     }
+    bindBlocked.store(false, std::memory_order_release);
     const auto now = frame.load(std::memory_order_relaxed);
     if (touchedFrame != now) {
         ledger->TouchAll(served, now, servedVersion);
@@ -1147,6 +1170,7 @@ void ResidencyService::AdvanceFrame() {
     if (!Attached()) return;
     BindLock lock(*this, BindLock::Work::Submit);
     if (!Attached()) return;
+    if (bindBlocked.load(std::memory_order_acquire)) return;
     ledger->SetBudget(device->BudgetBytes());
     uploads->Evict(now);
     refreshPendingLocked();
@@ -1267,6 +1291,7 @@ std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet,
     merge(hulls);
     BindLock lock(*this, BindLock::Work::Submit);
     if (!Attached()) return 0;
+    if (bindBlocked.load(std::memory_order_acquire)) return 0;
     const auto forImages = [&](std::uint64_t address, std::uint64_t end) {
         const auto found = imageServed.find(address);
         return found != imageServed.end() && end <= found->second;
@@ -1276,7 +1301,10 @@ std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet,
     }
     merge(excluded);
     const auto released = uploads->Release(quiet, excluded);
-    if (released.empty()) return 0;
+    if (released.empty()) {
+        refreshPendingLocked();
+        return 0;
+    }
     if (std::erase_if(served, [&](const auto& entry) { return forImages(entry.first, entry.second) && within(hulls, entry.first, entry.second); }) != 0u) ++servedVersion;
     std::erase_if(imageServed, [&](const auto& entry) { return !served.contains(entry.first); });
     std::uint64_t bytes = 0;
