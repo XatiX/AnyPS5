@@ -44,6 +44,87 @@ void Expect(bool condition, const char* what) {
 enum class PacketKind { Wait, Release, Event };
 enum class PacketPage { Writable, ReadOnly, FailedOpen, RemappedReadOnly };
 
+void testPatchDuringLockedOpen(bool reject) {
+    auto& core = MemoryCore::Get();
+    auto* packet = static_cast<std::uint32_t*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(packet != MAP_FAILED, "map packet for locked open");
+    if (packet == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(packet);
+    const std::array<std::uint32_t, 8> original{0xc0064900u, 0, 2u << 29u, 0, 0, 7, 8, 9};
+    std::copy(original.begin(), original.end(), packet);
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+
+    enum class Step { Start, Opening, Resume, Done };
+    static std::atomic<Step> step;
+    static bool nestedRefused;
+    nestedRefused = false;
+    step.store(Step::Start);
+    core.Protection().Track([](std::uintptr_t at, std::size_t bytes, std::uint32_t mode, bool* held) {
+        if (GuestArena::GuestArenaFastHostWrites_nid_no_patch()) {
+            GuestArena::HostWrite nested(reinterpret_cast<void*>(at + 64), 4);
+            nestedRefused = !nested.Open();
+        }
+        step.store(Step::Opening);
+        step.notify_all();
+        step.wait(Step::Opening);
+        return GuestArena::GuestArenaTrackProtect_nid_no_patch(at, bytes, mode, held);
+    });
+    bool prepared = false;
+    std::thread opener([&] {
+        prepared = core.PrepareHostWrite(base + 128, 4);
+        step.store(Step::Done);
+        step.notify_all();
+    });
+    step.wait(Step::Start);
+    const auto before = HostMapping::Find(base, "packet pending locked open");
+    Expect(step.load() == Step::Opening && before && before->readable && !before->writable &&
+           core.Pages().StateOf(base) == PageState::CpuDirty && !core.Pages().OpeningForWrite(base),
+           "locked opener publishes dirty before applying the physical change without a fault bit");
+
+    static bool deny;
+    static unsigned calls;
+    deny = reject;
+    calls = 0;
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch([](std::uintptr_t at, std::size_t bytes) {
+        ++calls;
+        step.store(Step::Resume);
+        step.notify_all();
+        return !deny && MemoryCore::Get().PrepareHostWrite(at, bytes);
+    });
+    bool patched = false;
+    bool refused = false;
+    try {
+        patched = sceAgcQueueEndOfPipeActionPatchAddress(packet, reinterpret_cast<const volatile Label*>(0x123456789ab8ull)) == 0;
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()) == "sceAgcQueueEndOfPipeActionPatchAddress: packet is not writable";
+        if (!reject) std::fprintf(stderr, "locked open: %s\n", error.what());
+    }
+    step.store(Step::Resume);
+    step.notify_all();
+    opener.join();
+    core.Protection().Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch([](std::uintptr_t at, std::size_t bytes) {
+        return MemoryCore::Get().PrepareHostWrite(at, bytes);
+    });
+    Expect(!GuestArena::GuestArenaFastHostWrites_nid_no_patch() || nestedRefused, "a nested fast write cannot wait for its own locked open");
+    auto expected = original;
+    if (!reject) {
+        expected[3] = 0x56789ab8u;
+        expected[4] = 0x1234u;
+    }
+    const auto opened = HostMapping::Find(base, "packet after locked open");
+    Expect(prepared && opened && opened->writable, "first writer completes its own open");
+    Expect(calls == 1 && patched == !reject && refused == reject && std::equal(expected.begin(), expected.end(), packet),
+           reject ? "locked open honors a rejecting gate without copying" : "packet patch joins a locked open");
+    const auto dirty = core.ConsumeDirty();
+    const auto rearmed = HostMapping::Find(base, "packet after locked open consume");
+    Expect(dirty == std::vector<DirtyRange>{{base, PageBytes}} && rearmed && !rearmed->writable && core.ConsumeDirty().empty(),
+           "locked open leaves no pin and reports the dirty page once");
+    core.Unregister(base, PageBytes);
+    ::munmap(packet, PageBytes);
+}
+
 void testPatchDuringOpening(PacketKind command, PacketPage kind) {
     const bool readOnly = kind == PacketPage::ReadOnly || kind == PacketPage::RemappedReadOnly;
     const bool failed = kind == PacketPage::FailedOpen;
@@ -517,6 +598,8 @@ int main() {
     testPinnedWriteSurvivesConsume();
     testReadOnlyRetry(false);
     testReadOnlyRetry(true);
+    testPatchDuringLockedOpen(false);
+    testPatchDuringLockedOpen(true);
     core.Uninstall();
 #endif
     if (failures != 0) {
