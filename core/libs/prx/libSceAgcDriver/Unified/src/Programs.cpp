@@ -1852,7 +1852,7 @@ bool DecodePrograms(const ProgramInputs& inputs, DriverDetail::DrawDecode& decod
         reason = "geometry stage";
         return false;
     }
-    if (state.sampleLocationGrid) {
+    if (state.sampleLocationGrid && (inputs.context.sampleLocationGridSampleCounts & state.samples) == 0u) {
         reason = "sample location grid";
         return false;
     }
