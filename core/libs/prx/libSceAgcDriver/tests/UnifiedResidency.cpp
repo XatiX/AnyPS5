@@ -146,6 +146,80 @@ struct GuestBlock {
     }
 };
 
+void testRejectedEvictionKeepsBytesAndSlot() {
+    FakeDevice device;
+    Residency residency(device, ChunkBytes);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    for (auto index : {0u, 1u, 2u}) residency.Add(guest.base + index * ChunkBytes, ChunkBytes);
+    std::memset(guest.At(0), 0x57, ChunkBytes);
+    Expect(uploads.Prepare(guest.base, ChunkBytes, 1), "old range is prepared");
+    Expect(uploads.Prepare(guest.base + ChunkBytes, ChunkBytes, 2), "current range is prepared");
+    std::memset(guest.At(0), 0xa3, ChunkBytes);
+    const auto before = Residency::Unbinds();
+    const auto calls = device.bindCalls;
+    device.failBind = true;
+    Expect(uploads.Evict(2).empty(), "a rejected unbind cannot evict the oldest range");
+    Expect(device.bindCalls == calls + 1 && Residency::Unbinds() == before, "eviction stops on rejection without publishing an unbind");
+    Expect(residency.Counts().boundBytes == 2 * ChunkBytes && residency.Counts().evicted == 0 && uploads.Counts().evictedRanges == 0,
+           "rejected eviction preserves residency accounting");
+    Expect(residency.Translate(guest.base, ChunkBytes).has_value(), "rejected eviction retains the old mapping");
+    device.failBind = false;
+    Expect(uploads.Prepare(guest.base + 2 * ChunkBytes, ChunkBytes, 2), "new range is prepared after rejection");
+    std::set<std::pair<std::uint32_t, std::uint32_t>> slots;
+    for (const auto& entry : device.bound) slots.insert(entry.second);
+    Expect(slots.size() == 3, "the still bound slot cannot be assigned to another guest chunk");
+    const auto taken = uploads.Take();
+    Expect(taken.size() == 3 && taken.front().guest == guest.base && taken.front().bytes.size() == ChunkBytes &&
+           taken.front().bytes.front() == std::byte{0x57} && taken.front().bytes.back() == std::byte{0x57},
+           "rejected eviction keeps the original upload snapshot");
+    const auto retried = uploads.Evict(2);
+    Expect(retried.size() == 1 && retried.front().address == guest.base && device.bound.size() == 2, "next eviction retries the original victim once");
+}
+
+void testRejectedRemovePreservesSharedHolder() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    constexpr std::uint64_t base = 0x30000000;
+    const auto edge = base + ChunkBytes + ChunkBytes / 2;
+    residency.Add(base, edge - base);
+    residency.Add(edge, ChunkBytes / 2);
+    residency.MakeResident(base, edge - base, 1);
+    residency.MakeResident(edge, ChunkBytes / 2, 1);
+    const auto before = residency.Removals();
+    device.failBind = true;
+    residency.Remove(base);
+    Expect(residency.Removals() == before && residency.Translate(base, 2 * ChunkBytes).has_value(), "failed remove retains both holders and the private chunk");
+    device.failBind = false;
+    residency.Remove(edge);
+    Expect(device.bound.size() == 2 && residency.Translate(base, edge - base).has_value(), "the shared chunk is still owned after the other holder leaves");
+    residency.Remove(base);
+    Expect(device.bound.empty() && residency.Counts().boundBytes == 0, "successful removal retires both chunks");
+}
+
+void testReleaseKeepsPendingSlices() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    residency.Add(guest.base, 3 * ChunkBytes);
+    *guest.At(0) = std::byte{0x12};
+    *guest.At(2 * ChunkBytes) = std::byte{0x34};
+    Expect(uploads.Prepare(guest.base, 3 * ChunkBytes, 1), "three contiguous chunks are prepared");
+    const std::vector<GuestSpan> middle{{guest.base + ChunkBytes, ChunkBytes}};
+    std::memset(guest.At(0), 0xee, 3 * ChunkBytes);
+    device.failBind = true;
+    Expect(uploads.Release(middle, {}).empty() && residency.Translate(guest.base, 3 * ChunkBytes).has_value(), "failed partial release preserves the whole upload");
+    device.failBind = false;
+    const auto released = uploads.Release(middle, {});
+    Expect(released.size() == 1 && released.front().address == middle.front().address && released.front().size == ChunkBytes, "retry releases just the middle chunk");
+    const auto taken = uploads.Take();
+    Expect(taken.size() == 2 && taken[0].bytes.size() == ChunkBytes && taken[1].bytes.size() == ChunkBytes &&
+           taken[0].guest == guest.base && taken[1].guest == guest.base + 2 * ChunkBytes && taken[0].offset == guest.Mirror(0) &&
+           taken[1].offset == guest.Mirror(2 * ChunkBytes) && taken[0].bytes.front() == std::byte{0x12} && taken[1].bytes.front() == std::byte{0x34},
+           "only still bound slices retain their original guest bytes and offsets");
+}
+
 void testUploadsFollowResidency() {
     FakeDevice device;
     Residency residency(device, 0);
@@ -401,6 +475,9 @@ void testReleaseKeepsExcludedAndSharedChunks() {
 }
 
 int main() {
+    testRejectedEvictionKeepsBytesAndSlot();
+    testRejectedRemovePreservesSharedHolder();
+    testReleaseKeepsPendingSlices();
     testReleasedChunksAreUploadedAgainWhenNeeded();
     testReleaseKeepsExcludedAndSharedChunks();
     testHeldPrefixStopsAtTheFirstUnboundChunk();

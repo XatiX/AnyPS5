@@ -144,29 +144,32 @@ bool ResidentUploads::PendingOverlaps(const std::function<bool(std::uint64_t, st
     return false;
 }
 
+void ResidentUploads::retainResidentUploads() {
+    if (pending.empty()) return;
+    std::vector<FlatUpload> retained;
+    retained.reserve(pending.size());
+    for (const auto& upload : pending) {
+        for (const auto& piece : residency.ResidentPieces(upload.guest, upload.dataSize)) {
+            const auto skip = static_cast<std::size_t>(piece.guest - upload.guest);
+            retained.push_back({upload.handle, upload.offset + skip, piece.guest, upload.dataOffset + skip, static_cast<std::size_t>(piece.device.bytes)});
+        }
+    }
+    pending.swap(retained);
+    if (pending.empty()) pendingBytes.Clear();
+}
+
 std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     std::lock_guard lock(mutex);
     auto evicted = residency.Evict(frame);
     counts.evictedRanges += evicted.size();
-    if (!evicted.empty()) {
-        std::erase_if(pending, [&](const FlatUpload& upload) {
-            return std::any_of(evicted.begin(), evicted.end(), [&](const GuestSpan& span) { return upload.guest >= span.address && upload.guest < span.address + span.size; });
-        });
-        if (pending.empty()) pendingBytes.Clear();
-    }
+    if (!evicted.empty()) retainResidentUploads();
     return evicted;
 }
 
 std::vector<GuestSpan> ResidentUploads::Release(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded) {
     std::lock_guard lock(mutex);
     auto released = residency.ReleaseChunks(spans, excluded);
-    if (!released.empty() && !pending.empty()) {
-        std::erase_if(pending, [&](const FlatUpload& upload) {
-            const auto after = std::upper_bound(released.begin(), released.end(), upload.guest, [](std::uint64_t address, const GuestSpan& span) { return address < span.address; });
-            return after != released.begin() && upload.guest - std::prev(after)->address < std::prev(after)->size;
-        });
-        if (pending.empty()) pendingBytes.Clear();
-    }
+    if (!released.empty()) retainResidentUploads();
     return released;
 }
 

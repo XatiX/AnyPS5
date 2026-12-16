@@ -178,7 +178,7 @@ private:
     std::optional<Chunk> take(std::uint64_t address);
     void put(Chunk chunk);
     void trimPools();
-    std::uint64_t release(Range& range);
+    bool release(Range& range);
 
     ResidencyDevice& device;
     Keep keep = nullptr;

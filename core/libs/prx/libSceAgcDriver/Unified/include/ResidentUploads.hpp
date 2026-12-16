@@ -98,6 +98,7 @@ public:
     [[nodiscard]] UploadCounts Counts() const;
 
 private:
+    void retainResidentUploads();
     void snapshot(std::uint64_t address, std::uint64_t size, bool full);
 
     Residency& residency;
