@@ -994,9 +994,9 @@ void EmitBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t
     });
 }
 
-std::optional<KnownBdaTarget> KnownBdaTargetOf(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t bytes) {
+std::optional<KnownBdaTarget> KnownBdaTargetOf(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t bytes, const SpirvEmitterState::BdaAnchor* known) {
     auto& state = ctx.state;
-    const auto anchor = KnownBdaAnchor(state, ctx.Memory(inst));
+    const auto anchor = known != nullptr ? std::optional<SpirvEmitterState::BdaAnchor>(*known) : KnownBdaAnchor(state, ctx.Memory(inst));
     if (!anchor) return std::nullopt;
     const auto relative = Unary(state, spv::OpUConvert, TypeU32(state), Binary(state, spv::OpISub, TypeScalarU64(state), address, base));
     KnownBdaTarget target;
@@ -1005,10 +1005,10 @@ std::optional<KnownBdaTarget> KnownBdaTargetOf(SpirvValueEmitContext& ctx, const
     return target;
 }
 
-void EmitKnownBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t value, std::uint32_t bits) {
+void EmitKnownBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t base, std::uint32_t address, std::uint32_t value, std::uint32_t bits, const SpirvEmitterState::BdaAnchor* known) {
     auto& state = ctx.state;
     const auto bytes = bits / 8u;
-    const auto target = bits == 8u || bits == 16u || bits == 32u ? KnownBdaTargetOf(ctx, inst, base, address, bytes) : std::nullopt;
+    const auto target = bits == 8u || bits == 16u || bits == 32u ? KnownBdaTargetOf(ctx, inst, base, address, bytes, known) : std::nullopt;
     if (!target) {
         EmitBdaWrite(ctx, inst, address, value, bits);
         return;

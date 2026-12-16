@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <map>
@@ -50,6 +51,7 @@ public:
     [[nodiscard]] std::uint32_t Slices(std::uint32_t level) const;
     [[nodiscard]] bool Volume() const { return resource.dimension == Graphics::TextureDimension::k3D; }
     [[nodiscard]] bool Line() const { return resource.dimension == Graphics::TextureDimension::k1D || resource.dimension == Graphics::TextureDimension::k1DArray; }
+    [[nodiscard]] std::uint32_t Samples() const noexcept { return std::max(resource.samples, 1u); }
     [[nodiscard]] VkImageView ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer = 0, std::uint32_t guestFormat = 0, bool atomic64 = false);
     [[nodiscard]] VkImageView AttachmentView(VkFormat viewFormat, std::uint32_t level, std::uint32_t layer, std::uint32_t layers, std::string& reason);
     [[nodiscard]] std::shared_ptr<void> MetadataFramebuffer(VkRenderPass renderPass, VkFormat viewFormat, std::uint32_t layer);

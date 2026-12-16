@@ -688,16 +688,24 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
 
 void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
     if (!growsFaults()) return;
+    constexpr std::uint64_t MaxPagesPerCall = 4096u;
+    std::uint64_t hashedPages = 0;
     for (const auto& change : changes) {
-        if (change.protection != Protection::ReadOnly) continue;
-        for (auto page = change.address / PageBytes; page < (change.address + change.size) / PageBytes; ++page) {
-            std::uint64_t hash = 0;
-            if (!Protector::Readable(page * PageBytes) || !tryPageHash(page, hash)) {
-                if (drawReadCosts) ++drawReadCosts->postFailed;
-                continue;
+        if (change.protection != Protection::ReadOnly || change.size == 0) continue;
+        for (const auto& span : Protector::ReadableRanges(change.address, change.size)) {
+            const auto first = span.address / PageBytes;
+            const auto end = (span.address + span.size) / PageBytes;
+            for (auto page = first; page < end; ++page) {
+                if (hashedPages >= MaxPagesPerCall) return;
+                std::uint64_t hash = 0;
+                if (!tryPageHash(page, hash)) {
+                    if (drawReadCosts) ++drawReadCosts->postFailed;
+                    continue;
+                }
+                if (drawReadCosts) ++drawReadCosts->postHashes;
+                pages.StoreHash(page, hash);
+                ++hashedPages;
             }
-            if (drawReadCosts) ++drawReadCosts->postHashes;
-            pages.StoreHash(page, hash);
         }
     }
 }

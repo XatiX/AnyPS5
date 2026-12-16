@@ -4,6 +4,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#endif
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
@@ -575,8 +578,14 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
         if (depth.stencilAddress != 0) depth.stencilAddress += stencilMips.at(viewMip).tiledOffset;
         depth.extent = {depthMips.at(viewMip).width, depthMips.at(viewMip).height};
     } else if (const auto slice = view & 0x1fffu; slice != 0) {
-        if (depth.address != 0) depth.address += static_cast<std::uint64_t>(slice) * DepthSliceBytes(depth.extent, zFormat == 1 ? 2u : 4u);
-        if (depth.stencilAddress != 0) depth.stencilAddress += static_cast<std::uint64_t>(slice) * DepthSliceBytes(depth.extent, 1u);
+        const auto planeBytes = [&](std::uint32_t bytes) {
+#if ANYPS5_UNIFIED
+            if (!gcn && depth.samples > 1u) return MultisampledDepthBytes_nid_no_patch(depth.extent, bytes, depth.samples);
+#endif
+            return DepthSliceBytes(depth.extent, bytes);
+        };
+        if (depth.address != 0) depth.address += static_cast<std::uint64_t>(slice) * planeBytes(zFormat == 1 ? 2u : 4u);
+        if (depth.stencilAddress != 0) depth.stencilAddress += static_cast<std::uint64_t>(slice) * planeBytes(1u);
     }
     depth.format = zFormat == 1 ? (stencil ? VK_FORMAT_D16_UNORM_S8_UINT : VK_FORMAT_D16_UNORM) : (stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT);
     depth.htileDepthOnly = (stencilInfo & (1u << 29u)) != 0u;
@@ -2811,14 +2820,21 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     }
     Require(color.tileMode != ColorTileMode::D64KBX || (color.pipeBankXor & ~0xcf00u) == 0, "unsupported display color pipe/bank XOR column bits");
     color.arrayAddress = color.arrayLastSlice != 0 ? color.surfaceAddress : 0;
+    color.bytes = colorLayout.Bytes();
+#if ANYPS5_UNIFIED
+    if (color.samples > 1u) {
+        const auto bytes = MultisampledColorBytes(color);
+        Require(bytes != 0u && !volume, "unsupported multisampled color layout");
+        color.bytes = bytes;
+    }
+#endif
     std::uint64_t sliceBytes = 0;
     if (slice != 0 && !volume) {
-        sliceBytes = ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+        sliceBytes = color.samples > 1u ? color.bytes : ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
         color.surfaceAddress += slice * sliceBytes;
         if (color.arrayLastSlice == 0 && ColorTileModeIsXor(color.tileMode)) color.pipeBankXor ^= ColorSliceXor(color, slice);
     }
     color.address = color.surfaceAddress + mipOffset;
-    color.bytes = colorLayout.Bytes();
     GuestMemory::CheckRange(reinterpret_cast<const void*>(color.address), color.bytes, colorLayout.Alignment(), true);
     color.format = decoded.format;
     color.componentMapping = decoded.componentMapping;

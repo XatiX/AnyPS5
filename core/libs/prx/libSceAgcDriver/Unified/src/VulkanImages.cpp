@@ -174,6 +174,15 @@ bool formatSupportsColorAttachment(const Graphics::Context& context, VkFormat fo
     return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0u;
 }
 
+VkSampleCountFlagBits sampleCountFlag(std::uint32_t samples) {
+    switch (samples) {
+        case 2: return VK_SAMPLE_COUNT_2_BIT;
+        case 4: return VK_SAMPLE_COUNT_4_BIT;
+        case 8: return VK_SAMPLE_COUNT_8_BIT;
+        default: return VK_SAMPLE_COUNT_1_BIT;
+    }
+}
+
 }
 
 bool ColorOptimalLayoutEnabled() {
@@ -197,11 +206,15 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     compressed = Graphics::BlockWidth(resource.format) != 1u;
     identity = Graphics::IsConvertedTextureFormat(resource.format) && format != VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    blockStorage = compressed && blockStores() && blockStorageView(format) != VK_FORMAT_UNDEFINED && !volume && !line;
+    const std::uint32_t samples = std::max(resource.samples, 1u);
+    const bool multisampled = samples > 1u;
+    blockStorage = !multisampled && compressed && blockStores() && blockStorageView(format) != VK_FORMAT_UNDEFINED && !volume && !line;
     const bool optimalNonStorage = ColorOptimalLayoutEnabled() && !allowStorage && !compressed;
-    storageUsage = compressed ? blockStorage : !optimalNonStorage;
+    storageUsage = multisampled ? false : (compressed ? blockStorage : !optimalNonStorage);
     VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-    if (optimalNonStorage) {
+    if (multisampled) {
+        info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    } else if (optimalNonStorage) {
         const VkFormat sibling = srgbSiblingFormat(format);
         const VkImageCreateFlags volumeFlag = volume && volumeTargets() ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u;
         if (sibling != VK_FORMAT_UNDEFINED && context.imageFormatList) {
@@ -225,11 +238,11 @@ VulkanSurface::VulkanSurface(const Graphics::Context& context, const Graphics::G
     info.imageType = volume ? VK_IMAGE_TYPE_3D : line ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
     info.format = format;
     info.extent = {std::max(resource.width, 1u), line ? 1u : std::max(resource.height, 1u), volume ? std::max(this->geometry.imageDepth, 1u) : 1u};
-    info.mipLevels = static_cast<std::uint32_t>(std::max<std::size_t>(this->geometry.mips.size(), 1u));
+    info.mipLevels = multisampled ? 1u : static_cast<std::uint32_t>(std::max<std::size_t>(this->geometry.mips.size(), 1u));
     info.arrayLayers = volume ? 1u : std::max(this->geometry.imageLayers, 1u);
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.samples = sampleCountFlag(samples);
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    attachable = !compressed && !line && (!volume || volumeTargets()) && (!optimalNonStorage || formatSupportsColorAttachment(context, format));
+    attachable = !compressed && !line && (!volume || volumeTargets()) && (multisampled || !optimalNonStorage || formatSupportsColorAttachment(context, format));
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (storageUsage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u) | (attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -286,13 +299,19 @@ std::uint64_t VulkanSurface::View(const ViewKey& view, std::uint32_t kind, std::
         return 0;
     }
     const auto dimension = (kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % DimensionsPerClass;
+    if ((dimension == 4u || dimension == 5u) != (Samples() > 1u)) {
+        reason = "image view sample count differs from the surface";
+        return 0;
+    }
     const bool volume = resource.dimension == Graphics::TextureDimension::k3D;
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
     switch (dimension) {
         case 0: type = VK_IMAGE_VIEW_TYPE_1D; break;
         case 1: type = VK_IMAGE_VIEW_TYPE_1D_ARRAY; break;
-        case 2: type = VK_IMAGE_VIEW_TYPE_2D; break;
-        case 3: type = VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
+        case 2:
+        case 4: type = VK_IMAGE_VIEW_TYPE_2D; break;
+        case 3:
+        case 5: type = VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
         case 6: type = VK_IMAGE_VIEW_TYPE_3D; break;
         default: reason = "image view dimension " + std::to_string(dimension); return 0;
     }
@@ -692,7 +711,7 @@ std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResource(const Sur
 
 std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResourceWithUsage(const SurfaceKey&, const Graphics::GuestTextureResource& resource, bool requireStorage, std::string& reason) {
     try {
-        if (resource.dimension != Graphics::TextureDimension::k2D && resource.dimension != Graphics::TextureDimension::k2DArray && resource.dimension != Graphics::TextureDimension::kCube && resource.dimension != Graphics::TextureDimension::k3D && resource.dimension != Graphics::TextureDimension::k1D && resource.dimension != Graphics::TextureDimension::k1DArray) {
+        if (resource.dimension != Graphics::TextureDimension::k2D && resource.dimension != Graphics::TextureDimension::k2DArray && resource.dimension != Graphics::TextureDimension::k2DMsaa && resource.dimension != Graphics::TextureDimension::kCube && resource.dimension != Graphics::TextureDimension::k3D && resource.dimension != Graphics::TextureDimension::k1D && resource.dimension != Graphics::TextureDimension::k1DArray) {
             reason = "surface dimension";
             return nullptr;
         }
@@ -706,7 +725,7 @@ std::shared_ptr<DeviceSurface> VulkanSurfaceDevice::CreateFromResourceWithUsage(
             reason = "surface format";
             return nullptr;
         }
-        return std::make_shared<VulkanSurface>(context, resource, std::move(geometry), format, requireStorage || !ColorOptimalLayoutEnabled());
+        return std::make_shared<VulkanSurface>(context, resource, std::move(geometry), format, resource.samples <= 1u && (requireStorage || !ColorOptimalLayoutEnabled()));
     } catch (const std::exception& error) {
         reason = std::string("surface: ") + error.what();
         return nullptr;

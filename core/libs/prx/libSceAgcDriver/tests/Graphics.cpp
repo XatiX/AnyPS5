@@ -11899,6 +11899,12 @@ void unifiedRectangleTests() {
     cache.Expand(triangle, queue, target);
     Require(triangle.stages.size() == 2 && triangle.stages[0].program.stage == ShaderStage::Vertex, "expanded an ordinary triangle");
     queue.userConfig[0x242] = 7;
+    auto depthOnly = makeDraw();
+    depthOnly.stages.resize(1);
+    cache.Expand(depthOnly, queue, target);
+    Require(depthOnly.stages.size() == 3 && depthOnly.stages[0].program.result == vertex &&
+            depthOnly.stages[1].program.stage == ShaderStage::TessellationControl &&
+            depthOnly.stages[2].program.stage == ShaderStage::TessellationEvaluation, "depth-only rectangle stage order");
     const auto first = expand();
     const auto& control = first.stages[1].program.result;
     Require(control->Identity() == reference.control.Identity(), "wrong default control shader");
@@ -11933,8 +11939,8 @@ void unifiedRectangleTests() {
     cache.Expand(changed, queue, target);
     Require(changed.stages[1].program.result != control, "reused a different fragment result");
     auto bad = makeDraw();
-    bad.stages.pop_back();
-    expectFailure([&] { cache.Expand(bad, queue, target); }, "vertex and fragment");
+    bad.stages[1].program.result.reset();
+    expectFailure([&] { cache.Expand(bad, queue, target); }, "vertex and optional fragment");
     cache.Clear();
     Require(control->Identity() == reference.control.Identity() && first.stages[2].program.result->Identity() == reference.evaluation.Identity(), "cache reset invalidated a live draw");
     Require(expand().stages[1].program.result != control, "cache reset reused generated stages");

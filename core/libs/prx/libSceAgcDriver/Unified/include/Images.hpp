@@ -38,6 +38,7 @@ struct SurfaceKey {
     std::uint32_t mips = 0;
     std::uint32_t pipeBankXor = 0;
     std::uint32_t pitch = 0;
+    std::uint32_t samples = 1;
     bool operator==(const SurfaceKey&) const = default;
 };
 

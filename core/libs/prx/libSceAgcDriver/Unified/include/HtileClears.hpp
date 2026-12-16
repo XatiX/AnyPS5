@@ -50,8 +50,8 @@ private:
     };
 
     void createShared();
-    Pass& passFor(VkFormat format, VkImageAspectFlags aspects);
-    VkPipeline createPipeline(VkRenderPass renderPass, bool stencil);
+    Pass& passFor(VkFormat format, VkImageAspectFlags aspects, std::uint32_t samples);
+    VkPipeline createPipeline(VkRenderPass renderPass, bool stencil, std::uint32_t samples);
 
     const Graphics::Context context;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
@@ -59,7 +59,7 @@ private:
     VkPipelineLayout clearLayout = VK_NULL_HANDLE;
     VkPipeline scan = VK_NULL_HANDLE;
     VkShaderModule vertex = VK_NULL_HANDLE;
-    std::map<VkFormat, Pass> passes;
+    std::map<std::pair<VkFormat, std::uint32_t>, Pass> passes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::uint64_t poolBatch = 0;
     struct PoolCache;

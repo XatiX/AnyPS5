@@ -14,6 +14,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #elif defined(__linux__)
 #include "prx/libSceAgc/Patch/include/QueueEndOfPipeAction.hpp"
@@ -564,6 +565,50 @@ void testDeviceWritesKeepOtherCpuBytes() {
     core.Unregister(base, 16 * PageBytes);
     release(base);
 }
+
+void testStoreHashesCap() {
+    auto& core = MemoryCore::Get();
+    constexpr std::uint64_t Pages = 4200u;
+    const auto base = reserve(Pages);
+    core.Register(base, Pages * PageBytes);
+    core.PrepareHostWrite(base, Pages * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    Expect(core.Pages().StateOf(base + 4152u * PageBytes) == PageState::CpuClean, "pages past the storeHashes cap are still armed");
+    *reinterpret_cast<volatile std::uint8_t*>(base + 4150u * PageBytes) = 1u;
+    *reinterpret_cast<volatile std::uint8_t*>(base + 4151u * PageBytes) = 2u;
+    Expect(core.Pages().StateOf(base + 4150u * PageBytes) == PageState::CpuDirty && core.Pages().StateOf(base + 4151u * PageBytes) == PageState::CpuDirty, "adjacent writes past the storeHashes cap open their own pages");
+    Expect(core.Pages().StateOf(base + 4152u * PageBytes) == PageState::CpuClean, "unhashed pages past the storeHashes cap are skipped safely by GrowWriteFault");
+    *reinterpret_cast<volatile std::uint8_t*>(base) = 3u;
+    *reinterpret_cast<volatile std::uint8_t*>(base + PageBytes) = 4u;
+    Expect(core.Pages().StateOf(base + 2u * PageBytes) == PageState::CpuDirty, "hashed pages within the storeHashes cap still grow on adjacent faults");
+    core.Unregister(base, Pages * PageBytes);
+    release(base);
+}
+
+void testGuestCopyOutWatchedPages() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(2u);
+    core.Register(base, 2u * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    Expect(protectionAt(base) == PAGE_READONLY && protectionAt(base + PageBytes) == PAGE_READONLY, "registered pages are armed read-only");
+    const std::array<std::uint32_t, 4> pattern{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+    Expect(GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + 16u), pattern.data(), sizeof(pattern)), "GuestCopyOut succeeds on a watched read-only page");
+    Expect(std::memcmp(reinterpret_cast<const void*>(base + 16u), pattern.data(), sizeof(pattern)) == 0, "GuestCopyOut writes expected bytes to watched page");
+    const std::array<std::uint8_t, 12> rows{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    Expect(GuestCopyOutRows_nid_no_patch(reinterpret_cast<void*>(base + PageBytes + 32u), 16u, rows.data(), 4u, 4u, 3u), "GuestCopyOutRows succeeds on a watched read-only page");
+    Expect(std::memcmp(reinterpret_cast<const void*>(base + PageBytes + 32u), rows.data(), 4u) == 0 &&
+        std::memcmp(reinterpret_cast<const void*>(base + PageBytes + 48u), rows.data() + 4u, 4u) == 0 &&
+        std::memcmp(reinterpret_cast<const void*>(base + PageBytes + 64u), rows.data() + 8u, 4u) == 0,
+        "GuestCopyOutRows writes expected rows to watched page");
+    core.Unregister(base, 2u * PageBytes);
+    release(base);
+
+    const auto readOnly = reserve(1u);
+    DWORD oldProtect = 0;
+    Expect(VirtualProtect(reinterpret_cast<void*>(readOnly), PageBytes, PAGE_READONLY, &oldProtect) != 0, "untracked page marked read-only");
+    Expect(!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(readOnly), pattern.data(), sizeof(pattern)), "GuestCopyOut refuses genuinely read-only untracked memory");
+    release(readOnly);
+}
 #endif
 
 }
@@ -580,6 +625,8 @@ int main() {
     testFastWritesRaceFaultsAndConsumes();
     testBusyPageRearmSeesWritesOfItsHashEpoch();
     testDeviceWritesKeepOtherCpuBytes();
+    testStoreHashesCap();
+    testGuestCopyOutWatchedPages();
     benchmarkHostWrites();
     core.Uninstall();
 #elif defined(__linux__)

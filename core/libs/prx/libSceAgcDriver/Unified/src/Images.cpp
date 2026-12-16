@@ -200,7 +200,12 @@ std::optional<ImageKey> KeyOf(const Graphics::GuestTextureResource& resource, st
         reason = "image without memory";
         return std::nullopt;
     }
-    if (resource.samples > 1u || resource.fmaskCmaskAddress != 0u) {
+    const std::uint32_t samples = std::max(resource.samples, 1u);
+    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) {
+        reason = "multisampled image";
+        return std::nullopt;
+    }
+    if (resource.fmaskCmaskAddress != 0u && samples == 1u) {
         reason = "multisampled image";
         return std::nullopt;
     }
@@ -209,7 +214,7 @@ std::optional<ImageKey> KeyOf(const Graphics::GuestTextureResource& resource, st
         return std::nullopt;
     }
     ImageKey key;
-    key.surface = {resource.baseAddress, bytes, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.width, resource.height, resource.depthOrLastArray, std::max(resource.mipCount, resource.allocatedMipCount), resource.pipeBankXor, resource.gcnPitch != 0u ? resource.gcnPitch : resource.linearPitch};
+    key.surface = {resource.baseAddress, bytes, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.width, resource.height, resource.depthOrLastArray, std::max(resource.mipCount, resource.allocatedMipCount), resource.pipeBankXor, resource.gcnPitch != 0u ? resource.gcnPitch : resource.linearPitch, samples};
     const auto swizzle = static_cast<std::uint32_t>(resource.dstSelX) | static_cast<std::uint32_t>(resource.dstSelY) << 4u | static_cast<std::uint32_t>(resource.dstSelZ) << 8u | static_cast<std::uint32_t>(resource.dstSelW) << 12u | static_cast<std::uint32_t>(resource.bcSwizzle) << 16u;
     key.view = {resource.baseLevel, resource.lastLevel, resource.baseArray, resource.depthOrLastArray, swizzle, resource.format, resource.minLod};
     return key;
@@ -237,6 +242,7 @@ std::size_t SurfaceTable::KeyHash::operator()(const SurfaceKey& key) const {
     mix(key.mips);
     mix(key.pipeBankXor);
     mix(key.pitch);
+    if (key.samples != 1u) mix(key.samples);
     return static_cast<std::size_t>(hash);
 }
 
@@ -258,7 +264,7 @@ bool OwnsClass(std::string_view name) {
 
 bool SameBacking(const SurfaceKey& left, const SurfaceKey& right) {
     if (left == right) return true;
-    if (left.address != right.address || left.bytes != right.bytes || left.tileMode != right.tileMode || left.width != right.width || left.height != right.height || left.mips != right.mips || left.pipeBankXor != right.pipeBankXor || left.pitch != right.pitch) return false;
+    if (left.address != right.address || left.bytes != right.bytes || left.tileMode != right.tileMode || left.width != right.width || left.height != right.height || left.mips != right.mips || left.pipeBankXor != right.pipeBankXor || left.pitch != right.pitch || left.samples != right.samples) return false;
     const auto flat = [](std::uint32_t dimension) { return dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) || dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::k2DArray); };
     if (left.dimension != right.dimension && !(flat(left.dimension) && flat(right.dimension) && left.depth == right.depth)) return false;
     if (CompressedSiblings(left.format, right.format)) return true;
@@ -537,7 +543,7 @@ bool revivesAcrossAddresses() {
 }
 
 bool sameShape(const SurfaceKey& left, const SurfaceKey& right) {
-    return left.bytes == right.bytes && left.format == right.format && left.tileMode == right.tileMode && left.dimension == right.dimension && left.width == right.width && left.height == right.height && left.depth == right.depth && left.mips == right.mips && left.pipeBankXor == right.pipeBankXor && left.pitch == right.pitch;
+    return left.samples == right.samples && left.bytes == right.bytes && left.format == right.format && left.tileMode == right.tileMode && left.dimension == right.dimension && left.width == right.width && left.height == right.height && left.depth == right.depth && left.mips == right.mips && left.pipeBankXor == right.pipeBankXor && left.pitch == right.pitch;
 }
 
 }
@@ -1115,6 +1121,7 @@ bool SurfaceTable::OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint
 }
 
 void SurfaceTable::NoteStorageShape(const SurfaceKey& key) {
+    if (key.samples > 1u) return;
     std::lock_guard lock(mutex);
     if (storageShapes.size() >= 65536u) storageShapes.clear();
     storageShapes.insert(storageShapeKeyOf(key));
@@ -1122,6 +1129,7 @@ void SurfaceTable::NoteStorageShape(const SurfaceKey& key) {
 }
 
 bool SurfaceTable::NeedsStorageShape(const SurfaceKey& key) const {
+    if (key.samples > 1u) return false;
     if (storageShapeCount.load(std::memory_order_acquire) == 0u) return false;
     std::lock_guard lock(mutex);
     return storageShapes.contains(storageShapeKeyOf(key));

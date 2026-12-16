@@ -32,11 +32,11 @@ bool plainColor(std::uint32_t format) {
 }
 
 bool sameSurface(const Graphics::GuestTextureResource& target, const Graphics::GuestTextureResource& request, std::string& reason) {
-    if (request.dimension != Graphics::TextureDimension::k2D && request.dimension != Graphics::TextureDimension::k2DArray) {
+    if (request.dimension != Graphics::TextureDimension::k2D && request.dimension != Graphics::TextureDimension::k2DArray && (request.samples <= 1u || request.dimension != Graphics::TextureDimension::k2DMsaa)) {
         reason = "target read with another dimension";
         return false;
     }
-    if (request.width != target.width || request.height != target.height || request.tileMode != target.tileMode || request.pipeBankXor != target.pipeBankXor || request.samples != 1u) {
+    if (request.width != target.width || request.height != target.height || request.tileMode != target.tileMode || request.pipeBankXor != target.pipeBankXor || request.samples != target.samples) {
         reason = "target read with another shape";
         return false;
     }

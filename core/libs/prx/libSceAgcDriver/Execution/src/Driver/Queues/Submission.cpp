@@ -994,6 +994,21 @@ void Driver::executeRewindTail(const Submission& stalled) {
     timing.Finish();
     if (LabelLedgerEnabled()) LedgerQueued(tail.queue, tail.serial, ledgerHits, ledgerFlips, true);
     retireLabelTakes(tail.queue, retiredTakes);
+#if ANYPS5_UNIFIED
+    if (Unified::Intake::Takes() && Unified::Loop::OwnsLoop()) {
+        if (Unified::Record::RecordActive() && !tail.commands.empty()) {
+            auto local = device.Load();
+            if (local == nullptr) {
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+                std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                if (device == nullptr) device = std::make_shared<VulkanDevice>();
+                local = device;
+            }
+            Unified::Intake::AttachDevice(local);
+        }
+        Unified::Intake::Submit(tail);
+    }
+#endif
     execute(tail);
 }
 
@@ -1288,7 +1303,9 @@ void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool bl
 void Driver::enqueue(Submission submission) {
 #if ANYPS5_UNIFIED
     if (Unified::Intake::Takes()) {
-        const bool routeOwned = Unified::Record::RecordActive() && Unified::Loop::OwnsLoop() && submission.rewindTail == nullptr;
+        const auto existing = workers.find(submission.queue);
+        const bool workerBusy = existing != workers.end() && (existing->second.active || !existing->second.pending.empty());
+        const bool routeOwned = Unified::Record::RecordActive() && Unified::Loop::OwnsLoop() && submission.rewindTail == nullptr && !workerBusy;
         if (routeOwned) {
             Unified::Loop::SetInterruptHook([](void* owner, std::uint32_t target, std::uint32_t context) { static_cast<Driver*>(owner)->deliverGuestEopInterrupt(target, context); }, this);
             Unified::Loop::SetCompletionHook([](void* owner, std::uint64_t serial, std::exception_ptr error) {
@@ -1326,7 +1343,7 @@ void Driver::enqueue(Submission submission) {
             if (emptyOrSuspend) markCompleted(serial);
             return;
         }
-        Unified::Intake::Submit(submission);
+        if (!Unified::Loop::OwnsLoop()) Unified::Intake::Submit(submission);
     }
 #endif
     const auto queue = submission.queue;

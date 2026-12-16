@@ -1082,7 +1082,7 @@ void MetadataClears::createOptimalShared() {
     cmaskOptFrags[2] = Graphics::CreateShaderModule(context, CMASK_COLOR_CLEAR_SINT_FRAG_SPV, sizeof(CMASK_COLOR_CLEAR_SINT_FRAG_SPV), "vkCreateShaderModule recode optimal CMASK sint frag");
 }
 
-VkPipeline MetadataClears::createOptimalGraphicsPipeline(VkRenderPass renderPass, VkPipelineLayout layout, VkShaderModule vert, VkShaderModule frag) {
+VkPipeline MetadataClears::createOptimalGraphicsPipeline(VkRenderPass renderPass, VkPipelineLayout layout, VkShaderModule vert, VkShaderModule frag, std::uint32_t samples) {
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1104,7 +1104,7 @@ VkPipeline MetadataClears::createOptimalGraphicsPipeline(VkRenderPass renderPass
     rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rasterization.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.rasterizationSamples = samples == 2u ? VK_SAMPLE_COUNT_2_BIT : samples == 4u ? VK_SAMPLE_COUNT_4_BIT : samples == 8u ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blendAttachment{};
     blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -1137,12 +1137,12 @@ VkPipeline MetadataClears::createOptimalGraphicsPipeline(VkRenderPass renderPass
     return made;
 }
 
-MetadataClears::OptimalPass& MetadataClears::optimalPassFor(VkFormat attachFormat, std::uint32_t kindIndex) {
-    auto& pass = optimalPasses[attachFormat];
+MetadataClears::OptimalPass& MetadataClears::optimalPassFor(VkFormat attachFormat, std::uint32_t kindIndex, std::uint32_t samples) {
+    auto& pass = optimalPasses[{attachFormat, samples}];
     if (pass.renderPass != VK_NULL_HANDLE) return pass;
     VkAttachmentDescription attachment{};
     attachment.format = attachFormat;
-    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.samples = samples == 2u ? VK_SAMPLE_COUNT_2_BIT : samples == 4u ? VK_SAMPLE_COUNT_4_BIT : samples == 8u ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_1_BIT;
     attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -1167,8 +1167,8 @@ MetadataClears::OptimalPass& MetadataClears::optimalPassFor(VkFormat attachForma
     renderPassInfo.dependencyCount = 2;
     renderPassInfo.pDependencies = dependencies;
     Graphics::Check(context.Function<PFN_vkCreateRenderPass>("vkCreateRenderPass")(context.device, &renderPassInfo, nullptr, &pass.renderPass), "vkCreateRenderPass recode optimal metadata clear");
-    pass.dcc = createOptimalGraphicsPipeline(pass.renderPass, dccOptClearLayout, dccOptVert, dccOptFrags[kindIndex]);
-    pass.cmask = createOptimalGraphicsPipeline(pass.renderPass, cmaskOptClearLayout, cmaskOptVert, cmaskOptFrags[kindIndex]);
+    pass.dcc = createOptimalGraphicsPipeline(pass.renderPass, dccOptClearLayout, dccOptVert, dccOptFrags[kindIndex], samples);
+    pass.cmask = createOptimalGraphicsPipeline(pass.renderPass, cmaskOptClearLayout, cmaskOptVert, cmaskOptFrags[kindIndex], samples);
     return pass;
 }
 
@@ -1225,7 +1225,7 @@ bool MetadataClears::applyCmaskOptimal(Graphics::Recorder& recorder, const Targe
         return false;
     }
     if (dccOptSetLayout == VK_NULL_HANDLE) createOptimalShared();
-    auto& pass = optimalPassFor(attachFormat, kindIndex);
+    auto& pass = optimalPassFor(attachFormat, kindIndex, surface.Samples());
     const auto set = allocateOptimalSet(recorder, cmaskOptSetLayout, reason);
     if (set == VK_NULL_HANDLE) return false;
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
@@ -1316,7 +1316,7 @@ bool MetadataClears::applyDccOptimal(Graphics::Recorder& recorder, const Target&
         return false;
     }
     if (dccOptSetLayout == VK_NULL_HANDLE) createOptimalShared();
-    auto& pass = optimalPassFor(attachFormat, kindIndex);
+    auto& pass = optimalPassFor(attachFormat, kindIndex, surface.Samples());
     const auto set = allocateOptimalSet(recorder, dccOptSetLayout, reason);
     if (set == VK_NULL_HANDLE) return false;
     constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u + 2u) * 4u;

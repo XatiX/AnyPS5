@@ -36,6 +36,15 @@ struct ClearPush {
     std::uint32_t bit = 0;
 };
 
+VkSampleCountFlagBits sampleCountFlag(std::uint32_t samples) {
+    switch (samples) {
+        case 2: return VK_SAMPLE_COUNT_2_BIT;
+        case 4: return VK_SAMPLE_COUNT_4_BIT;
+        case 8: return VK_SAMPLE_COUNT_8_BIT;
+        default: return VK_SAMPLE_COUNT_1_BIT;
+    }
+}
+
 }
 
 struct HtileClears::PoolCache {
@@ -181,7 +190,7 @@ void HtileClears::createShared() {
     vertex = Graphics::CreateShaderModule(context, HTILE_CLEAR_VERT_SPV, sizeof(HTILE_CLEAR_VERT_SPV), "vkCreateShaderModule recode HTILE clear");
 }
 
-VkPipeline HtileClears::createPipeline(VkRenderPass renderPass, bool stencil) {
+VkPipeline HtileClears::createPipeline(VkRenderPass renderPass, bool stencil, std::uint32_t samples) {
     VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
     stage.module = vertex;
@@ -198,7 +207,7 @@ VkPipeline HtileClears::createPipeline(VkRenderPass renderPass, bool stencil) {
     rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rasterization.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.rasterizationSamples = sampleCountFlag(samples);
     VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depthStencil.depthTestEnable = stencil ? VK_FALSE : VK_TRUE;
     depthStencil.depthWriteEnable = stencil ? VK_FALSE : VK_TRUE;
@@ -231,12 +240,12 @@ HtileOutcomes HtileClears::TakeOutcomes() {
     return {tally->cleared.exchange(0, std::memory_order_relaxed), tally->untouched.exchange(0, std::memory_order_relaxed), tally->mixed.exchange(0, std::memory_order_relaxed)};
 }
 
-HtileClears::Pass& HtileClears::passFor(VkFormat format, VkImageAspectFlags aspects) {
-    auto& pass = passes[format];
+HtileClears::Pass& HtileClears::passFor(VkFormat format, VkImageAspectFlags aspects, std::uint32_t samples) {
+    auto& pass = passes[{format, samples}];
     if (pass.renderPass != VK_NULL_HANDLE) return pass;
     VkAttachmentDescription attachment{};
     attachment.format = format;
-    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.samples = sampleCountFlag(samples);
     attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -263,8 +272,8 @@ HtileClears::Pass& HtileClears::passFor(VkFormat format, VkImageAspectFlags aspe
     renderPassInfo.dependencyCount = 2;
     renderPassInfo.pDependencies = dependencies;
     Graphics::Check(context.Function<PFN_vkCreateRenderPass>("vkCreateRenderPass")(context.device, &renderPassInfo, nullptr, &pass.renderPass), "vkCreateRenderPass recode HTILE clear");
-    if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) pass.depth = createPipeline(pass.renderPass, false);
-    if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) pass.stencil = createPipeline(pass.renderPass, true);
+    if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) pass.depth = createPipeline(pass.renderPass, false, samples);
+    if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) pass.stencil = createPipeline(pass.renderPass, true, samples);
     return pass;
 }
 
@@ -276,7 +285,7 @@ bool HtileClears::Apply(Graphics::Recorder& recorder, const std::shared_ptr<Dept
     }
     try {
         if (setLayout == VK_NULL_HANDLE) createShared();
-        auto& pass = passFor(record->Key().format, record->Aspects());
+        auto& pass = passFor(record->Key().format, record->Aspects(), std::max(record->Key().samples, 1u));
         const auto serial = recorder.OpenBatchSerial();
         if (pool == VK_NULL_HANDLE || poolBatch != serial) {
             auto holder = std::make_shared<PoolCache::Holder>();

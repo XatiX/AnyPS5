@@ -27,9 +27,10 @@ struct DepthKey {
     std::uint32_t height = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
     std::uint32_t slice = 0;
+    std::uint32_t samples = 1;
 
     bool operator<(const DepthKey& other) const {
-        return std::tie(address, stencilAddress, htileAddress, width, height, format, slice) < std::tie(other.address, other.stencilAddress, other.htileAddress, other.width, other.height, other.format, other.slice);
+        return std::tie(address, stencilAddress, htileAddress, width, height, format, slice, samples) < std::tie(other.address, other.stencilAddress, other.htileAddress, other.width, other.height, other.format, other.slice, other.samples);
     }
 };
 
@@ -105,7 +106,7 @@ public:
     }
     void BlockExpand() { expandBlocked = true; }
     [[nodiscard]] bool CanExpand() const {
-        return !expandBlocked && !Retired() && predecessors.empty() && !htileSaysCleared &&
+        return key.samples == 1u && !expandBlocked && !Retired() && predecessors.empty() && !htileSaysCleared &&
                !htileWritten.load(std::memory_order_acquire) && !htileGpuWritten.load(std::memory_order_acquire);
     }
     void SetHtileSaysCleared(bool cleared) { htileSaysCleared = cleared; }

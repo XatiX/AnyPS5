@@ -2445,6 +2445,31 @@ std::uint64_t vertexAddress(const ShaderRecompiler::VertexAttribute& attribute) 
     return fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
 }
 
+bool supportedSampleCount(std::uint32_t samples) {
+    return samples == 1u || samples == 2u || samples == 4u || samples == 8u;
+}
+
+bool supportedTargetSamples(const Graphics::ColorTarget& color) {
+    if (color.samples == 1u) return true;
+    return supportedSampleCount(color.samples) && color.eqaaFragments == 0u && !color.volume && color.layers == 1u &&
+           color.arraySlice == 0u && color.mipCount == 1u && color.mip == 0u && !Graphics::ColorTileModeIsLinear(color.tileMode);
+}
+
+Graphics::GuestTextureResource targetSurfaceResource(const Graphics::ColorTarget& color) {
+    auto resource = Graphics::SurfaceForTarget(color);
+    if (color.samples > 1u) {
+        resource.samples = color.samples;
+        resource.dimension = Graphics::TextureDimension::k2DMsaa;
+        resource.depthOrLastArray = 0u;
+        resource.baseArray = 0u;
+        resource.mipCount = 1u;
+        resource.allocatedMipCount = 1u;
+        resource.baseLevel = 0u;
+        resource.lastLevel = 0u;
+    }
+    return resource;
+}
+
 bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>* reads, std::string& reason) {
     if (draw.state == nullptr || draw.stages.empty()) {
         reason = "no state or stages";
@@ -2486,7 +2511,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
         }
     }
     for (const auto& color : state.colors) {
-        if (color.samples > 1u) {
+        if (!supportedTargetSamples(color)) {
             reason = "multisampled color target";
             return false;
         }
@@ -2499,7 +2524,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
             return false;
         }
     }
-    if (state.depth && state.depth->samples > 1u) {
+    if (state.depth && !supportedSampleCount(std::max(state.depth->samples, 1u))) {
         reason = "multisampled depth";
         return false;
     }
@@ -3208,6 +3233,45 @@ public:
         if ((planFrame & 7u) == 0u) static_cast<void>(RecordPlans::Shared().EndFrame(planFrame));
     }
 
+    VkRenderPass resolveRenderPass(const Context& context, VkFormat format, std::uint32_t samples) {
+        const auto key = std::make_pair(format, samples);
+        if (const auto found = resolvePasses.find(key); found != resolvePasses.end()) return found->second;
+        const VkSampleCountFlagBits sampleBits = samples == 2u ? VK_SAMPLE_COUNT_2_BIT : samples == 4u ? VK_SAMPLE_COUNT_4_BIT : samples == 8u ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_1_BIT;
+        std::array<VkAttachmentDescription, 2> attachments{};
+        attachments[0].format = format;
+        attachments[0].samples = sampleBits;
+        attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[1].format = format;
+        attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[1].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[1].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        const VkAttachmentReference resolveRef{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+        subpass.pResolveAttachments = &resolveRef;
+        VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        info.attachmentCount = static_cast<std::uint32_t>(attachments.size());
+        info.pAttachments = attachments.data();
+        info.subpassCount = 1;
+        info.pSubpasses = &subpass;
+        VkRenderPass made = VK_NULL_HANDLE;
+        Graphics::Check(context.Function<PFN_vkCreateRenderPass>("vkCreateRenderPass")(context.device, &info, nullptr, &made), "vkCreateRenderPass recode MSAA resolve");
+        resolvePasses.emplace(key, made);
+        return made;
+    }
+
     bool RecordColorMetadataPass(const Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason) {
         std::lock_guard lock(mutex);
         if (context.recorder == nullptr) {
@@ -3215,21 +3279,140 @@ public:
             return false;
         }
         if (!attach(context, reason)) return false;
-        if (pass.mode != Graphics::ColorMetadataPass::Mode::EliminateFastClear && pass.mode != Graphics::ColorMetadataPass::Mode::DccDecompress) {
+        if (pass.mode != Graphics::ColorMetadataPass::Mode::EliminateFastClear && pass.mode != Graphics::ColorMetadataPass::Mode::DccDecompress && pass.mode != Graphics::ColorMetadataPass::Mode::FmaskDecompress && pass.mode != Graphics::ColorMetadataPass::Mode::Resolve) {
             reason = "unsupported color metadata pass mode";
             return false;
         }
         drainSurfaces(context, *context.recorder);
         if (Images::MetadataClearsOn() && metadataClears == nullptr) metadataClears = std::make_unique<Images::MetadataClears>(context);
         auto* table = Resolve::Surfaces();
+        if (pass.mode == Graphics::ColorMetadataPass::Mode::Resolve) {
+            if (!pass.source.has_value() || pass.targets.empty()) {
+                reason = "incomplete color resolve pass";
+                return false;
+            }
+            if (table == nullptr) {
+                reason = "no surface table";
+                return false;
+            }
+            const auto& source = *pass.source;
+            const auto& destination = pass.targets.front();
+            if (!supportedTargetSamples(source) || destination.samples != 1u) {
+                reason = "multisampled color resolve";
+                return false;
+            }
+            if (metadataClears != nullptr) {
+                metadataClears->NoteTarget(source);
+                metadataClears->NoteTarget(destination);
+            }
+            const auto srcResource = targetSurfaceResource(source);
+            const auto srcKey = Images::KeyOf(srcResource, reason);
+            if (!srcKey.has_value()) return false;
+            std::shared_ptr<Images::Surface> srcRecord;
+            if (ownsImages() && ownsTargets()) {
+                std::uint32_t containingLayer = 0;
+                Absorbed absorbed;
+                bool replaced = false;
+                askOrigin = "resolve-source";
+                srcRecord = ownedRecord(context, *table, srcKey->surface, reason, &containingLayer, &absorbed, &replaced);
+                if (srcRecord == nullptr && reason.empty()) {
+                    auto adopted = table->CreateResource(srcKey->surface, srcResource, reason, false);
+                    if (adopted != nullptr) {
+                        startCleared(context, *context.recorder, *table, *adopted, false);
+                        srcRecord = table->Seed(adopted);
+                        absorbLayers(context, *table, srcRecord, absorbed);
+                    }
+                }
+            } else {
+                const auto found = table->FindResource(srcKey->surface, srcResource, reason);
+                if (found.has_value()) srcRecord = found->surface;
+            }
+            if (srcRecord == nullptr) return false;
+            applyMetadataClear(context, srcRecord, 0u);
+            flushPendingSurfaceClear(context, srcRecord);
+            auto* srcVulkan = dynamic_cast<Images::VulkanSurface*>(srcRecord->device.get());
+            if (srcVulkan == nullptr) {
+                reason = "resolve source without a Vulkan image";
+                return false;
+            }
+            VkImageView destView = VK_NULL_HANDLE;
+            auto destRecord = targetRecord(context, destination, destView);
+            if (destRecord == nullptr) {
+                reason = lastTargetRefusal.empty() ? "resolve destination without a record" : lastTargetRefusal;
+                return false;
+            }
+            flushPendingSurfaceClear(context, destRecord);
+            auto* destVulkan = dynamic_cast<Images::VulkanSurface*>(destRecord->device.get());
+            if (destVulkan == nullptr) {
+                reason = "resolve destination without a Vulkan image";
+                return false;
+            }
+            const VkExtent3D extent{std::min(source.extent.width, destination.extent.width), std::min(source.extent.height, destination.extent.height), 1u};
+            if (extent.width != 0u && extent.height != 0u) {
+                const auto commands = context.recorder->Commands();
+                if (srcVulkan->Format() == destVulkan->Format()) {
+                    const VkImageLayout srcTransferLayout = srcVulkan->OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                    const VkImageLayout dstTransferLayout = destVulkan->OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                    srcVulkan->EnsureLayout(commands, srcTransferLayout);
+                    destVulkan->EnsureLayout(commands, dstTransferLayout);
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                    if (srcVulkan->Samples() > 1u) {
+                        VkImageResolve region{};
+                        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, source.arraySlice, 1u};
+                        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, destination.mip, destination.arraySlice, 1u};
+                        region.extent = extent;
+                        context.Function<PFN_vkCmdResolveImage>("vkCmdResolveImage")(commands, srcVulkan->Image(), srcTransferLayout, destVulkan->Image(), dstTransferLayout, 1u, &region);
+                    } else {
+                        VkImageCopy region{};
+                        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, source.arraySlice, 1u};
+                        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, destination.mip, destination.arraySlice, 1u};
+                        region.extent = extent;
+                        context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, srcVulkan->Image(), srcTransferLayout, destVulkan->Image(), dstTransferLayout, 1u, &region);
+                    }
+                    srcVulkan->EnsureLayout(commands, srcVulkan->DefaultLayout());
+                    destVulkan->EnsureLayout(commands, destVulkan->DefaultLayout());
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                } else {
+                    const VkFormat resolveFormat = destVulkan->AllowsFormat(source.format) ? source.format : destVulkan->Format();
+                    const VkImageView srcView = srcVulkan->AttachmentView(resolveFormat, source.mip, source.arraySlice, 1u, reason);
+                    const VkImageView dstView = destVulkan->AttachmentView(resolveFormat, destination.mip, destination.arraySlice, 1u, reason);
+                    if (srcView == VK_NULL_HANDLE || dstView == VK_NULL_HANDLE) return false;
+                    const VkRenderPass renderPass = resolveRenderPass(context, resolveFormat, srcVulkan->Samples());
+                    const std::array<VkImageView, 2> attachViews{srcView, dstView};
+                    auto framebuffer = std::make_shared<Graphics::Framebuffer>(context, renderPass, attachViews, VkExtent2D{extent.width, extent.height});
+                    srcVulkan->EnsureLayout(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    destVulkan->EnsureLayout(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                    begin.renderPass = renderPass;
+                    begin.framebuffer = framebuffer->Handle();
+                    begin.renderArea = {{0, 0}, {extent.width, extent.height}};
+                    context.Resolved(&Graphics::DeviceFunctions::cmdBeginRenderPass, "vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+                    context.Resolved(&Graphics::DeviceFunctions::cmdEndRenderPass, "vkCmdEndRenderPass")(commands);
+                    srcVulkan->EnsureLayout(commands, srcVulkan->DefaultLayout());
+                    destVulkan->EnsureLayout(commands, destVulkan->DefaultLayout());
+                    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                    context.recorder->Keep(std::move(framebuffer));
+                }
+            }
+            destVulkan->SetInitialized();
+            markRecordWritten(*context.recorder, *table, *destRecord);
+            context.recorder->Keep(srcRecord->device);
+            context.recorder->Keep(srcRecord);
+            context.recorder->Keep(destRecord->device);
+            context.recorder->Keep(destRecord);
+            landWrites();
+            scheduleLandings(context);
+            return true;
+        }
         for (const auto& color : pass.targets) {
-            if (color.samples != 1u) {
+            if (!supportedTargetSamples(color)) {
                 reason = "multisampled color metadata pass";
                 return false;
             }
             if (metadataClears != nullptr) metadataClears->NoteTarget(color);
             if (table == nullptr) continue;
-            const auto resource = Graphics::SurfaceForTarget(color);
+            const auto resource = targetSurfaceResource(color);
             std::string why;
             const auto key = Images::KeyOf(resource, why);
             if (!key.has_value()) continue;
@@ -4237,6 +4420,13 @@ private:
             });
             if (work.empty()) return;
         }
+        std::erase_if(work, [&](const std::shared_ptr<Images::Surface>& surface) {
+            if (surface->key.samples <= 1u) return false;
+            zeroRecord(context, recorder, *table, *surface);
+            recorder.Keep(surface);
+            return true;
+        });
+        if (work.empty()) return;
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         markHangPhase(context, recorder, 7u);
         if (hangMarking() && RouteMemory::UploadsPending()) {
@@ -8811,6 +9001,7 @@ private:
     }
 
     void censusRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, bool read = false) {
+        if (record == nullptr || record->key.samples > 1u) return;
         const auto& census = nanCensus();
         const auto now = TickClock::now();
         if (!censusSizes().empty() && std::ranges::find(censusSizes(), std::pair<std::uint32_t, std::uint32_t>{record->key.width, record->key.height}) == censusSizes().end()) return;
@@ -8999,6 +9190,7 @@ private:
 
     std::string copyCaptured(const Context& context, Graphics::Recorder& recorder, Images::Surface& record, Images::VulkanSurface& vulkan, const std::string& name) {
         const auto& key = record.key;
+        if (key.samples > 1u) return "multisampled";
         const auto& geometry = vulkan.Geometry();
         const auto elementBytes = Graphics::BytesPerElement(vulkan.Resource().format);
         const auto levels = static_cast<std::uint32_t>(std::max<std::size_t>(geometry.mips.size(), 1u));
@@ -9128,7 +9320,7 @@ private:
                 std::fclose(out);
             });
         }
-        captureDepth = next;
+        captureDepth = next != nullptr && next->Key().samples == 1u ? next : nullptr;
         if (next != nullptr) captureDepthOp = captureOp;
     }
 
@@ -9232,6 +9424,7 @@ private:
     }
 
     void maybeDumpRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, std::uint32_t writtenLevel = 0) {
+        if (record == nullptr || record->key.samples > 1u) return;
         const auto& request = recordDumpRequest();
         static const bool single = std::getenv("APS5_RECODE_DUMP_SINGLE") != nullptr;
         if (record->key.width < request.width || (record->key.mips <= 1u && !single) || (request.trace && record->key.width != request.width)) return;
@@ -9300,6 +9493,7 @@ private:
     }
 
     void censusDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, std::uint64_t program) {
+        if (record == nullptr || record->Key().samples > 1u) return;
         const auto& census = nanCensus();
         const auto now = TickClock::now();
         if (now - censusClock < std::chrono::seconds(census.seconds) || censusDraws >= census.draws || !Downgrades::ListedHash(censusWriters(), program)) return;
@@ -9341,6 +9535,7 @@ private:
     }
 
     void maybeDumpDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, std::uint64_t program) {
+        if (record == nullptr || record->Key().samples > 1u) return;
         static const std::uint64_t wanted = [] {
             const char* value = std::getenv("APS5_RECODE_DUMP_DEPTH_BEFORE");
             return value == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
@@ -9377,6 +9572,7 @@ private:
     }
 
     void maybeDumpSampled(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program) {
+        if (record == nullptr || record->key.samples > 1u) return;
         static const std::uint64_t wanted = [] {
             const char* value = std::getenv("APS5_RECODE_DUMP_SAMPLED_BY");
             return value == nullptr ? std::uint64_t{0} : static_cast<std::uint64_t>(std::strtoull(value, nullptr, 16));
@@ -12737,7 +12933,7 @@ private:
         auto* table = Resolve::Surfaces();
         if (table == nullptr) return refuse("no surface table");
         if (ownsImages()) {
-            if (color.samples != 1u) return refuse("multisampled target");
+            if (!supportedTargetSamples(color)) return refuse("multisampled target");
             if ((color.dccAddress != 0u || color.cmaskAddress != 0u) && !Images::MetadataRecords()) return refuse("target with DCC or CMASK metadata");
             if (color.staged) return refuse("staged target");
             if (color.depthSlice != 0u) return refuse("target slice of a volume");
@@ -12747,7 +12943,7 @@ private:
         if (ownsImages()) {
             if (!ownsTargets()) return refuse("target records are off");
             std::string ownedWhy;
-            const auto ownedResource = Graphics::SurfaceForTarget(color);
+            const auto ownedResource = targetSurfaceResource(color);
             const auto ownedKey = Images::KeyOf(ownedResource, ownedWhy);
             if (!ownedKey.has_value()) return refuse("target key: " + ownedWhy);
             if ((ownedKey->surface.mips > 1u || color.mipTail) && (!recordsMipChains() || ownedKey->surface.width < mipChainMinWidth())) return refuse("target with a mip chain");
@@ -12757,7 +12953,7 @@ private:
             askOrigin = "target";
             auto owned = ownedRecord(context, *table, ownedKey->surface, ownedWhy, &containingLayer, &absorbed, &replaced);
             if (owned == nullptr && ownedWhy.empty()) {
-                const bool needStorage = !Images::ColorOptimalLayoutEnabled();
+                const bool needStorage = color.samples <= 1u && !Images::ColorOptimalLayoutEnabled();
                 auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, needStorage);
                 poisonRecord(context, adopted.get());
                 if ((replaced || (clearsTransientWrites() && Events::GpuWrites().ChangedSince(ownedKey->surface.address, ownedKey->surface.bytes, 0u))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
@@ -12798,11 +12994,11 @@ private:
     }
 
     static std::shared_ptr<Images::Surface> layersOfRecord(std::span<const std::shared_ptr<Images::Surface>> overlapping, const Images::SurfaceKey& key, std::uint32_t& layer) {
-        if (!layered(key.dimension) || key.bytes == 0u) return nullptr;
+        if (!layered(key.dimension) || key.bytes == 0u || key.samples > 1u) return nullptr;
         for (const auto& record : overlapping) {
             if (!record->seeded || record->retired) continue;
             const auto& held = record->key;
-            if (!layered(held.dimension) || held.format != key.format || held.tileMode != key.tileMode || held.width != key.width || held.height != key.height || held.mips != key.mips || held.pitch != key.pitch) continue;
+            if (!layered(held.dimension) || held.samples != key.samples || held.format != key.format || held.tileMode != key.tileMode || held.width != key.width || held.height != key.height || held.mips != key.mips || held.pitch != key.pitch) continue;
             auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
             if (vulkan == nullptr) continue;
             const auto layers = std::max(vulkan->Geometry().imageLayers, 1u);
@@ -13682,8 +13878,10 @@ private:
     }
 
     static bool depthSampleCompatible(const Images::DepthKey& depth, const Images::SurfaceKey& surface, bool stencilPlane) {
-        if (surface.width != depth.width || surface.height != depth.height) return false;
-        if (surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) && surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2DArray)) return false;
+        if (surface.width != depth.width || surface.height != depth.height || surface.samples != depth.samples) return false;
+        if (surface.samples > 1u) {
+            if (surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2DMsaa)) return false;
+        } else if (surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) && surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2DArray)) return false;
         const auto sampled = Graphics::ResolveTextureFormat(surface.format);
         if (stencilPlane) return sampled == VK_FORMAT_R8_UINT || sampled == VK_FORMAT_R8_UNORM;
         if (depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT) return sampled == VK_FORMAT_R16_UNORM || sampled == VK_FORMAT_R16_UINT || sampled == VK_FORMAT_R16_SFLOAT;
@@ -13904,7 +14102,9 @@ private:
             bool stencilPlane = false;
             if (auto depth = Images::Depths().At(surface.address, stencilPlane); depth != nullptr && depthSampleCompatible(depth->Key(), surface, stencilPlane)) {
                 if (depthSampledLines < 64u && seen.insert("depth sampled " + std::to_string(surface.address) + "/" + std::to_string(key->view.baseArray) + "-" + std::to_string(layers) + " by " + std::to_string(Downgrades::ProgramHash(codeAddress))).second && ++depthSampledLines != 0u) std::fprintf(stderr, "[recode-depth] sampled read of record 0x%llx by %016llx: view layers %u-%u, surface 0x%llx bytes %ux%u depth %u dimension %u format %u, stencil %d\n", static_cast<unsigned long long>(depth->Key().address), static_cast<unsigned long long>(Downgrades::ProgramHash(codeAddress)), key->view.baseArray, key->view.lastArray, static_cast<unsigned long long>(surface.bytes), surface.width, surface.height, surface.depth, surface.dimension, surface.format, stencilPlane ? 1 : 0);
-                const bool arrayKind = deferred.request.kind >= ShaderRecompiler::RuntimeAbi::FirstImageBinding && (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u == 3u;
+                const auto shape = (deferred.request.kind - ShaderRecompiler::RuntimeAbi::FirstImageBinding) % 7u;
+                if ((shape == 4u || shape == 5u) != (surface.samples > 1u)) return false;
+                const bool arrayKind = shape == 3u || shape == 5u;
                 if (creates && !stencilPlane && gathersDepthArrays() && layers > 1u && key->view.baseArray == 0u) {
                     std::vector<std::shared_ptr<Images::DepthRecord>> sources;
                     if (auto array = Images::Depths().ArrayAt(context, surface.address, layers, sources)) {
@@ -14748,7 +14948,7 @@ private:
     void promoteSurfaceToStorage(const Context& context, const std::shared_ptr<Images::Surface>& record, std::uint32_t cause = 0u) {
         if (record == nullptr || record->device == nullptr) return;
         auto* oldVulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
-        if (oldVulkan == nullptr || (oldVulkan->SupportsStorage() && oldVulkan->AllowsAllFormats())) return;
+        if (oldVulkan == nullptr || oldVulkan->Samples() > 1u || (oldVulkan->SupportsStorage() && oldVulkan->AllowsAllFormats())) return;
         if (auto* table = Resolve::Surfaces(); table != nullptr) table->NoteStorageShape(record->key);
         auto replacement = std::make_shared<Images::VulkanSurface>(oldVulkan->DeviceContext(), oldVulkan->Resource(), oldVulkan->Geometry(), oldVulkan->Format(), true);
         if (context.recorder != nullptr) {
@@ -15624,6 +15824,7 @@ private:
     std::vector<std::pair<std::shared_ptr<Images::Surface>, std::uint64_t>> pendingSampledDumps;
     std::unique_ptr<Images::MetadataClears> metadataClears;
     std::unique_ptr<Images::HtileClears> htileClears;
+    std::map<std::pair<VkFormat, std::uint32_t>, VkRenderPass> resolvePasses;
     std::uint64_t recordingProgram = 0;
     std::map<std::vector<std::uint64_t>, std::shared_ptr<ComputePipeline>> computePipelines;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> landing;

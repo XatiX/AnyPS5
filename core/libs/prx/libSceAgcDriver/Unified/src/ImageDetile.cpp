@@ -580,6 +580,10 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
         reason = "record without a Vulkan image";
         return false;
     }
+    if (vulkan->Samples() > 1u) {
+        reason = "multisampled color needs per-sample write-back";
+        return false;
+    }
     if (vulkan->PendingClear()) vulkan->FlushPendingClear(recorder.Commands());
     if (!vulkan->Initialized() && !surface->gpuNewer) {
         reason = "record never filled";
@@ -676,6 +680,10 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
         reason = "record without a Vulkan image";
         return false;
     }
+    if (vulkan->Samples() > 1u) {
+        reason = "multisampled color needs per-sample write-back";
+        return false;
+    }
     if (vulkan->PendingClear()) vulkan->FlushPendingClear(recorder.Commands());
     if (!vulkan->Initialized() && !surface->gpuNewer) {
         reason = "record never filled";
@@ -770,6 +778,10 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
 
 bool SurfaceDetiler::depthPlanes(const DepthRecord& record, VkImageAspectFlags aspectMask, std::vector<DepthPlane>& planes, std::uint64_t& stagingBytes, std::string& reason) {
     const auto& key = record.Key();
+    if (key.samples > 1u) {
+        reason = "multisampled depth needs per-sample transfer";
+        return false;
+    }
     const bool d32 = key.format == VK_FORMAT_D32_SFLOAT || key.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool d16 = key.format == VK_FORMAT_D16_UNORM || key.format == VK_FORMAT_D16_UNORM_S8_UINT;
     const bool d24 = key.format == VK_FORMAT_D24_UNORM_S8_UINT || key.format == VK_FORMAT_X8_D24_UNORM_PACK32;

@@ -92,8 +92,8 @@ private:
         VkPipeline dcc = VK_NULL_HANDLE;
         VkPipeline cmask = VK_NULL_HANDLE;
     };
-    OptimalPass& optimalPassFor(VkFormat attachFormat, std::uint32_t kindIndex);
-    VkPipeline createOptimalGraphicsPipeline(VkRenderPass renderPass, VkPipelineLayout layout, VkShaderModule vert, VkShaderModule frag);
+    OptimalPass& optimalPassFor(VkFormat attachFormat, std::uint32_t kindIndex, std::uint32_t samples);
+    VkPipeline createOptimalGraphicsPipeline(VkRenderPass renderPass, VkPipelineLayout layout, VkShaderModule vert, VkShaderModule frag, std::uint32_t samples);
     VkDescriptorSet allocateOptimalSet(Graphics::Recorder& recorder, VkDescriptorSetLayout layout, std::string& reason);
     void expand(Graphics::Recorder& recorder, VkBuffer buffer, std::uint64_t address, std::uint64_t offset, std::uint64_t bytes);
 
@@ -135,7 +135,7 @@ private:
     std::array<VkShaderModule, 3> dccOptFrags{};
     VkShaderModule cmaskOptVert = VK_NULL_HANDLE;
     std::array<VkShaderModule, 3> cmaskOptFrags{};
-    std::map<VkFormat, OptimalPass> optimalPasses;
+    std::map<std::pair<VkFormat, std::uint32_t>, OptimalPass> optimalPasses;
     VkDescriptorPool optPool = VK_NULL_HANDLE;
     std::uint64_t optPoolBatch = 0;
     std::shared_ptr<PoolCache> optPoolCache;

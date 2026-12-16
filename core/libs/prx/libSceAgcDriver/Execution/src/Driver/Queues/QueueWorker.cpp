@@ -16,6 +16,8 @@
 #include <cstdlib>
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #endif
 #include <utility>
 #include <vector>
@@ -391,6 +393,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 }
                 submission = std::move(pending.front());
                 pending.pop_front();
+                worker.active = true;
                 worker.executingPacket.store(0, std::memory_order_relaxed);
                 if (QueueCensusEnabled()) worker.census = censusSegment(submission);
                 if (APS5_ENABLE_TIMING_LOG) submission.dequeuedAt = std::chrono::steady_clock::now();
@@ -432,6 +435,21 @@ void Driver::run(std::uint32_t id) noexcept {
                 if (profile && submission.enqueuedAt != std::chrono::steady_clock::time_point{}) costs.dequeueNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - submission.enqueuedAt).count());
             }
             retireLabelTakes(id, submission.received);
+#if ANYPS5_UNIFIED
+            if (Unified::Intake::Takes() && Unified::Loop::OwnsLoop()) {
+                if (Unified::Record::RecordActive() && !submission.commands.empty()) {
+                    auto local = device.Load();
+                    if (local == nullptr) {
+                        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+                        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                        if (device == nullptr) device = std::make_shared<VulkanDevice>();
+                        local = device;
+                    }
+                    Unified::Intake::AttachDevice(local);
+                }
+                Unified::Intake::Submit(submission);
+            }
+#endif
             execute(submission);
             if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress, SubmitCause::EndOfSubmission);
             if (traceGpu) std::fprintf(stderr, "[gpu] %.1f done serial=%llu queue=0x%x\n", TraceMs(), static_cast<unsigned long long>(submission.serial), id);
@@ -452,6 +470,7 @@ void Driver::run(std::uint32_t id) noexcept {
                     workers.at(id).executingWaitFree = 0;
                     workers.at(id).executingWaits = false;
                 }
+                workers.at(id).active = false;
 
                 notify = idleWaiters != 0 || orderHolders.load(std::memory_order_acquire) != 0;
             }

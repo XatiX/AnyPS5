@@ -535,9 +535,9 @@ std::uint32_t byteBuffers(SpirvEmitterState& state) {
     return variable;
 }
 
-void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t base, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u) {
+void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t base, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u, const SpirvEmitterState::BdaAnchor* known = nullptr) {
     if (context.Memory(instruction).gpuDescriptor) {
-        EmitKnownBdaWrite(context, instruction, base, address, value, bits);
+        EmitKnownBdaWrite(context, instruction, base, address, value, bits, known);
         return;
     }
     auto& state = context.state;
@@ -762,7 +762,7 @@ std::array<std::uint32_t, 3> formatWords(SpirvEmitterState& state, std::uint32_t
     return result;
 }
 
-std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, std::uint32_t format, std::uint32_t formats, std::uint32_t data) {
+std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, std::uint32_t format, std::uint32_t formats, std::uint32_t data, const SpirvEmitterState::BdaAnchor* known = nullptr) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
     const auto u32 = TypeU32(state);
@@ -844,7 +844,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         auto guest = addresses[0].guest;
         for (std::uint32_t index = 1u; index < 4u; ++index) guest = Select(state, u64, equal(state, component, constant(index)), addresses[index].guest, guest);
         for (const auto storeBits : {8u, 16u, 32u}) {
-            EmitIfCondition(state, equal(state, width, constant(storeBits)), [&] { writeBuffer(context, instruction, resource.base, guest, value, storeBits); });
+            EmitIfCondition(state, equal(state, width, constant(storeBits)), [&] { writeBuffer(context, instruction, resource.base, guest, value, storeBits, known); });
         }
         state.module.AddFunction(spv::OpBranch, continuation);
         EmitLabel(state, continuation);
@@ -1057,7 +1057,7 @@ std::uint32_t formatSwitch(SpirvValueEmitContext& context, const IrValue& instru
         const auto result = EmitValueIfElse(state, unsupported, TypeU32(state), [&] {
             RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor);
             return ConstantU32(state, 0u);
-        }, [&] { return genericFormattedStore(context, instruction, resource, components, format, count, data); });
+        }, [&] { return genericFormattedStore(context, instruction, resource, components, format, count, data, known); });
         StopBdaInvocationIf(state, unsupported);
         return result;
     }
@@ -1175,16 +1175,18 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
     const bool stops = state.bdaStopsInvocations;
-    const bool hasKnown = !store && KnownBdaBuffer(state, memory);
+    const bool hasKnown = KnownBdaBuffer(state, memory);
     const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
     const auto resultType = stops ? (store ? u32 : state.module.Type(spv::OpTypeStruct, valueType, u32)) : (store ? state.module.Type(spv::OpTypeVoid) : valueType);
-    const std::array<std::uint32_t, 6> key{components, store ? 2u : (hasKnown ? 1u : 0u), memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), stops ? 1u : 0u};
+    const std::array<std::uint32_t, 6> key{components, store ? (hasKnown ? 3u : 2u) : (hasKnown ? 1u : 0u), memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), stops ? 1u : 0u};
     auto function = state.formattedGpuBufferFunctions.find(key);
     if (function == state.formattedGpuBufferFunctions.end()) {
         const auto id = state.module.AllocateId();
-        const auto functionType = store ? state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, valueType)
-                                        : hasKnown ? state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, u64, u64)
-                                                   : state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32);
+        const auto functionType = store
+            ? (hasKnown ? state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, valueType, u64, u64)
+                        : state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, valueType))
+            : (hasKnown ? state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, u64, u64)
+                        : state.module.Type(spv::OpTypeFunction, resultType, u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32));
         struct Restore {
             SpirvEmitterState& state;
             std::uint32_t label;
@@ -1198,11 +1200,11 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
         };
         state.module.BeginHelperFunction();
         const Restore restore{state, state.currentLabel, state.bdaStopValue};
-        state.module.AddName(id, std::string(store ? "store" : (hasKnown ? "load_known" : "load")) + "_formatted_gpu_buffer_x" + std::to_string(components));
+        state.module.AddName(id, std::string(store ? (hasKnown ? "store_known" : "store") : (hasKnown ? "load_known" : "load")) + "_formatted_gpu_buffer_x" + std::to_string(components));
         state.module.AddFunction(spv::OpFunction, resultType, id, spv::FunctionControlDontInlineMask, functionType);
-        const std::array<std::uint32_t, 12> types{u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, store ? valueType : u64, u64};
-        const std::uint32_t parameterCount = store ? 11u : (hasKnown ? 12u : 10u);
-        std::array<std::uint32_t, 12> parameters{};
+        const std::array<std::uint32_t, 13> types{u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, store ? valueType : u64, u64, u64};
+        const std::uint32_t parameterCount = (store ? 11u : 10u) + (hasKnown ? 2u : 0u);
+        std::array<std::uint32_t, 13> parameters{};
         for (std::uint32_t index = 0; index < parameterCount; ++index) {
             parameters[index] = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionParameter, types[index], parameters[index]);
@@ -1214,8 +1216,8 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
         const RuntimeDescriptor shared{parameters[0], parameters[1], parameters[2], parameters[3], parameters[4], parameters[5], parameters[6], parameters[7], parameters[8]};
         SpirvEmitterState::BdaAnchor known{};
         if (hasKnown) {
-            known.device = parameters[10];
-            known.size = parameters[11];
+            known.device = parameters[store ? 11u : 10u];
+            known.size = parameters[store ? 12u : 11u];
             known.offset = BdaConstant(state, 0u);
         }
         const auto value = formatSwitch(context, instruction, shared, components, store, store ? parameters[10] : 0u, hasKnown ? &known : nullptr);
@@ -1234,9 +1236,8 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     }
     const auto offset = Binary(state, spv::OpIAdd, u32, context.Arg(instruction, 2u), ConstantU32(state, memory.offset));
     std::vector<std::uint32_t> call{spv::OpFunctionCall, resultType, state.module.AllocateId(), function->second, resource.base, resource.records, resource.stride, resource.word3, resource.swizzle, resource.index, resource.valid, offset, context.Arg(instruction, 3u), BdaInstructionPc(state, instruction)};
-    if (store) {
-        call.push_back(data);
-    } else if (hasKnown) {
+    if (store) call.push_back(data);
+    if (hasKnown) {
         const auto anchor = KnownBdaAnchor(state, memory);
         call.push_back(anchor ? anchor->device : BdaConstant(state, 0u));
         call.push_back(anchor ? anchor->size : BdaConstant(state, 0u));

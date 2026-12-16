@@ -26,7 +26,8 @@ class Rectangles {
         for (const auto& entry : entries) {
             if (entry.vertex == vertex && entry.fragment == fragment && entry.last == last && entry.cullNan == cullNan) return entry;
         }
-        auto pair = ShaderRecompiler::BuildRectListShaders(*vertex, *fragment, target);
+        const ShaderRecompiler::RecompileResult emptyFragment{};
+        auto pair = ShaderRecompiler::BuildRectListShaders(*vertex, fragment ? *fragment : emptyFragment, target);
         auto& control = last ? pair.lastVertexControl : pair.control;
         const auto mode = std::ranges::find(control.specialization, ShaderRecompiler::PipelineSpecialization::RectListCullNan, &ShaderRecompiler::PipelineSpecializationConstant::id);
         if (mode == control.specialization.end()) throw std::runtime_error("rect-list control shader is missing its NaN culling mode");
@@ -43,13 +44,15 @@ public:
         using Stage = ShaderRecompiler::ShaderStage;
         auto& stages = draw.stages;
         if (draw.state == nullptr || !draw.state->rectList) return;
-        if (stages.size() != 2u || stages[0].program.stage != Stage::Vertex || stages[1].program.stage != Stage::Fragment || !stages[0].program.result || !stages[1].program.result) {
-            throw std::runtime_error("rect-list requires vertex and fragment programs");
+        const bool hasFragment = stages.size() == 2u;
+        if ((!hasFragment && stages.size() != 1u) || stages[0].program.stage != Stage::Vertex || !stages[0].program.result ||
+            (hasFragment && (stages[1].program.stage != Stage::Fragment || !stages[1].program.result))) {
+            throw std::runtime_error("rect-list requires vertex and optional fragment programs");
         }
         const bool last = draw.state->provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-        const auto& entry = get(stages[0].program.result, stages[1].program.result, last, Graphics::CullRectListNan(queue), target);
-        stages.resize(4);
-        stages[3] = std::move(stages[1]);
+        const auto& entry = get(stages[0].program.result, hasFragment ? stages[1].program.result : nullptr, last, Graphics::CullRectListNan(queue), target);
+        stages.resize(hasFragment ? 4u : 3u);
+        if (hasFragment) stages[3] = std::move(stages[1]);
         stages[1] = ResolvedStage{};
         stages[1].program.stage = Stage::TessellationControl;
         stages[1].program.result = entry.control;
