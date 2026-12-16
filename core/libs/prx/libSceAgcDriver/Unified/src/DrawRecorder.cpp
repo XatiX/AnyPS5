@@ -2590,6 +2590,7 @@ void runDrawPipelineBuilds() {
         } catch (const std::exception&) {
         }
         const auto built = elapsed(started);
+        StoryPipelineCompiled_nid_no_patch(static_cast<double>(built) / 1e6);
         VulkanDevice* saveOwner = nullptr;
         {
             std::unique_lock lock(builds.mutex);
@@ -7458,6 +7459,7 @@ private:
                 failure = error.what();
             }
             const auto built = elapsed(started);
+            StoryPipelineCompiled_nid_no_patch(static_cast<double>(built) / 1e6);
             if (made != nullptr && Downgrades::Active() && job->result != nullptr) std::fprintf(stderr, "[recode-build] %016llx module %016llx %s %.0f ms (cache lock %.0f ms)\n", static_cast<unsigned long long>(Downgrades::ProgramHash(job->codeAddress)), static_cast<unsigned long long>(job->result->spirv.ContentHash().low), (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) == 0u ? "no-feedback" : (made->feedback & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0u ? "cache-hit" : "cache-miss", static_cast<double>(built) / 1e6, static_cast<double>(made->lockNanoseconds) / 1e6);
             if (job->result != nullptr) Downgrades::DumpModule(job->codeAddress, job->result->spirv.ContentHash().low, std::span<const std::uint32_t>(job->result->spirv.data(), job->result->spirv.size()));
             if (made != nullptr && !job->listed && job->result != nullptr) listPipeline(*job);

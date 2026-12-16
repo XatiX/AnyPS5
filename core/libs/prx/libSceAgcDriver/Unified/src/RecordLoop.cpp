@@ -1,4 +1,5 @@
 #include "prx/libc/include/StoryWait.hpp"
+#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
@@ -996,6 +997,7 @@ public:
             }
             parkedForPipeline = false;
             setDispatchPipelineWait(false);
+            StoryQueueParked_nid_no_patch(queue, false);
             auto item = std::move(*parked);
             parked.reset();
             Step(std::move(item));
@@ -1542,6 +1544,7 @@ private:
             if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
                 parkNext = true;
                 parkedForPipeline = true;
+                StoryQueueParked_nid_no_patch(queue, true);
                 startAhead(device);
                 return;
             }
@@ -1676,6 +1679,7 @@ private:
             setDispatchPipelineWait(true);
             parkNext = true;
             parkedForPipeline = true;
+            StoryQueueParked_nid_no_patch(queue, true);
             startAhead(device);
             return;
         }

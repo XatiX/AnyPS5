@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -3754,6 +3755,9 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
 }
 
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
+    if (StoryEnabled_nid_no_patch()) {
+        for (const auto& color : state.colors) StoryWrite_nid_no_patch(StoryWriter::Draw, color.address, color.bytes, 0, nullptr, 0, &color == state.colors.data());
+    }
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;

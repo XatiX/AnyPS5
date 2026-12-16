@@ -25,7 +25,7 @@ constexpr int Depth = 4;
 constexpr std::size_t TopCount = 4;
 constexpr std::size_t RingCount = 16;
 constexpr std::size_t ErrorCount = 64;
-constexpr std::size_t WaitLines = 8;
+constexpr std::size_t WaitLines = 12;
 constexpr std::size_t CallLines = 3;
 constexpr std::size_t ErrorLines = 4;
 
@@ -249,7 +249,24 @@ struct Row {
     std::uint32_t cpuPercent;
     Total top;
     const char* calls[RingCount];
+    std::uint32_t alike;
+    bool folded;
 };
+
+// "PoolThread 7" and "PoolThread 12" in the same call are one line: pools would otherwise push the
+// render and game threads out of the report.
+std::size_t stemLength(const char* name) {
+    std::size_t length = std::strlen(name);
+    while (length != 0 && (name[length - 1] == ' ' || (name[length - 1] >= '0' && name[length - 1] <= '9'))) --length;
+    return length;
+}
+
+bool sameGroup(const Row& a, const Row& b) {
+    if (a.main || b.main || a.waiting != b.waiting) return false;
+    if (a.waiting && std::strcmp(a.now.fn, b.now.fn) != 0) return false;
+    const auto length = stemLength(a.name);
+    return length != 0 && length == stemLength(b.name) && std::memcmp(a.name, b.name, length) == 0;
+}
 
 }  // namespace
 
@@ -398,21 +415,26 @@ extern "C" std::size_t StoryWaitReport_nid_no_patch(char* out, std::size_t capac
         std::memset(slot.totals, 0, sizeof(slot.totals));
         for (std::size_t back = 0; back < RingCount; ++back) row.calls[back] = slot.ring[(slot.ringAt + back) % RingCount];
     }
+    for (std::size_t index = 0; index < count; ++index) {
+        Row& row = rows[index];
+        if (row.folded) continue;
+        row.alike = 1;
+        for (std::size_t other = index + 1; other < count; ++other) {
+            if (rows[other].folded || !sameGroup(row, rows[other])) continue;
+            rows[other].folded = true;
+            ++row.alike;
+            row.cpuPercent = std::max(row.cpuPercent, rows[other].cpuPercent);
+        }
+    }
+    count = static_cast<std::size_t>(std::remove_if(rows, rows + count, [](const Row& row) { return row.folded; }) - rows);
+    // Main first, then whoever uses the CPU, then single threads before pools, longest wait first.
     std::sort(rows, rows + count, [](const Row& a, const Row& b) {
         if (a.main != b.main) return a.main;
+        if (a.cpuPercent != b.cpuPercent) return a.cpuPercent > b.cpuPercent;
+        if ((a.alike > 1) != (b.alike > 1)) return a.alike == 1;
         if (a.waiting != b.waiting) return a.waiting;
-        if (a.waiting && a.now.since != b.now.since) return a.now.since < b.now.since;
-        return a.cpuPercent > b.cpuPercent;
+        return a.waiting && a.now.since < b.now.since;
     });
-    // A thread that burns CPU outside any wait is what a black screen with busy cores looks like: it
-    // takes the last line when the longer waits would push it out.
-    if (count > WaitLines) {
-        std::size_t busiest = WaitLines;
-        for (std::size_t index = WaitLines + 1; index < count; ++index) {
-            if (rows[index].cpuPercent > rows[busiest].cpuPercent) busiest = index;
-        }
-        if (rows[busiest].cpuPercent >= 50) std::swap(rows[WaitLines - 1], rows[busiest]);
-    }
 
     Text text{out, capacity};
     const double t = static_cast<double>(now) / 1e9;
@@ -424,6 +446,7 @@ extern "C" std::size_t StoryWaitReport_nid_no_patch(char* out, std::size_t capac
                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(row.waiting ? row.now.object : nullptr)),
                  row.waiting ? row.now.objectName : "", seconds, row.cpuPercent);
         if (row.top.fn != nullptr) text.add(" top=%s:%.1f/%u", row.top.fn, static_cast<double>(row.top.ns) / 1e9, row.top.count);
+        if (row.alike > 1) text.add(" n=%u", row.alike);
         text.add("\n");
     }
     for (std::size_t index = 0; index < std::min(count, CallLines); ++index) {
