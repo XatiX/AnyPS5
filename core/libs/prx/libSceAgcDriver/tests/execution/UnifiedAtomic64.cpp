@@ -1,4 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -91,8 +95,26 @@ void Check() {
     Append(words, Read.data(), 1u, guest.increments, guest.current, image);
     Append(words, Copy.data(), 512u, guest.texels, guest.raw, image);
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto before = driver.SerialProgress();
+    const auto startCounts = AgcDriver::Unified::Loop::Counts();
     AgcDriver::Submit(&packet, 0);
     AgcDriverWaitIdle_nid_postfix();
+    const auto [accepted, completed] = driver.SerialProgress();
+    const auto after = AgcDriver::Unified::Loop::Counts();
+    const auto recorded = after.dispatches - startCounts.dispatches;
+    const auto refused = after.refused - startCounts.refused;
+    std::fprintf(stderr, "Atomic64 submission %llu completed %llu, Unified dispatches %llu/3, loop refusals %llu\n",
+        static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(completed),
+        static_cast<unsigned long long>(recorded), static_cast<unsigned long long>(refused));
+    Require(accepted == before.first + 1u && completed == accepted, "atomic submission did not complete");
+    Require(recorded == 3u && refused == 0u, "a dispatch was refused or ran outside Unified");
+    const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
+    Require(device != nullptr, "no attached device for the recorded dispatches");
+    const auto& context = device->graphicsContextRef();
+    const bool native = TargetHasCapability(device->ComputeTarget(64), spv::CapabilityInt64ImageEXT);
+    Require(native == context.imageInt64Atomics && (native || context.atomicLockTable != 0u), "inconsistent atomic image mode");
+    std::fprintf(stderr, "Atomic64 attached device mode %s\n", native ? "native" : "locked");
     auto old = Result(guest.old);
     std::sort(old.begin(), old.begin() + lanes);
     for (std::uint32_t i = 0; i < lanes; ++i) Require(old[i] == start + i, "incorrect prior atomic value at sorted index " + std::to_string(i) + ": " + std::to_string(old[i]));

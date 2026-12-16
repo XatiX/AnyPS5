@@ -253,6 +253,9 @@ void testStorageGate(std::span<const std::uint32_t> code, bool wide) {
             control = slot;
             control.kind = 45u;
             Expect(!Resolve::StorageRecordShape(control), "narrow storage binding cannot serve a wide atomic");
+            control = slot;
+            control.resource = Heap::NoSlot;
+            Expect(!Resolve::StorageRecordShape(control), "an image table must not enter the direct atomic path");
         } else {
             struct NoAllocation final : Images::SurfaceDevice {
                 std::shared_ptr<Images::DeviceSurface> Create(const Images::SurfaceKey&, std::span<const std::uint32_t, 8>, std::string&) override {
