@@ -8,7 +8,9 @@
 #include "prx/libSceAgcDriver/Unified/include/Programs.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Ranges.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <cstdint>
+#include <mutex>
 #include <memory>
 #include <span>
 #include <string>
@@ -104,6 +106,13 @@ void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] PacketTable<ResolvedDraw>& ResolvedDispatches();
 [[nodiscard]] const Heap::VulkanHeapDevice* HeapDevice();
 [[nodiscard]] std::shared_ptr<VulkanDevice> AttachedDevice();
+struct SurfaceAccess {
+    std::unique_lock<Mutex> hold;
+    Images::SurfaceTable* table = nullptr;
+    std::shared_ptr<VulkanDevice> device;
+};
+
+[[nodiscard]] SurfaceAccess TrySurfaces();
 [[nodiscard]] Images::SurfaceTable* Surfaces();
 [[nodiscard]] std::shared_ptr<Images::Surface> BindDeferredRecord(const Heap::SlotRequest& request, std::uint32_t& slot);
 [[nodiscard]] std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer = 0);

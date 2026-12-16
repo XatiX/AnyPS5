@@ -1,16 +1,19 @@
 #ifndef PRX_LIBC_INCLUDE_SPECIFICS_LINUX_PROTECTIONOWNER_HPP
 #define PRX_LIBC_INCLUDE_SPECIFICS_LINUX_PROTECTIONOWNER_HPP
 
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <list>
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <sys/mman.h>
 #include <utility>
 #include <vector>
@@ -63,6 +66,65 @@ public:
         });
         if (held != nullptr) *held = kept;
         return done && any;
+    }
+
+    bool TryArmPlanes(std::span<const GuestArena::PlaneSpan> planes) {
+        if (planes.empty()) return false;
+        std::lock_guard lock(mutex);
+        for (const auto& [address, bytes] : planes) {
+            if (!bytes || bytes > UINTPTR_MAX - address || ((address | bytes) & (PageBytes - 1)) != 0) return false;
+            const auto end = address + bytes;
+            for (const auto& pin : pins) {
+                if (pin.begin < end && address < pin.end) return false;
+            }
+            for (auto page = address; page < end; page += PageBytes) {
+                if (onStack(page) || changingAt(page) != nullptr) return false;
+            }
+        }
+        std::vector<Changing> prior;
+        std::map<std::uintptr_t, Owned> pending;
+        for (const auto& [address, bytes] : planes) {
+            const auto end = address + bytes;
+            auto cursor = address;
+            bool valid = true;
+            HostMapping::Walk(address, end, "plane protection", [&](const HostMapping::Mapping& mapping) {
+                if (!valid || mapping.start > cursor) {
+                    valid = false;
+                    return;
+                }
+                const auto stop = std::min<std::uintptr_t>(end, mapping.end);
+                const int current = protectionOf(mapping);
+                if (current != PROT_NONE) prior.push_back({cursor, stop, current});
+                for (; cursor < stop; cursor += PageBytes) {
+                    const auto old = owned.find(cursor);
+                    if (old != owned.end() && capped(old->second.guest, old->second.cap) != current) {
+                        valid = false;
+                        return;
+                    }
+                    const int guest = old != owned.end() ? old->second.guest : current;
+                    if (!pending.emplace(cursor, Owned{guest, CapNoAccess}).second) {
+                        valid = false;
+                        return;
+                    }
+                }
+            });
+            if (!valid || cursor != end) return false;
+        }
+        arms.fetch_add(1, std::memory_order_release);
+        for (const auto& run : prior) {
+            if (::mprotect(reinterpret_cast<void*>(run.begin), run.end - run.begin, PROT_NONE) == 0) continue;
+            for (const auto& undo : prior) {
+                if (::mprotect(reinterpret_cast<void*>(undo.begin), undo.end - undo.begin, undo.protection) != 0) {
+                    std::fprintf(stderr, "[recode-protect] failed to restore Linux plane protection at 0x%llx\n",
+                                 static_cast<unsigned long long>(undo.begin));
+                }
+                if (&undo == &run) break;
+            }
+            return false;
+        }
+        owned.merge(pending);
+        for (const auto& [page, record] : pending) owned.at(page) = record;
+        return true;
     }
 
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> NoteStack(std::uintptr_t address, std::size_t bytes) {

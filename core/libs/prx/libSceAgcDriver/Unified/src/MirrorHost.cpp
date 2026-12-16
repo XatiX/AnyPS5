@@ -12,6 +12,8 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidencyService.hpp"
+#include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include <algorithm>
 #include <array>
 #include <numeric>
@@ -29,7 +31,7 @@ namespace AgcDriver::Unified::Mirror {
 
 namespace {
 
-constexpr int LockTries = 400;
+constexpr auto RecordWait = std::chrono::milliseconds(200);
 
 std::chrono::milliseconds ownedWaitLimit() {
     static const auto limit = [] {
@@ -44,7 +46,7 @@ void noteLongWait(std::uint64_t serial, std::chrono::steady_clock::time_point st
     static std::atomic<std::uint32_t> lines{0};
     const auto spent = std::chrono::steady_clock::now() - started;
     if (spent < std::chrono::milliseconds(100) || lines.fetch_add(1, std::memory_order_relaxed) >= 64u) return;
-    std::fprintf(stderr, "[recode-owned-wait] a read fault waited %.0f ms for batch %llu (%s)\n", std::chrono::duration<double, std::milli>(spent).count(), static_cast<unsigned long long>(serial), reached ? "reached" : "gave up");
+    WriteFaultMessage("[recode-owned-wait] a read fault waited %.0f ms for batch %llu (%s)\n", std::chrono::duration<double, std::milli>(spent).count(), static_cast<unsigned long long>(serial), reached ? "reached" : "gave up");
 }
 
 constexpr int ViewSpins = 64;
@@ -154,25 +156,30 @@ public:
         return finish(held->WaitRecordedFor(serial, waitNanoseconds));
     }
 
+    Mapping CurrentMapping() override {
+        return {GuestAllocations::GuestAllocationsMapGeneration_nid_postfix(), ResidencyService::Get().Removals()};
+    }
+
+    bool ReadFaultMirror(std::uint64_t address, std::span<std::byte> out) override {
+        return readMirror(address, out, RecordWait / MemoryCore::ResolveAttempts);
+    }
+
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
+        return readMirror(address, out, RecordWait);
+    }
+
+    bool readMirror(std::uint64_t address, std::span<std::byte> out, std::chrono::milliseconds limit) {
         std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
-        if (!ResidencyService::Get().ReadsOffGpuMutex() && !GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) {
-            bool locked = false;
-            for (int tries = 0; tries < LockTries && !locked; ++tries) {
-                locked = recordLock.try_lock();
-                if (!locked) std::this_thread::sleep_for(std::chrono::microseconds(500));
-            }
-            if (!locked) {
-                if (!lockTimeoutSeen.exchange(true)) std::fprintf(stderr, "[recode-gpu-owned] a mirror read gave up waiting %d ms for the GPU mutex at 0x%llx; the page opens with its old bytes\n", LockTries / 2, static_cast<unsigned long long>(address));
-                return false;
-            }
+        if (!ResidencyService::Get().ReadsOffGpuMutex() && !Bypass() && !recordLock.try_lock_for(limit)) {
+            if (!lockTimeoutSeen.exchange(true)) WriteFaultMessage("[recode-gpu-owned] mirror read timed out waiting for the record mutex at 0x%llx\n", static_cast<unsigned long long>(address));
+            return false;
         }
         const std::array ranges{std::pair{address, static_cast<std::uint64_t>(out.size())}};
         const auto pieces = ResidencyService::Get().ReadBack(ranges);
         std::uint64_t covered = 0;
         for (const auto& piece : pieces) {
-            if (piece.guest < address || piece.guest + piece.bytes.size() > address + out.size()) continue;
-            std::memcpy(out.data() + (piece.guest - address), piece.bytes.data(), piece.bytes.size());
+            if (piece.guest != address + covered || piece.bytes.size() > out.size() - covered) return false;
+            std::memcpy(out.data() + covered, piece.bytes.data(), piece.bytes.size());
             covered += piece.bytes.size();
         }
         return covered == out.size();
@@ -213,6 +220,19 @@ public:
         return Mirror::PatientView(address, bytes);
     }
 
+#ifdef __linux__
+    std::byte* FaultView(std::uint64_t address, std::size_t bytes) override {
+        auto* view = View(address, bytes);
+        if (view != nullptr || Bypass()) return view;
+        const auto deadline = std::chrono::steady_clock::now() + ViewWaitLimit;
+        while (view == nullptr && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            view = View(address, bytes);
+        }
+        return view;
+    }
+#endif
+
     std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) override {
         return Mirror::ViewedPieces(address, size);
     }
@@ -247,6 +267,107 @@ private:
 Host& host() {
     static auto& shared = *new Host();
     return shared;
+}
+
+bool sameMapping(const Images::Surface& record) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+    std::uint64_t now = 0;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(record.targetGeneration, changes, now)) return false;
+    for (const auto& [first, last] : changes) {
+        if (first < record.key.address + record.key.bytes && record.key.address < last) return false;
+    }
+    return true;
+}
+
+bool packedColour(const Images::VulkanSurface& image, const Images::SurfaceKey& key) {
+    const auto& resource = image.Resource();
+    const auto& geometry = image.Geometry();
+    if (!image.Initialized() || image.PendingClear() || image.Compressed() || image.CurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED ||
+        resource.tileMode != Graphics::TextureTileMode::kLinear || resource.dccAddress != 0u || resource.samples != 1u || resource.baseAddress != key.address ||
+        geometry.mips.size() != 1u || geometry.imageLayers != 1u || geometry.imageDepth != 1u || geometry.guestBytes != key.bytes ||
+        Graphics::IsConvertedTextureFormat(resource.format) || Graphics::IsRepackedTextureFormat(resource.format) ||
+        Graphics::ResolveTextureFormat(resource.format) != image.Format()) return false;
+    const auto& mip = geometry.mips.front();
+    return mip.width == key.width && mip.height == key.height && mip.tiledOffset == 0u &&
+           std::uint64_t{mip.width} * Graphics::BytesPerElement(resource.format) == mip.pitchBytes &&
+           std::uint64_t{mip.pitchBytes} * mip.height == key.bytes;
+}
+
+void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
+    if (!bytes || address + bytes < address || Graphics::Recorder::InCompletion() || Record::OnHostCopyThread() ||
+        GuestMemory::GpuMutex().HeldByThisThread() || Loop::RecordMutex().HeldByThisThread()) return;
+    {
+        std::unique_lock recording(Loop::RecordMutex(), std::try_to_lock);
+        if (!recording) return;
+        const auto access = Resolve::TrySurfaces();
+        const auto* table = access.table;
+        if (!table || !table->Occupied(address, bytes) || table->StaleOverlapping(address, bytes).empty()) return;
+    }
+    std::unique_lock gpu(GuestMemory::GpuMutex(), std::try_to_lock);
+    if (!gpu) return;
+    const auto access = Resolve::TrySurfaces();
+    auto* table = access.table;
+    if (!table || !access.device || !table->Occupied(address, bytes)) return;
+    const auto& context = access.device->graphicsContextRef();
+    if (!context.recorder || context.recorder != Graphics::Recorder::Active() || !context.recorder->Idle() || Record::LandingsPending()) return;
+    const auto records = table->Overlapping(address, bytes);
+    if (records.size() != 1u) return;
+    auto& record = *records.front();
+    const auto& key = record.key;
+    if (!record.targetGeneration || key.address + key.bytes < key.address || record.retired || record.refreshing ||
+        record.state != Images::State::Ready || !record.gpuNewer || !record.mirrorStale) return;
+    const auto first = std::max(address, key.address);
+    const auto last = std::min(address + bytes, key.address + key.bytes);
+    if (last <= first) return;
+    for (const auto& [begin, end] : record.published) {
+        if (begin <= first && last <= end) return;
+    }
+    auto* image = dynamic_cast<Images::VulkanSurface*>(record.device.get());
+    if (!image || image->DeviceContext().device != context.device || !packedColour(*image, key)) return;
+    const auto heldImage = record.device;
+    const auto generation = record.generation;
+    const auto stamp = record.stamp;
+    const auto imageStamp = record.imageStamp;
+    const auto current = [&] {
+        auto& core = MemoryCore::Get();
+        return Images::Current(record, generation) && record.device == heldImage && record.stamp == stamp && record.imageStamp == imageStamp &&
+               record.gpuNewer && record.mirrorStale && !table->ChangedSinceWrite(record) && sameMapping(record) &&
+               !core.Written().Any(first, last - first) && core.Pages().NoGpuOwnedIn(first, last - first);
+    };
+    if (!current()) return;
+    auto* target = GuestMemory::OwnStoreTarget(first, last - first);
+    if (!target || !GuestMemory::Accessible(target, last - first, true)) return;
+    Graphics::Buffer buffer(context, key.bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Graphics::CommandBatch batch(context);
+    const auto layout = image->CurrentLayout();
+    image->EnsureLayout(batch.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {key.width, key.height, 1}};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), image->Image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.Handle(), 1, &region);
+    image->EnsureLayout(batch.Handle(), layout);
+    Graphics::RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    buffer.Invalidate();
+    const auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(first, true);
+    if (pin && pin->address < last && (pin->address > first || !pin->writable || last - pin->address > pin->bytes)) return;
+    if (!current() || target != GuestMemory::OwnStoreTarget(first, last - first) || !GuestMemory::Accessible(target, last - first, true)) return;
+    const Events::StoreOwner owner(Images::OwnerOf(record));
+    const auto publish = [&](std::uint64_t begin, std::uint64_t end) {
+        if (begin < end) GuestMemory::StoreOwnBytes(begin, buffer.Bytes().subspan(begin - key.address, end - begin));
+    };
+    auto cursor = first;
+    auto begin = first;
+    auto end = last;
+    auto it = record.published.begin();
+    while (it != record.published.end() && it->second < first) ++it;
+    while (it != record.published.end() && it->first <= last) {
+        publish(cursor, it->first);
+        cursor = std::max(cursor, it->second);
+        begin = std::min(begin, it->first);
+        end = std::max(end, it->second);
+        it = record.published.erase(it);
+    }
+    publish(cursor, last);
+    record.published.emplace(it, begin, end);
 }
 
 bool writesBack() {
@@ -415,6 +536,7 @@ void Attach(const std::shared_ptr<VulkanDevice>& device) {
     ResidencyService::Get().SetBatchedBinds(std::getenv("APS5_RECODE_SYNC_BINDS") == nullptr);
     ResidencyService::Get().SetKeep([](std::uint64_t address, std::uint64_t size) { return MemoryCore::Get().Written().Any(address, size); });
     GuestMemory::SetMirrorFlushHook([](std::uint64_t address, std::size_t bytes) {
+        flushLinearTarget(address, bytes);
         if (!ShaderMemory::TimesThreadCosts()) return MemoryCore::Get().FlushGpuWrites(address, bytes);
         const auto started = std::chrono::steady_clock::now();
         MemoryCore::Get().FlushGpuWrites(address, bytes);

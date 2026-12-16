@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include <chrono>
 #include <cstdio>
@@ -22,6 +23,68 @@ Loop::Item itemOf(std::uint64_t sequence, OpKind kind) {
     item.operation.sequence = sequence;
     item.operation.kind = kind;
     return item;
+}
+
+void testDepthBackingAliases() {
+    const Images::DepthBacking source{{{0x10000, 0x10000}, {0x30000, 0x10000}, {0x50000, 0x8000}}};
+    const Images::DepthBacking separate{{{0x20000, 0x10000}, {0x40000, 0x10000}, {0x58000, 0x8000}}};
+    Expect(!Images::AliasesDepth(source, separate), "adjacent depth and metadata ranges remain distinct");
+    for (const auto& plane : source) {
+        auto alias = separate;
+        alias[2].address = plane.address + plane.bytes - 1u;
+        Expect(Images::AliasesDepth(source, alias), "a source plane must avoid another record's HTILE");
+        Expect(Images::AliasesDepth(alias, source), "source HTILE must avoid another record's planes");
+    }
+    auto absent = separate;
+    absent[2] = {0u, 0x100000};
+    Expect(!Images::AliasesDepth(source, absent), "a zero metadata address is absent");
+}
+
+void testFailedExpandSeed() {
+    struct Source {
+        unsigned pending = 0;
+        bool initialized = false;
+        bool usable = true;
+        bool CanExpand() const { return usable; }
+        unsigned Aspects() const { return 3u; }
+        bool Initialized() const { return initialized; }
+        unsigned TakePlaneWrites() {
+            const auto mask = pending;
+            pending = 0;
+            return mask;
+        }
+        void NotePlaneWrites(unsigned mask) { pending |= mask; }
+        bool HasPendingUpdates() const { return pending != 0u; }
+    } source;
+    unsigned calls = 0;
+    const auto fail = [&](unsigned mask) {
+        ++calls;
+        Expect(mask == 3u, "a fresh plane needs both aspects");
+        return false;
+    };
+    Expect(!Images::SeedForExpand(source, fail) && !source.initialized && source.pending == 3u, "a refused fresh seed cannot create a clear");
+    Expect(!Images::SeedForExpand(source, fail) && calls == 2, "a second expand retries a refused fresh seed");
+    source.initialized = true;
+    source.pending = 1;
+    const auto refuseUpdate = [&](unsigned mask) {
+        ++calls;
+        Expect(mask == 1u, "only the pending plane is reseeded");
+        return false;
+    };
+    Expect(!Images::SeedForExpand(source, refuseUpdate) && source.pending == 1u, "a failed reseed preserves its pending aspect");
+    Expect(!Images::SeedForExpand(source, refuseUpdate) && calls == 4, "an initialized stale image cannot pass on reuse");
+    Expect(!Images::SeedForExpand(source, [&](unsigned) {
+        source.NotePlaneWrites(2u);
+        return false;
+    }) && source.pending == 3u, "retry retains concurrent writes to other aspects");
+    Expect(!Images::SeedForExpand(source, [&](unsigned mask) {
+        Expect(mask == 3u, "retry covers both writes");
+        source.NotePlaneWrites(1u);
+        return true;
+    }), "a new write during a seed blocks the expand");
+    Expect(Images::SeedForExpand(source, [](unsigned mask) { return mask == 1u; }), "a fresh retry permits expansion");
+    source.usable = false;
+    Expect(!Images::SeedForExpand(source, fail) && calls == 4, "a prior failed owner transfer blocks reuse");
 }
 
 void testItemsComeOutInOrder() {
@@ -56,7 +119,7 @@ std::shared_ptr<const Resolve::ResolvedDraw> standIn(const int& slot) {
 }
 
 void testCollectLeadingDraws() {
-    static const int slots[5] = {};
+    static const int slots[7] = {};
     Loop::RecordQueue queue;
     auto first = itemOf(1, OpKind::Draw);
     first.resolved = standIn(slots[0]);
@@ -68,6 +131,14 @@ void testCollectLeadingDraws() {
     metadata.colorMetadataPass = std::shared_ptr<const AgcDriver::Graphics::ColorMetadataPass>(reinterpret_cast<const AgcDriver::Graphics::ColorMetadataPass*>(&slots[3]), [](const AgcDriver::Graphics::ColorMetadataPass*) {});
     auto last = itemOf(5, OpKind::Draw);
     last.resolved = standIn(slots[4]);
+    auto expand = itemOf(8, OpKind::Draw);
+    expand.resolved = standIn(slots[5]);
+    expand.depthExpandPass = std::shared_ptr<const AgcDriver::Graphics::DepthExpandPass>(reinterpret_cast<const AgcDriver::Graphics::DepthExpandPass*>(&slots[6]), [](const AgcDriver::Graphics::DepthExpandPass*) {});
+    Loop::RecordQueue expands;
+    expands.Push(std::move(expand));
+    std::vector<std::shared_ptr<const Resolve::ResolvedDraw>> draws;
+    std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>> operations;
+    Expect(expands.CollectLeadingDraws(0, 16, draws) == 1 && draws.empty() && expands.CollectLeadingPipelineOps(0, 16, operations) == 1 && operations.empty(), "a depth expand pass is not collected as a draw");
     queue.Push(std::move(first));
     queue.Push(std::move(dispatch));
     queue.Push(std::move(unresolved));
@@ -104,6 +175,8 @@ void testCloseEndsAWait() {
 }
 
 int main() {
+    testDepthBackingAliases();
+    testFailedExpandSeed();
     testItemsComeOutInOrder();
     testPopWaitsForAPush();
     testCloseEndsAWait();

@@ -69,12 +69,12 @@ bool GpuWritten::mayOverlap(std::uint64_t address, std::uint64_t end) const {
     return false;
 }
 
-std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence) {
+std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence, std::uint64_t through) {
     std::uint64_t bytes = 0;
     for (auto it = firstOverlapping(begin); it != pieces.end() && it->first < end;) {
         const auto pieceBegin = it->first;
         const auto piece = it->second;
-        if (piece.serial > completed || (onlySequence != 0 && piece.sequence != onlySequence)) {
+        if (piece.serial > completed || piece.lastNote > through || (onlySequence != 0 && piece.sequence != onlySequence)) {
             ++it;
             continue;
         }
@@ -82,11 +82,11 @@ std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uin
         const auto to = std::min(piece.end, end);
         it = pieces.erase(it);
         if (pieceBegin < from) {
-            pieces.emplace(pieceBegin, Piece{from, piece.serial, piece.sequence});
+            pieces.emplace(pieceBegin, Piece{from, piece.serial, piece.lastNote, piece.sequence, piece.policy});
             markRange(pieceBegin, from, 1);
         }
         if (to < piece.end) {
-            it = pieces.emplace(to, Piece{piece.end, piece.serial, piece.sequence}).first;
+            it = pieces.emplace(to, Piece{piece.end, piece.serial, piece.lastNote, piece.sequence, piece.policy}).first;
             markRange(to, piece.end, 1);
         }
         markRange(pieceBegin, piece.end, -1);
@@ -97,14 +97,17 @@ std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uin
     return bytes;
 }
 
-std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial) {
+std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy) {
     if (size == 0) return 0;
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
+    if (policy == WritePolicy::SettleBeforeHostWrite) tracksHostWrites.store(true, std::memory_order_release);
     auto sequence = ++nextSequence;
     if (const auto exact = pieces.find(address); exact != pieces.end() && exact->second.end == end) {
         exact->second.serial = serial;
         exact->second.sequence = sequence;
+        exact->second.lastNote = sequence;
+        exact->second.policy = policy;
         ++counts.noted;
         counts.notedBytes += size;
         return sequence;
@@ -122,7 +125,7 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
     auto next = pieces.lower_bound(begin);
     if (next != pieces.begin()) {
         const auto previous = std::prev(next);
-        if (previous->second.end == begin && previous->second.serial == serial) {
+        if (previous->second.end == begin && previous->second.serial == serial && previous->second.policy == policy) {
             hasPrev = true;
             prevBegin = previous->first;
             prevEnd = previous->second.end;
@@ -131,7 +134,7 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
             sequence = 0;
         }
     }
-    if (next != pieces.end() && next->first == last && next->second.serial == serial) {
+    if (next != pieces.end() && next->first == last && next->second.serial == serial && next->second.policy == policy) {
         hasNext = true;
         nextBegin = next->first;
         nextEnd = next->second.end;
@@ -139,7 +142,7 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
         pieces.erase(next);
         sequence = 0;
     }
-    pieces.emplace(begin, Piece{last, serial, sequence});
+    pieces.emplace(begin, Piece{last, serial, nextSequence, sequence, policy});
     markRange(begin, last, 1);
     hasPieces.store(true, std::memory_order_release);
     if (hasPrev) markRange(prevBegin, prevEnd, -1);
@@ -159,6 +162,24 @@ std::uint64_t GpuWritten::TakeNoted(std::uint64_t address, std::uint64_t size, s
     ++counts.taken;
     counts.takenBytes += bytes;
     return bytes;
+}
+
+GpuWritten::Snapshot GpuWritten::Capture(std::uint64_t completed) const {
+    std::lock_guard lock(mutex);
+    return {completed, nextSequence};
+}
+
+std::unique_lock<std::mutex> GpuWritten::TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot) {
+    std::unique_lock lock(mutex);
+    const auto end = endOf(address, size);
+    for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) {
+        if (it->second.serial > snapshot.completed || it->second.lastNote > snapshot.sequence) return {};
+    }
+    std::vector<WrittenRange> taken;
+    counts.takenBytes += carve(address, end, snapshot.completed, &taken);
+    counts.taken += taken.size();
+    hasPieces.store(!pieces.empty(), std::memory_order_release);
+    return lock;
 }
 
 std::uint64_t GpuWritten::Pending(std::uint64_t address, std::uint64_t size) const {
@@ -199,6 +220,29 @@ std::vector<WrittenRange> GpuWritten::Take(std::uint64_t address, std::uint64_t 
     counts.taken += taken.size();
     counts.takenBytes += bytes;
     return taken;
+}
+
+std::unique_lock<std::mutex> GpuWritten::TakeOpen(std::uint64_t address, std::uint64_t size, Snapshot snapshot, std::vector<WrittenRange>& taken) {
+    std::unique_lock lock(mutex);
+    taken.clear();
+    counts.takenBytes += carve(address, endOf(address, size), snapshot.completed, &taken, 0, snapshot.sequence);
+    counts.taken += taken.size();
+    hasPieces.store(!pieces.empty(), std::memory_order_release);
+    return lock;
+}
+
+bool GpuWritten::MayNeedHostSettle(std::uint64_t address, std::uint64_t size) const {
+    return tracksHostWrites.load(std::memory_order_acquire) && size != 0 && !Empty() && mayOverlap(address, endOf(address, size));
+}
+
+bool GpuWritten::NeedsHostSettle(std::uint64_t address, std::uint64_t size) const {
+    if (!MayNeedHostSettle(address, size)) return false;
+    const auto end = endOf(address, size);
+    std::lock_guard lock(mutex);
+    for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) {
+        if (it->second.policy == WritePolicy::SettleBeforeHostWrite) return true;
+    }
+    return false;
 }
 
 std::uint64_t GpuWritten::Discard(std::uint64_t address, std::uint64_t size) {

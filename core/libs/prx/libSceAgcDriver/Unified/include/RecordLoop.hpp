@@ -53,6 +53,7 @@ class RecordMutexType {
 public:
     void lock();
     bool try_lock();
+    bool try_lock_for(std::chrono::milliseconds limit);
     void unlock();
     bool HeldByThisThread() const;
     std::uint32_t DepthOnThisThread() const;

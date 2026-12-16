@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
@@ -1102,7 +1103,7 @@ public:
     void Attach(const std::shared_ptr<VulkanDevice>& device) {
         if (device.get() == attachedDevice.load(std::memory_order_acquire)) return;
         drainAllQueues();
-        std::lock_guard lock(mutex);
+        std::scoped_lock lock(mutex, attachmentMutex);
         if (device.get() == attached.get()) return;
         if (attached != nullptr && surfaces != nullptr) {
             publishedSurfaces.store(nullptr, std::memory_order_release);
@@ -1185,6 +1186,14 @@ public:
         if (programs.stages.empty() || programs.stages.front().result == nullptr || programs.decode.programs.empty()) return {};
         const auto& front = programs.decode.programs.front();
         return OffsetsOf(*programs.stages.front().result, front.userData, front.firstUserSgpr, front.userDataBase, front.hiddenUserWords);
+    }
+
+    static std::optional<Graphics::DepthExpandPass> depthExpandOf(const QueueState& state) {
+        try {
+            return Graphics::DecodeDepthExpandPass(state);
+        } catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
     }
 
     static Loop::Item loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
@@ -1320,6 +1329,23 @@ public:
                     notePushed(operation);
                     return;
                 }
+            } else if (operation.kind == OpKind::Draw && Loop::OwnsLoop()) {
+                if (auto expand = depthExpandOf(state.Live())) {
+                    drainQueue(operation.queue, 0u, false, "awaiting builds: before a depth expand pass");
+                    auto item = loopItem(operation, nullptr, state);
+                    item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
+                    if (item.parameters && !item.parameters->indirect && item.parameters->indexCount && item.parameters->instanceCount && tracksWriters()) {
+                        ResolvedDraw writes;
+                        const auto& source = expand->source;
+                        const auto texel = source.format == VK_FORMAT_D16_UNORM || source.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
+                        if (expand->destination) writes.uses.push_back({expand->destination, Graphics::DepthSliceBytes(source.extent, texel), true, true});
+                        if (expand->stencilDestination) writes.uses.push_back({expand->stencilDestination, Graphics::DepthSliceBytes(source.extent, 1u), true, true});
+                        noteWriters(operation, &writes);
+                    }
+                    Loop::QueueFor(operation.queue).Push(std::move(item));
+                    notePushed(operation);
+                    return;
+                }
             }
         }
         if (operation.resolved && parallelResolveEnabled() && Loop::OwnsLoop() && attachedDevice.load(std::memory_order_acquire) != nullptr && hasRefill.load(std::memory_order_acquire) && state.CurrentSubmission() != nullptr && state.CurrentSubmission()->shaders != nullptr) {
@@ -1399,6 +1425,12 @@ public:
     PacketTable<ResolvedDraw>& Table() { return handoff; }
     PacketTable<ResolvedDraw>& DispatchTable() { return dispatchHandoff; }
     const Heap::VulkanHeapDevice* Device() const { return published.load(std::memory_order_acquire); }
+    SurfaceAccess TrySurfaces() {
+        std::unique_lock hold(attachmentMutex, std::try_to_lock);
+        if (!hold) return {};
+        return {std::move(hold), SurfaceTableOf(), attached};
+    }
+
     Images::SurfaceTable* SurfaceTableOf() const { return publishedSurfaces.load(std::memory_order_acquire); }
 
     struct DecodedSpanEntry {
@@ -3180,6 +3212,7 @@ private:
     }
 
     std::mutex mutex;
+    Mutex attachmentMutex;
     std::shared_ptr<VulkanDevice> attached;
     std::atomic<const VulkanDevice*> attachedDevice{nullptr};
     std::atomic<std::shared_ptr<VulkanDevice>> attachedShared;
@@ -3495,6 +3528,10 @@ const Heap::VulkanHeapDevice* HeapDevice() {
 
 std::shared_ptr<VulkanDevice> AttachedDevice() {
     return shared().AttachedDevice();
+}
+
+SurfaceAccess TrySurfaces() {
+    return shared().TrySurfaces();
 }
 
 Images::SurfaceTable* Surfaces() {

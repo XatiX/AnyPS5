@@ -108,6 +108,8 @@ struct Surface {
     std::uint64_t mirrorUse = 0;
     bool refreshing = false;
     std::uint64_t generation = 0;
+    std::uint64_t targetGeneration = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> published{};
 };
 
 [[nodiscard]] std::uint64_t NextGeneration();

@@ -835,6 +835,65 @@ std::vector<ProtectionChange> PageTable::MarkGpuOwned(std::uint64_t address, std
     return changes;
 }
 
+bool PageTable::TryOwnPlanes(std::span<const DirtyRange> planes, const std::function<bool(std::span<const ProtectionChange>)>& arm) {
+    if (!arm || planes.empty()) return false;
+    std::lock_guard lock(mutex);
+    std::vector<ProtectionChange> prior;
+    for (const auto& [address, size] : planes) {
+        if (size == 0 || address + size < address || ((address | size) & (PageBytes - 1u)) != 0u) return false;
+        for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+            auto* region = regionOf(page, false);
+            if (region == nullptr) return false;
+            const auto slot = slotOf(page);
+            const auto busy = region->opening[slot / 64].load(std::memory_order_acquire) | region->faulted[slot / 64].load(std::memory_order_acquire);
+            if ((busy & (std::uint64_t{1} << (slot % 64))) != 0u) return false;
+            const auto state = region->states[slot].load(std::memory_order_acquire);
+            if (state != PageState::GpuOwned && state != PageState::CpuClean && state != PageState::CpuDirty) return false;
+            if (region->busyUntil[slot] != 0 || unchangedOpenPage(*region, slot) || streamPage(*region, slot) ||
+                (region->watched[slot / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (slot % 64))) != 0u) return false;
+            appendChange(prior, page, protectionOf(state));
+        }
+    }
+    const auto finish = [&](bool armed) {
+        for (const auto& [address, size, protection] : prior) {
+            if (protection == Protection::NoAccess) continue;
+            const auto state = protection == Protection::ReadOnly ? PageState::CpuClean : PageState::CpuDirty;
+            for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+                auto& region = *regionOf(page, false);
+                const auto slot = slotOf(page);
+                auto& cell = region.states[slot];
+                if (cell.load(std::memory_order_acquire) != PageState::Arming) continue;
+                if (!armed) {
+                    cell.store(state, std::memory_order_release);
+                    continue;
+                }
+                unlist(page);
+                forget(region, slot);
+                const auto mask = ~(std::uint64_t{1} << (slot % 64));
+                region.whole[slot / 64].fetch_and(mask, std::memory_order_acq_rel);
+                region.hashed[slot / 64].fetch_and(mask, std::memory_order_acq_rel);
+                cell.store(PageState::GpuOwned, std::memory_order_release);
+                account(region, slot, state, PageState::GpuOwned);
+            }
+        }
+        return armed;
+    };
+    for (const auto& [address, size, protection] : prior) {
+        if (protection == Protection::NoAccess) continue;
+        for (auto page = firstPage(address); page < endPage(address, size); ++page) {
+            auto expected = protection == Protection::ReadOnly ? PageState::CpuClean : PageState::CpuDirty;
+            auto& region = *regionOf(page, false);
+            const auto slot = slotOf(page);
+            if (!region.states[slot].compare_exchange_strong(expected, PageState::Arming, std::memory_order_acq_rel)) return finish(false);
+            const auto busy = region.opening[slot / 64].load(std::memory_order_acquire) | region.faulted[slot / 64].load(std::memory_order_acquire);
+            if ((busy & (std::uint64_t{1} << (slot % 64))) != 0u) return finish(false);
+        }
+    }
+    if (!arm(prior)) return finish(false);
+    for (const auto& [address, size] : planes) blockStream(address, size, StreamReason::GpuOwned);
+    return finish(true);
+}
+
 void PageTable::MarkUnchangedOpen(std::uint64_t page) {
     std::lock_guard lock(mutex);
     const auto p = firstPage(page);

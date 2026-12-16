@@ -117,7 +117,7 @@ std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit
     const auto end = skip + std::min(limit, items.size() - skip);
     for (auto at = skip; at < end; ++at) {
         const auto& item = items[at];
-        if (IsDraw(item.operation.kind) && item.resolved != nullptr && item.colorMetadataPass == nullptr) out.push_back(item.resolved);
+        if (IsDraw(item.operation.kind) && item.resolved != nullptr && !item.ReplacesDraw()) out.push_back(item.resolved);
     }
     return end - skip;
 }
@@ -129,7 +129,7 @@ std::size_t RecordQueue::CollectLeadingPipelineOps(std::size_t skip, std::size_t
     for (auto at = skip; at < end; ++at) {
         const auto& item = items[at];
         if (item.resolved == nullptr) continue;
-        if (IsDraw(item.operation.kind) && item.colorMetadataPass == nullptr) out.emplace_back(false, item.resolved);
+        if (IsDraw(item.operation.kind) && !item.ReplacesDraw()) out.emplace_back(false, item.resolved);
         else if (IsDispatch(item.operation.kind)) out.emplace_back(true, item.resolved);
     }
     return end - skip;

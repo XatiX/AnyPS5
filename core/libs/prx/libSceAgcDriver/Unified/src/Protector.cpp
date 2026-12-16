@@ -15,6 +15,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <link.h>
+#include "prx/libc/include/GuestArena.hpp"
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #endif
@@ -585,6 +586,60 @@ std::size_t Protector::applyLocked(std::span<const ProtectionChange> changes, bo
         if (stackQuery != nullptr) reopenStacks(change);
     }
     return calls;
+}
+
+bool Protector::ArmPlanes(std::span<const ProtectionChange> prior) {
+    std::lock_guard lock(mutex);
+    for (const auto& change : prior) {
+        const auto address = change.address;
+        const auto size = change.size;
+        const auto end = address + size;
+        if (!size || end < address || ((address | size) & (PageBytes - 1u)) != 0u ||
+            clipsGameImage(address, size, static_cast<std::uint32_t>(Protection::NoAccess), "a plane")) return false;
+        const auto it = excluded.lower_bound(end);
+        if (it != excluded.begin() && std::prev(it)->second > address) return false;
+#ifdef _WIN32
+        for (auto cursor = address; cursor < end;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
+                memory.State != MEM_COMMIT) return false;
+            cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        }
+#endif
+    }
+#if defined(__linux__)
+    if (tracker.load(std::memory_order_acquire) == GuestArena::GuestArenaTrackProtect_nid_no_patch) {
+        try {
+            std::vector<GuestArena::PlaneSpan> planes;
+            planes.reserve(prior.size());
+            for (const auto& change : prior) planes.push_back({change.address, change.size});
+            const bool armed = GuestArena::GuestArenaTryArmPlanes_nid_no_patch(planes.data(), planes.size());
+            ++counts.calls;
+            ++counts.tracked;
+            for (const auto& change : prior) counts.bytes += change.size;
+            if (!armed) ++counts.failures;
+            return armed;
+        } catch (...) {
+            ++counts.failures;
+            return false;
+        }
+    }
+#endif
+    for (std::size_t index = 0; index < prior.size(); ++index) {
+        const auto& change = prior[index];
+        const auto skipped = counts.skippedBytes;
+        bool held = false;
+        if (protect(change.address, change.size, Protection::NoAccess, &held) && !held && counts.skippedBytes == skipped) continue;
+        for (const auto& undo : prior.first(index + 1)) {
+            const auto before = counts.skippedBytes;
+            if (!protect(undo.address, undo.size, undo.protection, nullptr) || counts.skippedBytes != before) {
+                std::fprintf(stderr, "[recode-protect] failed to restore plane protection at 0x%llx+0x%llx\n",
+                             static_cast<unsigned long long>(undo.address), static_cast<unsigned long long>(undo.size));
+            }
+        }
+        return false;
+    }
+    return !prior.empty();
 }
 
 std::size_t Protector::Apply(std::span<const ProtectionChange> changes, bool* held) {

@@ -2,10 +2,12 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -28,6 +30,85 @@ bool tracked(std::uintptr_t page) {
     const bool owned = GuestArena::GuestArenaArmedProtection_nid_no_patch(page, &end, &readable, &writable);
     return mapping && mapping->readable && !mapping->writable && owned && readable && writable &&
            end >= page + PageBytes && MemoryCore::Get().Pages().StateOf(page) == PageState::CpuClean;
+}
+
+bool noAccess(std::uintptr_t page) {
+    const auto mapping = HostMapping::Find(page, "plane protection");
+    std::uintptr_t end = 0;
+    bool readable = false;
+    bool writable = false;
+    return mapping && !mapping->readable && !mapping->writable && !mapping->executable &&
+           GuestArena::GuestArenaArmedProtection_nid_no_patch(page, &end, &readable, &writable) &&
+           readable && writable && end >= page + PageBytes;
+}
+
+bool publishPlanes(MemoryCore& core, std::uintptr_t first) {
+    const auto second = first + PageBytes;
+    const std::array prior{ProtectionChange{first, PageBytes, Protection::ReadOnly},
+                           ProtectionChange{second, PageBytes, Protection::NoAccess}};
+    if (!core.Protection().ArmPlanes(prior)) return false;
+    static_cast<void>(core.Pages().MarkGpuOwned(first, PageBytes));
+    core.Written().Note(first, 2 * PageBytes, 42);
+    return true;
+}
+
+void heldPlane(MemoryCore& core) {
+    constexpr auto bytes = 2 * PageBytes;
+    const int fd = ::memfd_create("plane backing", MFD_CLOEXEC);
+    if (fd < 0 || ::ftruncate(fd, bytes) != 0) {
+        if (fd >= 0) ::close(fd);
+        Expect(false, "allocate plane backing");
+        return;
+    }
+    void* memory = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (memory == MAP_FAILED) {
+        ::close(fd);
+        Expect(false, "map plane backing");
+        return;
+    }
+    std::array<std::byte, bytes> expected{};
+    std::fill_n(expected.begin(), PageBytes, std::byte{0x35});
+    std::fill_n(expected.begin() + PageBytes, PageBytes, std::byte{0x79});
+    std::copy(expected.begin(), expected.end(), static_cast<std::byte*>(memory));
+    const auto first = reinterpret_cast<std::uintptr_t>(memory);
+    const auto second = first + PageBytes;
+    core.Register(first, bytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.MarkGpuOwned(second, PageBytes);
+    core.Written().Note(second, PageBytes, 41);
+    Expect(tracked(first) && noAccess(second), "the original owner starts with actual no access");
+    const auto serial = GuestArena::GuestArenaArmSerial_nid_no_patch();
+    static bool called;
+    called = false;
+    GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch([](std::uintptr_t address, std::size_t) {
+        auto& core = MemoryCore::Get();
+        const auto owned = address & ~(PageBytes - 1);
+        called = true;
+        Expect(!publishPlanes(core, owned - PageBytes), "a pinned owner refuses the two-span arm");
+        Expect(noAccess(owned), "held refusal must keep the original plane inaccessible while pinned");
+        return false;
+    });
+    {
+        GuestArena::HostWrite pin(static_cast<std::byte*>(memory) + PageBytes + 17, 3);
+        Expect(called && !pin.Open(), "the rejecting gate runs with a pin and refuses host access");
+    }
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(nullptr);
+    Expect(GuestArena::GuestArenaArmSerial_nid_no_patch() == serial, "a pinned second span must refuse before arming the first");
+    Expect(noAccess(second), "held rollback must preserve actual no access after unpin");
+    Expect(tracked(first) && core.Pages().StateOf(second) == PageState::GpuOwned &&
+           core.Written().In(first, bytes) == std::vector<WrittenRange>{{second, second + PageBytes, 41}},
+           "a held arm preserves the original writer without a new note on either span");
+    std::array<std::byte, bytes> observed{};
+    Expect(::pread(fd, observed.data(), bytes, 0) == static_cast<ssize_t>(bytes) && observed == expected,
+           "both spans retain their bytes on refusal");
+    Expect(publishPlanes(core, first) && noAccess(first) && noAccess(second) &&
+           core.Written().In(first, bytes) == std::vector<WrittenRange>{{first, first + bytes, 42}},
+           "after unpin both spans accept the new writer");
+    core.Written().Discard(first, bytes);
+    core.Unregister(first, bytes);
+    ::munmap(memory, bytes);
+    ::close(fd);
 }
 
 struct TestError {};
@@ -193,6 +274,7 @@ int main() {
     sameOffset(core);
     interruptedWrites(core);
     refusedInFrame(core);
+    heldPlane(core);
     core.Uninstall();
     if (failures != 0) return 1;
     std::puts("host write recovery and direct remap passed");

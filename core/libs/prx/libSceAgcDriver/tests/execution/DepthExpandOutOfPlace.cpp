@@ -13,6 +13,17 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef ANYPS5_UNIFIED
+#include "../ViewedGuestBlock.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include <chrono>
+#include <mutex>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -140,7 +151,30 @@ std::uint8_t* NewWatchedBlock(std::size_t bytes) {
     return block;
 }
 
+bool unifiedProbe = false;
+
+#ifdef ANYPS5_UNIFIED
+std::uint8_t* NewArenaBlock(std::size_t bytes) {
+#ifdef __linux__
+    return ViewedGuestBlock::Allocate(bytes);
+#else
+    constexpr std::uint32_t ReadWriteProtection = 0x04;
+    auto* block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block));
+    if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, ReadWriteProtection, bytes);
+    return block;
+#endif
+}
+#endif
+
 std::uint8_t* AllocateBlock(std::size_t bytes) {
+#ifdef ANYPS5_UNIFIED
+    if (unifiedProbe) {
+        auto* block = NewArenaBlock(bytes);
+        Require(block && GuestArena::GuestArenaContains_nid_postfix(block, bytes), "no mapped test block in the guest arena");
+        std::memset(block, 0, bytes);
+        return block;
+    }
+#endif
 #ifdef _WIN32
     auto* block = WatchedBlocks ? NewWatchedBlock(bytes) : static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
@@ -211,7 +245,29 @@ void SetBase(std::vector<std::uint32_t>& words, std::uint32_t low, std::uint32_t
     SetRegister(words, SetContextReg, high, static_cast<std::uint32_t>(address >> 40u));
 }
 
-void Submit(std::vector<std::uint32_t> words, const std::string& what, std::uint32_t queue = 0) {
+void Submit(std::vector<std::uint32_t> words, const std::string& what, std::uint32_t queue = 0, [[maybe_unused]] bool dispatch = false) {
+#ifdef ANYPS5_UNIFIED
+    if (unifiedProbe) {
+        namespace Loop = AgcDriver::Unified::Loop;
+        const auto before = Loop::Counts();
+        auto& driver = AgcDriver::DriverDetail::Driver::Get();
+        const auto serial = driver.SerialProgress().first;
+        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+        Require(queue == 0 && sceAgcDriverSubmitDcb(&packet) == 0, what + ": submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        Require(Loop::WaitCaughtUp(std::chrono::seconds(20)), what + ": recorder did not catch up");
+        const auto [accepted, completed] = driver.SerialProgress();
+        Require(accepted == serial + 1u && completed == accepted, what + ": submission did not complete");
+        const auto after = Loop::Counts();
+        const auto draws = after.draws - before.draws;
+        const auto kernels = after.dispatches - before.dispatches;
+        std::fprintf(stderr, "%s: serial %llu, draws %llu dispatches %llu refused %llu\n", what.c_str(),
+            static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(draws),
+            static_cast<unsigned long long>(kernels), static_cast<unsigned long long>(after.refused - before.refused));
+        Require(after.refused == before.refused && draws == (dispatch ? 0u : 1u) && kernels == (dispatch ? 1u : 0u), what + ": unexpected Unified work");
+        return;
+    }
+#endif
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require((queue == 0 ? sceAgcDriverSubmitDcb(&packet) : sceAgcDriverSubmitAcb(queue, &packet)) == 0, what + ": the submission failed");
     AgcDriverWaitIdle_nid_postfix();
@@ -242,7 +298,7 @@ void Dispatch(const void* code, std::span<const std::uint32_t> userData, std::ui
     SetRegister(packet, SetShReg, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (groupIndex ? 1u << 7u : 0u));
     for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(packet, SetShReg, 0x240 + i, userData[i]);
     packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), groups, 1u, 1u, 0x41u});
-    Submit(std::move(packet), what, queue);
+    Submit(std::move(packet), what, queue, true);
 }
 
 struct Surfaces {
@@ -304,7 +360,12 @@ std::vector<std::uint32_t> DepthDraw(const Surfaces& surfaces, bool expand, bool
     SetRegister(words, SetShReg, 0x0c8, static_cast<std::uint32_t>(vertex >> 8u));
     SetRegister(words, SetShReg, 0x0c9, static_cast<std::uint32_t>(vertex >> 40u));
     SetRegister(words, SetShReg, 0x08b, 4u << 1u);
-    const auto address = Address(vertices.data());
+    auto address = Address(vertices.data());
+    if (unifiedProbe) {
+        auto* copy = NewBlock(Block);
+        std::memcpy(copy, vertices.data(), sizeof(vertices));
+        address = Address(copy);
+    }
     const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(vertices.size()), 0x01016facu};
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
     words.insert(words.end(), {0xc0000000u | (NumInstances << 8u), launch.instances});
@@ -327,6 +388,21 @@ std::vector<std::uint32_t> DepthDraw(const Surfaces& surfaces, bool expand, bool
     return words;
 }
 
+#ifdef ANYPS5_UNIFIED
+std::vector<std::byte> MirrorBytes(std::uint64_t address, std::size_t bytes) {
+    const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
+    Require(device != nullptr, "no attached Unified device");
+    const auto& context = device->graphicsContextRef();
+    Require(context.recorder != nullptr, "missing recorder");
+    std::lock_guard lock(AgcDriver::Unified::Loop::RecordMutex());
+    const auto copy = AgcDriver::Unified::Record::ReadMirrorAfterBatch(context, *context.recorder, address, bytes);
+    Require(copy && copy->Size() >= bytes, "no resident mirror span");
+    context.recorder->Sync();
+    copy->Invalidate();
+    return {copy->Bytes().begin(), copy->Bytes().begin() + bytes};
+}
+#endif
+
 class TexelReader {
 public:
     TexelReader()
@@ -339,7 +415,7 @@ public:
         std::memcpy(pointerCopyKernel, PointerCopyCode.data(), sizeof(PointerCopyCode));
     }
 
-    std::vector<std::uint32_t> Read(std::uint64_t surface, const std::string& what) {
+    std::vector<std::uint32_t> Read(std::uint64_t surface, const std::string& what, [[maybe_unused]] std::vector<std::uint32_t>* mirrored = nullptr) {
         std::vector<std::uint32_t> texels(Texels);
         std::array<std::uint32_t, Threads * 4> words{};
         for (std::uint32_t first = 0; first < Texels; first += Threads) {
@@ -360,6 +436,14 @@ public:
             std::copy(texture.begin(), texture.end(), userData.begin() + 8);
             Dispatch(kernel, userData, Threads, 1u, false, what);
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(words)));
+#ifdef ANYPS5_UNIFIED
+            if (mirrored) {
+                const auto bytes = MirrorBytes(Address(output), sizeof(words));
+                for (std::uint32_t thread = 0; thread < Threads && first + thread < Texels; ++thread) {
+                    std::memcpy(&mirrored->at(first + thread), bytes.data() + thread * 16u, 4);
+                }
+            }
+#endif
             for (std::uint32_t thread = 0; thread < Threads && first + thread < Texels; ++thread) texels[first + thread] = words[thread * 4u];
         }
         return texels;
@@ -481,6 +565,44 @@ std::uint32_t Compare(const std::vector<std::uint32_t>& actual, const std::vecto
     std::printf("\n");
     return matching;
 }
+
+#ifdef ANYPS5_UNIFIED
+void CheckPlane(TexelReader& reader, std::uint64_t plane, const std::vector<std::uint32_t>& expected) {
+    const auto copy = Address(NewBlock(PlaneBytes()));
+    Fill(copy, PlaneBytes(), 0xa5a5a5a5u);
+    reader.CopyBuffer(plane, copy, static_cast<std::uint32_t>(PlaneBytes()), false, "raw copy");
+    const auto raw = Compare(DetileRaw(plane, GuestBytes(copy, PlaneBytes())), expected, "raw guest");
+    const auto rawGpu = Compare(DetileRaw(plane, MirrorBytes(copy, PlaneBytes())), expected, "raw mirror");
+    const auto source = Compare(DetileRaw(plane, MirrorBytes(plane, PlaneBytes())), expected, "plane mirror");
+    std::vector<std::uint32_t> mirrored(Texels);
+    const auto sampled = Compare(reader.Read(plane, "texture read", &mirrored), expected, "texture guest");
+    const auto sampledGpu = Compare(mirrored, expected, "texture mirror");
+    std::fflush(stdout);
+    Require(raw == Texels && rawGpu == Texels && source == Texels && sampled == Texels && sampledGpu == Texels, "plane read discrepancy");
+}
+
+void UnifiedDepth(std::string_view mode) {
+    Require(AgcDriver::Unified::Loop::OwnsLoop(), "Unified recording required");
+    TexelReader reader;
+    const auto surfaces = NewSurfaces();
+    Fill(surfaces.htile, Block, 0xffffffffu);
+    Fill(surfaces.written, PlaneBytes(), 0xccccccccu);
+    const bool drawn = mode == "unified-drawn";
+    std::vector<std::uint32_t> expected(Texels);
+    for (std::uint32_t i = 0; i < Texels; ++i) expected[i] = std::bit_cast<std::uint32_t>((drawn ? 0.0f : 0.25f) + Expected(i % Width, i / Width));
+    if (drawn) Submit(DepthDraw(surfaces, false, false), "source draw");
+    else StoreTiled(surfaces.depth, expected);
+    if (mode == "unified-reference") {
+        CheckPlane(reader, surfaces.depth, expected);
+        return;
+    }
+    Submit(DepthDraw(surfaces, true, true), "direct DB expand");
+    const auto early = Compare(DetileRaw(surfaces.written, MirrorBytes(surfaces.written, PlaneBytes())), expected, "destination before readers");
+    CheckPlane(reader, surfaces.written, expected);
+    const auto guest = Compare(DetileRaw(surfaces.written, GuestBytes(surfaces.written, PlaneBytes())), expected, "destination guest after readers");
+    Require(early == Texels && guest == Texels, "DB expand did not populate the destination");
+}
+#endif
 
 std::vector<std::uint32_t> DrawnDepth(TexelReader& reader, const Surfaces& surfaces, const std::string& name, float raise = 0.0f) {
     const auto depth = reader.Read(surfaces.depth, name + ": texture read of the read base");
@@ -904,9 +1026,20 @@ struct Case {
 
 int main(int argc, char** argv) {
     try {
-        if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+#ifdef ANYPS5_UNIFIED
+        const auto mode = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+        unifiedProbe = mode == "unified-reference" || mode == "unified-expand" || mode == "unified-drawn";
+#endif
+        if (!unifiedProbe && !OpenVulkanTestDevice()) return VulkanTestSkipped;
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
+#ifdef ANYPS5_UNIFIED
+        if (unifiedProbe) {
+            UnifiedDepth(mode);
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+#endif
         const std::vector<Case> cases{
             {"direct", [](TexelReader& reader) { return Run(reader, false); }, "depth expand: the write base does not hold the read surface's depth after the DB expand with one raster sample"},
             {"direct-two-samples", [](TexelReader& reader) { return Run(reader, true); }, "depth expand: the write base does not hold the read surface's depth after the game's DB expand with two raster samples"},

@@ -1506,6 +1506,20 @@ private:
             }
             return;
         }
+        if (item.depthExpandPass) {
+            std::string reason;
+            if (!item.parameters) reason = "draw parameters not decoded";
+            else if (item.parameters->indirect) reason = "indirect DB expand";
+            else if (item.parameters->indexCount == 0u || item.parameters->instanceCount == 0u) return;
+            std::lock_guard lock(RecordMutex());
+            stage("recording a depth expand pass");
+            if (reason.empty() && Record::RecordDepthExpandPass(device.graphicsContextRef(), *item.depthExpandPass, reason)) totals().draws.fetch_add(1, std::memory_order_relaxed);
+            else {
+                Record::RefuseUnrecorded("depth expand pass", 0, reason);
+                totals().refused.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
         if (item.resolved == nullptr || !item.parameters) {
             Record::RefuseUnrecorded("draw", codeOf(item), item.resolved == nullptr ? "" : "draw parameters not decoded");
             totals().refused.fetch_add(1, std::memory_order_relaxed);
@@ -1584,7 +1598,7 @@ private:
                 QueueFor(queue).ForEachLeading([&](const Item& next) -> bool {
                     if (batch.size() >= 256u || ++scanned > scanLimit) return false;
                     if (next.operation.kind != OpKind::Draw && next.operation.kind != OpKind::DrawIndirect) return false;
-                    if (next.colorMetadataPass != nullptr || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
+                    if (next.ReplacesDraw() || !next.guards.empty() || next.resolved == nullptr || next.resolved->state == nullptr || !next.parameters.has_value()) return false;
                     if (next.operation.submission != item.operation.submission) return false;
                     if ((passOpen || !selfNeedsPrepatch) && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
                     if (hasNonTargetWrite(*next.resolved)) return false;

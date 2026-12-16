@@ -52,6 +52,8 @@ struct VertexPageHashes {
     std::uint64_t failed = 0;
 };
 
+void WriteFaultMessage(const char* format, ...);
+
 struct MemoryCoreCounts {
     std::uint64_t writesOpened = 0;
     std::uint64_t hostWritesOpened = 0;
@@ -167,6 +169,9 @@ public:
     virtual std::uint64_t Completed() = 0;
     virtual bool WaitFor(std::uint64_t serial) = 0;
     virtual bool ReadMirror(std::uint64_t address, std::span<std::byte> out) = 0;
+    using Mapping = std::pair<std::uint64_t, std::uint64_t>;
+    virtual Mapping CurrentMapping() { return {}; }
+    virtual bool ReadFaultMirror(std::uint64_t address, std::span<std::byte> out) { return ReadMirror(address, out); }
     virtual bool ReadMirrorRanges(std::span<const DirtyRange> ranges, std::span<std::byte> out) {
         std::size_t offset = 0;
         for (const auto& range : ranges) {
@@ -177,6 +182,7 @@ public:
     }
     virtual std::byte* View(std::uint64_t address, std::size_t bytes) = 0;
     virtual std::byte* PatientView(std::uint64_t address, std::size_t bytes) { return View(address, bytes); }
+    virtual std::byte* FaultView(std::uint64_t address, std::size_t bytes) { return PatientView(address, bytes); }
     virtual std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) { return View(address, static_cast<std::size_t>(size)) != nullptr ? std::vector<DirtyRange>{{address, size}} : std::vector<DirtyRange>{}; }
     virtual void Upload(std::uint64_t address, std::uint64_t size) = 0;
     virtual bool Bypass() = 0;
@@ -253,7 +259,7 @@ public:
     void AdvanceFrame();
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
-    void PrepareHostWrite(std::uint64_t address, std::uint64_t size);
+    bool PrepareHostWrite(std::uint64_t address, std::uint64_t size);
     enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
@@ -266,6 +272,7 @@ public:
         auto* current = host.load(std::memory_order_acquire);
         return current != nullptr ? current->Completed() : 0u;
     }
+    [[nodiscard]] bool TryNotePlaneWrites(std::span<const DirtyRange> planes, std::uint64_t serial);
     GpuWriteMark NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty = true);
     bool BumpWrittenSerial(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     void NoteLandedGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
@@ -284,10 +291,16 @@ public:
         std::span<const std::byte> bytes;
     };
     void LandAhead();
-    [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
-    [[nodiscard]] std::vector<std::uint64_t> TakeHotPagesForBatch(std::uint64_t batchSerial);
+    struct AheadPages {
+        std::vector<std::uint64_t> pages;
+        GpuWritten::Snapshot snapshot;
+        auto begin() const { return pages.begin(); }
+        auto end() const { return pages.end(); }
+    };
+    [[nodiscard]] AheadPages TakeLandAheadPages();
+    [[nodiscard]] AheadPages TakeHotPagesForBatch(std::uint64_t batchSerial);
     [[nodiscard]] bool HasHotPages() const noexcept;
-    void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
+    void ApplyLandAhead(const AheadPages& due, std::span<const MirrorPiece> pieces);
     struct BlockLanding {
         std::vector<std::uint64_t> blocks;
         std::uint64_t bytes = 0;
@@ -351,13 +364,14 @@ private:
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
+    void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot);
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool resolveOwnedFault(std::uint64_t address, bool write);
     bool resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets = {});
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
-    void landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
+    void landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
     void openWithPreImage(std::uint64_t page, std::byte* preResolvedView = nullptr);
     void keepSharedPreImage(std::uint64_t page);
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
@@ -407,7 +421,12 @@ private:
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> preImages;
-    std::unordered_map<std::uint64_t, std::vector<std::byte>> landedDiffs;
+    struct LandedDiff {
+        std::vector<std::byte> bytes;
+        std::uintptr_t view = 0;
+        std::uint64_t generation = 0;
+    };
+    std::unordered_map<std::uint64_t, LandedDiff> landedDiffs;
     struct StoredBefore {
         std::vector<std::byte> bytes;
         std::uint64_t sequence = 0;
@@ -430,6 +449,10 @@ private:
         std::uint32_t slot = 0;
         std::uint32_t life = 0;
         std::uint64_t serial = 0;
+        GpuWritten::Snapshot snapshot{};
+        MemoryHost::Mapping mapping{};
+        MemoryHost* source = nullptr;
+        std::byte* view = nullptr;
     };
     std::unordered_map<std::uint64_t, WriteBack> writeBacks;
     std::atomic<std::size_t> writeBackCount{0};
