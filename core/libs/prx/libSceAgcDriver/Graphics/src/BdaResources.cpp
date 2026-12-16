@@ -601,6 +601,19 @@ bool LoopGuardTripped() {
     return loopGuardTripped.load(std::memory_order_relaxed);
 }
 
+void NoteLoopGuardTrip(std::uint64_t program, std::uint32_t pc, std::uint32_t limit) {
+    loopGuardTripped.store(true, std::memory_order_relaxed);
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::uint64_t> programs;
+    std::uint64_t reports;
+    {
+        std::lock_guard lock(mutex);
+        reports = ++programs[program];
+    }
+    if ((reports & (reports - 1u)) != 0u) return;
+    std::fprintf(stderr, "[gpu] loop guard: shader 0x%llx pc 0x%x limit %u reports %llu result unreliable\n", static_cast<unsigned long long>(program), pc, limit, static_cast<unsigned long long>(reports));
+}
+
 void BdaResources::CheckFault(const GuestBufferMemory* memory) const {
     checkFault(*this, memory);
 }
@@ -643,9 +656,7 @@ void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemor
 #endif
     Require(report.reason != ShaderRecompiler::BdaAbi::FaultReason::InvalidRectangle, "rect-list requires finite nondegenerate axis-aligned positions with equal positive W");
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::LoopLimit) {
-        // APS5_LOOP_GUARD: the shader left a loop that ran past the guard; the dispatch result is kept.
-        loopGuardTripped.store(true, std::memory_order_relaxed);
-        std::fprintf(stderr, "[gpu] loop guard: the loop exit at pc 0x%x of shader 0x%llx ran past %u evaluations\n", report.instruction, static_cast<unsigned long long>(report.address), report.bytes);
+        NoteLoopGuardTrip(report.address, report.instruction, report.bytes);
         std::memset(record.faultBytes().data(), 0, record.faultBytes().size());
         record.attachStorePages();
         return;

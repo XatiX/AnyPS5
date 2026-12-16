@@ -14,6 +14,7 @@
 namespace AgcDriver::Graphics {
 
 bool LoopGuardTripped();
+void NoteLoopGuardTrip(std::uint64_t program, std::uint32_t pc, std::uint32_t limit);
 
 struct BdaFaultChunk;
 class TextureService;

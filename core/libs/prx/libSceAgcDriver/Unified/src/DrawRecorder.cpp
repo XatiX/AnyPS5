@@ -16,6 +16,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -64,6 +65,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "BdaAbi.hpp"
+#include "LoopGuard.hpp"
 #include "ShaderDiskCache.hpp"
 #include "RuntimeAbi.hpp"
 #include <algorithm>
@@ -658,6 +660,7 @@ void retireTableBatch(Graphics::Recorder* recorder, TableReaper::RetiredBatch&& 
 struct FaultBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t serial = 0;
+    bool watchingLoops = false;
 };
 
 struct KnownWrite {
@@ -4250,7 +4253,24 @@ private:
         return ShaderRecompiler::ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::DriverRejected));
     }
 
-    void readFaults(std::span<std::byte> bytes, std::uint64_t serial) {
+    static ShaderRecompiler::BdaAbi::Fault readFaultHeader(std::span<const std::byte> bytes, bool reportLoop) {
+        namespace Abi = ShaderRecompiler::BdaAbi;
+        Abi::Fault report{};
+        std::memcpy(&report, bytes.data(), sizeof(report));
+        if (reportLoop && report.state == Abi::FaultState::Ready && report.reason == Abi::FaultReason::LoopLimit) {
+            Graphics::NoteLoopGuardTrip(report.address, report.instruction, report.bytes);
+        }
+        return report;
+    }
+
+    void watchLoops(Graphics::Recorder& recorder, std::uint64_t serial) {
+        if (faults.empty() || faults.back().serial != serial || faults.back().watchingLoops) return;
+        recorder.OweHostRead();
+        recorder.OnValidated([buffer = faults.back().buffer] { readFaultHeader(buffer->Bytes(), true); });
+        faults.back().watchingLoops = true;
+    }
+
+    void readFaults(std::span<std::byte> bytes, std::uint64_t serial, bool watchingLoops = false) {
         namespace Abi = ShaderRecompiler::BdaAbi;
         auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
         totals.faultReads++;
@@ -4266,19 +4286,19 @@ private:
                 for (std::uint64_t offset = 0; offset < size; offset += 1ull << ShaderRecompiler::ImageTableAbi::StoreNotePageShift) pendingTableStores.push_back(((begin - ShaderRecompiler::ImageTableAbi::StoreNoteBase + offset) >> ShaderRecompiler::ImageTableAbi::StoreNotePageShift) << ShaderRecompiler::ImageTableAbi::StoreNoteDescriptorShift);
             }
         }
-        Abi::Fault report{};
-        std::memcpy(&report, bytes.data(), sizeof(report));
+        const auto report = readFaultHeader(bytes, !watchingLoops);
         if (report.state == Abi::FaultState::Ready) {
             totals.faults++;
             const auto code = static_cast<std::uint32_t>(report.reason);
             faultReasons[code]++;
             if (report.reason == Abi::FaultReason::Unmapped) totals.unmappedFaults++;
-            if (Downgrades::Active()) {
+            const bool loop = report.reason == Abi::FaultReason::LoopLimit;
+            if (!loop && Downgrades::Active()) {
                 char text[96];
                 std::snprintf(text, sizeof(text), "pc 0x%x stage %u at 0x%llx+%u", report.instruction, report.stage, static_cast<unsigned long long>(report.address), report.bytes);
                 Downgrades::NoteHashed(0u, Downgrades::Kind::PageFault, code, text);
             }
-            if (seenFaults.insert(code).second) {
+            if (!loop && seenFaults.insert(code).second) {
                 std::fprintf(stderr, "[recode-record] first fault: reason %u at 0x%llx, %u bytes, stage %u, pc 0x%x\n", code, static_cast<unsigned long long>(report.address), report.bytes, report.stage, report.instruction);
                 if (report.reason == Abi::FaultReason::ImageTable && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(report.address), 32u, false)) {
                     std::uint32_t descriptor[8];
@@ -4340,7 +4360,7 @@ private:
 
     VkBuffer faultFor(const Context& context, std::uint64_t serial, std::uint64_t completed) {
         while (!faults.empty() && faults.front().serial <= completed && faults.front().serial != serial) {
-            readFaults(faults.front().buffer->Bytes(), faults.front().serial);
+            readFaults(faults.front().buffer->Bytes(), faults.front().serial, faults.front().watchingLoops);
             spareFaults.push_back(std::move(faults.front().buffer));
             faults.pop_front();
         }
@@ -4356,6 +4376,7 @@ private:
         }
         const auto handle = buffer->Handle();
         faults.push_back({std::move(buffer), serial});
+        if (ShaderRecompiler::LoopGuardLimit(false) != 0u && context.recorder != nullptr) watchLoops(*context.recorder, serial);
         return handle;
     }
 
@@ -9502,6 +9523,7 @@ private:
             if (context.recorder != nullptr) flushCompares(context, *context.recorder);
         }
         if (!setWritten) return false;
+        if (stage.program.result != nullptr && stage.program.result->splitStateLanes != 0u) watchLoops(*recorder, serial);
         VkBuffer argumentBuffer = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         VkDeviceAddress argumentDevice = 0u;
