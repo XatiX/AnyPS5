@@ -986,6 +986,48 @@ void CheckUmount2BackupModes() {
     Check(sceSaveDataDelete(&forceDel) == 0, "umount2(1) save deletes cleanly");
 }
 
+void CheckPrepareMode3PublishesOnCommit() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "prepare-mode3", sizeof("prepare-mode3"));
+    const int resource = sceSaveDataCreateTransactionResource(0);
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountReadWrite | MountCreate2, &mounted), "the mode 3 save mounts");
+    const auto live = std::filesystem::path("_sd") / name.data;
+    SaveDataPrepareParam prepare{};
+    prepare.resource = resource;
+    prepare.prepare_mode = 3;
+    bool prepared = false;
+    try {
+        prepared = sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0;
+    } catch (const std::runtime_error& error) {
+        std::fprintf(stderr, "prepare mode 3 threw: %s\n", error.what());
+    }
+    Check(prepared, "prepare mode 3 succeeds");
+    if (!prepared) {
+        Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "release the unprepared mount");
+        Check(sceSaveDataDeleteTransactionResource(resource) == 0, "release the unused resource");
+        return;
+    }
+    SaveDataPrepareParam other = prepare;
+    other.resource = sceSaveDataCreateTransactionResource(0);
+    Check(sceSaveDataPrepare(&mounted.mount_point, &other) == SaveDataErrorBusy, "mode 3 preserves resource ownership");
+    Check(sceSaveDataDeleteTransactionResource(other.resource) == 0, "release the second resource");
+    WriteText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "slot.bin", "saved");
+    Check(!std::filesystem::exists(live / "slot.bin"), "a mode 3 write stays out of the live save before commit");
+    SaveDataCommitParam commit{};
+    commit.resource = resource;
+    Check(sceSaveDataCommit(&commit) == 0, "commit after prepare mode 3 succeeds");
+    Check(ReadText(live / "slot.bin") == "saved", "commit publishes the mode 3 write");
+    Check(sceSaveDataUmount2(1u, &mounted.mount_point) == 0, "umount2(1) after a mode 3 commit succeeds");
+    Check(MountSave(&name, 1, &mounted), "the mode 3 save reopens read-only");
+    Check(ReadText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "slot.bin") == "saved", "the mode 3 save reads back after remount");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the reopened mode 3 save unmounts");
+    SaveDataDelete del{};
+    del.dir_name = &name;
+    Check(sceSaveDataDelete(&del) == 0, "the mode 3 save deletes cleanly");
+    Check(sceSaveDataDeleteTransactionResource(resource) == 0, "the mode 3 resource releases");
+}
+
 void CheckTransactionInvalidation() {
     SceSaveDataDirName name{};
     std::memcpy(name.data, "transaction", sizeof("transaction"));
@@ -1410,6 +1452,7 @@ int main() {
     CheckLinkedPaths();
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
+    CheckPrepareMode3PublishesOnCommit();
     CheckTransactionInvalidation();
     CheckCancelDropsPreparedWrites();
     CheckFailedPublicationRecovery();

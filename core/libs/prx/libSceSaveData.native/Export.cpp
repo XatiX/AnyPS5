@@ -1870,7 +1870,7 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
     if (!copy_mount_point(mount_point, &point) || (param != nullptr && !readGuest(param, local))) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    if (local.prepare_mode != 0) NotImplemented_nid_no_patch(__func__);
+    if (local.prepare_mode != 0 && local.prepare_mode != 3) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     const int slot = find_slot_by_mount_point(point.data);
     if (slot < 0) return SAVE_DATA_ERROR_NOT_MOUNTED;
