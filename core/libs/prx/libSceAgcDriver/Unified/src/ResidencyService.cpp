@@ -105,7 +105,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     device->SetBatched(batchedBinds);
     ledger = std::make_unique<Residency>(*device, 0);
     ledger->SetKeep(keep);
-    uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges);
+    uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges, &MemoryCore::Get().Written());
     if (useStamps == nullptr) {
         const auto granules = static_cast<std::size_t>(MirrorWindow() >> UseGranuleShift);
         useStamps = std::make_unique<std::atomic<std::uint32_t>[]>(granules);
@@ -113,7 +113,6 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     }
     uploads->SetAccessible(GuestMemory::Accessible);
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
-    uploads->SetReader([](std::uint64_t address, std::span<std::byte> destination) { GuestMemory::ReadCommittedUnsynced(address, destination); });
     if (MirrorAddressing()) {
         constexpr auto tableBytes = Abi::MirrorTableWords * sizeof(std::uint32_t);
         mirrorTable = std::make_shared<Graphics::Buffer>(*context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ShaderReadMemory(*context, tableBytes));
@@ -238,16 +237,6 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached() || ranges.empty()) return;
     if (Downgrades::Watching()) {
         for (const auto& range : ranges) Downgrades::WatchTouch("any range queued for upload", range.address, range.size);
-    }
-    if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) {
-        for (const auto& range : ranges) {
-            if (MemoryCore::Get().Pages().NoGpuOwnedIn(range.address, range.size)) continue;
-            for (const auto& owned : MemoryCore::Get().Pages().GpuOwnedIn(range.address, range.size)) {
-                for (auto page = owned.address; page < owned.address + owned.size; page += PageBytes) {
-                    if (GuestMemory::OwnStoreTarget(page, PageBytes) == nullptr) static_cast<void>(*reinterpret_cast<const volatile std::uint8_t*>(static_cast<std::uintptr_t>(page)));
-                }
-            }
-        }
     }
     BindLock lock(*this, BindLock::Work::Prepare);
     if (!Attached()) return;
@@ -1090,13 +1079,6 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         ledger->TouchAll(served, now, servedVersion);
         touchedFrame = now;
     }
-    if (auto spans = uploads->PendingPages(); !spans.empty()) {
-        auto invalidate = [ranges = std::move(spans)] {
-            for (const auto& range : ranges) MemoryCore::Get().ForgetBusy(range.address, range.size);
-        };
-        if (context->recorder != nullptr && context->recorder->RecordingInto(commands)) context->recorder->OnDiscard(std::move(invalidate));
-        else invalidate();
-    }
     uploads->TakeFlat(takenUploadsScratch, takenBytesScratch);
     struct InvalidateFailedRecord {
         const std::vector<FlatUpload>& items;
@@ -1110,6 +1092,14 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     const auto* takenData = takenBytesScratch.Data();
     refreshPendingLocked();
     if (taken.empty()) return 0;
+    std::vector<GuestSpan> spans;
+    spans.reserve(taken.size());
+    for (const auto& upload : taken) spans.push_back({upload.guest, upload.dataSize});
+    auto invalidate = [ranges = std::move(spans)] {
+        for (const auto& range : ranges) MemoryCore::Get().ForgetBusy(range.address, range.size);
+    };
+    if (context->recorder != nullptr && context->recorder->RecordingInto(commands)) context->recorder->OnDiscard(std::move(invalidate));
+    else invalidate();
     std::size_t uploadBytes = 0;
     for (const auto& upload : taken) uploadBytes += upload.dataSize;
     if (Downgrades::Watching()) {
