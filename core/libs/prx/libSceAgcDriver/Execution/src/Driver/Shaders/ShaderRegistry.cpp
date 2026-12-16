@@ -1143,9 +1143,13 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
     if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
     if (!split) {
         for (const auto& [address, count] : dependency->runs) {
+            const auto base = descriptor.Base48();
+            if (address < base || address - base > table.size() || count > (table.size() - (address - base)) / sizeof(std::uint32_t)) {
+                throw std::runtime_error("its call table dependency extends outside the captured table");
+            }
             const auto offset = dependency->words.size();
             dependency->words.resize(offset + count);
-            std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
+            std::memcpy(dependency->words.data() + offset, table.data() + (address - base), count * sizeof(std::uint32_t));
         }
         RecordLinkDependency(std::move(dependency), dependencies);
     }
