@@ -2172,7 +2172,7 @@ std::atomic<std::uint64_t>& inputConsumes() {
     return count;
 }
 
-std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, std::uint64_t submission = 0u) {
+std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, std::uint64_t submission = 0u, bool vertex = false) {
     source = InputSource::Refused;
     if (!mirrorMode()) return std::nullopt;
     auto& pages = MemoryCore::Get().Pages();
@@ -2260,7 +2260,22 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
             const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
-            static_cast<void>(RouteMemory::ConsumeIn(range, true));
+            VertexPageHashes* hashes = nullptr;
+#ifdef __linux__
+            static const bool reuse = [] {
+                const auto* value = std::getenv("APS5_RECODE_VERTEX_HASH_REUSE");
+                return value && std::string_view(value) == "1";
+            }();
+            if (reuse && vertex && margin == 0u && context.recorder && address <= UINT64_MAX - bytes &&
+                !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes))) {
+                static thread_local VertexPageHashes cache;
+                cache.generation = {GuestAllocations::GuestAllocationsMapGeneration_nid_postfix(), allocGen, removals};
+                hashes = &cache;
+            }
+#else
+            static_cast<void>(vertex);
+#endif
+            static_cast<void>(RouteMemory::ConsumeIn(range, true, hashes));
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -6342,7 +6357,7 @@ private:
         }
         if (*learned == static_cast<std::uint64_t>(InputSource::Mirrored)) {
             InputSource resolved = InputSource::Refused;
-            auto candidate = drawInput(context, address, bytes, resolved, submission);
+            auto candidate = drawInput(context, address, bytes, resolved, submission, field == RecordPlans::Field::Vertex);
             if (candidate && resolved == InputSource::Mirrored) {
                 outSource = InputSource::Mirrored;
                 outInput = std::move(candidate);
@@ -10870,7 +10885,7 @@ private:
                 InputSource source = InputSource::Refused;
                 std::optional<DrawInput> input;
                 if (!replaysInput(context, RecordPlans::Field::Vertex, static_cast<std::uint32_t>(index), begin, end - begin, draw.operation.submission, source, input)) {
-                    input = drawInput(context, begin, end - begin, source, draw.operation.submission);
+                    input = drawInput(context, begin, end - begin, source, draw.operation.submission, true);
                 }
                 if (!input) {
                     std::uint64_t committed = 0;
@@ -11185,7 +11200,7 @@ private:
             if (!input && copy.merged < unionInputsScratch.size() && unionInputsScratch[copy.merged].buffer == VK_NULL_HANDLE) {
                 emitFallback(RecordPlans::EmitMiss::InputClass);
                 InputSource source = InputSource::Refused;
-                input = drawInput(context, copy.address, copy.bytes, source, draw.operation.submission);
+                input = drawInput(context, copy.address, copy.bytes, source, draw.operation.submission, true);
                 if (!input) {
                     reason = "vertex buffer not imported after a refused input copy";
                     return false;

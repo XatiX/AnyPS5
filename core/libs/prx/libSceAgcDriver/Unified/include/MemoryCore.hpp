@@ -13,7 +13,9 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <source_location>
 #include <span>
 #include <string>
@@ -32,6 +34,17 @@ struct VertexPageHashes {
 
         bool operator==(const Generation&) const = default;
     };
+#ifdef __linux__
+    using Words = std::array<std::uint64_t, PageBytes / sizeof(std::uint64_t)>;
+    struct Entry {
+        std::uint64_t page = 0;
+        Generation generation;
+        std::uint64_t hash = 0;
+        Words words;
+    };
+    static constexpr std::size_t Slots = 1024;
+    std::unique_ptr<Entry[]> entries{new (std::nothrow) Entry[Slots]};
+#endif
     Generation generation;
     std::uint64_t hashed = 0;
     std::uint64_t reused = 0;
