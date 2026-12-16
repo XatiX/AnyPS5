@@ -73,6 +73,8 @@ struct UploadCounts {
     std::uint64_t evictedRanges = 0;
 };
 
+class MemoryCore;
+
 class ResidentUploads {
 public:
     using Committed = std::vector<std::pair<std::uint64_t, std::uint64_t>> (*)(std::uint64_t address, std::size_t bytes, bool writable);
@@ -82,6 +84,8 @@ public:
 
     explicit ResidentUploads(Residency& residency, Committed committed = nullptr);
 
+    void TrackBusy(MemoryCore& core) { busy = &core; }
+    [[nodiscard]] std::vector<GuestSpan> PendingPages() const;
     void SetView(View next);
     void SetAccessible(Accessible next);
     using Reader = void (*)(std::uint64_t address, std::span<std::byte> destination);
@@ -101,6 +105,7 @@ private:
     void retainResidentUploads();
     void snapshot(std::uint64_t address, std::uint64_t size, bool full);
 
+    MemoryCore* busy = nullptr;
     Residency& residency;
     Committed committed;
     View view = nullptr;

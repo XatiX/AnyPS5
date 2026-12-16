@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <string>
@@ -205,6 +206,9 @@ public:
 
     bool Install();
     void Uninstall();
+    void SetStagedHashes(bool enabled);
+    void StageBusy(std::uint64_t address, std::span<const std::byte> bytes);
+    void ForgetBusy(std::uint64_t address, std::uint64_t size);
     void Register(std::uint64_t address, std::uint64_t size);
     void Reserve(std::uint64_t address, std::uint64_t size);
     void OpenWhole(std::uint64_t address, std::uint64_t size) { pages.OpenWhole(address, size); }
@@ -302,7 +306,7 @@ private:
         std::uint32_t life = 0;
     };
 
-    static std::uint64_t PageHash(std::uint64_t page);
+    static bool hashBytes(const std::byte* data, std::uint64_t& hash);
     static bool tryPageHash(std::uint64_t page, std::uint64_t& hash);
     static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
@@ -337,7 +341,9 @@ private:
     std::mutex collectMutex;
     CoreMutex mutex;
     PageTable pages;
-    std::unordered_map<std::uint64_t, std::uint64_t> busyHashes;
+    std::mutex busyMutex;
+    bool stagedHashes = false;
+    std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> busyHashes;
     struct BusyHashEntry {
         std::uint64_t page = 0;
         std::uint64_t hash = 0;

@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include <cstdio>
+#include <stdexcept>
+#include <string_view>
 #include <cstring>
 #include <vector>
 #include <map>
@@ -218,6 +221,99 @@ void testReleaseKeepsPendingSlices() {
            taken[0].guest == guest.base && taken[1].guest == guest.base + 2 * ChunkBytes && taken[0].offset == guest.Mirror(0) &&
            taken[1].offset == guest.Mirror(2 * ChunkBytes) && taken[0].bytes.front() == std::byte{0x12} && taken[1].bytes.front() == std::byte{0x34},
            "only still bound slices retain their original guest bytes and offsets");
+}
+
+template<class Core, class Uploads>
+void trackStaging(Core& core, Uploads& uploads, bool enabled) {
+    if constexpr (requires { core.SetStagedHashes(enabled); uploads.TrackBusy(core); }) {
+        core.SetStagedHashes(enabled);
+        if (enabled) uploads.TrackBusy(core);
+    }
+}
+
+void testBusyUploadReceipts() {
+    GuestBlock guest;
+    const auto base = guest.base;
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    auto* core = &MemoryCore::Get();
+    trackStaging(*core, uploads, true);
+    Expect(residency.Add(base, ChunkBytes), "the test buffer is mapped");
+    Expect(uploads.Prepare(base, PageBytes, 1), "the test page is resident");
+    static_cast<void>(uploads.Take());
+    core->Register(base, PageBytes);
+    const std::array span{std::pair{base, PageBytes}};
+    const auto consume = [&] {
+        const auto dirty = core->ConsumeDirtyIn(span);
+        return core->WithoutGpuWritten(dirty);
+    };
+    const auto send = [&](const std::vector<DirtyRange>& ranges) {
+        uploads.NoteDirty(ranges);
+        return uploads.Take();
+    };
+    const auto firstByte = [&](const std::vector<PendingUpload>& pending, std::byte value) {
+        for (const auto& part : pending) {
+            if (part.guest == base && !part.bytes.empty() && part.bytes.front() == value) return true;
+        }
+        return false;
+    };
+    for (unsigned frame = 1; frame <= 3; ++frame) {
+        core->AdvanceFrame();
+        core->PrepareHostWrite(base, 1);
+        *guest.At(0) = static_cast<std::byte>(frame);
+        Expect(firstByte(send(consume()), static_cast<std::byte>(frame)), "a new CPU byte reaches staging during setup");
+    }
+    if (!core->Pages().HasBusyIn(base, PageBytes)) {
+        Expect(false, "the third write made the page busy");
+        core->Unregister(base, PageBytes);
+        trackStaging(*core, uploads, false);
+        return;
+    }
+    Expect(consume().empty(), "an unchanged busy page needs no upload");
+
+    const auto whole = [&](const std::vector<PendingUpload>& parts) {
+        return parts.size() == 1 && parts.front().guest == base && parts.front().bytes.size() == PageBytes &&
+            std::memcmp(parts.front().bytes.data(), guest.At(0), PageBytes) == 0;
+    };
+    for (unsigned i = 0; i < 100; ++i) {
+        const auto a = static_cast<std::byte>(i + 4);
+        *guest.At(PageBytes - 1) = a;
+        const auto dirty = consume();
+        *guest.At(PageBytes - 1) = std::byte{0xfe};
+        uploads.NoteDirty(std::array{DirtyRange{base + PageBytes, 1}});
+        uploads.NoteDirty(dirty);
+        *guest.At(PageBytes - 1) = a;
+        const auto restored = consume();
+        const auto pending = uploads.Take();
+        Expect(pending.size() == 2 && pending.back().guest == base && pending.back().bytes.size() == PageBytes &&
+            pending.back().bytes.back() == std::byte{0xfe}, "unaligned pending slab contains B");
+        Expect(whole(send(restored)), "pending B cannot suppress restored A");
+        Expect(consume().empty(), "matching staged A keeps its observation");
+    }
+    *guest.At(0) = std::byte{0xa3};
+    const auto failed = consume();
+    uploads.SetReader([](std::uint64_t, std::span<std::byte>) { throw std::runtime_error("rejected snapshot"); });
+    bool rejected = false;
+    try {
+        uploads.NoteDirty(failed);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "rejected snapshot";
+    }
+    uploads.SetReader(nullptr);
+    Expect(rejected && uploads.Take().empty(), "failed copy queued no bytes");
+    Expect(whole(send(consume())), "failed copy must not suppress another attempt");
+    Expect(consume().empty(), "retried full page is settled");
+    const auto before = *guest.At(0);
+    *guest.At(0) = std::byte{0xf1};
+    const auto partial = send({DirtyRange{base, 1}});
+    *guest.At(0) = before;
+    Expect(firstByte(partial, std::byte{0xf1}) && whole(send(consume())), "partial staging invalidates full page equality");
+    Expect(consume().empty(), "full page after a fragment is settled");
+    const auto released = uploads.Release({GuestSpan{base, ChunkBytes}}, {});
+    Expect(!released.empty() && !consume().empty(), "release retires the busy digest");
+    core->Unregister(base, PageBytes);
+    trackStaging(*core, uploads, false);
 }
 
 void testUploadsFollowResidency() {
@@ -478,6 +574,7 @@ int main() {
     testRejectedEvictionKeepsBytesAndSlot();
     testRejectedRemovePreservesSharedHolder();
     testReleaseKeepsPendingSlices();
+    testBusyUploadReceipts();
     testReleasedChunksAreUploadedAgainWhenNeeded();
     testReleaseKeepsExcludedAndSharedChunks();
     testHeldPrefixStopsAtTheFirstUnboundChunk();

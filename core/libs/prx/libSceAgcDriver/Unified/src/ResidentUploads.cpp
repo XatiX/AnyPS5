@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -43,7 +44,8 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
             covered += piece.device.bytes;
             const std::size_t dataOffset = pendingBytes.Size();
             auto* dst = pendingBytes.Allocate(len);
-            if (committed == nullptr || (accessible != nullptr && accessible(reinterpret_cast<const void*>(cursor), len, false))) {
+            const bool complete = committed == nullptr || (accessible != nullptr && accessible(reinterpret_cast<const void*>(cursor), len, false));
+            if (complete) {
                 copy(dst, cursor, len);
             } else {
                 std::memset(dst, 0, len);
@@ -54,6 +56,8 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
             ++counts.fullUploads;
             counts.fullBytes += len;
             pending.push_back(FlatUpload{piece.device.handle, piece.device.offset, cursor, dataOffset, len});
+            if (busy && complete) busy->StageBusy(cursor, {dst, len});
+            else if (busy) busy->ForgetBusy(cursor, len);
             continue;
         }
         if (committed == nullptr || (accessible != nullptr && accessible(reinterpret_cast<const void*>(cursor), len, false))) {
@@ -64,6 +68,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
             ++counts.dirtyUploads;
             counts.dirtyBytes += len;
             pending.push_back(FlatUpload{piece.device.handle, piece.device.offset, cursor, dataOffset, len});
+            if (busy) busy->StageBusy(cursor, {dst, len});
         } else {
             const auto readable = committed(cursor, len, false);
             for (const auto& [from, to] : readable) {
@@ -75,6 +80,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
                 ++counts.dirtyUploads;
                 counts.dirtyBytes += subLen;
                 pending.push_back(FlatUpload{piece.device.handle, piece.device.offset + (from - cursor), from, dataOffset, subLen});
+                if (busy) busy->StageBusy(from, {dst, subLen});
             }
         }
     }
@@ -131,6 +137,14 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
     std::swap(outBytes, pendingBytes);
 }
 
+std::vector<GuestSpan> ResidentUploads::PendingPages() const {
+    std::lock_guard lock(mutex);
+    std::vector<GuestSpan> ranges;
+    ranges.reserve(pending.size());
+    for (const auto& upload : pending) ranges.push_back({upload.guest, upload.dataSize});
+    return ranges;
+}
+
 bool ResidentUploads::Pending() const {
     std::lock_guard lock(mutex);
     return !pending.empty();
@@ -163,6 +177,9 @@ std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     auto evicted = residency.Evict(frame);
     counts.evictedRanges += evicted.size();
     if (!evicted.empty()) retainResidentUploads();
+    if (busy) {
+        for (const auto& span : evicted) busy->ForgetBusy(span.address, span.size);
+    }
     return evicted;
 }
 
@@ -170,6 +187,9 @@ std::vector<GuestSpan> ResidentUploads::Release(const std::vector<GuestSpan>& sp
     std::lock_guard lock(mutex);
     auto released = residency.ReleaseChunks(spans, excluded);
     if (!released.empty()) retainResidentUploads();
+    if (busy) {
+        for (const auto& span : released) busy->ForgetBusy(span.address, span.size);
+    }
     return released;
 }
 

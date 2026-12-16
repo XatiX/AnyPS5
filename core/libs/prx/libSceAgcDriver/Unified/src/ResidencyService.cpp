@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
 
@@ -132,6 +133,8 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     queued.clear();
     queued.shrink_to_fit();
     clearMappedCache();
+    MemoryCore::Get().SetStagedHashes(true);
+    uploads->TrackBusy(MemoryCore::Get());
     attached.store(true, std::memory_order_release);
     return true;
 }
@@ -143,6 +146,7 @@ void ResidencyService::Detach() {
         for (const auto& span : ledger->Covering(MirrorGuestBase(), MirrorWindow())) queued.emplace_back(span.address, span.size);
     }
     clearMappedCache();
+    MemoryCore::Get().SetStagedHashes(false);
     uploads.reset();
     ledger.reset();
     device.reset();
@@ -1086,7 +1090,22 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         ledger->TouchAll(served, now, servedVersion);
         touchedFrame = now;
     }
+    if (auto spans = uploads->PendingPages(); !spans.empty()) {
+        auto invalidate = [ranges = std::move(spans)] {
+            for (const auto& range : ranges) MemoryCore::Get().ForgetBusy(range.address, range.size);
+        };
+        if (context->recorder != nullptr && context->recorder->RecordingInto(commands)) context->recorder->OnDiscard(std::move(invalidate));
+        else invalidate();
+    }
     uploads->TakeFlat(takenUploadsScratch, takenBytesScratch);
+    struct InvalidateFailedRecord {
+        const std::vector<FlatUpload>& items;
+        int exceptions = std::uncaught_exceptions();
+        ~InvalidateFailedRecord() {
+            if (std::uncaught_exceptions() <= exceptions) return;
+            for (const auto& item : items) MemoryCore::Get().ForgetBusy(item.guest, item.dataSize);
+        }
+    } invalidateFailedRecord{takenUploadsScratch};
     const auto& taken = takenUploadsScratch;
     const auto* takenData = takenBytesScratch.Data();
     refreshPendingLocked();

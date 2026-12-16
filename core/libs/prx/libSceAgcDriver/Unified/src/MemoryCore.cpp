@@ -297,52 +297,60 @@ void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
     MemoryCoreHold lock(mutex);
     readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.Unregister(address, size));
+    ForgetBusy(address, size);
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(_WIN32) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("sse4.2")))
-static std::uint64_t pageHashCrc32(std::uint64_t page) {
-    const auto* words = reinterpret_cast<const std::uint64_t*>(page * PageBytes);
+static std::uint64_t pageHashCrc32(const std::byte* data) {
     std::uint64_t h0 = 0x9e3779b97f4a7c15ull;
     std::uint64_t h1 = 0xc2b2ae3d27d4eb4full;
     std::uint64_t h2 = 0x165667b19e3779f9ull;
     std::uint64_t h3 = 0x27d4eb2f165667c5ull;
     for (std::size_t i = 0; i < PageBytes / sizeof(std::uint64_t); i += 4) {
-        h0 = __builtin_ia32_crc32di(h0, words[i]);
-        h1 = __builtin_ia32_crc32di(h1, words[i + 1]);
-        h2 = __builtin_ia32_crc32di(h2, words[i + 2]);
-        h3 = __builtin_ia32_crc32di(h3, words[i + 3]);
+        std::array<std::uint64_t, 4> words;
+        std::memcpy(words.data(), data + i * sizeof(std::uint64_t), sizeof(words));
+        h0 = __builtin_ia32_crc32di(h0, words[0]);
+        h1 = __builtin_ia32_crc32di(h1, words[1]);
+        h2 = __builtin_ia32_crc32di(h2, words[2]);
+        h3 = __builtin_ia32_crc32di(h3, words[3]);
     }
     return h0 ^ (h1 << 16u) ^ (h2 << 32u) ^ (h3 << 48u) ^ (h1 >> 48u) ^ (h2 >> 32u) ^ (h3 >> 16u);
 }
 #endif
 
-std::uint64_t MemoryCore::PageHash(std::uint64_t page) {
+bool MemoryCore::hashBytes(const std::byte* data, std::uint64_t& hash) {
+#ifdef _WIN32
+    std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
+    const ProbeReadGuard guard;
+    if (!GuestArena::GuestArenaPageHashGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(data), lanes.data(), PageBytes)) return false;
+    hash = lanes[0] ^ (lanes[1] << 16u) ^ (lanes[2] << 32u) ^ (lanes[3] << 48u) ^ (lanes[1] >> 48u) ^ (lanes[2] >> 32u) ^ (lanes[3] >> 16u);
+    return true;
+#else
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static const bool hasCrc32 = __builtin_cpu_supports("sse4.2");
-    if (hasCrc32) return pageHashCrc32(page);
+    if (hasCrc32) {
+        hash = pageHashCrc32(data);
+        return true;
+    }
 #endif
-    const auto* words = reinterpret_cast<const std::uint64_t*>(page * PageBytes);
     std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
     for (std::size_t i = 0; i < PageBytes / sizeof(std::uint64_t); i += lanes.size()) {
-        for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = (lanes[lane] ^ words[i + lane]) * 0x100000001b3ull + (lanes[lane] >> 29u);
+        std::array<std::uint64_t, 4> words;
+        std::memcpy(words.data(), data + i * sizeof(std::uint64_t), sizeof(words));
+        for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = (lanes[lane] ^ words[lane]) * 0x100000001b3ull + (lanes[lane] >> 29u);
     }
-    return lanes[0] ^ (lanes[1] * 31u) ^ (lanes[2] * 131u) ^ (lanes[3] * 1031u);
+    hash = lanes[0] ^ (lanes[1] * 31u) ^ (lanes[2] * 131u) ^ (lanes[3] * 1031u);
+    return true;
+#endif
 }
 
 bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash) {
     if (page == 0u) return false;
-#ifdef _WIN32
-    std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
-    const ProbeReadGuard guard;
-    if (!GuestArena::GuestArenaPageHashGuarded_nid_no_patch(static_cast<std::uintptr_t>(page * PageBytes), lanes.data(), PageBytes)) return false;
-    hash = lanes[0] ^ (lanes[1] << 16u) ^ (lanes[2] << 32u) ^ (lanes[3] << 48u) ^ (lanes[1] >> 48u) ^ (lanes[2] >> 32u) ^ (lanes[3] >> 16u);
-    return true;
-#else
+#ifndef _WIN32
     if (!Protector::Readable(page * PageBytes)) return false;
-    hash = PageHash(page);
-    return true;
 #endif
+    return hashBytes(reinterpret_cast<const std::byte*>(page * PageBytes), hash);
 }
 
 bool MemoryCore::tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes) {
@@ -407,26 +415,72 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
     return rehashKnown(page, proven, hash);
 }
 
+void MemoryCore::SetStagedHashes(bool enabled) {
+    std::lock_guard lock(busyMutex);
+    busyHashes.clear();
+    busyHashFast.fill({});
+    stagedHashes = enabled;
+}
+
+void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
+    if (!size) return;
+    const auto first = address / PageBytes;
+    const auto last = (address + std::min(size - 1, UINT64_MAX - address)) / PageBytes;
+    std::lock_guard lock(busyMutex);
+    if (last - first > FastCacheSlots + busyHashes.size()) {
+        std::erase_if(busyHashes, [&](const auto& entry) { return entry.first >= first && entry.first <= last; });
+        for (auto& fast : busyHashFast) {
+            if (fast.page >= first && fast.page <= last) fast = {};
+        }
+        return;
+    }
+    for (auto page = first; page <= last; ++page) {
+        auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+        if (fast.page == page) fast = {};
+        busyHashes.erase(page);
+    }
+}
+
+void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> bytes) {
+    std::lock_guard lock(busyMutex);
+    if (!stagedHashes || busyHashes.empty()) return;
+    while (!bytes.empty()) {
+        const auto page = address / PageBytes;
+        const auto count = std::min<std::size_t>(PageBytes - address % PageBytes, bytes.size());
+        if (auto entry = busyHashes.find(page); entry != busyHashes.end()) {
+            auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+            std::uint64_t hash = 0;
+            if (count == PageBytes && hashBytes(bytes.data(), hash)) {
+                entry->second = hash;
+                fast = {page, hash, consumeEpoch.load(std::memory_order_relaxed)};
+            } else {
+                entry->second.reset();
+                if (fast.page == page) fast = {};
+            }
+        }
+        address += count;
+        bytes = bytes.subspan(count);
+    }
+}
+
 bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash) {
     const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+    std::lock_guard lock(busyMutex);
     auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-    if (page != 0u && fast.page == page) {
-        if (!proven && fast.hash == hash) {
-            fast.epoch = epoch;
-            return false;
-        }
-        fast.hash = hash;
-        fast.epoch = epoch;
-        busyHashes[page] = hash;
-        return true;
+    if (!proven && page != 0u && fast.page == page && fast.hash == hash) return false;
+    auto& observed = busyHashes[page];
+    if (!proven && observed == hash) {
+        fast = {page, hash, epoch};
+        return false;
     }
-    auto [entry, inserted] = busyHashes.try_emplace(page, hash);
-    if (page != 0u) fast = {page, hash, epoch};
-    if (inserted || proven || entry->second != hash) {
-        entry->second = hash;
-        return true;
+    if (!stagedHashes) {
+        observed = hash;
+        fast = {page, hash, epoch};
+    } else if (proven) {
+        observed.reset();
+        if (fast.page == page) fast = {};
     }
-    return false;
+    return true;
 }
 
 bool MemoryCore::changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd) {
@@ -436,14 +490,7 @@ bool MemoryCore::changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, 
         readablePageFast[slot].page = 0u;
         return false;
     }
-    auto& fast = busyHashFast[slot];
-    const bool cached = page != 0u && fast.page == page;
-    auto entry = busyHashes.find(page);
-    if (cached ? fast.hash == hash : entry != busyHashes.end() && entry->second == hash) return false;
-    if (cached) fast.hash = hash;
-    if (entry != busyHashes.end()) entry->second = hash;
-    else busyHashes.emplace(page, hash);
-    return true;
+    return rehashKnown(page, false, hash);
 }
 
 std::string MemoryCore::ConsumeReport() {
