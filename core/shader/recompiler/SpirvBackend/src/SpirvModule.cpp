@@ -567,6 +567,7 @@ void SpirvModule::AddSubgroupBallot(std::uint32_t type, std::uint32_t result, st
     scanBallots();
     const auto [found, inserted] = ballots.results.try_emplace({type, scope, predicate}, result);
     if (inserted) {
+        EmitCapability(spv::CapabilityGroupNonUniformBallot);
         appendInstruction(functionInstructions, spv::OpGroupNonUniformBallot, type, result, scope, predicate);
     } else {
         appendInstruction(functionInstructions, spv::OpCopyObject, type, result, found->second);

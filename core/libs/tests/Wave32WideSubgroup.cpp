@@ -43,6 +43,7 @@ public:
             const auto op = static_cast<spv::Op>(words[0] & 0xffffu);
             offset += count;
             switch (op) {
+            case spv::OpCapability:
             case spv::OpTypeInt:
             case spv::OpTypeBool:
             case spv::OpTypeVector:

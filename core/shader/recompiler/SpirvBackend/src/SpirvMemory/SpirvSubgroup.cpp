@@ -221,6 +221,7 @@ namespace ShaderRecompiler
             state.module.AddFunction(spv::OpCopyObject, TypeBool(state), result, ConstantBool(state, true));
             return;
         }
+        state.module.EmitCapability(spv::CapabilityGroupNonUniform);
         state.module.AddFunction(spv::OpGroupNonUniformElect, TypeBool(state), result, ConstantU32(state, spv::ScopeSubgroup));
     }
 

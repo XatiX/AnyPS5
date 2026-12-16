@@ -341,6 +341,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
 }
 
 static std::uint32_t DefineBdaNoteWrite(SpirvEmitterState& state) {
+    state.module.EmitCapability(spv::CapabilityInt64);
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
