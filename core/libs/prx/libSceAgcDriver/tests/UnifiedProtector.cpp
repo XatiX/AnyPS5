@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -5,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <cstring>
 #include <latch>
 #include <thread>
@@ -48,6 +51,29 @@ bool fakeTracker(std::uintptr_t address, std::size_t bytes, std::uint32_t protec
 }
 
 #ifdef __linux__
+void testDrawReadPostTable() {
+    auto* data = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Expect(data != MAP_FAILED, "draw post-table fixture mapped");
+    if (data == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(data);
+    auto& core = MemoryCore::Get();
+    core.Register(base, PageBytes);
+    DrawReadCosts costs;
+    {
+        DrawReadScope scope(costs);
+        const std::array<DrawReadCosts::Range, 1> span{{{base, PageBytes}}};
+        Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "first draw consumes the nonbusy page");
+    }
+    Expect(!core.Pages().HasBusyIn(base, PageBytes) && costs.probeCalls == 0 && costs.digestCalls == 0 &&
+        costs.equal == 0 && costs.changed == 0 && costs.proven == 0 && costs.openHashes == 0,
+        "post-table work must not enter draw callback totals");
+    const auto* growth = std::getenv("APS5_RECODE_GROW_FAULTS");
+    const bool enabled = !growth || std::string_view(growth) != "0";
+    Expect(costs.postHashes == (enabled ? 1u : 0u) && costs.postFailed == 0, "draw probe counts the nonbusy post-table hash separately");
+    core.Unregister(base, PageBytes);
+    ::munmap(data, PageBytes);
+}
+
 void testRepeatedVertexHashes() {
     auto* data = static_cast<unsigned char*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Expect(data != MAP_FAILED, "vertex hash fixture mapped");
@@ -94,7 +120,8 @@ void testRepeatedVertexHashes() {
         Expect(::mprotect(data, PageBytes, PROT_NONE) == 0, "vertex page made unreadable");
         consume(false);
         Expect(cache.failed == 1 && cache.hashed == prior, "failed sample cannot reuse a hash");
-        if (::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0) {
+        const bool restored = ::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0;
+        if (restored) {
             consume(false);
             Expect(cache.hashed == prior + 1, "failed sample invalidates the prior copy");
             data[PageBytes - 1] = 18;
@@ -105,6 +132,26 @@ void testRepeatedVertexHashes() {
             Expect(false, "vertex page restored");
         }
         Expect(initial == 1 && cache.reused >= 31, "32 equal vertex reads require only one hash");
+        if (restored) {
+            DrawReadCosts costs;
+            const std::array<DrawReadCosts::Range, 2> reads{{{base, 8}, {base + 4, 8}}};
+            const std::array<DrawReadCosts::Range, 3> filtered{{{base + 8, 2}, {base + 2, 4}, {base + 3, 2}}};
+            costs.measure(reads, span, filtered);
+            Expect(costs.decode.bytes == 16 && costs.decode.retained == 8 && costs.known.bytes == PageBytes &&
+                costs.known.retained == 6 && costs.filteredBytes == 6, "draw byte counts preserve both sources and merge filtered overlaps");
+            {
+                DrawReadScope scope(costs);
+                Expect(core.ConsumeDirtyIn(span, true).empty(), "draw probe keeps equal page clean");
+                data[0] = 41;
+                Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "draw probe reports changed page");
+                Expect(::mprotect(data, PageBytes, PROT_NONE) == 0, "draw probe denies page");
+                Expect(core.ConsumeDirtyIn(span, true).empty(), "draw probe preserves unreadable result");
+                Expect(::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0, "draw probe restores page");
+            }
+            static_cast<void>(core.ConsumeDirtyIn(span, true));
+            Expect(costs.equal == 1 && costs.changed == 1 && costs.unreadable == 1 && costs.repeats == 1 &&
+                costs.proven == 0 && costs.digestCalls == 2 && costs.postHashes == 0, "draw probe distinguishes equal, changed and failed reads only in scope");
+        }
     }
     core.Unregister(base, PageBytes);
     core.Pages().SetWindowed(false);
@@ -933,6 +980,7 @@ int main() {
     testPageTableFastScansAndConsumeCallbacks();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef __linux__
+    testDrawReadPostTable();
     testRepeatedVertexHashes();
 #endif
 #ifdef _WIN32

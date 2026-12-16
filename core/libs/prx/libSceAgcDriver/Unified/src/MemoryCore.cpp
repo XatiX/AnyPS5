@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
@@ -26,6 +27,21 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 namespace AgcDriver::Unified {
+
+static thread_local DrawReadCosts* drawReadCosts = nullptr;
+static thread_local DrawReadCosts* drawTableCosts = nullptr;
+
+struct DrawTableScope {
+    DrawReadCosts* previous = std::exchange(drawTableCosts, drawReadCosts);
+    ~DrawTableScope() { drawTableCosts = previous; }
+};
+
+static std::uint64_t readCostNow() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+DrawReadScope::DrawReadScope(DrawReadCosts& costs) : previous(std::exchange(drawReadCosts, &costs)) {}
+DrawReadScope::~DrawReadScope() { drawReadCosts = previous; }
 
 namespace {
 
@@ -384,10 +400,23 @@ bool MemoryCore::readVertexHash(VertexPageHashes& cache, std::uint64_t page, std
 
 bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash) {
     if (page == 0u) return false;
+    auto* costs = drawTableCosts;
 #ifndef _WIN32
-    if (!Protector::Readable(page * PageBytes)) return false;
+    const auto probeStart = costs ? readCostNow() : 0;
+    const bool readable = Protector::Readable(page * PageBytes);
+    if (costs) {
+        costs->probeNs += readCostNow() - probeStart;
+        ++costs->probeCalls;
+    }
+    if (!readable) return false;
 #endif
-    return hashBytes(reinterpret_cast<const std::byte*>(page * PageBytes), hash);
+    const auto digestStart = costs ? readCostNow() : 0;
+    const bool ok = hashBytes(reinterpret_cast<const std::byte*>(page * PageBytes), hash);
+    if (costs) {
+        costs->digestNs += readCostNow() - digestStart;
+        ++costs->digestCalls;
+    }
+    return ok;
 }
 
 bool MemoryCore::tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes) {
@@ -427,10 +456,21 @@ bool MemoryCore::readableHash(std::uint64_t page, std::uint64_t& hash) {
     auto& core = MemoryCore::Get();
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    if (!core.pageReadableCached(page * PageBytes, okBegin, okEnd)) return false;
-    if (tryPageHash(page, hash)) return true;
-    core.readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift].page = 0u;
-    return false;
+    auto* costs = drawTableCosts;
+    const auto start = costs ? readCostNow() : 0;
+    const bool readable = core.pageReadableCached(page * PageBytes, okBegin, okEnd);
+    const bool ok = readable && tryPageHash(page, hash);
+    if (readable && !ok) core.readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift].page = 0u;
+    if (costs) {
+        costs->openNs += readCostNow() - start;
+        if (ok) {
+            ++costs->openHashes;
+            costs->hashed(page);
+        } else {
+            ++costs->openFailed;
+        }
+    }
+    return ok;
 }
 
 bool MemoryCore::rehash(std::uint64_t page, bool proven) {
@@ -451,6 +491,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
     }
 #endif
     if (!isReadable || !tryPageHash(page, hash)) {
+        if (drawTableCosts) ++drawTableCosts->unreadable;
         if (vertex) ++vertex->failed;
         if (isReadable) readablePageFast[slot].page = 0u;
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
@@ -649,7 +690,11 @@ void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
         if (change.protection != Protection::ReadOnly) continue;
         for (auto page = change.address / PageBytes; page < (change.address + change.size) / PageBytes; ++page) {
             std::uint64_t hash = 0;
-            if (!Protector::Readable(page * PageBytes) || !tryPageHash(page, hash)) continue;
+            if (!Protector::Readable(page * PageBytes) || !tryPageHash(page, hash)) {
+                if (drawReadCosts) ++drawReadCosts->postFailed;
+                continue;
+            }
+            if (drawReadCosts) ++drawReadCosts->postHashes;
             pages.StoreHash(page, hash);
         }
     }
@@ -695,12 +740,16 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
+    auto* costs = drawReadCosts;
+    const auto lockStart = costs ? readCostNow() : 0;
     std::unique_lock hashLock(hashMutex);
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
     auto& changes = consumeChangesScratch;
     changes.clear();
+    if (costs) costs->lockNs += readCostNow() - lockStart;
     struct ConsumeInCtx {
+        DrawReadCosts* costs;
         VertexPageHashes* vertex;
         MemoryCore* self;
         std::uint64_t okBegin;
@@ -711,10 +760,11 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         std::vector<std::uint8_t>& batchOut;
     };
     consumeBatchReadableScratch.clear();
-    ConsumeInCtx ctx{vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
+    ConsumeInCtx ctx{costs, vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
     const auto prepareFn = [](void* context, std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
+        const auto start = c->costs ? readCostNow() : 0;
         c->batchReadable.assign(dirtyPages.size(), 2u);
         c->batchAddrs.clear();
         c->batchIndices.clear();
@@ -750,12 +800,29 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
                 }
             }
         }
+        if (c->costs) {
+            c->costs->prepareNs += readCostNow() - start;
+            c->costs->batchQueries += c->batchAddrs.size();
+        }
     };
     const auto writtenFn = [](void* context, std::uint64_t page, bool proven, std::size_t pageIndex) -> bool {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
         const int hint = pageIndex < c->batchReadable.size() && c->batchReadable[pageIndex] != 2u ? static_cast<int>(c->batchReadable[pageIndex]) : -1;
-        return self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex);
+        auto* stats = c->costs;
+        const auto failed = stats ? stats->unreadable : 0;
+        const auto start = stats ? readCostNow() : 0;
+        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex);
+        if (stats) {
+            stats->hashNs += readCostNow() - start;
+            if (failed == stats->unreadable) {
+                stats->hashed(page);
+                if (proven) ++stats->proven;
+                else if (changed) ++stats->changed;
+                else ++stats->equal;
+            }
+        }
+        return changed;
     };
     auto& watchedRanges = consumeWatchedScratch;
     auto& fallbackRearm = consumeFallbackScratch;
@@ -763,7 +830,13 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     fallbackRearm.clear();
     if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
     const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn};
-    auto ranges = pages.ConsumeDirtyIn(spans, changes, callbacks);
+    const auto tableStart = costs ? readCostNow() : 0;
+    auto ranges = [&] {
+        if (!costs) return pages.ConsumeDirtyIn(spans, changes, callbacks);
+        const DrawTableScope scope{};
+        return pages.ConsumeDirtyIn(spans, changes, callbacks);
+    }();
+    if (costs) costs->tableNs += readCostNow() - tableStart;
     if (changes.empty() && ranges.empty() && watchedRanges.empty() && fallbackRearm.empty()) return {};
     tryPromoteToWatch(changes);
     if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());
@@ -782,7 +855,11 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         Downgrades::WatchTouch("a CPU change found on an operation's consume", range.address, range.size);
         Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
     }
-    if (!toHash.empty()) storeHashes(toHash);
+    if (!toHash.empty()) {
+        const auto start = costs ? readCostNow() : 0;
+        storeHashes(toHash);
+        if (costs) costs->postNs += readCostNow() - start;
+    }
     return narrowed;
 }
 

@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawReadCosts.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
@@ -783,6 +784,7 @@ struct WriteBackAskKeyHash {
 };
 
 struct Totals {
+    std::unique_ptr<DrawReadCosts> drawReads;
     std::uint64_t recorded = 0;
     std::uint64_t refused = 0;
     std::uint64_t existing = 0;
@@ -1033,6 +1035,14 @@ struct Totals {
 
 std::uint64_t elapsed(TickClock::time_point from) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(TickClock::now() - from).count());
+}
+
+bool drawReadCostsEnabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("APS5_RECODE_DRAW_READ_COSTS");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
 }
 
 bool splitTimersEnabled() {
@@ -3754,6 +3764,17 @@ public:
         }
         std::fprintf(stderr, "[recode-record-split] ms: write-backs for readers %.1f, hand-overs for writers %.1f, deferred images %.1f; inputs %.1f, targets and pipeline %.1f, open batch %.1f, input copies and sets %.1f, push and draw inputs %.1f, uploads and stores %.1f, pass access %.1f, start pass %.1f, binds and draw %.1f\n", totals.preSplit[0] / 1e6, totals.preSplit[1] / 1e6, totals.preSplit[2] / 1e6, totals.recordSplit[0] / 1e6, totals.recordSplit[1] / 1e6, totals.recordSplit[2] / 1e6, totals.recordSplit[3] / 1e6, totals.recordSplit[4] / 1e6, totals.recordSplit[5] / 1e6, totals.recordSplit[6] / 1e6, totals.recordSplit[7] / 1e6, totals.recordSplit[8] / 1e6);
         std::fprintf(stderr, "[recode-dispatch-split] ms: pre %.1f, deferred %.1f, sets and known %.1f, decode and uploads %.1f, dispatch %.1f, post %.1f\n", totals.dispatchSplit[0] / 1e6, totals.dispatchSplit[1] / 1e6, totals.dispatchSplit[2] / 1e6, totals.dispatchSplit[3] / 1e6, totals.dispatchSplit[4] / 1e6, totals.dispatchSplit[5] / 1e6);
+        if (totals.drawReads) {
+            const auto& c = *totals.drawReads;
+            const auto n = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+            const auto pages = c.equal + c.changed + c.proven + c.openHashes;
+            std::fprintf(stderr, "[recode-draw-reads] draws=%llu totalMs=%.3f unmappedMs=%.3f serveMs=%.3f collectMs=%.3f filterMs=%.3f consumeMs=%.3f pendingMs=%.3f uploadMs=%.3f accountingMs=%.3f overlapMs=%.3f lockMs=%.3f tableMs=%.3f prepareMs=%.3f rehashMs=%.3f openMs=%.3f probeMs=%.3f digestMs=%.3f"
+                " decode=%llu decodeBytes=%llu decodeKept=%llu known=%llu knownBytes=%llu knownKept=%llu unique=%llu filtered=%llu filteredBytes=%llu chunks=%llu missing=%llu maxMissing=%llu consumes=%llu returnedRanges=%llu pending=%llu overlaps=%llu probes=%llu hits=%llu"
+                " batchPages=%llu hashedPages=%llu hashedBytes=%llu repeatMin=%llu equal=%llu changed=%llu proven=%llu unreadable=%llu openHashes=%llu openFailed=%llu probeCalls=%llu digestCalls=%llu postMs=%.3f postHashes=%llu postFailed=%llu\n",
+                n(c.draws), totals.decodeReadNanoseconds / 1e6, c.unmappedNs / 1e6, c.serveNs / 1e6, c.collectNs / 1e6, c.filterNs / 1e6, c.consumeNs / 1e6, c.pendingNs / 1e6, totals.uploadNanoseconds / 1e6, c.accountingNs / 1e6, c.overlapNs / 1e6, c.lockNs / 1e6, c.tableNs / 1e6, c.prepareNs / 1e6, c.hashNs / 1e6, c.openNs / 1e6, c.probeNs / 1e6, c.digestNs / 1e6,
+                n(c.decode.ranges), n(c.decode.bytes), n(c.decode.retained), n(c.known.ranges), n(c.known.bytes), n(c.known.retained), n(c.uniqueRanges), n(c.filteredRanges), n(c.filteredBytes), n(c.chunks), n(c.missing), n(c.maxMissing), n(c.consumes), n(c.changedRanges), n(c.pending), n(c.overlaps), n(c.probes), n(c.hits),
+                n(c.batchQueries), n(pages), n(pages * PageBytes), n(c.repeats), n(c.equal), n(c.changed), n(c.proven), n(c.unreadable), n(c.openHashes), n(c.openFailed), n(c.probeCalls), n(c.digestCalls), c.postNs / 1e6, n(c.postHashes), n(c.postFailed));
+        }
         std::fprintf(stderr, "[recode-hot-split] ms: unmapped %.1f, dirtyCheck %.1f, consumeIn %.1f, uploads %.1f; dispCopy %.1f, dispTable %.1f, storage %.1f, sampled %.1f\n", totals.hotSplit[0] / 1e6, totals.hotSplit[1] / 1e6, totals.hotSplit[2] / 1e6, totals.hotSplit[3] / 1e6, totals.hotSplit[4] / 1e6, totals.hotSplit[5] / 1e6, totals.hotSplit[6] / 1e6, totals.hotSplit[7] / 1e6);
         std::fprintf(stderr, "[recode-detail-split] ms: table(retire %.1f, changed %.1f, rebind %.1f, build %.1f); known(sets %.1f, serve %.1f, copy %.1f, args %.1f)\n", totals.tableSplit[0] / 1e6, totals.tableSplit[1] / 1e6, totals.tableSplit[2] / 1e6, totals.tableSplit[3] / 1e6, totals.knownSplit[0] / 1e6, totals.knownSplit[1] / 1e6, totals.knownSplit[2] / 1e6, totals.knownSplit[3] / 1e6);
         std::fprintf(stderr, "[recode-sub-split] ms: serve(write %.1f, pages %.1f, owned %.1f, mapped %.1f); rebind(setup %.1f, hit %.1f, miss %.1f, storage %.1f); dpre(guard %.1f, tape %.1f, wb %.1f, ho %.1f)\n", totals.serveSub[0] / 1e6, totals.serveSub[1] / 1e6, totals.serveSub[2] / 1e6, totals.serveSub[3] / 1e6, totals.rebindSub[0] / 1e6, totals.rebindSub[1] / 1e6, totals.rebindSub[2] / 1e6, totals.rebindSub[3] / 1e6, totals.dispatchPreSplit[0] / 1e6, totals.dispatchPreSplit[1] / 1e6, totals.dispatchPreSplit[2] / 1e6, totals.dispatchPreSplit[3] / 1e6);
@@ -11936,9 +11957,31 @@ private:
         if (recorder->HasQueuedStores() && (drawNeedsFullFlush() || recorder->AnyQueuedStore(drawTouches))) recorder->FlushStores();
         totals.storeFlushNanoseconds += elapsed(storesStarted);
         markHangPhase(context, *recorder, 2u);
+        if (drawReadCostsEnabled() && !totals.drawReads) totals.drawReads = std::make_unique<DrawReadCosts>();
+        auto* readCosts = totals.drawReads.get();
         const auto readsStarted = TickClock::now();
-        consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers);
-        if (RouteMemory::UploadsPending() && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(drawTouches))) {
+        consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers, readCosts);
+        const auto pendingStart = readCosts ? TickClock::now() : TickClock::time_point{};
+        const auto pendingOverlap = [&] {
+            if (!readCosts) return RouteMemory::UploadsPendingOverlapping(drawTouches);
+            ++readCosts->overlaps;
+            const auto start = TickClock::now();
+            const bool hit = RouteMemory::UploadsPendingOverlapping([&](std::uint64_t begin, std::uint64_t end) {
+                ++readCosts->probes;
+                return drawTouches(begin, end);
+            });
+            readCosts->overlapNs += elapsed(start);
+            readCosts->hits += hit;
+            return hit;
+        };
+        const bool pendingUploads = RouteMemory::UploadsPending();
+        const bool flushUploads = pendingUploads && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || pendingOverlap());
+        if (readCosts) {
+            readCosts->pendingNs += elapsed(pendingStart);
+            readCosts->pending += pendingUploads;
+            ++readCosts->draws;
+        }
+        if (flushUploads) {
             phase = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
             const auto uploadCommands = recorder->Commands();
@@ -14254,7 +14297,7 @@ private:
         std::uint64_t gpuWrittenEpoch = 0;
     };
     static constexpr std::uint64_t CleanConsumePageLimit = 262144u;
-    void consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u, bool alreadyFiltered = false) {
+    std::size_t consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u, bool alreadyFiltered = false) {
         static_cast<void>(submission);
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         auto& core = MemoryCore::Get();
@@ -14269,9 +14312,9 @@ private:
                 ranges[kept++] = range;
             }
             ranges.resize(kept);
-            if (ranges.empty()) return;
+            if (ranges.empty()) return 0;
         }
-        static_cast<void>(RouteMemory::ConsumeIn(ranges, true));
+        return RouteMemory::ConsumeIn(ranges, true);
     }
 
     struct StoresThroughAddrEntry {
@@ -14338,17 +14381,30 @@ private:
         const auto [reads, stores] = shaderUnattributedBdaAccess(stage);
         return reads || stores;
     }
-    void consumeCombinedReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers) {
+    void consumeCombinedReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers, DrawReadCosts* costs = nullptr) {
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
         if (!decodeReads.empty() && servesFaultPages()) {
-            if (const auto unmapped = ResidencyService::Get().UnmappedPagesIn(decodeReads); !unmapped.empty()) {
+            const auto start = costs ? TickClock::now() : TickClock::time_point{};
+            const auto unmapped = ResidencyService::Get().UnmappedPagesIn(decodeReads);
+            if (costs) costs->unmappedNs += elapsed(start);
+            if (!unmapped.empty()) {
+                const auto serveStart = costs ? TickClock::now() : TickClock::time_point{};
                 RouteMemory::ServeFaultPages(unmapped);
+                if (costs) costs->serveNs += elapsed(serveStart);
+            }
+            if (costs) {
+                costs->missing += unmapped.size();
+                costs->maxMissing = std::max<std::uint64_t>(costs->maxMissing, unmapped.size());
+                for (const auto& [address, bytes] : decodeReads) {
+                    if (address && bytes && bytes <= UINT64_MAX - address) costs->chunks += (address + bytes - 1) / ChunkBytes - address / ChunkBytes + 1;
+                }
             }
         }
         if (splitTimers) {
             totals.hotSplit[0] += elapsed(hMark);
             hMark = TickClock::now();
         }
+        auto collectStart = costs ? TickClock::now() : TickClock::time_point{};
         largeKnownReadsScratch.clear();
         if (!decodeReads.empty()) largeKnownReadsScratch.insert(largeKnownReadsScratch.end(), decodeReads.begin(), decodeReads.end());
         for (const auto& stage : stages) {
@@ -14357,7 +14413,15 @@ private:
                 largeKnownReadsScratch.emplace_back(address, bytes);
             });
         }
+        if (costs) costs->collectNs += elapsed(collectStart);
         if (largeKnownReadsScratch.empty()) return;
+        std::vector<DrawReadCosts::Range> known;
+        if (costs) {
+            const auto start = TickClock::now();
+            known.assign(largeKnownReadsScratch.begin() + decodeReads.size(), largeKnownReadsScratch.end());
+            costs->accountingNs += elapsed(start);
+            collectStart = TickClock::now();
+        }
         if (largeKnownReadsScratch.size() > 1u) {
             std::sort(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end());
             largeKnownReadsScratch.erase(std::unique(largeKnownReadsScratch.begin(), largeKnownReadsScratch.end()), largeKnownReadsScratch.end());
@@ -14366,11 +14430,30 @@ private:
         static const bool quietFirst = std::getenv("APS5_RECODE_NO_QUIET_READS") == nullptr;
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
+        if (costs) {
+            costs->uniqueRanges += largeKnownReadsScratch.size();
+            costs->collectNs += elapsed(collectStart);
+        }
+        const auto filterStart = costs ? TickClock::now() : TickClock::time_point{};
         pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        if (costs) {
+            costs->filterNs += elapsed(filterStart);
+            const auto start = TickClock::now();
+            costs->measure(decodeReads, known, dirtyDecodeReadsScratch);
+            costs->accountingNs += elapsed(start);
+        }
         if (splitTimers) totals.hotSplit[1] += elapsed(hMark);
         if (!dirtyDecodeReadsScratch.empty()) {
             if (splitTimers) hMark = TickClock::now();
-            consumeDirtyReads(dirtyDecodeReadsScratch, submission, !rehashEveryDraw && quietFirst);
+            if (costs) {
+                DrawReadScope scope(*costs);
+                ++costs->consumes;
+                const auto start = TickClock::now();
+                costs->changedRanges += consumeDirtyReads(dirtyDecodeReadsScratch, submission, !rehashEveryDraw && quietFirst);
+                costs->consumeNs += elapsed(start);
+            } else {
+                consumeDirtyReads(dirtyDecodeReadsScratch, submission, !rehashEveryDraw && quietFirst);
+            }
             if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
         }
     }
