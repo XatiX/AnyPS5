@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include "CacheKey.hpp"
+#include "LoopGuard.hpp"
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
@@ -886,6 +887,8 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
 
     constexpr ShaderInfoCollector shaderInfoCollector;
     shaderInfoCollector.Collect(program, inputInfo);
+    const bool splitCompute = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
+    if (ProgramLoopGuardLimit(splitCompute, program.Metadata().blockInfo) != 0u) program.Info().usesFaultBuffer = true;
     if (BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage)) {
         program.Info().usesDma = true;
         program.Info().usesFaultBuffer = true;

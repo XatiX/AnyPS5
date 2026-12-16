@@ -2,6 +2,7 @@
 #define CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 
 #include "DeviceImageTableAbi.hpp"
+#include "LoopGuard.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -120,6 +121,11 @@ private:
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
         append(key, request.context.splitState.size());
         for (const auto word : request.context.splitState) append(key, word);
+        const auto limit = LoopGuardLimit(request.shader.stage == ShaderStage::Compute && !request.context.splitState.empty());
+        if (limit != 0u) {
+            append(key, limit);
+            append(key, request.shader.codeAddress);
+        }
     }
 
     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {

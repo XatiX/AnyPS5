@@ -45,7 +45,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 ### core/shader
 
-`APS5_LOOP_GUARD=<exits>` limits evaluated loop exits per shader invocation (`core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp`); `0` or an unset variable disables that limit. Its presence separately enables the AGC fault buffer, as listed under `libSceAgcDriver`.
+`APS5_LOOP_GUARD=<exits>` sets a diagnostic limit at process start. Each shader invocation counts conditional branches to loop merges across its loops. Once the count exceeds the limit, the invocation takes the exit. This can truncate valid work. Zero or unset leaves ordinary shaders uncapped and keeps the existing 4096 limit for split compute. A positive value overrides both. The fault buffer can report the first fault only. A published loop report marks the result unreliable and prints the shader address, block PC and limit on reports 1, 2, 4, 8 and so on for that address. A missing report does not prove the result correct.
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
@@ -343,7 +343,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_LOG_PIPELINE_BUILD_START` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Pipeline.cpp` |  | writes one flushed `[pipecache] build start` line before each graphics, library and compute pipeline creation, with the thread, each stage's module identity, SPIR-V size and FNV-1a fingerprint, so a crash inside the driver names its pipeline; a graphics pipeline built whole names the reason it was not built from pipeline libraries (`graphics, libraries refused: <reason>`) |
 | `APS5_LOG_STATS` | string | `core/libs/prx/libSceAgcDriver/Execution/include/AsyncLog.hpp` |  | prints the AGC log's line, byte and coalescing statistics every 10 s window by default, when unset or set to anything but `0`; `0` turns them off |
 | `APS5_LOG_SYNC` | presence | `core/libs/prx/libSceAgcDriver/Execution/include/AsyncLog.hpp` |  | writes AGC log lines on the calling thread instead of through the asynchronous sink thread |
-| `APS5_LOOP_GUARD` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | enables the fault buffer that guards shader loops running past their bound |
+| `APS5_LOOP_GUARD` | exit count | `core/shader/recompiler/LoopGuard.hpp` |  | sets the diagnostic limit above. Presence also enables extra fault checks in Graphics, including for `0` |
 | `APS5_MAX_COMPUTE_SPIRV_WORDS` | integer | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Diagnostics.cpp` | 0 | refuses a recompiled compute shader whose SPIR-V has more words than this before its pipeline is created, naming the shader; with `APS5_SKIP_REFUSED_DISPATCHES` its dispatches are skipped. 0 or unset sets no limit |
 | `APS5_MIRROR_REFRESH_THREADS` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 3 | number of helper threads that refresh heap mirrors, clamped to 0 through 16 |
 | `APS5_NO_ADAPTIVE_STAGING` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` |  | stages every element the staging window admits instead of probing each busy element by frame GPU time and keeping it in place when that is faster |

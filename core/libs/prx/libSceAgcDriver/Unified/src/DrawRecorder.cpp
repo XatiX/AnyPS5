@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -67,10 +68,12 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "BdaAbi.hpp"
+#include "LoopGuard.hpp"
 #include "ShaderDiskCache.hpp"
 #include "RuntimeAbi.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -81,6 +84,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
 #include <mutex>
@@ -662,6 +666,22 @@ void retireTableBatch(Graphics::Recorder* recorder, TableReaper::RetiredBatch&& 
 struct FaultBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t serial = 0;
+    enum class WatchState { Pending, Discarded, Observed };
+    std::shared_ptr<std::atomic<WatchState>> watch = nullptr;
+
+    void Watch(auto& recorder, auto read) {
+        if (watch && watch->load() != WatchState::Discarded) return;
+        auto state = std::make_shared<std::atomic<WatchState>>(WatchState::Pending);
+        recorder.OweHostRead();
+        recorder.OnDiscard([state] { state->store(WatchState::Discarded); });
+        recorder.OnValidated([state, read = std::move(read)] {
+            read();
+            state->store(WatchState::Observed);
+        });
+        watch = std::move(state);
+    }
+
+    bool Observed() const { return watch && watch->load() == WatchState::Observed; }
 };
 
 struct KnownWrite {
@@ -2765,6 +2785,37 @@ bool excludedStages(const Resolve::ResolvedDraw& draw, std::string& reason) {
 
 class DrawRecorder {
 public:
+#ifdef AGC_LOOP_GUARD_TEST
+    void ConsumeForTest(std::span<std::byte> bytes) {
+        std::lock_guard lock(mutex);
+        readFaults(bytes, 1u);
+    }
+
+    bool ConsumeWatchedForTest(std::span<std::byte> bytes, bool replace, bool validate) {
+        std::lock_guard lock(mutex);
+        struct Batch {
+            void OweHostRead() { ++barriers; }
+            void OnValidated(std::function<void()> action) { validations.push_back(std::move(action)); }
+            void OnDiscard(std::function<void()> action) { discards.push_back(std::move(action)); }
+            unsigned barriers = 0;
+            std::vector<std::function<void()>> validations, discards;
+        } batch;
+        FaultBuffer slot{nullptr, 1u};
+        const auto watch = [&] { slot.Watch(batch, [bytes] { readFaultHeader(bytes, true); }); };
+        watch();
+        if (replace) {
+            for (auto& discard : batch.discards) discard();
+            batch = {};
+            watch();
+        }
+        watch();
+        if (batch.barriers != 1u || batch.validations.size() != 1u) return false;
+        if (validate) batch.validations.front()();
+        const auto observed = slot.Observed();
+        readFaults(bytes, slot.serial, observed);
+        return observed == validate;
+    }
+#endif
     bool Precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>* reads, std::string& reason) {
         const bool excluded = excludedStages(draw, reason);
         if (!excluded && precheck(draw, parameters, reads, reason)) return true;
@@ -4417,9 +4468,23 @@ private:
         return ShaderRecompiler::ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::DriverRejected));
     }
 
-    void readFaults(Graphics::Buffer& buffer, std::uint64_t serial) {
+    static ShaderRecompiler::BdaAbi::Fault readFaultHeader(std::span<const std::byte> bytes, bool reportLoop) {
         namespace Abi = ShaderRecompiler::BdaAbi;
-        auto bytes = buffer.Bytes();
+        Abi::Fault report{};
+        std::memcpy(&report, bytes.data(), sizeof(report));
+        if (reportLoop && report.state == Abi::FaultState::Ready && report.reason == Abi::FaultReason::LoopLimit) {
+            Graphics::NoteLoopGuardTrip(report.address, report.instruction, report.bytes);
+        }
+        return report;
+    }
+
+    void watchLoops(Graphics::Recorder& recorder, std::uint64_t serial) {
+        if (faults.empty() || faults.back().serial != serial) return;
+        faults.back().Watch(recorder, [buffer = faults.back().buffer] { readFaultHeader(buffer->Bytes(), true); });
+    }
+
+    void readFaults(std::span<std::byte> bytes, std::uint64_t serial, bool observed = false) {
+        namespace Abi = ShaderRecompiler::BdaAbi;
         auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
         totals.faultReads++;
         if (words[Abi::WrittenOverflowWord] != 0u) totals.writtenOverflows++;
@@ -4434,19 +4499,19 @@ private:
                 for (std::uint64_t offset = 0; offset < size; offset += 1ull << ShaderRecompiler::ImageTableAbi::StoreNotePageShift) pendingTableStores.push_back(((begin - ShaderRecompiler::ImageTableAbi::StoreNoteBase + offset) >> ShaderRecompiler::ImageTableAbi::StoreNotePageShift) << ShaderRecompiler::ImageTableAbi::StoreNoteDescriptorShift);
             }
         }
-        Abi::Fault report{};
-        std::memcpy(&report, bytes.data(), sizeof(report));
+        const auto report = readFaultHeader(bytes, !observed);
         if (report.state == Abi::FaultState::Ready) {
             totals.faults++;
             const auto code = static_cast<std::uint32_t>(report.reason);
             faultReasons[code]++;
             if (report.reason == Abi::FaultReason::Unmapped) totals.unmappedFaults++;
-            if (Downgrades::Active()) {
+            const bool loop = report.reason == Abi::FaultReason::LoopLimit;
+            if (!loop && Downgrades::Active()) {
                 char text[96];
                 std::snprintf(text, sizeof(text), "pc 0x%x stage %u at 0x%llx+%u", report.instruction, report.stage, static_cast<unsigned long long>(report.address), report.bytes);
                 Downgrades::NoteHashed(0u, Downgrades::Kind::PageFault, code, text);
             }
-            if (seenFaults.insert(code).second) {
+            if (!loop && seenFaults.insert(code).second) {
                 std::fprintf(stderr, "[recode-record] first fault: reason %u at 0x%llx, %u bytes, stage %u, pc 0x%x\n", code, static_cast<unsigned long long>(report.address), report.bytes, report.stage, report.instruction);
                 if (report.reason == Abi::FaultReason::ImageTable && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(report.address), 32u, false)) {
                     std::uint32_t descriptor[8];
@@ -4508,23 +4573,24 @@ private:
 
     VkBuffer faultFor(const Context& context, std::uint64_t serial, std::uint64_t completed) {
         while (!faults.empty() && faults.front().serial <= completed && faults.front().serial != serial) {
-            readFaults(*faults.front().buffer, faults.front().serial);
+            readFaults(faults.front().buffer->Bytes(), faults.front().serial, faults.front().Observed());
             spareFaults.push_back(std::move(faults.front().buffer));
             faults.pop_front();
         }
         if (!pendingTableStores.empty() && context.recorder != nullptr) landTableStores(*context.recorder);
-        if (!faults.empty() && faults.back().serial == serial) return faults.back().buffer->Handle();
-        std::shared_ptr<Graphics::Buffer> buffer;
-        if (!spareFaults.empty()) {
-            buffer = std::move(spareFaults.back());
-            spareFaults.pop_back();
-        } else {
-            buffer = std::make_shared<Graphics::Buffer>(context, ShaderRecompiler::BdaAbi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            std::memset(buffer->Bytes().data(), 0, buffer->Bytes().size());
+        if (faults.empty() || faults.back().serial != serial) {
+            std::shared_ptr<Graphics::Buffer> buffer;
+            if (!spareFaults.empty()) {
+                buffer = std::move(spareFaults.back());
+                spareFaults.pop_back();
+            } else {
+                buffer = std::make_shared<Graphics::Buffer>(context, ShaderRecompiler::BdaAbi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                std::memset(buffer->Bytes().data(), 0, buffer->Bytes().size());
+            }
+            faults.push_back({std::move(buffer), serial});
         }
-        const auto handle = buffer->Handle();
-        faults.push_back({std::move(buffer), serial});
-        return handle;
+        if (ShaderRecompiler::LoopGuardLimit(false) != 0u && context.recorder != nullptr) watchLoops(*context.recorder, serial);
+        return faults.back().buffer->Handle();
     }
 
     void retireMapId(std::uint64_t id) {
@@ -9690,6 +9756,7 @@ private:
             if (context.recorder != nullptr) flushCompares(context, *context.recorder);
         }
         if (!setWritten) return false;
+        if (stage.program.result != nullptr && stage.program.result->splitStateLanes != 0u) watchLoops(*recorder, serial);
         VkBuffer argumentBuffer = VK_NULL_HANDLE;
         VkDeviceSize argumentOffset = 0;
         VkDeviceAddress argumentDevice = 0u;
@@ -15516,6 +15583,16 @@ DrawRecorder& shared() {
 }
 
 }
+
+#ifdef AGC_LOOP_GUARD_TEST
+void ConsumeForTest(std::span<std::byte> bytes) {
+    shared().ConsumeForTest(bytes);
+}
+
+bool ConsumeWatchedForTest(std::span<std::byte> bytes, bool replace, bool validate) {
+    return shared().ConsumeWatchedForTest(bytes, replace, validate);
+}
+#endif
 
 bool RecordActive() {
     static const bool enabled = [] {

@@ -306,6 +306,7 @@ function(add_shader_recompiler target runtimeTarget)
             HashBytes
             ImageOverwriteCovers
             LayoutBarycentricEmulation
+            LoopGuardLimit
             MeshBarycentricLayoutOf
             NanSpeculation
             NanSpeculationFallbacks
