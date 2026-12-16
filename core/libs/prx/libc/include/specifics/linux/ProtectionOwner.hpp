@@ -14,6 +14,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <utility>
 #include <vector>
@@ -74,6 +75,9 @@ public:
         for (const auto& [address, bytes] : planes) {
             if (!bytes || bytes > UINTPTR_MAX - address || ((address | bytes) & (PageBytes - 1)) != 0) return false;
             const auto end = address + bytes;
+            for (const auto& [begin, limit] : registeringStacks) {
+                if (begin < end && address < limit) return false;
+            }
             for (const auto& pin : pins) {
                 if (pin.begin < end && address < pin.end) return false;
             }
@@ -127,9 +131,28 @@ public:
         return true;
     }
 
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> NoteStack(std::uintptr_t address, std::size_t bytes) {
+    using StackGate = bool (*)(std::uintptr_t, std::size_t);
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> NoteStack(std::uintptr_t address, std::size_t bytes, StackGate gate = nullptr) {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> lifted;
-        std::lock_guard lock(mutex);
+        if (bytes == 0) return lifted;
+        if (bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (PageBytes - 1))
+            throw std::invalid_argument("guest stack range overflows");
+        std::unique_lock lock(mutex);
+        const auto first = owned.lower_bound(pageDown(address));
+        if (gate != nullptr && first != owned.end() && first->first < address + bytes) {
+            const auto pending = registeringStacks.emplace(registeringStacks.end(), address, address + bytes);
+            lock.unlock();
+            try {
+                if (!gate(address, bytes)) throw std::runtime_error("guest stack registration could not settle GPU writes");
+            } catch (...) {
+                lock.lock();
+                registeringStacks.erase(pending);
+                throw;
+            }
+            lock.lock();
+            registeringStacks.erase(pending);
+        }
         noted.insert({address, address + bytes});
         cover(address, address + bytes, 1);
         for (auto it = owned.lower_bound(pageDown(address)); it != owned.end() && it->first < address + bytes;) {
@@ -360,6 +383,7 @@ private:
 
     std::mutex mutex;
     std::map<std::uintptr_t, Owned> owned;
+    std::list<std::pair<std::uintptr_t, std::uintptr_t>> registeringStacks;
     std::multiset<std::pair<std::uintptr_t, std::uintptr_t>> noted;
     std::map<std::uintptr_t, int> coverage;
     std::vector<Pinned> pins;
