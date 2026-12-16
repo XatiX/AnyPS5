@@ -12246,7 +12246,7 @@ private:
             plannedEmit(RecordPlans::Step::Push, static_cast<std::uint64_t>(pushStages), 0u, 0u);
             plannedEmit(RecordPlans::Step::Draw, 0u, 0u, 0u);
         }
-        recorder->LeaveRenderPassOpen(passDrawKey, 0, fenced, access);
+        recorder->LeaveRenderPassOpen(passDrawKey, Graphics::Recorder::NoTiming, fenced, access);
         const auto keepSerial = recorder->OpenBatchSerial();
         const auto pipelineHandle = reinterpret_cast<std::uintptr_t>(pipeline.get());
         const bool planKeeps = planned.tape && planned.replay && planned.plan != nullptr;
