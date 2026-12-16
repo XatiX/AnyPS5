@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
@@ -139,6 +140,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
     PthreadMutex m = nullptr;
     if (const int error = mutexOwnership(mutex, &m))
         return error;
+    const StoryWaitScope story(deadlineNanos ? "scePthreadCondTimedwait" : "scePthreadCondWait", condition.get());
     bool timedOut = false;
     const auto waitStart = std::chrono::steady_clock::now();
     struct Trace {

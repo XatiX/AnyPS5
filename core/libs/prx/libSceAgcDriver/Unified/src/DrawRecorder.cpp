@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
@@ -1377,6 +1378,17 @@ struct FlipTrace {
 FlipTrace& flipTrace() {
     static FlipTrace trace;
     return trace;
+}
+
+// Frame story: one written range of a draw or dispatch, with up to four images it samples.
+void storyWrite(StoryWriter kind, const Resolve::ResolvedDraw& work, std::uint64_t address, std::uint64_t bytes, bool counts) {
+    std::uint64_t sources[4];
+    std::uint32_t count = 0;
+    for (std::size_t index = work.imageBegin; index < work.uses.size() && count < 4; ++index) {
+        if (!work.uses[index].write && work.uses[index].size != 0) sources[count++] = work.uses[index].address;
+    }
+    const auto program = work.stages.empty() ? 0 : work.stages.back().program.codeAddress;
+    StoryWrite_nid_no_patch(kind, address, bytes, program, sources, count, counts);
 }
 
 void noteFlipTraceDraw(const void* record, std::uint64_t address, std::uint64_t program, std::uint32_t queue, std::uint64_t submission) {
@@ -11147,6 +11159,7 @@ private:
                         std::fprintf(stderr, "[recode-target] program %016llx color 0x%llx %ux%u mip %u tail %u slice %u extent %ux%u -> record 0x%llx+0x%llx %ux%u mips %u dimension %u\n", static_cast<unsigned long long>(Downgrades::ProgramHash(stages.back().program.codeAddress)), static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, color.mip, color.mipTail ? 1u : 0u, color.arraySlice, color.extent.width, color.extent.height, static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.mips, record->key.dimension);
                     }
                     if (record != nullptr && !stages.empty()) noteFlipTraceDraw(record.get(), record->key.address, Downgrades::ProgramHash(stages.back().program.codeAddress), draw.operation.queue, draw.operation.submission);
+                    if (StoryEnabled_nid_no_patch()) storyWrite(StoryWriter::Draw, draw, record != nullptr ? record->key.address : color.address, record != nullptr ? record->key.bytes : color.bytes, &color == state.colors.data());
                     if (record == nullptr) break;
                     recordViews.push_back(view);
                     targetRecords.push_back(std::move(record));
@@ -16634,6 +16647,16 @@ bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatc
     const auto started = TickClock::now();
     const auto costStarted = Downgrades::CostStart();
     const bool recorded = shared().RecordDispatch(context, dispatch, groups, reason);
+    if (recorded && StoryEnabled_nid_no_patch()) {
+        bool counts = true;
+        for (const auto& use : dispatch.uses) {
+            // Ranges wider than 256 MiB are whole-heap bindings: they would claim every display buffer.
+            if (!use.write || use.size == 0u || use.size > (256u << 20u)) continue;
+            storyWrite(StoryWriter::Dispatch, dispatch, use.address, use.size, counts);
+            counts = false;
+        }
+        if (counts) storyWrite(StoryWriter::Dispatch, dispatch, 0, 0, true);
+    }
     if (costStarted != 0 && !dispatch.stages.empty()) Downgrades::NoteCost(dispatch.stages.back().program.codeAddress, Downgrades::Cost::Record, costStarted);
     StageCosts::Note(StageCosts::Stage::Record, elapsed(started));
     return recorded;
@@ -16647,6 +16670,7 @@ void PrebuildDispatch(const Context& context, VulkanDevice& owner, const Resolve
 
 void RefuseUnrecorded(std::string_view work, std::uint64_t codeAddress, std::string_view reason) {
     if (!RecordActive()) return;
+    StorySkipped_nid_no_patch(work == "dispatch" ? "recode refused a dispatch" : "recode refused a draw", true);
     if (!reason.empty()) {
         Downgrades::RefuseExistingPath(codeAddress, work, reason);
         return;

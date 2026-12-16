@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
@@ -178,6 +179,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
    }
   }
  }
+ const StoryWaitScope story("sceKernelWaitSema", handle, sem->name.c_str());
  const std::uint64_t generation = sem->cancelGeneration;
  KernelSemaWaiter waiter{need};
  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {

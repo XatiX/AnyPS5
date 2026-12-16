@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
@@ -1092,6 +1093,7 @@ struct VulkanDevice::State {
         std::uint32_t dumpScale = 1;
         bool dumpRecorded = false;
         bool dumpScreenshot = false;
+        bool dumpStory = false;
         int dumpIndex = 0;
         std::vector<std::byte> dumpFallback;
         std::uint32_t imageIndex = 0;
@@ -1128,6 +1130,7 @@ struct VulkanDevice::State {
     std::uint32_t queueIndex = 0;
     int nextDumpIndex = 0;
     bool nextDumpScreenshot = false;
+    bool nextDumpStory = false;
     std::vector<std::byte> nextDumpFallback;
     FrameDumpWriter dumpWriter;
 
@@ -1434,6 +1437,20 @@ struct VulkanDevice::State {
         slot.dumpBuffer->Invalidate();
         const auto full = slot.dumpBuffer->Bytes();
         const auto index = slot.dumpIndex;
+        if (slot.dumpStory) {
+            float mean = 0.0f, max = 0.0f;
+            std::size_t samples = 0;
+            for (std::size_t at = 0; at + 4 <= full.size(); at += 4 * 16) {
+                // The channel order does not matter for "is it black": the plain average of the three colours.
+                const float luma = static_cast<float>(std::to_integer<unsigned>(full[at]) + std::to_integer<unsigned>(full[at + 1]) + std::to_integer<unsigned>(full[at + 2])) / (3.0f * 255.0f);
+                mean += luma;
+                max = std::max(max, luma);
+                ++samples;
+            }
+            if (samples != 0) StoryLuma_nid_no_patch(mean / static_cast<float>(samples), max);
+            slot.dumpFallback.clear();
+            return;
+        }
         if (slot.dumpScreenshot) {
             require(full.size() == static_cast<std::size_t>(slot.dumpWidth) * slot.dumpHeight * 4, "invalid screenshot pixels");
             dumpWriter.Enqueue(index, slot.dumpWidth, slot.dumpHeight, true, std::vector<std::byte>(full.begin(), full.end()));
@@ -4822,6 +4839,7 @@ bool VulkanDevice::Presentable() const {
 bool VulkanDevice::PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane) {
     state->presentingGuestFrame = false;
     APS5_LOG_OUT_DEBUG("PresentClear width=%u height=%u opaque=%u", width, height, static_cast<unsigned>(opaque));
+    StoryPresented_nid_no_patch(0, "black");
     return present(width, height, opaque, {}, nullptr, nullptr, VK_FILTER_LINEAR, false, false, nullptr, 0, false, plane);
 }
 
@@ -5090,7 +5108,9 @@ bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const Displ
         else if (cpuDump) QueueFrameDump(state->dumpWriter, *cpuDump, buffer.width, buffer.height, pixels);
         auto shot = screenshot && passthrough ? ReadDisplayBuffer(buffer) : std::vector<std::byte>{};
         state->nextDumpFallback = dumpFrame ? pixels : std::vector<std::byte>{};
-        if (!present(buffer.width, buffer.height, true, pixels, nullptr, nullptr, VK_FILTER_LINEAR, dumpFrame || (screenshot && !passthrough), false, nullptr, 0, passthrough, plane)) {
+        StoryPresented_nid_no_patch(buffer.address, "linear-cpu");
+        state->nextDumpStory = !passthrough && !dumpFrame && !screenshot && StoryWantsLuma_nid_no_patch();
+        if (!present(buffer.width, buffer.height, true, pixels, nullptr, nullptr, VK_FILTER_LINEAR, dumpFrame || (screenshot && !passthrough) || state->nextDumpStory, false, nullptr, 0, passthrough, plane)) {
             if (dumpFrame) --dumps.dumped;
             if (screenshot) Screenshot::Request();
             return false;
@@ -5178,7 +5198,9 @@ bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const Displ
         const auto channel = [&](std::size_t index) { return static_cast<float>(std::to_integer<unsigned>((*cleared)[index])) / 255.0f; };
         uniform = {{channel(2), channel(1), channel(0), channel(3)}};
     }
-    if (!present(buffer.width, buffer.height, true, decoded, cleared || !decoded.empty() ? nullptr : &buffer, resident, filter, dumpFrame || (screenshot && !cpuScreenshot), convert, cleared ? &uniform : nullptr, layer, passthrough, plane, recordImage, std::move(recordOwner))) {
+    StoryPresented_nid_no_patch(buffer.address, resident != nullptr || recordImage != VK_NULL_HANDLE ? "gpu-image" : cleared ? "dcc-clear" : "guest-memory");
+    state->nextDumpStory = !passthrough && !dumpFrame && !screenshot && StoryWantsLuma_nid_no_patch();
+    if (!present(buffer.width, buffer.height, true, decoded, cleared || !decoded.empty() ? nullptr : &buffer, resident, filter, dumpFrame || (screenshot && !cpuScreenshot) || state->nextDumpStory, convert, cleared ? &uniform : nullptr, layer, passthrough, plane, recordImage, std::move(recordOwner))) {
         // A dropped frame (swapchain out of date) keeps the dump numbering contiguous.
         if (dumpFrame) --dumps.dumped;
         if (screenshot) Screenshot::Request();
@@ -5536,6 +5558,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         slot.shared = shared;
         // Only a submitted readback is written after the fence (a failed submit tears the device down).
         slot.dumpRecorded = dumpFrame;
+        slot.dumpStory = dumpFrame && std::exchange(state->nextDumpStory, false);
         slot.dumpScreenshot = dumpFrame && state->nextDumpScreenshot;
         slot.dumpIndex = state->nextDumpIndex;
         slot.recorderSerial = batchesAtBlit;

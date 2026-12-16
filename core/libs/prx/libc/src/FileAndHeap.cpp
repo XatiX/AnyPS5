@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <bit>
@@ -734,8 +735,8 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     return stream.release();
 }
 
-FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+static FileStream* OpenFileStream(const char* filename, const char* mode) {
+    if (!mode) throw std::runtime_error(std::string("fopen_nid_postfix: ") + FOPEN_MSG_NULL_ARG);
     [[maybe_unused]] const int callerErrno = errno;
     const auto parsed = ParseFileMode(mode);
     if (!parsed) {
@@ -750,7 +751,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     }
     filename = guestName.c_str();
     if (IsRandomDevicePath(filename)) {
-        if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
+        if (parsed->writes) throw std::runtime_error(std::string("fopen_nid_postfix: writing to ") + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
         auto preallocatedGate = std::make_shared<std::recursive_mutex>();
@@ -788,6 +789,12 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     stream->Register_nid_no_patch(std::move(preallocatedGate));
     handle.release();
     return stream.release();
+}
+
+FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
+    FileStream* const stream = OpenFileStream(filename, mode);
+    if (StoryOn()) StoryFileOpen_nid_no_patch("fopen", stream != nullptr ? filename : "", stream == nullptr);
+    return stream;
 }
 
 int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode) {
@@ -1279,7 +1286,7 @@ FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filen
     return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, legacyMode, protection);
 }
 
-size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
+static size_t ReadFileStream(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
     const FileStreamOperation_nid_no_patch operation(stream);
@@ -1306,6 +1313,12 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     else errno = previousError;
     stream->KeepDirectoryReadError(result < count);
     return result;
+}
+
+size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
+    const size_t done = ReadFileStream(buffer, size, count, stream);
+    if (StoryOn()) StoryFileRead_nid_no_patch("fread", static_cast<std::uint64_t>(done) * size);
+    return done;
 }
 
 size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream) {

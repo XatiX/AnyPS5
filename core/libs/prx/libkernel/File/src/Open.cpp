@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -536,7 +537,15 @@ const ClosedDescriptorRegistration g_closedDescriptorRegistration;
 
 extern "C" {
 
-int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
+// The path is guest memory: copy it the guarded way before the story keeps it.
+static void NoteStoryPath(const char* fn, const char* path, int result) {
+    std::string copy;
+    if (CopyGuestPath_nid_no_patch(path, copy)) copy.clear();
+    StoryFileOpen_nid_no_patch(fn, copy.c_str(), result < 0);
+    if (result < 0) StoryError_nid_no_patch(fn, result);
+}
+
+static int KernelOpenPath(const char* path, int flags, std::uint16_t mode) {
     const int savedErrno = *__error_nid_postfix();
     if (File::InvalidOpenFlags(flags)) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_EINVAL);
     std::string copy;
@@ -575,6 +584,12 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
         APS5_LOG_ERR("open failed path=%s resolvedPath=%s result=0x%08X", path != nullptr ? path : "<null>", reinterpret_cast<const char*>(resolved.c_str()), static_cast<unsigned>(result));
     }
     return File::KernelFileResult(savedErrno, result);
+}
+
+int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
+    const int result = KernelOpenPath(path, flags, mode);
+    if (StoryOn()) NoteStoryPath("sceKernelOpen", path, result);
+    return result;
 }
 
 int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std::uint16_t mode) {
@@ -626,7 +641,8 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
 }
 
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
-    return File::RunKernelFileCall([&] { return KernelRead(d, buf, nbytes); });
+    const StoryWaitScope story("sceKernelRead");
+    return StoryReadResult("sceKernelRead", File::RunKernelFileCall([&] { return KernelRead(d, buf, nbytes); }));
 }
 
 static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
@@ -738,7 +754,7 @@ static int StatNative(const std::filesystem::path& native, bool directory, FileS
     return 0;
 }
 
-int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
+static int KernelStatPath(const char* path, FileStat* sb) {
     return File::RunKernelFileCall([&] {
         std::string copy;
         if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
@@ -748,6 +764,12 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);
     });
+}
+
+int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
+    const int result = KernelStatPath(path, sb);
+    if (result < 0 && StoryOn()) StoryError_nid_no_patch("sceKernelStat", result);
+    return result;
 }
 
 bool GuestPathIdentity_nid_no_patch(const char* path, File::FileIdentity* identity) {

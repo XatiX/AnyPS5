@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
@@ -328,7 +329,7 @@ std::optional<AprFile> _findFile(std::uint32_t id) {
     return g_files[id];
 }
 
-int _readFile(const Apr::ReadFileCommand& command) {
+int _readFileData(const Apr::ReadFileCommand& command) {
     static const bool trace = std::getenv("APS5_TRACE_APR") != nullptr;
     const auto found = _findFile(command.fileId);
     const auto failed = [&](int status, const char* why) {
@@ -385,6 +386,13 @@ int _readFile(const Apr::ReadFileCommand& command) {
         std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
     }
     return 0;
+}
+
+int _readFile(const Apr::ReadFileCommand& command) {
+    const StoryWaitScope story("sceKernelAprRead");
+    const int status = _readFileData(command);
+    if (StoryOn()) StoryReadResult("sceKernelAprRead", status == 0 ? static_cast<std::int64_t>(command.size) : status);
+    return status;
 }
 
 std::string _addressText(std::uint64_t address) {

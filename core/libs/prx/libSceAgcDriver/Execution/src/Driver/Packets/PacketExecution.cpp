@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
@@ -674,6 +675,8 @@ void Driver::execute(Submission& submission) {
                 const auto color = (static_cast<std::uint64_t>(readRegister(queue.context, 0x390)) << 40u) | (static_cast<std::uint64_t>(readRegister(queue.context, 0x318)) << 8u);
                 const auto started = profileDraws ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const auto countSkip = [&](Graphics::DrawSkip kind) {
+                    if (kind == Graphics::DrawSkip::Nothing) StorySkipped_nid_no_patch("draws nothing", false);
+                    else StorySkipped_nid_no_patch(kind == Graphics::DrawSkip::Prechecked ? "rejected by precheck" : "refused or not compiled", true);
                     if (profileDraws) Graphics::CountDrawSkip(kind, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count());
                 };
 

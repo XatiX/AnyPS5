@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -505,6 +506,7 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
 }
 
 static void CancellableSleep(std::uint64_t nanos) {
+    const StoryWaitScope story("sleep");
     ThreadCancel::Check();
     const int savedErrno = errno;
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
@@ -524,6 +526,7 @@ static void CancellableSleep(std::uint64_t nanos) {
 }
 
 static void SleepUntilComplete(std::uint64_t nanos) {
+    const StoryWaitScope story("sleep");
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     SleepWake::Sleep(nanos);

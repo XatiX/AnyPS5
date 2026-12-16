@@ -29,6 +29,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
@@ -1236,26 +1237,31 @@ void ThreadLifecycle::ReleaseRobustUmutexes() {
 extern "C" {
 
 int APS5_VABI sceKernelSyncOnAddressWait(std::uint32_t* address, std::uint32_t expected, KernelUseconds* timeout, const char* name) {
+    const StoryWaitScope story("sceKernelSyncOnAddressWait", address, name);
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }
 
 int APS5_VABI sceKernelSyncOnAddressWait8(std::uint8_t* address, std::uint8_t expected, KernelUseconds* timeout, const char* name) {
+    const StoryWaitScope story("sceKernelSyncOnAddressWait8", address, name);
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }
 
 int APS5_VABI sceKernelSyncOnAddressWait16(std::uint16_t* address, std::uint16_t expected, KernelUseconds* timeout, const char* name) {
+    const StoryWaitScope story("sceKernelSyncOnAddressWait16", address, name);
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }
 
 int APS5_VABI sceKernelSyncOnAddressWait32(std::uint32_t* address, std::uint32_t expected, KernelUseconds* timeout, const char* name) {
+    const StoryWaitScope story("sceKernelSyncOnAddressWait32", address, name);
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }
 
 int APS5_VABI sceKernelSyncOnAddressWait64(std::uint64_t* address, std::uint64_t expected, KernelUseconds* timeout, const char* name) {
+    const StoryWaitScope story("sceKernelSyncOnAddressWait64", address, name);
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }

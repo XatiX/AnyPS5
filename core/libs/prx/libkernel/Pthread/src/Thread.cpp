@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libc/include/GuestGs.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
@@ -1368,9 +1369,11 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     }
     if (!args->start.get())
         return 0;
+    StoryThread_nid_no_patch(self->name.c_str(), false);
     auto guest = std::move(args->guest);
     args.reset();
     RunThread(std::move(guest));
+    StoryThreadExit_nid_no_patch();
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     ReleaseThread(self);
@@ -1406,9 +1409,11 @@ static void* StartNativeThread(void* opaque) {
         return nullptr;
     auto* guest = args->guest.release();
     args.reset();
+    StoryThread_nid_no_patch(self->name.c_str(), false);
     struct ThreadGuard {
         PthreadPrivate* self;
         ~ThreadGuard() {
+            StoryThreadExit_nid_no_patch();
             CurrentGuestState().current = nullptr;
             ReleaseThread(self);
         }
@@ -1616,6 +1621,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         thread->_joining = false;
         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
     }
+    const StoryWaitScope story("scePthreadJoin", thread);
 #ifdef _WIN32
     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
@@ -1856,9 +1862,11 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     std::lock_guard lock(thread->nameLock);
     thread->name = std::move(copy);
 #ifdef _WIN32
+    StoryThreadNamed_nid_no_patch(GetThreadId(static_cast<HANDLE>(thread->nativeHandle)), thread->name.c_str());
     SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
     ApplyJobAffinity(*thread, thread->nativeHandle);
 #elif defined(__linux__)
+    StoryThreadNamed_nid_no_patch(static_cast<std::uint64_t>(thread->hostTid), thread->name.c_str());
     if (thread == CurrentGuestState().current) static_cast<void>(ThreadName::SetCurrent(thread->name.c_str()));
     else static_cast<void>(ThreadName::SetTask(thread->hostTid, thread->name.c_str()));
 #endif

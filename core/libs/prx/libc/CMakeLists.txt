@@ -69,6 +69,40 @@ if(BUILD_TESTING)
         set_tests_properties(guest_memmove_snapshot PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(story_wait_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/StoryWait.cpp)
+    target_include_directories(story_wait_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(story_wait_tests PRIVATE libc)
+    configure_windows_unwind(story_wait_tests)
+    add_test(NAME story_wait COMMAND story_wait_tests)
+    set_tests_properties(story_wait PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_STORY=1")
+    add_test(NAME story_wait_off COMMAND story_wait_tests off)
+    set_tests_properties(story_wait_off PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_STORY=0")
+    if(WIN32)
+        set_tests_properties(story_wait story_wait_off PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test_executable(story_state_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/StoryState.cpp)
+    target_include_directories(story_state_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(story_state_tests PRIVATE libc)
+    configure_windows_unwind(story_state_tests)
+    add_test(NAME story_state COMMAND story_state_tests)
+    set_tests_properties(story_state PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(story_state PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test_executable(story_frame_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/StoryFrame.cpp)
+    target_include_directories(story_frame_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(story_frame_tests PRIVATE libc)
+    configure_windows_unwind(story_frame_tests)
+    add_test(NAME story_frame COMMAND story_frame_tests)
+    set_tests_properties(story_frame PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_STORY=1")
+    add_test(NAME story_frame_off COMMAND story_frame_tests off)
+    set_tests_properties(story_frame_off PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_STORY=0")
+    if(WIN32)
+        set_tests_properties(story_frame story_frame_off PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test_executable(guest_binary_word_tests ${LIBS_INCLUDE_DIR}/tests/GuestBinaryWord.cpp)
     target_include_directories(guest_binary_word_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_binary_word_tests PRIVATE libc)
@@ -198,6 +232,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LogFilePlatform.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LogFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/RunReport.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Story/StoryFrame.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Story/StoryWait.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Story/StoryState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/specifics/gcc/StackGuard.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/specifics/windows/CrashReport.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/specifics/windows/FaultStorm.cpp

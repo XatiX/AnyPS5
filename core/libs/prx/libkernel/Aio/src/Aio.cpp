@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <array>
 #include <cerrno>
@@ -213,6 +214,7 @@ bool RunRequest(KernelAioRwRequest& req, bool write) {
     const std::int64_t done = write
         ? NativePwrite(req.fd, req.buf, req.nbyte, req.offset)
         : NativePread(req.fd, req.buf, req.nbyte, req.offset);
+    if (!write && StoryOn()) StoryReadResult("sceKernelAioRead", done < 0 ? SceKernelError(errno) : done);
     if (done < 0) {
         const int error = errno;
         req.result->return_value = static_cast<std::int64_t>(SCE_KERNEL_ERROR_EIO);

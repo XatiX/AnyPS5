@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <cerrno>
 #include <cstdint>
@@ -396,6 +397,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     bool remainingStored = true;
     const bool traceWaits = KernelTraceWaitEnabled();
     const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const StoryWaitScope story("sceKernelWaitEventFlag", flag, flag->_name.c_str());
     if (timeout) {
         const std::uint64_t deadline = TimedWait::DeadlineNanos(limit);
         timedOut = !waiter.wake.WaitUntil(lock, deadline, released);

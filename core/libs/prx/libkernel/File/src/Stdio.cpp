@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
@@ -1629,7 +1630,7 @@ int APS5_VABI _open_nid_postfix(const char* path, int flags, ...) {
     return open_nid_postfix(path, flags, mode);
 }
 
-int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t offset) {
+static int64_t PosixPread(int d, void* buf, size_t nbytes, int64_t offset) {
     if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
     if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
     if (const int error = PositionedArgumentError(d, false, buf == nullptr && nbytes != 0, offset)) return PosixFailure(error);
@@ -1641,6 +1642,13 @@ int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t off
     char empty = 0;
     const auto result = NativePread(d, buf == nullptr ? &empty : buf, nbytes, offset);
     return result < 0 ? PosixFailure(SceErrorFromErrno(errno) & 0xffff) : result;
+}
+
+int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t offset) {
+    const StoryWaitScope story("pread");
+    const int64_t result = PosixPread(d, buf, nbytes, offset);
+    if (StoryOn()) StoryReadResult("pread", result < 0 ? SceKernelError(*__error_nid_postfix()) : result);
+    return result;
 }
 
 int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int d, const void* buf, size_t nbytes, int64_t offset) {
@@ -2357,7 +2365,8 @@ static int64_t KernelPwritev(int d, const KernelIovec* guestIov, int iovcnt, int
 #endif
 
 int64_t APS5_VABI sceKernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
-    return File::RunKernelFileCall([&] { return KernelPread(d, buf, nbytes, offset); });
+    const StoryWaitScope story("sceKernelPread");
+    return StoryReadResult("sceKernelPread", File::RunKernelFileCall([&] { return KernelPread(d, buf, nbytes, offset); }));
 }
 
 int64_t APS5_VABI sceKernelPwrite(int d, const void* buf, size_t nbytes, int64_t offset) {
@@ -2365,7 +2374,8 @@ int64_t APS5_VABI sceKernelPwrite(int d, const void* buf, size_t nbytes, int64_t
 }
 
 int64_t APS5_VABI sceKernelReadv(int d, const KernelIovec* iov, int iovcnt) {
-    return File::RunKernelFileCall([&] { return KernelReadv(d, iov, iovcnt); });
+    const StoryWaitScope story("sceKernelReadv");
+    return StoryReadResult("sceKernelReadv", File::RunKernelFileCall([&] { return KernelReadv(d, iov, iovcnt); }));
 }
 
 int64_t APS5_VABI sceKernelWritev(int d, const KernelIovec* iov, int iovcnt) {
@@ -2373,7 +2383,8 @@ int64_t APS5_VABI sceKernelWritev(int d, const KernelIovec* iov, int iovcnt) {
 }
 
 int64_t APS5_VABI sceKernelPreadv(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {
-    return File::RunKernelFileCall([&] { return KernelPreadv(d, iov, iovcnt, offset); });
+    const StoryWaitScope story("sceKernelPreadv");
+    return StoryReadResult("sceKernelPreadv", File::RunKernelFileCall([&] { return KernelPreadv(d, iov, iovcnt, offset); }));
 }
 
 int64_t APS5_VABI sceKernelPwritev(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {

@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
 #include "../include/Pthread.hpp"
@@ -111,6 +112,7 @@ int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
     std::unique_lock state(lock->_state);
+    const StoryWaitScope story("scePthreadRwlock", lock);
     lock->_changed.Wait(state, [&] { return ReaderMayEnter(lock); });
     return EnterRead(lock);
 }
@@ -132,6 +134,7 @@ int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds 
         return SCE_KERNEL_ERROR_ETIMEDOUT;
     }
     std::unique_lock state(lock->_state);
+    const StoryWaitScope story("scePthreadRwlock", lock);
     if (!lock->_changed.WaitUntil(state, deadline, [&] { return ReaderMayEnter(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
     return EnterRead(lock);
 }
@@ -142,6 +145,7 @@ int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
     std::unique_lock state(lock->_state);
     ++lock->_waitingWriters;
+    const StoryWaitScope story("scePthreadRwlock", lock);
     lock->_changed.Wait(state, [&] { return WriterMayEnter(lock); });
     --lock->_waitingWriters;
     return EnterWrite(lock);
@@ -165,6 +169,7 @@ int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds 
     }
     std::unique_lock state(lock->_state);
     ++lock->_waitingWriters;
+    const StoryWaitScope story("scePthreadRwlock", lock);
     const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return WriterMayEnter(lock); });
     --lock->_waitingWriters;
     if (acquired) return EnterWrite(lock);

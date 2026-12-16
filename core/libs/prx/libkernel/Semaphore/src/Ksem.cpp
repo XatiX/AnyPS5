@@ -1,4 +1,5 @@
 #include "SceTypes.hpp"
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/CreationMask.hpp"
 #include "prx/libc/include/General.hpp"
@@ -156,6 +157,7 @@ int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
     ksem->accessed = Timestamp();
     if (ksem->count == 0) {
         if (once) return Fail(GuestEagain);
+        const StoryWaitScope story("sem_wait", ksem.get());
         ++ksem->waiters;
         bool ready = true;
         if (abstime == nullptr) {

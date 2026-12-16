@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "Equeue.hpp"
@@ -766,6 +767,7 @@ int APS5_VABI sceKernelDeleteEqueue(KernelEqueue eq) {
 }
 
 int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int* out, const KernelUseconds* timo) {
+    const StoryWaitScope story("sceKernelWaitEqueue", reinterpret_cast<const void*>(static_cast<std::uintptr_t>(eq)));
     const auto fail = [out](int error) {
         if (out != nullptr) {
             const int zero = 0;

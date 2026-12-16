@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/StoryState.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <algorithm>
 #include <atomic>
@@ -192,7 +193,9 @@ OverlaySettings ParseOverlaySettings(const char* enabled, const char* position) 
 
 std::uint32_t OverlayPageAfter(std::uint32_t start, std::uint64_t presses) {
     Graphics::Require(start < OverlayPageCount, "the performance overlay has no such page");
-    return static_cast<std::uint32_t>((start + presses % OverlayPageCount) % OverlayPageCount);
+    // With APS5_STORY=1, F10 reaches one more page: the story lines.
+    const std::uint32_t pages = OverlayPageCount + (StoryEnabled_nid_no_patch() ? 1u : 0u);
+    return static_cast<std::uint32_t>((start + presses % pages) % pages);
 }
 
 void PerformanceCounters::AddGpuNanoseconds(std::uint64_t nanoseconds) {
@@ -942,6 +945,32 @@ std::string OverlayBuildText() {
     return std::string(APS5_TRACE_COMMIT) + (APS5_TRACE_DIRTY == 1 ? "+dirty " : " ") + APS5_BUILD_INFO;
 }
 
+namespace {
+
+std::vector<std::string> storyLines() {
+    constexpr std::size_t Columns = 64;
+    char text[4096];
+    StoryStateLatest_nid_no_patch(text, sizeof(text));
+    std::vector<std::string> lines;
+    for (std::string_view rest = text; !rest.empty();) {
+        const auto end = rest.find('\n');
+        std::string_view line = rest.substr(0, end);
+        rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
+        if (line.starts_with("[story] ")) line.remove_prefix(8);
+        while (!line.empty()) {
+            auto cut = line.size() <= Columns ? line.size() : line.rfind(' ', Columns);
+            if (cut == std::string_view::npos || cut == 0) cut = Columns;
+            lines.emplace_back(line.substr(0, cut));
+            line.remove_prefix(cut);
+            if (line.starts_with(' ')) line.remove_prefix(1);
+        }
+    }
+    if (lines.empty()) lines.emplace_back("story: waiting for the first window");
+    return lines;
+}
+
+}
+
 OverlayFrameFigures PerformanceOverlay::Figures() const {
     OverlayFrameFigures figures;
     figures.fps = statistics.Fps();
@@ -958,6 +987,7 @@ OverlayFrameFigures PerformanceOverlay::Figures() const {
     figures.build = OverlayBuildText();
     figures.flags = runFlags;
     if (page == 2) figures.details = ComposeOverlayDetails(detailSample).lines;
+    if (page == OverlayPageCount) figures.details = storyLines();
     if (startedAt) figures.runSeconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(*presentedAt - *startedAt).count());
     figures.frame = frames;
     return figures;

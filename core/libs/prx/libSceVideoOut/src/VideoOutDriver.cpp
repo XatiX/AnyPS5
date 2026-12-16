@@ -19,6 +19,7 @@
 #include "SDL.h"
 #include "SDL_vulkan.h"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceVideoOut/include/MainThread.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
@@ -805,6 +806,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
             scanout = {display.width, display.height};
+            if (StoryEnabled_nid_no_patch()) StoryDisplayRegister_nid_no_patch(display.address, AgcDriverDisplayBufferSize_nid_postfix(display), display.width, display.height, static_cast<std::uint32_t>(display.pixelFormat));
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
         } else {
             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);

@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -105,7 +106,11 @@ int acquireMutex(PthreadMutex mutex, TAcquire acquire, int unavailable, bool try
     if (owned && mutex->_count == std::numeric_limits<int>::max())
         throw std::overflow_error("Recursive mutex lock count overflow");
     const auto take = [&](auto& native) {
-        return (!tryOnly && !owned && spinAcquire(mutex, native)) || acquire(native);
+        if (tryOnly) return static_cast<bool>(acquire(native));
+        if (!owned && spinAcquire(mutex, native)) return true;
+        if (StoryOn() && native.try_lock()) return true;
+        const StoryWaitScope story("scePthreadMutexLock", mutex);
+        return static_cast<bool>(acquire(native));
     };
     if (mutex->_type == MutexType::Recursive) {
         if (!take(mutex->_rmtx))
