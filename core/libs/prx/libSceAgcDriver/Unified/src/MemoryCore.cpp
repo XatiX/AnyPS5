@@ -1204,6 +1204,9 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
 
 bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0) return true;
+#ifdef __linux__
+    if (CoreMutex::HeldByThisThread()) return false;
+#endif
     if (address + size < address) return false;
     const auto firstPage = address & ~(PageBytes - 1);
     const auto lastPage = (address + size - 1u) & ~(PageBytes - 1);

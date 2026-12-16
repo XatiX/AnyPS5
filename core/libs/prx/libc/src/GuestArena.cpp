@@ -1593,7 +1593,8 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
         if (pin == ProtectionOwner::PinResult::ReadOnly) return GuestArenaWriteRefused_nid_no_patch(address, bytes, "guest-read-only");
         try {
             const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
-            if (quick == nullptr || !quick(address, bytes)) {
+            const bool fast = quick != nullptr && quick(address, bytes);
+            if (!fast) {
                 if (gate != nullptr) {
                     if (!gate(address, bytes)) {
                         owner.Unpin(address, bytes);
@@ -1604,8 +1605,18 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
                 }
             }
             if (pin == ProtectionOwner::PinResult::Capped) {
+                bool canGate = fast && gate != nullptr;
                 for (auto at = address; at < address + bytes;) {
                     const auto access = HostMapping::FindProtection(at, "host write");
+                    if (canGate && access && access->end > at && !access->writable) {
+                        canGate = false;
+                        if (!gate(address, bytes)) {
+                            owner.Unpin(address, bytes);
+                            return GuestArenaWriteRefused_nid_no_patch(address, bytes, "gpu-gate");
+                        }
+                        at = address;
+                        continue;
+                    }
                     if (!access || !access->writable || access->end <= at) {
                         owner.Unpin(address, bytes);
                         return GuestArenaWriteRefused_nid_no_patch(address, bytes, !access ? "unmapped" : "still-protected");
