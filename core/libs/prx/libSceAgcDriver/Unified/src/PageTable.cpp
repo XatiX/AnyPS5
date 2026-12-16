@@ -1320,7 +1320,7 @@ PageTable::DirtyScan::DirtyScan(const Region& source, Mode mode, bool includeWat
       opening(checkFaults || region.openingPages.load(std::memory_order_acquire) != 0u),
       faulted(opening || region.faultedPages.load(std::memory_order_acquire) != 0u),
       listed(mode != Mode::Faults && (faulted || region.dirtyPages.load(std::memory_order_acquire) != 0u)),
-      watched(includeWatched && region.watchedPages.load(std::memory_order_acquire) != 0u),
+      watched(includeWatched && (faulted || listed || region.watchedPages.load(std::memory_order_acquire) != 0u)),
       maskBusy(mode == Mode::Fresh) {}
 
 bool PageTable::DirtyScan::any(std::size_t slot, std::size_t stop) const {
