@@ -1178,9 +1178,17 @@ struct PreparedMemoEntry {
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
 };
 
-std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, bool probed) {
+std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, bool probed,
+        std::optional<ShaderRecompiler::PreparedShaderInvocation>& invocation, std::shared_ptr<const DriverDetail::PreparedShaderState::UserDataLink>& linking) {
+    const auto prepare = [&] {
+        if (request.shader.stage == Stage::Compute && DriverDetail::MayContainSwappc(request.shader.code)) {
+            invocation = DriverDetail::InvocationFor(snapshot, codeOffset, request, false, &linking);
+            return invocation->Source();
+        }
+        return ShaderRecompiler::PrepareShader(request);
+    };
     static const bool enabled = std::getenv("APS5_RECODE_NO_PREPARE_MEMO") == nullptr;
-    if (!enabled || probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) return ShaderRecompiler::PrepareShader(request);
+    if (!enabled || probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) return prepare();
     constexpr std::size_t Slots = 1024;
     thread_local std::vector<PreparedMemoEntry> entries(Slots);
     thread_local std::vector<std::uint64_t> key;
@@ -1191,8 +1199,8 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
     auto& entry = entries[(hash ^ (hash >> 29u)) % Slots];
     const auto& layout = request.layout;
     if (entry.handle != nullptr && entry.code.SharesWith(snapshot.code) && entry.codeOffset == codeOffset && entry.codeAddress == request.shader.codeAddress && entry.layout.descriptorSet == layout.descriptorSet && entry.layout.firstBinding == layout.firstBinding && entry.layout.pushConstantOffsetBytes == layout.pushConstantOffsetBytes && entry.layout.pushConstantSizeBytes == layout.pushConstantSizeBytes && entry.handle->staticKey == key) return entry.handle;
-    auto handle = ShaderRecompiler::PrepareShader(request);
-    if (handle != nullptr && handle->artifact != nullptr && handle->staticKey == key) entry = {snapshot.code, codeOffset, request.shader.codeAddress, layout, handle};
+    auto handle = prepare();
+    if (!invocation && handle != nullptr && handle->artifact != nullptr && handle->staticKey == key) entry = {snapshot.code, codeOffset, request.shader.codeAddress, layout, handle};
     return handle;
 }
 
@@ -1209,7 +1217,9 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         }
     } outcomeTimer;
     GpuImages::Apply(request, snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
-    const auto source = prepareShader(request, snapshot, codeOffset, probe.Active());
+    std::optional<ShaderRecompiler::PreparedShaderInvocation> prepared;
+    std::shared_ptr<const DriverDetail::PreparedShaderState::UserDataLink> linking;
+    const auto source = prepareShader(request, snapshot, codeOffset, probe.Active(), prepared, linking);
     lap(PhaseVariant);
     if (source == nullptr || source->artifact == nullptr) {
         reason = "compiled variant not reachable";
@@ -1231,7 +1241,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     const bool templateRefused = untemplated != nullptr && *untemplated != '\0' && Downgrades::ListedHash(untemplated, Downgrades::ProgramHash(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t)));
     const std::uint32_t usedUserData = std::min<std::uint32_t>(static_cast<std::uint32_t>(request.context.userData.size()), source->artifact->info.userDataCount);
     const std::uint64_t allUsedMask = usedUserData >= 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << usedUserData) - 1u);
-    const bool canMemo = captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 64u;
+    const bool canMemo = !prepared && captureMemoEnabled() && !probe.Active() && !dumpsRequests && (dumpRequestsFolder == nullptr || *dumpRequestsFolder == '\0') && !templateRefused && inputs.templates != nullptr && !inputs.verifyTemplates && usedUserData <= 64u;
     CaptureMemoKey memoKey;
     std::size_t memoSlot = 0;
     std::uint64_t ordinalSlot = 0;
@@ -1479,10 +1489,17 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         maybeReportCaptureMemo(table);
         }
     }
-    auto invocation = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
+    const bool preparedEarly = prepared.has_value();
+    if (!prepared) prepared = DriverDetail::InvocationFor(snapshot, codeOffset, request, false);
+    auto& invocation = *prepared;
     lap(PhasePrepare);
     const auto capturedSerial = Events::Shared().Serial();
-    const auto capture = DriverDetail::CaptureInvocation(shaderMemory, snapshot, codeOffset, request, invocation);
+    const auto capture = DriverDetail::CaptureInvocation(shaderMemory, snapshot, codeOffset, request, invocation, preparedEarly ? &linking : nullptr);
+    if (linking != nullptr) {
+        for (const auto& dependency : linking->dependencies) {
+            for (const auto& [address, count] : dependency->runs) out.decodeReads.emplace_back(address, count * sizeof(std::uint32_t));
+        }
+    }
     lap(PhaseCapture);
     out.memory = shaderMemory.Regions();
     request.context.memory = out.memory;
@@ -1563,7 +1580,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     }
     stage.capture = capture;
     stage.result = std::move(result);
-    stage.variant = source->artifact;
+    stage.variant = preparedEarly ? invocation.Source()->artifact : source->artifact;
     stage.shape = std::move(shape);
     stage.words = std::move(words);
     stage.targetMerges.clear();
