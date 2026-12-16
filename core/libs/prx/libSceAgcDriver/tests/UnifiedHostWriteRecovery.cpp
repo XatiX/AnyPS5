@@ -130,6 +130,18 @@ void refusedInFrame(MemoryCore& core) {
         Expect(dirty == std::vector<DirtyRange>{{page, PageBytes}} && rearmed, "ranged consume must rearm same-frame refusals");
         if (!rearmed) break;
     }
+    if (tracked(page)) {
+        for (unsigned i = 1; i <= PageTable::BusyAfterWrites; ++i) {
+            const bool opened = core.TryPrepareHostWrite(page, 1);
+            const auto access = HostMapping::Find(page, "same-frame write");
+            const bool ready = opened && access && access->writable;
+            Expect(ready, "same-frame write must recover");
+            if (!ready) break;
+            *static_cast<volatile std::uint8_t*>(memory) = static_cast<std::uint8_t>(i);
+            Expect(core.ConsumeDirtyIn(span) == std::vector<DirtyRange>{{page, PageBytes}}, "same-frame write must be reported");
+            Expect(core.Pages().HasBusyIn(page, PageBytes) == (i == PageTable::BusyAfterWrites), "only successful writes count toward busy promotion");
+        }
+    }
     core.Unregister(page, PageBytes);
     ::munmap(memory, PageBytes);
 }
