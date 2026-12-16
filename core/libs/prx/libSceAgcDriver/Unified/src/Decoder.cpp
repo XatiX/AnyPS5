@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DepthCopyDraw.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -10,6 +12,8 @@
 #include <cstring>
 #include <exception>
 #include <span>
+#include <stdexcept>
+#include <utility>
 
 namespace AgcDriver::Unified {
 
@@ -273,9 +277,48 @@ private:
         sink.Emit(operation);
     }
 
+    struct ScopedDrawRegisters {
+        DecodeState& state;
+        QueueState& other;
+
+        void exchange() {
+            std::swap(state.state.context, other.context);
+            std::swap(state.state.shader, other.shader);
+            state.contextDirty = state.shaderDirty = true;
+            state.targetContext = ~std::uint64_t{0};
+        }
+
+        ScopedDrawRegisters(DecodeState& state, QueueState& other) : state(state), other(other) { exchange(); }
+        ~ScopedDrawRegisters() { exchange(); }
+    };
+
+    static std::optional<Graphics::DepthCopyPass> depthCopyOf(const QueueState& queue) {
+        const auto aa = queue.context.find(0x2f8u);
+        if (aa != queue.context.end() && (aa->second & 7u) != 0) return std::nullopt;
+        try {
+            if (Graphics::DecodeColorMetadataPass(queue)) return std::nullopt;
+            return Graphics::DecodeDepthCopyPass(queue);
+        } catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
+    }
+
     void draw(OpKind kind, std::span<const std::uint32_t> packet) {
         ++state.counts.draws;
         if (current.conditional) ++state.counts.conditionalDraws;
+        const auto control = state.state.context.find(0x000u);
+        if (state.resolve && kind == OpKind::Draw && control != state.state.context.end() && (control->second & 4u) != 0 && Loop::OwnsLoop()) {
+            const auto copy = depthCopyOf(state.state);
+            if (copy && !copy->stencil && copy->source.samples == 1u && copy->source.address != 0 && copy->color.coverageSamples == 1u) {
+                auto replacement = DriverDetail::DepthCopyDraw(state.state, *copy);
+                ScopedDrawRegisters scope(state, replacement);
+                return emitDraw(kind, packet);
+            }
+        }
+        emitDraw(kind, packet);
+    }
+
+    void emitDraw(OpKind kind, std::span<const std::uint32_t> packet) {
         const auto ids = snapshot();
         const std::uint64_t address = kind == OpKind::DrawIndirect && packet.size() >= 2 ? state.state.drawIndirectBase + packet[1] : 0;
         if (state.resolve && resolveDraw(kind, packet, ids)) return;
