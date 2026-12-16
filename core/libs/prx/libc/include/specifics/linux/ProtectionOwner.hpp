@@ -35,7 +35,11 @@ public:
             auto run = std::max<std::uintptr_t>(start, mapping.start);
             int runProtection = current;
             const auto flush = [&](std::uintptr_t to) {
-                if (to > run && runProtection != current && ::mprotect(reinterpret_cast<void*>(run), to - run, runProtection) != 0) done = false;
+                if (to > run && runProtection != current && ::mprotect(reinterpret_cast<void*>(run), to - run, runProtection) != 0) {
+                    done = false;
+                } else if (cap == CapNone && to > run) {
+                    owned.erase(owned.lower_bound(run), owned.lower_bound(to));
+                }
                 run = to;
             };
             for (auto page = run; page < stop; page += PageBytes) {
@@ -48,7 +52,7 @@ public:
                 const auto applying = refused ? CapNone : cap;
                 if (refused || (cap == CapNone && (guest & PROT_WRITE) == 0)) kept = true;
                 if (applying != CapNone) owned.insert_or_assign(page, Owned{guest, applying});
-                else if (found != owned.end()) owned.erase(found);
+                else if (cap != CapNone && found != owned.end()) owned.erase(found);
                 const int target = capped(guest, applying);
                 if (target != runProtection) {
                     flush(page);
@@ -147,8 +151,6 @@ public:
         return restoreError;
     }
 
-    // Remapping the same physical bytes must preserve active tracking even
-    // while MAP_FIXED replaces the host mapping. Map each run with its cap.
     int RemapDirect(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset) {
         std::lock_guard lock(mutex);
         const auto end = address + bytes;
@@ -179,11 +181,12 @@ public:
         owned.erase(owned.lower_bound(pageDown(address)), owned.lower_bound(address + bytes));
     }
 
-    void Pin(std::uintptr_t address, std::size_t bytes) {
+    bool Pin(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         pins.push_back({address, address + bytes, false});
         active.store(pins.size(), std::memory_order_release);
-        // The preparation hook opens the page after it records the write.
+        const auto first = owned.lower_bound(pageDown(address));
+        return first != owned.end() && first->first < address + bytes;
     }
 
     bool Unpin(std::uintptr_t address, std::size_t bytes) {

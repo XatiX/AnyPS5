@@ -1123,7 +1123,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
                 std::uint64_t page;
                 ~FinishOpening() { pages.EndWriteFault(page); }
             } finish{pages, page};
-            protector.Open(page, PageBytes);
+            if (!protector.Open(page, PageBytes)) return false;
             hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
             break;
         }

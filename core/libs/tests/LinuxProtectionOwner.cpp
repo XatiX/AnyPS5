@@ -172,7 +172,6 @@ int main() {
     ::mprotect(reinterpret_cast<void*>(base), PageBytes, PROT_READ | PROT_WRITE);
 
     Require(::munmap(mapped, 3 * PageBytes) == 0, "munmap failed");
-    // The mapping disappears while a guest change is in flight.
     void* const lost = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(lost != MAP_FAILED, "mmap failed");
     const auto at = reinterpret_cast<std::uintptr_t>(lost);

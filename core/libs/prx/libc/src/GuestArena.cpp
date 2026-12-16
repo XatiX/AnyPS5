@@ -1580,10 +1580,20 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
         const auto address = reinterpret_cast<std::uintptr_t>(pointer);
         if (pointer == nullptr || bytes > UINTPTR_MAX - address) return false;
         auto& owner = protectionOwner();
-        owner.Pin(address, bytes);
+        const bool capped = owner.Pin(address, bytes);
         try {
             const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
             if (quick == nullptr || !quick(address, bytes)) gpu(address, bytes);
+            if (capped) {
+                for (auto at = address; at < address + bytes;) {
+                    const auto access = HostMapping::FindProtection(at, "host write");
+                    if (!access || !access->writable || access->end <= at) {
+                        owner.Unpin(address, bytes);
+                        return false;
+                    }
+                    at = access->end;
+                }
+            }
             if (const auto hook = hostWriteHook.load(std::memory_order_acquire)) hook(address, bytes);
             GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
         } catch (...) {
