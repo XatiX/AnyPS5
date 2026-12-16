@@ -537,6 +537,28 @@ bool Protector::protect(std::uint64_t address, std::uint64_t size, Protection pr
     return done;
 }
 
+void Protector::KeepStacksDirty(PageTable& pages, StackQuery query, std::function<void()> reopened) {
+    std::lock_guard lock(mutex);
+    stackPages = &pages;
+    stackQuery = query;
+    stackReopened = std::move(reopened);
+}
+
+void Protector::reopenStacks(const ProtectionChange& change) {
+    std::vector<ProtectionChange> opened;
+    bool dirtied = false;
+    const auto limit = change.address + change.size;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    for (std::uintptr_t at = change.address; at < limit && stackQuery(at, limit - at, &begin, &end); at = end) {
+        for (auto page = std::max<std::uint64_t>(begin, change.address) & ~(PageBytes - 1); page < std::min<std::uint64_t>(end, limit); page += PageBytes) {
+            dirtied = stackPages->HandleWrite(page, opened) || dirtied;
+        }
+    }
+    for (const auto& run : opened) static_cast<void>(protect(run.address, run.size, run.protection, nullptr));
+    if (dirtied) stackReopened();
+}
+
 std::size_t Protector::applyLocked(std::span<const ProtectionChange> changes, bool* held) {
     std::size_t calls = 0;
     for (const auto& change : changes) {
@@ -545,18 +567,22 @@ std::size_t Protector::applyLocked(std::span<const ProtectionChange> changes, bo
             calls += protect(change.address, change.size, change.protection, held) ? 1 : 0;
             continue;
         }
+        bool kept = false;
         auto cursor = change.address;
         const auto end = change.address + change.size;
         auto it = excluded.upper_bound(cursor);
         if (it != excluded.begin()) --it;
         for (; cursor < end && it != excluded.end() && it->first < end; ++it) {
             if (it->second <= cursor) continue;
-            if (it->first > cursor) calls += protect(cursor, it->first - cursor, change.protection, held) ? 1 : 0;
+            if (it->first > cursor) calls += protect(cursor, it->first - cursor, change.protection, &kept) ? 1 : 0;
             const auto skippedEnd = std::min(end, it->second);
             counts.neverArmed += skippedEnd - std::max(cursor, it->first);
             cursor = skippedEnd;
         }
-        if (cursor < end) calls += protect(cursor, end - cursor, change.protection, held) ? 1 : 0;
+        if (cursor < end) calls += protect(cursor, end - cursor, change.protection, &kept) ? 1 : 0;
+        if (!kept) continue;
+        if (held != nullptr) *held = true;
+        if (stackQuery != nullptr) reopenStacks(change);
     }
     return calls;
 }

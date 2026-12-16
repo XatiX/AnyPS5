@@ -1321,6 +1321,9 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #endif
 #endif
         }
+#ifdef __linux__
+        GuestArena::GuestArenaForgetProtection_nid_no_patch(address, len);
+#endif
     });
     if (gpu) mutation.NoteGpuMapping(addr, len);
     return true;

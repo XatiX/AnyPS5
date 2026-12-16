@@ -8,21 +8,7 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 
 ## 1. High-Priority Runtime & Performance Gaps (Windows-only today)
 
-### 1.1 Fast Host-Write Hook (`APS5_RECODE_FAST_HOST_WRITES`) & Protection-Owner Tracking
-
-- **Files:**
-  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`Install` / `Uninstall`, `#ifdef _WIN32` at lines 217–227, 251)
-  - `core/libs/prx/libc/src/GuestArena.cpp` (`GuestArenaTrackProtect_nid_no_patch`, `GuestArenaSetGpuHostWriteFastHook_nid_no_patch`, `GuestArenaPinWritable_nid_postfix`)
-  - `core/libs/prx/libc/include/WindowsMappings.hpp`
-- **What Windows does:**
-  - `MemoryCore::Install()` registers `tryPrepareGuestHostWrite` via `GuestArenaSetGpuHostWriteFastHook_nid_no_patch`, which avoids the slow `MemoryCore` mutex path on host writes to guest-mapped memory (`APS5_RECODE_FAST_HOST_WRITES`).
-  - When `APS5_RECODE_NO_PROTECT_OWNER` is unset, `protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch)` tracks page protection caps and pinned pages in `WindowsMappings` (using a coalesced interval map `coreCaps` rather than per-4 KiB-page entries, and skipping no-op `VirtualProtect` syscalls in `trackProtectLocked` when `cap == CapNone` over uncapped guest views) so guest `mprotect`/`VirtualProtect` calls and HLE host writes coordinate without racing the GPU fault handler.
-- **What Linux does today:**
-  - `MemoryCore::Install()` skips `GuestArenaSetGpuHostWriteFastHook_nid_no_patch` and `protector.Track(...)`, falling back to `prepareGuestHostWrite` (`GuestArenaSetGpuHostWriteHook_nid_no_patch`) without protection-owner tracking.
-- **Linux equivalent needed:**
-  - Implement a Linux mapping/protection tracker (matching `WindowsMappings::TrackProtect` / `Pin` semantics for `SIGSEGV` + `mprotect` coordination), wire `GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite)`, and wire `protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch)` in `MemoryCore::Install()`/`Uninstall()`.
-
-### 1.2 `MEM_WRITE_WATCH` Core Dirty Tracking (`APS5_RECODE_WRITE_WATCH`)
+### 1.1 `MEM_WRITE_WATCH` Core Dirty Tracking (`APS5_RECODE_WRITE_WATCH`)
 
 - **Files:**
   - `core/libs/prx/libc/include/WindowsMappings.hpp` (`CoreWatchReset`, `CoreWatchPoll`, `coreWatchSpanEnd`)
@@ -80,6 +66,7 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 
 These recode components already have Linux implementations or are OS-independent:
 
+- **Linux host writes and page protection** (`ProtectionOwner.hpp`, `GuestArena.cpp`, `MemoryCore.cpp`). The owner tracks guest permissions separately from the GPU cap. Host writes pin their pages and report a refused arm again on release. Active guest thread and fiber stacks stay writable according to their guest permissions. The fast preparation hook requires this owner. Set `APS5_RECODE_FAST_HOST_WRITES=0` to test slow preparation with the same pins, or set `APS5_RECODE_NO_PROTECT_OWNER` to disable the owner and fast preparation.
 - **`Protector::Open`, `protect`, `ReadableRanges`, `ReadableSpan`, `RegionKind`, `SectionBacked`, `QueryReadableBatch`** (`Protector.cpp`): Uses `mprotect` and `#elif defined(__linux__)` `linuxQueryVma` (`/proc/self/maps` VMA-extent stepping and `ENOMEM` range splitting).
 - **`CoreMutex`** (`MemoryCore.hpp`, `MemoryCoreOwned.cpp`): Uses native `SRWLOCK` on Windows and lightweight `std::mutex` (`pthread_mutex_t` / futex) on Linux.
 - **`CommandEncoder`** (`CommandEncoder.cpp`): Uses portable `std::condition_variable` (`wakeMutex`, `headCv`, `tailCv`) and `fitsInRing` direct-submission fallback for >16 MiB command payloads.

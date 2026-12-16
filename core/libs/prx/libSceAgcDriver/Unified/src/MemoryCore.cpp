@@ -223,6 +223,16 @@ bool MemoryCore::Install() {
 #else
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(prepareGuestHostWrite);
+#ifdef __linux__
+    if (std::getenv("APS5_RECODE_NO_PROTECT_OWNER") == nullptr) {
+        protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
+        protector.KeepStacksDirty(pages, GuestArena::GuestArenaStackIn_nid_postfix, [this] {
+            consumeEpoch.fetch_add(1, std::memory_order_release);
+            writeFaultEpoch.fetch_add(1, std::memory_order_release);
+        });
+        if (GuestArena::GuestArenaFastHostWrites_nid_no_patch()) GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite);
+    }
+#endif
     return true;
 #endif
 }
@@ -248,7 +258,7 @@ void MemoryCore::Uninstall() {
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     protector.Track(nullptr);
 #endif
 }
@@ -937,6 +947,12 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
             else if (run.address == last) last = run.address + run.size;
         }
         protector.Open(first, last - first, &held);
+#ifdef __linux__
+        if (held) {
+            held = false;
+            protector.Open(page, PageBytes, &held);
+        }
+#endif
         pages.EndWriteFault(address);
         for (const auto& run : grown) {
             if (run.address < first || run.address >= last) protector.Open(run.address, run.size);
@@ -1000,6 +1016,12 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     bool held = false;
     const auto protectStart = std::chrono::steady_clock::now();
     protector.Apply(changes, &held);
+#ifdef __linux__
+    if (held) {
+        held = false;
+        protector.Open(address & ~(PageBytes - 1), PageBytes, &held);
+    }
+#endif
     consumeEpoch.fetch_add(1, std::memory_order_release);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);

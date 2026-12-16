@@ -17,6 +17,7 @@
 #include <fstream>
 #endif
 #ifdef __linux__
+#include "prx/libc/include/specifics/linux/ProtectionOwner.hpp"
 #include <ucontext.h>
 #include <sstream>
 #include <string>
@@ -32,6 +33,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -89,6 +91,23 @@ constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull + GuestArena
 constexpr std::size_t EmscriptenArenaAlignment = std::size_t{1} << 32;
 constexpr std::size_t EmscriptenArenaBytes = std::size_t{8} << 30;
 #endif
+
+#ifdef __linux__
+ProtectionOwner& protectionOwner() {
+    alignas(ProtectionOwner) static unsigned char storage[sizeof(ProtectionOwner)];
+    static auto& owner = *::new (static_cast<void*>(storage)) ProtectionOwner();
+    return owner;
+}
+#endif
+
+void forgetProtection(const void* pointer, std::size_t bytes) {
+#ifdef __linux__
+    protectionOwner().Forget(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#else
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+#endif
+}
 
 std::uintptr_t alignUp(std::uintptr_t value, std::size_t alignment) {
     return (value + alignment - 1) & ~(static_cast<std::uintptr_t>(alignment) - 1);
@@ -586,9 +605,11 @@ bool GuestArenaOverlapsSystemReserved_nid_no_patch(std::uintptr_t start, std::si
 
 void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes) {
     Arena::Get().MarkUsed(pointer, bytes);
+    forgetProtection(pointer, bytes);
 }
 
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes) {
+    forgetProtection(pointer, bytes);
     Arena::Get().Release(pointer, bytes);
 }
 
@@ -1400,8 +1421,14 @@ void* PlaceAt(void* pointer, std::size_t bytes, std::uint32_t protection) {
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
     if (!Arena::Get().Contains(reinterpret_cast<void*>(address), bytes)) throw OutsideArena("set protection", reinterpret_cast<void*>(address), bytes);
 #if defined(__APPLE__) || defined(__linux__)
-    if (const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(reinterpret_cast<void*>(address), bytes, PosixProtection(protection)); error != 0)
-        throw std::system_error(error, std::generic_category(), "guest arena protection failed");
+    const int posix = PosixProtection(protection);
+    const auto change = [&] { return GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(reinterpret_cast<void*>(address), bytes, posix); };
+#ifdef __linux__
+    const int error = protectionOwner().GuestProtect(address, bytes, posix, change);
+#else
+    const int error = change();
+#endif
+    if (error != 0) throw std::system_error(error, std::generic_category(), "guest arena protection failed");
 #else
     if (mprotect(reinterpret_cast<void*>(address), bytes, PosixProtection(protection)) != 0)
         throw std::system_error(errno, std::generic_category(), "guest arena protection failed");
@@ -1419,12 +1446,14 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
         if (marked) Arena::Get().Release(pointer, bytes);
         throw;
     }
+    forgetProtection(pointer, bytes);
     noteAccess(pointer, bytes);
 }
 
 void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
     if (PlaceAt(pointer, bytes, 0x01) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest arena reset failed");
+    forgetProtection(pointer, bytes);
 }
 #elif defined(__EMSCRIPTEN__)
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
@@ -1546,6 +1575,23 @@ std::uint64_t GuestArenaAliasSerial_nid_no_patch() {
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     if (bytes != 0 && pointer != nullptr && bytes <= UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(pointer) && fastHostWrites()) return beginFastHostWrite(pointer, bytes);
+#elif defined(__linux__)
+    if (const auto gpu = gpuHostWriteHook.load(std::memory_order_acquire); gpu != nullptr && bytes != 0) {
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        if (pointer == nullptr || bytes > UINTPTR_MAX - address) return false;
+        auto& owner = protectionOwner();
+        owner.Pin(address, bytes);
+        try {
+            const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
+            if (quick == nullptr || !quick(address, bytes)) gpu(address, bytes);
+            if (const auto hook = hostWriteHook.load(std::memory_order_acquire)) hook(address, bytes);
+            GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+        } catch (...) {
+            owner.Unpin(address, bytes);
+            throw;
+        }
+        return true;
+    }
 #endif
     if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
@@ -1604,6 +1650,11 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     if (bytes != 0 && fastHostWrites() && endFastHostWrite(pointer, bytes)) return;
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#endif
+#ifdef __linux__
+    if (bytes != 0 && protectionOwner().Unpin(reinterpret_cast<std::uintptr_t>(pointer), bytes)) {
+        if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    }
 #endif
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 }
@@ -1700,6 +1751,40 @@ void gpuFault(int signal, siginfo_t* info, void* context) {
 }
 
 }
+
+#ifdef __linux__
+void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    protectionOwner().Forget(address, bytes);
+}
+
+void GuestArenaNoteStack_nid_postfix(const void* stack, std::size_t bytes) {
+    const auto lifted = protectionOwner().NoteStack(reinterpret_cast<std::uintptr_t>(stack), bytes);
+    const auto hook = gpuHostWriteHook.load(std::memory_order_acquire);
+    if (hook == nullptr) return;
+    for (const auto& [begin, end] : lifted) hook(begin, end - begin);
+}
+
+void GuestArenaForgetStack_nid_postfix(const void* stack, std::size_t bytes) {
+    protectionOwner().ForgetStack(reinterpret_cast<std::uintptr_t>(stack), bytes);
+}
+
+bool GuestArenaStackIn_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* begin, std::uintptr_t* end) {
+    return protectionOwner().StackIn(address, bytes, *begin, *end);
+}
+
+bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
+    if (protection > ProtectionOwner::CapNoAccess) return false;
+    return protectionOwner().TrackProtect(address, bytes, protection, held);
+}
+
+std::uint64_t GuestArenaArmSerial_nid_no_patch() {
+    return protectionOwner().ArmSerial();
+}
+
+bool GuestArenaArmedProtection_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, bool* readable, bool* writable) {
+    return protectionOwner().Armed(address, *end, *readable, *writable);
+}
+#endif
 
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write)) {
     static const bool installed = [] {

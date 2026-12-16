@@ -17,6 +17,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #else
 #include <sys/mman.h>
+#include "prx/libc/include/GuestArena.hpp"
 #endif
 
 using namespace AgcDriver::Unified;
@@ -59,6 +60,55 @@ void testTrackerTakesEveryChange() {
     protector.Track(nullptr);
     trackedCalls.clear();
 }
+
+bool stackRefusingTracker(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
+    *held = protection != static_cast<std::uint32_t>(Protection::ReadWrite) && address < 0x42000 && address + bytes > 0x41000;
+    return true;
+}
+
+bool fakeStackQuery(std::uintptr_t address, std::size_t bytes, std::uintptr_t* begin, std::uintptr_t* end) {
+    if (address >= 0x42000 || address + bytes <= 0x41000) return false;
+    *begin = 0x41000;
+    *end = 0x42000;
+    return true;
+}
+
+void testRefusedArmKeepsStackPagesDirty() {
+    PageTable pages;
+    Protector protector;
+    int reopened = 0;
+    protector.Track(stackRefusingTracker);
+    protector.KeepStacksDirty(pages, fakeStackQuery, [&] { ++reopened; });
+    bool held = false;
+    protector.Apply(pages.Register(0x40000, 3 * PageBytes), &held);
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(pages.ConsumeDirty(changes));
+    protector.Apply(changes, &held);
+    Expect(held && reopened != 0, "a refused arm is reported and reopens the stack page");
+    Expect(pages.StateOf(0x41000) == PageState::CpuDirty && pages.StateOf(0x40000) == PageState::CpuClean, "only the stack page stays dirty");
+    changes.clear();
+    const auto ranges = pages.ConsumeDirty(changes);
+    Expect(ranges.size() == 1 && ranges[0].address == 0x41000 && ranges[0].size == PageBytes, "a write to a stack page after a refused arm is seen");
+}
+
+#ifdef __linux__
+std::vector<std::pair<std::uintptr_t, std::size_t>> hostWrites;
+
+void testNoteStackReportsLiftedPagesAsWritten() {
+    void* const mapped = ::mmap(nullptr, 3 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Expect(mapped != MAP_FAILED, "stack pages reserved");
+    if (mapped == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(mapped);
+    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) { hostWrites.emplace_back(address, bytes); });
+    bool held = false;
+    Expect(GuestArena::GuestArenaTrackProtect_nid_no_patch(base + PageBytes, PageBytes, 1, &held) && !held, "the page is armed");
+    GuestArena::GuestArenaNoteStack_nid_postfix(mapped, 3 * PageBytes);
+    Expect(hostWrites.size() == 1 && hostWrites[0].first == base + PageBytes && hostWrites[0].second == PageBytes, "lifting an arm under a new stack reports the page written");
+    GuestArena::GuestArenaForgetStack_nid_postfix(mapped, 3 * PageBytes);
+    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(nullptr);
+    ::munmap(mapped, 3 * PageBytes);
+}
+#endif
 
 void testReadableRangesSkipsNoAccessPages() {
 #ifdef _WIN32
@@ -742,6 +792,10 @@ void testRegionFaultIsolationAndDirtyRangesNarrowing() {
 
 int main() {
     testTrackerTakesEveryChange();
+    testRefusedArmKeepsStackPagesDirty();
+#ifdef __linux__
+    testNoteStackReportsLiftedPagesAsWritten();
+#endif
     testReadableRangesSkipsNoAccessPages();
     testQueryReadableBatchAcrossLargeUnfaultedSpans();
     testCpuDirtyTrackedIn();

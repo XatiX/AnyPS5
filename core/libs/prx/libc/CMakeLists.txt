@@ -52,6 +52,13 @@ if(BUILD_TESTING)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(linux_protection_owner_tests ${LIBS_INCLUDE_DIR}/tests/LinuxProtectionOwner.cpp)
+        target_include_directories(linux_protection_owner_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        add_test(NAME linux_protection_owner COMMAND linux_protection_owner_tests)
+        set_tests_properties(linux_protection_owner PROPERTIES TIMEOUT 20)
+    endif()
+
     add_test_executable(guest_memmove_snapshot_tests ${LIBS_INCLUDE_DIR}/tests/GuestMemmoveSnapshot.cpp)
     target_include_directories(guest_memmove_snapshot_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_memmove_snapshot_tests PRIVATE libc)
