@@ -70,9 +70,7 @@ std::vector<std::filesystem::path> SortedEntries(const std::filesystem::path& di
     return entries;
 }
 
-}  // namespace
-
-extern "C" void ReadThermalSensors_nid_no_patch(const char* root, int celsius[3]) {
+void ReadSensors(const char* root, int celsius[3], bool cpuOnly) {
     if (celsius == nullptr) return;
     celsius[0] = celsius[1] = celsius[2] = -1;
     if (root == nullptr) return;
@@ -83,13 +81,16 @@ extern "C" void ReadThermalSensors_nid_no_patch(const char* root, int celsius[3]
     for (const auto& path : SortedEntries(base / "hwmon")) {
         const std::string name = Lowercase(ReadName(path / "name"));
         if (IsPowerOrNetwork(name)) continue;
+        const bool cpu = ContainsAny(name, {"coretemp", "k10temp", "zenpower", "cpu"});
+        if (cpuOnly && !cpu) continue;
         const auto value = ReadCelsius(path / "temp1_input");
         if (!value) continue;
         int reading = *value;
         Plausible(reading);
         if (reading < 0) continue;
-        if (ContainsAny(name, {"coretemp", "k10temp", "zenpower", "cpu"})) {
+        if (cpu) {
             if (celsius[0] < 0) celsius[0] = reading;
+            if (cpuOnly) return;
         } else if (ContainsAny(name, {"amdgpu", "i915", "radeon", "nvidia", "gpu"}) || name == "xe") {
             if (gpu < 0) gpu = reading;
         } else if (Contains(name, "nvme")) {
@@ -101,13 +102,16 @@ extern "C" void ReadThermalSensors_nid_no_patch(const char* root, int celsius[3]
     for (const auto& path : SortedEntries(base / "thermal")) {
         const std::string type = Lowercase(ReadName(path / "type"));
         if (IsPowerOrNetwork(type)) continue;
+        const bool cpu = ContainsAny(type, {"x86_pkg_temp", "cpu-thermal"});
+        if (cpuOnly && !cpu) continue;
         const auto value = ReadCelsius(path / "temp");
         if (!value) continue;
         int reading = *value;
         Plausible(reading);
         if (reading < 0) continue;
-        if (ContainsAny(type, {"x86_pkg_temp", "cpu-thermal"})) {
+        if (cpu) {
             if (celsius[0] < 0) celsius[0] = reading;
+            if (cpuOnly) return;
         } else if (Contains(type, "gpu")) {
             if (gpu < 0) gpu = reading;
         } else if (board < 0) {
@@ -118,10 +122,16 @@ extern "C" void ReadThermalSensors_nid_no_patch(const char* root, int celsius[3]
     if (celsius[1] < 0) celsius[1] = board;
 }
 
+}  // namespace
+
+extern "C" void ReadThermalSensors_nid_no_patch(const char* root, int celsius[3]) {
+    ReadSensors(root, celsius, false);
+}
+
 #ifdef __linux__
 extern "C" int ReadCpuTemperature_nid_no_patch(const char* root) {
     int celsius[3] = {-1, -1, -1};
-    ReadThermalSensors_nid_no_patch(root, celsius);
+    ReadSensors(root, celsius, true);
     return celsius[0];
 }
 #endif
