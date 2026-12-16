@@ -221,6 +221,14 @@ void verifyLoopGuard(std::uint32_t configured) {
         ShaderDiskCache::BuildKey(request, 32, one);
         ShaderDiskCache::BuildKey(moved, 32, two);
         require((one != two) == (limit != 0), "loop disk entry aliases program addresses");
+        ShaderDiskCache::BuildPlanKey(request, 32, one);
+        ShaderDiskCache::BuildPlanKey(moved, 32, two);
+        require((one != two) == (limit != 0), "loop plan aliases program addresses");
+        if (limit) {
+            auto unsupported = request;
+            unsupported.target.bdaAbiVersion = 0u;
+            expectFailure([&] { static_cast<void>(Recompile(unsupported)); }, "BDA fault ABI", "a guarded loop needs a reporting ABI");
+        }
         if (!part) std::cout << "loop-key " << ShaderDiskCache::SourceVersion() << " " << RecompileCacheKey::ContextHash(request) << " " << ShaderDiskCache::EntryName(one) << '\n';
     }
 }
