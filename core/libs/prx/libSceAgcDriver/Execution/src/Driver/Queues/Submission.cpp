@@ -802,13 +802,24 @@ void Driver::finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t
 
 void Driver::reserveOutputs(Submission& submission) {
     std::set<std::uint32_t> eopTokens;
+    const auto capture = [&](const auto& output, std::uint32_t handle, std::uint32_t index) {
+        auto wait = output->CaptureRenderingWait(index);
+        if (wait && submission.queue == 0) {
+            for (const auto& [token, flip] : eopFlips) {
+                if (flip.info.handle == handle && flip.info.index >= 0 && static_cast<std::uint32_t>(flip.info.index) == index && !eopTokens.contains(token)) {
+                    wait->ExcludeUnsubmitted(flip.request->ReuseTicket());
+                }
+            }
+        }
+        return wait;
+    };
     const auto prepare = [&](Submission::IndirectSegment& segment) {
         auto waits = std::make_shared<Submission::PreparedWaits>();
         for (const auto& target : renderingWaitTargets) {
             const auto output = outputs.find(target.first);
             if (output == outputs.end()) continue;
             try {
-                if (auto wait = output->second->CaptureRenderingWait(target.second)) waits->emplace(target, std::move(wait));
+                if (auto wait = capture(output->second, target.first, target.second)) waits->emplace(target, std::move(wait));
             } catch (const std::exception&) {
             }
         }
@@ -821,7 +832,7 @@ void Driver::reserveOutputs(Submission& submission) {
         if (words[0] == RenderingWaitPacketHeader) {
             const auto output = outputs.find(words[1]);
             require(output != outputs.end(), "rendering wait references an unregistered video output");
-            auto wait = output->second->CaptureRenderingWait(words[2]);
+            auto wait = capture(output->second, words[1], words[2]);
             require(wait != nullptr, "video output returned a null rendering wait");
             submission.renderingWaits.emplace(cursor, std::move(wait));
             renderingWaitTargets.emplace(words[1], words[2]);

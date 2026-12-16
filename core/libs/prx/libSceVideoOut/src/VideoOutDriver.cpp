@@ -239,11 +239,19 @@ public:
         : _config(std::move(config)), _index(index), _ticket(ticket) {}
     void Wait() override {
         std::unique_lock lock(_config->mutex);
-        _config->vblankCond.wait(lock, _config->shutdownToken, [&] {
-            return _config->failure || _config->Closed() ||
-                _config->bufferReuse[_index].IsComplete(_ticket);
-        });
+        _config->vblankCond.wait(lock, _config->shutdownToken, [&] { return _config->failure || ready(); });
         _config->CheckAlive();
+    }
+    std::optional<bool> Poll() override {
+        std::unique_lock lock(_config->mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        _config->CheckAlive();
+        return ready();
+    }
+
+private:
+    bool ready() const {
+        return _config->Closed() || _config->bufferReuse[_index].IsComplete(_ticket, unsubmitted);
     }
 };
 

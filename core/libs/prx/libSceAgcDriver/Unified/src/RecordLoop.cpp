@@ -32,6 +32,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
+#include <stdexcept>
+#include "prx/libc/include/Shutdown.hpp"
 #include <iterator>
 #include <limits>
 #include <map>
@@ -883,6 +886,7 @@ public:
     }
 
     void Step(Item item) {
+        if (renderingStopped) return;
         requireResidency(item.operation.submission);
         auto& progress = *busy;
         stage("operation");
@@ -901,6 +905,10 @@ public:
             if (item.guards.empty() || guardsPass(item)) handle(item);
             else if (item.operation.kind == OpKind::Flip) releaseFlip(item);
             else trace(item, "skip");
+            if (renderingStopped) {
+                progress.busySince.store(0, std::memory_order_release);
+                return;
+            }
             requireResidency(item.operation.submission);
             if (parkNext) {
                 parkNext = false;
@@ -987,14 +995,17 @@ public:
             return true;
         }
         if (operation.kind == OpKind::RenderingWait) {
-            if (renderingDone != nullptr && !renderingDone->load(std::memory_order_acquire)) {
+            if (!renderingReady(*parked)) {
+                if (renderingStopped) {
+                    parked.reset();
+                    return true;
+                }
                 if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
                     parkedWarned = now;
                     std::fprintf(stderr, "[recode-loop] queue 0x%x waits %.1f s for rendering (packet offset %llu; parked on the shared record thread, submission %llu)\n", queue, std::chrono::duration<double>(now - parkedSince).count(), static_cast<unsigned long long>(operation.packetOffset), static_cast<unsigned long long>(operation.submission));
                 }
                 return false;
             }
-            renderingDone.reset();
         } else if (!probeWait(operation, parkedSince)) {
             if (const auto now = TickClock::now(); now - parkedWarned > waitReport()) {
                 parkedWarned = now;
@@ -1230,6 +1241,41 @@ private:
         std::fprintf(stderr, "[recode-loop-trace] %s runner 0x%x q%u kind %u submission %llu offset %u opcode 0x%x address 0x%llx size %llu value 0x%llx function %u words %zu interrupt %u context 0x%x\n", stage, queue, operation.queue, static_cast<unsigned>(operation.kind), static_cast<unsigned long long>(operation.submission), operation.packetOffset, operation.opcode, static_cast<unsigned long long>(operation.address), static_cast<unsigned long long>(operation.size), static_cast<unsigned long long>(operation.value), static_cast<unsigned>(operation.function), item.words.size(), select, context);
     }
 
+    bool renderingReady(const Item& item) {
+        try {
+            if (renderingDone.valid()) {
+                if (renderingDone.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                renderingDone.get();
+                return true;
+            }
+            if (!item.submission) throw std::runtime_error("missing rendering submission");
+            const auto& wait = item.submission->renderingWaits.at(item.operation.packetOffset);
+            if (!wait) throw std::runtime_error("missing rendering ticket");
+            if (!parkable) {
+                wait->Wait();
+                return true;
+            }
+            if (const auto ready = wait->Poll()) return *ready;
+            std::packaged_task<void()> task([ticket = wait] { ticket->Wait(); });
+            renderingDone = task.get_future();
+            std::thread([task = std::move(task)]() mutable {
+                task();
+                Wake();
+            }).detach();
+            return false;
+        } catch (const ProcessShutdown&) {
+            renderingStopped = true;
+        } catch (...) {
+            renderingStopped = true;
+            if (const auto* hook = completionHook.load(std::memory_order_acquire); hook != nullptr && hook->hook != nullptr) {
+                hook->hook(hook->owner, item.operation.submission, std::current_exception());
+            } else {
+                std::fprintf(stderr, "[recode-loop] queue 0x%x rendering wait failed without a completion hook\n", queue);
+            }
+        }
+        return false;
+    }
+
     void handle(const Item& item) {
         trace(item, "take");
         if (Record::RunNotesPending()) {
@@ -1244,22 +1290,7 @@ private:
         }
         if (item.operation.kind == OpKind::RenderingWait) {
             stage("waiting for rendering");
-            if (item.submission != nullptr) {
-                if (const auto found = item.submission->renderingWaits.find(item.operation.packetOffset); found != item.submission->renderingWaits.end() && found->second != nullptr) {
-                    if (!parkable) {
-                        found->second->Wait();
-                    } else {
-                        auto done = std::make_shared<std::atomic<bool>>(false);
-                        renderingDone = done;
-                        std::thread([wait = found->second, done] {
-                            wait->Wait();
-                            done->store(true, std::memory_order_release);
-                            Wake();
-                        }).detach();
-                        parkNext = true;
-                    }
-                }
-            }
+            parkNext = !renderingReady(item) && !renderingStopped;
             return;
         }
         if (item.operation.kind == OpKind::Flip) {
@@ -2130,7 +2161,8 @@ private:
     std::int64_t parkedSteady = 0;
     bool parkedMissed = false;
     std::optional<Item> parked;
-    std::shared_ptr<std::atomic<bool>> renderingDone;
+    std::future<void> renderingDone;
+    bool renderingStopped = false;
     void setDispatchPipelineWait(bool active) {
         if (dispatchPipelineWaitNoted == active) return;
         dispatchPipelineWaitNoted = active;

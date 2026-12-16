@@ -141,13 +141,14 @@ private:
             }
             return;
         }
+        if (submission.renderingWaits.contains(cursor)) {
+            ++state.counts.waits;
+            emit(OpKind::RenderingWait, 0, 0, 0);
+            return;
+        }
         if (header == RenderingWaitPacketHeader) {
             ++state.counts.waits;
             emit(OpKind::Wait, 0, 0, 0);
-            return;
-        }
-        if (submission.renderingWaits.contains(cursor)) {
-            emit(OpKind::RenderingWait, 0, 0, 0);
             return;
         }
         if (submission.flips.contains(cursor)) {
