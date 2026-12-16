@@ -1,10 +1,12 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -140,6 +142,7 @@ public:
     std::atomic<std::uint64_t> split{0};
     std::function<void()> onReadMirror;
     std::atomic<unsigned> reads{0};
+    bool requireRecorder = false;
     bool failWait = false;
     bool failRead = false;
     bool failWide = false;
@@ -152,6 +155,11 @@ public:
         while (seen < serial && !completed.compare_exchange_weak(seen, serial)) {
         }
         return true;
+    }
+    bool ReadFaultMirror(std::uint64_t address, std::span<std::byte> out) override {
+        if (!requireRecorder) return ReadMirror(address, out);
+        std::unique_lock lock(Loop::RecordMutex(), std::defer_lock);
+        return lock.try_lock_for(std::chrono::milliseconds(200) / MemoryCore::ResolveAttempts) && ReadMirror(address, out);
     }
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
         ++reads;
@@ -217,6 +225,55 @@ struct FaultFixture {
                std::memcmp(host.shadow.data() + offset, host.mirror.data() + offset, PageBytes) == 0;
     }
 };
+
+void testRecordHandoff() {
+    using namespace std::chrono_literals;
+    auto& recorder = Loop::RecordMutex();
+    FaultFixture f;
+    f.host.requireRecorder = true;
+    std::atomic<bool> copied{false};
+    f.host.onReadMirror = [&] { copied.store(recorder.HeldByThisThread()); };
+    unsigned overtaken = 0;
+    for (unsigned turn = 1; turn <= 12; ++turn) {
+        f.note(turn, 0x40 + turn);
+        f.host.completed.store(turn);
+        copied.store(false);
+        std::unique_lock burst(recorder);
+        bool handled = false;
+        std::thread fault([&] { handled = f.core->HandleFault(f.host.base, false); });
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!recorder.Waiters() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        Expect(recorder.Waiters() != 0, "the reader must request a recording break");
+        {
+            std::unique_lock nested(recorder, std::defer_lock);
+            Expect(nested.try_lock_for(0ms) && recorder.DepthOnThisThread() == 2, "a pending mirror must allow recursive recording");
+        }
+        burst.unlock();
+        if (turn % 2 == 0) burst.lock();
+        else static_cast<void>(burst.try_lock());
+        if (burst.owns_lock()) {
+            if (!copied.load()) ++overtaken;
+            burst.unlock();
+        }
+        fault.join();
+        Expect(handled && copied.load() && f.fresh(false) && recorder.Waiters() == 0, "the completed writer must reach the CPU intact");
+    }
+    std::printf("record handoff: %u of 12 reader requests overtaken\n", overtaken);
+    Expect(overtaken == 0, "a new burst overtook an already waiting mirror read");
+
+    f.note(13, 0x6e);
+    f.host.completed.store(13);
+    copied.store(false);
+    const auto before = f.host.shadow;
+    std::unique_lock held(recorder);
+    bool handled = true;
+    std::thread blocked([&] { handled = f.core->HandleFault(f.host.base, false); });
+    blocked.join();
+    Expect(!handled && !copied.load() && f.held(13) && f.host.shadow == before && recorder.Waiters() == 0,
+           "a continuous hold must decline without changing bytes or leaking a waiter");
+    held.unlock();
+    Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false), "a later fault must recover after timeout");
+}
 
 void testFailedFaultsStayOwned() {
     for (bool parked : {false, true}) {
@@ -604,6 +661,7 @@ int main() {
     testDiffHistoryAcrossReplacement();
     testTakeForGpuSplitsWholePagesFromEdges();
     testTakeForGpuAfterCompletionLeavesDirtyPagesOpen();
+    testRecordHandoff();
     testFailedFaultsStayOwned();
     testFreshFaultCopies();
 #ifdef _WIN32

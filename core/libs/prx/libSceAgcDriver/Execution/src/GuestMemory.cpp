@@ -5226,12 +5226,10 @@ const void* recordThreadToken() {
 }
 
 void RecordMutexType::lock() {
-    if (HeldByThisThread() || mutex.try_lock()) {
-        owner.store(recordThreadToken(), std::memory_order_relaxed);
-        ++depth;
-        return;
-    }
+    if (try_lock()) return;
     waiters.fetch_add(1, std::memory_order_relaxed);
+    const auto turn = timedTurns.load(std::memory_order_acquire);
+    if (timedWaiters.load(std::memory_order_acquire) != 0) WaitWhile(timedTurns, turn);
     mutex.lock();
     waiters.fetch_sub(1, std::memory_order_relaxed);
     owner.store(recordThreadToken(), std::memory_order_relaxed);
@@ -5239,7 +5237,7 @@ void RecordMutexType::lock() {
 }
 
 bool RecordMutexType::try_lock() {
-    if (!HeldByThisThread() && !mutex.try_lock()) return false;
+    if (!HeldByThisThread() && (timedWaiters.load(std::memory_order_acquire) != 0 || !mutex.try_lock())) return false;
     owner.store(recordThreadToken(), std::memory_order_relaxed);
     ++depth;
     return true;
@@ -5247,18 +5245,23 @@ bool RecordMutexType::try_lock() {
 
 bool RecordMutexType::try_lock_for(std::chrono::milliseconds limit) {
     if (try_lock()) return true;
+    if (limit <= std::chrono::milliseconds::zero()) return false;
     const auto deadline = std::chrono::steady_clock::now() + limit;
-    waiters.fetch_add(1, std::memory_order_relaxed);
-    bool acquired = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (try_lock()) {
-            acquired = true;
-            break;
+    timedWaiters.fetch_add(1, std::memory_order_release);
+    waiters.fetch_add(1, std::memory_order_release);
+    struct FinishTurn {
+        RecordMutexType& record;
+        ~FinishTurn() {
+            record.waiters.fetch_sub(1, std::memory_order_relaxed);
+            record.timedWaiters.fetch_sub(1, std::memory_order_release);
+            record.timedTurns.fetch_add(1, std::memory_order_release);
+            WakeAll(record.timedTurns);
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    waiters.fetch_sub(1, std::memory_order_relaxed);
-    return acquired;
+    } finish{*this};
+    if (!mutex.try_lock_until(deadline)) return false;
+    owner.store(recordThreadToken(), std::memory_order_relaxed);
+    ++depth;
+    return true;
 }
 
 void RecordMutexType::unlock() {
@@ -5277,7 +5280,7 @@ std::uint32_t RecordMutexType::DepthOnThisThread() const {
 }
 
 std::uint32_t RecordMutexType::Waiters() const {
-    return waiters.load(std::memory_order_relaxed);
+    return waiters.load(std::memory_order_acquire);
 }
 
 RecordMutexType& RecordMutex() {
