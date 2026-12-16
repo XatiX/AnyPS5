@@ -24,6 +24,8 @@
 
 namespace AgcDriver::Unified {
 
+void WriteFaultMessage(const char* format, ...);
+
 struct MemoryCoreCounts {
     std::uint64_t writesOpened = 0;
     std::uint64_t hostWritesOpened = 0;
@@ -141,6 +143,7 @@ public:
     virtual bool ReadMirror(std::uint64_t address, std::span<std::byte> out) = 0;
     using Mapping = std::pair<std::uint64_t, std::uint64_t>;
     virtual Mapping CurrentMapping() { return {}; }
+    virtual bool ReadFaultMirror(std::uint64_t address, std::span<std::byte> out) { return ReadMirror(address, out); }
     virtual bool ReadMirrorRanges(std::span<const DirtyRange> ranges, std::span<std::byte> out) {
         std::size_t offset = 0;
         for (const auto& range : ranges) {
@@ -151,6 +154,7 @@ public:
     }
     virtual std::byte* View(std::uint64_t address, std::size_t bytes) = 0;
     virtual std::byte* PatientView(std::uint64_t address, std::size_t bytes) { return View(address, bytes); }
+    virtual std::byte* FaultView(std::uint64_t address, std::size_t bytes) { return PatientView(address, bytes); }
     virtual std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) { return View(address, static_cast<std::size_t>(size)) != nullptr ? std::vector<DirtyRange>{{address, size}} : std::vector<DirtyRange>{}; }
     virtual void Upload(std::uint64_t address, std::uint64_t size) = 0;
     virtual bool Bypass() = 0;

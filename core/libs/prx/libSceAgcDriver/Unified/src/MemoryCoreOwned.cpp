@@ -9,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,9 +25,29 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace AgcDriver::Unified {
+
+void WriteFaultMessage(const char* format, ...) {
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    const auto n = std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (n <= 0) return;
+    const auto bytes = std::min(static_cast<std::size_t>(n), sizeof(line) - 1);
+#ifdef _WIN32
+    const auto handle = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD written = 0;
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE) WriteFile(handle, line, static_cast<DWORD>(bytes), &written, nullptr);
+#else
+    const auto written = ::write(STDERR_FILENO, line, bytes);
+    static_cast<void>(written);
+#endif
+}
 
 namespace {
 
@@ -996,25 +1017,36 @@ std::uint64_t ownedReadAround() {
 }
 
 bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets) {
-    auto* current = host.load(std::memory_order_acquire);
-    const char* why = current == nullptr ? "no mirror host" : "a newer write was pending after every attempt";
-    std::vector<std::byte> lastMirrorPage;
-    std::uint64_t lastMirrorSerial = 0;
-    for (int attempt = 0; current != nullptr && attempt < ResolveAttempts; ++attempt) {
-        std::uint64_t count = 0;
-        std::uint64_t serial = 0;
+    const auto handedBack = [](PageState state) { return state == PageState::CpuClean || state == PageState::CpuDirty; };
+    const char* why = "writer changed";
+    for (int attempt = 0; attempt < ResolveAttempts; ++attempt) {
+        auto* current = host.load(std::memory_order_acquire);
+        if (current == nullptr) {
+            why = "mirror host unavailable";
+            break;
+        }
+        const auto mapping = current->CurrentMapping();
+        const auto mapped = [&] {
+            return current == host.load(std::memory_order_acquire) && current->CurrentMapping() == mapping;
+        };
+        auto* pageView = current->FaultView(page, PageBytes);
+        std::uint64_t count = 1;
         std::uint64_t first = page;
-        auto* pageView = current->PatientView(page, PageBytes);
+        std::uint64_t serial;
         {
             MemoryCoreHold lock(mutex);
-            if (pages.StateOf(page) != PageState::GpuOwned) return true;
+            const auto state = pages.StateOf(page);
+            if (state != PageState::GpuOwned) return handedBack(state);
+            if (!mapped() || pageView == nullptr) {
+                why = pageView == nullptr ? "view unavailable" : "mapping changed";
+                continue;
+            }
             if (landStaged(page, current->Completed(), *current, write, true, faultOffsets, pageView)) {
                 noteHot(page);
                 return true;
             }
             noteWriteBack(page);
-            const auto limit = ownedReadAround();
-            count = 1;
+            const auto limit = attempt == 0 ? ownedReadAround() : 1u;
             while (count < limit && pages.StateOf(page + count * PageBytes) == PageState::GpuOwned) ++count;
             while (limit > ReadAheadPages && count < limit && first >= PageBytes && pages.StateOf(first - PageBytes) == PageState::GpuOwned) {
                 first -= PageBytes;
@@ -1023,53 +1055,71 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
             serial = written.Pending(page, PageBytes);
         }
         if (serial > current->Completed()) {
+            if (current->Bypass()) {
+                why = "writer pending under driver lock";
+                break;
+            }
             const auto waitStarted = std::chrono::steady_clock::now();
             const bool waited = current->WaitFor(serial);
             resolveWaits.fetch_add(1, std::memory_order_relaxed);
             resolveWaitNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStarted).count()), std::memory_order_relaxed);
-            if (!waited) {
-                why = "the wait for the write's batch failed";
+            if (!waited && current->Completed() < serial) {
+                why = "writer wait failed";
                 break;
             }
-            if (pageView == nullptr) pageView = current->PatientView(page, PageBytes);
-            {
-                MemoryCoreHold lock(mutex);
-                if (pages.StateOf(page) != PageState::GpuOwned) return true;
-                if (landStaged(page, current->Completed(), *current, write, true, faultOffsets, pageView)) {
-                    noteHot(page);
-                    return true;
-                }
+            if (!mapped() || current->FaultView(page, PageBytes) != pageView) {
+                why = "mapping changed during wait";
+                continue;
             }
+            MemoryCoreHold lock(mutex);
+            const auto state = pages.StateOf(page);
+            if (state != PageState::GpuOwned) return handedBack(state);
+            if (!mapped()) {
+                why = "mapping changed after wait";
+                continue;
+            }
+            if (landStaged(page, current->Completed(), *current, write, true, faultOffsets, pageView)) {
+                noteHot(page);
+                return true;
+            }
+        }
+        const auto snapshot = written.Capture(current->Completed());
+        if (written.Pending(page, PageBytes) > snapshot.completed) {
+            why = "new writer pending";
+            continue;
         }
         std::vector<std::byte> mirror(static_cast<std::size_t>(count * PageBytes));
         const auto readStarted = std::chrono::steady_clock::now();
-        const auto readCompleted = current->Completed();
-        const bool read = timedReadMirror(*current, first, mirror);
-        resolveReadNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count()), std::memory_order_relaxed);
+        const bool read = current->ReadFaultMirror(first, mirror);
+        const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count());
+        ThreadReadBackNanoseconds() += elapsed;
+        resolveReadNanoseconds.fetch_add(elapsed, std::memory_order_relaxed);
         resolveReadPages.fetch_add(count, std::memory_order_relaxed);
         if (!read) {
-            why = "the mirror read failed";
-            break;
-        }
-        if (page >= first && page < first + count * PageBytes) {
-            const auto offset = static_cast<std::size_t>(page - first);
-            lastMirrorPage.assign(mirror.data() + offset, mirror.data() + offset + PageBytes);
-            lastMirrorSerial = readCompleted;
+            why = "mirror read failed";
+            continue;
         }
         std::vector<std::byte*> views(static_cast<std::size_t>(count), nullptr);
-        for (std::uint64_t index = 0; index < count; ++index) {
+        for (std::uint64_t index = 0; index < count && mapped(); ++index) {
             const auto at = first + index * PageBytes;
-            views[static_cast<std::size_t>(index)] = (at == page && pageView != nullptr) ? pageView : current->PatientView(at, PageBytes);
+            views[static_cast<std::size_t>(index)] = at == page ? current->FaultView(at, PageBytes) : current->View(at, PageBytes);
         }
         MemoryCoreHold lock(mutex);
-        const auto completed = current->Completed();
+        const auto state = pages.StateOf(page);
+        if (state != PageState::GpuOwned) return handedBack(state);
+        if (!mapped() || views[static_cast<std::size_t>((page - first) / PageBytes)] != pageView) {
+            why = "view or mapping changed during copy";
+            continue;
+        }
         std::vector<ProtectionChange> changes;
+        bool reclaimedWrite = false;
         for (std::uint64_t index = 0; index < count; ++index) {
             const auto at = first + index * PageBytes;
-            if (pages.StateOf(at) != PageState::GpuOwned || written.Pending(at, PageBytes) > completed) continue;
-            auto* view = views[static_cast<std::size_t>(index)] != nullptr ? views[static_cast<std::size_t>(index)] : current->View(at, PageBytes);
-            if (view == nullptr) continue;
+            auto* view = views[static_cast<std::size_t>(index)];
+            if (!view || pages.StateOf(at) != PageState::GpuOwned || !mapped()) continue;
             Downgrades::WatchTouch("a GPU-owned page landing on a fault", at, PageBytes);
+            auto retirement = written.TakeForRead(at, PageBytes, snapshot);
+            if (!retirement) continue;
             static const bool unchangedOpenOn = std::getenv("APS5_RECODE_NO_UNCHANGED_OPEN") == nullptr;
             const auto* mirrorPage = mirror.data() + index * PageBytes;
             const bool unchanged = std::memcmp(view, mirrorPage, PageBytes) == 0;
@@ -1107,19 +1157,20 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
                     }
                 }
             }
-            written.Take(at, PageBytes, completed);
             if (at == page && write) {
+                reclaimedWrite = true;
                 consumeEpoch.fetch_add(1, std::memory_order_release);
                 writeFaultEpoch.fetch_add(1, std::memory_order_release);
             }
             const auto reclaimed = pages.Reclaim(at, PageBytes, at == page && write);
+            retirement.unlock();
             changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
             ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
             if (at != page) readAheadPages.fetch_add(1, std::memory_order_relaxed);
         }
         tryPromoteToWatch(changes);
         protector.Apply(changes);
-        if (write) {
+        if (reclaimedWrite) {
             consumeEpoch.fetch_add(1, std::memory_order_release);
             writeFaultEpoch.fetch_add(1, std::memory_order_release);
         }
@@ -1127,21 +1178,18 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
             noteHot(page);
             return true;
         }
+        why = "writer or mapping changed";
     }
-    auto* fallbackView = current != nullptr ? current->PatientView(page, PageBytes) : nullptr;
-    MemoryCoreHold lock(mutex);
-    if (pages.StateOf(page) == PageState::GpuOwned) {
-        if (!lastMirrorPage.empty() && fallbackView != nullptr) {
-            std::memcpy(fallbackView, lastMirrorPage.data(), PageBytes);
-            written.Take(page, PageBytes, lastMirrorSerial);
-            ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
-            openWithPreImage(page, fallbackView);
-        } else {
-            openWithPreImage(page, fallbackView);
-            if (faultsOpenedStale.fetch_add(1, std::memory_order_relaxed) < 50u) std::fprintf(stderr, "[recode-owned-stale] %s fault on page 0x%llx opened with its old bytes: %s (pending serial %llu, completed %llu)\n", write ? "write" : "read", static_cast<unsigned long long>(page), why, static_cast<unsigned long long>(written.Pending(page, PageBytes)), static_cast<unsigned long long>(current != nullptr ? current->Completed() : 0u));
-        }
+    std::uint64_t pending;
+    {
+        MemoryCoreHold lock(mutex);
+        const auto state = pages.StateOf(page);
+        if (state != PageState::GpuOwned) return handedBack(state);
+        pending = written.Pending(page, PageBytes);
     }
-    return true;
+    WriteFaultMessage("[recode-owned-fault] declined %s at 0x%llx after %s, retained writer %llu\n",
+                      write ? "write" : "read", static_cast<unsigned long long>(page), why, static_cast<unsigned long long>(pending));
+    return false;
 }
 
 bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
@@ -1154,7 +1202,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         static std::set<std::pair<std::uintptr_t, std::uint64_t>> seenSites;
         const auto site = FaultSites::PendingSite();
         std::lock_guard traceLock(traceMutex);
-        if (seenSites.size() < 400u && seenSites.emplace(site, page).second) std::fprintf(stderr, "[recode-owned-fault] %s at 0x%llx from %s\n", write ? "write" : "read", static_cast<unsigned long long>(address), FaultSites::Describe(site).c_str());
+        if (seenSites.size() < 400u && seenSites.emplace(site, page).second) WriteFaultMessage("[recode-owned-fault] %s at 0x%llx from %s\n", write ? "write" : "read", static_cast<unsigned long long>(address), FaultSites::Describe(site).c_str());
     }
     if (current->ImagePage(page)) (write ? imageWriteFaults : imageFaults).fetch_add(1, std::memory_order_relaxed);
     const bool opens = opensOwnedReads;
@@ -1180,13 +1228,13 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         const auto site = FaultSites::PendingSite();
         const auto started = std::chrono::steady_clock::now();
         const std::array<std::uint16_t, 1> singleOffset{faultOffset};
-        resolvePage(page, write, singleOffset);
-        faultsResolved.fetch_add(1, std::memory_order_relaxed);
+        const bool opened = resolvePage(page, write, singleOffset);
+        if (opened) faultsResolved.fetch_add(1, std::memory_order_relaxed);
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
         parkNanoseconds.fetch_add(spent, std::memory_order_relaxed);
         ThreadParkedNanoseconds() += spent;
         noteOwnedSite(site, spent, pendingAtPark);
-        return true;
+        return opened;
     }
     Parked request{page, write, false, false, faultOffset};
     std::unique_lock lock(parkMutex);
@@ -1201,13 +1249,13 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
     const auto site = FaultSites::PendingSite();
     const auto parkStarted = std::chrono::steady_clock::now();
     for (int waited = 0; !parkSignal.wait_for(lock, std::chrono::seconds(2), [&] { return request.done; }); waited += 2) {
-        if (waited == 0) std::fprintf(stderr, "[recode-park] %s fault on page 0x%llx from %s has waited 2 s for the fault resolver; %zu faults parked\n", write ? "write" : "read", static_cast<unsigned long long>(page), FaultSites::Describe(site).c_str(), parked.size());
+        if (waited == 0) WriteFaultMessage("[recode-park] %s fault on page 0x%llx from %s has waited 2 s for the fault resolver; %zu faults parked\n", write ? "write" : "read", static_cast<unsigned long long>(page), FaultSites::Describe(site).c_str(), parked.size());
     }
     const auto parked = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkStarted).count());
     parkNanoseconds.fetch_add(parked, std::memory_order_relaxed);
     ThreadParkedNanoseconds() += parked;
     noteOwnedSite(site, parked, pendingAtPark);
-    return true;
+    return request.opened;
 }
 
 void MemoryCore::resolverLoop() {
@@ -1217,7 +1265,10 @@ void MemoryCore::resolverLoop() {
     for (;;) {
         parkSignal.wait(lock, [&] { return resolverStop || !parked.empty(); });
         if (resolverStop) {
-            for (auto* request : parked) request->done = true;
+            for (auto* request : parked) {
+                request->opened = false;
+                request->done = true;
+            }
             parked.clear();
             parkSignal.notify_all();
             return;
@@ -1263,10 +1314,13 @@ void MemoryCore::resolverLoop() {
             }
         }
         lock.unlock();
-        resolvePage(request->page, anyWrite, std::span<const std::uint16_t>(offsets.data(), offsetCount));
-        faultsResolved.fetch_add(coalesced.size(), std::memory_order_relaxed);
+        const bool opened = resolvePage(request->page, anyWrite, std::span<const std::uint16_t>(offsets.data(), offsetCount));
+        if (opened) faultsResolved.fetch_add(coalesced.size(), std::memory_order_relaxed);
         lock.lock();
-        for (auto* item : coalesced) item->done = true;
+        for (auto* item : coalesced) {
+            item->opened = opened;
+            item->done = true;
+        }
         parkSignal.notify_all();
     }
 }

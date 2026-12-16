@@ -1,7 +1,10 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -107,8 +110,9 @@ void testTakeForGpuAfterCompletionLeavesDirtyPagesOpen() {
     Expect(table.StateOf(base + PageBytes) == PageState::CpuDirty, "the dirty page keeps its state");
 }
 
-#ifdef _WIN32
 constexpr std::uint64_t Pages = 16;
+
+#ifdef _WIN32
 
 std::uint64_t reserve() {
     return reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, Pages * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -119,6 +123,8 @@ DWORD protectionAt(std::uint64_t address) {
     VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info));
     return info.Protect;
 }
+
+#endif
 
 class FakeHost final : public MemoryHost {
 public:
@@ -133,19 +139,25 @@ public:
     std::atomic<bool> viewBusy{false};
     std::atomic<std::uint64_t> split{0};
     std::function<void()> onReadMirror;
+    std::atomic<unsigned> reads{0};
+    bool failWait = false;
+    bool failRead = false;
+    bool failWide = false;
 
     std::uint64_t Completed() override { return completed.load(); }
     bool WaitFor(std::uint64_t serial) override {
         waits.fetch_add(1);
+        if (failWait) return false;
         auto seen = completed.load();
         while (seen < serial && !completed.compare_exchange_weak(seen, serial)) {
         }
         return true;
     }
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
+        ++reads;
         std::memcpy(out.data(), mirror.data() + (address - base), out.size());
         if (onReadMirror) onReadMirror();
-        return true;
+        return !failRead && (!failWide || out.size() == PageBytes);
     }
     std::byte* View(std::uint64_t address, std::size_t bytes) override {
         if (viewBusy.load()) return nullptr;
@@ -168,6 +180,169 @@ public:
     bool Bypass() override { return bypass.load(); }
 };
 
+struct FaultFixture {
+    alignas(PageBytes) std::array<std::byte, 2 * PageBytes> guest{};
+    FakeHost host;
+    std::unique_ptr<MemoryCore> core = std::make_unique<MemoryCore>();
+
+    FaultFixture() {
+        host.base = reinterpret_cast<std::uintptr_t>(guest.data());
+        core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+            *held = false;
+            return true;
+        });
+        core->SetHost(&host);
+        core->Register(host.base, guest.size());
+        static_cast<void>(core->ConsumeDirty());
+    }
+
+    ~FaultFixture() {
+        core->Unregister(host.base, guest.size());
+        core->SetHost(nullptr);
+    }
+
+    void note(std::uint64_t serial, int pattern, std::size_t offset = 0, std::size_t size = PageBytes) {
+        static_cast<void>(core->NoteGpuWrite(host.base + offset, size, serial));
+        std::memset(host.mirror.data() + offset, pattern, size);
+    }
+
+    bool held(std::uint64_t serial, std::size_t offset = 0) const {
+        return core->Pages().StateOf(host.base + offset) == PageState::GpuOwned &&
+               core->Written().Pending(host.base + offset, PageBytes) == serial;
+    }
+
+    bool fresh(bool write, std::size_t offset = 0) const {
+        return core->Pages().StateOf(host.base + offset) == (write ? PageState::CpuDirty : PageState::CpuClean) &&
+               !core->Written().Any(host.base + offset, PageBytes) &&
+               std::memcmp(host.shadow.data() + offset, host.mirror.data() + offset, PageBytes) == 0;
+    }
+};
+
+void testFailedFaultsStayOwned() {
+    for (bool parked : {false, true}) {
+        for (bool write : {false, true}) {
+            FaultFixture f;
+            f.note(5, 0x6d);
+            if (!parked) f.host.completed.store(5);
+            f.host.failRead = true;
+            const auto before = f.core->Counts();
+            const auto handled = f.core->HandleFault(f.host.base + 8, write);
+            const auto after = f.core->Counts();
+            Expect(after.faultsParked == before.faultsParked + (parked ? 1u : 0u), "expected the selected direct or parked resolver");
+            Expect(!handled && f.held(5), "a failed mirror copy must decline and retain the protected writer");
+            Expect(after.faultsResolved == before.faultsResolved && after.faultsOpenedStale == before.faultsOpenedStale,
+                   "failed copies do not count as resolved or open old bytes");
+            Expect(f.host.reads > 0 && f.host.reads <= MemoryCore::ResolveAttempts && f.host.shadow[8] == std::byte{},
+                   "bounded failure leaves the CPU view untouched");
+            f.host.failRead = false;
+            Expect(f.core->HandleFault(f.host.base + 8, write) && f.fresh(write), "a later read recovers every byte after failed copy");
+        }
+    }
+    {
+        FaultFixture f;
+        f.note(7, 0x74);
+        f.host.failWait = true;
+        Expect(!f.core->HandleFault(f.host.base, false) && f.held(7) && f.host.reads == 0, "a failed batch wait leaves the writer protected");
+        f.host.failWait = false;
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false), "the pending batch can be waited again");
+    }
+    {
+        FaultFixture f;
+        f.note(8, 0x81);
+        f.host.completed.store(8);
+        f.host.hidden.store(true);
+        Expect(!f.core->HandleFault(f.host.base, true) && f.held(8), "a missing alias cannot discard a completed write");
+        f.host.hidden.store(false);
+        Expect(f.core->HandleFault(f.host.base, true) && f.fresh(true), "the recovered alias receives the completed bytes");
+    }
+}
+
+void testFreshFaultCopies() {
+    {
+        FaultFixture f;
+        f.note(10, 0x11, 0, 2 * PageBytes);
+        f.host.completed.store(10);
+        f.host.failWide = true;
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false) && f.held(10, PageBytes) && f.host.reads == 2,
+               "an incomplete read-around retries just the demanded page");
+    }
+    for (bool sameSerial : {false, true}) {
+        FaultFixture f;
+        f.note(11, 0x11, 0, 2 * PageBytes);
+        f.host.completed.store(11);
+        const auto serial = sameSerial ? 11u : 12u;
+        f.host.onReadMirror = [&] {
+            if (f.host.reads != 1) return;
+            f.note(serial, 0x22, PageBytes - 32, 64);
+            f.host.completed.store(serial);
+        };
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false) && f.host.reads == 2,
+               "a replacement across the page boundary invalidates the fault copy even at equal serial");
+        Expect(f.held(serial, PageBytes), "the neighboring writer survives the obsolete wide copy");
+        Expect(f.core->HandleFault(f.host.base + PageBytes, false) && f.fresh(false, PageBytes), "the neighbor receives its own replacement");
+    }
+    {
+        FaultFixture f;
+        f.note(12, 0x20);
+        f.host.completed.store(12);
+        std::vector<std::byte> previous(f.host.shadow.size());
+        f.host.onReadMirror = [&] {
+            if (f.host.reads != 1) return;
+            previous.swap(f.host.shadow);
+            std::memset(f.host.mirror.data(), 0x21, PageBytes);
+        };
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false) && f.host.reads == 2 &&
+               std::ranges::all_of(previous, [](std::byte b) { return b == std::byte{}; }),
+               "a changed alias rejects the old copy without writing the retired view");
+    }
+    {
+        FaultFixture f;
+        f.note(13, 0x31);
+        f.host.completed.store(13);
+        f.host.onReadMirror = [&] { f.note(13, 0x31 + f.host.reads); };
+        Expect(!f.core->HandleFault(f.host.base, false) && f.held(13) && f.host.reads == MemoryCore::ResolveAttempts,
+               "continuous completed replacements cannot expose the final obsolete copy");
+        f.host.onReadMirror = {};
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false), "the latest stable writer lands after contention");
+    }
+    for (int replacement : {0, 1, 2, 3, 4}) {
+        FaultFixture f;
+        std::vector<std::byte> staging(MemoryCore::WriteBackSlots * PageBytes, std::byte{0x41});
+        std::vector<std::byte> previous(f.host.shadow.size());
+        const auto swapView = [&] {
+            previous.swap(f.host.shadow);
+            std::memset(f.host.mirror.data(), 0x43, PageBytes);
+        };
+        unsigned invalidations = 0;
+        f.core->SetWriteBackStaging(staging.data(), [&] {
+            if (++invalidations != 1) return;
+            if (replacement == 3) swapView();
+            if (replacement == 2) {
+                static_cast<void>(f.core->NoteWrittenBytes(f.host.base, PageBytes, 15));
+                std::memset(f.host.mirror.data(), 0x42, PageBytes);
+            }
+        });
+        f.note(14, 0x40);
+        f.host.completed.store(14);
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false), "prime staged writeback");
+        f.note(15, 0x41);
+        Expect(f.core->TakeWriteBacks(15).size() == 1, "a staging slot captured the first writer");
+        if (replacement == 1) f.note(15, 0x42);
+        if (replacement == 4) swapView();
+        f.host.completed.store(15);
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false), "a staged copy cannot hide an equal-serial replacement");
+        if (replacement >= 3) {
+            Expect(invalidations <= 1 && f.host.reads >= 2 && f.host.shadow[0] == std::byte{0x43} &&
+                   std::all_of(previous.begin(), previous.begin() + PageBytes, [](std::byte b) { return b == std::byte{0x40}; }),
+                   "a changed staging alias receives fresh bytes without touching the retired view");
+        } else {
+            Expect(f.host.reads == (replacement == 0 ? 1u : 2u), "only a current staging slot saves a mirror read");
+        }
+        f.core->SetWriteBackStaging(nullptr, {});
+    }
+}
+
+#ifdef _WIN32
 LONG WINAPI routeToGuestArena(EXCEPTION_POINTERS* info) {
     if (!GuestArena::GuestArenaHandleGpuFault_nid_no_patch(info)) return EXCEPTION_CONTINUE_SEARCH;
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -327,15 +502,18 @@ void testOwnedPagesLandOnFault() {
     fake.onReadMirror = [&] {
         static_cast<void>(core.NoteGpuWrite(base + 9 * PageBytes, PageBytes, ++nextSerial));
     };
+    const auto raced = base + 9 * PageBytes;
+    Expect(!core.HandleFault(raced + 0x10, false), "continuous replacements must decline the fault");
+    fake.onReadMirror = {};
+    Expect(core.Pages().StateOf(raced) == PageState::GpuOwned && protectionAt(raced) == PAGE_NOACCESS &&
+           core.Written().Pending(raced, PageBytes) == nextSerial, "an exhausted fault retains the latest pending writer and protection");
     std::thread contendedReader([&] {
-        const auto v = *reinterpret_cast<volatile std::uint8_t*>(base + 9 * PageBytes + 0x10);
+        const auto v = *reinterpret_cast<volatile std::uint8_t*>(raced + 0x10);
         static_cast<void>(v);
     });
     contendedReader.join();
-    fake.onReadMirror = {};
-    Expect(fake.shadow[9 * PageBytes + 0x10] == std::byte{0xc3}, "resolvePage lands completed mirror bytes on fallback when newer writes race");
-    Expect(core.Pages().StateOf(base + 9 * PageBytes) != PageState::GpuOwned, "resolvePage fallback opens page out of GpuOwned");
-    Expect(core.Written().Any(base + 9 * PageBytes, PageBytes), "resolvePage fallback preserves newer uncompleted GPU writes");
+    Expect(fake.shadow[9 * PageBytes + 0x10] == std::byte{0xc3} && !core.Written().Any(raced, PageBytes),
+           "the actual read fault lands the stable writer");
 
     RemoveVectoredExceptionHandler(handler);
     core.SetHost(nullptr);
@@ -426,6 +604,8 @@ int main() {
     testDiffHistoryAcrossReplacement();
     testTakeForGpuSplitsWholePagesFromEdges();
     testTakeForGpuAfterCompletionLeavesDirtyPagesOpen();
+    testFailedFaultsStayOwned();
+    testFreshFaultCopies();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();

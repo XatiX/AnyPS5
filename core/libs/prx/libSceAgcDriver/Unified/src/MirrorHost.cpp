@@ -29,7 +29,7 @@ namespace AgcDriver::Unified::Mirror {
 
 namespace {
 
-constexpr int LockTries = 400;
+constexpr auto RecordWait = std::chrono::milliseconds(200);
 
 std::chrono::milliseconds ownedWaitLimit() {
     static const auto limit = [] {
@@ -44,7 +44,7 @@ void noteLongWait(std::uint64_t serial, std::chrono::steady_clock::time_point st
     static std::atomic<std::uint32_t> lines{0};
     const auto spent = std::chrono::steady_clock::now() - started;
     if (spent < std::chrono::milliseconds(100) || lines.fetch_add(1, std::memory_order_relaxed) >= 64u) return;
-    std::fprintf(stderr, "[recode-owned-wait] a read fault waited %.0f ms for batch %llu (%s)\n", std::chrono::duration<double, std::milli>(spent).count(), static_cast<unsigned long long>(serial), reached ? "reached" : "gave up");
+    WriteFaultMessage("[recode-owned-wait] a read fault waited %.0f ms for batch %llu (%s)\n", std::chrono::duration<double, std::milli>(spent).count(), static_cast<unsigned long long>(serial), reached ? "reached" : "gave up");
 }
 
 constexpr int ViewSpins = 64;
@@ -158,25 +158,26 @@ public:
         return {GuestAllocations::GuestAllocationsMapGeneration_nid_postfix(), ResidencyService::Get().Removals()};
     }
 
+    bool ReadFaultMirror(std::uint64_t address, std::span<std::byte> out) override {
+        return readMirror(address, out, RecordWait / MemoryCore::ResolveAttempts);
+    }
+
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
+        return readMirror(address, out, RecordWait);
+    }
+
+    bool readMirror(std::uint64_t address, std::span<std::byte> out, std::chrono::milliseconds limit) {
         std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
-        if (!ResidencyService::Get().ReadsOffGpuMutex() && !GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) {
-            bool locked = false;
-            for (int tries = 0; tries < LockTries && !locked; ++tries) {
-                locked = recordLock.try_lock();
-                if (!locked) std::this_thread::sleep_for(std::chrono::microseconds(500));
-            }
-            if (!locked) {
-                if (!lockTimeoutSeen.exchange(true)) std::fprintf(stderr, "[recode-gpu-owned] a mirror read gave up waiting %d ms for the GPU mutex at 0x%llx; the page opens with its old bytes\n", LockTries / 2, static_cast<unsigned long long>(address));
-                return false;
-            }
+        if (!ResidencyService::Get().ReadsOffGpuMutex() && !Bypass() && !recordLock.try_lock_for(limit)) {
+            if (!lockTimeoutSeen.exchange(true)) WriteFaultMessage("[recode-gpu-owned] mirror read timed out waiting for the record mutex at 0x%llx\n", static_cast<unsigned long long>(address));
+            return false;
         }
         const std::array ranges{std::pair{address, static_cast<std::uint64_t>(out.size())}};
         const auto pieces = ResidencyService::Get().ReadBack(ranges);
         std::uint64_t covered = 0;
         for (const auto& piece : pieces) {
-            if (piece.guest < address || piece.guest + piece.bytes.size() > address + out.size()) continue;
-            std::memcpy(out.data() + (piece.guest - address), piece.bytes.data(), piece.bytes.size());
+            if (piece.guest != address + covered || piece.bytes.size() > out.size() - covered) return false;
+            std::memcpy(out.data() + covered, piece.bytes.data(), piece.bytes.size());
             covered += piece.bytes.size();
         }
         return covered == out.size();
@@ -216,6 +217,19 @@ public:
     std::byte* PatientView(std::uint64_t address, std::size_t bytes) override {
         return Mirror::PatientView(address, bytes);
     }
+
+#ifdef __linux__
+    std::byte* FaultView(std::uint64_t address, std::size_t bytes) override {
+        auto* view = View(address, bytes);
+        if (view != nullptr || Bypass()) return view;
+        const auto deadline = std::chrono::steady_clock::now() + ViewWaitLimit;
+        while (view == nullptr && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            view = View(address, bytes);
+        }
+        return view;
+    }
+#endif
 
     std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) override {
         return Mirror::ViewedPieces(address, size);

@@ -5245,6 +5245,22 @@ bool RecordMutexType::try_lock() {
     return true;
 }
 
+bool RecordMutexType::try_lock_for(std::chrono::milliseconds limit) {
+    if (try_lock()) return true;
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    waiters.fetch_add(1, std::memory_order_relaxed);
+    bool acquired = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (try_lock()) {
+            acquired = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    waiters.fetch_sub(1, std::memory_order_relaxed);
+    return acquired;
+}
+
 void RecordMutexType::unlock() {
     if (--depth == 0u) {
         owner.store(nullptr, std::memory_order_relaxed);
