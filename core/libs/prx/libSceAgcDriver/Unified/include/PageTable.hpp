@@ -19,7 +19,7 @@ inline constexpr std::uint64_t PageBytes = 0x1000;
 inline constexpr std::uint64_t RegionBytes = 0x400000;
 inline constexpr std::size_t RegionPages = RegionBytes / PageBytes;
 
-enum class PageState : std::uint8_t { Untracked, CpuClean, CpuDirty, GpuOwned, Reserved };
+enum class PageState : std::uint8_t { Untracked, CpuClean, CpuDirty, GpuOwned, Reserved, Arming };
 
 enum class Protection : std::uint8_t { ReadWrite, ReadOnly, NoAccess };
 
@@ -130,6 +130,7 @@ public:
     void MarkUnchangedOpen(std::uint64_t page);
     bool ClearUnchangedOpen(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool UnchangedOpenIn(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool TryOwnPlanes(std::span<const DirtyRange> planes, const std::function<bool(std::span<const ProtectionChange>)>& arm);
     GpuTake TakeForGpu(std::uint64_t address, std::uint64_t size, bool takeDirty = true);
     std::vector<ProtectionChange> MarkDeviceWritten(std::uint64_t address, std::uint64_t size, std::vector<std::uint64_t>* settledDirty = nullptr);
     std::vector<DirtyRange> GpuOwnedIn(std::uint64_t address, std::uint64_t size) const;

@@ -28,6 +28,8 @@ struct GpuWrittenCounts {
     std::uint64_t bytes = 0;
 };
 
+enum class WritePolicy { Normal, SettleBeforeHostWrite };
+
 class GpuWritten {
 public:
     struct Snapshot {
@@ -36,7 +38,9 @@ public:
     };
     [[nodiscard]] Snapshot Capture(std::uint64_t completed) const;
     [[nodiscard]] std::unique_lock<std::mutex> TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot);
-    std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
+    std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy = WritePolicy::Normal);
+    [[nodiscard]] bool MayNeedHostSettle(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool NeedsHostSettle(std::uint64_t address, std::uint64_t size) const;
     std::uint64_t TakeNoted(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     [[nodiscard]] std::uint64_t Pending(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool Empty() const { return !hasPieces.load(std::memory_order_acquire); }
@@ -53,6 +57,7 @@ private:
         std::uint64_t serial = 0;
         std::uint64_t lastNote = 0;
         std::uint64_t sequence = 0;
+        WritePolicy policy = WritePolicy::Normal;
     };
     using Pieces = std::map<std::uint64_t, Piece>;
 
@@ -69,6 +74,7 @@ private:
     mutable std::mutex mutex;
     Pieces pieces;
     std::atomic<bool> hasPieces{false};
+    std::atomic<bool> tracksHostWrites{false};
     std::array<std::uint32_t, RegionBuckets> regionCounts{};
     std::array<std::atomic<std::uint64_t>, RegionWords> regionBits{};
     std::atomic<std::uint32_t> widePieces{0};

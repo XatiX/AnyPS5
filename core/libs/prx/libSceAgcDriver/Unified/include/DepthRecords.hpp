@@ -103,6 +103,11 @@ public:
     [[nodiscard]] bool HasPendingUpdates() const {
         return !initialized || htileWritten.load(std::memory_order_acquire) || htileGpuWritten.load(std::memory_order_acquire) || writtenAspects.load(std::memory_order_acquire) != 0u || htileSaysCleared;
     }
+    void BlockExpand() { expandBlocked = true; }
+    [[nodiscard]] bool CanExpand() const {
+        return !expandBlocked && !Retired() && predecessors.empty() && !htileSaysCleared &&
+               !htileWritten.load(std::memory_order_acquire) && !htileGpuWritten.load(std::memory_order_acquire);
+    }
     void SetHtileSaysCleared(bool cleared) { htileSaysCleared = cleared; }
     [[nodiscard]] bool HtileSaysCleared() const { return htileSaysCleared; }
     [[nodiscard]] std::uint64_t PlaneBytes() const;
@@ -121,6 +126,7 @@ public:
     }
 
 private:
+    bool expandBlocked = false;
     std::vector<std::shared_ptr<DepthRecord>> predecessors;
     VkDevice device = VK_NULL_HANDLE;
     PFN_vkCreateImageView createView = nullptr;
@@ -223,7 +229,7 @@ struct DepthCounts {
 
 class DepthRecords {
 public:
-    [[nodiscard]] std::shared_ptr<DepthRecord> Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason);
+    [[nodiscard]] std::shared_ptr<DepthRecord> Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason, bool exclusive = false);
     [[nodiscard]] std::shared_ptr<DepthRecord> At(std::uint64_t address, bool& stencil);
     struct PrimaryEntry {
         std::uint64_t address = 0;
@@ -235,7 +241,7 @@ public:
     [[nodiscard]] std::shared_ptr<DepthArray> ArrayAt(const Graphics::Context& context, std::uint64_t address, std::uint32_t layers, std::uint32_t width, std::uint32_t height, std::uint64_t layerBytes, std::vector<std::shared_ptr<DepthRecord>>& sources);
     [[nodiscard]] std::shared_ptr<DepthRecord> LayerAt(std::uint64_t address, std::uint32_t layer);
     [[nodiscard]] std::vector<PendingGather> Gathers(std::uint64_t drawingDepth);
-    [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;
+    [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes, bool includeHtile = false) const;
     std::uint64_t ExtentSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;

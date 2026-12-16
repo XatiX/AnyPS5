@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include <algorithm>
@@ -66,8 +67,8 @@ void testPlaneReplacement() {
     constexpr auto count = 16u;
     const auto begin = host.base + middle;
     const auto track = [&](std::uint64_t serial) {
-        const auto mark = core->NoteGpuWrite(host.base, PageBytes, serial);
-        Expect(mark.owned.size() == 1 && mark.open.empty(), "the plane has a tracked owner");
+        const std::array ranges{DirtyRange{host.base, PageBytes}};
+        Expect(core->TryNotePlaneWrites(ranges, serial) && core->Pages().StateOf(host.base) == PageState::GpuOwned, "the plane has a tracked owner");
         host.mirror.fill(std::byte{0x41});
     };
     const auto check = [&](std::byte replacement, const char* message) {
@@ -78,8 +79,7 @@ void testPlaneReplacement() {
         Expect(!core->Written().Any(host.base, PageBytes), "completed plane has no pending notes");
     };
     const auto prepare = [&](std::uint64_t address, std::size_t size) {
-        core->PrepareHostWrite(address, size);
-        return true;
+        return core->PrepareHostWrite(address, size);
     };
     const auto replace = [&](unsigned serial, unsigned requested, unsigned stored, std::byte value, const char* message) {
         host.guest.fill(std::byte{});
@@ -115,6 +115,39 @@ void testPlaneReplacement() {
     host.completed = 10;
     core->FlushGpuWrites(host.base, PageBytes);
     check(std::byte{0x94}, "a later middle lands with both neighbours");
+    static_cast<void>(core->ConsumeDirty());
+    host.guest.fill(std::byte{});
+    track(11);
+    static_cast<void>(core->NoteDriverWrite(begin, count, begin, count));
+    std::fill_n(host.guest.data() + middle, count, std::byte{0xa5});
+    host.completed = 11;
+    core->FlushGpuWrites(host.base, PageBytes);
+    check(std::byte{0xa5}, "a landed driver write survives the older plane with both neighbours");
+    static_cast<void>(core->ConsumeDirty());
+    host.guest.fill(std::byte{});
+    track(12);
+    const auto waits = host.waits;
+    host.bypass = true;
+    Expect(!prepare(begin, count) && waits == host.waits, "the recording thread never waits on its own plane");
+    host.bypass = false;
+    host.failedWait = true;
+    Expect(!prepare(begin, count) && core->Written().Pending(host.base, PageBytes) == 12, "a failed wait leaves all notes");
+    host.failedWait = false;
+    host.failedRead = true;
+    Expect(!prepare(begin, count) && core->Written().Pending(host.base, PageBytes) == 12, "an unavailable mirror cannot open the plane");
+    Expect(core->Pages().StateOf(host.base) == PageState::GpuOwned && host.guest[middle] == std::byte{}, "failed preparation keeps ownership");
+    host.failedRead = false;
+    Expect(prepare(begin, count) && host.guest == host.mirror && !core->Written().Any(host.base, PageBytes), "a successful retry opens fresh bytes");
+    static_cast<void>(core->ConsumeDirty());
+    const std::array partial{DirtyRange{begin, count}};
+    Expect(!core->TryNotePlaneWrites(partial, 13) && !core->Written().Any(host.base, PageBytes), "a partial page leaves no speculative note");
+    const std::array full{DirtyRange{host.base, PageBytes}};
+    core->Pages().MarkUnchangedOpen(host.base);
+    Expect(!core->TryNotePlaneWrites(full, 13) && !core->Written().Any(host.base, PageBytes), "an open page leaves no speculative note");
+    static_cast<void>(core->Pages().ClearUnchangedOpen(host.base, PageBytes));
+    core->Pages().MarkWatched(host.base, PageBytes, 1);
+    Expect(!core->TryNotePlaneWrites(full, 13) && !core->Written().Any(host.base, PageBytes), "a watched page leaves no speculative note");
+    core->Pages().ClearWatched(host.base, PageBytes);
     const auto race = [&](unsigned first, unsigned second, bool throughHost) {
         static_cast<void>(core->ConsumeDirty());
         host.guest.fill(std::byte{});
@@ -145,8 +178,137 @@ void testPlaneReplacement() {
     };
     race(14, 15, false);
     race(16, 16, false);
+    race(17, 18, true);
+    race(19, 19, true);
+    static_cast<void>(core->ConsumeDirty());
+    std::vector<std::byte> staged(MemoryCore::WriteBackSlots * PageBytes, std::byte{0x41});
+    core->SetWriteBackStaging(staged.data(), {});
+    track(24);
+    host.completed = 24;
+    host.failedRead = true;
+    core->FlushGpuWrites(host.base, PageBytes);
+    host.failedRead = false;
+    const auto copies = core->TakeWriteBacks(24);
+    Expect(copies.size() == 1 && copies.front().page == host.base, "the original plane has staged bytes");
+    track(24);
+    host.mirror.fill(std::byte{0xca});
+    Expect(prepare(begin, count) && host.guest == host.mirror && !core->Written().Any(host.base, PageBytes),
+           "a replacement invalidates the older staged copy even at the same serial");
+    core->SetWriteBackStaging(nullptr, {});
     core->Unregister(host.base, PageBytes);
     core->SetHost(nullptr);
+}
+
+void testPlaneProtection() {
+    struct Host final : MemoryHost {
+        alignas(PageBytes) std::array<std::byte, 2 * PageBytes> guest{};
+        const std::uint64_t base = reinterpret_cast<std::uintptr_t>(guest.data());
+        std::uint64_t Completed() override { return 0; }
+        bool WaitFor(std::uint64_t) override { return false; }
+        bool ReadMirror(std::uint64_t, std::span<std::byte>) override { return false; }
+        std::byte* View(std::uint64_t address, std::size_t bytes) override {
+            if (address < base || address - base > guest.size() || bytes > guest.size() - (address - base)) return nullptr;
+            return guest.data() + (address - base);
+        }
+        void Upload(std::uint64_t, std::uint64_t) override {}
+        bool Bypass() override { return false; }
+    } host;
+    static std::array<Protection, 2> actual;
+    static std::uint64_t start;
+    static bool failSecond;
+    start = host.base;
+    actual.fill(Protection::ReadWrite);
+    failSecond = false;
+    auto core = std::make_unique<MemoryCore>();
+    core->Protection().Track([](std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
+        *held = false;
+        const auto next = static_cast<Protection>(protection);
+        for (auto at = address; at < address + bytes; at += PageBytes) {
+            const auto index = (at - start) / PageBytes;
+            if (index >= actual.size()) return false;
+            actual[index] = next;
+            if (index == 1 && failSecond && next == Protection::NoAccess) return false;
+        }
+        return true;
+    });
+    core->SetHost(&host);
+    core->Register(start, 2 * PageBytes);
+    static_cast<void>(core->ConsumeDirty());
+    const auto second = start + PageBytes;
+    const std::array planes{DirtyRange{start, PageBytes}, DirtyRange{second, PageBytes}};
+    const auto unchanged = [&] {
+        return !core->Written().Any(start, 2 * PageBytes) && core->Pages().StateOf(start) == PageState::CpuClean &&
+               core->Pages().StateOf(second) == PageState::CpuDirty &&
+               actual == std::array{Protection::ReadOnly, Protection::ReadWrite};
+    };
+    Expect(core->PrepareHostWrite(second, PageBytes) && unchanged(), "mixed clean and dirty protection is established");
+    core->Protection().NeverArm(second, PageBytes);
+    Expect(!core->TryNotePlaneWrites(planes, 20) && unchanged(), "an excluded second plane prevents either take");
+    core->Protection().AllowArm(second, PageBytes);
+    failSecond = true;
+    Expect(!core->TryNotePlaneWrites(planes, 21) && unchanged(), "partial protection failure restores both prior states and protections");
+    failSecond = false;
+    Expect(core->TryNotePlaneWrites(planes, 22) && actual == std::array{Protection::NoAccess, Protection::NoAccess},
+           "a successful retry protects both planes");
+    core->Protection().NeverArm(second, PageBytes);
+    Expect(!core->TryNotePlaneWrites(planes, 23) && core->Written().Pending(start, PageBytes) == 22 &&
+           core->Written().Pending(second, PageBytes) == 22, "an already owned excluded page preserves its previous writer");
+    core->Protection().AllowArm(second, PageBytes);
+    core->Unregister(start, 2 * PageBytes);
+    core->SetHost(nullptr);
+}
+
+void testHostGateRefusal() {
+    auto block = std::make_unique<std::byte[]>(16);
+    static bool gated = false;
+    static bool notified = false;
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch([](std::uintptr_t, std::size_t) {
+        gated = true;
+        return false;
+    });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) { notified = true; });
+    {
+        const GuestArena::HostWrite open(block.get(), 16);
+        Expect(gated && !open.Open() && !notified, "a declined plane write stops before exposing the destination");
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(nullptr);
+}
+
+void testWholePlaneOwnership() {
+    PageTable pages;
+    constexpr std::uint64_t base = 0x40000000u;
+    static_cast<void>(pages.Register(base, 2 * PageBytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(pages.ConsumeDirty(changes));
+    bool armed = false;
+    const auto arm = [&](std::span<const ProtectionChange> prior) {
+        armed = prior.size() == 1 && prior.front() == ProtectionChange{base, 2 * PageBytes, Protection::ReadOnly};
+        return armed;
+    };
+    const std::array ranges{DirtyRange{base, PageBytes}, DirtyRange{base + PageBytes, PageBytes}};
+    pages.MarkUnchangedOpen(base + PageBytes);
+    Expect(!pages.TryOwnPlanes(ranges, arm) && !armed && pages.StateOf(base) == PageState::CpuClean, "second plane refusal leaves the first untouched");
+    static_cast<void>(pages.ClearUnchangedOpen(base + PageBytes, PageBytes));
+    Expect(pages.TryOwnPlanes(ranges, arm) && armed && pages.StateOf(base) == PageState::GpuOwned &&
+           pages.StateOf(base + PageBytes) == PageState::GpuOwned, "both eligible planes move to GPU ownership");
+}
+
+void testHostSettleScope() {
+    GpuWritten written;
+    written.Note(0x1000, 0x100, 5, WritePolicy::SettleBeforeHostWrite);
+    const auto snapshot = written.Capture(5);
+    written.Note(0x1100, 0x100, 5, WritePolicy::SettleBeforeHostWrite);
+    Expect(!written.TakeForRead(0x1000, 0x200, snapshot), "a merged same-serial plane is newer than the read");
+    written.Discard(0x1100, 0x100);
+    const auto packet = written.Note(0x1040, 0x20, 5);
+    Expect(written.NeedsHostSettle(0x1000, 0x40) && written.NeedsHostSettle(0x1060, 0xa0) &&
+           !written.NeedsHostSettle(0x1040, 0x20), "only the two surviving plane spans require settlement");
+    Expect(!written.TakeForRead(0x1000, 0x40, snapshot), "a split plane keeps its newer merged note");
+    Expect(written.TakeNoted(0x1040, 0x20, packet) == 0x20, "same-batch packet keeps its own sequence");
+    written.Note(0x2000, 0x40, 8, WritePolicy::SettleBeforeHostWrite);
+    written.Note(0x2000, 0x40, 9);
+    Expect(!written.NeedsHostSettle(0x2000, 0x40) && written.Pending(0x2000, 0x40) == 9, "exact replacement resets the host policy");
 }
 
 void testNotedBytesArePending() {
@@ -214,6 +376,10 @@ void testDiscardDropsBytesTheCpuOverwrote() {
 }
 
 int main() {
+    testPlaneProtection();
+    testHostGateRefusal();
+    testWholePlaneOwnership();
+    testHostSettleScope();
     testPlaneReplacement();
     testNotedBytesArePending();
     testTakeWaitsForTheWritingBatch();

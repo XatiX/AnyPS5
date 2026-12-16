@@ -191,9 +191,15 @@ bool handleGuestFault(std::uintptr_t address, bool write) {
     return handled;
 }
 
-void prepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
-    MemoryCore::Get().PrepareHostWrite(address, bytes);
+bool prepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
+    return MemoryCore::Get().PrepareHostWrite(address, bytes);
 }
+
+#ifdef __linux__
+void notifyGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
+    static_cast<void>(prepareGuestHostWrite(address, bytes));
+}
+#endif
 
 [[maybe_unused]] bool tryPrepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
     return MemoryCore::Get().TryPrepareHostWrite(address, bytes);
@@ -216,14 +222,15 @@ bool MemoryCore::Install() {
     LibcRegisterFailureReport_nid_no_patch(reportDeclinedFaults);
 #ifdef _WIN32
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
-    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(prepareGuestHostWrite);
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(prepareGuestHostWrite);
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite);
     if (std::getenv("APS5_RECODE_NO_PROTECT_OWNER") == nullptr) protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
     return true;
 #else
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
-    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(prepareGuestHostWrite);
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(prepareGuestHostWrite);
 #ifdef __linux__
+    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(notifyGuestHostWrite);
     if (std::getenv("APS5_RECODE_NO_PROTECT_OWNER") == nullptr) {
         protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
         protector.KeepStacksDirty(pages, GuestArena::GuestArenaStackIn_nid_postfix, [this] {
@@ -256,6 +263,7 @@ void MemoryCore::AdvanceFrame() {
 
 void MemoryCore::Uninstall() {
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
 #if defined(_WIN32) || defined(__linux__)
@@ -1029,14 +1037,22 @@ bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
     return !held || declined(address, write, state, "opened, but a mapped view holds the page read-only");
 }
 
-void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
-    if (size == 0) return;
+bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return true;
+    if (address + size < address) return false;
+    const auto firstPage = address & ~(PageBytes - 1);
+    const auto lastPage = (address + size - 1u) & ~(PageBytes - 1);
+    const auto span = lastPage - firstPage + PageBytes;
+    if (written.NeedsHostSettle(firstPage, span)) {
+        auto* current = host.load(std::memory_order_acquire);
+        if (current == nullptr || current->Bypass() || CoreMutex::HeldByThisThread() ||
+            std::this_thread::get_id() == resolverThread || !SettleGpuWrites(firstPage, span)) return false;
+    }
     consumeEpoch.fetch_add(1, std::memory_order_release);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
     const auto end = address + size;
-    const auto firstPage = address & ~(PageBytes - 1);
     std::vector<std::pair<std::uint64_t, std::byte*>> resolvedViews;
     if (auto* current = host.load(std::memory_order_acquire); current != nullptr && !pages.NoGpuOwnedIn(address, size)) {
         for (auto page = firstPage; page < end; page += PageBytes) {
@@ -1050,6 +1066,7 @@ void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         return nullptr;
     };
     MemoryCoreHold lock(mutex);
+    if (written.NeedsHostSettle(firstPage, span)) return false;
     std::vector<ProtectionChange> changes;
     for (auto page = firstPage; page < end; page += PageBytes) {
         const auto state = pages.StateOf(page);
@@ -1069,12 +1086,13 @@ void MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     protector.Apply(changes);
     consumeEpoch.fetch_add(1, std::memory_order_release);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) {
     const auto note = [&](FastHostWrite kind) { fastHostWrites[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed); };
     if (size == 0) return true;
-    if (!lockFreeFaults()) {
+    if (!lockFreeFaults() || written.MayNeedHostSettle(address, size)) {
         note(FastHostWrite::Locked);
         return false;
     }
@@ -1086,7 +1104,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
     bool opens = false;
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
         const auto state = pages.StateOf(page);
-        if (state == PageState::GpuOwned) {
+        if (state == PageState::GpuOwned || state == PageState::Arming) {
             note(FastHostWrite::GpuOwned);
             return false;
         }
@@ -1108,7 +1126,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
         for (int attempt = 0;; ++attempt) {
             const auto state = pages.StateOf(page);
-            if (state == PageState::GpuOwned || attempt == 4) {
+            if (state == PageState::GpuOwned || state == PageState::Arming || attempt == 4) {
                 note(state == PageState::GpuOwned ? FastHostWrite::GpuOwned : FastHostWrite::Raced);
                 return false;
             }

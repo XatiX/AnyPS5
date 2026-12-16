@@ -48,6 +48,7 @@ namespace {
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteHook{nullptr};
+std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteGate{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteFastHook{nullptr};
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::Count)> hostWriteCounts{};
 
@@ -959,12 +960,14 @@ bool beginFastHostWrite(void* pointer, std::size_t bytes) {
         countHostWrite(HostWriteCount::SlowStackDepth);
     }
     bool fast = true;
-    if (const auto prepare = gpuHostWriteHook.load(std::memory_order_acquire); prepare != nullptr) {
+    const auto gate = gpuHostWriteGate.load(std::memory_order_acquire);
+    if (const auto prepare = gpuHostWriteHook.load(std::memory_order_acquire); prepare != nullptr || gate != nullptr) {
         const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
         if (quick == nullptr || !quick(address, bytes)) {
             fast = false;
             countHostWrite(HostWriteCount::SlowCore);
-            prepare(address, bytes);
+            if (gate != nullptr && !gate(address, bytes)) return finish(HostWriteCount::Slow, false);
+            if (prepare != nullptr) prepare(address, bytes);
         }
     }
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr) hook(address, bytes);
@@ -1535,6 +1538,10 @@ std::uint8_t* GuestArenaViewAddress_nid_no_patch(std::uintptr_t address, std::si
     return resolver != nullptr && bytes != 0 ? resolver(address, bytes) : nullptr;
 }
 
+void GuestArenaSetGpuHostWriteGate_nid_no_patch(bool (*hook)(std::uintptr_t address, std::size_t bytes)) {
+    gpuHostWriteGate.store(hook, std::memory_order_release);
+}
+
 void GuestArenaSetGpuHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes)) {
     gpuHostWriteHook.store(hook, std::memory_order_release);
 }
@@ -1604,6 +1611,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
         return true;
     }
 #endif
+    if (const auto gate = gpuHostWriteGate.load(std::memory_order_acquire); gate != nullptr && bytes != 0 && !gate(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return false;
     if (const auto hook = gpuHostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #ifdef __APPLE__

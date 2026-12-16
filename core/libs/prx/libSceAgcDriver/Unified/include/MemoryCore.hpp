@@ -228,7 +228,7 @@ public:
     void AdvanceFrame();
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
-    void PrepareHostWrite(std::uint64_t address, std::uint64_t size);
+    bool PrepareHostWrite(std::uint64_t address, std::uint64_t size);
     enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
@@ -241,6 +241,7 @@ public:
         auto* current = host.load(std::memory_order_acquire);
         return current != nullptr ? current->Completed() : 0u;
     }
+    [[nodiscard]] bool TryNotePlaneWrites(std::span<const DirtyRange> planes, std::uint64_t serial);
     GpuWriteMark NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty = true);
     bool BumpWrittenSerial(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     void NoteLandedGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial);

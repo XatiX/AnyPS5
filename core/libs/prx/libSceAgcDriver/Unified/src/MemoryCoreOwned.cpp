@@ -234,6 +234,32 @@ bool MemoryCore::BumpWrittenSerial(std::uint64_t address, std::uint64_t size, st
     return true;
 }
 
+bool MemoryCore::TryNotePlaneWrites(std::span<const DirtyRange> planes, std::uint64_t serial) {
+    auto* current = host.load(std::memory_order_acquire);
+    if (serial == 0u || current == nullptr || planes.empty()) return false;
+    for (const auto& [address, size] : planes) {
+        if (size == 0u || address + size < address || !current->PatientView(address, static_cast<std::size_t>(size))) return false;
+    }
+    MemoryCoreHold lock(mutex);
+    if (!pages.TryOwnPlanes(planes, [this](std::span<const ProtectionChange> prior) {
+            return protector.ArmPlanes(prior);
+        })) return false;
+    for (auto prev = lastGpuWriteSerial.load(std::memory_order_relaxed); serial > prev && !lastGpuWriteSerial.compare_exchange_weak(prev, serial, std::memory_order_release, std::memory_order_relaxed);) {
+    }
+    for (const auto& [address, size] : planes) {
+        if (!writeBacks.empty() || !preImages.empty()) {
+            for (auto page = address; page < address + size; page += PageBytes) {
+                preImages.erase(page);
+                if (const auto back = writeBacks.find(page); back != writeBacks.end()) back->second.serial = 0;
+            }
+        }
+        written.Note(address, size, serial, WritePolicy::SettleBeforeHostWrite);
+        ownedPages.fetch_add(size / PageBytes, std::memory_order_relaxed);
+    }
+    readableGen.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
 GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint64_t serial, bool takeDirty) {
     GpuWriteMark mark;
     if (size == 0) return mark;

@@ -40,6 +40,7 @@ public:
     [[nodiscard]] static bool SectionBacked(std::uint64_t address);
     [[nodiscard]] static std::vector<DirtyRange> ReadableRanges(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] static bool ReadableSpan(std::uint64_t address, std::uint64_t& begin, std::uint64_t& end);
+    [[nodiscard]] bool ArmPlanes(std::span<const ProtectionChange> prior);
     std::size_t Apply(std::span<const ProtectionChange> changes, bool* held = nullptr);
     bool Open(std::uint64_t address, std::uint64_t size, bool* held = nullptr);
     void Defer(std::span<const ProtectionChange> changes);

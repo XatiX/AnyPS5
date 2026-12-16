@@ -77,6 +77,7 @@ bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters
 bool RecordPrecheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordResolved(const Graphics::Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason);
 bool RecordColorMetadataPass(const Graphics::Context& context, const Graphics::ColorMetadataPass& pass, std::string& reason);
+bool RecordDepthExpandPass(const Graphics::Context& context, const Graphics::DepthExpandPass& pass, std::string& reason);
 void NoteRecordFrame();
 [[nodiscard]] bool RunNotesPending();
 void NoteLoopItem(std::uint32_t queue, std::uint64_t run, bool operation);

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
@@ -606,9 +607,14 @@ void DepthRecords::overlapping(std::uint64_t address, std::uint64_t bytes, std::
     }
 }
 
-bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes) const {
+bool DepthRecords::Overlaps(std::uint64_t address, std::uint64_t bytes, bool includeHtile) const {
     std::lock_guard lock(mutex);
     indexExtents();
+    if (includeHtile && bytes != 0u && address < maxHtile && minHtile < address + bytes) {
+        for (const auto& span : htileSpans) {
+            if (address < span.end && span.begin < address + bytes) return true;
+        }
+    }
     if (extents.empty() || bytes == 0u) return false;
     const auto end = address + bytes;
     if (end <= extents.front().begin || address >= extents.back().reach) return false;
@@ -1021,7 +1027,7 @@ std::vector<PendingGather> DepthRecords::Gathers(std::uint64_t drawingDepth) {
     return found;
 }
 
-std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason) {
+std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context, const Graphics::DepthTarget& target, std::string& reason, bool exclusive) {
     if (target.samples != 1u) {
         reason = "multisampled depth target";
         std::lock_guard lock(mutex);
@@ -1038,7 +1044,23 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     const auto newDepthBytes = planeBytes(key, target.depthSwizzle);
     const auto newStencilBytes = key.stencilAddress != 0u ? stencilBytes(key, target.depthSwizzle) : 0u;
     std::lock_guard lock(mutex);
-    if (const auto found = records.find(key); found != records.end()) {
+    const auto found = records.find(key);
+    if (exclusive) {
+        const DepthBacking source{{{key.address, newDepthBytes}, {key.stencilAddress, newStencilBytes},
+                                   {key.htileAddress, HtileBlockBytes(key.width, key.height)}}};
+        for (auto it = records.begin(); it != records.end(); ++it) {
+            if (it == found) continue;
+            const auto& [held, record] = *it;
+            const DepthBacking owner{{{held.address, record->PlaneBytes()}, {held.stencilAddress, record->StencilBytes()},
+                                      {held.htileAddress, record->HtileBytes()}}};
+            if (AliasesDepth(source, owner)) {
+                reason = "depth expand conflicts with another record or its HTILE";
+                counts.refused++;
+                return nullptr;
+            }
+        }
+    }
+    if (found != records.end()) {
         counts.found++;
         return found->second;
     }

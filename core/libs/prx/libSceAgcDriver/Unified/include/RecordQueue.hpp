@@ -22,6 +22,7 @@ struct Submission;
 
 namespace AgcDriver::Graphics {
 struct ColorMetadataPass;
+struct DepthExpandPass;
 }
 
 namespace AgcDriver::Unified::Resolve {
@@ -41,6 +42,8 @@ struct Item {
     std::uint32_t sampleDumpBlocks = 0;
     std::vector<std::byte> payload;
     std::shared_ptr<const Graphics::ColorMetadataPass> colorMetadataPass;
+    std::shared_ptr<const Graphics::DepthExpandPass> depthExpandPass;
+    [[nodiscard]] bool ReplacesDraw() const { return colorMetadataPass != nullptr || depthExpandPass != nullptr; }
 };
 
 struct QueueCounts {

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
@@ -1176,6 +1177,14 @@ public:
         }
     }
 
+    static std::optional<Graphics::DepthExpandPass> depthExpandOf(const QueueState& state) {
+        try {
+            return Graphics::DecodeDepthExpandPass(state);
+        } catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
+    }
+
     static Loop::Item loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
         Loop::Ensure(operation.queue);
         if (operation.kind == OpKind::Flip) {
@@ -1304,6 +1313,23 @@ public:
                 if (Loop::OwnsLoop()) {
                     auto item = loopItem(operation, nullptr, state);
                     item.colorMetadataPass = std::make_shared<Graphics::ColorMetadataPass>(*metadata);
+                    Loop::QueueFor(operation.queue).Push(std::move(item));
+                    notePushed(operation);
+                    return;
+                }
+            } else if (operation.kind == OpKind::Draw && Loop::OwnsLoop()) {
+                if (auto expand = depthExpandOf(state.Live())) {
+                    drainQueue(operation.queue, 0u, false, "awaiting builds: before a depth expand pass");
+                    auto item = loopItem(operation, nullptr, state);
+                    item.depthExpandPass = std::make_shared<Graphics::DepthExpandPass>(*expand);
+                    if (item.parameters && !item.parameters->indirect && item.parameters->indexCount && item.parameters->instanceCount && tracksWriters()) {
+                        ResolvedDraw writes;
+                        const auto& source = expand->source;
+                        const auto texel = source.format == VK_FORMAT_D16_UNORM || source.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
+                        if (expand->destination) writes.uses.push_back({expand->destination, Graphics::DepthSliceBytes(source.extent, texel), true, true});
+                        if (expand->stencilDestination) writes.uses.push_back({expand->stencilDestination, Graphics::DepthSliceBytes(source.extent, 1u), true, true});
+                        noteWriters(operation, &writes);
+                    }
                     Loop::QueueFor(operation.queue).Push(std::move(item));
                     notePushed(operation);
                     return;
