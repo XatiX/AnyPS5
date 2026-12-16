@@ -61,7 +61,7 @@ public:
 
         Range Select() {
             used = true;
-            selected = full;
+            selected = {begin, end - begin};
             return selected;
         }
     };
