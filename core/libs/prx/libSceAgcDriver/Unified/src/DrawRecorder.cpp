@@ -7665,6 +7665,23 @@ private:
             }
             VkImage storageImage = VK_NULL_HANDLE;
             bool storageKept = false;
+            if ((deferred.request.flags & Heap::RequestFlag::Atomic64) != 0u) {
+                const auto& program = stage.program;
+                if (!ownsImages() || !program.result || !program.result->directHeap ||
+                    (program.stage != ShaderRecompiler::ShaderStage::Compute && program.stage != ShaderRecompiler::ShaderStage::Fragment)) {
+                    reason = "64-bit image atomic without direct storage";
+                    return false;
+                }
+                if (!context.imageInt64Atomics) {
+                    const auto locks = std::ranges::count_if(program.result->specialization, [](const auto& constant) {
+                        return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id);
+                    });
+                    if (locks != ShaderRecompiler::PipelineSpecialization::AtomicLockTableWords) {
+                        reason = "64-bit image atomic without lock specialization";
+                        return false;
+                    }
+                }
+            }
             auto record = ownsImages() ? ownedStorage(context, deferred.request, slot, stage.program.codeAddress, &storageImage, &storageKept, hasHoist ? &hoist : nullptr) : Resolve::BindDeferredRecord(deferred.request, slot);
             if (record == nullptr && Downgrades::Active() && Resolve::StorageRecordShape(deferred.request)) Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::StorageRecordMissing, deferred.index, "bound from the existing cache");
             const bool storageWritten = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
@@ -13056,7 +13073,12 @@ private:
     std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut = nullptr, bool* keptOut = nullptr, const SampledHoist* hoist = nullptr) {
         auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
         if (table == nullptr) return nullptr;
-        const bool memoizes = hoist != nullptr ? (hoist->memoizes && ownsStorage()) : (memoizesSampled() && ownsStorage() && targetTraceList().empty() && !Downgrades::Watching());
+        const bool wide = (request.flags & Heap::RequestFlag::Atomic64) != 0u;
+        if (wide && (request.resource == Heap::NoSlot || context.recorder == nullptr || Images::Atomic64StorageFormat(context) == VK_FORMAT_UNDEFINED)) {
+            noteRefusedImage("unsupported 64-bit storage atomic");
+            return nullptr;
+        }
+        const bool memoizes = !wide && (hoist != nullptr ? (hoist->memoizes && ownsStorage()) : (memoizesSampled() && ownsStorage() && targetTraceList().empty() && !Downgrades::Watching()));
         const SampledMemoKey memoKey{request.kind, request.words, request.flags};
         const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 53u) & (storageFastPtrs.size() - 1u);
         if (memoizes) {
@@ -13165,7 +13187,15 @@ private:
         askOrigin = "storage";
         totals.storageSplit[0] += elapsed(missMark);
         missMark = TickClock::now();
-        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
+        if (wide) {
+            for (const auto& held : table->Overlapping(surface.address, surface.bytes)) {
+                if (!held->retired && (held->key != surface || (held->gpuNewer && table->ChangedSinceWrite(*held)))) {
+                    noteRefusedImage("ambiguous prior content for 64-bit storage atomic");
+                    return nullptr;
+                }
+            }
+        }
+        auto record = ownedRecord(context, *table, surface, why, &layer, &absorbed, !wide && (request.flags & Heap::RequestFlag::Written) != 0u ? &replaced : nullptr);
         totals.storageSplit[1] += elapsed(missMark);
         missMark = TickClock::now();
         bool created = false;
@@ -13174,7 +13204,7 @@ private:
             record = table->Create(surface, request.words, why, true);
             created = record != nullptr;
             poisonRecord(context, record.get());
-            if ((replaced || ((request.flags & Heap::RequestFlag::Written) != 0u && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u))) && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
+            if (!wide && (replaced || ((request.flags & Heap::RequestFlag::Written) != 0u && clearsTransientWrites() && Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u))) && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record);
             record = table->Seed(record);
             if (record != nullptr) {
                 if (seedsStorageRecords() && context.recorder != nullptr) {
@@ -13182,6 +13212,17 @@ private:
                     totals.storageRecordsSeeded++;
                 }
                 absorbLayers(context, *table, record, absorbed);
+            }
+        }
+        if (wide && record != nullptr) {
+            if (record->key != surface || layer != 0u || record->retired || !record->seeded) return nullptr;
+            if (!record->gpuNewer) static_cast<void>(table->RefreshIfChanged(record));
+            if (table->HasWork()) drainSurfaces(context, *context.recorder);
+            const auto* original = dynamic_cast<const Images::VulkanSurface*>(record->device.get());
+            if (record->state != Images::State::Ready || original == nullptr || original->DeviceContext().device != context.device ||
+                (!original->Initialized() && !original->PendingClear())) {
+                noteRefusedImage("unavailable prior content for 64-bit storage atomic");
+                return nullptr;
             }
         }
         if (record != nullptr && record->device != nullptr && !record->device->SupportsStorage()) {

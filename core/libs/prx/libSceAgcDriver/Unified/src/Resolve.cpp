@@ -95,9 +95,14 @@ bool recordStorageShape(std::uint32_t shape) {
     return shape == Image1DShape || shape == Image1DArrayShape || shape == Image2DShape || shape == Image2DArrayShape || (shape == Image3DShape && storageShapeRecords());
 }
 
-bool recordStorageAtomics(std::uint32_t flags) {
-    if ((flags & Heap::RequestFlag::Atomic64) != 0u) return false;
-    return (flags & Heap::RequestFlag::Atomic) == 0u || storageShapeRecords();
+bool recordStorageAtomics(const Heap::SlotRequest& request) {
+    namespace Flag = Heap::RequestFlag;
+    if ((request.flags & Flag::Atomic64) == 0u) return (request.flags & Flag::Atomic) == 0u || storageShapeRecords();
+    constexpr auto wide2D = Heap::LastSampledKind + 1u + 3u * StorageShapes + Image2DShape;
+    if (!storageShapeRecords() || request.resource == Heap::NoSlot || request.kind != wide2D ||
+        request.flags != (Flag::Storage | Flag::Written | Flag::Atomic64)) return false;
+    const auto decoded = Graphics::TryDecodeTextureResource(request.words);
+    return !decoded.rejection && Images::Atomic64Resource(decoded.resource);
 }
 
 Images::StorageShape storageShapeOf(std::uint32_t shape) {
@@ -1431,14 +1436,14 @@ public:
 
 
     std::shared_ptr<Images::Surface> BindDeferredRecord(const Heap::SlotRequest& request, std::uint32_t& slot) {
-        if (table == nullptr) return nullptr;
+        if (table == nullptr || (request.flags & Heap::RequestFlag::Atomic64) != 0u) return nullptr;
         auto record = storageRecordFor(request);
         if (record == nullptr) return nullptr;
         return BindRecordSlot(request, std::move(record), slot);
     }
 
     static bool StorageRecordShape(const Heap::SlotRequest& request) {
-        if (!storageRecordsOn() || !recordStorageAtomics(request.flags)) return false;
+        if (!storageRecordsOn() || !recordStorageAtomics(request)) return false;
         return recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes);
     }
 
@@ -1451,7 +1456,9 @@ public:
             const auto shape = (request.kind - Heap::LastSampledKind - 1u) % StorageShapes;
             const auto resource = Graphics::DecodeTextureResource(request.words);
             const auto mip = std::min(request.flags >> Heap::RequestFlag::MipShift, std::max(resource.mipCount, 1u) - 1u);
-            const auto view = vulkan->ShapedStorageView(mip, storageShapeOf(shape), (request.flags & Heap::RequestFlag::UintView) != 0u, (request.flags & Heap::RequestFlag::Atomic) != 0u, why, layer + resource.baseArray, resource.format);
+            const bool wide = (request.flags & Heap::RequestFlag::Atomic64) != 0u;
+            if (wide && (!StorageRecordShape(request) || layer != 0u || record->retired || !record->seeded || record->state != Images::State::Ready)) return noteRecordRefusal("unprepared 64-bit atomic storage");
+            const auto view = vulkan->ShapedStorageView(mip, storageShapeOf(shape), (request.flags & Heap::RequestFlag::UintView) != 0u, (request.flags & Heap::RequestFlag::Atomic) != 0u, why, layer + resource.baseArray, resource.format, wide);
             if (view == VK_NULL_HANDLE) return noteRecordRefusal(why);
             slot = table->ImageSlot(request.kind, {reinterpret_cast<std::uint64_t>(view), static_cast<std::uint32_t>(VK_IMAGE_LAYOUT_GENERAL), record->device});
             if (slot == Heap::NoSlot) return noteRecordRefusal("image heap full");
@@ -1498,11 +1505,12 @@ private:
 
     std::shared_ptr<Images::Surface> storageRecordFor(const Heap::SlotRequest& request) {
         if (!storageRecordsOn() || surfaces == nullptr) return nullptr;
-        if (!recordStorageAtomics(request.flags)) return noteStaticRecordRefusal(StaticRefusalAtomic, "atomic storage");
+        if (!recordStorageAtomics(request)) return noteStaticRecordRefusal(StaticRefusalAtomic, "atomic storage");
         if (!recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes)) return noteStaticRecordRefusal(StaticRefusalShape, "storage shape");
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
         if (!key.has_value()) return noteRecordRefusal("storage key: " + why);
+        if ((request.flags & Heap::RequestFlag::Atomic64) != 0u && !surfaces->Holds(key->surface.address, key->surface.bytes)) return nullptr;
         const auto found = surfaces->Find(key->surface, request.words, why);
         if (!found.has_value()) return noteRecordRefusal("storage surface: " + why);
         if (found->surface == nullptr) return noteStaticRecordRefusal(StaticRefusalOtherOwner, "storage written by another owner");
