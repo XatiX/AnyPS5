@@ -1,3 +1,6 @@
+#ifdef ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
+#endif
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -72,6 +75,9 @@ LibraryStore& Libraries() {
 }
 
 void runJobs(LibraryStore& store) {
+#ifdef ANYPS5_UNIFIED
+    Unified::CpuCacheProfile::PinPipelineBuilder("pipeline relink");
+#endif
     std::unique_lock lock(store.mutex);
     for (;;) {
         store.work.wait(lock, [&] { return !store.jobs.empty() || store.stopping; });

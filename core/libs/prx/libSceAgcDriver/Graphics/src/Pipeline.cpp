@@ -1,3 +1,6 @@
+#ifdef ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
+#endif
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -2260,6 +2263,9 @@ std::size_t deferredPipelineWords() {
 }
 
 void runDeferredBuilds() {
+#ifdef ANYPS5_UNIFIED
+    Unified::CpuCacheProfile::PinPipelineBuilder("pipeline build");
+#endif
     auto& builds = deferredBuilds();
     for (;;) {
         std::unique_ptr<DeferredPipelineBuild> job;
