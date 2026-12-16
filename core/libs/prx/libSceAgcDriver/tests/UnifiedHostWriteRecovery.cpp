@@ -59,8 +59,12 @@ void interruptedWrites(MemoryCore& core) {
     } catch (const TestError&) {
     }
     core.Protection().Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
+    const bool opening = core.Pages().HasOpeningFaults();
+    Expect(!opening, "failed tracker open must finish its write fault");
+    // An unmatched opening would block settle. Only the failed control needs cleanup.
+    if (opening) core.Pages().EndWriteFault(second);
     const auto dirty = core.ConsumeDirty();
-    Expect(!core.Pages().HasPendingFaults(), "failed tracker open must finish its write fault");
+    Expect(!core.Pages().HasPendingFaults(), "consume must drain the interrupted write");
     Expect(dirty == std::vector<DirtyRange>{{second, PageBytes}} && tracked(second), "interrupted write must be consumed and rearmed");
     core.Unregister(first, 2 * PageBytes);
     ::munmap(memory, 2 * PageBytes);

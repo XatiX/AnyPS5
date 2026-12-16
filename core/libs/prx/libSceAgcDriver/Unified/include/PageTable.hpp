@@ -162,6 +162,7 @@ public:
     [[nodiscard]] std::vector<DirtyRange> WatchedRunsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) const;
     std::vector<ProtectionChange> DemoteIdleWatched(std::uint64_t frame, std::uint64_t idleFrames);
     [[nodiscard]] std::size_t DirtyPages() const;
+    [[nodiscard]] bool HasOpeningFaults() const { return openingFaults.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0u || openingFaults.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
