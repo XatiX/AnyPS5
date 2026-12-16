@@ -1,10 +1,10 @@
 #include "prx/libc/include/StoryState.hpp"
+#include "prx/libc/include/StoryWait.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -98,20 +98,31 @@ extern "C" void StoryStateFormat_nid_no_patch(const StoryFrameSnapshot* frame, c
 
 extern "C" void StoryPrinterStart_nid_no_patch() noexcept {
     static const bool started = [] {
-        const char* every = std::getenv("APS5_STORY_EVERY");
-        const double asked = every != nullptr ? std::atof(every) : 0.0;
-        const double period = asked >= 1.0 ? asked : 10.0;
+        const double period = StoryEvery_nid_no_patch();
         try {
             std::thread([period] {
-                const auto start = std::chrono::steady_clock::now();
+                constexpr std::size_t WaitLines = 16384;
+                const auto waits = std::make_unique<char[]>(WaitLines);
+                const auto snapshot = std::make_unique<WaitStory>();
                 const auto frame = std::make_unique<StoryFrameSnapshot>();
                 const auto lines = std::make_unique<char[]>(8192);
-                for (auto next = start;;) {
+                for (auto next = std::chrono::steady_clock::now();;) {
                     next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(period));
                     std::this_thread::sleep_until(next);
                     StoryFrameTake_nid_no_patch(frame.get());
-                    StoryStateFormat_nid_no_patch(frame.get(), nullptr, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), period, lines.get(), 8192);
+                    waits[0] = '\0';
+                    StoryWaitReport_nid_no_patch(waits.get(), WaitLines, snapshot.get());
+                    StoryWait wait{snapshot->readBytes, snapshot->errors, nullptr, nullptr, 0.0};
+                    for (std::uint32_t index = 0; index < std::min<std::uint32_t>(snapshot->threadCount, 4); ++index) {
+                        const auto& thread = snapshot->threads[index];
+                        if (!thread.main) continue;
+                        wait.mainFunction = thread.fn;
+                        wait.mainObject = thread.object;
+                        wait.mainSeconds = thread.seconds;
+                    }
+                    StoryStateFormat_nid_no_patch(frame.get(), &wait, StorySeconds_nid_no_patch(), period, lines.get(), 8192);
                     std::fputs(lines.get(), stderr);
+                    std::fputs(waits.get(), stderr);
                     std::fflush(stderr);
                     {
                         std::lock_guard lock(Last().mutex);
