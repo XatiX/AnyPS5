@@ -34,7 +34,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
-#include "prx/libSceAgcDriver/Unified/include/DataRing.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FrozenIndices.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LabelImports.hpp"
@@ -1021,6 +1021,10 @@ struct Totals {
     std::uint64_t knownPendingCopyRefused = 0;
     std::uint64_t inputsWritten = 0;
     std::uint64_t inputsCopied = 0;
+    std::uint64_t inputsFrozen = 0;
+    std::uint64_t frozenFullPages = 0;
+    std::uint64_t frozenSelectedPages = 0;
+    std::uint64_t inputsRestored = 0;
     std::uint64_t inputsMirrored = 0;
     std::uint64_t storageRecordsSeeded = 0;
     std::uint64_t poisonedRecords = 0;
@@ -2154,12 +2158,7 @@ bool refusesGpuWrittenCopies() {
     return refuses;
 }
 
-struct DrawInput {
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceSize offset = 0;
-};
-
-enum class InputSource : std::uint8_t { Refused, Written, Mirrored, Aliased };
+enum class InputSource : std::uint8_t { Refused, Written, Mirrored, Aliased, Frozen };
 
 bool mirrorMode() {
     return Mirror::WritesEnabled();
@@ -2217,7 +2216,7 @@ std::atomic<std::uint64_t>& inputConsumes() {
     return count;
 }
 
-std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, std::uint64_t submission = 0u, bool vertex = false) {
+std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address, std::uint64_t bytes, InputSource& source, std::uint64_t submission = 0u, bool vertex = false, FrozenIndices::Window* window = nullptr) {
     source = InputSource::Refused;
     if (!mirrorMode()) return std::nullopt;
     auto& pages = MemoryCore::Get().Pages();
@@ -2304,7 +2303,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
             RouteMemory::ConsumeNow();
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         } else {
-            const std::array range{std::pair<std::uint64_t, std::uint64_t>{address, bytes}};
+            const std::array range{window ? window->Select() : FrozenIndices::Range{address, bytes}};
             VertexPageHashes* hashes = nullptr;
 #ifdef __linux__
             static const bool reuse = [] {
@@ -2395,6 +2394,7 @@ void mergeInputsInto(std::vector<InputRange>& ranges, std::vector<std::pair<std:
 
 void countInput(Totals& totals, InputSource source) {
     switch (source) {
+        case InputSource::Frozen: ++totals.inputsFrozen; break;
         case InputSource::Written: ++totals.inputsWritten; break;
         case InputSource::Mirrored: ++totals.inputsMirrored; break;
         case InputSource::Aliased: ++totals.inputsAliased; break;
@@ -2443,6 +2443,62 @@ std::optional<Graphics::State> maskedOutputs(const Graphics::State& state, std::
 std::uint64_t vertexAddress(const ShaderRecompiler::VertexAttribute& attribute) {
     const auto& fields = attribute.resource.fields;
     return fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
+}
+
+bool frozenIndicesEnabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("APS5_RECODE_FROZEN_INDICES");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+bool freezeIndices(FrozenIndices& frozen, std::vector<std::byte>& scratch, Graphics::Recorder& recorder,
+                   const Pm4::DrawParameters& parameters, std::span<const GuestUse> uses, const Graphics::VertexInputLayout& layout,
+                   std::span<const ShaderRecompiler::VertexAttribute> attributes, std::span<const InputRange> ranges,
+                   std::span<const FrozenIndices::Range> unions) {
+    const auto address = parameters.indexAddress;
+    const auto size = parameters.indexSize;
+    const auto bytes = std::uint64_t{parameters.indexCount} * size;
+    if (!parameters.indexed || parameters.indirect || parameters.instanceCount != 1 || parameters.firstInstance ||
+        (size != 2 && size != 4) || !bytes || bytes > FrozenIndices::Limit || !address || address % size || address > UINTPTR_MAX - bytes ||
+        !mirrorMode() || !copiesInputs() || !RouteMemory::ServesOwned() || attributes.size() > FrozenIndices::MaxAttributes ||
+        ranges.size() != attributes.size() || layout.bindings.size() != attributes.size() || layout.attributes.size() != attributes.size()) return false;
+    auto& pages = MemoryCore::Get().Pages();
+    const auto uncertain = [&](std::uint64_t begin, std::uint64_t length) {
+        for (const auto& use : uses) {
+            if (use.write && use.size && (use.address > UINT64_MAX - use.size || (use.address < begin + length && begin < use.address + use.size))) return true;
+        }
+        return DirectMemoryAliased_nid_postfix(begin, length) || !pages.NoGpuOwnedIn(begin, length) || pages.GpuWrittenIn(begin, length) ||
+               gpuPending(begin, length) || Graphics::Recorder::SnapshotWriteOverlaps(begin, length) ||
+               recorder.GuestWritesPendingIn(begin & ~std::uint64_t{3}, length + (begin & 3u)) || recorder.QueuedKeyStoreOverlaps(begin, length) ||
+               recorder.CompletionLabelIn(begin, length) || recorder.PendingLeaseSerial(begin, length) != 0;
+    };
+    const auto mapping = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    if (uncertain(address, bytes) || !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), bytes) ||
+        !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes, false)) return false;
+    if (!FrozenIndices::CpuPages(pages, address, bytes)) return false;
+    const std::array indexRange{FrozenIndices::Range{address, bytes}};
+    if (auto* table = Resolve::Surfaces(); table && table->HasGpuNewerOverlapping(indexRange)) return false;
+    if (Images::DepthRecordsOn() && Images::Depths().Overlaps(address, bytes, true)) return false;
+    if (auto* table = GpuImages::Installed(); table && table->OverlapsLive(address, address + bytes)) return false;
+    for (const auto& [begin, end] : unions) {
+        if (!begin || end <= begin || uncertain(begin, end - begin)) return false;
+    }
+    std::array<FrozenIndices::Fetch, FrozenIndices::MaxAttributes> fetches;
+    for (std::size_t i = 0; i < attributes.size(); ++i) {
+        const auto& attr = attributes[i];
+        const auto& binding = layout.bindings[i];
+        const auto& input = layout.attributes[i];
+        const auto format = Graphics::DecodeVertexFormat(attr);
+        if (Graphics::NullVertexDescriptor(attr) || Graphics::VertexFetchUsesZeroBuffer(attr) || attr.fetchIndex ||
+            binding.binding != i || binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || input.binding != i ||
+            input.location != attr.location || input.offset || input.format != format.format || binding.stride != ((attr.resource.fields[1] >> 16u) & 0x3fffu)) return false;
+        fetches[i] = {ranges[i].begin, ranges[i].end, binding.stride, format.bytes, ranges[i].merged};
+    }
+    return frozen.Prepare(scratch, address, parameters.indexCount, size, static_cast<std::int32_t>(parameters.firstVertex),
+                          std::span(fetches).first(attributes.size()), unions) &&
+           mapping == GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
 }
 
 bool supportedSampleCount(std::uint32_t samples) {
@@ -3987,6 +4043,11 @@ public:
         line += "; residency updates landed " + std::to_string(totals.residencyLands) +"; known-write landings joined to their batch's " + std::to_string(totals.landingsJoined);
         line += "; known buffers " + std::to_string(totals.knownServed) + " served, " + std::to_string(totals.knownMapped) + " mapped (" + std::to_string(totals.knownPaged) + " paged in), " + std::to_string(totals.knownCopied) + " copied (" + std::to_string(totals.knownPendingOverlays) + " over unlanded GPU writes with " + std::to_string(totals.knownPendingPieces) + " pieces from the mirror, " + std::to_string(totals.knownPendingFromGuest) + " over unlanded GPU writes taken whole from guest memory (" + std::to_string(totals.knownPendingCopyRefused) + " of those refused: not committed or GPU-owned pages), " + std::to_string(totals.knownGpuWritten) + " GPU-written ranges not copied, " + std::to_string(totals.knownDirtyCopies) + " CPU-dirty ranges a compute program would have read from its owned region), " + std::to_string(totals.knownRefused) + " unresolved, " + std::to_string(totals.knownPrefixes) + " bound to their mapped prefix (" + std::to_string(totals.importExtensions) + " chunks moved to their written import to make a known buffer contiguous, " + std::to_string(totals.knownSwitches) + " of them from residency), " + std::to_string(totals.knownSkipped) + " skipped (" + std::to_string(totals.knownPointers) + " of them pointers); known writes " + std::to_string(totals.knownWritten) + " direct (" + std::to_string(totals.knownWriteBytes >> 10u) + " KiB landed), " + std::to_string(totals.knownWriteLookups) + " through the page table, " + std::to_string(totals.knownWriteNotesSkipped) + " repeat notes skipped, " + std::to_string(totals.copyBacks) + " copied back to their import after the dispatch (" + std::to_string(totals.copyBackBytes >> 20u) + " MiB, " + std::to_string(totals.copyBackCovered >> 10u) + " KiB of written pieces not landed, " + std::to_string(totals.importsReturned) + " chunks returned from their import, " + std::to_string(totals.residencyRefreshes) + " residency refreshes before the dispatch, " + std::to_string(totals.refreshKeptPages) + " GPU-written pages kept from them)";
         line += "; draw inputs " + std::to_string(totals.inputsWritten) + " after CPU writes (" + std::to_string(totals.inputsCopied) + " copied into the ring), " + std::to_string(totals.inputsMirrored) + " read from the mirror, " + std::to_string(totals.inputsAliased) + " aliased, " + std::to_string(totals.inputsMerged) + " served with an overlapping input";
+        if (frozenIndicesEnabled()) {
+            line += "; frozen index draws " + std::to_string(totals.inputsFrozen) + ", vertex pages requested " +
+                    std::to_string(totals.frozenSelectedPages) + " of " + std::to_string(totals.frozenFullPages) +
+                    ", full vertex rechecks " + std::to_string(totals.inputsRestored);
+        }
         std::snprintf(text, sizeof(text), "; draw phases surfaces %.1f ms, targets %.1f ms (colour %.1f, depth %.1f, drain %.1f), pipelines %.1f ms, owned uploads %.1f ms", static_cast<double>(totals.surfaceNanoseconds) / 1e6, static_cast<double>(totals.targetNanoseconds) / 1e6, static_cast<double>(totals.targetColorNanoseconds) / 1e6, static_cast<double>(totals.targetDepthNanoseconds) / 1e6, static_cast<double>(totals.targetDrainNanoseconds) / 1e6,static_cast<double>(totals.graphicsPipelineNanoseconds) / 1e6, static_cast<double>(totals.uploadNanoseconds) / 1e6);
         line += text;
         std::snprintf(text, sizeof(text), "; dispatches %llu recorded (%llu indirect, %llu storage images written, %llu overlapped with the one before, %llu after other commands, %llu in conflict with the run), %llu to the existing path, %.1f us per dispatch; compute pipelines %zu held, %llu queued (%llu ahead of recording), %llu built in %.1f ms, %zu building, %zu failed", static_cast<unsigned long long>(totals.dispatches), static_cast<unsigned long long>(totals.indirectDispatches), static_cast<unsigned long long>(totals.storageWrites), static_cast<unsigned long long>(totals.dispatchesOverlapped), static_cast<unsigned long long>(totals.dispatchesAfterOther), static_cast<unsigned long long>(totals.dispatchesInConflict), static_cast<unsigned long long>(totals.dispatchExisting), totals.dispatches == 0 ? 0.0 : static_cast<double>(totals.dispatchNanoseconds) / 1000.0 / static_cast<double>(totals.dispatches), pipelineCounts.held, static_cast<unsigned long long>(pipelinesQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelinesPrebuilt.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pipelineCounts.built), static_cast<double>(pipelineCounts.nanoseconds) / 1e6, pipelineCounts.building, pipelineCounts.failed);
@@ -5123,10 +5184,7 @@ private:
     }
 
     std::optional<std::uint64_t> ringWrite(std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t completed) {
-        const auto offset = space->Allocate(bytes.size(), serial, completed);
-        if (!offset.has_value()) return std::nullopt;
-        std::memcpy(ring->Bytes().data() + *offset, bytes.data(), bytes.size());
-        return offset;
+        return WriteRing(*space, ring->Bytes(), bytes, serial, completed);
     }
 
     static bool dynamicWordsEnabled() {
@@ -6783,7 +6841,7 @@ private:
         return std::nullopt;
     }
 
-    bool replaysInput(const Context& context, RecordPlans::Field field, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, std::uint64_t submission, InputSource& outSource, std::optional<DrawInput>& outInput) {
+    bool replaysInput(const Context& context, RecordPlans::Field field, std::uint32_t index, std::uint64_t address, std::uint64_t bytes, std::uint64_t submission, InputSource& outSource, std::optional<DrawInput>& outInput, FrozenIndices::Window* window = nullptr) {
         if (!planned.emitting || planned.plan == nullptr) return false;
         const auto learned = learnedDecision(*planned.plan, field, index);
         if (!learned.has_value()) {
@@ -6792,7 +6850,7 @@ private:
         }
         if (*learned == static_cast<std::uint64_t>(InputSource::Mirrored)) {
             InputSource resolved = InputSource::Refused;
-            auto candidate = drawInput(context, address, bytes, resolved, submission, field == RecordPlans::Field::Vertex);
+            auto candidate = drawInput(context, address, bytes, resolved, submission, field == RecordPlans::Field::Vertex, window);
             if (candidate && resolved == InputSource::Mirrored) {
                 outSource = InputSource::Mirrored;
                 outInput = std::move(candidate);
@@ -11230,6 +11288,7 @@ private:
         auto& vertexOffsets = vertexOffsetsScratch;
         auto& inputCopies = inputCopiesScratch;
         auto& inputRanges = inputRangesScratch;
+        std::optional<FrozenIndices> frozen;
         vertexBuffers.clear();
         vertexOffsets.clear();
         inputCopies.clear();
@@ -11343,6 +11402,8 @@ private:
             }
             auto& unions = inputUnionsScratch;
             mergeInputsInto(inputRanges, unions);
+            if (frozenIndicesEnabled() && draw.complete && !isMesh && !state.primitiveRestart &&
+                !freezeIndices(frozen.emplace(), indexScratch, *recorder, parameters, draw.uses, *vertexInputPtr, attributes, inputRanges, unions)) frozen.reset();
             auto& unionInputs = unionInputsScratch;
             auto& unionSources = unionSourcesScratch;
             unionInputs.clear();
@@ -11351,8 +11412,9 @@ private:
                 const auto& [begin, end] = unions[index];
                 InputSource source = InputSource::Refused;
                 std::optional<DrawInput> input;
-                if (!replaysInput(context, RecordPlans::Field::Vertex, static_cast<std::uint32_t>(index), begin, end - begin, draw.operation.submission, source, input)) {
-                    input = drawInput(context, begin, end - begin, source, draw.operation.submission, true);
+                auto* window = frozen ? frozen->For(index) : nullptr;
+                if (!replaysInput(context, RecordPlans::Field::Vertex, static_cast<std::uint32_t>(index), begin, end - begin, draw.operation.submission, source, input, window)) {
+                    input = drawInput(context, begin, end - begin, source, draw.operation.submission, true, window);
                 }
                 if (!input) {
                     std::uint64_t committed = 0;
@@ -12046,7 +12108,21 @@ private:
         if (parameters.indexed && !isMesh) {
             auto bytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
             InputSource source = InputSource::Refused;
-            bool indexReplayed = bytes != 0u && replaysInput(context, RecordPlans::Field::Index, 0u, parameters.indexAddress, bytes, draw.operation.submission, source, indexInput);
+            if (frozen) {
+                indexInput = frozen->Upload(*space, ring->Handle(), ring->Bytes(), recorder->OpenBatchSerial(), completed, [&](FrozenIndices::Range full) {
+                    const std::array range{full};
+                    static_cast<void>(RouteMemory::ConsumeIn(range, true));
+                    inputConsumes().fetch_add(1, std::memory_order_relaxed);
+                    ++totals.inputsRestored;
+                });
+                if (indexInput) {
+                    source = InputSource::Frozen;
+                    frozen->CountPages(totals.frozenFullPages, totals.frozenSelectedPages);
+                } else {
+                    frozen.reset();
+                }
+            }
+            bool indexReplayed = !indexInput && bytes != 0u && replaysInput(context, RecordPlans::Field::Index, 0u, parameters.indexAddress, bytes, draw.operation.submission, source, indexInput);
             if (indexReplayed && source == InputSource::Written) {
                 indexInput = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed);
                 if (indexInput) {
@@ -12056,7 +12132,7 @@ private:
                     emitFallback(RecordPlans::EmitMiss::InputClass);
                 }
             }
-            if (!indexReplayed && bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source, draw.operation.submission);
+            if (!indexInput && bytes != 0u) indexInput = drawInput(context, parameters.indexAddress, bytes, source, draw.operation.submission);
             static const bool clampsIndirectIndices = std::getenv("APS5_RECODE_NO_INDIRECT_INDEX_CLAMP") == nullptr;
             if (!indexInput && parameters.indirect && clampsIndirectIndices && bytes != 0u && parameters.indexSize != 0u) {
                 const auto committed = GuestMemory::CommittedRanges(parameters.indexAddress, bytes);
@@ -12075,7 +12151,7 @@ private:
                 return false;
             }
             countInput(totals, source);
-            if (source != InputSource::Written) compareInput(context, *recorder, parameters.indexAddress, bytes, *indexInput, 1, stages.front().program.codeAddress);
+            if (source != InputSource::Written && source != InputSource::Frozen) compareInput(context, *recorder, parameters.indexAddress, bytes, *indexInput, 1, stages.front().program.codeAddress);
             if (!indexReplayed && source == InputSource::Written && copiesInputs() && bytes <= writtenCopyLimit()) {
                 if (const auto copied = copiedInput(copiedInputs, parameters.indexAddress, bytes, serial, completed)) {
                     indexInput = copied;
@@ -12371,7 +12447,10 @@ private:
         }
         const auto start = recorder->StartDrawPass(passDrawKey, forced || hasPendingTargetClear || depthLayoutMismatch || colorLayoutMismatch || hasPendingDepthSamplingTransition || hasPendingColorSamplingTransition, fenced, access);
         split(7);
-        if (recorder->OpenBatchSerial() != serial) totals.batchMoves++;
+        if (recorder->OpenBatchSerial() != serial) {
+            ++totals.batchMoves;
+            if (frozen) space->RetainLast(recorder->OpenBatchSerial());
+        }
         const auto commands = start.commands;
         auto& recording = recorder->GraphicsState();
         if (start.continued) {
@@ -12620,7 +12699,6 @@ private:
             planned.listing = false;
             emitFallback(RecordPlans::EmitMiss::List);
         }
-        const auto indexType = parameters.indexSize == 2u ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
         planned.emitShape = (std::uint64_t{1} << 40u) | static_cast<std::uint64_t>(setDynamicCounts[0]) | (static_cast<std::uint64_t>(setDynamicCounts[1]) << 8u) | (static_cast<std::uint64_t>(vertexBuffers.size()) << 16u) | (sets.split ? std::uint64_t{1} << 32u : 0u) | (indexInput ? std::uint64_t{1} << 33u : 0u) | (parameters.indirect ? std::uint64_t{1} << 34u : 0u) | (parameters.indexed ? std::uint64_t{1} << 35u : 0u) | (argumentPatch ? std::uint64_t{1} << 36u : 0u);
         emitBatch[BatchSet0] = handleBits(descriptorSets[0]);
         emitBatch[BatchSet0 + 1u] = sets.split ? handleBits(descriptorSets[1]) : 0u;
@@ -12634,11 +12712,8 @@ private:
                 emitPatch[PatchVertexOffset + index] = vertexOffsets[index];
             }
         }
-        if (indexInput) {
-            emitPatch[PatchIndexBuffer] = handleBits(indexInput->buffer);
-            emitPatch[PatchIndexBuffer + 1u] = indexInput->offset;
-            emitPatch[PatchIndexBuffer + 2u] = static_cast<std::uint64_t>(indexType);
-        }
+        std::array<RecordPlans::Operand, 3> indexOperands;
+        if (indexInput) indexOperands = IndexOperands(emitPatch, *indexInput, parameters.indexSize);
         if (parameters.indirect) {
             emitPatch[PatchParameters] = parameters.indirect->count;
             emitPatch[PatchParameters + 1u] = parameters.indirect->stride;
@@ -12686,7 +12761,6 @@ private:
                 }
             }
             if (indexInput) {
-                const std::array indexOperands{patchOperand(PatchIndexBuffer, handleBits(indexInput->buffer)), patchOperand(PatchIndexBuffer + 1u, indexInput->offset), patchOperand(PatchIndexBuffer + 2u, static_cast<std::uint64_t>(indexType))};
                 ok = ok && issueCommand(issueDraw, RecordPlans::Op::Index, indexOperands);
             }
             if (listable && parameters.indirect) {
@@ -15422,6 +15496,7 @@ private:
     };
     std::array<VertexInputCacheEntry, 512> vertexInputCache{};
     std::vector<InputRange> inputRangesScratch;
+    std::vector<std::byte> indexScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> inputUnionsScratch;
     std::vector<DrawInput> unionInputsScratch;
     std::vector<InputSource> unionSourcesScratch;
@@ -15521,8 +15596,7 @@ private:
     static constexpr std::uint16_t PatchVertexBuffer = 16;
     static constexpr std::uint16_t PatchVertexOffset = 48;
     static constexpr std::uint32_t EmitVertexBuffers = 32;
-    static constexpr std::uint16_t PatchIndexBuffer = 80;
-    static constexpr std::uint16_t PatchParameters = 83;
+    static constexpr std::uint16_t PatchParameters = PatchIndexBuffer + 3;
     static constexpr std::uint16_t PatchArguments = 88;
     static constexpr std::uint16_t PatchArgumentPatch = 90;
     static constexpr std::size_t ArgumentPatchOperands = 12;

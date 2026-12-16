@@ -20,6 +20,9 @@ public:
     RingSpace(std::uint64_t capacity, std::uint64_t alignment);
 
     std::optional<std::uint64_t> Allocate(std::uint64_t bytes, std::uint64_t serial, std::uint64_t completedThrough);
+    void RetainLast(std::uint64_t serial) {
+        if (!regions.empty() && regions.back().serial < serial) regions.back().serial = serial;
+    }
     [[nodiscard]] std::uint64_t Capacity() const { return capacity; }
     [[nodiscard]] std::uint64_t Used() const;
     RingCounts TakeCounts();

@@ -1,0 +1,11 @@
+if(NOT ANYPS5_GPU_BACKEND STREQUAL "unified" OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    return()
+endif()
+add_test_executable(agc_unified_frozen_indices_tests EXCLUDE_FROM_ALL tests/UnifiedFrozenIndices.cpp)
+target_include_directories(agc_unified_frozen_indices_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_unified_frozen_indices_tests PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_unified_frozen_indices_tests PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+    agc_add_default_test(agc_unified_frozen_indices_tests)
+endif()
