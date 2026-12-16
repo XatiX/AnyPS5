@@ -130,6 +130,8 @@ bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size
 void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write));
 #ifdef __linux__
+bool GuestArenaWriteRefused_nid_no_patch(std::uintptr_t address, std::size_t bytes, const char* reason);
+void GuestArenaAssistHostOpen_nid_no_patch(std::uintptr_t page, std::uintptr_t address, std::size_t bytes);
 bool GuestArenaTryArmPlanes_nid_no_patch(const PlaneSpan* planes, std::size_t count);
 int GuestArenaRemapDirect_nid_no_patch(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset);
 void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t bytes);

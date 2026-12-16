@@ -1240,8 +1240,10 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
             hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        if (state != PageState::CpuClean) continue;
-        if (pages.HandleWrite(page, changes)) hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
+        if (state == PageState::CpuClean && pages.HandleWrite(page, changes)) hostWritesOpened.fetch_add(1, std::memory_order_relaxed);
+#ifdef __linux__
+        if (pages.OpeningForWrite(page)) GuestArena::GuestArenaAssistHostOpen_nid_no_patch(page, address, size);
+#endif
     }
     if (!sharedPages.empty()) {
         for (const auto& change : changes) {
@@ -1266,6 +1268,18 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
         return (sharedFilter[bit / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (bit % 64u))) != 0;
     };
+    const auto raced = [&](PageState state, std::uint64_t page) {
+#ifdef __linux__
+        if (state == PageState::CpuDirty && pages.OpeningForWrite(page) && !CoreMutex::HeldByThisThread()) {
+            note(FastHostWrite::Raced);
+            return true;
+        }
+#else
+        static_cast<void>(state);
+        static_cast<void>(page);
+#endif
+        return false;
+    };
     bool opens = false;
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
         const auto state = pages.StateOf(page);
@@ -1273,6 +1287,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
             note(FastHostWrite::GpuOwned);
             return false;
         }
+        if (raced(state, page)) return false;
         if (state != PageState::CpuClean) continue;
         if (shared(page)) {
             note(FastHostWrite::Shared);
@@ -1295,6 +1310,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
                 note(state == PageState::GpuOwned ? FastHostWrite::GpuOwned : FastHostWrite::Raced);
                 return false;
             }
+            if (raced(state, page)) return false;
             if (state != PageState::CpuClean) break;
             if (shared(page)) {
                 note(FastHostWrite::Shared);

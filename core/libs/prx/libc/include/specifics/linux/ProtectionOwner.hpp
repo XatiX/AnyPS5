@@ -282,6 +282,17 @@ public:
         return result;
     }
 
+    void AssistHostOpen(std::uintptr_t page, std::uintptr_t address, std::size_t bytes) {
+        if (!bytes || bytes > UINTPTR_MAX - address || pageDown(page) != page || page < pageDown(address) || page >= address + bytes) return;
+        std::lock_guard lock(mutex);
+        const auto it = owned.find(page);
+        if (it == owned.end() || it->second.cap != CapReadOnly || (it->second.guest & PROT_WRITE) == 0 || changingAt(page)) return;
+        if (std::none_of(pins.begin(), pins.end(), [&](const Pinned& pin) { return pin.begin == address && pin.end == address + bytes; })) return;
+        const auto mapping = HostMapping::Find(page, "competing host write");
+        if (!mapping || protectionOf(*mapping) != capped(it->second.guest, CapReadOnly)) return;
+        if (::mprotect(reinterpret_cast<void*>(page), PageBytes, it->second.guest) == 0) owned.erase(it);
+    }
+
     bool Unpin(std::uintptr_t address, std::size_t bytes) {
         if (active.load(std::memory_order_acquire) == 0) return false;
         std::lock_guard lock(mutex);

@@ -16,12 +16,16 @@
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
 #elif defined(__linux__)
+#include "prx/libSceAgc/Patch/include/QueueEndOfPipeAction.hpp"
+#include "prx/libSceAgc/Patch/include/WaitRegMem.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using namespace AgcDriver::Unified;
@@ -37,6 +41,87 @@ void Expect(bool condition, const char* what) {
 }
 
 #ifdef __linux__
+enum class PacketKind { Wait, Release, Event };
+enum class PacketPage { Writable, ReadOnly, FailedOpen, RemappedReadOnly };
+
+void testPatchDuringOpening(PacketKind command, PacketPage kind) {
+    const bool readOnly = kind == PacketPage::ReadOnly || kind == PacketPage::RemappedReadOnly;
+    const bool failed = kind == PacketPage::FailedOpen;
+    auto& core = MemoryCore::Get();
+    auto* packet = static_cast<std::uint32_t*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(packet != MAP_FAILED, "map command packet");
+    if (packet == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(packet);
+    std::array<std::uint32_t, 14> original{0xc0027904u, 0x342u, 0xc8010000u, 0, 0xc0053c00u, 0x13u, 3, 0xa5fc0000u,
+                                                  0, 0xffffffffu, 2, 0xc0017904u, 0x342u, 0xc8000000u};
+    if (command == PacketKind::Release) original = {0xc0064900u, 0, 2u << 29u};
+    if (command == PacketKind::Event) original = {0xc0044700u, 0, 0, (1u << 29u) | 0x00ab0000u};
+    std::copy(original.begin(), original.end(), packet);
+    if (kind == PacketPage::ReadOnly) Expect(::mprotect(packet, PageBytes, PROT_READ) == 0, "set guest command packet read-only");
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const bool began = core.Pages().BeginWriteFault(base + 128);
+    Expect(began, "first writer starts opening a different word on the packet page");
+    if (began && failed) core.Pages().EndWriteFault(base, false);
+    if (kind == PacketPage::RemappedReadOnly) {
+        const int fd = ::memfd_create("replacement packet", MFD_CLOEXEC);
+        Expect(fd >= 0 && ::ftruncate(fd, PageBytes) == 0 &&
+               ::pwrite(fd, original.data(), sizeof(original), 0) == static_cast<ssize_t>(sizeof(original)) &&
+               GuestArena::GuestArenaRemapDirect_nid_no_patch(base, PageBytes, PROT_READ, fd, 0) == 0,
+               "replace the capped mapping with a guest read-only packet");
+        if (fd >= 0) ::close(fd);
+    }
+    const auto before = HostMapping::Find(base, "command packet before copy");
+    Expect(before && before->readable && !before->writable && core.Pages().StateOf(base) == PageState::CpuDirty,
+           "the packet page is logically dirty before the physical open");
+    bool patched = false;
+    bool refused = false;
+    try {
+        constexpr std::uintptr_t target = 0x123456789ab8ull;
+        if (command == PacketKind::Wait) patched = sceAgcWaitRegMemPatchAddress(packet, reinterpret_cast<const volatile void*>(target)) == 0;
+        else patched = sceAgcQueueEndOfPipeActionPatchAddress(packet, reinterpret_cast<const volatile Label*>(target)) == 0;
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()) == (command == PacketKind::Wait ? "sceAgcWaitRegMemPatchAddress: packet is not writable" :
+                                                                                "sceAgcQueueEndOfPipeActionPatchAddress: packet is not writable");
+        if (!readOnly && !failed) std::fprintf(stderr, "competing patch opcode=%x: %s\n", original[0], error.what());
+    }
+    const auto after = HostMapping::Find(base, "command packet after copy");
+    Expect(core.Pages().HasOpeningFaults() == !failed, "a competing patch must leave the first writer's opening alone");
+    auto expected = original;
+    if (readOnly || failed) {
+        Expect(refused && !patched && after && !after->writable && std::equal(original.begin(), original.end(), packet),
+               "guest read-only and failed openings keep the original packet and protection");
+    } else {
+        if (command == PacketKind::Wait) {
+            expected[2] |= 0x1234u;
+            expected[3] = 0x56789ab8u;
+            expected[6] = 0x56789abbu;
+            expected[7] |= 0x1234u;
+        } else if (command == PacketKind::Release) {
+            expected[3] = 0x56789ab8u;
+            expected[4] = 0x1234u;
+        } else {
+            expected[2] = 0x56789ab8u;
+            expected[3] |= 0x1234u;
+        }
+        Expect(patched && after && after->writable && std::equal(expected.begin(), expected.end(), packet),
+               "a valid packet patch succeeds during a competing page opening");
+    }
+    if (began && !failed) {
+        bool held = false;
+        const bool opened = core.Protection().Open(base, PageBytes, &held) && !held;
+        core.Pages().EndWriteFault(base, opened);
+        Expect(opened != readOnly, "the first opener still respects guest permission");
+    }
+    const auto dirty = core.ConsumeDirty();
+    const auto rearmed = HostMapping::Find(base, "command packet after consume");
+    Expect(dirty == std::vector<DirtyRange>{{base, PageBytes}} && rearmed && !rearmed->writable && !core.Pages().HasOpeningFaults(),
+           "consume reports the first opening once and rearms the page");
+    if (patched) Expect(std::equal(expected.begin(), expected.end(), packet), "packet patch survives consume");
+    core.Unregister(base, PageBytes);
+    ::munmap(packet, PageBytes);
+}
+
 void testReadOnlyRetry(bool mixed) {
     auto& core = MemoryCore::Get();
     auto* memory = static_cast<std::byte*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -421,6 +506,12 @@ int main() {
     if (!core.Install()) {
         std::fprintf(stderr, "memory core installation failed\n");
         return 1;
+    }
+    for (const auto command : {PacketKind::Wait, PacketKind::Release, PacketKind::Event}) {
+        testPatchDuringOpening(command, PacketPage::Writable);
+        testPatchDuringOpening(command, PacketPage::ReadOnly);
+        testPatchDuringOpening(command, PacketPage::FailedOpen);
+        testPatchDuringOpening(command, PacketPage::RemappedReadOnly);
     }
     testTrackedLabelWrite();
     testPinnedWriteSurvivesConsume();

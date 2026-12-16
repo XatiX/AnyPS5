@@ -168,6 +168,7 @@ public:
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
     void EndWriteFault(std::uint64_t address, bool opened = true);
+    [[nodiscard]] bool OpeningForWrite(std::uint64_t address) const;
     [[nodiscard]] bool WaitOpening(std::uint64_t address) const;
     using Hasher = bool (*)(std::uint64_t page, std::uint64_t& hash);
     void SetHasher(Hasher next) { hasher = next; }

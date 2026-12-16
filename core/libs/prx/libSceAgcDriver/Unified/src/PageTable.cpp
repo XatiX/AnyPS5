@@ -265,6 +265,18 @@ void PageTable::EndWriteFault(std::uint64_t address, bool opened) {
     }
 }
 
+bool PageTable::OpeningForWrite(std::uint64_t address) const {
+    if (!HasOpeningFaults()) return false;
+    const auto page = firstPage(address);
+    const auto* region = tracked(page);
+    if (region == nullptr) return false;
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    return (region->opening[slot / 64].load(std::memory_order_acquire) & bit) != 0u &&
+           (region->failedOpen[slot / 64].load(std::memory_order_acquire) & bit) == 0u &&
+           region->states[slot].load(std::memory_order_acquire) == PageState::CpuDirty;
+}
+
 bool PageTable::WaitOpening(std::uint64_t address) const {
     const auto page = firstPage(address);
     const auto* region = tracked(page);

@@ -1590,14 +1590,14 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
         if (pointer == nullptr || bytes > UINTPTR_MAX - address) return false;
         auto& owner = protectionOwner();
         const auto pin = owner.Pin(address, bytes);
-        if (pin == ProtectionOwner::PinResult::ReadOnly) return false;
+        if (pin == ProtectionOwner::PinResult::ReadOnly) return GuestArenaWriteRefused_nid_no_patch(address, bytes, "guest-read-only");
         try {
             const auto quick = gpuHostWriteFastHook.load(std::memory_order_acquire);
             if (quick == nullptr || !quick(address, bytes)) {
                 if (gate != nullptr) {
                     if (!gate(address, bytes)) {
                         owner.Unpin(address, bytes);
-                        return false;
+                        return GuestArenaWriteRefused_nid_no_patch(address, bytes, "gpu-gate");
                     }
                 } else {
                     gpu(address, bytes);
@@ -1608,7 +1608,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
                     const auto access = HostMapping::FindProtection(at, "host write");
                     if (!access || !access->writable || access->end <= at) {
                         owner.Unpin(address, bytes);
-                        return false;
+                        return GuestArenaWriteRefused_nid_no_patch(address, bytes, !access ? "unmapped" : "still-protected");
                     }
                     at = access->end;
                 }
@@ -1810,6 +1810,18 @@ bool GuestArenaStackIn_nid_postfix(std::uintptr_t address, std::size_t bytes, st
 bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
     if (protection > ProtectionOwner::CapNoAccess) return false;
     return protectionOwner().TrackProtect(address, bytes, protection, held);
+}
+
+bool GuestArenaWriteRefused_nid_no_patch(std::uintptr_t address, std::size_t bytes, const char* reason) {
+    const int saved = errno;
+    if (std::getenv("APS5_RECODE_TRACE_WRITE_REFUSAL") != nullptr)
+        std::fprintf(stderr, "[recode-write-refused] address=0x%llx bytes=%zu reason=%s\n", static_cast<unsigned long long>(address), bytes, reason);
+    errno = saved;
+    return false;
+}
+
+void GuestArenaAssistHostOpen_nid_no_patch(std::uintptr_t page, std::uintptr_t address, std::size_t bytes) {
+    protectionOwner().AssistHostOpen(page, address, bytes);
 }
 
 bool GuestArenaTryArmPlanes_nid_no_patch(const PlaneSpan* planes, std::size_t count) {

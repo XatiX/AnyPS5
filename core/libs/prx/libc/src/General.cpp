@@ -1214,7 +1214,7 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     return true;
 #elif defined(__linux__)
 #if defined(__x86_64__)
-    if (GuestFaultCopy::Ready()) return GuestFaultCopy::Copy(destination, source, bytes);
+    if (GuestFaultCopy::Ready()) return GuestFaultCopy::Copy(destination, source, bytes) || GuestArena::GuestArenaWriteRefused_nid_no_patch(start, bytes, "copy-fault");
 #endif
     iovec local{const_cast<void*>(source), bytes};
     iovec remote{destination, bytes};
@@ -1223,11 +1223,11 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (copied < 0) {
         if (errno == EFAULT) {
             errno = saved;
-            return false;
+            return GuestArena::GuestArenaWriteRefused_nid_no_patch(start, bytes, "writev-fault");
         }
         throw std::runtime_error("GuestCopyOut: process_vm_writev failed with errno " + std::to_string(errno));
     }
-    return static_cast<std::size_t>(copied) == bytes;
+    return static_cast<std::size_t>(copied) == bytes || GuestArena::GuestArenaWriteRefused_nid_no_patch(start, bytes, "writev-short");
 #elif defined(__APPLE__)
     return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
         reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
