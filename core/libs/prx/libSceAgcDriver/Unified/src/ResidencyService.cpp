@@ -44,6 +44,22 @@ constexpr std::size_t StagingIdleBytes = std::size_t{64} << 20u;
 
 }
 
+struct ResidencyService::BindLock {
+    enum class Work { Prepare, Submit };
+    std::unique_lock<Loop::RecordMutexType> recorder{Loop::RecordMutex(), std::defer_lock};
+    std::unique_lock<std::mutex> residency;
+
+    BindLock(ResidencyService& service, Work work) : residency(service.mutex) {
+        if (!service.context || (work == Work::Prepare && service.batchedBinds)) return;
+        if (service.context->sparseQueue != VK_NULL_HANDLE && service.context->sparseQueueMutex != nullptr) return;
+        if (GuestMemory::GpuMutex().HeldByThisThread() || Loop::RecordMutex().HeldByThisThread()) return;
+        if (recorder.try_lock()) return;
+        residency.unlock();
+        recorder.lock();
+        residency.lock();
+    }
+};
+
 ResidencyService& ResidencyService::Get() {
     static ResidencyService& service = *new ResidencyService();
     return service;
@@ -120,7 +136,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
 }
 
 void ResidencyService::Detach() {
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Submit);
     if (!attached.load(std::memory_order_acquire)) return;
     if (ledger != nullptr) {
         for (const auto& span : ledger->Covering(MirrorGuestBase(), MirrorWindow())) queued.emplace_back(span.address, span.size);
@@ -229,7 +245,8 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
             }
         }
     }
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return;
     const MemoryCore::OpensOwnedReads opens;
     uploads->NoteDirty(ranges);
     if (served.empty()) {
@@ -248,7 +265,8 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
 
 std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::uint64_t size, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed, std::uint64_t owner, std::uint64_t ownerSize) {
     if (!Attached() || size == 0) return std::nullopt;
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return std::nullopt;
     struct PendingSync {
         ResidencyService& service;
         ~PendingSync() { service.refreshPendingLocked(); }
@@ -290,7 +308,8 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
 
 bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocation, std::uint64_t allocationBytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> committed) {
     if (!Attached()) return false;
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return false;
     struct PendingSync {
         ResidencyService& service;
         ~PendingSync() { service.refreshPendingLocked(); }
@@ -335,7 +354,8 @@ void ResidencyService::MapImports(std::uint64_t serial, std::shared_ptr<const st
     for (const auto& range : *ranges) {
         if (range.end > range.begin) commits.push_back({range.begin, range.end - range.begin, GuestMemory::CommittedRanges(range.begin, static_cast<std::size_t>(range.end - range.begin))});
     }
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return;
     const auto now = frame.load(std::memory_order_relaxed);
     if (std::find(importStamps.begin(), importStamps.end(), std::pair(serial, now)) == importStamps.end()) {
         importStamps[importStampNext++ % importStamps.size()] = {serial, now};
@@ -845,7 +865,8 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
 
 bool ResidencyService::Prepare(std::uint64_t address, std::uint64_t size) {
     if (!Attached()) return false;
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return false;
     const MemoryCore::OpensOwnedReads opens;
     const bool ready = uploads->Prepare(address, size, frame.load(std::memory_order_relaxed));
     refreshPendingLocked();
@@ -895,7 +916,8 @@ std::uint64_t ResidencyService::ReleaseIdle(std::uint64_t idleFrames, std::vecto
         if (!keeps(start + (static_cast<std::uint64_t>(granule) << UseGranuleShift), bytes)) found.emplace_back(granule, stamp);
     }
     if (found.empty()) return 0;
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Submit);
+    if (!Attached()) return 0;
     std::vector<GuestSpan> idle;
     for (auto [granule, stamp] : found) {
         if (!useStamps[granule].compare_exchange_strong(stamp, 0u, std::memory_order_relaxed)) continue;
@@ -1030,7 +1052,8 @@ void ResidencyService::SetBatchedBinds(bool enabled) {
 
 std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
     if (!Attached()) return 0;
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Submit);
+    if (!Attached()) return 0;
     if (const auto hold = device->Flush()) {
         if (context->recorder != nullptr) {
             context->recorder->HoldNextSubmit(hold->first, hold->second);
@@ -1122,7 +1145,8 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
 void ResidencyService::AdvanceFrame() {
     const auto now = frame.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!Attached()) return;
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Submit);
+    if (!Attached()) return;
     ledger->SetBudget(device->BudgetBytes());
     uploads->Evict(now);
     refreshPendingLocked();
@@ -1241,7 +1265,8 @@ std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet,
     hulls.reserve(quiet.size());
     for (const auto& span : quiet) hulls.push_back(hull(span));
     merge(hulls);
-    std::lock_guard lock(mutex);
+    BindLock lock(*this, BindLock::Work::Submit);
+    if (!Attached()) return 0;
     const auto forImages = [&](std::uint64_t address, std::uint64_t end) {
         const auto found = imageServed.find(address);
         return found != imageServed.end() && end <= found->second;

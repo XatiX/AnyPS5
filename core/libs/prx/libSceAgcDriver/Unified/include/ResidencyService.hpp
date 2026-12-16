@@ -92,6 +92,7 @@ public:
 
 private:
     ResidencyService() = default;
+    struct BindLock;
     std::shared_ptr<Graphics::Buffer> staging(std::size_t bytes);
     struct SpaceCommit {
         std::uint64_t address = 0;
