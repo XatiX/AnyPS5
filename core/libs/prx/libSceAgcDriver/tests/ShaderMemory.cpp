@@ -30,6 +30,7 @@
 #include "SpirvBackend/SpirvEmitterState.hpp"
 #include "SpirvBackend/SpirvOutline.hpp"
 #include "SavedExecMaskLoop.hpp"
+#include "SplitStateAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
@@ -172,6 +173,56 @@ ShaderRecompiler::RecompileRequest FrontendRequest(std::span<const std::uint32_t
     request.layout.pushConstantSizeBytes = 128;
     request.useCache = false;
     return request;
+}
+
+void verifyLoopGuard(std::uint32_t configured) {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 1> data{65538u};
+    const std::array<std::uint32_t, 5> code{0xbe880380u, 0x80088108u, 0xbf0a0008u, 0xbf85fffdu, 0xbf810000u};
+    const std::array<std::uint32_t, 1> straight{0xbf810000u};
+    const auto split = SplitStateAbi::Encode({});
+    const auto faults = [](const RecompileResult& result) {
+        return std::ranges::count_if(result.bindings, [](const auto& b) { return b.role == DescriptorRole::FaultBuffer; });
+    };
+    require(faults(Recompile(FrontendRequest(straight, data))) == 0, "straight-line shader acquired a loop fault binding");
+    for (const bool part : {false, true}) {
+        const auto limit = part && configured == 0 ? 4096u : configured;
+        auto request = FrontendRequest(code, data);
+        if (part) request.context.splitState = split;
+        const auto result = Recompile(request);
+        require((result.splitStateLanes != 0) == part, "wrong split compute mode");
+        require(faults(result) == (limit ? 1 : 0), "guarded loop needs exactly one fault binding, ordinary loop needs none");
+        require(result.bdaAbiVersion == (limit ? request.target.bdaAbiVersion : 0u), "wrong loop fault ABI");
+        std::map<std::uint32_t, std::uint32_t> constants;
+        bool loop = false, guard = false, claim = false;
+        const auto& words = result.spirv;
+        for (std::size_t at = 5; at < words.size();) {
+            const auto size = words[at] >> 16u;
+            const auto op = words[at] & 0xffffu;
+            require(size && size <= words.size() - at, "invalid loop module");
+            if (op == spv::OpConstant && size == 4u) constants.emplace(words[at + 2], words[at + 3]);
+            if (op == spv::OpLoopMerge) loop = true;
+            if (op == spv::OpAtomicOr) claim = true;
+            if (op == spv::OpUGreaterThan && size == 5u) {
+                const auto found = constants.find(words[at + 4]);
+                if (found != constants.end() && (limit == 0 || found->second == limit)) guard = true;
+            }
+            at += size;
+        }
+        require(loop && guard == (limit != 0) && claim == guard, "missing loop, wrong exit threshold or unreported forced exit");
+        auto moved = request;
+        moved.shader.codeAddress += 0x10000u;
+        std::vector<std::uint64_t> first, second;
+        RecompileCacheKey::BuildInterface(request, first);
+        RecompileCacheKey::BuildInterface(moved, second);
+        require((first != second) == (limit != 0), "loop program address not keyed with the emitted report");
+        require((RecompileCacheKey::ContextHash(request) != RecompileCacheKey::ContextHash(moved)) == (limit != 0), "loop source memo aliases program addresses");
+        std::vector<std::byte> one, two;
+        ShaderDiskCache::BuildKey(request, 32, one);
+        ShaderDiskCache::BuildKey(moved, 32, two);
+        require((one != two) == (limit != 0), "loop disk entry aliases program addresses");
+        if (!part) std::cout << "loop-key " << ShaderDiskCache::SourceVersion() << " " << RecompileCacheKey::ContextHash(request) << " " << ShaderDiskCache::EntryName(one) << '\n';
+    }
 }
 
 void verifyFrontendIdentity() {
@@ -15772,6 +15823,10 @@ int main(int argc, char** argv) {
         setenv("ANYPS5_NO_SHADER_CACHE", "1", 1);
 #endif
         using namespace ShaderRecompiler;
+        if (argc == 3 && std::string_view(argv[1]) == "--loop-guard") {
+            verifyLoopGuard(static_cast<std::uint32_t>(std::stoul(argv[2])));
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-repeat-counter") {
             verifyTableRepeatCounter();
             return 0;

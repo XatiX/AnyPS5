@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -86,10 +87,26 @@ void Check(const Case& test) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2) {
+            const bool capped = std::string(argv[1]) == "--capped";
+            Require(capped || std::string(argv[1]) == "--long", "unknown branch test");
+            const Case test{"finite counter", LoopBodyCode, 65538u, 65538u};
+            Run(*device, test);
+            Require(AgcDriver::Graphics::LoopGuardTripped() == capped, "unexpected loop guard report state");
+            if (capped) {
+                for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+                    Require(Output[tid * Stride] == Input[tid * Stride] + 65537u, "forced exit did not truncate the finite loop at the predicted iteration");
+                }
+                std::puts("The explicit cap truncated valid work. The result is unreliable.");
+            } else {
+                Check(test);
+            }
+            return 0;
+        }
         for (const auto& test : Cases) {
             Run(*device, test);
             Check(test);

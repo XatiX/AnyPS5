@@ -2733,6 +2733,12 @@ bool excludedStages(const Resolve::ResolvedDraw& draw, std::string& reason) {
 
 class DrawRecorder {
 public:
+#ifdef AGC_LOOP_GUARD_TEST
+    void ConsumeForTest(std::span<std::byte> bytes) {
+        std::lock_guard lock(mutex);
+        readFaults(bytes, 1u);
+    }
+#endif
     bool Precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>* reads, std::string& reason) {
         const bool excluded = excludedStages(draw, reason);
         if (!excluded && precheck(draw, parameters, reads, reason)) return true;
@@ -4244,9 +4250,8 @@ private:
         return ShaderRecompiler::ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(ShaderRecompiler::ImageTableAbi::PoisonReason::DriverRejected));
     }
 
-    void readFaults(Graphics::Buffer& buffer, std::uint64_t serial) {
+    void readFaults(std::span<std::byte> bytes, std::uint64_t serial) {
         namespace Abi = ShaderRecompiler::BdaAbi;
-        auto bytes = buffer.Bytes();
         auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
         totals.faultReads++;
         if (words[Abi::WrittenOverflowWord] != 0u) totals.writtenOverflows++;
@@ -4335,7 +4340,7 @@ private:
 
     VkBuffer faultFor(const Context& context, std::uint64_t serial, std::uint64_t completed) {
         while (!faults.empty() && faults.front().serial <= completed && faults.front().serial != serial) {
-            readFaults(*faults.front().buffer, faults.front().serial);
+            readFaults(faults.front().buffer->Bytes(), faults.front().serial);
             spareFaults.push_back(std::move(faults.front().buffer));
             faults.pop_front();
         }
@@ -15284,6 +15289,12 @@ DrawRecorder& shared() {
 }
 
 }
+
+#ifdef AGC_LOOP_GUARD_TEST
+void ConsumeForTest(std::span<std::byte> bytes) {
+    shared().ConsumeForTest(bytes);
+}
+#endif
 
 bool RecordActive() {
     static const bool enabled = [] {

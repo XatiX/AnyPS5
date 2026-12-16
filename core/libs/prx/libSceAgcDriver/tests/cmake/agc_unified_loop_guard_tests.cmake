@@ -1,0 +1,31 @@
+if(BUILD_TESTING AND ANYPS5_GPU_BACKEND STREQUAL "unified")
+    set_property(SOURCE Unified/src/DrawRecorder.cpp APPEND PROPERTY COMPILE_DEFINITIONS AGC_LOOP_GUARD_TEST)
+    add_test_executable(agc_unified_loop_guard_tests tests/UnifiedLoopGuard.cpp)
+    target_include_directories(agc_unified_loop_guard_tests PRIVATE
+        ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(agc_unified_loop_guard_tests PRIVATE libSceAgcDriver libc)
+    set_target_properties(agc_unified_loop_guard_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(agc_unified_loop_guard_tests)
+    foreach(mode IN ITEMS shader reports)
+        add_test(NAME agc_unified_loop_guard_${mode} COMMAND ${CMAKE_COMMAND}
+            -DMODE=${mode} -DSHADER=$<TARGET_FILE:agc_shader_memory_tests> -DREPORTS=$<TARGET_FILE:agc_unified_loop_guard_tests>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/LoopGuard.cmake)
+        set_tests_properties(agc_unified_loop_guard_${mode} PROPERTIES TIMEOUT 45)
+        if(WIN32)
+            set_tests_properties(agc_unified_loop_guard_${mode} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()
+
+if(BUILD_TESTING AND ANYPS5_GPU_BACKEND STREQUAL "unified" AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "BranchPastEndpgm" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    foreach(mode IN ITEMS long capped)
+        add_test(NAME agc_unified_loop_guard_${mode} COMMAND agc_driver_branch_past_endpgm_tests --${mode})
+        set_tests_properties(agc_unified_loop_guard_${mode} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 45)
+        if(WIN32)
+            set_tests_properties(agc_unified_loop_guard_${mode} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+    set_property(TEST agc_unified_loop_guard_long APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_LOOP_GUARD=unset:")
+    set_property(TEST agc_unified_loop_guard_capped APPEND PROPERTY ENVIRONMENT "APS5_LOOP_GUARD=65536")
+endif()
