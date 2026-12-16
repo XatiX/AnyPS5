@@ -17,6 +17,15 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#ifdef __linux__
+#include <cerrno>
+#include <sys/inotify.h>
+#include <unistd.h>
+#endif
+#endif
+
+#ifdef __linux__
+extern "C" int ReadCpuTemperature_nid_no_patch(const char* root);
 #endif
 
 extern "C" {
@@ -95,11 +104,11 @@ int main() {
 
     const auto root = std::filesystem::path("anyps5-thermal-sensors-test");
     std::filesystem::remove_all(root);
-    std::filesystem::create_directories(root / "hwmon" / "hwmon0");
+    std::filesystem::create_directories(root / "hwmon" / "hwmon2");
     std::filesystem::create_directories(root / "hwmon" / "hwmon1");
     std::filesystem::create_directories(root / "thermal" / "thermal_zone0");
-    std::ofstream(root / "hwmon" / "hwmon0" / "name") << "k10temp\n";
-    std::ofstream(root / "hwmon" / "hwmon0" / "temp1_input") << "45200\n";
+    std::ofstream(root / "hwmon" / "hwmon2" / "name") << "k10temp\n";
+    std::ofstream(root / "hwmon" / "hwmon2" / "temp1_input") << "45200\n";
     std::ofstream(root / "hwmon" / "hwmon1" / "name") << "nvme\n";
     std::ofstream(root / "hwmon" / "hwmon1" / "temp1_input") << "39800\n";
     std::ofstream(root / "thermal" / "thermal_zone0" / "type") << "acpitz\n";
@@ -108,6 +117,26 @@ int main() {
     int celsius[3] = {0, 0, 0};
     ReadThermalSensors_nid_no_patch(root.string().c_str(), celsius);
     Require(celsius[0] == 45 && celsius[1] == 28 && celsius[2] == 39);
+
+#ifdef __linux__
+    const int events = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    Require(events >= 0);
+    Require(inotify_add_watch(events, (root / "hwmon" / "hwmon1" / "temp1_input").c_str(), IN_OPEN) >= 0);
+    Require(inotify_add_watch(events, (root / "thermal" / "thermal_zone0" / "temp").c_str(), IN_OPEN) >= 0);
+    Require(ReadCpuTemperature_nid_no_patch(root.c_str()) == 45);
+    inotify_event event{};
+    if (read(events, &event, sizeof(event)) != -1 || errno != EAGAIN) {
+        std::fprintf(stderr, "CPU sample opened a storage or board temperature file\n");
+        return 1;
+    }
+    ReadThermalSensors_nid_no_patch(root.c_str(), celsius);
+    Require(read(events, &event, sizeof(event)) == sizeof(event));
+    Require(close(events) == 0);
+    std::ofstream(root / "hwmon" / "hwmon2" / "temp1_input") << "999000\n";
+    Require(ReadCpuTemperature_nid_no_patch(root.c_str()) == -1);
+    std::ofstream(root / "thermal" / "thermal_zone0" / "type") << "x86_pkg_temp\n";
+    Require(ReadCpuTemperature_nid_no_patch(root.c_str()) == 28);
+#endif
 
     int missing[3] = {0, 0, 0};
     ReadThermalSensors_nid_no_patch((root / "absent").string().c_str(), missing);

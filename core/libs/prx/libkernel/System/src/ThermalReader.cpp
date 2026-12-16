@@ -117,3 +117,11 @@ extern "C" void ReadThermalSensors_nid_no_patch(const char* root, int celsius[3]
     if (celsius[0] < 0) celsius[0] = gpu;
     if (celsius[1] < 0) celsius[1] = board;
 }
+
+#ifdef __linux__
+extern "C" int ReadCpuTemperature_nid_no_patch(const char* root) {
+    int celsius[3] = {-1, -1, -1};
+    ReadThermalSensors_nid_no_patch(root, celsius);
+    return celsius[0];
+}
+#endif

@@ -627,10 +627,16 @@ bool OverlaySampleDue(std::optional<OverlayStatistics::Clock::time_point> sample
 }
 
 std::optional<int> ReadOverlayCpuCelsius() {
+#ifdef __linux__
+    const int reading = ReadCpuTemperature_nid_no_patch("/sys/class");
+    if (reading < 0) return std::nullopt;
+    return reading;
+#else
     int celsius[3] = {-1, -1, -1};
     ReadThermalSensors_nid_no_patch("/sys/class", celsius);
     if (celsius[0] < 0) return std::nullopt;
     return celsius[0];
+#endif
 }
 
 std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
