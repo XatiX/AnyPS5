@@ -70,6 +70,7 @@
 #include "RuntimeAbi.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -661,16 +662,22 @@ void retireTableBatch(Graphics::Recorder* recorder, TableReaper::RetiredBatch&& 
 struct FaultBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t serial = 0;
-    bool watchingLoops = false;
+    enum class WatchState { Pending, Discarded, Observed };
+    std::shared_ptr<std::atomic<WatchState>> watch = nullptr;
 
     void Watch(auto& recorder, auto read) {
-        if (watchingLoops) return;
+        if (watch && watch->load() != WatchState::Discarded) return;
+        auto state = std::make_shared<std::atomic<WatchState>>(WatchState::Pending);
         recorder.OweHostRead();
-        recorder.OnValidated(std::move(read));
-        watchingLoops = true;
+        recorder.OnDiscard([state] { state->store(WatchState::Discarded); });
+        recorder.OnValidated([state, read = std::move(read)] {
+            read();
+            state->store(WatchState::Observed);
+        });
+        watch = std::move(state);
     }
 
-    bool Observed() const { return watchingLoops; }
+    bool Observed() const { return watch && watch->load() == WatchState::Observed; }
 };
 
 struct KnownWrite {
@@ -4398,19 +4405,19 @@ private:
             faults.pop_front();
         }
         if (!pendingTableStores.empty() && context.recorder != nullptr) landTableStores(*context.recorder);
-        if (!faults.empty() && faults.back().serial == serial) return faults.back().buffer->Handle();
-        std::shared_ptr<Graphics::Buffer> buffer;
-        if (!spareFaults.empty()) {
-            buffer = std::move(spareFaults.back());
-            spareFaults.pop_back();
-        } else {
-            buffer = std::make_shared<Graphics::Buffer>(context, ShaderRecompiler::BdaAbi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            std::memset(buffer->Bytes().data(), 0, buffer->Bytes().size());
+        if (faults.empty() || faults.back().serial != serial) {
+            std::shared_ptr<Graphics::Buffer> buffer;
+            if (!spareFaults.empty()) {
+                buffer = std::move(spareFaults.back());
+                spareFaults.pop_back();
+            } else {
+                buffer = std::make_shared<Graphics::Buffer>(context, ShaderRecompiler::BdaAbi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                std::memset(buffer->Bytes().data(), 0, buffer->Bytes().size());
+            }
+            faults.push_back({std::move(buffer), serial});
         }
-        const auto handle = buffer->Handle();
-        faults.push_back({std::move(buffer), serial});
         if (ShaderRecompiler::LoopGuardLimit(false) != 0u && context.recorder != nullptr) watchLoops(*context.recorder, serial);
-        return handle;
+        return faults.back().buffer->Handle();
     }
 
     void retireMapId(std::uint64_t id) {
