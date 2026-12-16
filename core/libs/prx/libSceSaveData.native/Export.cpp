@@ -2447,10 +2447,28 @@ int APS5_VABI sceSaveDataGetConvertProgress(float* progress) {
 }
 
 int APS5_VABI sceSaveDataCancel(std::uint32_t cancelArgument) {
-    (void)cancelArgument;
-    if (g_initializations == 0) {
-        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    std::lock_guard lock(g_slots_mutex);
+    std::vector<std::pair<MountSlot*, std::string>> mounts;
+    try {
+        for (auto& slot : g_slots) {
+            if (slot.transaction_dir.empty() || static_cast<std::uint32_t>(slot.resource) != cancelArgument) continue;
+            mounts.emplace_back(&slot, std::filesystem::absolute(slot.real_path).string());
+        }
+    } catch (const std::filesystem::filesystem_error&) {
+        return SAVE_DATA_ERROR_INTERNAL;
     }
+    if (mounts.empty()) return SAVE_DATA_OK;
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
+    for (const auto& [mount, live] : mounts) {
+        AddPathAlias_nid_no_patch(mount->mount_point.c_str(), live.c_str());
+        std::error_code error;
+        RemoveTree(mount->transaction_dir, error);
+        if (error) SAVEDATA_TRACE("cancel retained temporary directory for resource=%u error=%d", cancelArgument, error.value());
+        mount->transaction_dir.clear();
+    }
+    SAVEDATA_TRACE("cancel resource=%u discarded=%zu -> 0", cancelArgument, mounts.size());
     return SAVE_DATA_OK;
 }
 
