@@ -107,6 +107,7 @@ struct Surface {
     bool mirrorStale = false;
     bool speculative = false;
     bool handedToWrite = false;
+    std::uint64_t handedToWriteSerial = 0;
     std::uint64_t mirrorUse = 0;
     bool refreshing = false;
     std::uint64_t generation = 0;
@@ -347,6 +348,9 @@ private:
     std::uint64_t evictRetryBytes = 0;
     std::uint64_t clock = 0;
 };
+
+using MemoryReliefHook = void (*)();
+void SetMemoryReliefHook(MemoryReliefHook hook);
 
 }
 

@@ -31,6 +31,8 @@ bool parksShapes() {
     return parks;
 }
 
+std::atomic<MemoryReliefHook> memoryReliefHook{nullptr};
+
 struct LifeWatch {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::atomic<std::uint32_t> lines{0};
@@ -642,6 +644,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     auto created = create(reason);
     static const bool releasesParked = std::getenv("APS5_RECODE_NO_PARKED_RELEASE_ON_OOM") == nullptr;
     if (created == nullptr && releasesParked && reason.find("result -2") != std::string::npos) {
+        if (const auto hook = memoryReliefHook.load(std::memory_order_acquire); hook != nullptr) hook();
         std::vector<std::shared_ptr<DeviceSurface>> released;
         lock.lock();
         for (auto it = parked.begin(); it != parked.end();) {
@@ -1392,6 +1395,10 @@ std::uint64_t SurfaceTable::HeldBytes() const {
 std::uint64_t SurfaceTable::ParkedMemory() const {
     std::lock_guard lock(mutex);
     return parkedBytes;
+}
+
+void SetMemoryReliefHook(MemoryReliefHook hook) {
+    memoryReliefHook.store(hook, std::memory_order_release);
 }
 
 std::uint64_t SurfaceTable::UseClock() const {

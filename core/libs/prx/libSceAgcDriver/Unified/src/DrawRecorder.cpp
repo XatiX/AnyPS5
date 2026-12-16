@@ -590,7 +590,7 @@ struct TableImages {
     std::vector<std::size_t> retiredPositions;
     bool retiredScanAll = false;
     bool hasUnowned = false;
-    std::vector<std::uint8_t> overwritten;
+    std::vector<std::uint64_t> overwritten;
 };
 
 class TableReaper {
@@ -2427,6 +2427,22 @@ bool writesStencil(const Graphics::State& state) {
     return state.stencilTest && (!keeps(state.stencilFront) || !keeps(state.stencilBack));
 }
 
+void keepRetiredSurfaceBytes(Graphics::Recorder* recorder, const std::shared_ptr<Images::Surface>& surface) {
+    if (recorder == nullptr || surface == nullptr || surface->device == nullptr || surface->key.bytes == 0u) return;
+    recorder->KeepBytes(surface->device.get(), static_cast<std::size_t>(surface->key.bytes));
+}
+
+void releaseDeferredForMemory() {
+    if (auto* recorder = Graphics::Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+        recorder->FlushDeferredReleases();
+    }
+}
+
+void ensureMemoryReliefHook() {
+    static std::once_flag installed;
+    std::call_once(installed, [] { Images::SetMemoryReliefHook(&releaseDeferredForMemory); });
+}
+
 std::optional<Graphics::State> maskedOutputs(const Graphics::State& state, std::uint32_t outputs) {
     std::optional<Graphics::State> masked;
     for (std::size_t index = 0; index < state.blends.size(); ++index) {
@@ -3227,6 +3243,7 @@ public:
     }
 
     bool Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason) {
+        ensureMemoryReliefHook();
         const auto waitStarted = TickClock::now();
         std::lock_guard lock(mutex);
         const auto started = TickClock::now();
@@ -3675,6 +3692,7 @@ public:
     }
 
     bool RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason) {
+        ensureMemoryReliefHook();
         std::lock_guard lock(mutex);
         const auto started = TickClock::now();
         if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 4u);
@@ -8307,7 +8325,7 @@ private:
             bool released = false;
             for (std::size_t position = 0; position < held.records.size(); ++position) {
                 if (held.records[position] == nullptr || !held.records[position]->retired) continue;
-                if (keepsOverwrittenTableImages() && held.records[position]->handedToWrite) markOverwritten(held, position);
+                if (keepsOverwrittenTableImages() && held.records[position]->handedToWrite) markOverwritten(held, position, held.records[position]->handedToWriteSerial);
                 retiredBatch.records.push_back(std::move(held.records[position]));
                 if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 const auto block = position / TableImages::OwnerBlockSize;
@@ -8327,7 +8345,7 @@ private:
         const auto releaseRetiredAt = [&](TableImages& held, const Images::Surface* surface, std::size_t position) {
             held.retirements = retirements;
             if (position < held.records.size() && held.records[position].get() == surface) {
-                if (keepsOverwrittenTableImages() && surface->handedToWrite) markOverwritten(held, position);
+                if (keepsOverwrittenTableImages() && surface->handedToWrite) markOverwritten(held, position, surface->handedToWriteSerial);
                 retiredBatch.records.push_back(std::move(held.records[position]));
                 if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 const auto block = position / TableImages::OwnerBlockSize;
@@ -8577,6 +8595,13 @@ private:
                     continue;
                 }
                 if (record == nullptr && position < entry.overwritten.size() && entry.overwritten[position] != 0u) {
+                    const auto& mem = entry.memory[position];
+                    if (mem.bytes != 0u && Events::Shared().ChangedByCpuSince(mem.address, mem.bytes, entry.overwritten[position])) {
+                        entry.overwritten[position] = 0u;
+                        markStale(position);
+                        totals.tableOverwrittenRevived++;
+                        continue;
+                    }
                     totals.tableOverwrittenSkipped++;
                     continue;
                 }
@@ -8875,6 +8900,7 @@ private:
             const auto slotMark = splitTimers ? TickClock::now() : TickClock::time_point{};
             const auto hitsBefore = totals.sampledMemoHits;
             std::uint64_t keptAddress = 0;
+            std::uint64_t keptSerial = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
             const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             std::optional<Images::ImageKey> decodedKey;
@@ -8884,10 +8910,10 @@ private:
                 decodedKey = Images::KeyOf(deferred.request.words, keyWhy);
                 if (decodedKey.has_value()) {
                     decodedPtr = &*decodedKey;
-                    if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, decodedPtr)) {
+                    if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, keptSerial, decodedPtr)) {
                         kept = true;
                         if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
-                        if (position < entry.overwritten.size()) entry.overwritten[position] = 1u;
+                        if (position < entry.overwritten.size()) entry.overwritten[position] = keptSerial;
                     }
                 }
             }
@@ -9817,6 +9843,7 @@ private:
         if (!wasNewer && keepsReadShapes()) {
             for (const auto& other : table.Overlapping(record.key.address, record.key.bytes)) {
                 if (other.get() == &record || !other->seeded || other->retired || other->gpuNewer || other->mirrorStale || Images::SameBacking(other->key, record.key)) continue;
+                keepRetiredSurfaceBytes(&recorder, other);
                 table.Retire(other, "read shape under a new write");
                 totals.readShapesRetiredOnWrite++;
             }
@@ -10604,6 +10631,7 @@ private:
                     askWrites = true;
                     static_cast<void>(handOverShape(context, *table, other, why));
                 } else {
+                    keepRetiredSurfaceBytes(context.recorder, other);
                     table->Retire(other, "depth target write");
                 }
             }
@@ -10975,7 +11003,8 @@ private:
                 hasOverlappingRead = true;
             }
             if (writeOnlyCovered) {
-                record->handedToWrite = true;
+                markHandedToWrite(*record);
+                keepRetiredSurfaceBytes(context.recorder, record);
                 table->Retire(record, "overwritten by write-only buffer dispatch");
                 totals.shapesReplaced++;
             } else if (record->mirrorStale) {
@@ -11019,6 +11048,7 @@ private:
                     static_cast<void>(handOverShape(context, *table, record, why));
                 }
             } else {
+                keepRetiredSurfaceBytes(context.recorder, record);
                 table->Retire(record, "buffer write over it");
             }
             totals.writerHandOvers++;
@@ -13144,13 +13174,20 @@ private:
         return hash;
     }
 
-    void noteOverwrittenShape(const Images::SurfaceKey& key) {
-        if (!keepsOverwrittenAcrossTables()) return;
-        if (overwrittenShapes.size() >= 65536u) overwrittenShapes.clear();
-        overwrittenShapes[shapeHash(key)] = Events::Shared().Serial();
+    static std::uint64_t markHandedToWrite(Images::Surface& record) {
+        const auto serial = std::max<std::uint64_t>(Events::Shared().Serial(), 1u);
+        record.handedToWrite = true;
+        record.handedToWriteSerial = serial;
+        return serial;
     }
 
-    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, const Images::ImageKey* predecoded = nullptr) {
+    void noteOverwrittenShape(const Images::SurfaceKey& key, std::uint64_t serial) {
+        if (!keepsOverwrittenAcrossTables()) return;
+        if (overwrittenShapes.size() >= 65536u) overwrittenShapes.clear();
+        overwrittenShapes[shapeHash(key)] = serial;
+    }
+
+    bool overwrittenShapeKept(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& address, std::uint64_t& serial, const Images::ImageKey* predecoded = nullptr) {
         if (overwrittenShapes.empty() || table == nullptr) return false;
         std::string why;
         std::optional<Images::ImageKey> decoded;
@@ -13173,25 +13210,26 @@ private:
             return false;
         }
         address = key.surface.address;
+        serial = std::max<std::uint64_t>(found->second, 1u);
         totals.overwrittenShapesKept++;
         return true;
     }
 
-    static void markOverwritten(TableImages& held, std::size_t position) {
+    static void markOverwritten(TableImages& held, std::size_t position, std::uint64_t serial) {
         if (held.overwritten.size() < held.records.size()) held.overwritten.resize(held.records.size(), 0u);
-        held.overwritten[position] = 1u;
+        held.overwritten[position] = std::max<std::uint64_t>(serial, 1u);
     }
 
-    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint8_t& flag, std::uint64_t& address) {
+    bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& stamp, std::uint64_t& address) {
         if (table == nullptr) return false;
         std::string why;
         const auto key = Images::KeyOf(request.words, why);
         if (!key.has_value() || key->surface.bytes == 0u) {
-            flag = 0u;
+            stamp = 0u;
             return false;
         }
-        if (table->HoldsSeededBacking(key->surface)) {
-            flag = 0u;
+        if (table->HoldsSeededBacking(key->surface) || Events::Shared().ChangedByCpuSince(key->surface.address, key->surface.bytes, stamp)) {
+            stamp = 0u;
             totals.tableOverwrittenRevived++;
             return false;
         }
@@ -13234,7 +13272,10 @@ private:
                 copied = true;
             }
         }
-        for (const auto& [held, first] : absorbed) table.Retire(held, "absorbed as a layer");
+        for (const auto& [held, first] : absorbed) {
+            keepRetiredSurfaceBytes(context.recorder, held);
+            table.Retire(held, "absorbed as a layer");
+        }
         if (copied) markRecordWritten(*context.recorder, table, *record);
     }
 
@@ -13336,7 +13377,8 @@ private:
             }
             for (const auto& record : overlapping) {
                 if (!record->seeded || record->retired) continue;
-                record->handedToWrite = true;
+                markHandedToWrite(*record);
+                keepRetiredSurfaceBytes(context.recorder, record);
                 table.Retire(record, "replaced by another shape");
                 totals.shapesReplaced++;
             }
@@ -13362,7 +13404,8 @@ private:
                 continue;
             }
             if (willStartCleared && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
-                record->handedToWrite = true;
+                markHandedToWrite(*record);
+                keepRetiredSurfaceBytes(context.recorder, record);
                 table.Retire(record, "replaced by cleared shape");
                 *replaced = true;
                 totals.shapesReplaced++;
@@ -13595,9 +13638,9 @@ private:
             handOverAsk.clear();
         }
         if (askWrites) {
-            record->handedToWrite = true;
-            noteOverwrittenShape(record->key);
+            noteOverwrittenShape(record->key, markHandedToWrite(*record));
         }
+        keepRetiredSurfaceBytes(context.recorder, record);
         table.Retire(record, watches ? outcome.c_str() : "handed over to another shape");
         totals.shapesHandedOver++;
         return true;
@@ -15098,6 +15141,7 @@ private:
                 replacement->EnsureGeneral(commands);
             }
             context.recorder->Keep(record->device);
+            context.recorder->KeepBytes(record->device.get(), static_cast<std::size_t>(record->key.bytes));
         }
         record->device = std::move(replacement);
         Images::RaiseGeneration(*record);
@@ -15390,23 +15434,23 @@ private:
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (changed && !writesBackAnyway) {
             totals.staleShapes++;
-            record->handedToWrite = true;
-            noteOverwrittenShape(record->key);
+            noteOverwrittenShape(record->key, markHandedToWrite(*record));
+            keepRetiredSurfaceBytes(context.recorder, record);
             table.Retire(record, "dropped stale at deferred hand-over");
             totals.shapesHandedOver++;
             return true;
         }
         if (!record->gpuNewer) {
-            record->handedToWrite = true;
-            noteOverwrittenShape(record->key);
+            noteOverwrittenShape(record->key, markHandedToWrite(*record));
+            keepRetiredSurfaceBytes(context.recorder, record);
             table.Retire(record, "retired clean at deferred hand-over");
             totals.shapesHandedOver++;
             return true;
         }
         writeBackOlderFirst(context, table, record);
         const auto writtenStamp = record->stamp;
-        record->handedToWrite = true;
-        noteOverwrittenShape(record->key);
+        noteOverwrittenShape(record->key, markHandedToWrite(*record));
+        keepRetiredSurfaceBytes(context.recorder, record);
         table.Retire(record, "deferred as ghost");
         totals.shapesHandedOver++;
         PendingGhost ghost;
@@ -15446,15 +15490,15 @@ private:
         if (writesBackAnyway) totals.writtenBackUnderLive++;
         if (changed && !writesBackAnyway) {
             totals.staleShapes++;
-            record->handedToWrite = true;
-            noteOverwrittenShape(record->key);
+            noteOverwrittenShape(record->key, markHandedToWrite(*record));
+            keepRetiredSurfaceBytes(context.recorder, record);
             table.Retire(record, "dropped stale at partial hand-over");
             totals.shapesHandedOver++;
             return true;
         }
         if (!record->gpuNewer) {
-            record->handedToWrite = true;
-            noteOverwrittenShape(record->key);
+            noteOverwrittenShape(record->key, markHandedToWrite(*record));
+            keepRetiredSurfaceBytes(context.recorder, record);
             table.Retire(record, "retired clean at partial hand-over");
             totals.shapesHandedOver++;
             return true;
@@ -15478,8 +15522,8 @@ private:
         }
         totals.writeBacks++;
         totals.writeBackBytes += writtenBytes;
-        record->handedToWrite = true;
-        noteOverwrittenShape(record->key);
+        noteOverwrittenShape(record->key, markHandedToWrite(*record));
+        keepRetiredSurfaceBytes(context.recorder, record);
         table.Retire(record, "partial hand-over deferred as ghost");
         totals.shapesHandedOver++;
         PendingGhost ghost;
