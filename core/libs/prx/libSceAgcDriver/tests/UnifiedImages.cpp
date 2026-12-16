@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include <array>
 #include <cstdio>
 
@@ -52,6 +53,52 @@ SurfaceKey Key(std::uint64_t address) {
     key.height = 64;
     key.mips = 1;
     return key;
+}
+
+void testMultisampleKeys() {
+    namespace G = AgcDriver::Graphics;
+    G::GuestTextureResource image{};
+    image.baseAddress = 0x200000000ull;
+    image.width = 1920;
+    image.height = 1080;
+    image.format = 56;
+    image.tileMode = G::TextureTileMode::kR64KBX;
+    image.dimension = G::TextureDimension::k2D;
+    image.mipCount = image.allocatedMipCount = 1;
+    std::string reason;
+    const auto single = KeyOf(image, reason);
+    Expect(single && single->surface.bytes == 8847360u, "1x RGBA8 allocation changed");
+    image.dimension = G::TextureDimension::k2DMsaa;
+    image.samples = 4;
+    const auto four = KeyOf(image, reason);
+    Expect(four && four->surface.bytes == 33423360u, "4x RGBA8 needs 30 by 17 tiles");
+    if (!four) return;
+
+    image.width = 129;
+    image.height = 67;
+    image.pipeBankXor = 0x8100;
+    const auto padded = KeyOf(image, reason);
+    const G::MultisampleTextureLayout layout(image.tileMode, 4, 4, image.width, image.height, 1, image.pipeBankXor);
+    const auto last = layout.Offset(128, 66, 0, 0) + 3u;
+    Expect(padded && padded->surface.bytes == 0x60000u && padded->surface.bytes == layout.Bytes() &&
+        last == 0x5c923u && last < padded->surface.bytes, "4x swizzled last byte and padding");
+
+    image.width = image.height = 32;
+    image.pipeBankXor = 0;
+    const auto small = KeyOf(image, reason);
+    image.samples = 2;
+    const auto two = KeyOf(image, reason);
+    image.samples = 8;
+    const auto eight = KeyOf(image, reason);
+    Expect(small && two && eight && small->surface.bytes == 65536u && two->surface.bytes == small->surface.bytes &&
+        eight->surface.bytes == small->surface.bytes && small->surface != two->surface &&
+        !SameBacking(small->surface, two->surface) && !SameBacking(small->surface, eight->surface),
+        "same-size multisample records must not alias");
+    image.samples = 3;
+    Expect(!KeyOf(image, reason), "unsupported fragment count accepted");
+    image.samples = 4;
+    image.allocatedMipCount = 2;
+    Expect(!KeyOf(image, reason), "multisample mip chain accepted");
 }
 
 void testSurfacesAreSharedAndQueued() {
@@ -432,6 +479,7 @@ void testBucketOverlapBoundariesAndLargeQueries() {
 }
 
 int main() {
+    testMultisampleKeys();
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
     testReclaimEvictsIdleReadySurfaces();
