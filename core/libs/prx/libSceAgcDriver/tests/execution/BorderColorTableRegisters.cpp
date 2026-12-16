@@ -228,7 +228,7 @@ void ExpectDrawFailure(const char* what, std::string_view reason) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         {
             const auto device = OpenVulkanTestDevice();
@@ -261,6 +261,15 @@ int main() {
         DrawExpecting("draw with TA_CS_BC_BASE_ADDR naming another table", {{0x69u, Table(0)}, {0x79u, Table(1)}}, rewritten);
         SetEntry(0, Entry, first);
         DrawExpecting("draw after the entry was rewritten", {{0x69u, Table(0)}}, first);
+        if (argc == 2 && std::string_view(argv[1]) == "--positive") {
+            Dispatch("dispatch with swapped compute and graphics bases", {{0x79u, Table(1)}, {0x69u, Table(0)}}, other);
+            SetEntry(1, Entry, rewritten);
+            Dispatch("same sampler and base after second rewrite", {}, rewritten);
+            Dispatch("unchanged sampler and rewritten entry again", {}, rewritten);
+            AgcDriverShutdown_nid_postfix();
+            std::puts("border color table positive dispatch and draw samples passed");
+            return 0;
+        }
         ExpectDrawFailure("draw after a context clear dropped TA_BC_BASE_ADDR", "table base register was never written");
         try {
             AgcDriverShutdown_nid_postfix();
