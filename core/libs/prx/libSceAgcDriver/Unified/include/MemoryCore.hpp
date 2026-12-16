@@ -139,6 +139,8 @@ public:
     virtual std::uint64_t Completed() = 0;
     virtual bool WaitFor(std::uint64_t serial) = 0;
     virtual bool ReadMirror(std::uint64_t address, std::span<std::byte> out) = 0;
+    using Mapping = std::pair<std::uint64_t, std::uint64_t>;
+    virtual Mapping CurrentMapping() { return {}; }
     virtual bool ReadMirrorRanges(std::span<const DirtyRange> ranges, std::span<std::byte> out) {
         std::size_t offset = 0;
         for (const auto& range : ranges) {
@@ -253,10 +255,16 @@ public:
         std::span<const std::byte> bytes;
     };
     void LandAhead();
-    [[nodiscard]] std::vector<std::uint64_t> TakeLandAheadPages();
-    [[nodiscard]] std::vector<std::uint64_t> TakeHotPagesForBatch(std::uint64_t batchSerial);
+    struct AheadPages {
+        std::vector<std::uint64_t> pages;
+        GpuWritten::Snapshot snapshot;
+        auto begin() const { return pages.begin(); }
+        auto end() const { return pages.end(); }
+    };
+    [[nodiscard]] AheadPages TakeLandAheadPages();
+    [[nodiscard]] AheadPages TakeHotPagesForBatch(std::uint64_t batchSerial);
     [[nodiscard]] bool HasHotPages() const noexcept;
-    void ApplyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces);
+    void ApplyLandAhead(const AheadPages& due, std::span<const MirrorPiece> pieces);
     struct BlockLanding {
         std::vector<std::uint64_t> blocks;
         std::uint64_t bytes = 0;
@@ -317,6 +325,7 @@ private:
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
+    void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot);
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool resolveOwnedFault(std::uint64_t address, bool write);
     bool resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets = {});
@@ -399,6 +408,10 @@ private:
         std::uint32_t slot = 0;
         std::uint32_t life = 0;
         std::uint64_t serial = 0;
+        GpuWritten::Snapshot snapshot{};
+        MemoryHost::Mapping mapping{};
+        MemoryHost* source = nullptr;
+        std::byte* view = nullptr;
     };
     std::unordered_map<std::uint64_t, WriteBack> writeBacks;
     std::atomic<std::size_t> writeBackCount{0};

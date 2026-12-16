@@ -154,6 +154,10 @@ public:
         return finish(held->WaitRecordedFor(serial, waitNanoseconds));
     }
 
+    Mapping CurrentMapping() override {
+        return {GuestAllocations::GuestAllocationsMapGeneration_nid_postfix(), ResidencyService::Get().Removals()};
+    }
+
     bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
         std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
         if (!ResidencyService::Get().ReadsOffGpuMutex() && !GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) {

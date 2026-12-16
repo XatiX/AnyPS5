@@ -30,6 +30,12 @@ struct GpuWrittenCounts {
 
 class GpuWritten {
 public:
+    struct Snapshot {
+        std::uint64_t completed = 0;
+        std::uint64_t sequence = 0;
+    };
+    [[nodiscard]] Snapshot Capture(std::uint64_t completed) const;
+    [[nodiscard]] std::unique_lock<std::mutex> TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot);
     std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial);
     std::uint64_t TakeNoted(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     [[nodiscard]] std::uint64_t Pending(std::uint64_t address, std::uint64_t size) const;
@@ -37,6 +43,7 @@ public:
     [[nodiscard]] bool Any(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<WrittenRange> In(std::uint64_t address, std::uint64_t size) const;
     std::vector<WrittenRange> Take(std::uint64_t address, std::uint64_t size, std::uint64_t completed);
+    [[nodiscard]] std::unique_lock<std::mutex> TakeOpen(std::uint64_t address, std::uint64_t size, Snapshot snapshot, std::vector<WrittenRange>& taken);
     std::uint64_t Discard(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] GpuWrittenCounts Counts() const;
 
@@ -44,6 +51,7 @@ private:
     struct Piece {
         std::uint64_t end = 0;
         std::uint64_t serial = 0;
+        std::uint64_t lastNote = 0;
         std::uint64_t sequence = 0;
     };
     using Pieces = std::map<std::uint64_t, Piece>;
@@ -54,7 +62,7 @@ private:
 
     Pieces::iterator firstOverlapping(std::uint64_t begin);
     Pieces::const_iterator firstOverlapping(std::uint64_t begin) const;
-    std::uint64_t carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence = 0);
+    std::uint64_t carve(std::uint64_t begin, std::uint64_t end, std::uint64_t completed, std::vector<WrittenRange>* removed, std::uint64_t onlySequence = 0, std::uint64_t through = ~std::uint64_t{0});
     void markRange(std::uint64_t begin, std::uint64_t end, std::int32_t delta);
     bool mayOverlap(std::uint64_t address, std::uint64_t end) const;
 

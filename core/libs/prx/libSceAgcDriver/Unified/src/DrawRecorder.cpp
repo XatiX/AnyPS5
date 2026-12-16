@@ -670,7 +670,7 @@ struct KnownWrite {
 struct BatchedWrites {
     std::mutex mutex;
     std::vector<KnownWrite> writes;
-    std::vector<std::uint64_t> inlineAhead;
+    MemoryCore::AheadPages inlineAhead;
     std::optional<ResidencyService::InlineReadBack> inlineReadBack;
     bool inlineRecorded = false;
     bool inlineChecked = false;
@@ -1428,9 +1428,9 @@ bool landsInCompletions() {
     return lands && Mirror::WritesEnabled() && ResidencyService::Get().ReadsOffGpuMutex();
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> buildLandingRanges(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead) {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> buildLandingRanges(const std::vector<KnownWrite>& writes, const MemoryCore::AheadPages& ahead) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    ranges.reserve(writes.size() + ahead.size());
+    ranges.reserve(writes.size() + ahead.pages.size());
     for (const auto& written : writes) ranges.emplace_back(written.address, written.bytes);
     for (const auto page : ahead) {
         if (!ranges.empty() && ranges.back().first + ranges.back().second == page) ranges.back().second += PageBytes;
@@ -1439,7 +1439,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> buildLandingRanges(const st
     return ranges;
 }
 
-void applyLandedMirrorPieces(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead, std::span<const MemoryCore::MirrorPiece> pieces) {
+void applyLandedMirrorPieces(const std::vector<KnownWrite>& writes, const MemoryCore::AheadPages& ahead, std::span<const MemoryCore::MirrorPiece> pieces) {
     auto& landings = batchLandings();
     auto& core = MemoryCore::Get();
     for (const auto& written : writes) {
@@ -1473,18 +1473,18 @@ void applyLandedMirrorPieces(const std::vector<KnownWrite>& writes, const std::v
         core.LandDiff(written.address, *written.before, after, written.serial);
         landings.landedBytes.fetch_add(written.bytes, std::memory_order_relaxed);
     }
-    if (!ahead.empty() && !pieces.empty()) core.ApplyLandAhead(ahead, pieces);
+    if (!ahead.pages.empty() && !pieces.empty()) core.ApplyLandAhead(ahead, pieces);
     landings.ran.fetch_add(1, std::memory_order_relaxed);
 }
 
-void applyLandedPieces(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead, std::span<const PendingUpload> pieces) {
+void applyLandedPieces(const std::vector<KnownWrite>& writes, const MemoryCore::AheadPages& ahead, std::span<const PendingUpload> pieces) {
     std::vector<MemoryCore::MirrorPiece> mirrorPieces;
     mirrorPieces.reserve(pieces.size());
     for (const auto& piece : pieces) mirrorPieces.push_back({piece.guest, piece.bytes});
     applyLandedMirrorPieces(writes, ahead, mirrorPieces);
 }
 
-void applyLandedInline(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead, ResidencyService::InlineReadBack& readBack, bool alreadyInvalidated = false) {
+void applyLandedInline(const std::vector<KnownWrite>& writes, const MemoryCore::AheadPages& ahead, ResidencyService::InlineReadBack& readBack, bool alreadyInvalidated = false) {
     auto& residency = ResidencyService::Get();
     if (!alreadyInvalidated) residency.CompleteInlineReadBack(readBack);
     std::vector<MemoryCore::MirrorPiece> mirrorPieces;
@@ -1502,7 +1502,7 @@ void applyLandedInline(const std::vector<KnownWrite>& writes, const std::vector<
     residency.ReleaseInlineReadBack(readBack);
 }
 
-void landInCompletionWith(const std::vector<KnownWrite>& writes, const std::vector<std::uint64_t>& ahead, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+void landInCompletionWith(const std::vector<KnownWrite>& writes, const MemoryCore::AheadPages& ahead, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     const auto pieces = ResidencyService::Get().ReadBack(ranges);
     applyLandedPieces(writes, ahead, pieces);
 }
@@ -15371,7 +15371,7 @@ void hostCopyLoop() {
     struct InFlightLanding {
         ResidencyService::AsyncReadBack ticket;
         std::vector<KnownWrite> writes;
-        std::vector<std::uint64_t> ahead;
+        MemoryCore::AheadPages ahead;
         std::size_t itemCount = 0;
     };
     std::deque<InFlightLanding> inFlight;
@@ -15561,7 +15561,7 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
             std::lock_guard lock(held->mutex);
             held->inlineChecked = true;
             held->inlineAhead = MemoryCore::Get().TakeHotPagesForBatch(batchSerial);
-            if (held->writes.empty() && held->inlineAhead.empty()) return;
+            if (held->writes.empty() && held->inlineAhead.pages.empty()) return;
             const auto ranges = buildLandingRanges(held->writes, held->inlineAhead);
             if (ranges.empty()) return;
             if (auto recorded = ResidencyService::Get().RecordInlineReadBack(ctx, commands, ranges)) {
@@ -15576,7 +15576,7 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
                 batchLandings().pending.fetch_sub(1, std::memory_order_acq_rel);
                 return;
             }
-            if (held->inlineRecorded && !held->inlineAhead.empty() && held->inlineReadBack.has_value()) {
+            if (held->inlineRecorded && !held->inlineAhead.pages.empty() && held->inlineReadBack.has_value()) {
                 auto& residency = ResidencyService::Get();
                 residency.CompleteInlineReadBack(*held->inlineReadBack);
                 held->inlineInvalidated = true;
@@ -15587,7 +15587,7 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
                     for (const auto& piece : held->inlineReadBack->pieces) mirrorPieces.push_back({piece.guest, bytes.subspan(piece.stagingOffset, piece.size)});
                     if (!mirrorPieces.empty()) MemoryCore::Get().ApplyLandAhead(held->inlineAhead, mirrorPieces);
                 }
-                held->inlineAhead.clear();
+                held->inlineAhead.pages.clear();
                 if (held->writes.empty()) {
                     residency.ReleaseInlineReadBack(*held->inlineReadBack);
                     batchLandings().ran.fetch_add(1, std::memory_order_relaxed);
