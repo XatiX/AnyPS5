@@ -398,12 +398,13 @@ bool MemoryCore::readVertexHash(VertexPageHashes& cache, std::uint64_t page, std
 }
 #endif
 
-bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash) {
+bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk) {
     if (page == 0u) return false;
     auto* costs = drawTableCosts;
 #ifndef _WIN32
     const auto probeStart = costs ? readCostNow() : 0;
-    const bool readable = Protector::Readable(page * PageBytes);
+    if (costs && walk && !walk->pid) ++costs->probeWalks;
+    const bool readable = Protector::probe(page * PageBytes, walk, costs ? &costs->pidCalls : nullptr);
     if (costs) {
         costs->probeNs += readCostNow() - probeStart;
         ++costs->probeCalls;
@@ -415,6 +416,7 @@ bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash) {
     if (costs) {
         costs->digestNs += readCostNow() - digestStart;
         ++costs->digestCalls;
+        if (ok) costs->hashDigest = costs->hashDigest * 31u + hash;
     }
     return ok;
 }
@@ -479,7 +481,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
     return rehash(page, proven, okBegin, okEnd);
 }
 
-bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex) {
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex, Protector::ProbeWalk* walk) {
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
     const auto address = page * PageBytes;
     const bool isReadable = readableHint >= 0 ? (readableHint != 0) : pageReadableCached(address, okBegin, okEnd);
@@ -490,7 +492,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
         vertex->entries[page % VertexPageHashes::Slots].page = 0;
     }
 #endif
-    if (!isReadable || !tryPageHash(page, hash)) {
+    if (!isReadable || !tryPageHash(page, hash, walk)) {
         if (drawTableCosts) ++drawTableCosts->unreadable;
         if (vertex) ++vertex->failed;
         if (isReadable) readablePageFast[slot].page = 0u;
@@ -758,6 +760,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         std::vector<std::uint64_t>& batchAddrs;
         std::vector<std::size_t>& batchIndices;
         std::vector<std::uint8_t>& batchOut;
+        Protector::ProbeWalk walk{};
     };
     consumeBatchReadableScratch.clear();
     ConsumeInCtx ctx{costs, vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
@@ -812,7 +815,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         auto* stats = c->costs;
         const auto failed = stats ? stats->unreadable : 0;
         const auto start = stats ? readCostNow() : 0;
-        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex);
+        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex, &c->walk);
         if (stats) {
             stats->hashNs += readCostNow() - start;
             if (failed == stats->unreadable) {

@@ -21,6 +21,11 @@
 #include "prx/libc/include/GuestArena.hpp"
 #else
 #include <sys/mman.h>
+#ifdef __linux__
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "prx/libc/include/GuestArena.hpp"
 #endif
 
@@ -961,9 +966,123 @@ struct PageTableScanTest {
     }
 };
 
+#ifdef __linux__
+void testRangedProbes() {
+    constexpr auto bytes = 3 * PageBytes;
+    const int fd = memfd_create("ranged", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, bytes) != 0) {
+        Expect(false, "backing for ranged probes");
+        if (fd >= 0) close(fd);
+        return;
+    }
+    const auto map = [fd] { return static_cast<std::uint8_t*>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)); };
+    auto* memory = map();
+    auto* alias = map();
+    close(fd);
+    if (memory == MAP_FAILED || alias == MAP_FAILED) {
+        Expect(false, "two shared mappings");
+        if (memory != MAP_FAILED) munmap(memory, bytes);
+        if (alias != MAP_FAILED) munmap(alias, bytes);
+        return;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    auto& core = MemoryCore::Get();
+    core.Register(base, bytes);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> all{{{base, bytes}}};
+    for (unsigned round = 0; round < PageTable::BusyAfterWrites; ++round) {
+        core.AdvanceFrame();
+        for (auto offset = 0u; offset < bytes; offset += PageBytes) {
+            std::vector<ProtectionChange> changes;
+            Expect(core.Pages().HandleWrite(base + offset, changes), "write tracked page");
+            core.Protection().Apply(changes);
+            ++alias[offset];
+        }
+        static_cast<void>(core.ConsumeDirtyIn(all, true));
+    }
+    const bool control = std::getenv("APS5_TEST_PER_PROBE_PID") != nullptr;
+    const bool trace = std::getenv("APS5_TEST_TRACE_RANGED") != nullptr;
+    auto consume = [&](unsigned checked, unsigned failed, unsigned dirty) {
+        DrawReadCosts frame{};
+        const DrawReadScope scope(frame);
+        if (trace) std::fputs("ranged begin\n", stderr);
+        const auto ranges = core.ConsumeDirtyIn(all, true);
+        if (trace) std::fputs("ranged end\n", stderr);
+        const auto& c = frame;
+        Expect(c.probeCalls == checked, "one probe for each busy CPU page");
+        Expect(c.unreadable == failed && c.digestCalls == checked - failed, "hash only readable pages");
+        Expect(c.probeWalks == 1 && c.pidCalls == (control ? checked : 1u), "process ID calls per walk");
+        unsigned mask = 0;
+        for (const auto& range : ranges) {
+            for (unsigned i = 0; i < 3; ++i) {
+                const auto address = base + i * PageBytes;
+                if (address >= range.address && address < range.address + range.size) mask |= 1u << i;
+            }
+        }
+        Expect(mask == dirty, "dirty pages match writes");
+        std::printf("ranged hash=%llu dirty=%u probes=%llu failed=%llu pid=%llu\n",
+                    static_cast<unsigned long long>(frame.hashDigest), mask, static_cast<unsigned long long>(c.probeCalls),
+                    static_cast<unsigned long long>(c.unreadable), static_cast<unsigned long long>(c.pidCalls));
+        return frame.hashDigest;
+    };
+    {
+        DrawReadCosts outer{};
+        const DrawReadScope scope(outer);
+        Expect(core.ConsumeDirtyIn({}, true).empty(), "empty walk has no dirty ranges");
+        Expect(outer.probeCalls == 0 && outer.pidCalls == 0, "no process ID without probes");
+        consume(3, 0, 0);
+        Expect(outer.probeCalls == 0, "nested probes belong to inner scope");
+        Expect(core.ConsumeDirtyIn(all, true).empty(), "outer walk unchanged");
+        Expect(outer.probeCalls == 3 && outer.pidCalls == (control ? 3u : 1u), "outer scope restored with fresh walk");
+    }
+    const auto initial = consume(3, 0, 0);
+    const auto child = fork();
+    if (child == 0) {
+        DrawReadCosts frame{};
+        const DrawReadScope scope(frame);
+        const auto clean = core.ConsumeDirtyIn(all, true).empty();
+        const auto& c = frame;
+        _exit(clean && c.pidCalls == (control ? 3u : 1u) && c.digestCalls == 3 && frame.hashDigest == initial ? 0 : 1);
+    }
+    if (child > 0) {
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        Expect(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "fresh process ID on first child walk");
+    } else Expect(false, "fork between completed walks");
+    ++alias[0];
+    ++alias[bytes - 1];
+    const auto changed = consume(3, 0, 5);
+    Expect(changed != initial && consume(3, 0, 0) == changed, "changed endpoints then stable hashes");
+    ++alias[PageBytes];
+    auto* middle = memory + PageBytes;
+    if (mprotect(middle, PageBytes, PROT_NONE) == 0) {
+        ++alias[bytes - 1];
+        consume(3, 1, 4);
+        Expect(mprotect(middle, PageBytes, PROT_READ | PROT_WRITE) == 0, "restore access for retry");
+        consume(3, 0, 2);
+    } else Expect(false, "protect middle page");
+    if (mmap(middle, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == middle) {
+        consume(3, 0, 2);
+        ++alias[PageBytes];
+        consume(3, 0, 0);
+    } else Expect(false, "replace owned middle mapping");
+    core.Protection().Apply(core.Pages().MarkGpuOwned(base + PageBytes, PageBytes));
+    ++alias[0];
+    consume(2, 0, 1);
+    core.Unregister(base, bytes);
+    munmap(memory, bytes);
+    munmap(alias, bytes);
+}
+#endif
+
 }
 
 int main() {
+#ifdef __linux__
+    testRangedProbes();
+#endif
     testTrackerTakesEveryChange();
     testRefusedArmKeepsStackPagesDirty();
 #ifdef __linux__

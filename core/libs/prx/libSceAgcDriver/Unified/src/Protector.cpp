@@ -229,12 +229,27 @@ bool Protector::Readable(std::uint64_t address) {
     const auto access = memory.Protect & 0xffu;
     return (memory.Protect & PAGE_GUARD) == 0 && access != PAGE_NOACCESS && access != 0;
 #else
+    return probe(address, nullptr, nullptr);
+#endif
+}
+
+#ifndef _WIN32
+bool Protector::probe(std::uint64_t address, ProbeWalk* walk, std::uint64_t* pidCalls) {
     std::byte probe{};
     const iovec local{&probe, 1};
     const iovec remote{reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), 1};
-    return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == 1;
+    int pid = 0;
+#ifdef __linux__
+    if (walk) pid = walk->pid;
 #endif
+    if (pid <= 0) {
+        pid = ::getpid();
+        if (pidCalls) ++*pidCalls;
+        if (walk && pid > 0) walk->pid = pid;
+    }
+    return ::process_vm_readv(pid, &local, 1, &remote, 1, 0) == 1;
 }
+#endif
 
 void Protector::QueryReadableBatch(std::span<const std::uint64_t> addresses, std::vector<std::uint8_t>& readable) {
     readable.resize(addresses.size());

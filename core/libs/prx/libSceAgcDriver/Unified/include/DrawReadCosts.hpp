@@ -21,6 +21,7 @@ struct DrawReadCosts {
     std::uint64_t pending = 0, overlaps = 0, probes = 0, hits = 0;
     std::uint64_t unmappedNs = 0, serveNs = 0, collectNs = 0, filterNs = 0, consumeNs = 0, pendingNs = 0, overlapNs = 0, accountingNs = 0;
     std::uint64_t lockNs = 0, tableNs = 0, prepareNs = 0, batchQueries = 0, hashNs = 0, openNs = 0;
+    std::uint64_t pidCalls = 0, probeWalks = 0, hashDigest = 0;
     std::uint64_t probeNs = 0, digestNs = 0;
     std::uint64_t probeCalls = 0, digestCalls = 0, postNs = 0, postHashes = 0, postFailed = 0;
     std::uint64_t equal = 0, changed = 0, proven = 0, unreadable = 0, openHashes = 0, openFailed = 0, repeats = 0;

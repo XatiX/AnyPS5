@@ -350,7 +350,7 @@ private:
 #ifdef __linux__
     static bool readVertexHash(VertexPageHashes& cache, std::uint64_t page, std::uint64_t& hash);
 #endif
-    static bool tryPageHash(std::uint64_t page, std::uint64_t& hash);
+    static bool tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk = nullptr);
     static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
     static bool checksResidentFirst();
@@ -358,7 +358,7 @@ private:
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
-    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr);
+    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr, Protector::ProbeWalk* walk = nullptr);
     bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash);
     bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);

@@ -48,6 +48,14 @@ public:
     [[nodiscard]] ProtectorCounts Counts() const;
 
 private:
+    friend class MemoryCore;
+    struct ProbeWalk {
+        int pid = 0;
+    };
+#ifndef _WIN32
+    static bool probe(std::uint64_t address, ProbeWalk* walk, std::uint64_t* pidCalls);
+#endif
+
     std::size_t applyLocked(std::span<const ProtectionChange> changes, bool* held = nullptr);
     bool protect(std::uint64_t address, std::uint64_t size, Protection protection, bool* held);
     void reopenStacks(const ProtectionChange& change);
