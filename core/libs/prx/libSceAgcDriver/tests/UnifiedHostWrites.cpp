@@ -37,6 +37,31 @@ void Expect(bool condition, const char* what) {
 }
 
 #ifdef __linux__
+void testReadOnlyRetry(bool mixed) {
+    auto& core = MemoryCore::Get();
+    auto* memory = static_cast<std::byte*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(memory != MAP_FAILED, "map tracked permissions");
+    if (memory == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    auto* second = memory + PageBytes;
+    Expect(::mprotect(second, PageBytes, PROT_READ) == 0, "make second guest page read-only");
+    core.Register(base, 2 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto before = core.Counts().hostWritesOpened;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        GuestArena::HostWrite write(mixed ? second - 4 : second + 8, 8);
+        Expect(!write.Open(), mixed ? "mixed tracked range must reject both attempts" : "tracked read-only page must reject both attempts");
+    }
+    const auto firstAccess = HostMapping::FindProtection(base, "first tracked page");
+    const auto secondAccess = HostMapping::FindProtection(base + PageBytes, "second tracked page");
+    const auto dirty = core.ConsumeDirty();
+    Expect(firstAccess && !firstAccess->writable && secondAccess && !secondAccess->writable &&
+           core.Counts().hostWritesOpened == before && dirty.empty(),
+           "reject the whole range before opening any page");
+    core.Unregister(base, 2 * PageBytes);
+    ::munmap(memory, 2 * PageBytes);
+}
+
 void testTrackedLabelWrite() {
     auto& core = MemoryCore::Get();
     auto* memory = static_cast<std::byte*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -399,6 +424,8 @@ int main() {
     }
     testTrackedLabelWrite();
     testPinnedWriteSurvivesConsume();
+    testReadOnlyRetry(false);
+    testReadOnlyRetry(true);
     core.Uninstall();
 #endif
     if (failures != 0) {
