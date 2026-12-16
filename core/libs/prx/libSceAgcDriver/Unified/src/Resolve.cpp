@@ -1174,6 +1174,12 @@ public:
         }
     }
 
+    static DrawOffsets frontOffsets(const ProgramSet& programs) {
+        if (programs.stages.empty() || programs.stages.front().result == nullptr || programs.decode.programs.empty()) return {};
+        const auto& front = programs.decode.programs.front();
+        return OffsetsOf(*programs.stages.front().result, front.userData, front.firstUserSgpr, front.userDataBase, front.hiddenUserWords);
+    }
+
     static Loop::Item loopItem(const Operation& operation, std::shared_ptr<const ResolvedDraw> resolved, const ResolveInput& state) {
         Loop::Ensure(operation.queue);
         if (operation.kind == OpKind::Flip) {
@@ -1190,6 +1196,7 @@ public:
             if (IsDraw(operation.kind)) {
                 if (const auto* predecoded = state.DecodedDraw(); predecoded != nullptr) item.parameters = *predecoded;
                 else item.parameters = Pm4::ResolveDraw(packet, state.Live());
+                if (item.resolved != nullptr) item.offsetRefusal = ApplyDrawOffsets(*item.resolved, *item.parameters);
             } else if (IsDispatch(operation.kind)) {
                 if (packet.size() >= 5u) {
                     item.groups = {packet[1], packet[2], packet[3]};
@@ -1679,6 +1686,7 @@ private:
         draw.targetBegin = beforeTargets;
         draw.targetEnd = draw.uses.size();
         draw.state = std::make_shared<const Graphics::State>(job.programs.decode.state);
+        draw.offsets = frontOffsets(job.programs);
         return resolveStages(totals, std::move(draw), job.programs, beforeTargets, slotsStarted, learned);
     }
 
@@ -2146,6 +2154,7 @@ private:
         noteWriters(job.operation, draw.get());
         if (tracesLaneWaits()) noteLaneWait(job, draw != nullptr && !draw->stages.empty() ? draw->stages.back().program.codeAddress : 0u);
         if (job.dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
+        if (!job.dispatch && draw != nullptr && job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
         job.item.resolved = std::move(draw);
         Loop::QueueFor(queue).Push(std::move(job.item));
         notePushed(job.operation);
@@ -2271,6 +2280,7 @@ private:
         draw.targetBegin = beforeTargets;
         draw.targetEnd = draw.uses.size();
         draw.state = std::make_shared<const Graphics::State>(programs.decode.state);
+        draw.offsets = frontOffsets(programs);
         return resolveStages(totals, std::move(draw), programs, beforeTargets, slotsStarted);
     }
 

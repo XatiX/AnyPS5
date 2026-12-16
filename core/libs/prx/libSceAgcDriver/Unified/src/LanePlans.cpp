@@ -658,6 +658,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         }
         if (count > 32u) return fail(Check::UserData);
         for (std::uint32_t word = 0; word < count; ++word) words.push_back(DriverDetail::readUserData(shader, source.userDataBase + word));
+        if (index == 0u && !plan.dispatch && plan.stages[index].program.result != nullptr) out.offsets = OffsetsOf(*plan.stages[index].program.result, words, 8u - source.hiddenUserWords, source.userDataBase, 0u);
         if (!source.decodesVertex) continue;
         vertices[index] = DriverDetail::DecodeOrderedVertexStageInfo(snapshot->header, snapshot->headerAddress, words, reads, source.hiddenUserWords);
         for (const auto& read : reads) {

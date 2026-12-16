@@ -2475,7 +2475,7 @@ bool precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& para
     }
     if (parameters.indirect) {
         const auto& args = *parameters.indirect;
-        if (args.drawIndexEnabled || args.baseVertexSgpr >= 0 || args.startInstanceSgpr >= 0 || args.drawIndexSgpr >= 0) {
+        if (args.drawIndexEnabled || args.drawIndexSgpr >= 0) {
             reason = "indirect draw feeds user data";
             return false;
         }
