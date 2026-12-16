@@ -181,12 +181,20 @@ public:
         owned.erase(owned.lower_bound(pageDown(address)), owned.lower_bound(address + bytes));
     }
 
-    bool Pin(std::uintptr_t address, std::size_t bytes) {
+    enum class PinResult { Plain, Capped, ReadOnly };
+
+    PinResult Pin(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
+        auto result = PinResult::Plain;
+        for (auto it = owned.lower_bound(pageDown(address)); it != owned.end() && it->first < address + bytes; ++it) {
+            const auto* changing = changingAt(it->first);
+            const int guest = changing != nullptr ? changing->protection : it->second.guest;
+            if ((guest & PROT_WRITE) == 0) return PinResult::ReadOnly;
+            result = PinResult::Capped;
+        }
         pins.push_back({address, address + bytes, false});
         active.store(pins.size(), std::memory_order_release);
-        const auto first = owned.lower_bound(pageDown(address));
-        return first != owned.end() && first->first < address + bytes;
+        return result;
     }
 
     bool Unpin(std::uintptr_t address, std::size_t bytes) {
