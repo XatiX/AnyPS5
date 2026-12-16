@@ -420,6 +420,10 @@ public:
     // ever submitted); WaitSerial(serial) then covers all recorded work.
     std::uint64_t SubmitAndEpoch();
     std::uint64_t OpenBatchSerial();
+    [[nodiscard]] std::pair<std::uint64_t, std::size_t> OpenCompletionTail() const {
+        if (!open) return {};
+        return {open->sampleBatch, open->completions.size()};
+    }
     bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
     struct DrawArgumentRules {
         std::uint32_t count = 0;

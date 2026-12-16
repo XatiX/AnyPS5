@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -16,6 +17,18 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+
+#ifdef AGC_LABEL_SEQUENCE_TEST
+#include "prx/libSceAgcDriver/Unified/include/LabelTable.hpp"
+#include <cstdlib>
+namespace AgcDriver::Unified::Loop {
+void StoreAroundLandingForTest(const Graphics::Context& context, std::uint64_t progress, std::uint64_t release, bool prime, std::function<void()> landing);
+void StoreLabelSequenceForTest(const Graphics::Context& context, std::uint64_t address, std::span<const std::uint32_t> queues);
+}
+namespace AgcDriver::Unified::Record {
+void DrainHostCopies();
+}
+#endif
 
 using namespace AgcDriver::Graphics;
 
@@ -154,6 +167,83 @@ Context mockContext() {
     context.deviceProc = mockProc;
     return context;
 }
+
+#ifdef AGC_LABEL_SEQUENCE_TEST
+void CheckFeedbackRelease(bool prime) {
+    alignas(64) static std::uint32_t progress;
+    alignas(64) static std::uint32_t release;
+    alignas(64) static std::uint32_t feedback;
+    constexpr std::uint32_t oldValue = 17;
+    constexpr std::uint32_t freshValue = 39;
+    progress = release = 0;
+    feedback = oldValue;
+    const auto progressAddress = reinterpret_cast<std::uintptr_t>(&progress);
+    const auto releaseAddress = reinterpret_cast<std::uintptr_t>(&release);
+    const std::string name = prime ? "primed" : "unprimed";
+    std::uint32_t progressBefore = 0;
+    std::uint32_t releaseBefore = 0;
+    std::uint32_t observed = 0;
+    unsigned calls = 0;
+    mock = MockDevice{};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto context = mockContext();
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    recorder.Activate();
+    recorder.OpenBatch();
+    const auto serial = recorder.OpenBatchSerial();
+    AgcDriver::Unified::Loop::StoreAroundLandingForTest(context, progressAddress, releaseAddress, prime, [&] {
+        ++calls;
+        progressBefore = progress;
+        releaseBefore = release;
+        if (release == 1) observed = feedback;
+        const std::uint32_t result = freshValue;
+        AgcDriver::GuestMemory::Write(reinterpret_cast<std::uintptr_t>(&feedback), std::as_bytes(std::span(&result, 1)), sizeof(result));
+    });
+    const auto callbacks = Recorder::PendingCompletionLabels();
+    const auto issued = AgcDriver::Unified::Labels::Table().Latest(releaseAddress, sizeof(release));
+    Expect(serial != 0 && serial == recorder.OpenBatchSerial() && mock.submits == 0, name + " lost the open batch");
+    Expect(issued && issued->value == 1 && release == 0 && progress == 0 && feedback == oldValue && calls == 0, name + " invalid initial state");
+    Expect(Recorder::PendingWriteBackCompletions() == 1, name + " expected one queued result");
+    recorder.Sync();
+    gpu.unlock();
+    AgcDriver::Unified::Record::DrainHostCopies();
+    gpu.lock();
+    if (releaseBefore == 0 && release == 1) observed = feedback;
+    Expect(mock.submits == 1 && recorder.Idle() && Recorder::PendingCompletionLabels() == 0 && Recorder::PendingWriteBackCompletions() == 0, name + " did not drain one submission");
+    Expect(calls == 1 && progress == 2 && release == 1 && feedback == freshValue, name + " wrong final state");
+    std::printf("%s callbacks=%llu before=%u/%u observed=%u final=%u\n", name.c_str(), static_cast<unsigned long long>(callbacks), progressBefore, releaseBefore, observed, feedback);
+    Expect(progressBefore == (prime ? 1u : 0u) && releaseBefore == 0 && observed == freshValue, name + " released stale feedback");
+    Expect(callbacks == (prime ? 2u : 1u), name + " unexpected label grouping");
+}
+
+void CheckLabelSequence(std::array<std::uint32_t, 3> queues, const std::string& name) {
+    alignas(64) static std::uint32_t word;
+    word = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(&word);
+    mock = MockDevice{};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto context = mockContext();
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    recorder.Activate();
+    recorder.OpenBatch();
+    const auto serial = recorder.OpenBatchSerial();
+    AgcDriver::Unified::Loop::StoreLabelSequenceForTest(context, address, queues);
+    const auto callbacks = Recorder::PendingCompletionLabels();
+    const auto latest = AgcDriver::Unified::Labels::Table().Latest(address, sizeof(word));
+    Expect(serial != 0 && serial == recorder.OpenBatchSerial() && mock.submits == 0, name + " lost the open batch");
+    Expect(word == 0 && latest && latest->value == 3 && latest->queue == queues.back(), name + " did not issue all three pending values");
+    if (queues.front() == queues[1] && queues[1] == queues.back()) Expect(callbacks == 1, "adjacent labels lost batching");
+    recorder.Sync();
+    gpu.unlock();
+    AgcDriver::Unified::Record::DrainHostCopies();
+    gpu.lock();
+    Expect(mock.submits == 1 && recorder.Idle() && Recorder::PendingCompletionLabels() == 0, name + " did not drain one submission");
+    std::printf("%s callbacks=%llu guest=%u\n", name.c_str(), static_cast<unsigned long long>(callbacks), word);
+    Expect(word == 3, name + " did not land the last issued value");
+}
+#endif
 
 void OpenBatchUnderBudget() {
     mock = MockDevice{};
@@ -429,8 +519,27 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+#ifdef AGC_LABEL_SEQUENCE_TEST
+        if (argc == 2 && std::string_view(argv[1]) == "--feedback-release") {
+            if (std::getenv("APS5_RECODE_LOOP_MIRROR_LABELS") != nullptr) return 2;
+            CheckFeedbackRelease(false);
+            CheckFeedbackRelease(true);
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--label-sequence") {
+            if (std::getenv("APS5_RECODE_LOOP_MIRROR_LABELS") != nullptr) return 2;
+            CheckLabelSequence({0, 0, 0}, "AAA");
+            CheckLabelSequence({0, 0, 1}, "AAB");
+            CheckLabelSequence({0, 1, 0}, "ABA");
+            CheckLabelSequence({1, 0, 1}, "BAB");
+            return failures == 0 ? 0 : 1;
+        }
+#else
+        static_cast<void>(argc);
+        static_cast<void>(argv);
+#endif
         {
             mock = MockDevice{};
             Recorder recorder(mockContext());

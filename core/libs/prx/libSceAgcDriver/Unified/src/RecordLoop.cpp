@@ -802,6 +802,12 @@ ItemReaper& itemReaper() {
 class Runner {
 public:
     explicit Runner(std::uint32_t queue) : queue(queue) {}
+#ifdef AGC_LABEL_SEQUENCE_TEST
+    void StoreForTest(const Graphics::Context& context, std::uint64_t address, std::uint32_t value) {
+        storeOpcode = 0x37u;
+        storeBytes(context, address, std::as_bytes(std::span(&value, 1)));
+    }
+#endif
     ~Runner() { setDispatchPipelineWait(false); }
     Runner(const Runner&) = delete;
     Runner& operator=(const Runner&) = delete;
@@ -1629,9 +1635,9 @@ private:
             const auto len = static_cast<std::uint8_t>(bytes.size());
             if (len != 0u) std::memcpy(inlineBytes.data(), bytes.data(), len);
             const auto stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
-            const auto serial = context.recorder->OpenBatchSerial();
+            const auto tail = context.recorder->OpenCompletionTail();
             const auto recorderId = context.recorder->Id();
-            if (openLabelBatch != nullptr && openLabelRecorder == recorderId && openLabelSerial == serial && serial != 0u) {
+            if (openLabelBatch != nullptr && openLabelRecorder == recorderId && openLabelTail == tail && tail.first != 0u) {
                 std::lock_guard lock(openLabelBatch->mutex);
                 openLabelBatch->entries.push_back({address, inlineBytes, len, stored, storeOpcode});
                 return;
@@ -1661,7 +1667,7 @@ private:
                 })) {
                 openLabelBatch = std::move(held);
                 openLabelRecorder = recorderId;
-                openLabelSerial = serial;
+                openLabelTail = context.recorder->OpenCompletionTail();
                 return;
             }
             openLabelBatch.reset();
@@ -2078,7 +2084,7 @@ private:
     std::shared_ptr<LabelLandingBatch> openLabelBatch;
     std::uint32_t storeOpcode = 0;
     std::uint64_t openLabelRecorder = 0;
-    std::uint64_t openLabelSerial = 0;
+    std::pair<std::uint64_t, std::size_t> openLabelTail{};
     bool parkable = false;
     bool lockMissed = false;
     bool parkNext = false;
@@ -2446,6 +2452,24 @@ void ensureShared(std::uint32_t queue) {
 }
 
 }
+
+#ifdef AGC_LABEL_SEQUENCE_TEST
+void StoreAroundLandingForTest(const Graphics::Context& context, std::uint64_t progress, std::uint64_t release, bool prime, std::function<void()> landing) {
+    std::lock_guard lock(RecordMutex());
+    Runner runner(0);
+    if (prime) runner.StoreForTest(context, progress, 1);
+    Record::LandAfterBatch(*context.recorder, std::move(landing));
+    runner.StoreForTest(context, progress, 2);
+    runner.StoreForTest(context, release, 1);
+}
+
+void StoreLabelSequenceForTest(const Graphics::Context& context, std::uint64_t address, std::span<const std::uint32_t> queues) {
+    std::lock_guard lock(RecordMutex());
+    std::map<std::uint32_t, Runner> runners;
+    std::uint32_t value = 0;
+    for (const auto queue : queues) runners.try_emplace(queue, queue).first->second.StoreForTest(context, address, ++value);
+}
+#endif
 
 void SetInterruptHook(InterruptHook hook, void* owner) {
     static Hook held;
