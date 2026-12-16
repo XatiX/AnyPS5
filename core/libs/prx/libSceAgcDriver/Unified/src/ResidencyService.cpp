@@ -138,7 +138,6 @@ void ResidencyService::Detach() {
     cmdCopyBufferFn = nullptr;
     activeStaging.reset();
     activeStagingOffset = 0;
-    activeStagingKeptCmd = VK_NULL_HANDLE;
     stagingPool.clear();
     {
         std::lock_guard poolLock(readBackStagingMutex);
@@ -1078,7 +1077,6 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
             if (activeStaging == nullptr || alignedOffset + chunkBytes > activeStaging->Bytes().size()) {
                 activeStaging = this->staging(StagingChunkBytes);
                 activeStagingOffset = 0;
-                activeStagingKeptCmd = VK_NULL_HANDLE;
                 baseOffset = 0;
             } else {
                 baseOffset = alignedOffset;
@@ -1112,14 +1110,7 @@ std::size_t ResidencyService::Record(VkCommandBuffer commands, std::vector<std::
             cmdCopyBufferFn(commands, staging->Handle(), bufferOf(batchHandle), static_cast<std::uint32_t>(copyRegionsScratch.size()), copyRegionsScratch.data());
             copyRegionsScratch.clear();
         }
-        if (suballoc) {
-            if (activeStagingKeptCmd != commands) {
-                kept.push_back(staging);
-                activeStagingKeptCmd = commands;
-            }
-        } else {
-            kept.push_back(std::move(staging));
-        }
+        if (!suballoc || kept.empty() || kept.back() != staging) kept.push_back(std::move(staging));
         chunkStart = chunkEnd;
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT, ResidentAccess);

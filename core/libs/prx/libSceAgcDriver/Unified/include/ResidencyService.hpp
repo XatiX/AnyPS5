@@ -154,7 +154,6 @@ private:
     std::vector<std::shared_ptr<Graphics::Buffer>> stagingPool;
     std::shared_ptr<Graphics::Buffer> activeStaging;
     std::size_t activeStagingOffset = 0;
-    VkCommandBuffer activeStagingKeptCmd = VK_NULL_HANDLE;
     std::uint64_t stagingCreated = 0;
     std::uint64_t stagingReused = 0;
     std::mutex readBackStagingMutex;
