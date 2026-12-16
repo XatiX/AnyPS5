@@ -15,11 +15,17 @@
 #include <windows.h>
 #elif defined(__linux__)
 #include <fstream>
+#include <atomic>
+#include <sched.h>
 #endif
 
 namespace AgcDriver::Unified::CpuCacheProfile {
 
 namespace {
+
+#ifdef __linux__
+std::atomic<std::uint64_t> pinnedStages{0};
+#endif
 
 bool envOn(const char* name) {
     const char* value = std::getenv(name);
@@ -480,7 +486,41 @@ std::uint64_t PinStageThread(StageThread role, const char* name) {
     if (!profile.canPinStages) return 0u;
     const auto index = static_cast<std::size_t>(role);
     if (index >= profile.stageMasks.size() || profile.stageMasks[index] == 0u) return 0u;
-    return CpuTopology::PinTraced(name, nullptr, profile.stageMasks[index]);
+    const auto applied = CpuTopology::PinTraced(name, nullptr, profile.stageMasks[index]);
+#ifdef __linux__
+    if (applied) pinnedStages.fetch_or(applied, std::memory_order_release);
+#endif
+    return applied;
+}
+
+void PinPipelineBuilder(const char* name) {
+#ifdef __linux__
+    const auto pinned = pinnedStages.load(std::memory_order_acquire);
+    if (!pinned) return;
+    cpu_set_t inherited;
+    CPU_ZERO(&inherited);
+    if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0 || CPU_COUNT(&inherited) != 1) return;
+    bool inheritedStage = false;
+    for (unsigned cpu = 0; cpu < 64; ++cpu) {
+        if (CPU_ISSET(cpu, &inherited) && ((pinned >> cpu) & 1u)) inheritedStage = true;
+    }
+    if (!inheritedStage) return;
+    const auto& profile = Current();
+    const auto& masks = profile.stageMasks;
+    const auto stages = masks[0] | masks[1] | masks[2];
+    auto allowed = CpuTopology::Get().process & ~stages;
+    for (const auto& stage : profile.hardware.cpuSets) {
+        if (stage.group || stage.logical >= 64 || !((stages >> stage.logical) & 1u)) continue;
+        for (const auto& cpu : profile.hardware.cpuSets) {
+            if (!cpu.group && cpu.core == stage.core && cpu.logical < 64) allowed &= ~(std::uint64_t{1} << cpu.logical);
+        }
+    }
+    if (const auto free = CpuTopology::UnreservedMask().load(std::memory_order_acquire)) allowed &= free;
+    if (const auto requested = CpuTopology::MaskFromEnvironment("APS5_HELPER_AFFINITY_MASK")) allowed &= requested;
+    if (allowed) CpuTopology::PinTraced(name, nullptr, allowed);
+#else
+    static_cast<void>(name);
+#endif
 }
 
 void CopyNonTemporalWith(void* dst, const void* src, std::size_t bytes, NtCopyIsa isa, std::size_t thresholdBytes) {

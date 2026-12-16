@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
@@ -2556,6 +2557,7 @@ DrawPipelineBuilds& drawPipelineBuilds() {
 
 void runDrawPipelineBuilds() {
     AgcDriver::DriverDetail::NameDriverThread("rc draw builds");
+    CpuCacheProfile::PinPipelineBuilder("rc draw builds");
     auto& builds = drawPipelineBuilds();
     constexpr std::uint64_t DrawSaveThresholdNanoseconds = 500'000'000u;
     constexpr std::uint64_t ColdDrawBuildFloorNanoseconds = 5'000'000u;
@@ -7281,6 +7283,7 @@ private:
     }
 
     void buildPipelines() {
+        CpuCacheProfile::PinPipelineBuilder("rc cs builds");
         for (;;) {
             std::optional<PipelineJob> job;
             {
