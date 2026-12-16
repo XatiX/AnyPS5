@@ -3030,7 +3030,7 @@ bool Recorder::ClassTimingSampled() {
 }
 
 bool Recorder::BatchStampsEnabled() {
-    return GpuTimingEnabled() || DrawProfiled() || PerformanceTrace::Configured() || batchStampsRequested.load(std::memory_order_relaxed);
+    return GpuTimingEnabled() || DrawProfiled() || PerformanceTrace::Configured() || batchStampsRequested.load(std::memory_order_relaxed) || AgcDriver::PerformanceOverlay::Page() == 1;
 }
 
 void Recorder::CountBarriers(CommandClass which, std::uint32_t count) {
@@ -4290,6 +4290,7 @@ void Recorder::readGpuTiming(Batch& batch) {
             batch.gpuEndNs = static_cast<double>(stamps[1]) * period;
             PerformanceTrace::GpuRange("batch", batch.gpuStartNs, batch.gpuEndNs, batch.traceId);
             noteStampedBatch(batch.gpuEndNs - batch.gpuStartNs);
+            AgcDriver::PerformanceCounters::AddGpuNanoseconds(static_cast<std::uint64_t>(batch.gpuEndNs - batch.gpuStartNs));
         }
         return;
     }

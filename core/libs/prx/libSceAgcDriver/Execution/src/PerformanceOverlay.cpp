@@ -10,8 +10,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libkernel/System/include/ThermalSensors.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <algorithm>
@@ -86,6 +86,7 @@ struct PacketCounterLease {
 };
 
 constexpr double GigabyteBytes = 1024.0 * 1024.0 * 1024.0;
+constexpr std::size_t GraphFrames = 600;
 
 const OverlaySettings& settings() {
     static const OverlaySettings parsed = [] {
@@ -118,10 +119,9 @@ std::int32_t panelWidth(std::int32_t columns, std::int32_t scale) {
 }
 
 std::int32_t panelHeight(const OverlayContent& content, std::int32_t scale) {
-    const auto lines = static_cast<std::int32_t>(content.above.size() + content.below.size());
+    const auto lines = static_cast<std::int32_t>(content.lines.size());
     const auto glyphGap = OverlayMetrics::LinePitch - OverlayMetrics::GlyphHeight;
-    const auto graph = content.graph ? OverlayMetrics::GraphHeight + OverlayMetrics::GraphGap : 0;
-    return (2 * OverlayMetrics::Padding + lines * OverlayMetrics::LinePitch + graph - glyphGap) * scale;
+    return (2 * OverlayMetrics::Padding + lines * OverlayMetrics::LinePitch - glyphGap) * scale;
 }
 
 bool fits(VkExtent2D extent, const OverlayContent& content, std::int32_t scale) {
@@ -145,6 +145,32 @@ float pqEncode(float nits) {
 
 bool srgbFormat(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+std::array<std::array<float, 4>, OverlayColorCount> sdrPalette() {
+    static const bool colorblind = std::getenv("ANYPS5_OVERLAY_PALETTE") != nullptr && std::string_view(std::getenv("ANYPS5_OVERLAY_PALETTE")) == "colorblind";
+    const std::array<std::array<float, 4>, OverlayColorCount> palette{{{0.0f, 0.0f, 0.0f, 0.6f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.35f, 0.8f, 0.35f, 1.0f}, {0.06f, 0.07f, 0.09f, 0.94f}, {0.22f, 0.24f, 0.29f, 1.0f}, {1.0f, 0.78f, 0.2f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
+    return colorblind ? ColorblindOverlayPalette(palette) : palette;
+}
+
+// Turns sRGB colours into the values the target stores.
+void encodeColors(std::span<std::array<float, 4>> colors, VkFormat format, VkColorSpaceKHR colorSpace) {
+    if (colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        for (auto& color : colors) {
+            const float red = srgbDecode(color[0]);
+            const float green = srgbDecode(color[1]);
+            const float blue = srgbDecode(color[2]);
+            const std::array<float, 3> bt2020{
+                0.6274f * red + 0.3293f * green + 0.0433f * blue,
+                0.0691f * red + 0.9195f * green + 0.0114f * blue,
+                0.0164f * red + 0.0880f * green + 0.8956f * blue};
+            for (std::size_t channel = 0; channel < 3; ++channel) color[channel] = pqEncode(bt2020[channel] * PqReferenceWhiteNits);
+        }
+    } else if (srgbFormat(format)) {
+        for (auto& color : colors) {
+            for (std::size_t channel = 0; channel < 3; ++channel) color[channel] = srgbDecode(color[channel]);
+        }
+    }
 }
 
 }
@@ -232,7 +258,7 @@ PacketCounters::Totals PacketCounters::Sum() {
 }
 
 bool PerformanceCounters::GpuEnabled() {
-    return Graphics::Recorder::GpuTimingEnabled();
+    return Graphics::Recorder::GpuTimingEnabled() || PerformanceOverlay::Page() == 1;
 }
 
 bool PerformanceCounters::DriverEnabled() {
@@ -453,38 +479,6 @@ std::string FormatOverlayGigabytes(std::uint64_t bytes) {
     return FormatOverlayValue(static_cast<double>(bytes) / GigabyteBytes);
 }
 
-OverlayContent ComposeOverlay(const OverlayStatistics& statistics, bool gpu, bool driver) {
-    return ComposeOverlay(statistics, gpu, driver, OverlayDetails{});
-}
-
-OverlayContent ComposeOverlay(const OverlayStatistics& statistics, bool gpu, bool driver, const OverlayDetails& details) {
-    OverlayContent content;
-    if (gpu || driver) content.above.push_back("PROFILED");
-    content.above.push_back("FPS: " + FormatOverlayRate(statistics.Fps()));
-    content.above.push_back("FRAME: " + FormatOverlayValue(statistics.LastFrameMs()) + " MS");
-    content.frameTimes = statistics.FrameTimes();
-    const auto range = statistics.FrameTimeRange();
-    content.below.push_back("MIN/AVG/MAX: " + FormatOverlayValue(range.minimum) + "/" + FormatOverlayValue(range.average) + "/" + FormatOverlayValue(range.maximum));
-    if (gpu) content.below.push_back("GPU: " + FormatOverlayValue(statistics.GpuMsPerFrame()) + " MS");
-    if (driver) content.below.push_back("DRIVER: " + FormatOverlayValue(statistics.DriverMsPerFrame()) + " MS");
-    const auto latest = statistics.Latest();
-    if (latest.draws != 0 || latest.dispatches != 0) content.below.push_back("DRAWS: " + FormatOverlayCount(statistics.DrawsPerFrame()) + "  DISPATCH: " + FormatOverlayCount(statistics.DispatchesPerFrame()));
-    if (latest.pipelines != 0) content.below.push_back("SHADERS: " + FormatOverlayCount(static_cast<double>(statistics.PipelinesInWindow())) + "  TOTAL: " + FormatOverlayCount(static_cast<double>(latest.pipelines)));
-    if (details.cpuCelsius) content.below.push_back("CPU: " + std::to_string(*details.cpuCelsius) + " C");
-    if (details.vram) content.below.push_back("VRAM: " + FormatOverlayGigabytes(details.vram->used) + "/" + FormatOverlayGigabytes(details.vram->budget) + " GB");
-    if (details.ram) content.below.push_back("RAM: " + FormatOverlayGigabytes(*details.ram) + " GB");
-    if (details.display.width != 0 && details.display.height != 0 && details.window.width != 0 && details.window.height != 0) {
-        const auto size = [](VkExtent2D extent) { return std::to_string(extent.width) + "X" + std::to_string(extent.height); };
-        for (const std::string_view separator : {" / ", "/"}) {
-            auto line = "RES: " + size(details.display) + std::string(separator) + size(details.window);
-            if (line.size() > static_cast<std::size_t>(content.columns)) continue;
-            content.below.push_back(std::move(line));
-            break;
-        }
-    }
-    return content;
-}
-
 std::string OverlayText(std::string_view text) {
     const auto font = OverlayFontCharacters();
     std::string shown;
@@ -499,11 +493,10 @@ std::string OverlayText(std::string_view text) {
 OverlayContent ComposeOverlayDetails(const OverlayDetailSample& sample) {
     OverlayContent content;
     content.columns = OverlayMetrics::DetailColumns;
-    content.graph = false;
     const auto width = static_cast<std::size_t>(content.columns);
     const auto add = [&](std::string line) {
         if (line.size() > width) line.resize(width);
-        content.below.push_back(std::move(line));
+        content.lines.push_back(std::move(line));
     };
     const auto joined = [&](const std::string& label, std::initializer_list<std::optional<std::string>> parts) {
         std::string line = label;
@@ -626,19 +619,6 @@ bool OverlaySampleDue(std::optional<OverlayStatistics::Clock::time_point> sample
     return !sampledAt || now - *sampledAt >= std::chrono::seconds(1);
 }
 
-std::optional<int> ReadOverlayCpuCelsius() {
-#ifdef __linux__
-    const int reading = ReadCpuTemperature_nid_no_patch("/sys/class");
-    if (reading < 0) return std::nullopt;
-    return reading;
-#else
-    int celsius[3] = {-1, -1, -1};
-    ReadThermalSensors_nid_no_patch("/sys/class", celsius);
-    if (celsius[0] < 0) return std::nullopt;
-    return celsius[0];
-#endif
-}
-
 std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return std::nullopt;
     const auto heap = Graphics::LargestDeviceLocalHeap(context.memory);
@@ -646,6 +626,17 @@ std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
     const auto reported = context.ReportedBudget();
     if (reported.heapBudget[*heap] == 0) return std::nullopt;
     return OverlayMemory{reported.heapUsage[*heap], reported.heapBudget[*heap]};
+}
+
+void FillOverlaySystemFigures(const OverlayDetails& details, OverlayFrameFigures& figures) {
+    if (details.vram) {
+        figures.memory.vramUsedBytes = details.vram->used;
+        figures.memory.vramBudgetBytes = details.vram->budget;
+    }
+    if (details.display.width != 0 && details.display.height != 0 && details.window.width != 0 && details.window.height != 0) {
+        figures.gpu.render = {details.display.width, details.display.height};
+        figures.gpu.output = {details.window.width, details.window.height};
+    }
 }
 
 std::optional<std::uint64_t> ReadProcessPrivateBytes() {
@@ -771,9 +762,7 @@ std::int32_t OverlayScaleRequest(const char* value) {
 
 OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, OverlayCorner corner) {
     Graphics::Require(extent.width != 0 && extent.height != 0, "the performance overlay needs a destination");
-    Graphics::Require(content.frameTimes.size() <= OverlayStatistics::FrameHistory, "the performance overlay graph holds at most 120 frames");
     Graphics::Require(content.columns > 0, "the performance overlay panel needs at least one column");
-    Graphics::Require(content.graph ? content.columns * OverlayMetrics::Advance - 1 >= static_cast<std::int32_t>(OverlayStatistics::FrameHistory) : content.frameTimes.empty(), "the performance overlay graph needs a graph row as wide as its 120 frames");
     OverlayLayout layout;
     const auto scale = OverlayScale(extent, content, OverlayScaleRequest(std::getenv("ANYPS5_OVERLAY_SCALE")));
     layout.scale = scale;
@@ -808,27 +797,7 @@ OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, Ov
         }
     };
     auto row = OverlayMetrics::Padding;
-    for (const auto& line : content.above) {
-        text(line, row);
-        row += OverlayMetrics::LinePitch;
-    }
-    const auto graphBottom = top + (row + OverlayMetrics::GraphHeight) * scale;
-    if (content.graph && !content.frameTimes.empty()) {
-        double maximum = 0;
-        double sum = 0;
-        for (const auto time : content.frameTimes) {
-            maximum = std::max(maximum, time);
-            sum += time;
-        }
-        const double fullScale = std::max(maximum, 2.0 * sum / static_cast<double>(content.frameTimes.size()));
-        const auto first = static_cast<std::int32_t>(OverlayStatistics::FrameHistory - content.frameTimes.size());
-        for (std::size_t i = 0; i < content.frameTimes.size() && fullScale > 0; ++i) {
-            const auto pixels = std::clamp(static_cast<std::int32_t>(std::lround(content.frameTimes[i] / fullScale * OverlayMetrics::GraphHeight * scale)), 1, OverlayMetrics::GraphHeight * scale);
-            layout.rects.push_back({left + (OverlayMetrics::Padding + first + static_cast<std::int32_t>(i)) * scale, graphBottom - pixels, scale, pixels, static_cast<std::uint32_t>(OverlayColor::Graph)});
-        }
-    }
-    if (content.graph) row += OverlayMetrics::GraphHeight + OverlayMetrics::GraphGap;
-    for (const auto& line : content.below) {
+    for (const auto& line : content.lines) {
         text(line, row);
         row += OverlayMetrics::LinePitch;
     }
@@ -842,26 +811,21 @@ std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std
 }
 
 std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat format, VkColorSpaceKHR colorSpace) {
-    static const bool colorblind = std::getenv("ANYPS5_OVERLAY_PALETTE") != nullptr && std::string_view(std::getenv("ANYPS5_OVERLAY_PALETTE")) == "colorblind";
-    std::array<std::array<float, 4>, OverlayColorCount> palette{{{0.0f, 0.0f, 0.0f, 0.6f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.35f, 0.8f, 0.35f, 1.0f}, {0.06f, 0.07f, 0.09f, 0.94f}, {0.22f, 0.24f, 0.29f, 1.0f}, {1.0f, 0.78f, 0.2f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
-    if (colorblind) palette = ColorblindOverlayPalette(palette);
-    if (colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
-        for (auto& color : palette) {
-            const float red = srgbDecode(color[0]);
-            const float green = srgbDecode(color[1]);
-            const float blue = srgbDecode(color[2]);
-            const std::array<float, 3> bt2020{
-                0.6274f * red + 0.3293f * green + 0.0433f * blue,
-                0.0691f * red + 0.9195f * green + 0.0114f * blue,
-                0.0164f * red + 0.0880f * green + 0.8956f * blue};
-            for (std::size_t channel = 0; channel < 3; ++channel) color[channel] = pqEncode(bt2020[channel] * PqReferenceWhiteNits);
-        }
-    } else if (srgbFormat(format)) {
-        for (auto& color : palette) {
-            for (std::size_t channel = 0; channel < 3; ++channel) color[channel] = srgbDecode(color[channel]);
-        }
-    }
+    auto palette = sdrPalette();
+    encodeColors(palette, format, colorSpace);
     return palette;
+}
+
+OverlayShapeColors OverlayShadeColors(VkFormat format, VkColorSpaceKHR colorSpace) {
+    static_assert(static_cast<std::size_t>(OverlayShade::Count) <= OverlayShapeColorCount);
+    const auto palette = sdrPalette();
+    const auto base = OverlayBaseShades();
+    OverlayShapeColors colors{};
+    std::copy(base.begin(), base.end(), colors.begin());
+    colors[static_cast<std::size_t>(OverlayShade::Good)] = palette[static_cast<std::size_t>(OverlayColor::Graph)];
+    colors[static_cast<std::size_t>(OverlayShade::Busy)] = palette[static_cast<std::size_t>(OverlayColor::Accent)];
+    encodeColors(colors, format, colorSpace);
+    return colors;
 }
 
 PerformanceOverlay::PerformanceOverlay(const Graphics::Context& context, std::size_t slotCount) : context(context), slots(slotCount) {
@@ -885,18 +849,17 @@ PerformanceOverlay::~PerformanceOverlay() {
 }
 
 void PerformanceOverlay::releaseTransient(Slot& slot) noexcept {
-    for (const auto& [view, framebuffer] : slot.transient) {
-        if (framebuffer) context.Function<PFN_vkDestroyFramebuffer>("vkDestroyFramebuffer")(context.device, framebuffer, nullptr);
-        if (view) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, view, nullptr);
-    }
+    for (auto& target : slot.transient) DestroyOverlayTarget(context, target);
     slot.transient.clear();
 }
 
 void PerformanceOverlay::Release(std::size_t index) noexcept {
     if (index < slots.size()) releaseTransient(slots[index]);
+    if (shapeRenderer) shapeRenderer->Release(index);
 }
 
 void PerformanceOverlay::release() noexcept {
+    shapeRenderer.reset();
     for (auto& slot : slots) {
         releaseTransient(slot);
         slot.rects.reset();
@@ -941,21 +904,60 @@ OverlayCorner PerformanceOverlay::Corner() {
     return settings().corner;
 }
 
-void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, VkExtent2D display, const OverlayPresentInfo& info) {
+void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info) {
     restartIfToggled();
     if (page == 2) {
         noteDetailPresent(at, info);
         return;
     }
-    if (OverlaySampleDue(sampledAt, at)) {
-        details.vram = ReadVramBudget(context);
-        details.ram = ReadProcessPrivateBytes();
-        details.cpuCelsius = ReadOverlayCpuCelsius();
-        sampledAt = at;
-    }
-    details.display = display;
     const auto packets = PacketCounters::Sum();
     statistics.AddPresent(at, OverlayCounters{PerformanceCounters::GpuEnabled() ? PerformanceCounters::GpuNanoseconds() : 0, PerformanceCounters::DriverEnabled() ? PerformanceCounters::DriverNanoseconds() : 0, packets.draws, packets.dispatches, PerformanceCounters::Pipelines()});
+    if (!startedAt) startedAt = at;
+    presentedAt = at;
+    ++frames;
+    fpsLimit = info.fpsLimit;
+    history.Add(statistics.LastFrameMs());
+    details.display = info.display;
+    upscaled = info.upscaled;
+    if (OverlaySampleDue(sampledAt, at)) {
+        sampleFigures(info);
+        sampledAt = at;
+    }
+    host = hostSampler->Latest();
+}
+
+void PerformanceOverlay::sampleFigures(const OverlayPresentInfo& info) {
+    details.vram = ReadVramBudget(context);
+    summary = history.Summarize();
+    facts = {};
+    facts.gpuName = info.gpu.name;
+    facts.driverVersion = info.gpu.driverVersion;
+    if (const auto heap = Graphics::LargestDeviceLocalHeap(context.memory)) facts.vramTotalBytes = context.memory.memoryHeaps[*heap].size;
+    facts.refreshHz = OverlayHostRefreshRate();
+    if (const auto pending = DriverDetail::RegistrationPreparationsPending()) facts.pipelinesMaking = *pending;
+    facts.pipelinesMade = PerformanceCounters::Pipelines();
+    if (const auto refused = DriverDetail::RefusedShaderCount()) facts.refusedShaders = *refused;
+    if (!hostSampler) hostSampler = std::make_unique<OverlayHostSampler>(MakeOverlayHostReader(info.gpu.vendorId, info.gpu.deviceId));
+    hostSampler->Request();
+}
+
+OverlayFrameFigures PerformanceOverlay::Figures() const {
+    OverlayFrameFigures figures;
+    figures.fps = statistics.Fps();
+    figures.frameMs = statistics.LastFrameMs();
+    if (const double gpuMs = PerformanceCounters::GpuEnabled() ? statistics.GpuMsPerFrame() : 0.0; gpuMs > 0) figures.gpuMs = gpuMs;
+    figures.fpsLimit = fpsLimit;
+    figures.summary = summary;
+    FillOverlaySystemFigures(details, figures);
+    if (host) FillOverlayHostFigures(*host, figures);
+    FillOverlayDriverFigures(facts, figures);
+    // The presentation's one upscaler.
+    if (upscaled) figures.gpu.upscaler = "FSR 1";
+    figures.graph = history.Recent(GraphFrames);
+    figures.build = APS5_TRACE_COMMIT;
+    if (startedAt) figures.runSeconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(*presentedAt - *startedAt).count());
+    figures.frame = frames;
+    return figures;
 }
 
 void PerformanceOverlay::restartIfToggled() {
@@ -963,7 +965,17 @@ void PerformanceOverlay::restartIfToggled() {
     page = Page();
     if (current == toggles) return;
     statistics.Reset();
+    history.Reset();
     details = {};
+    facts = {};
+    if (hostSampler) hostSampler->Reset();
+    host.reset();
+    upscaled = false;
+    summary = {};
+    startedAt.reset();
+    presentedAt.reset();
+    frames = 0;
+    fpsLimit = 0;
     detailSample = {};
     detail = {};
     sampledAt.reset();
@@ -1059,38 +1071,7 @@ void PerformanceOverlay::sampleTrace(OverlayStatistics::Clock::time_point at) {
 VkRenderPass PerformanceOverlay::renderPass(VkFormat format, VkImageLayout initialLayout, VkImageLayout finalLayout) {
     const auto key = std::tuple{format, initialLayout, finalLayout};
     if (const auto found = renderPasses.find(key); found != renderPasses.end()) return found->second;
-    VkFormatProperties properties{};
-    context.formatProperties(context.physical, format, &properties);
-    Graphics::Require((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0, "the performance overlay cannot blend into this format");
-    VkAttachmentDescription attachment{};
-    attachment.format = format;
-    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout = initialLayout;
-    attachment.finalLayout = finalLayout;
-    const VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &reference;
-    const bool transfer = finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const VkSubpassDependency dependencies[2] = {
-        {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0},
-        {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, transfer ? VK_ACCESS_TRANSFER_READ_BIT : VkAccessFlags{0}, 0},
-    };
-    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    info.attachmentCount = 1;
-    info.pAttachments = &attachment;
-    info.subpassCount = 1;
-    info.pSubpasses = &subpass;
-    info.dependencyCount = 2;
-    info.pDependencies = dependencies;
-    VkRenderPass created = VK_NULL_HANDLE;
-    Graphics::Check(context.Function<PFN_vkCreateRenderPass>("vkCreateRenderPass")(context.device, &info, nullptr, &created), "vkCreateRenderPass performance overlay");
-    return renderPasses.emplace(key, created).first->second;
+    return renderPasses.emplace(key, CreateOverlayRenderPass(context, format, initialLayout, finalLayout)).first->second;
 }
 
 VkPipeline PerformanceOverlay::pipeline(VkRenderPass compatible) {
@@ -1156,9 +1137,21 @@ VkPipeline PerformanceOverlay::pipeline(VkRenderPass compatible) {
 
 OverlayRect PerformanceOverlay::Record(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout) {
     if (page == 2) return Record(commands, slot, destination, format, colorSpace, extent, initialLayout, finalLayout, ComposeOverlayDetails(detailSample), Corner());
-    auto shown = details;
-    shown.window = extent;
-    return Record(commands, slot, destination, format, colorSpace, extent, initialLayout, finalLayout, ComposeOverlay(statistics, PerformanceCounters::GpuEnabled(), PerformanceCounters::DriverEnabled(), shown), Corner());
+    return RecordFrameStats(commands, slot, destination, format, colorSpace, extent, initialLayout, finalLayout, Corner());
+}
+
+OverlayRect PerformanceOverlay::RecordFrameStats(VkCommandBuffer commands, std::size_t index, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, OverlayCorner corner) {
+    Graphics::Require(index < slots.size(), "performance overlay slot is out of range");
+    Graphics::Require(extent.width != 0 && extent.height != 0, "the performance overlay needs a destination");
+    releaseTransient(slots[index]);
+    if (!shapeRenderer) shapeRenderer = std::make_unique<OverlayShapeRenderer>(context, slots.size());
+    const bool right = corner == OverlayCorner::TopRight || corner == OverlayCorner::BottomRight;
+    const bool bottom = corner == OverlayCorner::BottomLeft || corner == OverlayCorner::BottomRight;
+    details.window = extent;
+    const auto panel = ComposeOverlayFrameStats(Figures(), extent.width, extent.height, right, bottom, OverlayScaleRequest(std::getenv("ANYPS5_OVERLAY_SCALE")));
+    const VkRect2D area{{panel.x, panel.y}, {panel.width, panel.height}};
+    shapeRenderer->Record(commands, index, destination, format, extent, initialLayout, finalLayout, panel.shapes, OverlayShadeColors(format, colorSpace), area);
+    return {panel.x, panel.y, static_cast<std::int32_t>(panel.width), static_cast<std::int32_t>(panel.height), 0};
 }
 
 OverlayRect PerformanceOverlay::Record(VkCommandBuffer commands, std::size_t index, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, const OverlayContent& content, OverlayCorner corner) {
@@ -1170,7 +1163,7 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     Graphics::Require(destination != VK_NULL_HANDLE && extent.width != 0 && extent.height != 0, "the performance overlay destination is unavailable");
     Graphics::Require(!layout.rects.empty(), "an overlay layout has nothing to draw");
     auto& slot = slots[index];
-    releaseTransient(slot);
+    Release(index);
     if (slot.capacity < layout.rects.size()) {
         const auto capacity = std::max<std::size_t>(layout.rects.size(), 1024);
         slot.rects = std::make_unique<Graphics::Buffer>(context, capacity * sizeof(OverlayRect), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -1179,38 +1172,14 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     std::memcpy(slot.rects->Bytes().data(), layout.rects.data(), layout.rects.size() * sizeof(OverlayRect));
     const auto pass = renderPass(format, initialLayout, finalLayout);
     const auto drawing = pipeline(pass);
-    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    viewInfo.image = destination;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = format;
-    viewInfo.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
-    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageViewUsageCreateInfo usageInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-    usageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    for (const auto layout : {initialLayout, finalLayout}) {
-        if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) usageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) usageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    }
-    viewInfo.pNext = &usageInfo;
-    VkImageView view = VK_NULL_HANDLE;
-    Graphics::Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView performance overlay");
-    VkFramebufferCreateInfo framebufferInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    framebufferInfo.renderPass = pass;
-    framebufferInfo.attachmentCount = 1;
-    framebufferInfo.pAttachments = &view;
-    framebufferInfo.width = extent.width;
-    framebufferInfo.height = extent.height;
-    framebufferInfo.layers = 1;
-    VkFramebuffer framebuffer = VK_NULL_HANDLE;
-    const auto created = context.Function<PFN_vkCreateFramebuffer>("vkCreateFramebuffer")(context.device, &framebufferInfo, nullptr, &framebuffer);
-    slot.transient.emplace_back(view, framebuffer);
-    Graphics::Check(created, "vkCreateFramebuffer performance overlay");
+    const auto target = CreateOverlayTarget(context, pass, destination, format, extent, initialLayout, finalLayout);
+    slot.transient.push_back(target);
     const auto right = std::min<std::int32_t>(layout.bounds.x + layout.bounds.width, static_cast<std::int32_t>(extent.width));
     const auto bottom = std::min<std::int32_t>(layout.bounds.y + layout.bounds.height, static_cast<std::int32_t>(extent.height));
     const VkRect2D area{{layout.bounds.x, layout.bounds.y}, {static_cast<std::uint32_t>(std::max(1, right - layout.bounds.x)), static_cast<std::uint32_t>(std::max(1, bottom - layout.bounds.y))}};
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = pass;
-    begin.framebuffer = framebuffer;
+    begin.framebuffer = target.framebuffer;
     begin.renderArea = area;
     context.Function<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
     Graphics::CommandState state;

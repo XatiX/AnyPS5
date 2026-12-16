@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -125,26 +127,11 @@ void lowRateTests() {
         require(within(slow.Fps(), 0.5) && within(slow.LastFrameMs(), 2000), "a present every 2 s reads as " + std::to_string(slow.Fps()) + " FPS and " + std::to_string(slow.LastFrameMs()) + " ms, not 0.5 and 2000");
         require(within(slow.GpuMsPerFrame(), static_cast<double>(Gpu[i]) / 1e6) && within(slow.DriverMsPerFrame(), static_cast<double>(Driver[i]) / 1e6), "frame " + std::to_string(i + 1) + " every 2 s reads " + std::to_string(slow.GpuMsPerFrame()) + " ms of GPU and " + std::to_string(slow.DriverMsPerFrame()) + " ms of driver time, not its own");
     }
-    const auto everyTwoSeconds = AgcDriver::ComposeOverlay(slow, true, true);
-    require(everyTwoSeconds.above == std::vector<std::string>{"PROFILED", "FPS: 0.50", "FRAME: 2000 MS"}, "a present every 2 s shows " + std::to_string(everyTwoSeconds.above.size()) + " lines above the graph, the last '" + everyTwoSeconds.above.back() + "'");
-    require(everyTwoSeconds.below[0] == "MIN/AVG/MAX: 2000/2000/2000" && everyTwoSeconds.below[1] == "GPU: 20.0 MS" && everyTwoSeconds.below[2] == "DRIVER: 8.0 MS", "a present every 2 s shows '" + everyTwoSeconds.below[0] + "', '" + everyTwoSeconds.below[1] + "' and '" + everyTwoSeconds.below[2] + "'");
-
     OverlayStatistics glacial;
     glacial.AddPresent(Start, 0, 0);
     for (int i = 1; i <= 5; ++i) glacial.AddPresent(Start + i * 12s, static_cast<std::uint64_t>(i) * 250'000'000u, static_cast<std::uint64_t>(i) * 12'500'000'000u);
     require(within(glacial.Fps(), 1000.0 / 12000.0) && within(glacial.LastFrameMs(), 12000) && within(glacial.GpuMsPerFrame(), 250) && within(glacial.DriverMsPerFrame(), 12500), "a present every 12 s reads as " + std::to_string(glacial.Fps()) + " FPS, " + std::to_string(glacial.LastFrameMs()) + " ms, " + std::to_string(glacial.GpuMsPerFrame()) + " and " + std::to_string(glacial.DriverMsPerFrame()) + " ms");
-    const auto everyTwelveSeconds = AgcDriver::ComposeOverlay(glacial, true, true);
-    require(everyTwelveSeconds.above == std::vector<std::string>{"PROFILED", "FPS: 0.08", "FRAME: 9999 MS"}, "a present every 12 s shows " + std::to_string(everyTwelveSeconds.above.size()) + " lines above the graph, the last '" + everyTwelveSeconds.above.back() + "'");
-    require(everyTwelveSeconds.below[0] == "MIN/AVG/MAX: 9999/9999/9999" && everyTwelveSeconds.below[1] == "GPU: 250 MS" && everyTwelveSeconds.below[2] == "DRIVER: 9999 MS", "a present every 12 s shows '" + everyTwelveSeconds.below[0] + "', '" + everyTwelveSeconds.below[1] + "' and '" + everyTwelveSeconds.below[2] + "'");
-    require(everyTwelveSeconds.frameTimes == std::vector<double>(5, 12000.0), "the graph does not hold the five 12 s frames");
-    const auto layout = AgcDriver::LayOutOverlay(everyTwelveSeconds, {1920, 1080}, OverlayCorner::TopLeft);
-    std::size_t bars = 0;
-    for (const auto& rect : layout.rects) {
-        if (rect.color != static_cast<std::uint32_t>(AgcDriver::OverlayColor::Graph)) continue;
-        ++bars;
-        require(rect.height == OverlayMetrics::GraphHeight * layout.scale / 2, "steady 12 s frames do not reach half the graph");
-    }
-    require(bars == 5, "the graph has " + std::to_string(bars) + " bars for five 12 s frames");
+    require(glacial.FrameTimes() == std::vector<double>(5, 12000.0), "the statistics do not hold the five 12 s frames");
 
     OverlayStatistics rising;
     auto at = Start;
@@ -199,21 +186,6 @@ void settingsTests() {
     require(refused("1", "center", "ANYPS5_OVERLAY_POS") && refused(nullptr, "TL", "ANYPS5_OVERLAY_POS"), "an unknown ANYPS5_OVERLAY_POS was accepted or not named");
 }
 
-void composeTests() {
-    OverlayStatistics statistics;
-    for (std::uint64_t i = 0; i <= 100; ++i) statistics.AddPresent(Start + i * 10ms, i * 2'000'000u, i * 500'000u);
-    const auto plain = AgcDriver::ComposeOverlay(statistics, false, false);
-    require(plain.above.size() == 2 && plain.above[0] == "FPS: 100" && plain.above[1] == "FRAME: 10.0 MS", "the frame lines read '" + plain.above[0] + "' and '" + plain.above[1] + "'");
-    require(plain.below.size() == 1 && plain.below[0] == "MIN/AVG/MAX: 10.0/10.0/10.0", "the graph line reads '" + plain.below[0] + "'");
-    require(plain.frameTimes.size() == 100, "the graph does not hold every frame time");
-    const auto profiled = AgcDriver::ComposeOverlay(statistics, true, true);
-    require(profiled.below.size() == 3 && profiled.below[1] == "GPU: 2.0 MS" && profiled.below[2] == "DRIVER: 0.5 MS", "the profiled lines read '" + profiled.below[1] + "' and '" + profiled.below[2] + "'");
-    std::vector<std::string> marked{"PROFILED"};
-    marked.insert(marked.end(), plain.above.begin(), plain.above.end());
-    require(profiled.above == marked && AgcDriver::ComposeOverlay(statistics, true, false).above == marked && AgcDriver::ComposeOverlay(statistics, false, true).above == marked, "a profiled panel does not start with PROFILED above the unprofiled lines: it starts with '" + profiled.above.front() + "'");
-    require(AgcDriver::ComposeOverlay(statistics, true, false).below.size() == 2 && AgcDriver::ComposeOverlay(statistics, false, true).below[1].rfind("DRIVER", 0) == 0, "a line is shown without its source");
-}
-
 std::vector<std::uint8_t> coverage(const AgcDriver::OverlayLayout& layout, std::uint32_t color) {
     const auto& bounds = layout.bounds;
     std::vector<std::uint8_t> covered(static_cast<std::size_t>(bounds.width) * static_cast<std::size_t>(bounds.height), 0);
@@ -246,8 +218,7 @@ void requireLineDrawn(const AgcDriver::OverlayLayout& layout, const std::vector<
 }
 
 void layoutTests() {
-    OverlayContent content{{"FPS: 60.0", "FRAME: 16.7 MS"}, {}, {"MIN/AVG/MAX: 16.7/16.7/16.7"}};
-    for (int i = 0; i < 40; ++i) content.frameTimes.push_back(i == 39 ? 50.0 : 10.0);
+    const OverlayContent content{{"FPS: 60.0", "FRAME: 16.7 MS", "MIN/AVG/MAX: 16.7/16.7/16.7"}};
     const std::pair<VkExtent2D, std::int32_t> scales[] = {{{1280, 720}, 2}, {{1920, 1080}, 2}, {{2560, 1440}, 3}, {{3840, 2160}, 5}, {{320, 180}, 1}, {{2560, 720}, 2}};
     for (const auto& [extent, scale] : scales) require(AgcDriver::OverlayScale(extent, content) == scale, std::to_string(extent.width) + "x" + std::to_string(extent.height) + " draws the overlay at scale " + std::to_string(AgcDriver::OverlayScale(extent, content)) + ", not " + std::to_string(scale));
 
@@ -263,26 +234,7 @@ void layoutTests() {
 
     const auto text = coverage(layout, static_cast<std::uint32_t>(AgcDriver::OverlayColor::Text));
     const auto lineTop = [&](std::size_t line) { return OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch; };
-    requireLineDrawn(layout, text, content.above[0], lineTop(0));
-    requireLineDrawn(layout, text, content.above[1], lineTop(1));
-    requireLineDrawn(layout, text, content.below[0], lineTop(2) + OverlayMetrics::GraphHeight + OverlayMetrics::GraphGap);
-
-    std::vector<OverlayRect> bars;
-    for (const auto& rect : layout.rects) {
-        if (rect.color == static_cast<std::uint32_t>(AgcDriver::OverlayColor::Graph)) bars.push_back(rect);
-    }
-    require(bars.size() == content.frameTimes.size(), "the graph has " + std::to_string(bars.size()) + " bars for 40 frames");
-    const auto graphBottom = layout.bounds.y + (lineTop(2) + OverlayMetrics::GraphHeight) * s;
-    const auto full = OverlayMetrics::GraphHeight * s;
-    require(bars.back().x == layout.bounds.x + (OverlayMetrics::Padding + static_cast<std::int32_t>(OverlayStatistics::FrameHistory) - 1) * s, "the newest frame is not at the right end of the graph");
-    for (std::size_t i = 0; i + 1 < bars.size(); ++i) require(bars[i + 1].x == bars[i].x + s && bars[i].width == s, "the graph bars are not side by side");
-    require(bars.back().height == full && bars.back().y + bars.back().height == graphBottom, "the slowest frame does not fill the graph");
-    require(bars.front().height == static_cast<std::int32_t>(std::lround(10.0 / 50.0 * full)) && bars.front().y + bars.front().height == graphBottom, "a 10 ms frame is not a fifth of a 50 ms one");
-    OverlayContent steady = content;
-    std::fill(steady.frameTimes.begin(), steady.frameTimes.end(), 16.0);
-    for (const auto& rect : AgcDriver::LayOutOverlay(steady, extent, OverlayCorner::TopLeft).rects) {
-        if (rect.color == static_cast<std::uint32_t>(AgcDriver::OverlayColor::Graph)) require(rect.height == full / 2, "steady frames do not reach half the graph");
-    }
+    for (std::size_t line = 0; line < content.lines.size(); ++line) requireLineDrawn(layout, text, content.lines[line], lineTop(line));
 
     const std::pair<OverlayCorner, std::pair<bool, bool>> corners[] = {{OverlayCorner::TopRight, {true, false}}, {OverlayCorner::BottomLeft, {false, true}}, {OverlayCorner::BottomRight, {true, true}}};
     for (const auto& [corner, sides] : corners) {
@@ -292,7 +244,7 @@ void layoutTests() {
         require(placed.x == x && placed.y == y && placed.width == layout.bounds.width && placed.height == layout.bounds.height, "a corner places the panel elsewhere");
     }
     OverlayContent profiled = content;
-    profiled.below.push_back("GPU: 2.0 MS");
+    profiled.lines.push_back("GPU: 2.0 MS");
     require(AgcDriver::LayOutOverlay(profiled, extent, OverlayCorner::TopLeft).bounds.height == layout.bounds.height + OverlayMetrics::LinePitch * s, "a profiled line does not add one line to the panel");
 
     bool refused = false;
@@ -318,15 +270,6 @@ OverlayStatistics countedStatistics() {
         statistics.AddPresent(Start + i * 16ms, counters);
     }
     return statistics;
-}
-
-AgcDriver::OverlayDetails fullDetails() {
-    AgcDriver::OverlayDetails details;
-    details.vram = AgcDriver::OverlayMemory{static_cast<std::uint64_t>(6.1 * GiB), static_cast<std::uint64_t>(7.8 * GiB)};
-    details.ram = static_cast<std::uint64_t>(3.2 * GiB);
-    details.display = {1920, 1080};
-    details.window = {2560, 1440};
-    return details;
 }
 
 void packetStatisticsTests() {
@@ -379,68 +322,14 @@ void countFormatTests() {
     for (const auto& [bytes, expected] : sizes) require(AgcDriver::FormatOverlayGigabytes(bytes) == expected, std::to_string(bytes) + " bytes are shown as '" + AgcDriver::FormatOverlayGigabytes(bytes) + "' GB, not '" + expected + "'");
 }
 
-void detailComposeTests() {
-    const auto statistics = countedStatistics();
-    const auto full = AgcDriver::ComposeOverlay(statistics, true, true, fullDetails());
-    const std::vector<std::string> expected{"MIN/AVG/MAX: 16.0/16.0/16.0", "GPU: 4.0 MS", "DRIVER: 1.5 MS", "DRAWS: 1240  DISPATCH: 85", "SHADERS: 3  TOTAL: 1503", "VRAM: 6.1/7.8 GB", "RAM: 3.2 GB", "RES: 1920X1080 / 2560X1440"};
-    require(full.below == expected, "the full panel's lines below the graph read '" + (full.below.empty() ? std::string() : full.below.back()) + "' last, of " + std::to_string(full.below.size()));
-    for (const auto& line : full.below) require(line.size() <= static_cast<std::size_t>(OverlayMetrics::Columns), "'" + line + "' is wider than the panel");
-
-    OverlayStatistics uncounted;
-    for (int i = 0; i <= 60; ++i) uncounted.AddPresent(Start + i * 16ms, 0, 0);
-    const auto plain = AgcDriver::ComposeOverlay(uncounted, false, false);
-    const auto none = AgcDriver::ComposeOverlay(uncounted, false, false, AgcDriver::OverlayDetails{});
-    require(none.above == plain.above && none.below == plain.below && none.below.size() == 1, "a panel without packets, pipelines, memory or a display buffer shows more than the first lines");
-
-    auto details = fullDetails();
-    details.vram.reset();
-    details.ram.reset();
-    details.cpuCelsius.reset();
-    details.display = {};
-    const auto partial = AgcDriver::ComposeOverlay(statistics, false, false, details);
-    require(partial.below.size() == 3 && partial.below.back().rfind("SHADERS", 0) == 0, "a line is shown without its data: the last line is '" + partial.below.back() + "'");
-
-    details = fullDetails();
-    details.display = {3840, 2160};
-    details.window = {16384, 16384};
-    require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RES: 3840X2160/16384X16384", "a long RES line is not written without spaces");
-    details.display = {12345, 12345};
-    details.window = {12345, 12345};
-    require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RAM: 3.2 GB", "a RES line wider than the panel is shown");
-    details = fullDetails();
-    details.cpuCelsius = 54;
-    const auto hot = AgcDriver::ComposeOverlay(uncounted, false, false, details);
-    require(std::find(hot.below.begin(), hot.below.end(), std::string("CPU: 54 C")) != hot.below.end(), "the CPU temperature is not shown");
-    details.cpuCelsius.reset();
-    const auto cold = AgcDriver::ComposeOverlay(uncounted, false, false, details);
-    require(std::none_of(cold.below.begin(), cold.below.end(), [](const std::string& line) { return line.rfind("CPU", 0) == 0; }), "a CPU line is shown without a reading");
-    details = fullDetails();
-    details.window = {};
-    require(AgcDriver::ComposeOverlay(uncounted, false, false, details).below.back() == "RAM: 3.2 GB", "RES is shown without a window size");
-    auto large = countedStatistics();
-    auto counters = large.Latest();
-    counters.draws += 12345 * 2;
-    counters.pipelines = 123456;
-    large.AddPresent(Start + 62 * 16ms, counters);
-    const auto busy = AgcDriver::ComposeOverlay(large, false, false);
-    require(busy.below.size() == 3 && busy.below[2] == "SHADERS: 121K  TOTAL: 123K", "large counts are not shortened: '" + busy.below.back() + "'");
-}
-
 void fullPanelLayoutTests() {
-    auto content = AgcDriver::ComposeOverlay(countedStatistics(), true, true, fullDetails());
-    content.below[3] = "DRAWS: 9999  DISPATCH: 12K";
-    content.below[4] = "SHADERS: 999M  TOTAL: 9999";
+    const OverlayContent content{{"PROFILED", "FPS: 60.0", "FRAME: 16.7 MS", "MIN/AVG/MAX: 16.0/16.0/16.0", "GPU: 4.0 MS", "DRIVER: 1.5 MS", "DRAWS: 9999  DISPATCH: 12K", "SHADERS: 999M  TOTAL: 9999", "VRAM: 6.1/7.8 GB", "RAM: 3.2 GB", "RES: 1920X1080 / 2560X1440"}};
     const VkExtent2D hd{1920, 1080};
     const auto layout = AgcDriver::LayOutOverlay(content, hd, OverlayCorner::TopLeft);
     require(layout.scale == 2 && layout.bounds.height * 3 <= static_cast<std::int32_t>(hd.height), "the full panel at 1080p is " + std::to_string(layout.bounds.height) + " pixels tall at scale " + std::to_string(layout.scale) + ", more than a third of the window");
     const auto text = coverage(layout, static_cast<std::uint32_t>(AgcDriver::OverlayColor::Text));
     std::int32_t top = OverlayMetrics::Padding;
-    for (const auto& line : content.above) {
-        requireLineDrawn(layout, text, line, top);
-        top += OverlayMetrics::LinePitch;
-    }
-    top += OverlayMetrics::GraphHeight + OverlayMetrics::GraphGap;
-    for (const auto& line : content.below) {
+    for (const auto& line : content.lines) {
         requireLineDrawn(layout, text, line, top);
         top += OverlayMetrics::LinePitch;
     }
@@ -485,16 +374,14 @@ void fontTests() {
 void widePanelTests() {
     OverlayContent wide;
     wide.columns = 48;
-    wide.graph = false;
-    for (int i = 0; i < 20; ++i) wide.below.push_back(std::string(48, i % 2 == 0 ? 'W' : 'Z'));
+    for (int i = 0; i < 20; ++i) wide.lines.push_back(std::string(48, i % 2 == 0 ? 'W' : 'Z'));
     const VkExtent2D small{1280, 720};
     const auto layout = AgcDriver::LayOutOverlay(wide, small, OverlayCorner::TopLeft);
     const auto s = layout.scale;
     require(layout.bounds.width == (48 * OverlayMetrics::Advance - 1 + 2 * OverlayMetrics::Padding) * s, "a 48-column panel is " + std::to_string(layout.bounds.width) + " pixels wide at scale " + std::to_string(s));
-    require(layout.bounds.height == (2 * OverlayMetrics::Padding + 20 * OverlayMetrics::LinePitch - (OverlayMetrics::LinePitch - OverlayMetrics::GlyphHeight)) * s, "a panel without a graph keeps the graph's rows");
+    require(layout.bounds.height == (2 * OverlayMetrics::Padding + 20 * OverlayMetrics::LinePitch - (OverlayMetrics::LinePitch - OverlayMetrics::GlyphHeight)) * s, "a 20-line panel is not as tall as its lines");
     const auto text = coverage(layout, static_cast<std::uint32_t>(AgcDriver::OverlayColor::Text));
-    for (std::size_t line = 0; line < wide.below.size(); ++line) requireLineDrawn(layout, text, wide.below[line], OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch);
-    for (const auto& rect : layout.rects) require(rect.color != static_cast<std::uint32_t>(AgcDriver::OverlayColor::Graph), "a panel without a graph draws graph bars");
+    for (std::size_t line = 0; line < wide.lines.size(); ++line) requireLineDrawn(layout, text, wide.lines[line], OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch);
     const std::pair<VkExtent2D, std::int32_t> scales[] = {{{1280, 720}, 2}, {{1920, 1080}, 2}, {{3840, 2160}, 5}, {{320, 180}, 1}};
     for (const auto& [extent, scale] : scales) require(AgcDriver::OverlayScale(extent, wide) == scale, "a 48-column panel at " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " is drawn at scale " + std::to_string(AgcDriver::OverlayScale(extent, wide)) + ", not " + std::to_string(scale));
     auto widest = wide;
@@ -509,16 +396,8 @@ void widePanelTests() {
         return false;
     };
     auto longer = wide;
-    longer.below.push_back(std::string(49, 'W'));
+    longer.lines.push_back(std::string(49, 'W'));
     require(refused(longer), "a line longer than the panel's columns was drawn");
-    auto graphless = wide;
-    graphless.frameTimes = {16.0};
-    require(refused(graphless), "frame times were laid out on a panel without a graph");
-    OverlayContent cramped{{"FPS: 60.0"}, {16.0}, {}};
-    cramped.columns = 20;
-    require(refused(cramped), "a graph of 120 frames was laid out on a 20-column panel");
-    cramped.columns = 21;
-    require(!refused(cramped), "a 21-column panel cannot hold the graph");
 }
 
 void pageCycleTests() {
@@ -570,21 +449,18 @@ AgcDriver::OverlayDetailSample fullDetailSample() {
 
 void requireDrawable(const OverlayContent& content, const std::string& what) {
     const auto font = AgcDriver::OverlayFontCharacters();
-    for (const auto* lines : {&content.above, &content.below}) {
-        for (const auto& line : *lines) {
-            require(line.size() <= static_cast<std::size_t>(content.columns), what + ": '" + line + "' is wider than its " + std::to_string(content.columns) + " columns");
-            for (const char character : line) {
-                require(font.find(character) != std::string_view::npos, what + ": '" + line + "' has '" + std::string(1, character) + "', which the font cannot draw");
-                static_cast<void>(AgcDriver::OverlayGlyph(character));
-            }
+    for (const auto& line : content.lines) {
+        require(line.size() <= static_cast<std::size_t>(content.columns), what + ": '" + line + "' is wider than its " + std::to_string(content.columns) + " columns");
+        for (const char character : line) {
+            require(font.find(character) != std::string_view::npos, what + ": '" + line + "' has '" + std::string(1, character) + "', which the font cannot draw");
+            static_cast<void>(AgcDriver::OverlayGlyph(character));
         }
     }
 }
 
 void overlayScaleRequestTests() {
     AgcDriver::OverlayContent content;
-    content.below = {"FPS: 60.0"};
-    content.graph = false;
+    content.lines = {"FPS: 60.0"};
     const VkExtent2D big{3840, 2160};
     const VkExtent2D small{320, 240};
     require(AgcDriver::OverlayScale(big, content, 0) == AgcDriver::OverlayScale(big, content), "a request of 0 is not the automatic scale");
@@ -603,7 +479,7 @@ void overlayScaleParseTests() {
 
 void pageTwoComposeTests() {
     const auto full = AgcDriver::ComposeOverlayDetails(fullDetailSample());
-    require(full.columns == OverlayMetrics::DetailColumns && !full.graph && full.above.empty() && full.frameTimes.empty(), "page 2 is not a 46-column panel without a graph");
+    require(full.columns == OverlayMetrics::DetailColumns, "page 2 is not a 46-column panel");
     const auto phase = [](const std::string& name, const std::string& amount) { return name + std::string(46 - name.size() - amount.size(), ' ') + amount; };
     const std::vector<std::string> expected{
         "FPS: 59.9  FRAME: 16.7 MS",
@@ -627,12 +503,12 @@ void pageTwoComposeTests() {
         "REFUSED SHADERS: 2",
         "TITLE: PPSA01234  PRESENT: FIFO_LATEST_READY",
     };
-    require(full.below.size() == expected.size(), "page 2 of a full sample has " + std::to_string(full.below.size()) + " lines, not " + std::to_string(expected.size()));
-    for (std::size_t line = 0; line < expected.size(); ++line) require(full.below[line] == expected[line], "page 2 line " + std::to_string(line) + " reads '" + full.below[line] + "', not '" + expected[line] + "'");
+    require(full.lines.size() == expected.size(), "page 2 of a full sample has " + std::to_string(full.lines.size()) + " lines, not " + std::to_string(expected.size()));
+    for (std::size_t line = 0; line < expected.size(); ++line) require(full.lines[line] == expected[line], "page 2 line " + std::to_string(line) + " reads '" + full.lines[line] + "', not '" + expected[line] + "'");
     requireDrawable(full, "page 2 of a full sample");
 
     const auto empty = AgcDriver::ComposeOverlayDetails({});
-    require(empty.below == std::vector<std::string>{"FPS: 0.0  FRAME: 0.0 MS"}, "page 2 of an empty sample shows " + std::to_string(empty.below.size()) + " lines, the last '" + empty.below.back() + "'");
+    require(empty.lines == std::vector<std::string>{"FPS: 0.0  FRAME: 0.0 MS"}, "page 2 of an empty sample shows " + std::to_string(empty.lines.size()) + " lines, the last '" + empty.lines.back() + "'");
 
     auto partial = fullDetailSample();
     partial.flipsPerSecond.reset();
@@ -641,7 +517,7 @@ void pageTwoComposeTests() {
     partial.repeatedPresents.reset();
     partial.cpuCopyMegabytesPerSecond.reset();
     const auto some = AgcDriver::ComposeOverlayDetails(partial);
-    const auto has = [&](const std::string& line) { return std::find(some.below.begin(), some.below.end(), line) != some.below.end(); };
+    const auto has = [&](const std::string& line) { return std::find(some.lines.begin(), some.lines.end(), line) != some.lines.end(); };
     require(has("PRESENTS/S: 59.9") && has("DROPPED/S: 1") && has("FAULTS/S: 1234") && has("PRESENT: FIFO_LATEST_READY") && has("CPU COPIES: CAP: 3.0%"), "a line with a missing source does not show the rest of its values alone");
 
     AgcDriver::OverlayDetailSample odd;
@@ -652,18 +528,13 @@ void pageTwoComposeTests() {
     const auto sanitized = AgcDriver::ComposeOverlayDetails(odd);
     requireDrawable(sanitized, "page 2 of names the font cannot draw");
     require(AgcDriver::OverlayText("abc-XYZ_09(%)é") == "ABC-XYZ_09 %   ", "OverlayText maps '" + AgcDriver::OverlayText("abc-XYZ_09(%)é") + "'");
-    for (const auto& line : sanitized.below) require(line.size() <= 46, "'" + line + "' is wider than page 2");
+    for (const auto& line : sanitized.lines) require(line.size() <= 46, "'" + line + "' is wider than page 2");
 
-    OverlayStatistics statistics = countedStatistics();
-    auto details = fullDetails();
-    details.display = {12345, 12345};
-    details.window = {16384, 16384};
-    requireDrawable(AgcDriver::ComposeOverlay(statistics, true, true, details), "page 1 of a full panel");
 }
 
 void pageTwoLayoutTests() {
     const auto content = AgcDriver::ComposeOverlayDetails(fullDetailSample());
-    const auto lines = static_cast<std::int32_t>(content.below.size());
+    const auto lines = static_cast<std::int32_t>(content.lines.size());
     const auto width = 46 * OverlayMetrics::Advance - 1 + 2 * OverlayMetrics::Padding;
     const auto height = 2 * OverlayMetrics::Padding + lines * OverlayMetrics::LinePitch - (OverlayMetrics::LinePitch - OverlayMetrics::GlyphHeight);
     require(width + 2 * OverlayMetrics::Margin <= 1280 && height + 2 * OverlayMetrics::Margin <= 720, "page 2 does not fit 1280x720 at scale 1");
@@ -674,14 +545,13 @@ void pageTwoLayoutTests() {
             require(layout.scale == scale, "page 2 at " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " is drawn at scale " + std::to_string(layout.scale) + ", not " + std::to_string(scale));
             require(layout.bounds.width == width * scale && layout.bounds.height == height * scale, "page 2's panel is " + std::to_string(layout.bounds.width) + "x" + std::to_string(layout.bounds.height) + " at scale " + std::to_string(scale));
             require(layout.bounds.x >= 0 && layout.bounds.y >= 0 && layout.bounds.x + layout.bounds.width <= static_cast<std::int32_t>(extent.width) && layout.bounds.y + layout.bounds.height <= static_cast<std::int32_t>(extent.height), "page 2 leaves " + std::to_string(extent.width) + "x" + std::to_string(extent.height));
-            for (const auto& rect : layout.rects) require(rect.color != static_cast<std::uint32_t>(AgcDriver::OverlayColor::Graph), "page 2 draws graph bars");
             if (corner != OverlayCorner::TopLeft) continue;
             const auto text = coverage(layout, static_cast<std::uint32_t>(AgcDriver::OverlayColor::Text));
-            for (std::size_t line = 0; line < content.below.size(); ++line) requireLineDrawn(layout, text, content.below[line], OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch);
+            for (std::size_t line = 0; line < content.lines.size(); ++line) requireLineDrawn(layout, text, content.lines[line], OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch);
         }
     }
     auto stretched = content;
-    while (stretched.below.size() < 60) stretched.below.push_back("PIPELINES: COMPILING 3  NEW/S 12  LEFT 0.25 S");
+    while (stretched.lines.size() < 60) stretched.lines.push_back("PIPELINES: COMPILING 3  NEW/S 12  LEFT 0.25 S");
     require(AgcDriver::OverlayScale({3840, 2160}, stretched) == 3, "a 60-line page 2 at 3840x2160 is not shrunk to scale 3");
 }
 
@@ -765,7 +635,7 @@ void presentModeTests() {
     sample.title = "PPSA01234";
     sample.presentMode = AgcDriver::OverlayPresentModeName(VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
     const auto content = AgcDriver::ComposeOverlayDetails(sample);
-    require(content.below.back() == "TITLE: PPSA01234  PRESENT: FIFO_LATEST_READY", "the longest present mode is drawn as '" + content.below.back() + "'");
+    require(content.lines.back() == "TITLE: PPSA01234  PRESENT: FIFO_LATEST_READY", "the longest present mode is drawn as '" + content.lines.back() + "'");
 }
 
 void frameLimitTests() {
@@ -776,11 +646,11 @@ void frameLimitTests() {
         sample.fpsLimit = limit;
         const auto content = AgcDriver::ComposeOverlayDetails(sample);
         std::string found;
-        for (std::size_t index = 0; index < content.below.size(); ++index) {
-            if (content.below[index].rfind("FPS LIMIT:", 0) != 0) continue;
+        for (std::size_t index = 0; index < content.lines.size(); ++index) {
+            if (content.lines[index].rfind("FPS LIMIT:", 0) != 0) continue;
             require(found.empty(), "the frame limit is drawn twice");
-            require(index > 0 && content.below[index - 1] == "TITLE: PPSA01234  PRESENT: FIFO" && index + 1 == content.below.size(), "the frame limit does not follow the TITLE and PRESENT line");
-            found = content.below[index];
+            require(index > 0 && content.lines[index - 1] == "TITLE: PPSA01234  PRESENT: FIFO" && index + 1 == content.lines.size(), "the frame limit does not follow the TITLE and PRESENT line");
+            found = content.lines[index];
         }
         return found;
     };
@@ -797,7 +667,7 @@ void frameLimitTests() {
     longest.presentMode = std::string(AgcDriver::OverlayPresentModeName(VK_PRESENT_MODE_FIFO_LATEST_READY_KHR));
     longest.fpsLimit = 59.94;
     const auto content = AgcDriver::ComposeOverlayDetails(longest);
-    require(content.below.size() >= 2 && content.below[content.below.size() - 2] == "TITLE: PPSA01234  PRESENT: FIFO_LATEST_READY" && content.below.back() == "FPS LIMIT: 59.9", "the longest present mode and a limit are not drawn on their own lines");
+    require(content.lines.size() >= 2 && content.lines[content.lines.size() - 2] == "TITLE: PPSA01234  PRESENT: FIFO_LATEST_READY" && content.lines.back() == "FPS LIMIT: 59.9", "the longest present mode and a limit are not drawn on their own lines");
 }
 
 void operatingSystemTests() {
@@ -972,6 +842,77 @@ void costReport() {
     std::printf("hidden cost: %.2f ns per counted draw or dispatch packet; shown: %.2f us to sum the packet counters per frame, %.1f us to read the private memory once a second\n", countNs, sumUs, ramUs);
 }
 
+void systemFigures() {
+    AgcDriver::OverlayDetails details;
+    AgcDriver::OverlayFrameFigures unknown;
+    AgcDriver::FillOverlaySystemFigures(details, unknown);
+    require(!unknown.memory.vramUsedBytes && !unknown.memory.vramBudgetBytes && unknown.gpu.render.width == 0 && unknown.gpu.output.width == 0, "unknown readings have figures");
+    constexpr std::uint64_t GiB = 1024ull * 1024 * 1024;
+    details.window = {2560, 1440};
+    AgcDriver::OverlayFrameFigures windowOnly;
+    AgcDriver::FillOverlaySystemFigures(details, windowOnly);
+    require(windowOnly.gpu.output.width == 0, "a window size is shown without a guest picture");
+    details.vram = AgcDriver::OverlayMemory{6 * GiB, 8 * GiB};
+    details.display = {1920, 1080};
+    details.window = {2560, 1440};
+    AgcDriver::OverlayFrameFigures figures;
+    AgcDriver::FillOverlaySystemFigures(details, figures);
+    require(figures.memory.vramUsedBytes == 6 * GiB && figures.memory.vramBudgetBytes == 8 * GiB, "the VRAM reading is lost");
+    require(figures.gpu.render.width == 1920 && figures.gpu.render.height == 1080 && figures.gpu.output.width == 2560 && figures.gpu.output.height == 1440, "the resolutions are wrong");
+}
+
+void hostFigures() {
+    AgcDriver::OverlayHostReadings readings;
+    AgcDriver::OverlayFrameFigures unknown;
+    AgcDriver::FillOverlayHostFigures(readings, unknown);
+    AgcDriver::FillOverlayDriverFigures({}, unknown);
+    require(!unknown.memory.processBytes && !unknown.memory.systemTotalBytes && !unknown.memory.vramTotalBytes && !unknown.cpu.celsius && !unknown.cpu.processPercent && unknown.cpu.corePercent.empty() && unknown.cpu.model.empty()
+                && !unknown.gpu.loadPercent && unknown.gpu.name.empty() && !unknown.refreshHz && !unknown.runtime.pipelinesMade && !unknown.runtime.refusedShaders, "unknown host readings have figures");
+    readings.sample.processBytes = 3;
+    readings.sample.commitBytes = 4;
+    readings.sample.memory = OverlayReaders::SystemMemory{5, 9};
+    readings.sample.cpuCelsius = 64.6;
+    readings.sample.gpu.loadPercent = 90;
+    readings.load.logical = {{0, 25.0}, {1, std::nullopt}};
+    AgcDriver::OverlayFrameFigures figures;
+    AgcDriver::FillOverlayHostFigures(readings, figures);
+    require(figures.memory.processBytes == 3 && figures.memory.commitBytes == 4 && figures.memory.systemUsedBytes == 5 && figures.memory.systemTotalBytes == 9 && figures.cpu.celsius == 65 && figures.gpu.loadPercent == 90.0, "host readings are lost");
+    require(figures.cpu.corePercent.empty(), "a processor without a load is drawn as idle");
+    readings.load.logical[1].percent = 50.0;
+    AgcDriver::FillOverlayHostFigures(readings, figures);
+    require(figures.cpu.corePercent == std::vector<double>{25.0, 50.0}, "the processor loads are lost");
+}
+
+void hostSampler() {
+    std::mutex gate;
+    std::atomic<std::uint64_t> calls{0};
+    std::unique_lock held(gate);
+    AgcDriver::OverlayHostSampler sampler([&] {
+        const auto call = ++calls;
+        const std::lock_guard wait(gate);
+        AgcDriver::OverlayHostSample sample;
+        sample.processBytes = call;
+        sample.cpu.machine.system = OverlayReaders::CpuTicks{25 * call, 100 * call};
+        return sample;
+    });
+    const auto until = [](const auto& done) {
+        for (int i = 0; i < 10000 && !done(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        require(done(), "the sampler thread does not answer");
+    };
+    sampler.Request();
+    until([&] { return calls == 1; });
+    require(!sampler.Latest(), "a sample under way has readings");
+    sampler.Request();
+    sampler.Reset();
+    held.unlock();
+    sampler.Request();
+    until([&] { return sampler.Latest() != nullptr; });
+    require(sampler.Latest()->sample.processBytes == 2 && !sampler.Latest()->load.systemPercent, "a sample from before a reset is kept");
+    sampler.Request();
+    until([&] { return sampler.Latest()->sample.processBytes == 3; });
+    require(sampler.Latest()->load.systemPercent == 25.0, "the processor load is not taken between two samples");
+}
+
 void paletteTests() {
     const auto sdr = AgcDriver::OverlayPalette(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
     require(sdr[1] == std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f} && sdr[0][3] > 0.0f && sdr[0][3] < 1.0f, "the SDR palette is not opaque white text over a translucent panel");
@@ -980,6 +921,15 @@ void paletteTests() {
     const auto hdr = AgcDriver::OverlayPalette(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
     for (std::size_t channel = 0; channel < 3; ++channel) require(within(hdr[1][channel], 0.5807, 0.0015), "HDR10 white text is not at 203 nits (PQ " + std::to_string(hdr[1][channel]) + ")");
     require(std::lround(hdr[0][0] * 1023.0f) == 0 && hdr[0][3] == sdr[0][3], "the HDR10 panel is not black at the same opacity");
+
+    const auto shade = [](AgcDriver::OverlayShade value) { return static_cast<std::size_t>(value); };
+    const auto panel = AgcDriver::OverlayShadeColors(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    require(panel[shade(AgcDriver::OverlayShade::Text)] == sdr[1] && panel[shade(AgcDriver::OverlayShade::Panel)][3] > 0.0f && panel[shade(AgcDriver::OverlayShade::Panel)][3] < 1.0f, "the frame statistics panel is not white text over a translucent panel");
+    require(panel[shade(AgcDriver::OverlayShade::Good)] == sdr[static_cast<std::size_t>(AgcDriver::OverlayColor::Graph)] && panel[shade(AgcDriver::OverlayShade::Busy)] == sdr[static_cast<std::size_t>(AgcDriver::OverlayColor::Accent)], "the panel's graph and tag do not follow the overlay palette");
+    const auto panelSrgb = AgcDriver::OverlayShadeColors(VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    require(panelSrgb[shade(AgcDriver::OverlayShade::Good)] == srgb[static_cast<std::size_t>(AgcDriver::OverlayColor::Graph)], "an sRGB swapchain gets encoded panel colors");
+    const auto panelHdr = AgcDriver::OverlayShadeColors(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+    require(panelHdr[shade(AgcDriver::OverlayShade::Text)] == hdr[1] && panelHdr[shade(AgcDriver::OverlayShade::Good)] == hdr[static_cast<std::size_t>(AgcDriver::OverlayColor::Graph)], "the panel is not encoded for HDR10");
 }
 
 }
@@ -1016,19 +966,20 @@ int main(int argc, char* argv[]) {
             std::cout << "configured trace count tests passed\n";
             return 0;
         }
+        systemFigures();
+        hostFigures();
+        hostSampler();
         fpsWindowTests();
         frameRingTests();
         counterTests();
         formatTests();
         lowRateTests();
         settingsTests();
-        composeTests();
         layoutTests();
         paletteTests();
         packetStatisticsTests();
         packetCounterTests();
         countFormatTests();
-        detailComposeTests();
         fullPanelLayoutTests();
         fontTests();
         widePanelTests();

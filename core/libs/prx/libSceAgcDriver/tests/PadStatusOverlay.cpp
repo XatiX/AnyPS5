@@ -364,16 +364,15 @@ void cornerTests() {
     require(AgcDriver::PadStatusCorner(OverlayCorner::BottomLeft) == OverlayCorner::BottomRight, "bottom left does not mirror to bottom right");
     require(AgcDriver::PadStatusCorner(OverlayCorner::BottomRight) == OverlayCorner::BottomLeft, "bottom right does not mirror to bottom left");
     const std::vector<std::string> four{"P1 DUALSENSE  WIRED", "P2 XBOX  BATTERY MEDIUM", "P3 DISCONNECTED", "P4 DUALSHOCK 4  BATTERY UNKNOWN"};
-    const AgcDriver::OverlayStatistics statistics;
-    const auto first = AgcDriver::ComposeOverlay(statistics, true, true);
     const auto second = AgcDriver::ComposeOverlayDetails(AgcDriver::OverlayDetailSample{});
     for (const VkExtent2D extent : {VkExtent2D{640, 360}, VkExtent2D{1280, 720}, VkExtent2D{1366, 768}, VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
         for (const auto corner : {OverlayCorner::TopLeft, OverlayCorner::TopRight, OverlayCorner::BottomLeft, OverlayCorner::BottomRight}) {
             const auto panel = AgcDriver::LayOutPadStatus(four, extent, corner);
-            for (const auto* page : {&first, &second}) {
-                const auto overlay = AgcDriver::LayOutOverlay(*page, extent, corner);
-                require(disjoint(panel.bounds, overlay.bounds), "the panel covers the performance overlay");
-            }
+            const bool right = corner == OverlayCorner::TopRight || corner == OverlayCorner::BottomRight;
+            const bool bottom = corner == OverlayCorner::BottomLeft || corner == OverlayCorner::BottomRight;
+            const auto first = AgcDriver::ComposeOverlayFrameStats({}, extent.width, extent.height, right, bottom, 0);
+            require(disjoint(panel.bounds, {first.x, first.y, static_cast<std::int32_t>(first.width), static_cast<std::int32_t>(first.height), 0}), "the panel covers the frame statistics panel");
+            require(disjoint(panel.bounds, AgcDriver::LayOutOverlay(second, extent, corner).bounds), "the panel covers the performance overlay");
         }
     }
     std::printf("pad status layout: never covers the performance overlay, in any corner or page\n");

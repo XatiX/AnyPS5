@@ -1,4 +1,5 @@
 #include "PortabilitySubset.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
@@ -324,12 +325,7 @@ bool inside(const OverlayRect& rect, std::int32_t x, std::int32_t y) {
 }
 
 OverlayContent sixtyFps() {
-    AgcDriver::OverlayStatistics statistics;
-    const auto start = AgcDriver::OverlayStatistics::Clock::time_point{} + std::chrono::hours(1);
-    for (int i = 0; i <= 60; ++i) statistics.AddPresent(start + std::chrono::nanoseconds(16'666'667) * i, 0, 0);
-    auto content = AgcDriver::ComposeOverlay(statistics, false, false);
-    Require(content.above.front() == "FPS: 60.0", "60 presents a second compose as '" + content.above.front() + "'");
-    return content;
+    return OverlayContent{{"FPS: 60.0", "FRAME: 16.7 MS", "MIN/AVG/MAX: 16.7/16.7/16.7"}};
 }
 
 std::vector<std::uint32_t> clearAndOverlay(const Context& context, PerformanceOverlay* overlay, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, const VkClearColorValue& clear, const OverlayContent& content, OverlayCorner corner, OverlayRect* bounds) {
@@ -439,40 +435,8 @@ void requireTextDrawn(const std::vector<std::uint32_t>& drawn, VkExtent2D extent
     }
 }
 
-AgcDriver::OverlayDetails measuredDetails(const Context& context, VkExtent2D display, VkExtent2D window) {
-    AgcDriver::OverlayDetails details;
-    details.vram = AgcDriver::ReadVramBudget(context);
-    details.ram = AgcDriver::ReadProcessPrivateBytes();
-    details.display = display;
-    details.window = window;
-    return details;
-}
-
-AgcDriver::OverlayDetails fixedDetails(VkExtent2D display, VkExtent2D window) {
-    constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
-    AgcDriver::OverlayDetails details;
-    details.vram = AgcDriver::OverlayMemory{static_cast<std::uint64_t>(6.1 * GiB), static_cast<std::uint64_t>(7.8 * GiB)};
-    details.ram = static_cast<std::uint64_t>(3.2 * GiB);
-    details.display = display;
-    details.window = window;
-    return details;
-}
-
-OverlayContent fullPanel(const AgcDriver::OverlayDetails& details) {
-    AgcDriver::OverlayStatistics statistics;
-    const auto start = AgcDriver::OverlayStatistics::Clock::time_point{} + std::chrono::hours(1);
-    for (std::uint64_t i = 0; i <= 60; ++i) {
-        AgcDriver::OverlayCounters counters;
-        counters.gpuNanoseconds = i * 4'200'000u;
-        counters.driverNanoseconds = i * 1'300'000u;
-        counters.draws = i * 1240;
-        counters.dispatches = i * 85;
-        counters.pipelines = i < 50 ? 1500 : 1503;
-        statistics.AddPresent(start + std::chrono::nanoseconds(16'666'667) * i, counters);
-    }
-    auto content = AgcDriver::ComposeOverlay(statistics, true, true, details);
-    Require(content.above.size() == 3 && content.above[0] == "PROFILED" && content.above[1] == "FPS: 60.0" && content.below.size() == 5u + (details.vram ? 1u : 0u) + (details.ram ? 1u : 0u) + (details.display.width != 0 ? 1u : 0u), "the full panel composes as '" + content.above.front() + "' with " + std::to_string(content.below.size()) + " lines below its graph");
-    return content;
+OverlayContent fullPanel() {
+    return OverlayContent{{"PROFILED", "FPS: 60.0", "FRAME: 16.7 MS", "MIN/AVG/MAX: 16.7/16.7/16.7", "GPU: 4.2 MS", "DRIVER: 1.3 MS", "DRAWS: 1240  DISPATCH: 85", "SHADERS: 3  TOTAL: 1503", "VRAM: 6.1/7.8 GB", "RAM: 3.2 GB", "RES: 256X144 / 400X300"}};
 }
 
 void sdrOverlayTest(const Context& context, PerformanceOverlay& overlay) {
@@ -490,10 +454,55 @@ void sdrOverlayTest(const Context& context, PerformanceOverlay& overlay) {
     onlyInside(reference, drawn, extent, bounds, "SDR 1280x720");
     const auto scale = AgcDriver::OverlayScale(extent, content);
     const std::string digits = "60.0";
-    const auto firstColumn = content.above.front().find(digits);
+    const auto firstColumn = content.lines.front().find(digits);
     Require(firstColumn != std::string::npos, "the FPS line has no '60.0'");
-    requireTextDrawn(drawn, extent, bounds, scale, reference.front(), content.above.front(), OverlayMetrics::Padding, firstColumn, digits.size());
+    requireTextDrawn(drawn, extent, bounds, scale, reference.front(), content.lines.front(), OverlayMetrics::Padding, firstColumn, digits.size());
     std::printf("SDR overlay: panel %dx%d at %d,%d (scale %d), FPS digits drawn bit for bit\n", bounds.width, bounds.height, bounds.x, bounds.y, scale);
+}
+
+void shapeRendererTest(const Context& context) {
+    constexpr VkFormat Format = VK_FORMAT_B8G8R8A8_UNORM;
+    const VkExtent2D extent{320, 180};
+    AgcDriver::OverlayCanvas canvas(1);
+    canvas.RoundRect(10, 10, 200, 100, 20, 0);
+    canvas.Rect(20, 80, 30, 20, 1);
+    canvas.Text(20, 20, 48, AgcDriver::OverlayWeight::SemiBold, 2, "H");
+    AgcDriver::OverlayShapeColors colors{};
+    colors[0] = {0.0f, 0.0f, 0.0f, 1.0f};
+    colors[1] = {1.0f, 0.0f, 0.0f, 1.0f};
+    colors[2] = {1.0f, 1.0f, 1.0f, 1.0f};
+    AgcDriver::OverlayShapeRenderer renderer(context, 1);
+    Image destination(context, Format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Buffer readback(context, static_cast<std::size_t>(extent.width) * extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    for (int frame = 0; frame < 2; ++frame) {
+        {
+            CommandBatch batch(context);
+            const auto commands = batch.Handle();
+            transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const VkClearColorValue clear{{0.0f, 0.0f, 1.0f, 1.0f}};
+            context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+            renderer.Record(commands, 0, destination.Handle(), Format, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, canvas.Shapes(), colors, {{0, 0}, extent});
+            readImage(context, commands, destination, readback);
+            batch.SubmitAndWait();
+        }
+        renderer.Release(0);
+        const std::vector<std::uint32_t> words = wordsOf(readback, extent);
+        const auto at = [&](int x, int y) { return words[static_cast<std::size_t>(y) * extent.width + x] & 0x00ffffffu; };
+        Require(at(300, 170) == 0x0000ffu && at(11, 11) == 0x0000ffu, "shapes: the frame changed outside the panel or inside its rounded corner");
+        Require(at(100, 11) == 0x000000u && at(100, 60) == 0x000000u, "shapes: the panel is not filled");
+        Require(at(20, 80) == 0xff0000u && at(49, 99) == 0xff0000u && at(50, 80) == 0x000000u, "shapes: the rectangle is not exactly its pixels");
+        const AgcDriver::OverlayShape& glyph = canvas.Shapes()[2];
+        int white = 0;
+        int black = 0;
+        for (int y = static_cast<int>(glyph.y) + 1; y < static_cast<int>(glyph.y + glyph.height); ++y) {
+            for (int x = static_cast<int>(glyph.x) + 1; x < static_cast<int>(glyph.x + glyph.width); ++x) {
+                white += at(x, y) == 0xffffffu;
+                black += at(x, y) == 0x000000u;
+            }
+        }
+        Require(white > 100 && black > 200, "shapes: the glyph has " + std::to_string(white) + " text and " + std::to_string(black) + " panel pixels");
+    }
 }
 
 std::vector<std::uint32_t> upscaleAndOverlay(const Context& context, PresentationUpscaler& upscaler, PerformanceOverlay* overlay, VkExtent2D source, VkExtent2D extent, const VkClearColorValue& clear, const OverlayContent& content, OverlayRect* bounds) {
@@ -536,9 +545,9 @@ void upscaledOverlayTest(const Context& context, PerformanceOverlay& overlay) {
     onlyInside(upscaled, drawn, extent, bounds, "FSR 960x540 into 1280x720");
     const auto scale = AgcDriver::OverlayScale(extent, content);
     const std::string digits = "60.0";
-    const auto firstColumn = content.above.front().find(digits);
+    const auto firstColumn = content.lines.front().find(digits);
     Require(firstColumn != std::string::npos, "the FPS line has no '60.0'");
-    requireTextDrawn(drawn, extent, bounds, scale, upscaled.front(), content.above.front(), OverlayMetrics::Padding, firstColumn, digits.size());
+    requireTextDrawn(drawn, extent, bounds, scale, upscaled.front(), content.lines.front(), OverlayMetrics::Padding, firstColumn, digits.size());
     std::printf("overlay over FSR: EASU and RCAS 960x540 into 1280x720, then the panel %dx%d at %d,%d (scale %d); FPS digits drawn bit for bit\n", bounds.width, bounds.height, bounds.x, bounds.y, scale);
 }
 
@@ -563,7 +572,7 @@ void hdrOverlayTest(const Context& context, PerformanceOverlay& overlay) {
     onlyInside(reference, drawn, extent, bounds, "HDR10 1920x1080");
     const auto scale = AgcDriver::OverlayScale(extent, content);
     const auto& six = AgcDriver::OverlayGlyph('6');
-    const auto column = static_cast<std::int32_t>(content.above.front().find('6'));
+    const auto column = static_cast<std::int32_t>(content.lines.front().find('6'));
     std::size_t checked = 0;
     for (std::int32_t gy = 0; gy < OverlayMetrics::GlyphHeight; ++gy) {
         for (std::int32_t gx = 0; gx < OverlayMetrics::GlyphWidth; ++gx) {
@@ -603,9 +612,7 @@ void cornerTest(const Context& context, PerformanceOverlay& overlay) {
 void fullPanelTest(const Device& device, PerformanceOverlay& overlay) {
     const auto& context = device.GetContext();
     const VkExtent2D extent{1920, 1080};
-    auto details = measuredDetails(context, extent, extent);
-    Require(details.ram.has_value(), "the process's private memory cannot be read");
-    Require(details.vram.has_value() == device.MemoryBudget(), device.MemoryBudget() ? "VK_EXT_memory_budget gives no device-local budget" : "VRAM is read without VK_EXT_memory_budget");
+    Require(AgcDriver::ReadVramBudget(context).has_value() == device.MemoryBudget(), device.MemoryBudget() ? "VK_EXT_memory_budget gives no device-local budget" : "VRAM is read without VK_EXT_memory_budget");
     auto withoutBudget = context;
     withoutBudget.memoryProperties2 = nullptr;
     Require(!AgcDriver::ReadVramBudget(withoutBudget).has_value(), "VRAM is read without vkGetPhysicalDeviceMemoryProperties2");
@@ -614,7 +621,7 @@ void fullPanelTest(const Device& device, PerformanceOverlay& overlay) {
     clear.float32[1] = 0.5f;
     clear.float32[2] = 0.25f;
     clear.float32[3] = 1.0f;
-    const auto content = fullPanel(details);
+    const auto content = fullPanel();
     OverlayRect bounds{};
     const auto reference = clearAndOverlay(context, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, content, OverlayCorner::TopLeft, nullptr);
     const auto drawn = clearAndOverlay(context, &overlay, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, content, OverlayCorner::TopLeft, &bounds);
@@ -622,19 +629,11 @@ void fullPanelTest(const Device& device, PerformanceOverlay& overlay) {
     Require(bounds.x == layout.bounds.x && bounds.y == layout.bounds.y && bounds.width == layout.bounds.width && bounds.height == layout.bounds.height, "the full panel is not drawn where its layout puts it");
     onlyInside(reference, drawn, extent, bounds, "full panel 1920x1080");
     std::int32_t row = OverlayMetrics::Padding;
-    for (const auto& line : content.above) {
+    for (const auto& line : content.lines) {
         requireTextDrawn(drawn, extent, bounds, layout.scale, reference.front(), line, row);
         row += OverlayMetrics::LinePitch;
     }
-    row += OverlayMetrics::GraphHeight + OverlayMetrics::GraphGap;
-    for (const auto& line : content.below) {
-        requireTextDrawn(drawn, extent, bounds, layout.scale, reference.front(), line, row);
-        row += OverlayMetrics::LinePitch;
-    }
-    std::printf("full panel at 1920x1080: %dx%d at %d,%d (scale %d, %.1f%% of the height), every line drawn bit for bit, nothing changed outside it:\n", bounds.width, bounds.height, bounds.x, bounds.y, layout.scale, 100.0 * bounds.height / extent.height);
-    for (const auto& line : content.above) std::printf("  %s\n", line.c_str());
-    std::printf("  (graph of %zu frame times)\n", content.frameTimes.size());
-    for (const auto& line : content.below) std::printf("  %s\n", line.c_str());
+    std::printf("full panel at 1920x1080: %dx%d at %d,%d (scale %d, %.1f%% of the height), every line drawn bit for bit, nothing changed outside it\n", bounds.width, bounds.height, bounds.x, bounds.y, layout.scale, 100.0 * bounds.height / extent.height);
 }
 
 AgcDriver::OverlayDetailSample pageTwoSample() {
@@ -682,12 +681,12 @@ void pageTwoTest(const Context& context, PerformanceOverlay& overlay) {
     Require(bounds.x == layout.bounds.x && bounds.y == layout.bounds.y && bounds.width == layout.bounds.width && bounds.height == layout.bounds.height, "page 2 is not drawn where its layout puts it");
     onlyInside(reference, drawn, extent, bounds, "page 2 at 1280x720");
     std::int32_t row = OverlayMetrics::Padding;
-    for (const auto& line : content.below) {
+    for (const auto& line : content.lines) {
         requireTextDrawn(drawn, extent, bounds, layout.scale, reference.front(), line, row);
         row += OverlayMetrics::LinePitch;
     }
     std::printf("page 2 at 1280x720: %dx%d at %d,%d (scale %d), every line drawn bit for bit, nothing changed outside it:\n", bounds.width, bounds.height, bounds.x, bounds.y, layout.scale);
-    for (const auto& line : content.below) std::printf("  |%-46s|\n", line.c_str());
+    for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
 }
 
 void pageCycleTest(const Device& device) {
@@ -696,7 +695,7 @@ void pageCycleTest(const Device& device) {
     Require(PerformanceOverlay::Page() == 0 && !PerformanceOverlay::Visible(), "the performance overlay does not start hidden without ANYPS5_OVERLAY");
     PerformanceOverlay overlay(context, 1);
     const auto start = AgcDriver::OverlayStatistics::Clock::now();
-    const auto present = [&](int frame) { overlay.NotePresent(start + std::chrono::milliseconds(16) * frame, VkExtent2D{640, 360}); };
+    const auto present = [&](int frame) { overlay.NotePresent(start + std::chrono::milliseconds(16) * frame); };
     const auto record = [&] {
         Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         OverlayRect bounds{};
@@ -710,6 +709,7 @@ void pageCycleTest(const Device& device) {
     };
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 1 && PerformanceOverlay::Visible(), "the first F10 does not show page 1");
+    Require(AgcDriver::Graphics::Recorder::BatchStampsEnabled() && AgcDriver::PerformanceCounters::GpuEnabled(), "page 1 does not time the GPU");
     for (int frame = 0; frame < 5; ++frame) present(frame);
     Require(overlay.ShownPage() == 1 && overlay.Statistics().FrameTimes().size() == 4, "page 1 did not keep its frames");
     const auto pageOne = record();
@@ -721,8 +721,9 @@ void pageCycleTest(const Device& device) {
     const auto& sample = overlay.DetailSample();
     Require(std::abs(sample.frameMs - 16.0) < 1e-6 && sample.presentsPerSecond.has_value() && sample.pipelinesPerSecond.has_value(), "page 2 did not sample its frames");
     const auto pageTwo = record();
+    Require(!AgcDriver::Graphics::Recorder::BatchStampsEnabled() && !AgcDriver::PerformanceCounters::GpuEnabled(), "the GPU is timed off page 1");
     const auto expected = AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(sample), extent, PerformanceOverlay::Corner()).bounds;
-    Require(pageTwo.width == expected.width && pageTwo.height == expected.height && pageTwo.width > pageOne.width, "page 2 is not drawn from its own composer: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
+    Require(pageTwo.width == expected.width && pageTwo.height == expected.height && (pageTwo.width != pageOne.width || pageTwo.height != pageOne.height), "page 2 is not drawn from its own composer: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceOverlay::Visible(), "the third F10 does not hide the overlay");
     present(10);
@@ -749,7 +750,7 @@ void pageTwoSamplerTest(const Device& device) {
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 2 && PerformanceTrace::Recording() && PerformanceTrace::OverlayTotals(), "page 2 does not turn the trace totals on");
     const auto start = AgcDriver::OverlayStatistics::Clock::now();
-    const auto present = [&](std::chrono::milliseconds at, std::uint64_t address, std::uint64_t drops) { overlay.NotePresent(start + at, VkExtent2D{640, 360}, AgcDriver::OverlayPresentInfo{address, VK_PRESENT_MODE_FIFO_KHR, drops}); };
+    const auto present = [&](std::chrono::milliseconds at, std::uint64_t address, std::uint64_t drops) { overlay.NotePresent(start + at, AgcDriver::OverlayPresentInfo{address, VK_PRESENT_MODE_FIFO_KHR, drops}); };
     present(0ms, 0x1000, 7);
     const auto& sample = overlay.DetailSample();
     Require(sample.commit.has_value() == AgcDriver::ReadCommitCharge().has_value() && sample.unimplementedTotal.has_value() && sample.presentMode == "fifo" && sample.pipelinesCompiling == std::optional<std::uint64_t>{0}, "page 2's first sample does not read the commit charge where the system reports one, the unimplemented calls, the compile backlog and the present mode");
@@ -792,7 +793,7 @@ void pageTwoSamplerTest(const Device& device) {
     const auto expected = AgcDriver::LayOutOverlay(content, extent, PerformanceOverlay::Corner()).bounds;
     Require(bounds.width == expected.width && bounds.height == expected.height, "page 2 is not drawn from its sample");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
-    for (const auto& line : content.below) std::printf("  |%-46s|\n", line.c_str());
+    for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceTrace::Recording() && !PerformanceTrace::OverlayTotals(), "hiding the overlay leaves the trace totals on");
     present(1200ms, 0x3000, 9);
@@ -821,17 +822,17 @@ void presentCostReport(const Device& device) {
     const auto copyNs = perCall(1'000'000, [&](int) { copies.Count(4096); });
     PerformanceOverlay::Toggle();
     const auto pageOneNs = perCall(2'000, [&](int frame) {
-        overlay.NotePresent(start + std::chrono::microseconds(16667) * frame, extent);
-        static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlay(overlay.Statistics(), PerformanceCounters::GpuEnabled(), PerformanceCounters::DriverEnabled(), overlay.Details()), extent, PerformanceOverlay::Corner()));
+        overlay.NotePresent(start + std::chrono::microseconds(16667) * frame);
+        static_cast<void>(AgcDriver::ComposeOverlayFrameStats(overlay.Figures(), extent.width, extent.height, false, false, 0));
     });
     PerformanceOverlay::Toggle();
     const auto later = start + std::chrono::hours(1);
     const auto pageTwoNs = perCall(2'000, [&](int frame) {
-        overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, extent, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
+        overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
         static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(overlay.DetailSample()), extent, PerformanceOverlay::Corner()));
     });
     const auto sampled = later + std::chrono::hours(1);
-    const auto sampleNs = perCall(200, [&](int second) { overlay.NotePresent(sampled + std::chrono::seconds(second), extent, AgcDriver::OverlayPresentInfo{0x1000, VK_PRESENT_MODE_FIFO_KHR, 0}); });
+    const auto sampleNs = perCall(200, [&](int second) { overlay.NotePresent(sampled + std::chrono::seconds(second), AgcDriver::OverlayPresentInfo{0x1000, VK_PRESENT_MODE_FIFO_KHR, 0}); });
     PerformanceOverlay::Toggle();
     Require(!PerformanceOverlay::Visible() && !PerformanceTrace::Recording(), "the cost report does not end hidden");
     std::printf("present cost on this host: hidden %.1f ns per present (Visible), %.1f ns per render pass begun (the trace check), %.1f ns per address-copying build (the per-thread counter); page 1 %.2f us per present (NotePresent, compose, layout); page 2 %.2f us per present at 60 fps (NotePresent with its once-a-second sample, compose, layout), %.1f us per present that samples\n", hiddenNs, passNs, copyNs, pageOneNs / 1000, pageTwoNs / 1000, sampleNs / 1000);
@@ -939,35 +940,83 @@ void keyboardUnderOverlayTest(const Context& context, PerformanceOverlay& keyboa
     std::printf("keyboard under the performance overlay: %zu of %d overlapping pixels redrawn by the overlay, the keyboard unchanged elsewhere\n", changed, (right - left) * (bottom - top));
 }
 
-void notePresentTest(const Device& device) {
+void frameStatsTest(const Device& device) {
     const auto& context = device.GetContext();
-    const VkExtent2D extent{1280, 720};
+    Require(PerformanceOverlay::Page() == 0, "the frame statistics test does not start hidden");
     PerformanceOverlay overlay(context, 1);
-    overlay.NotePresent(AgcDriver::OverlayStatistics::Clock::now(), VkExtent2D{640, 360});
-    const auto& details = overlay.Details();
-    Require(details.ram.has_value() && details.vram.has_value() == device.MemoryBudget() && details.display.width == 640 && details.display.height == 360, "a shown frame did not sample the memory or keep the display buffer size");
-    Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    OverlayRect bounds{};
-    {
-        CommandBatch batch(context);
-        const auto commands = batch.Handle();
-        transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-        bounds = overlay.Record(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        batch.SubmitAndWait();
+    PerformanceOverlay::Toggle();
+    const auto start = AgcDriver::OverlayStatistics::Clock::now();
+    for (int frame = 0; frame <= 720; ++frame) {
+        AgcDriver::PerformanceCounters::AddGpuNanoseconds(5'000'000);
+        overlay.NotePresent(start + std::chrono::microseconds(16667) * frame, AgcDriver::OverlayPresentInfo{0, VK_PRESENT_MODE_FIFO_KHR, 0, 60.0});
     }
-    overlay.Release(0);
-    auto shown = details;
-    shown.window = extent;
-    const auto expected = AgcDriver::ComposeOverlay(overlay.Statistics(), AgcDriver::PerformanceCounters::GpuEnabled(), AgcDriver::PerformanceCounters::DriverEnabled(), shown);
-    Require(expected.below.back() == "RES: 640X360 / 1280X720", "the RES line reads '" + expected.below.back() + "'");
-    const auto layout = AgcDriver::LayOutOverlay(expected, extent, PerformanceOverlay::Corner());
-    Require(bounds.height == layout.bounds.height && bounds.width == layout.bounds.width, "a shown frame's panel does not hold the sampled VRAM, RAM and RES lines");
-    std::printf("shown frame: memory sampled, %zu lines below the graph, the last '%s'\n", expected.below.size(), expected.below.back().c_str());
+    const auto figures = overlay.Figures();
+    Require(std::abs(figures.fps - 60.0) < 0.1 && std::abs(figures.frameMs - 16.667) < 1e-6 && figures.fpsLimit == 60.0, "60 presents a second are not shown as such");
+    Require(figures.graph.size() == 600 && figures.summary.frames >= 660 && figures.summary.low1Fps && !figures.summary.low01Fps, "720 frames do not give a 600-frame graph and a summary less than a second old");
+    Require(figures.frame == 721 && figures.runSeconds == 12 && !figures.build.empty(), "the footer figures are wrong");
+    Require(figures.gpuMs && std::abs(*figures.gpuMs - 5.0) < 0.01, "5 ms of GPU time a frame is not shown");
+
+    struct Target {
+        VkFormat format;
+        VkColorSpaceKHR colorSpace;
+        VkExtent2D extent;
+    };
+    for (const Target& target : {Target{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, {1280, 720}}, Target{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, {1920, 1080}}}) {
+        const bool hdr = target.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        VkFormatProperties properties{};
+        context.formatProperties(context.physical, target.format, &properties);
+        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0) {
+            std::printf("A2B10G10R10 cannot be blended into here; HDR10 frame statistics not exercised\n");
+            continue;
+        }
+        VkClearColorValue clear{};
+        clear.float32[0] = 0.4f;
+        clear.float32[1] = 0.5f;
+        clear.float32[2] = 0.6f;
+        clear.float32[3] = 1.0f;
+        const auto reference = clearAndOverlay(context, nullptr, target.format, target.colorSpace, target.extent, clear, {}, OverlayCorner::TopLeft, nullptr);
+        for (const auto corner : {OverlayCorner::TopLeft, OverlayCorner::TopRight, OverlayCorner::BottomLeft, OverlayCorner::BottomRight}) {
+            Image destination(context, target.format, target.extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            Buffer readback(context, static_cast<std::size_t>(target.extent.width) * target.extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            OverlayRect bounds{};
+            {
+                CommandBatch batch(context);
+                const auto commands = batch.Handle();
+                transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+                bounds = overlay.RecordFrameStats(commands, 0, destination.Handle(), target.format, target.colorSpace, target.extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, corner);
+                readImage(context, commands, destination, readback);
+                batch.SubmitAndWait();
+            }
+            overlay.Release(0);
+            const auto drawn = wordsOf(readback, target.extent);
+            const bool right = corner == OverlayCorner::TopRight || corner == OverlayCorner::BottomRight;
+            const bool bottom = corner == OverlayCorner::BottomLeft || corner == OverlayCorner::BottomRight;
+            const auto panel = AgcDriver::ComposeOverlayFrameStats(figures, target.extent.width, target.extent.height, right, bottom, 0);
+            Require(bounds.x == panel.x && bounds.y == panel.y && bounds.width == static_cast<std::int32_t>(panel.width) && bounds.height == static_cast<std::int32_t>(panel.height), "page 1 is not drawn where its composer puts it");
+            onlyInside(reference, drawn, target.extent, bounds, std::string(hdr ? "HDR10" : "SDR") + " page 1 in corner " + std::to_string(static_cast<int>(corner)), false);
+            std::size_t white = 0;
+            for (std::int32_t y = bounds.y; y < bounds.y + bounds.height; ++y) {
+                for (std::int32_t x = bounds.x; x < bounds.x + bounds.width; ++x) {
+                    const auto word = drawn[static_cast<std::size_t>(y) * target.extent.width + static_cast<std::size_t>(x)];
+                    if (hdr) white += std::abs(static_cast<int>(word & 0x3ffu) - 594) <= 1 && std::abs(static_cast<int>((word >> 20u) & 0x3ffu) - 594) <= 1;
+                    else white += (word & 0x00ffffffu) == 0x00ffffffu;
+                }
+            }
+            Require(white > 100, "page 1 has " + std::to_string(white) + " pixels of white text");
+        }
+    }
+    PerformanceOverlay::Toggle();
+    PerformanceOverlay::Toggle();
+    overlay.NotePresent(start + std::chrono::hours(1));
+    Require(PerformanceOverlay::Page() == 0 && overlay.Figures().frame == 1 && overlay.Figures().graph.empty() && overlay.Figures().runSeconds == 0, "F10 does not reset page 1's figures");
+    std::printf("page 1: SDR and HDR10, four corners, nothing changed outside the panel\n");
 }
 
 class Presenter {
 public:
-    explicit Presenter(const Context& context) : context(context), pass(context, 1), overlay(context, 1), keyboard(context, 1), source(context, VK_FORMAT_B8G8R8A8_UNORM, {256, 144}, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) {
+    explicit Presenter(const Context& context, bool live = false) : context(context), live(live), pass(context, 1), overlay(context, 1), keyboard(context, 1), source(context, VK_FORMAT_B8G8R8A8_UNORM, {256, 144}, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) {
         Buffer upload(context, static_cast<std::size_t>(256) * 144 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         std::uint32_t seed = 0x2545f491u;
         for (auto& byte : upload.Bytes()) {
@@ -995,7 +1044,7 @@ public:
             const auto commands = batch.Handle();
             pass.RecordPresent(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, Extent, visible || shown != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             if (shown != nullptr) *keyboardBounds = keyboard.RecordRects(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, Extent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, visible ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AgcDriver::LayOutKeyboard(*shown, Extent));
-            if (visible) *bounds = overlay.Record(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, Extent, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fullPanel(fixedDetails({256, 144}, Extent)), OverlayCorner::TopLeft);
+            if (visible) *bounds = record(commands, destination.Handle(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             readImage(context, commands, destination, readback);
             batch.SubmitAndWait();
         }
@@ -1021,7 +1070,7 @@ public:
             transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             AgcDriver::PresentationScaler::RecordBlitFrom(context, commands, source.Handle(), VK_IMAGE_LAYOUT_GENERAL, 256, 144, VK_FILTER_LINEAR, destination.Handle(), Extent.width, Extent.height);
             if (visible) {
-                *bounds = overlay.Record(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, Extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fullPanel(fixedDetails({256, 144}, Extent)), OverlayCorner::TopLeft);
+                *bounds = record(commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             } else {
                 transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             }
@@ -1036,7 +1085,14 @@ public:
     static constexpr VkExtent2D Extent{400, 300};
 
 private:
+    OverlayRect record(VkCommandBuffer commands, VkImage destination, VkImageLayout initialLayout) {
+        if (!live) return overlay.Record(commands, 0, destination, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, Extent, initialLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fullPanel(), OverlayCorner::TopLeft);
+        overlay.NotePresent(AgcDriver::OverlayStatistics::Clock::now());
+        return overlay.Record(commands, 0, destination, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, Extent, initialLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    }
+
     const Context& context;
+    bool live;
     PresentationPass pass;
     PerformanceOverlay overlay;
     PerformanceOverlay keyboard;
@@ -1045,7 +1101,7 @@ private:
 
 void disabledIsUnchangedTest(const Context& context) {
     Require(!PerformanceOverlay::Visible(), "the performance overlay is shown without ANYPS5_OVERLAY=1");
-    Presenter presenter(context);
+    Presenter presenter(context, true);
     OverlayRect unused{};
     const auto drawnBefore = presenter.Drawn(&unused);
     const auto blittedBefore = presenter.Blitted(&unused);
@@ -1107,6 +1163,8 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
     info.queryCount = 2;
     VkQueryPool queries = VK_NULL_HANDLE;
     Check(context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &queries), "vkCreateQueryPool overlay cost");
+    PerformanceOverlay::Toggle();
+    for (int frame = 0; frame < 600; ++frame) overlay.NotePresent(AgcDriver::OverlayStatistics::Clock::time_point{} + std::chrono::hours(1) + std::chrono::microseconds(16667) * frame);
     const auto sampled = std::chrono::steady_clock::now();
     for (int run = 0; run < 100; ++run) static_cast<void>(AgcDriver::ReadVramBudget(context));
     const auto vramUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sampled).count() / 100;
@@ -1115,7 +1173,6 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
     for (const VkExtent2D extent : {VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
         if (device.Software() && extent.width > 1920) continue;
         Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        const auto content = fullPanel(fixedDetails(extent, extent));
         std::vector<double> gpuMs;
         std::vector<double> cpuMs;
         for (int run = 0; run < 4; ++run) {
@@ -1125,7 +1182,7 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
             transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
             context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
             const auto recordStart = std::chrono::steady_clock::now();
-            static_cast<void>(overlay.Record(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, content, OverlayCorner::TopLeft));
+            static_cast<void>(overlay.Record(commands, 0, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
             cpuMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - recordStart).count());
             context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
             batch.SubmitAndWait();
@@ -1139,6 +1196,8 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
         std::printf("full panel cost on %s at %ux%u: GPU median %.3f ms (min %.3f, max %.3f), recording median %.3f ms\n", device.Name().c_str(), extent.width, extent.height, gpuMs[gpuMs.size() / 2], gpuMs.front(), gpuMs.back(), cpuMs[cpuMs.size() / 2]);
     }
     context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, queries, nullptr);
+    PerformanceOverlay::Toggle();
+    PerformanceOverlay::Toggle();
 }
 
 }
@@ -1206,7 +1265,8 @@ int main(int argc, char** argv) {
             fullPanelTest(*device, overlay);
             pageTwoTest(context, overlay);
         }
-        notePresentTest(*device);
+        shapeRendererTest(context);
+        frameStatsTest(*device);
         pageCycleTest(*device);
         pageTwoSamplerTest(*device);
         disabledIsUnchangedTest(context);

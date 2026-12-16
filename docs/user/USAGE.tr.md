@@ -713,6 +713,8 @@ Sınırlar [libc](../dev/debt/libc.md) ve [relinker](../dev/debt/relinker.md) te
 
 ### Performans katmanı (overlay)
 
+> Not: bu bölümdeki sayfa 1 anlatımı eski sayfayı tarif eder; güncel hali için [İngilizce metne](USAGE.md#performance-overlay) bakın.
+
 F10, sunulan imajın üzerinde bir performans katmanını üç durum arasında döndürür: kapalı, sayfa 1 (aşağıdaki tablo), sayfa 2 (ayrıntılı bir sayfa, ikinci tablo), sonra yine kapalı. `ANYPS5_OVERLAY=1` ilk kareden itibaren sayfa 1'i, `ANYPS5_OVERLAY=2` sayfa 2'yi gösterir; F10 oradan devam eder. `ANYPS5_OVERLAY=0`, ayarlanmamışla aynıdır. `ANYPS5_OVERLAY_POS` onu pencerenin bir köşesine yerleştirir: `tl` (sol üst, varsayılan), `tr`, `bl` veya `br`. Her iki değişken için boş bir değer, ayarlanmamış bir değerle aynıdır ve başka herhangi bir değer oyunu ilk karesinde değişkeni adlandıran bir hatayla durdurur. Tuş, [girdi eşlemesindeki](INPUT_MAPPING.tr.md) `TogglePerformanceOverlay` ile taşınabilir. Metin, 5x7 piksel yazı tipinin tam katı olarak pencere yüksekliğiyle ölçeklenir; HDR10 swapchain'de katman 203 nitte çizilir. `ANYPS5_OVERLAY_SCALE=N` (1 ile 8) bir metin ölçeği N ister; katman yine de pencereye sığacak şekilde küçülür.
 
 | Satır | Anlamı |

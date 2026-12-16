@@ -3,6 +3,10 @@
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "prx/libSceAgcDriver/Execution/include/OverlayFrameHistory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OverlayFrameStats.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OverlayShapeRenderer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OverlaySources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include <array>
@@ -140,31 +144,18 @@ struct OverlayMetrics {
     static constexpr std::int32_t Columns = 27;
     static constexpr std::int32_t Padding = 3;
     static constexpr std::int32_t Margin = 4;
-    static constexpr std::int32_t GraphHeight = 20;
-    static constexpr std::int32_t GraphGap = 2;
     static constexpr std::int32_t InnerWidth = Columns * Advance - 1;
     static constexpr std::int32_t DetailColumns = 46;
 };
 
 struct OverlayContent {
-    std::vector<std::string> above;
-    std::vector<double> frameTimes;
-    std::vector<std::string> below;
+    std::vector<std::string> lines;
     std::int32_t columns = OverlayMetrics::Columns;
-    bool graph = true;
 };
 
 struct OverlayMemory {
     std::uint64_t used = 0;
     std::uint64_t budget = 0;
-};
-
-struct OverlayDetails {
-    std::optional<OverlayMemory> vram;
-    std::optional<std::uint64_t> ram;
-    std::optional<int> cpuCelsius;
-    VkExtent2D display{};
-    VkExtent2D window{};
 };
 
 struct OverlayThreadBusy {
@@ -217,6 +208,12 @@ struct OverlayHits {
     std::uint64_t hits = 0;
 };
 
+struct OverlayDetails {
+    std::optional<OverlayMemory> vram;
+    VkExtent2D display{};
+    VkExtent2D window{};
+};
+
 struct OverlayDriverCounters {
     std::uint64_t flips = 0;
     std::optional<OverlayHits> drawCache;
@@ -227,6 +224,11 @@ struct OverlayPresentInfo {
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_MAX_ENUM_KHR;
     std::uint64_t acquireDrops = 0;
     double fpsLimit = 0.0;
+    // The guest picture; 0x0 while there is none.
+    VkExtent2D display{};
+    // The presentation upscaler scaled this picture.
+    bool upscaled = false;
+    OverlayGpuIdentity gpu{};
 };
 
 struct OverlayTraceFigures {
@@ -250,8 +252,8 @@ std::string FormatOverlayValue(double value);
 std::string FormatOverlayRate(double value);
 std::string FormatOverlayCount(double value);
 std::string FormatOverlayGigabytes(std::uint64_t bytes);
-OverlayContent ComposeOverlay(const OverlayStatistics& statistics, bool gpu, bool driver);
-OverlayContent ComposeOverlay(const OverlayStatistics& statistics, bool gpu, bool driver, const OverlayDetails& details);
+// Puts the VRAM and resolution readings of page 1 into its figures; what is not known stays absent.
+void FillOverlaySystemFigures(const OverlayDetails& details, OverlayFrameFigures& figures);
 std::string OverlayText(std::string_view text);
 OverlayContent ComposeOverlayDetails(const OverlayDetailSample& sample);
 OverlayTraceFigures OverlayTraceDeltas(std::span<const TraceThreadTotals> before, std::span<const TraceThreadTotals> now, OverlayStatistics::Clock::duration elapsed, std::uint64_t presents, bool passes);
@@ -269,6 +271,8 @@ std::int32_t OverlayScaleRequest(const char* value);
 OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, OverlayCorner corner);
 std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat format, VkColorSpaceKHR colorSpace);
 std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette);
+// The frame statistics panel's colours, indexed by OverlayShade and encoded for the target.
+OverlayShapeColors OverlayShadeColors(VkFormat format, VkColorSpaceKHR colorSpace);
 
 class PerformanceOverlay {
 public:
@@ -283,13 +287,16 @@ public:
     static OverlayCorner Corner();
     static void SetDriverCounters(OverlayDriverCounters (*source)());
 
-    void NotePresent(OverlayStatistics::Clock::time_point at, VkExtent2D display, const OverlayPresentInfo& info = {});
+    void NotePresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info = {});
     const OverlayStatistics& Statistics() const { return statistics; }
-    const OverlayDetails& Details() const { return details; }
+    // What page 1 shows.
+    OverlayFrameFigures Figures() const;
     const OverlayDetailSample& DetailSample() const { return detailSample; }
     std::uint32_t ShownPage() const { return page; }
     OverlayRect Record(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout);
     OverlayRect Record(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, const OverlayContent& content, OverlayCorner corner);
+    // Page 1 in the given corner.
+    OverlayRect RecordFrameStats(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, OverlayCorner corner);
     OverlayRect RecordRects(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, const OverlayLayout& layout);
     void Release(std::size_t slot) noexcept;
 
@@ -297,7 +304,7 @@ private:
     struct Slot {
         std::unique_ptr<Graphics::Buffer> rects;
         std::size_t capacity = 0;
-        std::vector<std::pair<VkImageView, VkFramebuffer>> transient;
+        std::vector<OverlayTarget> transient;
     };
 
     VkRenderPass renderPass(VkFormat format, VkImageLayout initialLayout, VkImageLayout finalLayout);
@@ -324,6 +331,7 @@ private:
     };
 
     void restartIfToggled();
+    void sampleFigures(const OverlayPresentInfo& info);
     void noteDetailPresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info);
     void sampleDetails(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info);
     void sampleTrace(OverlayStatistics::Clock::time_point at);
@@ -335,8 +343,20 @@ private:
     std::map<std::tuple<VkFormat, VkImageLayout, VkImageLayout>, VkRenderPass> renderPasses;
     std::map<VkRenderPass, VkPipeline> pipelines;
     std::vector<Slot> slots;
+    std::unique_ptr<OverlayShapeRenderer> shapeRenderer;
     OverlayStatistics statistics;
+    OverlayFrameHistory history;
     OverlayDetails details;
+    OverlayDriverFacts facts;
+    std::unique_ptr<OverlayHostSampler> hostSampler;
+    // Taken from the sampler at a present, so that the figures stand still between two.
+    std::shared_ptr<const OverlayHostReadings> host;
+    bool upscaled = false;
+    OverlayFrameSummary summary;
+    std::optional<OverlayStatistics::Clock::time_point> startedAt;
+    std::optional<OverlayStatistics::Clock::time_point> presentedAt;
+    std::uint64_t frames = 0;
+    double fpsLimit = 0;
     OverlayDetailSample detailSample;
     DetailState detail;
     std::optional<OverlayStatistics::Clock::time_point> sampledAt;

@@ -13,6 +13,32 @@ target_link_libraries(agc_performance_overlay_statistics_tests PRIVATE
 set_target_properties(agc_performance_overlay_statistics_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_performance_overlay_statistics_tests)
 
+add_test_executable(agc_overlay_canvas_tests EXCLUDE_FROM_ALL
+        tests/OverlayCanvas.cpp
+)
+target_include_directories(agc_overlay_canvas_tests PRIVATE
+        ${LIBS_INCLUDE_DIR}
+)
+target_link_libraries(agc_overlay_canvas_tests PRIVATE
+        libSceAgcDriver
+        libc
+)
+set_target_properties(agc_overlay_canvas_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_overlay_canvas_tests)
+
+add_test_executable(agc_overlay_readers_tests EXCLUDE_FROM_ALL
+        tests/OverlayReaders.cpp
+)
+target_include_directories(agc_overlay_readers_tests PRIVATE
+        ${LIBS_INCLUDE_DIR}
+)
+target_link_libraries(agc_overlay_readers_tests PRIVATE
+        libSceAgcDriver
+        libc
+)
+set_target_properties(agc_overlay_readers_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_overlay_readers_tests)
+
 add_test_executable(agc_keyboard_overlay_tests EXCLUDE_FROM_ALL
         tests/KeyboardOverlay.cpp
         ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceImeDialog/src/PadKeyboard.cpp
@@ -62,10 +88,12 @@ configure_windows_unwind(agc_performance_overlay_tests)
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/PerformanceOverlay.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
 
 if(BUILD_TESTING)
-    set_target_properties(agc_performance_overlay_statistics_tests agc_keyboard_overlay_tests agc_pad_status_overlay_tests agc_performance_overlay_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    set_target_properties(agc_performance_overlay_statistics_tests agc_keyboard_overlay_tests agc_pad_status_overlay_tests agc_performance_overlay_tests agc_overlay_canvas_tests agc_overlay_readers_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_performance_overlay_statistics COMMAND agc_performance_overlay_statistics_tests)
     add_test(NAME agc_performance_overlay_statistics_configured_trace_count COMMAND agc_performance_overlay_statistics_tests configured-trace-count)
     set_tests_properties(agc_performance_overlay_statistics_configured_trace_count PROPERTIES ENVIRONMENT "APS5_TRACE_SUMMARY_EVERY=3600" TIMEOUT 30)
+    add_test(NAME agc_overlay_canvas COMMAND agc_overlay_canvas_tests)
+    add_test(NAME agc_overlay_readers COMMAND agc_overlay_readers_tests)
     add_test(NAME agc_keyboard_overlay COMMAND agc_keyboard_overlay_tests)
     add_test(NAME agc_pad_status_overlay COMMAND agc_pad_status_overlay_tests)
     add_test(NAME agc_pad_status_overlay_shared COMMAND agc_pad_status_overlay_tests default)
@@ -94,7 +122,7 @@ if(BUILD_TESTING)
         set_tests_properties(agc_performance_overlay_cost PROPERTIES TIMEOUT 120)
     endif()
     if(WIN32)
-        set_tests_properties(agc_performance_overlay_statistics agc_performance_overlay_statistics_configured_trace_count agc_keyboard_overlay agc_pad_status_overlay agc_performance_overlay agc_performance_overlay_cost agc_performance_overlay_device_selection agc_performance_overlay_device_selection_cpu PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_overlay_readers agc_overlay_canvas agc_performance_overlay_statistics agc_performance_overlay_statistics_configured_trace_count agc_keyboard_overlay agc_pad_status_overlay agc_performance_overlay agc_performance_overlay_cost agc_performance_overlay_device_selection agc_performance_overlay_device_selection_cpu PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

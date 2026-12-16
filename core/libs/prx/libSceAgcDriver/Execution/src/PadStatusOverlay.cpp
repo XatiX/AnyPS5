@@ -95,9 +95,8 @@ OverlayCorner PadStatusCorner(OverlayCorner overlay) {
 OverlayContent ComposePadStatus(const std::vector<std::string>& lines) {
     Graphics::Require(!lines.empty(), "the pad status panel has nothing to show");
     OverlayContent content;
-    content.above = lines;
+    content.lines = lines;
     content.columns = PadStatusMetrics::Columns;
-    content.graph = false;
     return content;
 }
 

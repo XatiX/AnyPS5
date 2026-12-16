@@ -696,6 +696,7 @@ void VideoOutDriver::updateDisplayRefreshRate() {
     const auto kept = KeepHostDisplayMode(knownDisplayMode, measured, failure);
     knownDisplayMode = kept;
     displayRefreshRate.store(kept.refreshRate);
+    AgcDriverSetHostRefreshRate_nid_postfix(kept.refreshRate);
     displayResolution.store(kept.resolution);
 }
 

@@ -431,6 +431,19 @@ foreach(agcOverlayStage IN ITEMS Vert Frag)
             VERBATIM
     )
     list(APPEND agcPresentationShaderHeaders ${agcOverlayShaderHeader})
+    set(agcShapeShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/OverlayShapes.${agcOverlayExtension})
+    set(agcShapeShaderSpv ${agcTextureDetileGeneratedDir}/OverlayShapes${agcOverlayStage}.spv)
+    set(agcShapeShaderHeader ${agcTextureDetileGeneratedDir}/OverlayShapes${agcOverlayStage}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcShapeShaderHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcShapeShaderSpv}" "${agcShapeShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcShapeShaderSpv} -DOUTPUT=${agcShapeShaderHeader}
+            -DSYMBOL=OVERLAY_SHAPES_${agcOverlaySymbol}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcShapeShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcPresentationShaderHeaders ${agcShapeShaderHeader})
 endforeach()
 set(agcFsrIncludeDir ${CMAKE_SOURCE_DIR}/3rdparty/FidelityFX-FSR/ffx-fsr)
 foreach(agcFsrFilter IN ITEMS Easu Rcas)
@@ -543,6 +556,15 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationUpscaler.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayCanvas.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayCpu.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFiles.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameHistory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameStats.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayGpu.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayRam.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayShapeRenderer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlaySources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/KeyboardOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PadStatusOverlay.cpp
