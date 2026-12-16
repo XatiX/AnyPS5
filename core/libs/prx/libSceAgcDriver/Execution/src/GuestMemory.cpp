@@ -1110,6 +1110,24 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
             pages.record(cursor & ~mask, (next + mask) & ~mask, readable, writable, generation, access);
         };
+        auto limit = end;
+#ifdef __linux__
+        const auto arms = GuestArena::GuestArenaArmSerial_nid_no_patch();
+        const auto armedSince = [arms] { return GuestArena::GuestArenaArmSerial_nid_no_patch() != arms; };
+        std::uintptr_t armedEnd = 0;
+        bool armedReadable = false;
+        bool armedWritable = false;
+        if (GuestArena::GuestArenaArmedProtection_nid_no_patch(cursor, &armedEnd, &armedReadable, &armedWritable)) {
+            const auto next = std::min(end, armedEnd);
+            recordRun(next, armedReadable, armedReadable && armedWritable);
+            if (!emit(PageRun{cursor, next, armedReadable, armedReadable && armedWritable})) return true;
+            cursor = next;
+            continue;
+        }
+        limit = std::min(end, armedEnd);
+#else
+        const auto armedSince = [] { return false; };
+#endif
         if (const int fd = HostMapping::QueryFd(); fd >= 0) {
             procmap_query query{};
             query.size = sizeof(query);
@@ -1126,7 +1144,8 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
-                auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                auto next = std::min<std::uintptr_t>(limit, query.vma_end);
+                if (armedSince()) continue;
 #if defined(__linux__)
                 if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
 #else
@@ -1191,7 +1210,8 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             cursor = gapEnd;
             continue;
         }
-        auto next = std::min(end, run.last);
+        auto next = std::min(limit, run.last);
+        if (armedSince()) continue;
 #if defined(__linux__)
         if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
 #else

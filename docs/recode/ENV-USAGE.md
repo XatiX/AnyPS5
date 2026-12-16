@@ -38,8 +38,6 @@ export APS5_RECODE_EXISTING_PATH=drop
 export APS5_RECODE_MIRROR_WINDOW_GIB=512
 ```
 
-*(Note: on Linux today, `APS5_RECODE_FAST_HOST_WRITES` falls back to `prepareGuestHostWrite` until the `GuestArenaSetGpuHostWriteFastHook_nid_no_patch` / `WindowsMappings` equivalent is ported.)*
-
 ---
 
 ## 2. Core Route Variables
@@ -67,7 +65,7 @@ All of these are **enabled by default** on `recode/main`. Set any of them to `0`
 |---|---|---|---|
 | `APS5_RECODE_STREAM_MEMORY` | `on` | `0` (`census` counts only) | Promotes hot CPU-written streaming buffers to direct host-visible/streaming copies instead of write-faulting every lap. |
 | `APS5_RECODE_RECORD_REPLAY` | `on` | `0` | Enables lane structural-key replay and record-tape replay/emit (`RecordPlans`), skipping full resolve/record on repeated draws and dispatches. |
-| `APS5_RECODE_FAST_HOST_WRITES` | `on` | `0` | Uses lock-free/fast host-write preparation (`tryPrepareGuestHostWrite`, Windows-only today) before HLE guest memory writes. |
+| `APS5_RECODE_FAST_HOST_WRITES` | `on` | `0` | Uses lock-free/fast host-write preparation (`tryPrepareGuestHostWrite`) before HLE guest memory writes. |
 | `APS5_RECODE_VECTOR_LOADS` | `on` | `0` | Enables vectorized/batched guest buffer and descriptor loading. |
 | `APS5_RECODE_BLOCKING_WAITS` | `on` | `0` | Uses blocking condition waits on worker queues (`Waits.cpp`) instead of spinning. |
 | `APS5_RECODE_GPU_IMAGE_TABLE` | `on` | `0` | Enables the GPU-resident image descriptor table (`DeviceTable`/`Directory`) so image descriptors resolve on the GPU instead of rebinding on the CPU. |

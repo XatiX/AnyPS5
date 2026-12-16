@@ -122,6 +122,16 @@ bool GuestArenaSharedBackingHostFallback_nid_no_patch(std::uintptr_t address, st
 bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaSetGpuFaultHandler_nid_no_patch(bool (*handler)(std::uintptr_t address, bool write));
+#ifdef __linux__
+int GuestArenaRemapDirect_nid_no_patch(std::uintptr_t address, std::size_t bytes, int protection, int file, std::uint64_t offset);
+void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestArenaTrackProtect_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);
+std::uint64_t GuestArenaArmSerial_nid_no_patch();
+bool GuestArenaArmedProtection_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, bool* readable, bool* writable);
+void GuestArenaNoteStack_nid_postfix(const void* stack, std::size_t bytes);
+void GuestArenaForgetStack_nid_postfix(const void* stack, std::size_t bytes);
+bool GuestArenaStackIn_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* begin, std::uintptr_t* end);
+#endif
 #endif
 void GuestArenaSetViewResolver_nid_no_patch(std::uint8_t* (*resolver)(std::uintptr_t address, std::size_t bytes));
 std::uint8_t* GuestArenaViewAddress_nid_no_patch(std::uintptr_t address, std::size_t bytes);

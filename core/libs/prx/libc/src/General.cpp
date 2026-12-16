@@ -1051,8 +1051,22 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
         address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
 #elif defined(__linux__)
         const auto mapping = HostMapping::Find(address, "GuestReadable");
-        if (!mapping || !mapping->readable) return false;
-        address = mapping->end;
+        if (!mapping) return false;
+        std::uintptr_t next = mapping->end;
+        if (!mapping->readable) {
+            std::uintptr_t armedEnd = 0;
+            bool armedReadable = false;
+            bool armedWritable = false;
+            if (GuestArena::GuestArenaArmedProtection_nid_no_patch(address, &armedEnd, &armedReadable, &armedWritable)) {
+                if (!armedReadable) return false;
+                next = std::min(next, armedEnd);
+            } else {
+                const auto again = HostMapping::Find(address, "GuestReadable");
+                if (!again || !again->readable) return false;
+                next = std::min<std::uintptr_t>(again->end, armedEnd);
+            }
+        }
+        address = next;
 #elif defined(__APPLE__)
         mach_vm_address_t region = address;
         mach_vm_size_t size = 0;
@@ -1082,6 +1096,14 @@ static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
     if (GuestArena::GuestArenaProtection_nid_postfix(address, &protection)) {
         *end = std::min(*end, (address & ~(page - 1)) + page);
         return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+#elif defined(__linux__)
+    std::uintptr_t armedEnd = 0;
+    bool armedReadable = false;
+    bool armedWritable = false;
+    if (GuestArena::GuestArenaArmedProtection_nid_no_patch(address, &armedEnd, &armedReadable, &armedWritable)) {
+        *end = std::min(*end, armedEnd);
+        return armedWritable;
     }
 #endif
     std::uintptr_t trapped = 0;

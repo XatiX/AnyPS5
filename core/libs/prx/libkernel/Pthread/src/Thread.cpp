@@ -196,6 +196,9 @@ static bool DiscardFinishedStackPages(const FinishedStack& stack) {
 
 static void CollectFinishedStack(void* address, std::size_t bytes) {
     UnregisterGuestStackMapping(address);
+#ifdef __linux__
+    GuestArena::GuestArenaForgetStack_nid_postfix(address, bytes);
+#endif
     const FinishedStack finished{address, bytes};
     if (!DiscardFinishedStackPages(finished)) {
         ReleaseFinishedStack(finished);
@@ -287,6 +290,9 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
     if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) + bytes != top)
         throw std::runtime_error("EnterGuestMainStack: cannot map the guest main stack");
     if (DoMprotect(mapping, GUEST_STACK_GUARD, 0) != 0) throw std::runtime_error("EnterGuestMainStack: cannot protect the guest main stack guard");
+#ifdef __linux__
+    GuestArena::GuestArenaNoteStack_nid_postfix(mapping, bytes);
+#endif
     guestMainStackHigh.store(top, std::memory_order_release);
     guestMainStackLow.store(reinterpret_cast<std::uintptr_t>(mapping) + GUEST_STACK_GUARD, std::memory_order_release);
     if (auto* self = CurrentGuestState().current) {
@@ -303,6 +309,7 @@ static void AllocateGuestStack(PthreadPrivate* thread, std::size_t usableBytes) 
     FinishedStack spare{};
     if (TakeSpareStack(bytes, &spare)) {
         if (DoMprotect(spare.address, spare.bytes, 3) == 0 && DoMprotect(spare.address, GUEST_STACK_GUARD, 0) == 0) {
+            GuestArena::GuestArenaNoteStack_nid_postfix(spare.address, spare.bytes);
             thread->guestStack = spare.address;
             thread->guestStackBytes = spare.bytes;
             return;
@@ -320,6 +327,7 @@ static void AllocateGuestStack(PthreadPrivate* thread, std::size_t usableBytes) 
         DoMunmap(stack, bytes);
         throw std::runtime_error("scePthreadCreate: cannot protect the guest thread stack guard");
     }
+    GuestArena::GuestArenaNoteStack_nid_postfix(stack, bytes);
     thread->guestStack = stack;
     thread->guestStackBytes = bytes;
 }

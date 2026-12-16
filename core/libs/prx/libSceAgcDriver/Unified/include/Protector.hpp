@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -28,6 +29,8 @@ public:
     using Tracker = bool (*)(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held);
 
     void Track(Tracker tracker);
+    using StackQuery = bool (*)(std::uintptr_t address, std::size_t bytes, std::uintptr_t* begin, std::uintptr_t* end);
+    void KeepStacksDirty(PageTable& pages, StackQuery query, std::function<void()> reopened);
     void NeverArm(std::uint64_t address, std::uint64_t size);
     void AllowArm(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool NeverArmed(std::uint64_t address) const;
@@ -46,12 +49,16 @@ public:
 private:
     std::size_t applyLocked(std::span<const ProtectionChange> changes, bool* held = nullptr);
     bool protect(std::uint64_t address, std::uint64_t size, Protection protection, bool* held);
+    void reopenStacks(const ProtectionChange& change);
 
     mutable std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> excluded;
     std::vector<ProtectionChange> pending;
     ProtectorCounts counts;
     std::atomic<Tracker> tracker{nullptr};
+    PageTable* stackPages = nullptr;
+    StackQuery stackQuery = nullptr;
+    std::function<void()> stackReopened;
     std::atomic<std::uint64_t> openCalls{0};
     std::atomic<std::uint64_t> openBytes{0};
     std::atomic<std::uint64_t> openFailures{0};

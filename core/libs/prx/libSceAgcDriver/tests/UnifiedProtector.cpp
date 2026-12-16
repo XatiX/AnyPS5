@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <latch>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -17,6 +18,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #else
 #include <sys/mman.h>
+#include "prx/libc/include/GuestArena.hpp"
 #endif
 
 using namespace AgcDriver::Unified;
@@ -59,6 +61,55 @@ void testTrackerTakesEveryChange() {
     protector.Track(nullptr);
     trackedCalls.clear();
 }
+
+bool stackRefusingTracker(std::uintptr_t address, std::size_t bytes, std::uint32_t protection, bool* held) {
+    *held = protection != static_cast<std::uint32_t>(Protection::ReadWrite) && address < 0x42000 && address + bytes > 0x41000;
+    return true;
+}
+
+bool fakeStackQuery(std::uintptr_t address, std::size_t bytes, std::uintptr_t* begin, std::uintptr_t* end) {
+    if (address >= 0x42000 || address + bytes <= 0x41000) return false;
+    *begin = 0x41000;
+    *end = 0x42000;
+    return true;
+}
+
+void testRefusedArmKeepsStackPagesDirty() {
+    PageTable pages;
+    Protector protector;
+    int reopened = 0;
+    protector.Track(stackRefusingTracker);
+    protector.KeepStacksDirty(pages, fakeStackQuery, [&] { ++reopened; });
+    bool held = false;
+    protector.Apply(pages.Register(0x40000, 3 * PageBytes), &held);
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(pages.ConsumeDirty(changes));
+    protector.Apply(changes, &held);
+    Expect(held && reopened != 0, "a refused arm is reported and reopens the stack page");
+    Expect(pages.StateOf(0x41000) == PageState::CpuDirty && pages.StateOf(0x40000) == PageState::CpuClean, "only the stack page stays dirty");
+    changes.clear();
+    const auto ranges = pages.ConsumeDirty(changes);
+    Expect(ranges.size() == 1 && ranges[0].address == 0x41000 && ranges[0].size == PageBytes, "a write to a stack page after a refused arm is seen");
+}
+
+#ifdef __linux__
+std::vector<std::pair<std::uintptr_t, std::size_t>> hostWrites;
+
+void testNoteStackReportsLiftedPagesAsWritten() {
+    void* const mapped = ::mmap(nullptr, 3 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Expect(mapped != MAP_FAILED, "stack pages reserved");
+    if (mapped == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(mapped);
+    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) { hostWrites.emplace_back(address, bytes); });
+    bool held = false;
+    Expect(GuestArena::GuestArenaTrackProtect_nid_no_patch(base + PageBytes, PageBytes, 1, &held) && !held, "the page is armed");
+    GuestArena::GuestArenaNoteStack_nid_postfix(mapped, 3 * PageBytes);
+    Expect(hostWrites.size() == 1 && hostWrites[0].first == base + PageBytes && hostWrites[0].second == PageBytes, "lifting an arm under a new stack reports the page written");
+    GuestArena::GuestArenaForgetStack_nid_postfix(mapped, 3 * PageBytes);
+    GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(nullptr);
+    ::munmap(mapped, 3 * PageBytes);
+}
+#endif
 
 void testReadableRangesSkipsNoAccessPages() {
 #ifdef _WIN32
@@ -618,47 +669,56 @@ void testPageTableFastScansAndConsumeCallbacks() {
     static_cast<void>(table.ConsumeDirty(changes));
 
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> fullSpan{{{base, bytes}}};
-    std::atomic<bool> probeActive{false};
+    std::atomic<std::uint64_t> window{0};
     std::atomic<bool> stopReader{false};
-    std::atomic<std::uint64_t> badClean{0};
+    std::latch firstSweep{1};
+    std::array<unsigned, 4> samples{};
+    std::array<unsigned, 4> badClean{};
     std::thread reader([&] {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+        bool started = false;
         while (!stopReader.load(std::memory_order_acquire)) {
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            if (table.NoDirtyIn(fullSpan, 262144u) && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            if (table.NoFreshDirtyIn(base, bytes, 262144u, true) && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            if (table.NoFaultsIn(base, bytes, 262144u) && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            std::uint64_t q = 0;
-            std::uint64_t l = 0;
-            table.DirtyRangesIn(fullSpan, true, out, q, l);
-            if (q != 0u && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
+            const auto probe = [&](std::size_t index, auto&& looksClean) {
+                const auto before = window.load(std::memory_order_acquire);
+                if ((before & 1u) == 0u) return;
+                const bool clean = looksClean();
+                if (window.load(std::memory_order_acquire) != before) return;
+                ++samples[index];
+                if (clean) ++badClean[index];
+            };
+            probe(0, [&] { return table.NoDirtyIn(fullSpan, 262144u); });
+            probe(1, [&] { return table.NoFreshDirtyIn(base, bytes, 262144u, true); });
+            probe(2, [&] { return table.NoFaultsIn(base, bytes, 262144u); });
+            probe(3, [&] {
+                std::uint64_t q = 0;
+                std::uint64_t l = 0;
+                table.DirtyRangesIn(fullSpan, true, out, q, l);
+                return q != 0u;
+            });
+            if (!started && samples[0] != 0u) {
+                started = true;
+                firstSweep.count_down();
             }
         }
     });
 
-    for (int iter = 0; iter < 500; ++iter) {
+    for (int iter = 0; iter < 20000; ++iter) {
         Expect(table.BeginWriteFault(target), "DAG stress BeginWriteFault succeeds");
-        probeActive.store(true, std::memory_order_release);
+        window.fetch_add(1u, std::memory_order_release);
+        if (iter == 0) firstSweep.wait();
         table.EndWriteFault(target);
         table.MarkWatched(target, PageBytes, 1u);
-        probeActive.store(false, std::memory_order_release);
+        window.fetch_add(1u, std::memory_order_release);
         table.ClearWatched(target, PageBytes);
         changes.clear();
         static_cast<void>(table.ConsumeDirty(changes));
     }
     stopReader.store(true, std::memory_order_release);
     reader.join();
-    Expect(badClean.load(std::memory_order_acquire) == 0u, "zero false-clean results across concurrent DAG transitions");
+    std::printf("dirty scans samples=%u,%u,%u,%u false_clean=%u,%u,%u,%u\n",
+                samples[0], samples[1], samples[2], samples[3], badClean[0], badClean[1], badClean[2], badClean[3]);
+    for (auto count : samples) Expect(count != 0u, "each concurrent dirty query must be sampled");
+    Expect(badClean == std::array<unsigned, 4>{}, "zero false-clean results across concurrent DAG transitions");
 
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> targetSpan{{{target, PageBytes}}};
     table.AdvanceFrame();
@@ -740,8 +800,63 @@ void testRegionFaultIsolationAndDirtyRangesNarrowing() {
 
 }
 
+namespace AgcDriver::Unified {
+
+struct PageTableScanTest {
+    static void run() {
+        PageTable table;
+        constexpr std::uint64_t base = 0x270000000ull;
+        constexpr std::size_t slot = 300u;
+        constexpr auto target = base + slot * PageBytes;
+        table.Reserve(base, RegionBytes);
+        static_cast<void>(table.MakeResident(base, RegionBytes));
+        std::vector<ProtectionChange> changes;
+        static_cast<void>(table.ConsumeDirty(changes));
+        const auto* region = table.tracked(target / PageBytes);
+        Expect(region != nullptr, "scan transition has a resident region");
+        if (region == nullptr) return;
+
+        using Scan = PageTable::DirtyScan;
+        const auto detected = [](const Scan& scan) {
+            return scan.any(0, RegionPages) && scan.any(slot, slot + 1u);
+        };
+        Expect(table.BeginWriteFault(target), "start opening to watched transition");
+        const Scan all(*region, Scan::Mode::All);
+        Expect(all.opening && detected(all), "opening visible before transition");
+        table.EndWriteFault(target);
+        const Scan faults(*region, Scan::Mode::Faults);
+        Expect(!faults.opening && faults.faulted && detected(faults), "fault visible before transition");
+        table.MarkWatched(target, PageBytes, 1u);
+        const bool fromOpening = detected(all);
+        const bool fromFault = detected(faults);
+        Expect(!table.HasPendingFaults() && !table.NoFaultsIn(target, PageBytes, 1u), "watched replaces the fault");
+        Expect(!all.any(0, slot) && !all.any(slot + 1u, RegionPages), "scan excludes both adjacent ranges");
+
+        table.ClearWatched(target, PageBytes);
+        Expect(table.BeginWriteFault(target), "start listed to watched transition");
+        table.EndWriteFault(target);
+        static_cast<void>(table.Counts());
+        const Scan fresh(*region, Scan::Mode::Fresh);
+        const Scan ignoreWatched(*region, Scan::Mode::Fresh, false);
+        Expect(!fresh.faulted && fresh.listed && detected(fresh) && detected(ignoreWatched), "listed before transition");
+        table.MarkWatched(target, PageBytes, 2u);
+        const bool fromListed = detected(fresh);
+        Expect(!ignoreWatched.any(0, RegionPages), "explicit watched exclusion survives transition");
+        std::printf("watched transitions opening=%d fault=%d listed=%d\n", fromOpening, fromFault, fromListed);
+        Expect(fromOpening, "opening scan must follow a move to watched");
+        Expect(fromFault, "fault scan must follow a move to watched");
+        Expect(fromListed, "listed scan must follow a move to watched");
+    }
+};
+
+}
+
 int main() {
     testTrackerTakesEveryChange();
+    testRefusedArmKeepsStackPagesDirty();
+#ifdef __linux__
+    testNoteStackReportsLiftedPagesAsWritten();
+#endif
     testReadableRangesSkipsNoAccessPages();
     testQueryReadableBatchAcrossLargeUnfaultedSpans();
     testCpuDirtyTrackedIn();
@@ -749,6 +864,7 @@ int main() {
     testNoFreshDirtyInAndFaultDrainToListed();
     testConsumeDirtyInOverlappingUnsortedSpans();
     testAnyBitSetAndNot64();
+    PageTableScanTest::run();
     testPageTableFastScansAndConsumeCallbacks();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef _WIN32

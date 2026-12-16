@@ -15,6 +15,13 @@
 #endif
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
+#elif defined(__linux__)
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#include <span>
+#include <stdexcept>
+#include <sys/mman.h>
 #endif
 
 using namespace AgcDriver::Unified;
@@ -29,7 +36,97 @@ void Expect(bool condition, const char* what) {
     ++failures;
 }
 
-#ifdef _WIN32
+#ifdef __linux__
+void testReadOnlyRetry(bool mixed) {
+    auto& core = MemoryCore::Get();
+    auto* memory = static_cast<std::byte*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(memory != MAP_FAILED, "map tracked permissions");
+    if (memory == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    auto* second = memory + PageBytes;
+    Expect(::mprotect(second, PageBytes, PROT_READ) == 0, "make second guest page read-only");
+    core.Register(base, 2 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto before = core.Counts().hostWritesOpened;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        GuestArena::HostWrite write(mixed ? second - 4 : second + 8, 8);
+        Expect(!write.Open(), mixed ? "mixed tracked range must reject both attempts" : "tracked read-only page must reject both attempts");
+    }
+    const auto firstAccess = HostMapping::FindProtection(base, "first tracked page");
+    const auto secondAccess = HostMapping::FindProtection(base + PageBytes, "second tracked page");
+    const auto dirty = core.ConsumeDirty();
+    Expect(firstAccess && !firstAccess->writable && secondAccess && !secondAccess->writable &&
+           core.Counts().hostWritesOpened == before && dirty.empty(),
+           "reject the whole range before opening any page");
+    core.Unregister(base, 2 * PageBytes);
+    ::munmap(memory, 2 * PageBytes);
+}
+
+void testTrackedLabelWrite() {
+    auto& core = MemoryCore::Get();
+    auto* memory = static_cast<std::byte*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(memory != MAP_FAILED, "map label pages");
+    if (memory == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const std::uint64_t label = 0x123456789abcdef0ull;
+    const auto bytes = std::as_bytes(std::span(&label, 1));
+    Expect(::mprotect(memory + PageBytes, PageBytes, PROT_READ) == 0, "set guest read-only permission");
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto mapping = HostMapping::Find(base, "tracked label");
+    Expect(mapping && mapping->readable && !mapping->writable, "label page must start read-only on the host");
+    Expect(!AgcDriver::GuestMemory::Accessible(memory + PageBytes, bytes.size(), true), "guest read-only page must reject writes");
+    try {
+        AgcDriver::GuestMemory::Write(base + 32, bytes, 1);
+        Expect(std::memcmp(memory + 32, bytes.data(), bytes.size()) == 0, "tracked label value must land");
+        Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{base, PageBytes}}, "only the label page becomes dirty");
+        const auto armed = HostMapping::Find(base, "written label");
+        Expect(armed && armed->readable && !armed->writable, "consume must rearm the label page");
+        std::puts("tracked guest label written and consumed");
+    } catch (const std::runtime_error& error) {
+        std::fprintf(stderr, "FAIL: tracked guest label: %s\n", error.what());
+        ++failures;
+    }
+    core.Unregister(base, PageBytes);
+    ::munmap(memory, 2 * PageBytes);
+}
+
+void testPinnedWriteSurvivesConsume() {
+    auto& core = MemoryCore::Get();
+    auto* memory = static_cast<std::uint8_t*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(memory != MAP_FAILED, "host write pages mapped");
+    if (memory == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const auto writable = [](std::uintptr_t page) {
+        const auto mapping = HostMapping::Find(page, "host write test");
+        Expect(mapping && mapping->readable, "host write page remains readable");
+        return mapping && mapping->writable;
+    };
+    const auto opened = [&] { return core.FastHostWriteCounts()[static_cast<std::size_t>(MemoryCore::FastHostWrite::Opened)]; };
+    core.Register(base, 2 * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    Expect(!writable(base) && !writable(base + PageBytes), "initial consume armed both pages");
+    const auto before = opened();
+    const bool fast = GuestArena::GuestArenaFastHostWrites_nid_no_patch();
+    {
+        GuestArena::HostWrite pin(memory + 16, 1);
+        Expect(pin.Open() && writable(base), "host write opened its page");
+        const auto first = core.ConsumeDirty();
+        Expect(first == std::vector<DirtyRange>{{base, PageBytes}}, "first consume saw only the opened page");
+        const bool held = writable(base);
+        Expect(held && !writable(base + PageBytes), "consume must leave only the pinned page writable");
+        if (held) memory[16] = 0x5a;
+    }
+    const auto next = core.ConsumeDirty();
+    Expect(next == std::vector<DirtyRange>{{base, PageBytes}}, "the consume after unpin must see the later write");
+    Expect(memory[16] == 0x5a, "the pinned byte survived");
+    Expect(opened() - before == (fast ? 1u : 0u), "host write used the requested preparation path");
+    std::printf("linux host write fast=%u opened=%llu byte=%u after_unpin=%zu\n", static_cast<unsigned>(fast),
+                static_cast<unsigned long long>(opened() - before), static_cast<unsigned>(memory[16]), next.size());
+    core.Unregister(base, 2 * PageBytes);
+    ::munmap(memory, 2 * PageBytes);
+}
+#elif defined(_WIN32)
 constexpr std::uint64_t Pages = 64;
 
 std::uint64_t reserve(std::uint64_t pages = Pages) {
@@ -318,6 +415,17 @@ int main() {
     testBusyPageRearmSeesWritesOfItsHashEpoch();
     testDeviceWritesKeepOtherCpuBytes();
     benchmarkHostWrites();
+    core.Uninstall();
+#elif defined(__linux__)
+    auto& core = MemoryCore::Get();
+    if (!core.Install()) {
+        std::fprintf(stderr, "memory core installation failed\n");
+        return 1;
+    }
+    testTrackedLabelWrite();
+    testPinnedWriteSurvivesConsume();
+    testReadOnlyRetry(false);
+    testReadOnlyRetry(true);
     core.Uninstall();
 #endif
     if (failures != 0) {

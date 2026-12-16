@@ -35,6 +35,9 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include "prx/libc/include/GuestArena.hpp"
+#endif
 #ifdef APS5_ASAN
 #include <pthread.h>
 #endif
@@ -333,6 +336,14 @@ static void PinStack(const void* context, std::uint64_t bytes) {
 
 static void UnpinStack(const void* context, std::uint64_t bytes) {
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(context, static_cast<std::size_t>(bytes));
+}
+#elif defined(__linux__)
+static void PinStack(const void* context, std::uint64_t bytes) {
+    GuestArena::GuestArenaNoteStack_nid_postfix(context, static_cast<std::size_t>(bytes));
+}
+
+static void UnpinStack(const void* context, std::uint64_t bytes) {
+    GuestArena::GuestArenaForgetStack_nid_postfix(context, static_cast<std::size_t>(bytes));
 }
 #else
 static void PinStack(const void*, std::uint64_t) {}
