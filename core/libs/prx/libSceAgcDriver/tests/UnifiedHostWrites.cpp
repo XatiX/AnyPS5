@@ -16,8 +16,11 @@
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
 #elif defined(__linux__)
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#include <span>
+#include <stdexcept>
 #include <sys/mman.h>
 #endif
 
@@ -34,6 +37,35 @@ void Expect(bool condition, const char* what) {
 }
 
 #ifdef __linux__
+void testTrackedLabelWrite() {
+    auto& core = MemoryCore::Get();
+    auto* memory = static_cast<std::byte*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(memory != MAP_FAILED, "map label pages");
+    if (memory == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const std::uint64_t label = 0x123456789abcdef0ull;
+    const auto bytes = std::as_bytes(std::span(&label, 1));
+    Expect(::mprotect(memory + PageBytes, PageBytes, PROT_READ) == 0, "set guest read-only permission");
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const auto mapping = HostMapping::Find(base, "tracked label");
+    Expect(mapping && mapping->readable && !mapping->writable, "label page must start read-only on the host");
+    Expect(!AgcDriver::GuestMemory::Accessible(memory + PageBytes, bytes.size(), true), "guest read-only page must reject writes");
+    try {
+        AgcDriver::GuestMemory::Write(base + 32, bytes, 1);
+        Expect(std::memcmp(memory + 32, bytes.data(), bytes.size()) == 0, "tracked label value must land");
+        Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{base, PageBytes}}, "only the label page becomes dirty");
+        const auto armed = HostMapping::Find(base, "written label");
+        Expect(armed && armed->readable && !armed->writable, "consume must rearm the label page");
+        std::puts("tracked guest label written and consumed");
+    } catch (const std::runtime_error& error) {
+        std::fprintf(stderr, "FAIL: tracked guest label: %s\n", error.what());
+        ++failures;
+    }
+    core.Unregister(base, PageBytes);
+    ::munmap(memory, 2 * PageBytes);
+}
+
 void testPinnedWriteSurvivesConsume() {
     auto& core = MemoryCore::Get();
     auto* memory = static_cast<std::uint8_t*>(::mmap(nullptr, 2 * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -365,6 +397,7 @@ int main() {
         std::fprintf(stderr, "memory core installation failed\n");
         return 1;
     }
+    testTrackedLabelWrite();
     testPinnedWriteSurvivesConsume();
     core.Uninstall();
 #endif

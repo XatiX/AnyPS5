@@ -61,11 +61,42 @@ void interruptedWrites(MemoryCore& core) {
     core.Protection().Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
     const bool opening = core.Pages().HasOpeningFaults();
     Expect(!opening, "failed tracker open must finish its write fault");
-    // An unmatched opening would block settle. Only the failed control needs cleanup.
     if (opening) core.Pages().EndWriteFault(second);
     const auto dirty = core.ConsumeDirty();
     Expect(!core.Pages().HasPendingFaults(), "consume must drain the interrupted write");
     Expect(dirty == std::vector<DirtyRange>{{second, PageBytes}} && tracked(second), "interrupted write must be consumed and rearmed");
+    GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        return MemoryCore::Get().TryPrepareHostWrite(address, bytes);
+    });
+    core.Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool*) { return false; });
+    const auto opened = core.Counts().hostWritesOpened;
+    const auto quick = core.FastHostWriteCounts()[static_cast<std::size_t>(MemoryCore::FastHostWrite::Opened)];
+    {
+        GuestArena::HostWrite write(reinterpret_cast<void*>(second), 1);
+        Expect(!write.Open(), "a refused tracker open must reject the host write");
+    }
+    Expect(core.Counts().hostWritesOpened == opened &&
+           core.FastHostWriteCounts()[static_cast<std::size_t>(MemoryCore::FastHostWrite::Opened)] == quick,
+           "a refused tracker open must not count as opened");
+    core.Protection().Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
+    const bool stillOpening = core.Pages().HasOpeningFaults();
+    Expect(!stillOpening, "a refused tracker open must finish its write fault");
+    if (stillOpening) core.Pages().EndWriteFault(second);
+    {
+        GuestArena::HostWrite retry(reinterpret_cast<void*>(second), 1);
+        const auto mapping = HostMapping::Find(second, "retry before consume");
+        Expect(!retry.Open() || (mapping && mapping->writable), "a retry must not report a protected page as writable");
+    }
+    Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{second, PageBytes}} && tracked(second), "refused write must rearm without a leaked pin");
+    {
+        GuestArena::HostWrite retry(reinterpret_cast<void*>(second), 1);
+        const auto mapping = HostMapping::Find(second, "retry after consume");
+        const bool ready = retry.Open() && mapping && mapping->writable;
+        Expect(ready, "write after a refused open must recover");
+        if (ready) *reinterpret_cast<volatile std::uint8_t*>(second) = 0x5a;
+    }
+    Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{second, PageBytes}} && tracked(second) &&
+           *reinterpret_cast<volatile std::uint8_t*>(second) == 0x5a, "recovered write must survive consumption");
     core.Unregister(first, 2 * PageBytes);
     ::munmap(memory, 2 * PageBytes);
 }
