@@ -1792,7 +1792,8 @@ void GuestArenaForgetProtection_nid_no_patch(std::uintptr_t address, std::size_t
 }
 
 void GuestArenaNoteStack_nid_postfix(const void* stack, std::size_t bytes) {
-    const auto lifted = protectionOwner().NoteStack(reinterpret_cast<std::uintptr_t>(stack), bytes);
+    const auto gate = gpuHostWriteGate.load(std::memory_order_acquire);
+    const auto lifted = protectionOwner().NoteStack(reinterpret_cast<std::uintptr_t>(stack), bytes, gate);
     const auto hook = gpuHostWriteHook.load(std::memory_order_acquire);
     if (hook == nullptr) return;
     for (const auto& [begin, end] : lifted) hook(begin, end - begin);

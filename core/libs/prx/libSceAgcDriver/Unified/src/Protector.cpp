@@ -608,7 +608,9 @@ bool Protector::ArmPlanes(std::span<const ProtectionChange> prior) {
 #endif
     }
 #if defined(__linux__)
-    if (tracker.load(std::memory_order_acquire) == GuestArena::GuestArenaTrackProtect_nid_no_patch) {
+    const auto track = tracker.load(std::memory_order_acquire);
+    if (track == nullptr) return false;
+    if (track == GuestArena::GuestArenaTrackProtect_nid_no_patch) {
         try {
             std::vector<GuestArena::PlaneSpan> planes;
             planes.reserve(prior.size());
