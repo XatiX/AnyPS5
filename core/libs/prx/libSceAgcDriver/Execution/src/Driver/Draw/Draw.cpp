@@ -948,12 +948,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.submissionQueue = submission.queue;
     tail.packetOpcode = (packet[0] >> 8u) & 0xffu;
     tail.reg207 = readRegister(queue.context, 0x207);
-    if (graphics.rectList) {
-        const auto nanInfControl = queue.context.find(0x208);
-        constexpr std::uint32_t vteNanControls = 0xf8u;
-        constexpr std::uint32_t vsNanToInf = (1u << 8u) | (1u << 10u) | (1u << 12u);
-        tail.cullRectListNan = nanInfControl == queue.context.end() || (nanInfControl->second & (vteNanControls | vsNanToInf)) == 0u;
-    }
+    if (graphics.rectList) tail.cullRectListNan = Graphics::CullRectListNan(queue);
     tail.dumpTarget = dumpTarget;
     tail.dumpSlot1 = dumpSlot1;
     tail.packetOffset = packetOffset;

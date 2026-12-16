@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordPlans.hpp"
@@ -1113,6 +1114,7 @@ public:
         mirror.reset();
         fastTables.fill({});
         fastLayouts.fill({});
+        rectangles.Clear();
         fastStages.fill({});
         heap.reset();
         GpuImages::Install(nullptr);
@@ -1623,7 +1625,7 @@ private:
             if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
         }
         const auto beforeTargets = dispatch.uses.size();
-        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.programs, beforeTargets, slotsStarted, learned);
+        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), job.programs, job.queueState, beforeTargets, slotsStarted, learned);
         if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
             resolved->readHashes.clear();
             for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
@@ -1679,7 +1681,7 @@ private:
         draw.targetBegin = beforeTargets;
         draw.targetEnd = draw.uses.size();
         draw.state = std::make_shared<const Graphics::State>(job.programs.decode.state);
-        return resolveStages(totals, std::move(draw), job.programs, beforeTargets, slotsStarted, learned);
+        return resolveStages(totals, std::move(draw), job.programs, job.queueState, beforeTargets, slotsStarted, learned);
     }
 
     struct PlanAttempt {
@@ -2271,7 +2273,7 @@ private:
         draw.targetBegin = beforeTargets;
         draw.targetEnd = draw.uses.size();
         draw.state = std::make_shared<const Graphics::State>(programs.decode.state);
-        return resolveStages(totals, std::move(draw), programs, beforeTargets, slotsStarted);
+        return resolveStages(totals, std::move(draw), programs, inputs.queue, beforeTargets, slotsStarted);
     }
 
     std::shared_ptr<const ResolvedDraw> resolveDispatch(const Operation& operation, const ResolveInput& state) {
@@ -2308,7 +2310,7 @@ private:
             if (address != 0u && size != 0u) dispatch.uses.push_back({address, size, false});
         }
         const auto beforeTargets = dispatch.uses.size();
-        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), programs, beforeTargets, slotsStarted);
+        auto resolved = resolveStages(dispatchTotals, std::move(dispatch), programs, inputs.queue, beforeTargets, slotsStarted);
         if (resolved != nullptr && !resolved->stages.empty() && ChecksReads(resolved->stages.front().program.codeAddress)) {
             resolved->readHashes.clear();
             for (std::size_t index = 0; index < resolved->uses.size(); ++index) {
@@ -2319,7 +2321,7 @@ private:
         return resolved;
     }
 
-    std::shared_ptr<const ResolvedDraw> resolveStages(Totals& counts, ResolvedDraw draw, ProgramSet& programs, std::size_t beforeTargets, std::chrono::steady_clock::time_point slotsStarted, std::vector<Plans::StageLearn>* learned = nullptr) {
+    std::shared_ptr<const ResolvedDraw> resolveStages(Totals& counts, ResolvedDraw draw, ProgramSet& programs, const QueueState& queue, std::size_t beforeTargets, std::chrono::steady_clock::time_point slotsStarted, std::vector<Plans::StageLearn>* learned = nullptr) {
         if (learned != nullptr) learned->clear();
         std::string reason;
         const auto beforeBuffers = draw.uses.size();
@@ -2675,6 +2677,15 @@ private:
             }
         }
         counts.tablePlaceholders += tablePlaceholdersHere;
+        if (draw.state != nullptr && draw.state->rectList) {
+            try {
+                rectangles.Expand(draw, queue, target);
+            } catch (const std::exception& error) {
+                refuse(counts, error.what());
+                noteSlots(counts, slotsStarted);
+                return nullptr;
+            }
+        }
         if (draw.stages.size() <= 4u) {
             std::size_t layoutHash = draw.stages.size();
             for (const auto& stage : draw.stages) {
@@ -3178,6 +3189,7 @@ private:
         std::array<std::weak_ptr<const ShaderRecompiler::RecompileResult>, 4> owners{};
         Bindings::Layout layout;
     };
+    Rectangles rectangles;
     std::array<FastLayoutEntry, 256> fastLayouts{};
     struct FastStageEntry {
         std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;

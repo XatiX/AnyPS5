@@ -160,6 +160,13 @@ struct DepthTarget {
 
 enum class RasterDepthClamp : std::uint8_t { Disabled = 0, WithoutClip = 1, WithClip = 2 };
 
+[[nodiscard]] inline bool CullRectListNan(const QueueState& queue) {
+    const auto nanInfControl = queue.context.find(0x208);
+    constexpr std::uint32_t vteNanControls = 0xf8u;
+    constexpr std::uint32_t vsNanToInf = (1u << 8u) | (1u << 10u) | (1u << 12u);
+    return nanInfControl == queue.context.end() || (nanInfControl->second & (vteNanControls | vsNanToInf)) == 0u;
+}
+
 struct State {
     ShaderStages stages;
     std::optional<DepthTarget> depth;

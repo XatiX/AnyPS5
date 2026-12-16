@@ -1,3 +1,6 @@
+#if defined(APS5_TEST_UNIFIED_RECTANGLES)
+#include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
+#endif
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -11844,6 +11847,120 @@ void vertexLayerRelocationTests() {
     expectFailure([&] { static_cast<void>(FindVertexLayerOutput(truncated)); }, "malformed");
 }
 
+#if defined(APS5_TEST_UNIFIED_RECTANGLES)
+void unifiedRectangleTests() {
+    using namespace ShaderRecompiler;
+    namespace U = AgcDriver::Unified;
+    namespace G = AgcDriver::Graphics;
+    using U::Resolve::ResolvedDraw;
+    static constexpr std::array<std::uint32_t, 2> capabilities{spv::CapabilityShader, spv::CapabilityTessellation};
+    SpirvTarget target{};
+    target.vulkanVersion = VK_API_VERSION_1_1;
+    target.spirvVersion = 0x00010400u;
+    target.supportedCapabilities = capabilities;
+    target.tessellation = TessellationTargetLimits{32, 128, 128, 120, 4096, 128, 128};
+    target.directResources = true;
+    auto vertex = std::make_shared<RecompileResult>();
+    vertex->spirv = makeModule({.parameterOutput = true});
+    vertex->parameterExports = {0};
+    auto fragment = std::make_shared<RecompileResult>();
+    fragment->spirv = makeModule({.fragment = true, .rectParameters = true});
+    fragment->fragmentParameters = {{0, 0, false, false}, {1, 0, true, false}};
+    fragment->bindings.push_back({DescriptorKind::StorageBuffer, DescriptorRole::ShaderData, RuntimeAbi::FragmentDescriptorSet, 0, 1, {}});
+    const auto reference = BuildRectListShaders(*vertex, *fragment, target);
+    Require(reference.control.Identity() != reference.lastVertexControl.Identity(), "flat parameter does not distinguish provoking modes");
+    U::Resolve::Rectangles cache;
+    auto queue = makeState();
+    const auto makeDraw = [&] {
+        ResolvedDraw draw{};
+        draw.operation.draw.indexCount = 3;
+        draw.state = std::make_shared<const G::State>(G::DecodeState(queue));
+        draw.stages.resize(2);
+        draw.stages[0].program.stage = draw.state->stages.mesh ? ShaderStage::Mesh : ShaderStage::Vertex;
+        draw.stages[0].program.result = vertex;
+        draw.stages[1].program.stage = ShaderStage::Fragment;
+        draw.stages[1].program.result = fragment;
+        draw.stages[1].program.pushOffset = 32;
+        draw.stages[1].slots = {13};
+        return draw;
+    };
+    const auto expand = [&] {
+        auto draw = makeDraw();
+        cache.Expand(draw, queue, target);
+        Require(draw.operation.draw.indexCount == 3 && draw.stages.size() == 4, "expected three inputs and four stages");
+        const auto& stages = draw.stages;
+        Require(stages[0].program.result == vertex && stages[1].program.stage == ShaderStage::TessellationControl &&
+                stages[2].program.stage == ShaderStage::TessellationEvaluation && stages[3].program.result == fragment &&
+                stages[3].program.pushOffset == 32 && stages[3].slots == std::vector<std::uint32_t>{13}, "rectangle stage order or fragment data changed");
+        Require(stages[1].program.result && stages[2].program.result && stages[2].program.result->Identity() == reference.evaluation.Identity(), "missing rectangle shaders");
+        return draw;
+    };
+    auto triangle = makeDraw();
+    cache.Expand(triangle, queue, target);
+    Require(triangle.stages.size() == 2 && triangle.stages[0].program.stage == ShaderStage::Vertex, "expanded an ordinary triangle");
+    queue.userConfig[0x242] = 7;
+    const auto first = expand();
+    const auto& control = first.stages[1].program.result;
+    Require(control->Identity() == reference.control.Identity(), "wrong default control shader");
+    std::vector<U::Bindings::StageInput> inputs;
+    for (const auto& stage : first.stages) inputs.push_back({stage.program.stage, stage.program.result.get()});
+    U::Bindings::Layout layout;
+    std::string reason;
+    Require(U::Bindings::Describe(inputs, layout, reason), "rectangle layout rejected");
+    const auto fault = RuntimeAbi::BindingNumber(RuntimeAbi::Stage::TessellationControl, RuntimeAbi::Binding::FaultBuffer);
+    Require(layout.split && layout.bindings.size() == 2 && layout.bindings[0].stage == 1 && layout.bindings[0].binding == fault &&
+            layout.bindings[0].source == U::Bindings::Source::Fault && layout.bindings[0].stages == U::Bindings::StageBit(ShaderStage::TessellationControl) &&
+            layout.bindings[1].stage == 3 && layout.bindings[1].source == U::Bindings::Source::Words, "rectangle fault or fragment binding misplaced");
+    queue.userConfig[0x242] = 17;
+    queue.context[0x208] = 1u << 9u;
+    Require(expand().stages[1].program.result == control, "equivalent rectangle did not reuse the shader");
+    for (const auto last : {false, true}) {
+        queue.context[0x205] = 0x240u | (last ? 1u << 19u : 0u);
+        queue.context[0x208] = 0;
+        auto expected = last ? reference.lastVertexControl : reference.control;
+        Require(expand().stages[1].program.result->Identity() == expected.Identity(), "wrong provoking vertex");
+        Require(expected.specialization.size() == 1 && expected.specialization.front().id == PipelineSpecialization::RectListCullNan, "missing NaN mode");
+        expected.specialization.front().value = 0;
+        for (const auto bit : {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u}) {
+            queue.context[0x208] = 1u << bit;
+            Require(expand().stages[1].program.result->Identity() == expected.Identity(), "stale rectangle NaN specialization");
+        }
+    }
+    queue.context[0x205] = 0x240;
+    queue.context[0x208] = 0;
+    auto changed = makeDraw();
+    changed.stages[1].program.result = std::make_shared<const RecompileResult>(*fragment);
+    cache.Expand(changed, queue, target);
+    Require(changed.stages[1].program.result != control, "reused a different fragment result");
+    auto bad = makeDraw();
+    bad.stages.pop_back();
+    expectFailure([&] { cache.Expand(bad, queue, target); }, "vertex and fragment");
+    cache.Clear();
+    Require(control->Identity() == reference.control.Identity() && first.stages[2].program.result->Identity() == reference.evaluation.Identity(), "cache reset invalidated a live draw");
+    Require(expand().stages[1].program.result != control, "cache reset reused generated stages");
+    cache.Clear();
+    auto unsupported = target;
+    unsupported.tessellation.reset();
+    auto draw = makeDraw();
+    expectFailure([&] { cache.Expand(draw, queue, unsupported); }, "unavailable");
+    queue.context[0x2d5] = 0x2030;
+    queue.userConfig[0x25b] = 0x4020;
+    queue.context[0x1ff] = 256;
+    queue.context[0x2ce] = 3;
+    queue.context[0x29b] = 2;
+    queue.context[0x2ab] = 4;
+    queue.shader[0x8a] = 3u << 29u;
+    queue.shader[0x8b] = 3u << 16u;
+    queue.context[0x205] = 0x240;
+    for (const auto primitive : {7u, 17u}) {
+        queue.userConfig[0x242] = primitive;
+        auto mesh = makeDraw();
+        cache.Expand(mesh, queue, target);
+        Require(mesh.stages.size() == 2 && mesh.stages[0].program.stage == ShaderStage::Mesh && !mesh.state->rectList, "expanded mesh input");
+    }
+}
+#endif
+
 void rectListTests() {
     using namespace ShaderRecompiler;
     using namespace AgcDriver::Graphics;
@@ -17165,6 +17282,12 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+#if defined(APS5_TEST_UNIFIED_RECTANGLES)
+        if (argc == 2 && std::string_view(argv[1]) == "--unified-rectangles") {
+            unifiedRectangleTests();
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
