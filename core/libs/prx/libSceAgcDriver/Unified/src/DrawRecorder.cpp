@@ -80,6 +80,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -661,6 +662,15 @@ struct FaultBuffer {
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t serial = 0;
     bool watchingLoops = false;
+
+    void Watch(auto& recorder, auto read) {
+        if (watchingLoops) return;
+        recorder.OweHostRead();
+        recorder.OnValidated(std::move(read));
+        watchingLoops = true;
+    }
+
+    bool Observed() const { return watchingLoops; }
 };
 
 struct KnownWrite {
@@ -2741,6 +2751,31 @@ public:
         std::lock_guard lock(mutex);
         readFaults(bytes, 1u);
     }
+
+    bool ConsumeWatchedForTest(std::span<std::byte> bytes, bool replace, bool validate) {
+        std::lock_guard lock(mutex);
+        struct Batch {
+            void OweHostRead() { ++barriers; }
+            void OnValidated(std::function<void()> action) { validations.push_back(std::move(action)); }
+            void OnDiscard(std::function<void()> action) { discards.push_back(std::move(action)); }
+            unsigned barriers = 0;
+            std::vector<std::function<void()>> validations, discards;
+        } batch;
+        FaultBuffer slot{nullptr, 1u};
+        const auto watch = [&] { slot.Watch(batch, [bytes] { readFaultHeader(bytes, true); }); };
+        watch();
+        if (replace) {
+            for (auto& discard : batch.discards) discard();
+            batch = {};
+            watch();
+        }
+        watch();
+        if (batch.barriers != 1u || batch.validations.size() != 1u) return false;
+        if (validate) batch.validations.front()();
+        const auto observed = slot.Observed();
+        readFaults(bytes, slot.serial, observed);
+        return observed == validate;
+    }
 #endif
     bool Precheck(const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::vector<std::pair<std::uint64_t, std::uint64_t>>* reads, std::string& reason) {
         const bool excluded = excludedStages(draw, reason);
@@ -4264,13 +4299,11 @@ private:
     }
 
     void watchLoops(Graphics::Recorder& recorder, std::uint64_t serial) {
-        if (faults.empty() || faults.back().serial != serial || faults.back().watchingLoops) return;
-        recorder.OweHostRead();
-        recorder.OnValidated([buffer = faults.back().buffer] { readFaultHeader(buffer->Bytes(), true); });
-        faults.back().watchingLoops = true;
+        if (faults.empty() || faults.back().serial != serial) return;
+        faults.back().Watch(recorder, [buffer = faults.back().buffer] { readFaultHeader(buffer->Bytes(), true); });
     }
 
-    void readFaults(std::span<std::byte> bytes, std::uint64_t serial, bool watchingLoops = false) {
+    void readFaults(std::span<std::byte> bytes, std::uint64_t serial, bool observed = false) {
         namespace Abi = ShaderRecompiler::BdaAbi;
         auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
         totals.faultReads++;
@@ -4286,7 +4319,7 @@ private:
                 for (std::uint64_t offset = 0; offset < size; offset += 1ull << ShaderRecompiler::ImageTableAbi::StoreNotePageShift) pendingTableStores.push_back(((begin - ShaderRecompiler::ImageTableAbi::StoreNoteBase + offset) >> ShaderRecompiler::ImageTableAbi::StoreNotePageShift) << ShaderRecompiler::ImageTableAbi::StoreNoteDescriptorShift);
             }
         }
-        const auto report = readFaultHeader(bytes, !watchingLoops);
+        const auto report = readFaultHeader(bytes, !observed);
         if (report.state == Abi::FaultState::Ready) {
             totals.faults++;
             const auto code = static_cast<std::uint32_t>(report.reason);
@@ -4360,7 +4393,7 @@ private:
 
     VkBuffer faultFor(const Context& context, std::uint64_t serial, std::uint64_t completed) {
         while (!faults.empty() && faults.front().serial <= completed && faults.front().serial != serial) {
-            readFaults(faults.front().buffer->Bytes(), faults.front().serial, faults.front().watchingLoops);
+            readFaults(faults.front().buffer->Bytes(), faults.front().serial, faults.front().Observed());
             spareFaults.push_back(std::move(faults.front().buffer));
             faults.pop_front();
         }
@@ -15315,6 +15348,10 @@ DrawRecorder& shared() {
 #ifdef AGC_LOOP_GUARD_TEST
 void ConsumeForTest(std::span<std::byte> bytes) {
     shared().ConsumeForTest(bytes);
+}
+
+bool ConsumeWatchedForTest(std::span<std::byte> bytes, bool replace, bool validate) {
+    return shared().ConsumeWatchedForTest(bytes, replace, validate);
 }
 #endif
 
