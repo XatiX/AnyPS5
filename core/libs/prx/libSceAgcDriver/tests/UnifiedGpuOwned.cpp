@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include <atomic>
@@ -26,6 +27,52 @@ void Expect(bool condition, const char* what) {
     if (condition) return;
     std::fprintf(stderr, "FAIL: %s\n", what);
     ++failures;
+}
+
+void testDiffHistoryAcrossReplacement() {
+    constexpr std::size_t size = 3 * PageBytes;
+    constexpr std::uintptr_t address = 0x71000000;
+    struct Host final : MemoryHost {
+        std::vector<std::byte> data = std::vector<std::byte>(3 * PageBytes, std::byte{0x10});
+        std::size_t uploads = 0;
+        std::uint64_t Completed() override { return 20; }
+        bool WaitFor(std::uint64_t) override { return true; }
+        bool ReadMirror(std::uint64_t, std::span<std::byte>) override { return false; }
+        std::byte* View(std::uint64_t at, std::size_t bytes) override {
+            if (at != address || bytes != data.size()) return nullptr;
+            return data.data();
+        }
+        void Upload(std::uint64_t, std::uint64_t) override { ++uploads; }
+        bool Bypass() override { return false; }
+    } host;
+    auto& core = MemoryCore::Get();
+    core.SetHost(&host);
+    const std::vector<std::byte> before(size, std::byte{0x10});
+    auto first = before;
+    first[0] = first[PageBytes] = first[2 * PageBytes - 1] = first[2 * PageBytes] = std::byte{0x20};
+    core.LandDiff(address, before, first, 1);
+    Expect(host.data == first, "completed writes reach all three original pages");
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address + PageBytes, PageBytes);
+    host.data[PageBytes + 1] = std::byte{0x33};
+    auto next = before;
+    next[PageBytes + 2] = std::byte{0x44};
+    core.LandDiff(address, before, next, 2);
+    Expect(host.data[0] == before[0] && host.data[2 * PageBytes] == before[2 * PageBytes], "both surviving pages still chain");
+    Expect(host.data[PageBytes] == first[PageBytes] && host.data[2 * PageBytes - 1] == first[2 * PageBytes - 1], "replacement bytes matching old results are preserved");
+    Expect(host.data[PageBytes + 1] == std::byte{0x33} && host.data[PageBytes + 2] == std::byte{0x44}, "preserve foreign CPU data and land a new GPU change");
+    Expect(host.uploads != 0, "stale mirror requests a fresh upload");
+
+    auto replacement = next;
+    host.data.swap(replacement);
+    core.LandDiff(address, before, before, 3);
+    Expect(host.data[PageBytes + 2] == std::byte{0x44}, "a different host view cannot inherit an older landing");
+
+    host.data = before;
+    core.LandDiff(address, before, first, 4);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address + size, PageBytes);
+    core.LandDiff(address, before, before, 5);
+    Expect(host.data == before, "an adjacent invalidation preserves the chain");
+    core.SetHost(nullptr);
 }
 
 void testTakeForGpuSplitsWholePagesFromEdges() {
@@ -376,6 +423,7 @@ void testAWriteOverTwoMappingsIsSplitAtTheirBoundary() {
 }
 
 int main() {
+    testDiffHistoryAcrossReplacement();
     testTakeForGpuSplitsWholePagesFromEdges();
     testTakeForGpuAfterCompletionLeavesDirtyPagesOpen();
 #ifdef _WIN32

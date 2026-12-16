@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
@@ -435,19 +436,20 @@ void MemoryCore::LandDiff(std::uint64_t address, std::span<const std::byte> befo
     if (bytes == 0) return;
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (auto* view = current->PatientView(address, bytes); view != nullptr) {
-        landDiffThrough(view, address, before.first(bytes), after.first(bytes), serial, *current);
+        landDiffThrough(view, generation, address, before.first(bytes), after.first(bytes), serial, *current);
         return;
     }
     for (const auto& piece : current->ViewedPieces(address, bytes)) {
         auto* view = current->PatientView(piece.address, static_cast<std::size_t>(piece.size));
         if (view == nullptr) continue;
         const auto offset = static_cast<std::size_t>(piece.address - address);
-        landDiffThrough(view, piece.address, before.subspan(offset, static_cast<std::size_t>(piece.size)), after.subspan(offset, static_cast<std::size_t>(piece.size)), serial, *current);
+        landDiffThrough(view, generation, piece.address, before.subspan(offset, static_cast<std::size_t>(piece.size)), after.subspan(offset, static_cast<std::size_t>(piece.size)), serial, *current);
     }
 }
 
-void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current) {
+void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current) {
     const auto bytes = before.size();
     const bool allEqual = std::memcmp(before.data(), after.data(), bytes) == 0;
     MemoryCoreTimedMutex timedMutex(mutex);
@@ -455,16 +457,27 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
     Downgrades::WatchTouch("a diff landing", address, bytes);
     Downgrades::WatchWords("a diff landing, before", address, before);
     Downgrades::WatchWords("a diff landing, after", address, after);
+    const auto identity = reinterpret_cast<std::uintptr_t>(view);
+    const auto last = landedDiffs.find(address);
+    const bool sameSize = last != landedDiffs.end() && last->second.bytes.size() == bytes;
+    const auto remember = [&] {
+        if (last != landedDiffs.end()) landedDiffBytes -= last->second.bytes.size();
+        if (landedDiffBytes + bytes > LandedDiffBudgetBytes) {
+            landedDiffs.clear();
+            landedDiffBytes = 0;
+        }
+        auto& entry = landedDiffs[address];
+        entry.bytes.assign(after.begin(), after.end());
+        entry.view = identity;
+        entry.generation = generation;
+        landedDiffBytes += bytes;
+    };
     if (allEqual && std::memcmp(view, after.data(), bytes) == 0) {
-        const auto last = landedDiffs.find(address);
-        if (last == landedDiffs.end() || last->second.size() != bytes || std::memcmp(last->second.data(), after.data(), bytes) != 0) {
-            if (last != landedDiffs.end()) landedDiffBytes -= last->second.size();
-            if (landedDiffBytes + bytes > LandedDiffBudgetBytes) {
-                landedDiffs.clear();
-                landedDiffBytes = 0;
-            }
-            landedDiffs[address].assign(after.begin(), after.end());
-            landedDiffBytes += bytes;
+        if (sameSize && std::memcmp(last->second.bytes.data(), after.data(), bytes) == 0) {
+            last->second.view = identity;
+            last->second.generation = generation;
+        } else {
+            remember();
         }
         written.Take(address, bytes, serial);
         diffUnchangedBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -506,14 +519,31 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
             at = stop;
         }
     }
-    const auto last = landedDiffs.find(address);
-    const std::byte* previous = last != landedDiffs.end() && last->second.size() == bytes ? last->second.data() : nullptr;
     std::uint64_t chained = 0;
     std::uint64_t foreign = 0;
     if (std::memcmp(view, after.data(), bytes) != 0) {
+        const auto* previous = sameSize && last->second.view == identity ? last->second.bytes.data() : nullptr;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+        if (previous && last->second.generation != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+            std::uint64_t observed = 0;
+            if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(last->second.generation, changes, observed)) {
+                std::erase_if(changes, [&](const auto& span) {
+                    return span.second <= address || (span.first >= address && span.first - address >= bytes);
+                });
+                std::sort(changes.begin(), changes.end());
+            } else {
+                previous = nullptr;
+            }
+        }
+        auto change = changes.begin();
         for (std::size_t at = 0; at < bytes; ++at) {
             if (view[at] == after[at]) continue;
             if (previous == nullptr || view[at] != previous[at] || before[at] == previous[at]) {
+                ++foreign;
+                continue;
+            }
+            while (change != changes.end() && change->second <= address + at) ++change;
+            if (change != changes.end() && change->first <= address + at) {
                 ++foreign;
                 continue;
             }
@@ -524,13 +554,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t address, std::sp
             }
         }
     }
-    if (last != landedDiffs.end()) landedDiffBytes -= last->second.size();
-    if (landedDiffBytes + bytes > LandedDiffBudgetBytes) {
-        landedDiffs.clear();
-        landedDiffBytes = 0;
-    }
-    landedDiffs[address].assign(after.begin(), after.end());
-    landedDiffBytes += bytes;
+    remember();
     if ((chained != 0 || foreign != 0) && diffReports.fetch_add(1, std::memory_order_relaxed) < DiffReports) {
         std::fprintf(stderr, "[recode-gpu-owned] diff landing 0x%llx+0x%llx (batch %llu): %llu bytes behind an older landing%s, %llu bytes left unlike the mirror\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(serial), static_cast<unsigned long long>(chained), chainsLandings() ? " brought up" : " left", static_cast<unsigned long long>(foreign));
     }

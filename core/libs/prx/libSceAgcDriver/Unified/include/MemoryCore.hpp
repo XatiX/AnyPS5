@@ -323,7 +323,7 @@ private:
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
-    void landDiffThrough(std::byte* view, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
+    void landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
     void openWithPreImage(std::uint64_t page, std::byte* preResolvedView = nullptr);
     void keepSharedPreImage(std::uint64_t page);
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
@@ -371,7 +371,12 @@ private:
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> preImages;
-    std::unordered_map<std::uint64_t, std::vector<std::byte>> landedDiffs;
+    struct LandedDiff {
+        std::vector<std::byte> bytes;
+        std::uintptr_t view = 0;
+        std::uint64_t generation = 0;
+    };
+    std::unordered_map<std::uint64_t, LandedDiff> landedDiffs;
     struct StoredBefore {
         std::vector<std::byte> bytes;
         std::uint64_t sequence = 0;
