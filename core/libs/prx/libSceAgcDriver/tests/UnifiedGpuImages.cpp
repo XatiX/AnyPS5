@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -129,6 +131,21 @@ std::array<ShaderRecompiler::MemoryRegion, 2> Regions(const Fixture& fixture) {
     return {{{Address(guest), std::span(guest, sizeof(Guest))}, {Address(code), std::span(code, fixture.Code().size() * sizeof(std::uint32_t))}}};
 }
 
+void Compile(Fixture& fixture, const ShaderRecompiler::RecompileRequest& request) {
+    ShaderRecompiler::SrtRuntime runtime{};
+    runtime.userData = request.context.userData;
+    runtime.shaderBase = request.shader.codeAddress;
+    runtime.readMemory = &HostRead;
+    runtime.readSpecializationMemory = &HostRead;
+    const auto source = ShaderRecompiler::PrepareShader(request);
+    const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(request, source);
+    if (source == nullptr || source->artifact == nullptr || !invocation.has_value()) throw std::runtime_error("the image program did not prepare");
+    fixture.variant = source->artifact;
+    fixture.capture = invocation->Capture(runtime);
+    if (!fixture.capture) throw std::runtime_error("the image program did not capture");
+    fixture.result = invocation->Materialize(*fixture.capture);
+}
+
 std::unique_ptr<Fixture> Compile(bool bindless, ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute) {
     auto fixture = std::make_unique<Fixture>();
     fixture->stage = stage;
@@ -145,17 +162,7 @@ std::unique_ptr<Fixture> Compile(bool bindless, ShaderRecompiler::ShaderStage st
     auto request = Request(*fixture, bindless);
     const auto regions = Regions(*fixture);
     request.context.memory = regions;
-    ShaderRecompiler::SrtRuntime runtime{};
-    runtime.userData = fixture->userData;
-    runtime.shaderBase = request.shader.codeAddress;
-    runtime.readMemory = &HostRead;
-    runtime.readSpecializationMemory = &HostRead;
-    const auto source = ShaderRecompiler::PrepareShader(request);
-    const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(request, source);
-    if (source == nullptr || source->artifact == nullptr || !invocation.has_value()) throw std::runtime_error("the table program did not prepare");
-    fixture->variant = source->artifact;
-    fixture->capture = invocation->Capture(runtime);
-    fixture->result = invocation->Materialize(*fixture->capture);
+    Compile(*fixture, request);
     return fixture;
 }
 
@@ -194,6 +201,85 @@ struct Slots {
         };
     }
 };
+
+void testStorageGate(std::span<const std::uint32_t> code, bool wide) {
+    namespace Flag = Heap::RequestFlag;
+    constexpr std::uint32_t Format32UInt = 20;
+    constexpr std::uint32_t Format32_32UInt = 62;
+    Fixture fixture;
+    const auto output = BufferWords(fixture.guest.output.data(), 0u, sizeof(fixture.guest.output));
+    const auto address = Address(fixture.textures);
+    const auto format = wide ? Format32_32UInt : Format32UInt;
+    std::array<std::uint32_t, 16> userData{};
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    userData[8] = static_cast<std::uint32_t>(address >> 8u);
+    userData[9] = static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (3u << 30u);
+    userData[10] = 1u | (7u << 14u);
+    userData[11] = 0xfacu | (Type2D << 28u);
+    auto request = Request(fixture, false);
+    request.shader = {ShaderRecompiler::ShaderStage::Compute, Address(code.data()), code, 0, {}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{request.shader.codeAddress, std::as_bytes(code)}}};
+    request.context.memory = memory;
+    request.context.userData = userData;
+    Compile(fixture, request);
+    Expect(fixture.result && fixture.result->directHeap, "atomic shader uses direct slots");
+    std::vector<Heap::SlotRequest> requests;
+    Heap::SlotStatistics statistics{};
+    std::string reason;
+    if (!Heap::BuildSlotRequests(fixture.variant->info, fixture.capture->snapshot, requests, statistics, reason, true)) throw std::runtime_error("direct storage requests: " + reason);
+    std::size_t active = 0;
+    for (std::size_t index = 0; index < requests.size(); ++index) {
+        const auto& slot = requests[index];
+        if ((slot.flags & Flag::Inactive) != 0u) continue;
+        ++active;
+        const auto key = Images::KeyOf(slot.words, reason);
+        if (!key) throw std::runtime_error("direct storage key: " + reason);
+        Expect(key->surface.address == address && key->surface.format == format, "storage slot retains its texture");
+        Expect(slot.kind == (wide ? 52u : 45u), "direct 2D atomic binding kind");
+        Expect(slot.flags == (Flag::Storage | Flag::Written | (wide ? Flag::Atomic64 : Flag::Atomic)), "direct storage atomic width and write flags");
+        const bool accepted = Resolve::StorageRecordShape(slot);
+        std::printf("storage %u-bit slot %zu kind %u flags 0x%x shape %s\n", wide ? 64u : 32u, index, slot.kind, slot.flags, accepted ? "accepted" : "refused");
+        Expect(accepted, "direct 2D atomic must pass the storage shape check");
+        if (wide) {
+            auto control = slot;
+            control.flags |= Flag::Atomic;
+            Expect(!Resolve::StorageRecordShape(control), "conflicting atomic widths must fail");
+            control = slot;
+            control.words[1] = (control.words[1] & ~(0x3ffu << 20u)) | (Format32UInt << 20u);
+            Expect(!Resolve::StorageRecordShape(control), "a single 32-bit component cannot hold a wide atomic");
+            control = slot;
+            control.flags |= 1u << Flag::MipShift;
+            Expect(!Resolve::StorageRecordShape(control), "out of range mip must not be clamped");
+            control = slot;
+            control.kind = 45u;
+            Expect(!Resolve::StorageRecordShape(control), "narrow storage binding cannot serve a wide atomic");
+        } else {
+            struct NoAllocation final : Images::SurfaceDevice {
+                std::shared_ptr<Images::DeviceSurface> Create(const Images::SurfaceKey&, std::span<const std::uint32_t, 8>, std::string&) override {
+                    throw std::runtime_error("unexpected storage allocation");
+                }
+            } device;
+            Events::ChangeLog shared, writes;
+            Images::SurfaceTable table(device, shared, writes);
+            writes.Note(address, key->surface.bytes);
+            const auto found = table.Find(key->surface, slot.words, reason);
+            Expect(found && found->gpuWritten && !found->surface, "a shape that passed can separately lack ownership");
+        }
+    }
+    Expect(active == 1u, "one active storage slot per direct atomic");
+}
+
+void testDirectStorage() {
+    alignas(256) static constexpr std::array<std::uint32_t, 10> readBack32{
+        0x7e100280, 0x7e120280, 0x7e140280, 0xf0442108, 0x00020a08, 0xbf8c3f70, 0x7e060280, 0xe0701000, 0x80010a03, 0xbf810000,
+    };
+    alignas(256) static constexpr std::array<std::uint32_t, 11> readBack64{
+        0x7e100280, 0x7e120280, 0x7e140280, 0x7e160280, 0xf0442308, 0x00020a08, 0xbf8c3f70, 0x7e060280, 0xe0741000, 0x80010a03, 0xbf810000,
+    };
+    Expect(Images::OwnersEnabled() && Images::OwnsClass("storage"), "image owners enable storage records by default");
+    testStorageGate(readBack32, false);
+    testStorageGate(readBack64, true);
+}
 
 void testSettings() {
     using ShaderRecompiler::ShaderStage;
@@ -1172,8 +1258,12 @@ void testLiveSpansNoBacking(const Fixture& fixture) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "direct-storage") {
+            testDirectStorage();
+            return failures == 0 ? 0 : 1;
+        }
         testSettings();
         const auto served = Compile(true);
         const auto cpu = Compile(false);
