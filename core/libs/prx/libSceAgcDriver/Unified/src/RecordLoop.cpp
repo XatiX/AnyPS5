@@ -1,3 +1,4 @@
+#include "prx/libc/include/StoryWait.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
@@ -2025,6 +2026,7 @@ private:
             }
             return;
         }
+        const StoryWaitScope story("WaitRegMem", reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), "gpu label");
         auto warned = started;
         const auto readable = [&] { return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(operation.address)), static_cast<std::size_t>(operation.size)); };
         static const bool polls = std::getenv("APS5_RECODE_WAITS_POLL") != nullptr;
