@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -50,6 +51,98 @@ bool publishPlanes(MemoryCore& core, std::uintptr_t first) {
     static_cast<void>(core.Pages().MarkGpuOwned(first, PageBytes));
     core.Written().Note(first, 2 * PageBytes, 42);
     return true;
+}
+
+void stackOverPlane(MemoryCore& core) {
+    const int fd = ::memfd_create("stack plane", MFD_CLOEXEC);
+    if (fd < 0 || ::ftruncate(fd, PageBytes) != 0) {
+        if (fd >= 0) ::close(fd);
+        Expect(false, "allocate stack backing");
+        return;
+    }
+    void* memory = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* alias = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (memory == MAP_FAILED || alias == MAP_FAILED) {
+        if (memory != MAP_FAILED) ::munmap(memory, PageBytes);
+        if (alias != MAP_FAILED) ::munmap(alias, PageBytes);
+        Expect(false, "map stack backing and driver view");
+        return;
+    }
+    struct Host final : MemoryHost {
+        std::uintptr_t page = 0;
+        std::byte* view = nullptr;
+        unsigned waits = 0;
+        std::uint64_t completed = 0;
+        std::uint64_t Completed() override { return completed; }
+        bool WaitFor(std::uint64_t serial) override {
+            const GuestArena::PlaneSpan plane{page, PageBytes};
+            Expect(noAccess(page), "the stack remains inaccessible during the wait");
+            Expect(!GuestArena::GuestArenaTryArmPlanes_nid_no_patch(&plane, 1), "stack preparation excludes a new plane");
+            if (++waits == 1) return false;
+            completed = serial;
+            return true;
+        }
+        bool ReadMirror(std::uint64_t address, std::span<std::byte> out) override {
+            if (address != page || out.size() != PageBytes) return false;
+            std::fill(out.begin(), out.end(), std::byte{0x5a});
+            return true;
+        }
+        std::byte* View(std::uint64_t address, std::size_t bytes) override {
+            return address == page && bytes == PageBytes ? view : nullptr;
+        }
+        void Upload(std::uint64_t, std::uint64_t) override {}
+        bool Bypass() override { return false; }
+    } host;
+    const auto page = reinterpret_cast<std::uintptr_t>(memory);
+    host.page = page;
+    host.view = static_cast<std::byte*>(alias);
+    Protector untracked;
+    const std::array prior{ProtectionChange{page, PageBytes, Protection::ReadWrite}};
+    const bool armed = untracked.ArmPlanes(prior);
+    const auto initial = HostMapping::Find(page, "untracked plane");
+    Expect(!armed && initial && initial->writable, "without the Linux owner a plane cannot bypass stack exclusion");
+    if (armed) Expect(::mprotect(memory, PageBytes, PROT_READ | PROT_WRITE) == 0, "restore the test mapping");
+    core.SetHost(&host);
+    core.Register(page, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    const std::array planes{DirtyRange{page, PageBytes}};
+    Expect(core.TryNotePlaneWrites(planes, 51) && noAccess(page), "a depth plane owns the future stack");
+    auto* guest = static_cast<std::byte*>(memory);
+    auto* stack = guest + 16;
+    const auto registerStack = [&] {
+        try {
+            GuestArena::GuestArenaNoteStack_nid_postfix(stack, PageBytes - 32);
+            return true;
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    };
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    const auto registered = [&] { return GuestArena::GuestArenaStackIn_nid_postfix(page, PageBytes, &begin, &end); };
+    const bool first = registerStack();
+    Expect(!first && host.waits == 1 && !registered() && noAccess(page) && core.Pages().StateOf(page) == PageState::GpuOwned &&
+           core.Written().Pending(page, PageBytes) == 51, "a failed stack wait retains protection, ownership and the writer");
+    if (first) GuestArena::GuestArenaForgetStack_nid_postfix(stack, PageBytes - 32);
+    const bool retry = registerStack();
+    const auto access = HostMapping::Find(page, "stack after wait");
+    const bool ready = retry && host.waits == 2 && registered() && access && access->readable && access->writable &&
+                       core.Pages().StateOf(page) == PageState::CpuDirty && !core.Written().Any(page, PageBytes);
+    Expect(ready && std::all_of(guest, guest + PageBytes, [](auto b) { return b == std::byte{0x5a}; }),
+           "the retry registers a writable stack with the entire completed plane");
+    if (ready) {
+        *stack = std::byte{0x73};
+        core.FlushGpuWrites(page, PageBytes);
+        Expect(*stack == std::byte{0x73} && !core.TryNotePlaneWrites(planes, 52), "the live stack retains its store and refuses rearming");
+    }
+    if (retry) GuestArena::GuestArenaForgetStack_nid_postfix(stack, PageBytes - 32);
+    Expect(!registered() && core.TryNotePlaneWrites(planes, 53), "forgetting the stack releases the exclusion");
+    core.Written().Discard(page, PageBytes);
+    core.Unregister(page, PageBytes);
+    core.SetHost(nullptr);
+    ::munmap(alias, PageBytes);
+    ::munmap(memory, PageBytes);
 }
 
 void heldPlane(MemoryCore& core) {
@@ -274,6 +367,7 @@ int main() {
     sameOffset(core);
     interruptedWrites(core);
     refusedInFrame(core);
+    stackOverPlane(core);
     heldPlane(core);
     core.Uninstall();
     if (failures != 0) return 1;
