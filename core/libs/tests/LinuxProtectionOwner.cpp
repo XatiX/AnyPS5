@@ -122,7 +122,8 @@ int main() {
     Require(owner.TrackProtect(base, PageBytes, ProtectionOwner::CapReadOnly, &held), "arming failed after unpin");
     Require(Access(pages) == "r-", "the cap was not applied after unpin");
     owner.Pin(base + 16, 8);
-    Require(Access(pages) == "rw", "pinning did not open an armed page");
+    Require(Access(pages) == "r-", "pinning opened a clean page before preparation");
+    Require(owner.TrackProtect(base, PageBytes, ProtectionOwner::CapNone, &held) && !held && Access(pages) == "rw", "the prepare hook could not lift a read-only cap");
     Require(!owner.Unpin(base + 16, 8), "an unpin reported an arm that was not refused");
 
     Require(owner.TrackProtect(base, PageBytes, ProtectionOwner::CapReadOnly, &held), "arming failed");
@@ -171,6 +172,19 @@ int main() {
     ::mprotect(reinterpret_cast<void*>(base), PageBytes, PROT_READ | PROT_WRITE);
 
     Require(::munmap(mapped, 3 * PageBytes) == 0, "munmap failed");
+    // The mapping disappears while a guest change is in flight.
+    void* const lost = ::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(lost != MAP_FAILED, "mmap failed");
+    const auto at = reinterpret_cast<std::uintptr_t>(lost);
+    Require(owner.TrackProtect(at, PageBytes, ProtectionOwner::CapReadOnly, &held), "arming failed");
+    const auto remove = [&] {
+        Require(::munmap(lost, PageBytes) == 0, "munmap failed");
+        return 0;
+    };
+    Require(owner.GuestProtect(at, PageBytes, PROT_READ | PROT_WRITE, remove) != 0, "failed cap restoration reported success");
+    Require(owner.NoteStack(at, PageBytes).empty(), "failed stack lift reported success");
+    owner.ForgetStack(at, PageBytes);
+    owner.Forget(at, PageBytes);
     ArmAroundLiveStack();
     NestedStacks();
     return 0;

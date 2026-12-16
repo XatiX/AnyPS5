@@ -19,3 +19,13 @@ if(BUILD_TESTING)
             ENVIRONMENT_MODIFICATION "APS5_RECODE_NO_PROTECT_OWNER=unset:;APS5_RECODE_LOCKED_FAULTS=unset:")
     endif()
 endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test_executable(agc_unified_host_write_recovery_tests EXCLUDE_FROM_ALL tests/UnifiedHostWriteRecovery.cpp)
+    target_include_directories(agc_unified_host_write_recovery_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_unified_host_write_recovery_tests PRIVATE libSceAgcDriver libkernel libc)
+    set_target_properties(agc_unified_host_write_recovery_tests PROPERTIES CXX_EXTENSIONS OFF)
+    agc_add_default_test(agc_unified_host_write_recovery_tests)
+    set_tests_properties(agc_unified_host_write_recovery PROPERTIES TIMEOUT 20
+        ENVIRONMENT_MODIFICATION "APS5_RECODE_NO_PROTECT_OWNER=unset:;APS5_RECODE_LOCKED_FAULTS=unset:;APS5_RECODE_FAST_HOST_WRITES=set:1")
+endif()
