@@ -1,0 +1,12 @@
+if(ANYPS5_ENABLE_SPIRV_TOOLS)
+    add_test_executable(agc_spirv_capabilities_tests tests/SpirvCapabilities.cpp)
+    target_link_libraries(agc_spirv_capabilities_tests PRIVATE shader_recompiler_agc_driver libc)
+    configure_windows_unwind(agc_spirv_capabilities_tests)
+    foreach(mode IN ITEMS int64 elect ballot readonly single)
+        add_test(NAME agc_spirv_capabilities_${mode} COMMAND agc_spirv_capabilities_tests ${mode})
+        if(WIN32)
+            set_tests_properties(agc_spirv_capabilities_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()
