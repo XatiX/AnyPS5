@@ -560,7 +560,9 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayCpu.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFiles.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameHistory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameLog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayFrameStats.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayRunInfo.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayGpu.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayRam.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OverlayShapeRenderer.cpp
@@ -664,7 +666,8 @@ set(agcDriverSources
 find_package(Git QUIET)
 set(agcTraceRevisionHeader ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/TraceRevision.hpp)
 add_custom_target(agc_trace_revision
-        COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader} -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
+        COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader}
+                "-DBUILD_TYPE=${CMAKE_BUILD_TYPE}" "-DCOMPILER=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}" -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
         BYPRODUCTS ${agcTraceRevisionHeader}
         VERBATIM
 )

@@ -5,6 +5,7 @@
 #include <vulkan/vulkan.h>
 #include "prx/libSceAgcDriver/Execution/include/OverlayFrameHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/OverlayFrameStats.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OverlayRunInfo.hpp"
 #include "prx/libSceAgcDriver/Execution/include/OverlayShapeRenderer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/OverlaySources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
@@ -358,6 +359,7 @@ private:
     std::uint64_t frames = 0;
     double fpsLimit = 0;
     OverlayDetailSample detailSample;
+    std::vector<std::string> runFlags = CurrentOverlayRunFlags();
     DetailState detail;
     std::optional<OverlayStatistics::Clock::time_point> sampledAt;
     std::uint64_t toggles = 0;

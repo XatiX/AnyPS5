@@ -394,6 +394,26 @@ bool hasRightColumn(const OverlayFrameFigures& figures) {
     return drawRuntime(paint, figures.runtime, 0, y) > 0;
 }
 
+constexpr std::size_t FlagLines = 6;
+
+// Flags packed into lines of the given width; the ones that do not fit are counted, never cut silently.
+std::vector<std::string> flagLines(const std::vector<std::string>& flags, float width) {
+    if (flags.empty()) return {"Flags: none"};
+    std::vector<std::string> lines{"Flags:"};
+    std::size_t shown = 0;
+    for (; shown < flags.size(); ++shown) {
+        const std::string joined = lines.back() + " " + flags[shown];
+        if (OverlayCanvas::Measure(joined, 19, Regular) <= width) {
+            lines.back() = joined;
+            continue;
+        }
+        if (lines.size() == FlagLines) break;
+        lines.push_back(flags[shown]);
+    }
+    if (shown < flags.size()) lines.push_back("+" + std::to_string(flags.size() - shown) + " more");
+    return lines;
+}
+
 struct Extent {
     float width;
     float height;
@@ -411,10 +431,17 @@ Extent drawPanel(OverlayCanvas& canvas, const OverlayFrameFigures& figures, bool
     right = drawMemory(paint, figures.memory, x, right);
     right = drawLoading(paint, figures.loading, x, right);
     right = drawRuntime(paint, figures.runtime, x, right);
-    right = std::max(right, 0.0f) + 40;
-    paint.Fitted(x, right, 19, Column, Dim, footer(figures));
-    const Extent extent{twoColumns ? 2 * Padding + 2 * Column + ColumnGap : 2 * Padding + Column, std::max(left, right) + Padding};
-    if (twoColumns) paint.Fill(Padding + Column + ColumnGap / 2, Padding, 2, extent.height - 2 * Padding, Track);
+    const float width = twoColumns ? 2 * Column + ColumnGap : Column;
+    const float columns = std::max({left, right, 0.0f});
+    float end = columns;
+    for (const std::string& line : figures.details) paint.Fitted(Padding, end += 27, 19, width, Text, line);
+    end += 40;
+    paint.Fitted(Padding, end, 19, width, Dim, footer(figures));
+    if (figures.flags) {
+        for (const std::string& line : flagLines(*figures.flags, width)) paint.Fitted(Padding, end += 27, 19, width, Dim, line);
+    }
+    const Extent extent{2 * Padding + width, end + Padding};
+    if (twoColumns) paint.Fill(Padding + Column + ColumnGap / 2, Padding, 2, columns - Padding, Track);
     return extent;
 }
 

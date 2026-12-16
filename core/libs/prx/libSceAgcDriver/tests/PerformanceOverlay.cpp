@@ -1,5 +1,6 @@
 #include "PortabilitySubset.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OverlayFrameLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
@@ -19,7 +20,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -722,8 +726,10 @@ void pageCycleTest(const Device& device) {
     Require(std::abs(sample.frameMs - 16.0) < 1e-6 && sample.presentsPerSecond.has_value() && sample.pipelinesPerSecond.has_value(), "page 2 did not sample its frames");
     const auto pageTwo = record();
     Require(!AgcDriver::Graphics::Recorder::BatchStampsEnabled() && !AgcDriver::PerformanceCounters::GpuEnabled(), "the GPU is timed off page 1");
-    const auto expected = AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(sample), extent, PerformanceOverlay::Corner()).bounds;
-    Require(pageTwo.width == expected.width && pageTwo.height == expected.height && (pageTwo.width != pageOne.width || pageTwo.height != pageOne.height), "page 2 is not drawn from its own composer: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
+    const auto figures = overlay.Figures();
+    Require(figures.details == AgcDriver::ComposeOverlayDetails(sample).lines && !figures.details.empty(), "page 2 does not carry its sample's lines");
+    const auto expected = AgcDriver::ComposeOverlayFrameStats(figures, extent.width, extent.height, false, false, 0);
+    Require(pageTwo.width == static_cast<std::int32_t>(expected.width) && pageTwo.height == static_cast<std::int32_t>(expected.height), "page 2 is not the panel with its details: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceOverlay::Visible(), "the third F10 does not hide the overlay");
     present(10);
@@ -790,8 +796,8 @@ void pageTwoSamplerTest(const Device& device) {
     batch.SubmitAndWait();
     overlay.Release(0);
     const auto content = AgcDriver::ComposeOverlayDetails(sample);
-    const auto expected = AgcDriver::LayOutOverlay(content, extent, PerformanceOverlay::Corner()).bounds;
-    Require(bounds.width == expected.width && bounds.height == expected.height, "page 2 is not drawn from its sample");
+    Require(overlay.Figures().details == content.lines, "page 2 is not drawn from its sample");
+    Require(bounds.width > 0 && bounds.height > 0, "page 2 drew nothing");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
     for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
     PerformanceOverlay::Toggle();
@@ -1216,9 +1222,35 @@ void ColorblindPaletteChangesOnlyGraphAndAccent() {
     }
 }
 
+void RunFlagsHidePathsSecretsAndAccounts() {
+    const auto flags = AgcDriver::OverlayRunFlags({"HOME=/home/someone", "APS5_TRACE_DIR=/home/someone/traces/run1", "ANYPS5_OVERLAY=1", "ANYPS5_API_TOKEN=abc", "APS5_PAD_SCRIPT=C:\\Users\\x\\pad.txt", "ANYPS5_LOG_FILE=/tmp/someone.log", "ANYPS5_OPEN_URLS=https://example.test/a"}, "someone");
+    const std::vector<std::string> expected{"ANYPS5_API_TOKEN=(hidden)", "ANYPS5_LOG_FILE=(hidden)", "ANYPS5_OPEN_URLS=(hidden)", "ANYPS5_OVERLAY=1", "APS5_PAD_SCRIPT=pad.txt", "APS5_TRACE_DIR=run1"};
+    Require(flags == expected, "run flags are not filtered for publication");
+}
+
+void FrameLogWritesOneRowPerPresentWithMangoHudColumns() {
+    using namespace std::chrono_literals;
+    const auto path = (std::filesystem::temp_directory_path() / ("anyps5_frame_log_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".csv")).string();
+    {
+        AgcDriver::OverlayFrameLog log(path, "build x", "flags y");
+        const AgcDriver::OverlayFrameLog::Clock::time_point start{};
+        const auto vram = []() -> std::optional<std::uint64_t> { return std::uint64_t{1} << 30; };
+        log.AddPresent(start, std::nullopt, vram);
+        log.AddPresent(start + 20ms, 1000000, vram);
+        log.AddPresent(start + 30ms, 5000000, vram);
+    }
+    std::ifstream input(path);
+    const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    input.close();
+    std::filesystem::remove(path);
+    Require(text == "build x\nflags y\nfps,frametime,elapsed,gpu_vram_used,frame,gputime\n50.000,20.0000,0,1.0000,1,\n100.000,10.0000,10000000,1.0000,2,4.0000\n", "the frame log is not as its scorers read it: " + text);
+}
+
 int main(int argc, char** argv) {
     ColorblindPaletteChangesOnlyGraphAndAccent();
     try {
+        RunFlagsHidePathsSecretsAndAccounts();
+        FrameLogWritesOneRowPerPresentWithMangoHudColumns();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu" || mode == "cost"), "unknown performance-overlay test mode");
         if (mode == "device-selection-cpu") {

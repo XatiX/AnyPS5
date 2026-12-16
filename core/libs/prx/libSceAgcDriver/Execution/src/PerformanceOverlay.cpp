@@ -906,10 +906,7 @@ OverlayCorner PerformanceOverlay::Corner() {
 
 void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info) {
     restartIfToggled();
-    if (page == 2) {
-        noteDetailPresent(at, info);
-        return;
-    }
+    if (page == 2) noteDetailPresent(at, info);
     const auto packets = PacketCounters::Sum();
     statistics.AddPresent(at, OverlayCounters{PerformanceCounters::GpuEnabled() ? PerformanceCounters::GpuNanoseconds() : 0, PerformanceCounters::DriverEnabled() ? PerformanceCounters::DriverNanoseconds() : 0, packets.draws, packets.dispatches, PerformanceCounters::Pipelines()});
     if (!startedAt) startedAt = at;
@@ -941,6 +938,10 @@ void PerformanceOverlay::sampleFigures(const OverlayPresentInfo& info) {
     hostSampler->Request();
 }
 
+std::string OverlayBuildText() {
+    return std::string(APS5_TRACE_COMMIT) + (APS5_TRACE_DIRTY == 1 ? "+dirty " : " ") + APS5_BUILD_INFO;
+}
+
 OverlayFrameFigures PerformanceOverlay::Figures() const {
     OverlayFrameFigures figures;
     figures.fps = statistics.Fps();
@@ -954,7 +955,9 @@ OverlayFrameFigures PerformanceOverlay::Figures() const {
     // The presentation's one upscaler.
     if (upscaled) figures.gpu.upscaler = "FSR 1";
     figures.graph = history.Recent(GraphFrames);
-    figures.build = APS5_TRACE_COMMIT;
+    figures.build = OverlayBuildText();
+    figures.flags = runFlags;
+    if (page == 2) figures.details = ComposeOverlayDetails(detailSample).lines;
     if (startedAt) figures.runSeconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(*presentedAt - *startedAt).count());
     figures.frame = frames;
     return figures;
@@ -984,7 +987,6 @@ void PerformanceOverlay::restartIfToggled() {
 
 void PerformanceOverlay::noteDetailPresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info) {
     PerformanceTrace::BindThread("presenter");
-    statistics.AddPresent(at, OverlayCounters{0, 0, 0, 0, PerformanceCounters::Pipelines()});
     if (info.displayAddress != 0 && info.displayAddress == detail.lastDisplayAddress) ++detail.repeats;
     detail.lastDisplayAddress = info.displayAddress;
     ++detail.tracePresents;
@@ -1136,7 +1138,6 @@ VkPipeline PerformanceOverlay::pipeline(VkRenderPass compatible) {
 }
 
 OverlayRect PerformanceOverlay::Record(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout) {
-    if (page == 2) return Record(commands, slot, destination, format, colorSpace, extent, initialLayout, finalLayout, ComposeOverlayDetails(detailSample), Corner());
     return RecordFrameStats(commands, slot, destination, format, colorSpace, extent, initialLayout, finalLayout, Corner());
 }
 

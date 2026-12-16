@@ -142,6 +142,10 @@ struct OverlayFrameFigures {
     std::string build;
     std::uint64_t runSeconds = 0;
     std::uint64_t frame = 0;
+    // The run settings, one "NAME=value" each, drawn under the sections; absent: no block.
+    std::optional<std::vector<std::string>> flags;
+    // Extra lines of the second page.
+    std::vector<std::string> details;
 };
 
 struct OverlayPanel {
