@@ -7,7 +7,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Programs.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "Recompiler.hpp"
@@ -680,6 +682,47 @@ ShaderRecompiler::SpirvTarget BufferTarget() {
     return target;
 }
 
+void testComputeCalleeReplacement() {
+    alignas(256) static constexpr std::array<std::uint32_t, 64> caller{
+        0x7e020280u, 0xbe8e0300u, 0xbe8f0301u, 0xbe8e210eu, 0x34040082u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    Page callee{};
+    callee.words[0] = 0x4a020285u;
+    callee.words[1] = 0xbe80200eu;
+    Page output{};
+    const auto address = Address(caller.data());
+    AgcDriver::QueueState queue;
+    queue.shader = {{0x207, 64u}, {0x208, 1u}, {0x209, 1u}, {0x20c, static_cast<std::uint32_t>(address >> 8u)},
+                    {0x20d, static_cast<std::uint32_t>(address >> 40u)}, {0x213, 8u << 1u},
+                    {0x240, Low(&callee)}, {0x241, High(&callee)}, {0x242, 0u}, {0x243, 0u},
+                    {0x244, Low(&output)}, {0x245, High(&output)}, {0x246, 256u}, {0x247, 0x31016facu}};
+    const AgcDriver::DriverDetail::ShaderRegistry registry;
+    const AgcDriver::Graphics::Context context{};
+    const auto target = BufferTarget();
+    TemplateTable templates(1u << 20u);
+    const ProgramInputs inputs{queue, registry, context, target, false, &templates, false, &target, &target};
+    const auto build = [&](ProgramSet& programs) {
+        std::string reason;
+        if (!BuildComputeProgram(inputs, {1u, 1u, 1u, 0x8041u}, programs, reason)) {
+            Expect(false, "compute call refused before dispatch: " + reason);
+            return false;
+        }
+        if (programs.stages.size() != 1u || !programs.stages.front().result) {
+            Expect(false, "compute call produced no program");
+            return false;
+        }
+        Expect(std::ranges::any_of(programs.decodeReads, [&](const auto& read) {
+            return read.first == Address(&callee) && read.second == 8u;
+        }), "compute call omitted the callee from its decode reads");
+        return true;
+    };
+    ProgramSet first, second;
+    if (!build(first)) return;
+    callee.words[0] = 0x4a020281u;
+    if (!build(second)) return;
+    Expect(!(first.stages.front().result->spirv.ContentHash() == second.stages.front().result->spirv.ContentHash()),
+           "compute call reused the old module after the callee changed at the same address");
+}
+
 struct CaptureMemory {
     Page root;
     Page middle;
@@ -1248,6 +1291,7 @@ int main() {
     testPoisonAndDifference();
     testEviction();
     testEquivalenceWithBuilders();
+    testComputeCalleeReplacement();
     testMovedTargets();
     testTargetOverlaps();
     testIndirectDraws();

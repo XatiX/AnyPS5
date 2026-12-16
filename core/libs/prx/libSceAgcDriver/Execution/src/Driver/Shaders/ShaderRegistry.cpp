@@ -986,6 +986,10 @@ ShaderRecompiler::RectListShaders DrawRectangle(const ShaderSnapshot& front, con
     return PreparedRectangle(front, vertexId, fragmentId);
 }
 
+bool MayContainSwappc(std::span<const std::uint32_t> code) {
+    return std::any_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; });
+}
+
 struct UserDataCallSites {
     std::shared_ptr<const std::vector<std::uint32_t>> code;
     ShaderRecompiler::RdnaProgram program;
@@ -1139,9 +1143,13 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
     if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
     if (!split) {
         for (const auto& [address, count] : dependency->runs) {
+            const auto base = descriptor.Base48();
+            if (address < base || address - base > table.size() || count > (table.size() - (address - base)) / sizeof(std::uint32_t)) {
+                throw std::runtime_error("its call table dependency extends outside the captured table");
+            }
             const auto offset = dependency->words.size();
             dependency->words.resize(offset + count);
-            std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
+            std::memcpy(dependency->words.data() + offset, table.data() + (address - base), count * sizeof(std::uint32_t));
         }
         RecordLinkDependency(std::move(dependency), dependencies);
     }
@@ -1197,7 +1205,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     const bool gcnVertex = ShaderRecompiler::GcnGuestShaders() && request.shader.stage == ShaderRecompiler::ShaderStage::Vertex;
     if (request.shader.stage != ShaderRecompiler::ShaderStage::Compute && !gcnVertex) return nullptr;
     const auto code = request.shader.code;
-    if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
+    if (!MayContainSwappc(code)) return nullptr;
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
     const auto addressOf = [&](const ShaderRecompiler::UserDataCall& call) {
         const auto slot = call.userDataRegister - swappc.userDataBaseRegister;
@@ -1432,7 +1440,7 @@ std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words
 std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead) {
     if (!SplitTableCallsEnabled() || request.shader.stage != ShaderRecompiler::ShaderStage::Compute) return nullptr;
     const auto code = request.shader.code;
-    if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
+    if (!MayContainSwappc(code)) return nullptr;
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
     const auto codeHash = HashWords(0xcbf29ce484222325ull, code);
     struct Site {

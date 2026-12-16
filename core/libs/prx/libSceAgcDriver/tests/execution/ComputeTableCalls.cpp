@@ -153,6 +153,11 @@ int main() {
         Fill();
         for (const bool wave32 : {false, true}) {
             Check(0u, false, wave32, 16u, "the first record's callee with SCC 0");
+            Table[0] = Table[4];
+            Table[1] = Table[5];
+            Check(0u, false, wave32, 32u, "the same table record after replacing its callee");
+            Fill();
+            Check(0u, false, wave32, 16u, "the same table record after restoring its callee");
             Check(0u, true, wave32, 17u, "the first record's callee with SCC 1");
             Check(1u, false, wave32, 32u, "the second record's callee with SCC 0");
             Check(1u, true, wave32, 33u, "the second record's callee with SCC 1");
