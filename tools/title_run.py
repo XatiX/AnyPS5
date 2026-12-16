@@ -1117,7 +1117,39 @@ def reset_work(work):
     work.mkdir(parents=True)
 
 
+def windows_unified(platform, build):
+    cache = build / "CMakeCache.txt"
+    return (platform == "windows" and cache.is_file()
+            and "ANYPS5_GPU_BACKEND:STRING=unified" in cache.read_text(encoding="utf-8-sig").splitlines())
+
+
+def all_executables_framed(report, expected):
+    success = "Red-zone framing: no leaf skipped in any image; the executable is marked as framed"
+    marked = [False]
+    for line in report.split("\n"):
+        if line.startswith("Executable: "):
+            marked.append(False)
+        elif line == success:
+            if marked[-1]:
+                return False
+            marked[-1] = True
+        elif line.startswith("Red-zone framing: the executable is not marked as framed"):
+            return False
+    return len(marked) == expected and all(marked)
+
+
 def prepare(title_id, found, entry, platform, build, work):
+    log_path = work / "relink.log"
+    require_framing = windows_unified(platform, build)
+    if require_framing:
+        options = entry.get("relink", [])
+        if "--autorun" in options:
+            log_path.write_text("Windows Unified cannot use --autorun before verifying framing.\n", encoding="utf-8")
+            return None
+        if any(key.upper() == "APS5_NO_PROTECT_TRACKING" for key in (*os.environ, *entry.get("env", {}))):
+            log_path.write_text("Windows Unified requires APS5_NO_PROTECT_TRACKING to be unset.\n", encoding="utf-8")
+            return None
+        entry = {**entry, "relink": ["--frame-red-zone", *(arg for arg in options if arg != "--frame-red-zone")]}
     package = found["package"]
     source = work / "input"
     stage_inputs(package, entry, source)
@@ -1126,7 +1158,6 @@ def prepare(title_id, found, entry, platform, build, work):
     remaining = stage_other_modules(package, entry, source, kept, shipped)
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
-    log_path = work / "relink.log"
     with log_path.open("w", encoding="utf-8") as log:
         command = [str(relinker), *relink_args(entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)]
         relinked = retry_while_locked(lambda: subprocess.run(command, stdout=log, stderr=subprocess.STDOUT), f"cannot start {relinker}")
@@ -1134,12 +1165,16 @@ def prepare(title_id, found, entry, platform, build, work):
         return None
     discovered = []
     log_offset = 0
-    while remaining:
+    while remaining or require_framing:
         with log_path.open("rb") as log:
             log.seek(log_offset)
-            round_log = log.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            round_log = log.read().decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         needed = needed_module_dirs(round_log, remaining)
         if not needed:
+            if require_framing and (not executable.is_file() or not all_executables_framed(round_log, 1 + command.count("--executable"))):
+                with log_path.open("a", encoding="utf-8") as log:
+                    log.write("\nWindows Unified requires confirmed red-zone framing for every executable in the final conversion.\n")
+                return None
             break
         for directory in needed:
             remaining.pop(directory)

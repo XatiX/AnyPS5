@@ -117,6 +117,14 @@ Windows output:
 relinker --windows source/input.elf app.exe
 ```
 
+For a Windows build with `ANYPS5_GPU_BACKEND=unified`, use the following command.
+
+```sh
+relinker --windows --frame-red-zone source/input.elf app.exe
+```
+
+Before starting the title, check that the final conversion reports `no leaf skipped in any image` and marks every executable as framed. A count of zero skips in guest modules alone does not cover the executable. Leave `APS5_NO_PROTECT_TRACKING` unset and never force tracking on an unframed executable. The title runner adds the flag for this build, checks the final conversion and saves failures in `relink.log`. It refuses `--autorun` because that would start the title before the check.
+
 macOS output (x86-64 Mach-O, which runs under Rosetta on Apple silicon):
 
 ```sh
