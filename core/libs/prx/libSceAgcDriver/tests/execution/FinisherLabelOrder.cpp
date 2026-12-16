@@ -4,6 +4,17 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
+#if defined(ANYPS5_UNIFIED)
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
+#include <chrono>
+#include <future>
+#include <memory>
+#include <string_view>
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -106,10 +117,102 @@ void WaitLabel(std::vector<std::uint32_t>& commands, std::uint32_t index, std::u
     commands.insert(commands.end(), {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), value, 0xffffffffu, 0x19u});
 }
 
+#if defined(ANYPS5_UNIFIED)
+void CheckIdleStores(bool threaded) {
+    namespace U = AgcDriver::Unified;
+    using namespace std::chrono_literals;
+    Require(U::Intake::Takes() && U::Record::RecordActive() && U::Loop::OwnsLoop(), "expected the unified loop");
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto submit = [](std::vector<std::uint32_t>& words) {
+        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "label submission failed");
+    };
+    std::vector<std::uint32_t> commands;
+    WriteLabel(commands, 2, 0xaceu);
+    submit(commands);
+    AgcDriverWaitIdle_nid_postfix();
+    U::Record::DrainHostCopies();
+    Require(LabelMemory[2] == 0xaceu, "warmup label never arrived");
+    const auto [accepted, completed] = driver.SerialProgress();
+    Require(accepted == completed, "warmup still in flight");
+    const auto before = U::Loop::Counts();
+
+    std::promise<void> armed;
+    std::promise<void> returned;
+    struct Gate {
+        bool armed;
+        bool returned;
+        std::uint32_t first;
+        std::uint32_t later;
+    };
+    auto gate = std::make_shared<std::promise<Gate>>();
+    auto released = gate->get_future();
+    auto entered = std::make_shared<std::promise<bool>>();
+    auto running = entered->get_future();
+    U::Record::AfterLandings([entered, gate, start = armed.get_future().share(), done = returned.get_future().share()] {
+        const bool worker = U::Record::OnHostCopyThread();
+        entered->set_value(worker);
+        if (!worker) return;
+        const bool started = start.wait_for(10s) == std::future_status::ready;
+        const bool early = started && done.wait_for(1s) == std::future_status::ready;
+        gate->set_value({started, early, LabelMemory[0], LabelMemory[1]});
+    });
+    Require(running.wait_for(5s) == std::future_status::ready && running.get() == threaded, "wrong host copy path");
+
+    commands.clear();
+    WriteLabel(commands, 0, 0x100u);
+    WaitLabel(commands, 0, 0x100u);
+    WriteLabel(commands, 1, 0x201u);
+    submit(commands);
+    Require(driver.WaitIdleFor(5s), "submission end did not reach the loop");
+    const auto [submitted, finished] = driver.SerialProgress();
+    const auto after = U::Loop::Counts();
+    Require(submitted == accepted + 1 && finished == submitted, "missing accepted or completed serial");
+    Require(after.labels == before.labels + 2 && after.waits == before.waits + 1 && after.refused == before.refused,
+            "expected two stores and one wait without refusals");
+    const auto table = after.waitsFromTable - before.waitsFromTable;
+    const auto guest = after.waitsFromGuest - before.waitsFromGuest;
+    Require(table == (threaded ? 1u : 0u) && guest == (threaded ? 0u : 1u), "wait took the wrong path");
+    auto observed = std::make_shared<std::promise<std::array<std::uint32_t, 2>>>();
+    auto values = observed->get_future();
+    U::Record::AfterLandings([observed] { observed->set_value({LabelMemory[0], LabelMemory[1]}); });
+    Require((values.wait_for(0s) == std::future_status::ready) != threaded, "unexpected visibility before idle");
+    armed.set_value();
+    AgcDriverWaitIdle_nid_postfix();
+    const bool visible = values.wait_for(0s) == std::future_status::ready;
+    returned.set_value();
+    U::Record::DrainHostCopies();
+    Require(values.wait_for(0s) == std::future_status::ready, "host observation never ran");
+    const auto landed = values.get();
+    std::cerr << "accepted=" << submitted << " completed=" << finished << " stores=2 table=" << table << " guest=" << guest
+              << " visible_at_idle=" << visible << " landed=" << landed[0] << "," << landed[1] << '\n';
+    Require(landed[0] == 0x100u && landed[1] == 0x201u && LabelMemory[2] == 0xaceu, "missing or overwritten guest store");
+    if (threaded) {
+        const auto held = released.get();
+        std::cerr << "idle_returned_while_held=" << held.returned << " held_words=" << held.first << "," << held.later << '\n';
+        Require(held.armed && held.first == 0 && held.later == 0, "host copy gate did not hold both guest stores");
+        Require(!held.returned, "idle returned while both guest stores were still pending");
+    }
+    Require(visible, "idle returned before the queued guest stores were observed");
+}
+#endif
+
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+#if defined(ANYPS5_UNIFIED)
+        if (argc == 2) {
+            const std::string_view mode = argv[1];
+            Require(mode == "--threaded" || mode == "--inline", "unknown label mode");
+            CheckIdleStores(mode == "--threaded");
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+#else
+        static_cast<void>(argv);
+#endif
+        if (argc != 1) return 1;
         bool libraries = false;
         {
             const auto device = OpenVulkanTestDevice();

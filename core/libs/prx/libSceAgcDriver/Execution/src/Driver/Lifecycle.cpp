@@ -23,6 +23,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #endif
 #include <atomic>
@@ -363,6 +364,9 @@ void Driver::WaitIdle() {
         ReportFailure(waitFailure);
         std::rethrow_exception(waitFailure);
     }
+#if ANYPS5_UNIFIED
+    Unified::Record::WaitForPriorHostCopies();
+#endif
     raiseIndirectFault();
     std::lock_guard lock(mutex);
     rethrowFailure();

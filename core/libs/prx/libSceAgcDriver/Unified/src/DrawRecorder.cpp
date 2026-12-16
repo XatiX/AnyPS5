@@ -78,6 +78,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -15643,6 +15644,14 @@ void AfterLandings(std::function<void()> action) {
 
 bool OnHostCopyThread() {
     return onHostCopyThread;
+}
+
+void WaitForPriorHostCopies() {
+    if (!usesHostCopyThread() || onHostCopyThread || batchLandings().pending.load(std::memory_order_acquire) == 0u) return;
+    auto marker = std::make_shared<std::promise<void>>();
+    auto reached = marker->get_future();
+    AfterLandings([marker] { marker->set_value(); });
+    reached.get();
 }
 
 void DrainHostCopies() {

@@ -64,6 +64,7 @@ void NoteCaptureEvent(std::string line);
 void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing);
 void AfterLandings(std::function<void()> action);
 [[nodiscard]] bool OnHostCopyThread();
+void WaitForPriorHostCopies();
 void DrainHostCopies();
 [[nodiscard]] bool IdleStores();
 struct IndirectPrepatchItem {
