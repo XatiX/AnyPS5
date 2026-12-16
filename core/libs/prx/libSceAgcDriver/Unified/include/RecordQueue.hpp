@@ -41,6 +41,7 @@ struct Item {
     std::uint32_t sampleDumpBlocks = 0;
     std::vector<std::byte> payload;
     std::shared_ptr<const Graphics::ColorMetadataPass> colorMetadataPass;
+    const char* offsetRefusal = nullptr;
 };
 
 struct QueueCounts {

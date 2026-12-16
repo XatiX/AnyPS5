@@ -1210,6 +1210,107 @@ void testIndirectDraws() {
     Expect(Plans::Difference(replayed, rewritten).empty(), "indirect: the resolve does not depend on the argument words");
     const auto rewrittenFacts = IndirectFacts(queue, movedPacket);
     Expect(rewrittenFacts.has_value() && rewrittenFacts->indirectAddress == movedFacts->indirectAddress && rewrittenFacts->indirectBytes == movedFacts->indirectBytes && rewrittenFacts->instanceCount == movedFacts->instanceCount && rewrittenFacts->indexCount == movedFacts->indexCount, "indirect: the decoded draw facts do not read the argument words");
+
+    constexpr std::uint32_t VertexWord = 5u;
+    constexpr std::uint32_t InstanceWord = 6u;
+    constexpr std::uint32_t UserData = 0x240u;
+    auto folded = std::make_shared<ShaderRecompiler::RecompileResult>(*plan.stages.front().program.result);
+    folded->vertexOffsetSgpr = static_cast<std::int32_t>(8u + VertexWord);
+    folded->instanceOffsetSgpr = static_cast<std::int32_t>(8u + InstanceWord);
+    plan.stages.front().program.result = folded;
+    s.list->result = folded;
+    const auto replayWith = [&](std::uint32_t vertex, std::uint32_t instance) {
+        s.userData[VertexWord] = vertex;
+        s.userData[InstanceWord] = instance;
+        s.Load();
+        ResolvedDraw draw;
+        ExpectMiss(Plans::Replay(plan, s.Live(), draw, check), Plans::Miss::None, "offsets: new offset words replay");
+        return draw;
+    };
+    const auto indirectDraw = [](std::uint32_t vertexLocation, std::uint32_t instanceLocation) {
+        AgcDriver::Pm4::DrawParameters draw{0, 3, 4, 0, 0, true};
+        draw.indirect.emplace();
+        draw.indirect->recordBytes = 20u;
+        draw.indirect->count = 1u;
+        draw.indirect->baseVertexLocation = vertexLocation;
+        draw.indirect->startInstanceLocation = instanceLocation;
+        draw.indirect->drawIndexLocation = 0x280u;
+        return draw;
+    };
+    using Rule = AgcDriver::Pm4::DrawParameters::IndirectDraw::Rule;
+    for (const auto& [vertex, instance] : {std::pair{4u, 1u}, std::pair{260u, 7u}}) {
+        const auto draw = replayWith(vertex, instance);
+        AgcDriver::Pm4::DrawParameters direct{0, 3, 4, 1, 0, true};
+        direct.firstVertex = 10u;
+        Expect(ApplyDrawOffsets(draw, direct) == nullptr, "offsets: valid draw accepted");
+        Expect(direct.firstVertex == 10u + vertex && direct.firstInstance == instance, "offsets: a replayed direct draw takes its own user words, not the learning draw's");
+        auto unnamed = indirectDraw(0x280u, 0x280u);
+        Expect(ApplyDrawOffsets(draw, unnamed) == nullptr, "offsets: valid draw accepted");
+        Expect(unnamed.indirect->vertexRule == Rule::Constant && unnamed.indirect->vertexConstant == vertex && unnamed.indirect->instanceRule == Rule::Constant && unnamed.indirect->instanceConstant == instance, "offsets: an indirect draw that names no registers draws with its user words");
+        auto named = indirectDraw(UserData + VertexWord, UserData + InstanceWord);
+        Expect(ApplyDrawOffsets(draw, named) == nullptr, "offsets: valid draw accepted");
+        Expect(named.indirect->vertexRule == Rule::InPlace && named.indirect->instanceRule == Rule::InPlace, "offsets: an indirect draw that names the folded registers draws with each record's values");
+        auto crossed = indirectDraw(UserData + InstanceWord, 0x280u);
+        Expect(ApplyDrawOffsets(draw, crossed) != nullptr, "offsets: crossed register refused");
+        Expect(crossed.indirect->vertexRule == Rule::Constant && crossed.indirect->vertexConstant == vertex, "offsets: a base vertex written to another register does not replace the folded one");
+    }
+    auto unfolded = std::make_shared<ShaderRecompiler::RecompileResult>(*folded);
+    unfolded->vertexOffsetSgpr = -1;
+    unfolded->instanceOffsetSgpr = -1;
+    plan.stages.front().program.result = unfolded;
+    s.list->result = unfolded;
+    const auto plain = replayWith(33u, 2u);
+    AgcDriver::Pm4::DrawParameters direct{0, 3, 4, 1, 0, true};
+    direct.firstVertex = 10u;
+    Expect(ApplyDrawOffsets(plain, direct) == nullptr, "offsets: valid draw accepted");
+    Expect(direct.firstVertex == 10u && direct.firstInstance == 0u, "offsets: a program that adds its user words itself gets no second offset from the draw");
+    auto named = indirectDraw(UserData + VertexWord, UserData + InstanceWord);
+    Expect(ApplyDrawOffsets(plain, named) == nullptr, "offsets: valid draw accepted");
+    Expect(named.indirect->vertexRule == Rule::Constant && named.indirect->vertexConstant == 0u && named.indirect->instanceRule == Rule::Constant && named.indirect->instanceConstant == 0u, "offsets: an indirect draw of such a program adds no offset either");
+
+    const auto refused = [&](ShaderRecompiler::RecompileResult result, const AgcDriver::Pm4::DrawParameters& draw, bool firstInstance = true) {
+        auto program = plain;
+        program.stages.front().program.result = std::make_shared<ShaderRecompiler::RecompileResult>(std::move(result));
+        auto parameters = draw;
+        return ApplyDrawOffsets(program, parameters) != nullptr || (!firstInstance && NeedsIndirectFirstInstance(parameters));
+    };
+    const auto bothNamed = indirectDraw(UserData + VertexWord, UserData + InstanceWord);
+    const auto noneNamed = indirectDraw(0x280u, 0x280u);
+    Expect(!refused(*folded, bothNamed) && !refused(*folded, noneNamed), "offsets: records that write the folded registers, or none, are drawn");
+    auto observed = *folded;
+    observed.instanceOffsetShared = true;
+    Expect(refused(observed, bothNamed), "offsets: do not expose stale registers to other shader instructions");
+    auto missing = *folded;
+    missing.vertexOffsetSgpr = 100;
+    Expect(refused(missing, noneNamed), "offsets: a missing user word is refused");
+    plan.stages.front().program.result = folded;
+    s.list->result = folded;
+    auto limit = replayWith(1u, 0u);
+    direct.firstVertex = 0x7fffffffu;
+    Expect(ApplyDrawOffsets(limit, direct) != nullptr, "offsets: signed indexed overflow refused");
+    direct.firstVertex = 0xffffffffu;
+    direct.indexed = false;
+    Expect(ApplyDrawOffsets(limit, direct) != nullptr, "offsets: unsigned vertex overflow refused");
+    direct.indexed = true;
+    Expect(ApplyDrawOffsets(limit, direct) == nullptr && direct.firstVertex == 0u, "offsets: negative indexed base is signed");
+    Expect(refused(*folded, indirectDraw(UserData + InstanceWord, UserData + VertexWord)), "offsets: records that write another register than the fetch adds are refused");
+    auto conflict = *folded;
+    conflict.vertexOffsetSgpr = -1;
+    conflict.vertexOffsetConflict = true;
+    Expect(refused(conflict, bothNamed) && !refused(conflict, noneNamed), "offsets: fetches that disagree on the offset register are refused only when records write one");
+    auto reads = *unfolded;
+    reads.userDataRegisterReads = std::uint64_t{1} << VertexWord;
+    Expect(refused(reads, bothNamed) && !refused(reads, noneNamed), "offsets: a shader that reads a register the records write is refused");
+    reads.userDataRegisterReads = 0u;
+    Expect(!refused(reads, bothNamed), "offsets: registers nobody reads do not matter");
+    Expect(!refused(reads, bothNamed, false), "offsets: a start instance nobody adds is overwritten with 0, which every device takes");
+    auto shifted = bothNamed;
+    shifted.indexed = false;
+    shifted.indirect->indxOffset = 4u;
+    Expect(refused(*folded, shifted), "offsets: an index offset beside a base vertex from each record is refused");
+    shifted.indexed = true;
+    Expect(!refused(*folded, shifted), "offsets: an indexed draw ignores the index offset");
+    Expect(refused(*folded, bothNamed, false) && !refused(*unfolded, noneNamed, false), "offsets: a first instance is refused on a device without one in indirect draws");
 }
 
 void benchmarkTargets() {

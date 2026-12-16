@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,6 +56,15 @@ struct ResolvedStage {
     std::vector<KnownBufferMemo> knownBuffers;
 };
 
+struct DrawOffsets {
+    std::uint32_t firstUserSgpr = 0;
+    std::uint32_t userDataBase = 0;
+    std::uint32_t hiddenUserWords = 0;
+    std::uint32_t userWords = 0;
+    std::uint32_t vertexWord = 0;
+    std::uint32_t instanceWord = 0;
+};
+
 struct ResolvedDraw {
     Operation operation;
     std::vector<ResolvedStage> stages;
@@ -68,7 +78,12 @@ struct ResolvedDraw {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> decodeReads;
     mutable std::vector<std::uint64_t> readHashes;
     std::shared_ptr<const void> lanePlan;
+    DrawOffsets offsets;
 };
+
+[[nodiscard]] DrawOffsets OffsetsOf(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> userData, std::uint32_t firstUserSgpr, std::uint32_t userDataBase, std::uint32_t hiddenUserWords);
+[[nodiscard]] const char* ApplyDrawOffsets(const ResolvedDraw& draw, Pm4::DrawParameters& parameters);
+[[nodiscard]] bool NeedsIndirectFirstInstance(const Pm4::DrawParameters& parameters);
 
 [[nodiscard]] std::uint64_t HashGuestRange(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] bool ChecksReads(std::uint64_t codeAddress);

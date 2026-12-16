@@ -1440,7 +1440,9 @@ private:
         if (RecordTape::CensusActive()) RecordTape::NoteOperation(*item.resolved, false);
         std::string reason;
         stage("draw precheck");
-        if (!Record::RecordPrecheck(*item.resolved, *item.parameters, reason)) {
+        if (item.offsetRefusal) reason = item.offsetRefusal;
+        else if (!device.graphicsContextRef().drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*item.parameters)) reason = "indirect draw: the device takes no first instance";
+        if (!reason.empty() || !Record::RecordPrecheck(*item.resolved, *item.parameters, reason)) {
             Record::RefuseUnrecorded("draw", codeOf(item), reason);
             totals().refused.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1513,6 +1515,7 @@ private:
                     if ((passOpen || !selfNeedsPrepatch) && !samePassTargets(*item.resolved->state, *next.resolved->state)) return false;
                     if (hasNonTargetWrite(*next.resolved)) return false;
                     if (next.parameters->indirect.has_value()) {
+                        if (next.offsetRefusal || (!drawContext.drawIndirectFirstInstance && Resolve::NeedsIndirectFirstInstance(*next.parameters))) return false;
                         const auto& ind = *next.parameters->indirect;
                         const auto indBytes = std::max<std::uint64_t>(static_cast<std::uint64_t>(ind.count) * ind.stride, ind.recordBytes);
                         if (overlapsTargets(ind.arguments, indBytes)) return false;
