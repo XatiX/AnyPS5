@@ -30,7 +30,11 @@ bool hashesBusyOncePerFrame() {
 
 }
 
-std::uint8_t PageTable::noteWritten(Region& region, std::size_t slot, std::uint32_t epoch) {
+std::uint8_t PageTable::noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch) {
+    const auto slot = slotOf(page);
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    if ((region.failedOpen[slot / 64].load(std::memory_order_acquire) & bit) != 0u) return 0;
+    if (streams) noteStreamWrite(region, page);
     auto& streak = region.streak[slot];
     auto& last = region.lastConsume[slot];
     if (last == epoch) {
@@ -213,22 +217,26 @@ void PageTable::drainFaults() {
     }
 }
 
+bool PageTable::beginOpening(Region& region, std::size_t slot, bool requireHash) {
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    if ((region.opening[slot / 64].fetch_or(bit, std::memory_order_acq_rel) & bit) != 0u) return false;
+    openingFaults.fetch_add(1, std::memory_order_acq_rel);
+    region.openingPages.fetch_add(1, std::memory_order_acq_rel);
+    auto expected = PageState::CpuClean;
+    if ((!requireHash || (region.hashed[slot / 64].load(std::memory_order_acquire) & bit) != 0u) &&
+        region.states[slot].compare_exchange_strong(expected, PageState::CpuDirty, std::memory_order_acq_rel)) return true;
+    region.opening[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+    region.openingPages.fetch_sub(1, std::memory_order_acq_rel);
+    openingFaults.fetch_sub(1, std::memory_order_acq_rel);
+    return false;
+}
+
 bool PageTable::BeginWriteFault(std::uint64_t address) {
     const auto page = firstPage(address);
     auto* region = tracked(page);
-    if (region == nullptr) return false;
     const auto slot = slotOf(page);
+    if (region == nullptr || !beginOpening(*region, slot, false)) return false;
     const auto bit = std::uint64_t{1} << (slot % 64);
-    openingFaults.fetch_add(1, std::memory_order_acq_rel);
-    region->openingPages.fetch_add(1, std::memory_order_acq_rel);
-    region->opening[slot / 64].fetch_or(bit, std::memory_order_acq_rel);
-    auto expected = PageState::CpuClean;
-    if (!region->states[slot].compare_exchange_strong(expected, PageState::CpuDirty, std::memory_order_acq_rel)) {
-        region->opening[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
-        region->openingPages.fetch_sub(1, std::memory_order_acq_rel);
-        openingFaults.fetch_sub(1, std::memory_order_acq_rel);
-        return false;
-    }
     const auto pendingAt = [&](std::size_t other) { return (region->faulted[other / 64].load(std::memory_order_relaxed) & (std::uint64_t{1} << (other % 64))) != 0; };
     if ((slot > 0 && pendingAt(slot - 1)) || (slot + 1 < RegionPages && pendingAt(slot + 1))) adjacentFaults.fetch_add(1, std::memory_order_relaxed);
     const auto chunk = slot & ~std::size_t{15};
@@ -243,12 +251,13 @@ bool PageTable::BeginWriteFault(std::uint64_t address) {
     return true;
 }
 
-void PageTable::EndWriteFault(std::uint64_t address) {
+void PageTable::EndWriteFault(std::uint64_t address, bool opened) {
     const auto page = firstPage(address);
     auto* region = tracked(page);
     if (region == nullptr) return;
     const auto slot = slotOf(page);
     const auto bit = std::uint64_t{1} << (slot % 64);
+    if (!opened) region->failedOpen[slot / 64].fetch_or(bit, std::memory_order_release);
     dirtyMutationEpoch.fetch_add(1, std::memory_order_release);
     if ((region->opening[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
         region->openingPages.fetch_sub(1, std::memory_order_acq_rel);
@@ -297,16 +306,7 @@ std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address) {
         if (at == slot) continue;
         const auto bit = std::uint64_t{1} << (at % 64);
         if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean || !test(region->hashed, at)) continue;
-        openingFaults.fetch_add(1, std::memory_order_acq_rel);
-        region->openingPages.fetch_add(1, std::memory_order_acq_rel);
-        region->opening[at / 64].fetch_or(bit, std::memory_order_acq_rel);
-        auto expected = PageState::CpuClean;
-        if (!test(region->hashed, at) || !region->states[at].compare_exchange_strong(expected, PageState::CpuDirty, std::memory_order_acq_rel)) {
-            region->opening[at / 64].fetch_and(~bit, std::memory_order_acq_rel);
-            region->openingPages.fetch_sub(1, std::memory_order_acq_rel);
-            openingFaults.fetch_sub(1, std::memory_order_acq_rel);
-            continue;
-        }
+        if (!beginOpening(*region, at, true)) continue;
         region->unproven[at / 64].fetch_or(bit, std::memory_order_acq_rel);
         region->faultedPages.fetch_add(1, std::memory_order_acq_rel);
         region->faulted[at / 64].fetch_or(bit, std::memory_order_acq_rel);
@@ -403,6 +403,9 @@ PageState PageTable::setState(std::uint64_t page, PageState next) {
         return PageState::CpuClean;
     }
     settle(*region, page, false);
+    const auto bit = std::uint64_t{1} << (slot % 64);
+    auto& failed = region->failedOpen[slot / 64];
+    if ((failed.load(std::memory_order_acquire) & bit) != 0u) failed.fetch_and(~bit, std::memory_order_acq_rel);
     state = cell.exchange(next, std::memory_order_acq_rel);
     account(*region, slot, state, next);
     return state;
@@ -630,8 +633,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         }
         auto& busyUntil = region->busyUntil[slot];
         const auto epoch = framePaced ? frameEpoch : consumeEpoch;
-        const auto streak = noteWritten(*region, slot, epoch);
-        if (streams) noteStreamWrite(*region, page);
+        const auto streak = noteWritten(*region, page, epoch);
         if (busyUntil > epoch) {
             dirty.push_back(page);
             continue;
@@ -787,8 +789,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
             ++counts.rangedPages;
             continue;
         }
-        const auto streak = noteWritten(*region, slot, epoch);
-        if (streams) noteStreamWrite(*region, page);
+        const auto streak = noteWritten(*region, page, epoch);
         if (framePaced && streak >= BusyAfterWrites) {
             setBusy(*region, slot, epoch + BusyConsumes);
             region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);

@@ -166,7 +166,7 @@ public:
     [[nodiscard]] bool HasPendingFaults() const { return pendingFaults.load(std::memory_order_acquire) != 0u || openingFaults.load(std::memory_order_acquire) != 0u; }
     [[nodiscard]] PageTableCounts Counts() const;
     [[nodiscard]] bool BeginWriteFault(std::uint64_t address);
-    void EndWriteFault(std::uint64_t address);
+    void EndWriteFault(std::uint64_t address, bool opened = true);
     [[nodiscard]] bool WaitOpening(std::uint64_t address) const;
     using Hasher = bool (*)(std::uint64_t page, std::uint64_t& hash);
     void SetHasher(Hasher next) { hasher = next; }
@@ -222,6 +222,7 @@ private:
         std::array<std::atomic<PageState>, RegionPages> states{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> faulted{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> opening{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> failedOpen{};
         std::atomic<bool> hasFaults{false};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unproven{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> whole{};
@@ -273,7 +274,8 @@ private:
     PageState setState(std::uint64_t page, PageState next);
     void account(Region& region, std::size_t slot, PageState state, PageState next);
     void settle(Region& region, std::uint64_t page, bool listed);
-    std::uint8_t noteWritten(Region& region, std::size_t slot, std::uint32_t epoch);
+    bool beginOpening(Region& region, std::size_t slot, bool requireHash);
+    std::uint8_t noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch);
     static void forget(Region& region, std::size_t slot);
     static bool streamPage(const Region& region, std::size_t slot) { return ((region.stream.load(std::memory_order_acquire) >> (slot / StreamPages)) & 1u) != 0u; }
     static bool unchangedOpenPage(const Region& region, std::size_t slot) { return ((region.unchangedOpen[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1u) != 0u; }
