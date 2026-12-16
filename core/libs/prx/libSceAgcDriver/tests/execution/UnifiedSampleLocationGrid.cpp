@@ -8,6 +8,8 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "../ViewedGuestBlock.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -164,6 +166,16 @@ void AppendDraw(std::vector<std::uint32_t>& commands, std::uint64_t color, std::
         {0xc8, static_cast<std::uint32_t>(vertex >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertex >> 40u)}, {0x8b, 1u << 1u}, {0x8c, 0},
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00a, 0}, {0x00b, 0},
     };
+    AgcDriver::QueueState queue;
+    queue.userConfig[0x242] = 4;
+    for (const auto& [offset, value] : context) queue.context[offset] = value;
+    for (const auto& [offset, value] : shader) queue.shader[offset] = value;
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    Require(state.leadingSamples && state.samples == 1u && state.customSampleLocations, "expected sample zero of a four-sample guest draw");
+    Require(state.sampleLocationGrid == std::ranges::any_of(locations, [&](auto word) { return (word & 255u) != (locations[0] & 255u); }), "unexpected effective sample grid");
+    for (std::size_t pixelIndex = 0; pixelIndex < locations.size(); ++pixelIndex) {
+        Require(state.sampleLocations[pixelIndex * 8u] == (locations[pixelIndex] & 255u), "sample zero changed during decode");
+    }
     Append(commands, 0x79, {0x242, 4});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
@@ -270,11 +282,13 @@ int main() {
         const auto device = AgcDriver::Unified::Resolve::AttachedDevice();
         Require(device != nullptr, "no attached Unified device");
         const auto& context = device->graphicsContextRef();
-        const auto grid = context.sampleLocationGridSizes[2];
-        std::fprintf(stderr, "4x grid %ux%u, location mask %x, grid mask %x\n", grid.width, grid.height,
+        const auto effectiveGrid = context.sampleLocationGridSizes[0];
+        const auto fourGrid = context.sampleLocationGridSizes[2];
+        std::fprintf(stderr, "guest 4x, effective 1x grid %ux%u, device 4x grid %ux%u, location mask %x, grid mask %x\n",
+                     effectiveGrid.width, effectiveGrid.height, fourGrid.width, fourGrid.height,
                      context.sampleLocationSampleCounts, context.sampleLocationGridSampleCounts);
-        if ((context.sampleLocationSampleCounts & context.sampleLocationGridSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
-            std::puts("skipped, native 2x2 grid at four samples unavailable");
+        if ((context.sampleLocationSampleCounts & context.sampleLocationGridSampleCounts & VK_SAMPLE_COUNT_1_BIT) == 0) {
+            std::puts("skipped, native 2x2 grid for the effective one-sample draw unavailable");
             AgcDriverShutdown_nid_postfix();
             return VulkanTestSkipped;
         }
