@@ -1887,6 +1887,9 @@ def wait_until(condition, seconds=10):
 
 
 class NativeRuntimePreparationTests(unittest.TestCase):
+    framed = "Red-zone framing: no leaf skipped in any image; the executable is marked as framed\n"
+    unframed = "Red-zone framing: the executable is not marked as framed (15 leaves skipped)\n"
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -1903,6 +1906,79 @@ class NativeRuntimePreparationTests(unittest.TestCase):
                      "libTracyClient.so.0.14.1", "libTracyClient.dll", "libTracyClient.0.14.1.dylib", "unrelated.dll", "libunrelated.so"):
             (self.libraries / name).write_bytes(name.encode())
         self.sequence = 0
+
+    def convert(self, *reports, entry=None, platform="windows", backend="unified", inherited=None):
+        (self.build / "CMakeCache.txt").write_text(
+            f"ANYPS5_GPU_BACKEND:STRING={backend}\nCMAKE_CXX_COMPILER:FILEPATH={self.compiler.as_posix()}/g++.exe\n",
+            encoding="utf-8-sig")
+        self.sequence += 1
+        work = self.root / f"convert{self.sequence}"
+        work.mkdir()
+        commands = []
+
+        def relink(command, stdout, **kwargs):
+            commands.append(command)
+            stdout.buffer.write(reports[len(commands) - 1].encode("utf-8"))
+            Path(command[-1]).write_bytes(b"converted fixture")
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.dict(os.environ, inherited or {}, clear=True), patch.object(title_run, "host_is_intel", return_value=False), \
+                patch.object(title_run.subprocess, "run", side_effect=relink):
+            executable = title_run.prepare("PPSA00001", {"package": self.package}, entry or {}, platform, self.build, work)
+        return executable, commands, (work / "relink.log").read_text(encoding="utf-8")
+
+    def test_unified_windows_frames_once_and_other_targets_keep_their_flags(self):
+        for flags in ([], ["--frame-red-zone"], ["--frame-red-zone"] * 2):
+            with self.subTest(flags=flags):
+                executable, commands, _ = self.convert("\ufeff" + self.framed.replace("\n", "\r\n"), entry={"relink": flags})
+                self.assertIsNotNone(executable)
+                self.assertEqual(commands[0][1:-2], ["--windows", "--frame-red-zone"])
+        for platform, backend, flags in (("windows", "anyps5", ["--windows"]), ("linux", "unified", []),
+                                         ("macos", "unified", ["--macos", "--to-rosetta"])):
+            with self.subTest(platform=platform):
+                executable, commands, _ = self.convert("", platform=platform, backend=backend)
+                self.assertIsNotNone(executable)
+                self.assertEqual(commands[0][1:-2], flags)
+
+    def test_unified_windows_requires_exact_success_for_every_executable(self):
+        modules = "Red-zone framing: 2 guest modules, 0 leaves skipped, 0 modules without .eh_frame bounds\n"
+        for report in ("", modules, modules + self.unframed, "prefix " + self.framed, self.framed * 2, self.framed + self.unframed):
+            with self.subTest(report=report):
+                executable, _, log = self.convert(report)
+                self.assertIsNone(executable)
+                self.assertTrue(log.startswith(report))
+                self.assertIn("Windows Unified", log)
+        (self.package / "extra.bin").write_bytes(b"\x7fELF" + bytes(60))
+        entry = {"executables": ["extra.bin"]}
+        extra = "Executable: extra.bin\n"
+        self.assertIsNotNone(self.convert(self.framed + extra + self.framed, entry=entry)[0])
+        for report in (self.framed, extra + self.framed, self.framed * 2 + extra, self.framed + extra + self.unframed):
+            with self.subTest(report=report):
+                self.assertIsNone(self.convert(report, entry=entry)[0])
+
+    def test_unified_windows_verifies_only_the_final_module_scan(self):
+        (self.package / "plugins").mkdir()
+        (self.package / "plugins/plugin.prx").write_bytes(b"\x7fELF" + bytes(60))
+        needed = "Needed module not converted: plugin.prx at plugins/plugin.prx; add --module-dir plugins\n"
+        for first, last, passes in ((self.framed, "", False), (self.framed, self.unframed, False),
+                                    (self.unframed, "\ufeff" + self.framed, True)):
+            with self.subTest(last=last):
+                executable, commands, log = self.convert(first + needed, last)
+                self.assertEqual(len(commands), 2)
+                self.assertTrue(all(command.count("--frame-red-zone") == 1 for command in commands))
+                self.assertIn("--module-dir", commands[1])
+                self.assertIn(needed, log)
+                self.assertEqual(executable is not None, passes)
+
+    def test_unified_windows_refuses_autorun_and_disabled_tracking_before_conversion(self):
+        disabled = "APS5_NO_PROTECT_TRACKING"
+        for entry, inherited, reason in (({"relink": ["--autorun"]}, {}, "--autorun"),
+                                          ({"env": {disabled.lower(): "0"}}, {}, disabled), ({}, {disabled: "0"}, disabled)):
+            with self.subTest(entry=entry):
+                executable, commands, log = self.convert(self.framed, entry=entry, inherited=inherited)
+                self.assertEqual(commands, [])
+                self.assertIsNone(executable)
+                self.assertIn(reason, log)
 
     def prepare(self, platform, cache="APS5_ENABLE_TRACY:BOOL=OFF\n"):
         (self.build / "CMakeCache.txt").write_text(
