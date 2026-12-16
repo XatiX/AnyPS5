@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <latch>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -668,47 +669,56 @@ void testPageTableFastScansAndConsumeCallbacks() {
     static_cast<void>(table.ConsumeDirty(changes));
 
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> fullSpan{{{base, bytes}}};
-    std::atomic<bool> probeActive{false};
+    std::atomic<std::uint64_t> window{0};
     std::atomic<bool> stopReader{false};
-    std::atomic<std::uint64_t> badClean{0};
+    std::latch firstSweep{1};
+    std::array<unsigned, 4> samples{};
+    std::array<unsigned, 4> badClean{};
     std::thread reader([&] {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+        bool started = false;
         while (!stopReader.load(std::memory_order_acquire)) {
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            if (table.NoDirtyIn(fullSpan, 262144u) && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            if (table.NoFreshDirtyIn(base, bytes, 262144u, true) && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            if (table.NoFaultsIn(base, bytes, 262144u) && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!probeActive.load(std::memory_order_acquire)) continue;
-            std::uint64_t q = 0;
-            std::uint64_t l = 0;
-            table.DirtyRangesIn(fullSpan, true, out, q, l);
-            if (q != 0u && probeActive.load(std::memory_order_acquire)) {
-                badClean.fetch_add(1u, std::memory_order_relaxed);
+            const auto probe = [&](std::size_t index, auto&& looksClean) {
+                const auto before = window.load(std::memory_order_acquire);
+                if ((before & 1u) == 0u) return;
+                const bool clean = looksClean();
+                if (window.load(std::memory_order_acquire) != before) return;
+                ++samples[index];
+                if (clean) ++badClean[index];
+            };
+            probe(0, [&] { return table.NoDirtyIn(fullSpan, 262144u); });
+            probe(1, [&] { return table.NoFreshDirtyIn(base, bytes, 262144u, true); });
+            probe(2, [&] { return table.NoFaultsIn(base, bytes, 262144u); });
+            probe(3, [&] {
+                std::uint64_t q = 0;
+                std::uint64_t l = 0;
+                table.DirtyRangesIn(fullSpan, true, out, q, l);
+                return q != 0u;
+            });
+            if (!started && samples[0] != 0u) {
+                started = true;
+                firstSweep.count_down();
             }
         }
     });
 
-    for (int iter = 0; iter < 500; ++iter) {
+    for (int iter = 0; iter < 20000; ++iter) {
         Expect(table.BeginWriteFault(target), "DAG stress BeginWriteFault succeeds");
-        probeActive.store(true, std::memory_order_release);
+        window.fetch_add(1u, std::memory_order_release);
+        if (iter == 0) firstSweep.wait();
         table.EndWriteFault(target);
         table.MarkWatched(target, PageBytes, 1u);
-        probeActive.store(false, std::memory_order_release);
+        window.fetch_add(1u, std::memory_order_release);
         table.ClearWatched(target, PageBytes);
         changes.clear();
         static_cast<void>(table.ConsumeDirty(changes));
     }
     stopReader.store(true, std::memory_order_release);
     reader.join();
-    Expect(badClean.load(std::memory_order_acquire) == 0u, "zero false-clean results across concurrent DAG transitions");
+    std::printf("dirty scans samples=%u,%u,%u,%u false_clean=%u,%u,%u,%u\n",
+                samples[0], samples[1], samples[2], samples[3], badClean[0], badClean[1], badClean[2], badClean[3]);
+    for (auto count : samples) Expect(count != 0u, "each concurrent dirty query must be sampled");
+    Expect(badClean == std::array<unsigned, 4>{}, "zero false-clean results across concurrent DAG transitions");
 
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> targetSpan{{{target, PageBytes}}};
     table.AdvanceFrame();
