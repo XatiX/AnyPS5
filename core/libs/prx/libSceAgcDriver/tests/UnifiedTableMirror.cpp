@@ -127,8 +127,16 @@ void testNewTablesInheritTheirPredecessor() {
     const auto base = changed->map[Abi::HeaderElementBase];
     const auto firstBase = first->map[Abi::HeaderElementBase];
     Expect(changed->map[base] == first->map[firstBase] && changed->map[base + 2u] == first->map[firstBase + 2u] && changed->map[base + 1u] != first->map[firstBase + 1u], "kept elements keep their slots and the new one takes another slot");
-    static_cast<void>(fixture.mirror.Build(Tables({1u, 2u}), reason));
-    Expect(fixture.mirror.Counts().inherited == 2u, "a table with another map does not inherit");
+    const auto shrunk = fixture.mirror.Build(Tables({1u, 2u}), reason);
+    Expect(shrunk != nullptr && shrunk->lineage == first->lineage && fixture.mirror.Counts().inherited == 2u, "a shrinking table with the same shape inherits and keeps lineage");
+    if (shrunk != nullptr) {
+        const auto shrunkBase = shrunk->map[Abi::HeaderElementBase];
+        Expect(shrunk->map[shrunkBase] == first->map[firstBase], "shrinking keeps unchanged elements");
+    }
+    auto other = Tables({1u, 2u});
+    other->map[Abi::HeaderTableCount] = 8u;
+    static_cast<void>(fixture.mirror.Build(other, reason));
+    Expect(fixture.mirror.Counts().inherited == 2u, "a table with another shape does not inherit");
 }
 
 void testSpansCoalesce() {
@@ -351,6 +359,27 @@ void testElementIndexUpdateFollowsMovedElements() {
     Expect(found.size() == 1u && found[0] == 6u, "Changed still reports unmoved elements");
 }
 
+void testInheritedTablesMatchShiftedAndAlternating() {
+    Fixture fixture;
+    std::string reason;
+    std::vector<std::uint32_t> wordsA;
+    for (std::uint32_t i = 1u; i <= 100u; ++i) wordsA.push_back(i);
+    const auto tableA1 = fixture.mirror.Build(Tables(wordsA), reason);
+    Expect(tableA1 != nullptr, "initial 100-element table mirrors");
+    std::vector<std::uint32_t> wordsShifted{999u};
+    wordsShifted.insert(wordsShifted.end(), wordsA.begin(), wordsA.end());
+    const auto tableShifted = fixture.mirror.Build(Tables(wordsShifted), reason);
+    Expect(tableShifted != nullptr && tableShifted->lineage == tableA1->lineage && fixture.mirror.Counts().inherited == 1u, "shifted 101-element table inherits by content and keeps lineage");
+    Expect(fixture.mirror.Counts().kept == 100u && fixture.mirror.Counts().elements == 101u, "shifted table only fills the inserted element");
+    std::vector<std::uint32_t> wordsB;
+    for (std::uint32_t i = 1001u; i <= 1100u; ++i) wordsB.push_back(i);
+    const auto tableB = fixture.mirror.Build(Tables(wordsB), reason);
+    Expect(tableB != nullptr && tableB->lineage != tableA1->lineage && fixture.mirror.Counts().inherited == 1u, "disjoint table with same shape gets its own lineage");
+    wordsA[0] = 500u;
+    const auto tableA2 = fixture.mirror.Build(Tables(wordsA), reason);
+    Expect(tableA2 != nullptr && tableA2->lineage == tableA1->lineage && fixture.mirror.Counts().inherited == 2u, "alternating table re-inherits from its own predecessor");
+}
+
 }
 
 int main() {
@@ -371,6 +400,7 @@ int main() {
     testOutsideCutsHoles();
     testMirrorRefusesStorage();
     testMirrorAppendsSamplerSlots();
+    testInheritedTablesMatchShiftedAndAlternating();
     if (failures != 0) return 1;
     std::printf("unified table mirror tests passed\n");
     return 0;

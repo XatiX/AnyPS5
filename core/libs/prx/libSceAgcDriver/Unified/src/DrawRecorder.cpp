@@ -8710,10 +8710,18 @@ private:
         if (rebased) {
             const auto common = std::min(entry.elements.size(), base->deferred.size());
             inPlaceRebase = true;
+            std::size_t mismatches = 0;
             for (std::size_t position = 0; position < common; ++position) {
                 if (entry.elements[position].index != base->deferred[position].index) {
                     inPlaceRebase = false;
                     break;
+                }
+                if (!sameRequest(entry.elements[position].request, base->deferred[position].request)) {
+                    mismatches++;
+                    if (mismatches > 64u && mismatches * 4u > common) {
+                        inPlaceRebase = false;
+                        break;
+                    }
                 }
             }
         }
@@ -8773,21 +8781,43 @@ private:
         } else if (fresh || rebased) {
             needsIndexBuild = true;
             if (rebased) totals.tableImageRebased++;
+            static thread_local std::vector<std::uint32_t> rebaseReqScratch;
             std::size_t rebaseMask = 0u;
+            std::size_t reqMask = 0u;
+            const auto hashRequest = [](const Heap::SlotRequest& req) noexcept -> std::size_t {
+                std::uint64_t hash = 0xcbf29ce484222325ull ^ req.kind ^ (static_cast<std::uint64_t>(req.flags) << 32u);
+                for (std::size_t i = 0; i < 8u; i += 2u) {
+                    const std::uint64_t pair = static_cast<std::uint64_t>(req.words[i]) | (static_cast<std::uint64_t>(req.words[i + 1u]) << 32u);
+                    hash = (hash ^ pair) * 0x9e3779b97f4a7c15ull;
+                }
+                return static_cast<std::size_t>(hash ^ (hash >> 29u));
+            };
             if (rebased) {
                 std::size_t cap = 16u;
                 const auto minCap = std::max<std::size_t>(16u, entry.elements.size() * 2u);
                 while (cap < minCap) cap <<= 1u;
                 rebaseMapScratch.assign(cap, {RebaseEmptyKey, 0u});
                 rebaseMask = cap - 1u;
+                rebaseReqScratch.assign(cap, ~std::uint32_t{0});
+                reqMask = cap - 1u;
                 for (std::size_t position = 0; position < entry.elements.size(); ++position) {
                     const auto key = entry.elements[position].index;
-                    if (key == RebaseEmptyKey) continue;
-                    auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
-                    while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
-                        slot = (slot + 1u) & rebaseMask;
+                    if (key != RebaseEmptyKey) {
+                        auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
+                        while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
+                            slot = (slot + 1u) & rebaseMask;
+                        }
+                        if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
                     }
-                    if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
+                    if (!staleInit || !stale[position]) {
+                        const auto& req = entry.elements[position].request;
+                        auto rslot = hashRequest(req) & reqMask;
+                        while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
+                            if (sameRequest(entry.elements[rebaseReqScratch[rslot]].request, req)) break;
+                            rslot = (rslot + 1u) & reqMask;
+                        }
+                        if (rebaseReqScratch[rslot] == ~std::uint32_t{0}) rebaseReqScratch[rslot] = static_cast<std::uint32_t>(position);
+                    }
                 }
             }
             const auto findPrevious = [&](std::uint32_t key) -> std::size_t {
@@ -8796,6 +8826,16 @@ private:
                 while (rebaseMapScratch[slot].first != RebaseEmptyKey) {
                     if (rebaseMapScratch[slot].first == key) return rebaseMapScratch[slot].second;
                     slot = (slot + 1u) & rebaseMask;
+                }
+                return ~std::size_t{0};
+            };
+            const auto findPreviousByRequest = [&](const Heap::SlotRequest& req) -> std::size_t {
+                if (!rebased) return ~std::size_t{0};
+                auto rslot = hashRequest(req) & reqMask;
+                while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
+                    const auto prev = rebaseReqScratch[rslot];
+                    if (sameRequest(entry.elements[prev].request, req)) return prev;
+                    rslot = (rslot + 1u) & reqMask;
                 }
                 return ~std::size_t{0};
             };
@@ -8809,12 +8849,15 @@ private:
             for (std::size_t position = 0; position < count; ++position) {
                 const auto& element = base->deferred[position];
                 if ((element.request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
-                const auto prevPos = findPrevious(element.index);
+                auto prevPos = findPrevious(element.index);
+                if (prevPos == ~std::size_t{0} || (staleInit && stale[prevPos]) || !sameRequest(entry.elements[prevPos].request, element.request)) {
+                    prevPos = findPreviousByRequest(element.request);
+                }
                 if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(entry.elements[prevPos].request, element.request)) {
                     slots[position] = entry.slots[prevPos];
                     memory[position] = entry.memory[prevPos];
-                    owners[position] = std::move(entry.owners[prevPos]);
-                    records[position] = std::move(entry.records[prevPos]);
+                    owners[position] = entry.owners[prevPos];
+                    records[position] = entry.records[prevPos];
                     if (prevPos == position && prevPos < entry.indexedRecords.size()) {
                         indexedRecords[position] = entry.indexedRecords[prevPos];
                     } else if (!sweepsAll && records[position] != nullptr) {

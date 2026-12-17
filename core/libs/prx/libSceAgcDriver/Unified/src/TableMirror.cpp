@@ -296,6 +296,15 @@ bool sameRequest(const Heap::SlotRequest& left, const Heap::SlotRequest& right) 
     return left.kind == right.kind && left.flags == right.flags && left.words == right.words;
 }
 
+std::uint64_t requestHash(const Heap::SlotRequest& request) noexcept {
+    std::uint64_t hash = 0xcbf29ce484222325ull ^ request.kind ^ (static_cast<std::uint64_t>(request.flags) << 32u);
+    for (std::size_t i = 0; i < 8u; i += 2u) {
+        const std::uint64_t pair = static_cast<std::uint64_t>(request.words[i]) | (static_cast<std::uint64_t>(request.words[i + 1u]) << 32u);
+        hash = (hash ^ pair) * 0x9e3779b97f4a7c15ull;
+    }
+    return hash ^ (hash >> 29u);
+}
+
 bool overlapsAny(const Heap::Span& memory, std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
     if (memory.bytes == 0u || spans.empty()) return false;
     const auto end = memory.address + memory.bytes;
@@ -549,7 +558,7 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
     }
     cache[tables.get()] = std::move(next);
     predecessors[key] = tables.get();
-    shapePredecessors[shape] = tables.get();
+    recordShapePredecessor(shape, tables.get());
     if (cache.size() >= pruneAt) prune();
     return mirror;
 }
@@ -581,63 +590,187 @@ std::shared_ptr<const Mirror> TableMirror::publish(Cached& entry, const ShaderRe
     return entry.mirror;
 }
 
+void TableMirror::recordShapePredecessor(std::uint64_t shape, const void* tables, const void* replaced) {
+    auto& list = shapePredecessors[shape];
+    std::erase_if(list, [&](const void* ptr) { return ptr == tables || ptr == replaced || !cache.contains(ptr); });
+    list.push_back(tables);
+    if (list.size() > ShapePredecessorsPerKey) list.erase(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(list.size() - ShapePredecessorsPerKey));
+}
+
 bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses) {
     auto base = cache.end();
     if (const auto previous = predecessors.find(key); previous != predecessors.end()) {
         const auto found = cache.find(previous->second);
         if (found != cache.end() && found->second.map == tables->map) base = found;
     }
-    if (base == cache.end()) {
-        if (const auto previous = shapePredecessors.find(shape); previous != shapePredecessors.end()) {
-            const auto found = cache.find(previous->second);
-            if (found != cache.end() && found->second.map.size() <= tables->map.size()) base = found;
-        }
-    }
-    if (base == cache.end()) return false;
+    const auto shapeIt = base == cache.end() ? shapePredecessors.find(shape) : shapePredecessors.end();
+    const bool hasShapeCandidates = shapeIt != shapePredecessors.end() && std::ranges::any_of(shapeIt->second, [&](const void* ptr) { return cache.contains(ptr); });
+    if (base == cache.end() && !hasShapeCandidates) return false;
     std::vector<Heap::SlotRequest> requests;
     if (!ElementRequests(*tables, requests, reason)) {
         out = nullptr;
         return true;
     }
+    if (base == cache.end()) {
+        std::size_t bestDiff = ~std::size_t{0};
+        for (auto it = shapeIt->second.rbegin(); it != shapeIt->second.rend(); ++it) {
+            const auto found = cache.find(*it);
+            if (found == cache.end()) continue;
+            const auto candOld = found->second.requests.size();
+            const auto candNew = requests.size();
+            const auto candCommon = std::min(candOld, candNew);
+            std::size_t diff = candOld > candNew ? candOld - candNew : candNew - candOld;
+            for (std::size_t element = 0; element < candCommon && diff < bestDiff; ++element) {
+                if (!sameRequest(requests[element], found->second.requests[element])) ++diff;
+            }
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                base = found;
+                if (bestDiff == 0u) break;
+            }
+        }
+    }
+    if (base == cache.end()) return false;
     const auto oldCount = base->second.requests.size();
-    if (requests.size() < oldCount) return false;
-    if (requests.size() > oldCount && (!tables->samplers.empty() || requests.size() - oldCount > 256u)) return false;
+    const auto newCount = requests.size();
+    const auto common = std::min(oldCount, newCount);
     std::vector<std::uint32_t> differing;
-    for (std::size_t element = 0; element < oldCount; ++element) {
+    for (std::size_t element = 0; element < common; ++element) {
         if (!sameRequest(requests[element], base->second.requests[element])) differing.push_back(static_cast<std::uint32_t>(element));
     }
-    for (std::size_t element = oldCount; element < requests.size(); ++element) {
+    for (std::size_t element = common; element < newCount; ++element) {
         differing.push_back(static_cast<std::uint32_t>(element));
     }
-    if (differing.size() > 64u && differing.size() * 4u > requests.size()) return false;
-    Cached entry;
-    if (base->second.tables.expired()) entry = std::move(cache.extract(base).mapped());
-    else entry = base->second;
-    entry.tables = tables;
-    entry.requests = std::move(requests);
-    if (entry.requests.size() > oldCount) {
-        entry.slots.resize(entry.requests.size(), 0u);
-        entry.memory.resize(entry.requests.size());
-        entry.owners.resize(entry.requests.size());
-        entry.placeholders.resize(entry.requests.size(), false);
-        entry.deferred.resize(entry.requests.size(), false);
-    }
-    const bool mapChanged = entry.map != tables->map;
-    bool slotsChanged = false;
-    if (!refillInPlace(entry, scanSpans(entry), reason, slotsChanged, differing)) {
-        out = nullptr;
+    if (differing.size() <= 64u || differing.size() * 4u <= newCount) {
+        const void* replaced = base->second.tables.expired() ? base->first : nullptr;
+        Cached entry;
+        if (replaced != nullptr) entry = std::move(cache.extract(base).mapped());
+        else entry = base->second;
+        entry.tables = tables;
+        entry.requests = std::move(requests);
+        if (newCount < oldCount) {
+            entry.slots.resize(newCount);
+            entry.memory.resize(newCount);
+            entry.owners.resize(newCount);
+            entry.placeholders.resize(newCount);
+            entry.deferred.resize(newCount);
+            index(entry);
+        } else if (newCount > oldCount) {
+            entry.slots.resize(newCount, 0u);
+            entry.memory.resize(newCount);
+            entry.owners.resize(newCount);
+            entry.placeholders.resize(newCount, false);
+            entry.deferred.resize(newCount, false);
+        }
+        const bool mapChanged = entry.map != tables->map;
+        bool slotsChanged = false;
+        if (!refillInPlace(entry, scanSpans(entry), reason, slotsChanged, differing)) {
+            out = nullptr;
+            return true;
+        }
+        if (mapChanged) {
+            entry.map = tables->map;
+            slotsChanged = true;
+        }
+        if (newCount != oldCount) slotsChanged = true;
+        counts.inherited++;
+        auto& stored = cache[tables.get()];
+        stored = std::move(entry);
+        predecessors[key] = tables.get();
+        recordShapePredecessor(shape, tables.get(), replaced);
+        out = publish(stored, *tables, slotsChanged, uses);
+        if (cache.size() >= pruneAt) prune();
         return true;
     }
-    if (mapChanged) {
-        entry.map = tables->map;
-        slotsChanged = true;
+    if (oldCount == 0u) return false;
+    std::size_t cap = 16u;
+    const auto minCap = std::max<std::size_t>(16u, oldCount * 2u);
+    while (cap < minCap) cap <<= 1u;
+    requestHashScratch.assign(cap, ~std::uint32_t{0});
+    const auto mask = cap - 1u;
+    for (std::size_t oldIdx = 0; oldIdx < oldCount; ++oldIdx) {
+        if (base->second.placeholders[oldIdx]) continue;
+        const auto& req = base->second.requests[oldIdx];
+        auto slot = static_cast<std::size_t>(requestHash(req)) & mask;
+        while (requestHashScratch[slot] != ~std::uint32_t{0}) {
+            if (sameRequest(base->second.requests[requestHashScratch[slot]], req)) break;
+            slot = (slot + 1u) & mask;
+        }
+        if (requestHashScratch[slot] == ~std::uint32_t{0}) requestHashScratch[slot] = static_cast<std::uint32_t>(oldIdx);
+    }
+    static thread_local std::vector<std::uint32_t> matchScratch;
+    matchScratch.assign(newCount, ~std::uint32_t{0});
+    std::size_t matched = 0;
+    for (std::size_t newIdx = 0; newIdx < newCount; ++newIdx) {
+        const auto& req = requests[newIdx];
+        if (newIdx < oldCount && !base->second.placeholders[newIdx] && sameRequest(req, base->second.requests[newIdx])) {
+            matchScratch[newIdx] = static_cast<std::uint32_t>(newIdx);
+            matched++;
+            continue;
+        }
+        auto slot = static_cast<std::size_t>(requestHash(req)) & mask;
+        while (requestHashScratch[slot] != ~std::uint32_t{0}) {
+            const auto oldIdx = requestHashScratch[slot];
+            if (sameRequest(base->second.requests[oldIdx], req)) {
+                matchScratch[newIdx] = oldIdx;
+                matched++;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+    if (matched == 0u || matched * 2u < newCount) return false;
+    const auto changed = changedSpans(base->second);
+    Cached next;
+    next.tables = tables;
+    next.map = tables->map;
+    next.requests = std::move(requests);
+    next.sharedStamp = shared.Serial();
+    next.imagesStamp = images.Serial();
+    next.slots.assign(newCount, 0u);
+    next.memory.assign(newCount, {});
+    next.owners.assign(newCount, nullptr);
+    next.placeholders.assign(newCount, false);
+    next.deferred.assign(newCount, false);
+    next.mirror = base->second.mirror;
+    next.complete = true;
+    for (std::size_t newIdx = 0; newIdx < newCount; ++newIdx) {
+        const auto oldIdx = matchScratch[newIdx];
+        if (oldIdx != ~std::uint32_t{0} && !overlapsAny(base->second.memory[oldIdx], changed)) {
+            next.slots[newIdx] = base->second.slots[oldIdx];
+            next.memory[newIdx] = base->second.memory[oldIdx];
+            next.owners[newIdx] = base->second.owners[oldIdx];
+            next.deferred[newIdx] = base->second.deferred[oldIdx];
+            counts.kept++;
+            continue;
+        }
+        const auto placeholders = refill.Counts().placeholders;
+        bool deferred = false;
+        const auto slot = refill.FillOne(next.requests[newIdx], reason, next.memory[newIdx], next.owners[newIdx], &deferred);
+        if (slot == Heap::NoSlot) {
+            out = nullptr;
+            return true;
+        }
+        next.slots[newIdx] = slot;
+        next.deferred[newIdx] = deferred;
+        if (refill.Counts().placeholders != placeholders) {
+            next.placeholders[newIdx] = true;
+            next.complete = false;
+        }
+        counts.elements++;
+    }
+    index(next);
+    const void* replaced = nullptr;
+    if (base->second.tables.expired()) {
+        replaced = base->first;
+        cache.erase(base);
     }
     counts.inherited++;
     auto& stored = cache[tables.get()];
-    stored = std::move(entry);
+    stored = std::move(next);
     predecessors[key] = tables.get();
-    shapePredecessors[shape] = tables.get();
-    out = publish(stored, *tables, slotsChanged, uses);
+    recordShapePredecessor(shape, tables.get(), replaced);
+    out = publish(stored, *tables, true, uses);
     if (cache.size() >= pruneAt) prune();
     return true;
 }
@@ -648,8 +781,15 @@ std::size_t TableMirror::Expired() const {
 
 void TableMirror::prune() {
     std::unordered_set<const void*> named;
-    named.reserve(shapePredecessors.size());
-    for (const auto& [shape, tables] : shapePredecessors) named.insert(tables);
+    for (auto it = shapePredecessors.begin(); it != shapePredecessors.end();) {
+        std::erase_if(it->second, [&](const void* ptr) { return !cache.contains(ptr); });
+        if (it->second.empty()) {
+            it = shapePredecessors.erase(it);
+            continue;
+        }
+        for (const void* ptr : it->second) named.insert(ptr);
+        ++it;
+    }
     std::erase_if(predecessors, [&](const auto& entry) {
         if (named.contains(entry.second)) return false;
         const auto found = cache.find(entry.second);

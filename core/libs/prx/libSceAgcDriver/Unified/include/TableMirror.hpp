@@ -15,6 +15,7 @@
 namespace AgcDriver::Unified::Tables {
 
 inline constexpr std::size_t MirrorCacheBound = 4096;
+inline constexpr std::size_t ShapePredecessorsPerKey = 4;
 inline constexpr std::size_t MirrorPruneFloor = 64;
 inline constexpr std::size_t TableUseSpans = 64;
 inline constexpr std::uint32_t NoSpan = ~0u;
@@ -81,7 +82,11 @@ public:
     [[nodiscard]] MirrorCounts Counts() const { return counts; }
     [[nodiscard]] std::size_t Size() const { return cache.size(); }
     [[nodiscard]] std::size_t Expired() const;
-    [[nodiscard]] std::size_t Named() const { return predecessors.size() + shapePredecessors.size(); }
+    [[nodiscard]] std::size_t Named() const {
+        std::size_t count = predecessors.size();
+        for (const auto& [shape, list] : shapePredecessors) count += list.size();
+        return count;
+    }
 
 private:
     struct Cached {
@@ -123,6 +128,7 @@ private:
     [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous);
     [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses);
     [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses);
+    void recordShapePredecessor(std::uint64_t shape, const void* tables, const void* replaced = nullptr);
     void prune();
 
     Heap::Refill& refill;
@@ -130,7 +136,8 @@ private:
     const Events::ChangeLog& images;
     std::unordered_map<const void*, Cached> cache;
     std::unordered_map<std::uint64_t, const void*> predecessors;
-    std::unordered_map<std::uint64_t, const void*> shapePredecessors;
+    std::unordered_map<std::uint64_t, std::vector<const void*>> shapePredecessors;
+    std::vector<std::uint32_t> requestHashScratch;
     std::uint64_t nextId = 1;
     std::size_t pruneAt = MirrorPruneFloor;
     MirrorCounts counts;
