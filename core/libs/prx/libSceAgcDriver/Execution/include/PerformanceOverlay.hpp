@@ -292,6 +292,7 @@ public:
     const OverlayStatistics& Statistics() const { return statistics; }
     // What page 1 shows.
     OverlayFrameFigures Figures() const;
+    OverlayPanel FramePanel(VkExtent2D extent, OverlayCorner corner, std::int32_t scaleRequest);
     const OverlayDetailSample& DetailSample() const { return detailSample; }
     std::uint32_t ShownPage() const { return page; }
     OverlayRect Record(VkCommandBuffer commands, std::size_t slot, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout);
@@ -345,6 +346,9 @@ private:
     std::map<VkRenderPass, VkPipeline> pipelines;
     std::vector<Slot> slots;
     std::unique_ptr<OverlayShapeRenderer> shapeRenderer;
+    std::optional<OverlayFrameLayout> frameLayout;
+    OverlayCorner layoutCorner{};
+    std::int32_t layoutScale = 0;
     OverlayStatistics statistics;
     OverlayFrameHistory history;
     OverlayDetails details;
@@ -358,6 +362,7 @@ private:
     std::optional<OverlayStatistics::Clock::time_point> presentedAt;
     std::uint64_t frames = 0;
     double fpsLimit = 0;
+    std::vector<std::string> story;
     OverlayDetailSample detailSample;
     std::shared_ptr<const OverlayDetailSections> sections;
     std::vector<std::string> runFlags = CurrentOverlayRunFlags();

@@ -171,6 +171,16 @@ struct OverlayPanel {
     std::uint32_t height = 0;
 };
 
+struct OverlayFrameLayout {
+    OverlayPanel panel;
+    float scale = 0;
+    float footerY = 0;
+    float textWidth = 0;
+    OverlayPanel Compose(const OverlayFrameFigures& figures) const;
+};
+
+OverlayFrameLayout LayoutOverlayFrameStats(const OverlayFrameFigures& figures, std::uint32_t targetWidth, std::uint32_t targetHeight, bool right, bool bottom, std::int32_t scaleRequest);
+
 // What limits the frame rate, as far as the measured figures can tell; empty without GPU time.
 std::string OverlayBound(const OverlayFrameFigures& figures);
 

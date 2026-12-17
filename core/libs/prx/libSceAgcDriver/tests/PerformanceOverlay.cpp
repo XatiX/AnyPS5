@@ -724,11 +724,17 @@ void pageCycleTest(const Device& device) {
     for (int frame = 6; frame < 10; ++frame) present(frame);
     const auto& sample = overlay.DetailSample();
     Require(std::abs(sample.frameMs - 16.0) < 1e-6 && sample.presentsPerSecond.has_value() && sample.pipelinesPerSecond.has_value(), "page 2 did not sample its frames");
+    const auto warm = overlay.FramePanel(extent, OverlayCorner::TopLeft, 0);
     const auto pageTwo = record();
     Require(!AgcDriver::Graphics::Recorder::BatchStampsEnabled() && !AgcDriver::PerformanceCounters::GpuEnabled(), "the GPU is timed off page 1");
     const auto figures = overlay.Figures();
     Require(figures.details.empty(), "page 2 still appends raw lines below the columns");
     Require(figures.graph.size() == 9, "F10 lost the visible frame history");
+    const auto expected = AgcDriver::ComposeOverlayFrameStats(figures, extent.width, extent.height, false, false, 0);
+    const auto cached = overlay.FramePanel(extent, OverlayCorner::TopLeft, 0);
+    Require(warm.shapes.size() == expected.shapes.size() && cached.shapes.size() == expected.shapes.size() &&
+            std::memcmp(cached.shapes.data(), expected.shapes.data(), cached.shapes.size() * sizeof(AgcDriver::OverlayShape)) == 0, "cached shapes differ from fresh layout");
+    Require(pageTwo.width == static_cast<std::int32_t>(expected.width) && pageTwo.height == static_cast<std::int32_t>(expected.height), "page 2 is not the panel with its details: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
     for (int frame = 10; frame <= 1000; ++frame) {
         present(frame);
         if (frame == 99 || frame == 100 || frame == 999 || frame == 1000) {
@@ -738,8 +744,6 @@ void pageCycleTest(const Device& device) {
     }
     present(1200);
     Require(!overlay.Figures().summary.low1Fps && overlay.Figures().graph.empty(), "a load left stale low FPS");
-    const auto expected = AgcDriver::ComposeOverlayFrameStats(figures, extent.width, extent.height, false, false, 0);
-    Require(pageTwo.width == static_cast<std::int32_t>(expected.width) && pageTwo.height == static_cast<std::int32_t>(expected.height), "page 2 is not the panel with its details: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceOverlay::Visible(), "the third F10 does not hide the overlay");
     present(1201);
@@ -850,13 +854,13 @@ void presentCostReport(const Device& device) {
     PerformanceOverlay::Toggle();
     const auto pageOneNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(start + std::chrono::microseconds(16667) * frame);
-        static_cast<void>(AgcDriver::ComposeOverlayFrameStats(overlay.Figures(), extent.width, extent.height, false, false, 0));
+        static_cast<void>(overlay.FramePanel(extent, OverlayCorner::TopLeft, 0));
     });
     PerformanceOverlay::Toggle();
     const auto later = start + std::chrono::hours(1);
     const auto pageTwoNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
-        static_cast<void>(AgcDriver::ComposeOverlayFrameStats(overlay.Figures(), extent.width, extent.height, false, false, 0));
+        static_cast<void>(overlay.FramePanel(extent, OverlayCorner::TopLeft, 0));
     });
     const auto sampled = later + std::chrono::hours(1);
     const auto sampleNs = perCall(200, [&](int second) { overlay.NotePresent(sampled + std::chrono::seconds(second), AgcDriver::OverlayPresentInfo{0x1000, VK_PRESENT_MODE_FIFO_KHR, 0}); });

@@ -907,6 +907,12 @@ OverlayCorner PerformanceOverlay::Corner() {
     return settings().corner;
 }
 
+namespace {
+
+std::vector<std::string> storyLines();
+
+}
+
 void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info) {
     restartIfToggled();
     const auto packets = PacketCounters::Sum();
@@ -919,13 +925,20 @@ void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, co
     fpsLimit = info.fpsLimit;
     if (history.Size() == 0) summary = {};
     if ((history.Size() == 100 && !summary.low1Fps) || (history.Size() == 1000 && !summary.low01Fps)) summary = history.Summarize();
+    if (details.display.width != info.display.width || details.display.height != info.display.height || upscaled != info.upscaled) frameLayout.reset();
     details.display = info.display;
     upscaled = info.upscaled;
     if (OverlaySampleDue(sampledAt, at)) {
+        if (page == OverlayPageCount) story = storyLines();
+        frameLayout.reset();
         sampleFigures(info);
         sampledAt = at;
     }
-    host = hostSampler->Latest();
+    auto latest = hostSampler->Latest();
+    if (latest != host) {
+        host = std::move(latest);
+        frameLayout.reset();
+    }
 }
 
 void PerformanceOverlay::sampleFigures(const OverlayPresentInfo& info) {
@@ -990,7 +1003,7 @@ OverlayFrameFigures PerformanceOverlay::Figures() const {
     figures.build = OverlayBuildText();
     figures.flags = runFlags;
     if (page == 2) figures.sections = sections;
-    if (page == OverlayPageCount) figures.details = storyLines();
+    if (page == OverlayPageCount) figures.details = story;
     if (startedAt) figures.runSeconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(*presentedAt - *startedAt).count());
     figures.frame = frames;
     return figures;
@@ -1041,7 +1054,6 @@ OverlayDetailSections detailSections(const OverlayDetailSample& sample) {
     const auto memory = [](const OverlayMemory& use) { return FormatOverlayGigabytes(use.used) + " / " + FormatOverlayGigabytes(use.budget) + " GB"; };
     sections.push_back({"Presentation", OverlayShade::Teal, {}});
     row("Title", {sample.title, sample.presentMode, sample.fpsLimit ? rate(*sample.fpsLimit) + " fps limit" : ""});
-    row("Frame rate", {rate(sample.fps) + " fps", value(sample.frameMs) + " ms"});
     row("Display", {sample.flipsPerSecond ? rate(*sample.flipsPerSecond) + " flips/s" : "", sample.presentsPerSecond ? rate(*sample.presentsPerSecond) + " presents/s" : ""});
     row("Frames", {sample.droppedFrames ? count(*sample.droppedFrames) + " dropped/s" : "", sample.repeatedPresents ? count(*sample.repeatedPresents) + " repeated/s" : ""});
     if (!sample.phases.empty() || !sample.busy.empty() || sample.queueWaits || sample.renderPassesPerFrame) {
@@ -1232,15 +1244,26 @@ OverlayRect PerformanceOverlay::Record(VkCommandBuffer commands, std::size_t slo
     return RecordFrameStats(commands, slot, destination, format, colorSpace, extent, initialLayout, finalLayout, Corner());
 }
 
+OverlayPanel PerformanceOverlay::FramePanel(VkExtent2D extent, OverlayCorner corner, std::int32_t scaleRequest) {
+    const bool resized = extent.width != details.window.width || extent.height != details.window.height;
+    details.window = extent;
+    const auto figures = Figures();
+    if (!frameLayout || resized || corner != layoutCorner || scaleRequest != layoutScale) {
+        const bool right = corner == OverlayCorner::TopRight || corner == OverlayCorner::BottomRight;
+        const bool bottom = corner == OverlayCorner::BottomLeft || corner == OverlayCorner::BottomRight;
+        frameLayout = LayoutOverlayFrameStats(figures, extent.width, extent.height, right, bottom, scaleRequest);
+        layoutCorner = corner;
+        layoutScale = scaleRequest;
+    }
+    return frameLayout->Compose(figures);
+}
+
 OverlayRect PerformanceOverlay::RecordFrameStats(VkCommandBuffer commands, std::size_t index, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout initialLayout, VkImageLayout finalLayout, OverlayCorner corner) {
     Graphics::Require(index < slots.size(), "performance overlay slot is out of range");
     Graphics::Require(extent.width != 0 && extent.height != 0, "the performance overlay needs a destination");
     releaseTransient(slots[index]);
     if (!shapeRenderer) shapeRenderer = std::make_unique<OverlayShapeRenderer>(context, slots.size());
-    const bool right = corner == OverlayCorner::TopRight || corner == OverlayCorner::BottomRight;
-    const bool bottom = corner == OverlayCorner::BottomLeft || corner == OverlayCorner::BottomRight;
-    details.window = extent;
-    const auto panel = ComposeOverlayFrameStats(Figures(), extent.width, extent.height, right, bottom, OverlayScaleRequest(std::getenv("ANYPS5_OVERLAY_SCALE")));
+    const auto panel = FramePanel(extent, corner, OverlayScaleRequest(std::getenv("ANYPS5_OVERLAY_SCALE")));
     const VkRect2D area{{panel.x, panel.y}, {panel.width, panel.height}};
     shapeRenderer->Record(commands, index, destination, format, extent, initialLayout, finalLayout, panel.shapes, OverlayShadeColors(format, colorSpace), area);
     return {panel.x, panel.y, static_cast<std::int32_t>(panel.width), static_cast<std::int32_t>(panel.height), 0};
