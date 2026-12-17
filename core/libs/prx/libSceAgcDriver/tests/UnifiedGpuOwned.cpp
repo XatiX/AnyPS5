@@ -270,6 +270,10 @@ void testShaderReadAfterDeclinedFault() {
     AgcDriver::GuestMemory::SetMirrorFlushHook([](std::uint64_t address, std::size_t size) {
         MemoryCore::Get().FlushGpuWrites(address, size);
     });
+    AgcDriver::GuestMemory::SetMirrorReadHook([](std::uint64_t address, std::size_t size, bool resolve) {
+        auto& owner = MemoryCore::Get();
+        return resolve ? owner.PrepareHostRead(address, size) : owner.Pages().NoGpuOwnedIn(address, size);
+    });
     for (unsigned mode = 0; mode < 3; ++mode) {
         const auto serial = mode + 41u;
         const auto address = mode == 2 ? base : base + 128;
@@ -380,6 +384,7 @@ void testShaderReadAfterDeclinedFault() {
         core.Unregister(base, PageBytes);
     }
 #endif
+    AgcDriver::GuestMemory::SetMirrorReadHook(nullptr);
     AgcDriver::GuestMemory::SetMirrorFlushHook(nullptr);
     core.SetHost(nullptr);
     core.Protection().Track(nullptr);

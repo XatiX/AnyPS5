@@ -260,6 +260,9 @@ public:
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
     bool HandleFault(std::uint64_t address, bool write);
     bool PrepareHostWrite(std::uint64_t address, std::uint64_t size);
+    // Before a host read that keeps its bytes: lands what can land, lets the fault path open or wait out
+    // the rest, and is false while a page of the range stays GPU-owned (a failed mirror read).
+    bool PrepareHostRead(std::uint64_t address, std::uint64_t size);
     enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;

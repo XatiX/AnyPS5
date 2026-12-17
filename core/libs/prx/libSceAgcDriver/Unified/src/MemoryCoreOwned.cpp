@@ -1389,6 +1389,18 @@ bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
     return true;
 }
 
+bool MemoryCore::PrepareHostRead(std::uint64_t address, std::uint64_t size) {
+    if (size == 0 || pages.NoGpuOwnedIn(address, size)) return true;
+    if (address + size < address) return false;
+    FlushGpuWrites(address, size);
+    const auto end = address + size;
+    // Not under the core mutex: HandleFault takes it itself and may wait for the writer.
+    for (auto page = pageOf(address); page < end; page += PageBytes) {
+        if (pages.StateOf(page) == PageState::GpuOwned && !HandleFault(page, false)) return false;
+    }
+    return true;
+}
+
 void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     if (size == 0 || !written.Any(address, size) || pages.UnchangedOpenIn(address, size)) return;
     auto* current = host.load(std::memory_order_acquire);
