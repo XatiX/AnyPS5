@@ -909,9 +909,9 @@ OverlayCorner PerformanceOverlay::Corner() {
 
 void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info) {
     restartIfToggled();
-    if (page == 2) noteDetailPresent(at, info);
     const auto packets = PacketCounters::Sum();
     statistics.AddPresent(at, OverlayCounters{PerformanceCounters::GpuEnabled() ? PerformanceCounters::GpuNanoseconds() : 0, PerformanceCounters::DriverEnabled() ? PerformanceCounters::DriverNanoseconds() : 0, packets.draws, packets.dispatches, PerformanceCounters::Pipelines()});
+    if (page == 2) noteDetailPresent(at, info);
     if (!startedAt) startedAt = at;
     if (presentedAt) history.Add(std::chrono::duration<double, std::milli>(at - *presentedAt).count());
     presentedAt = at;
@@ -989,7 +989,7 @@ OverlayFrameFigures PerformanceOverlay::Figures() const {
     figures.graph = history.Recent(GraphFrames);
     figures.build = OverlayBuildText();
     figures.flags = runFlags;
-    if (page == 2) figures.details = ComposeOverlayDetails(detailSample).lines;
+    if (page == 2) figures.sections = sections;
     if (page == OverlayPageCount) figures.details = storyLines();
     if (startedAt) figures.runSeconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(*presentedAt - *startedAt).count());
     figures.frame = frames;
@@ -1016,9 +1016,63 @@ void PerformanceOverlay::restartIfToggled() {
     upscaled = false;
     fpsLimit = 0;
     detailSample = {};
+    sections.reset();
     detail = {};
     sampledAt.reset();
     toggles = current;
+}
+
+namespace {
+
+OverlayDetailSections detailSections(const OverlayDetailSample& sample) {
+    OverlayDetailSections sections;
+    const auto row = [&](std::string label, std::initializer_list<std::string> parts) {
+        std::string value;
+        for (const auto& part : parts) {
+            if (part.empty()) continue;
+            if (!value.empty()) value += " · ";
+            value += part;
+        }
+        if (!value.empty()) sections.back().rows.push_back({std::move(label), std::move(value)});
+    };
+    const auto rate = FormatOverlayRate;
+    const auto value = FormatOverlayValue;
+    const auto count = [](auto number) { return FormatOverlayCount(static_cast<double>(number)); };
+    const auto memory = [](const OverlayMemory& use) { return FormatOverlayGigabytes(use.used) + " / " + FormatOverlayGigabytes(use.budget) + " GB"; };
+    sections.push_back({"Presentation", OverlayShade::Teal, {}});
+    row("Title", {sample.title, sample.presentMode, sample.fpsLimit ? rate(*sample.fpsLimit) + " fps limit" : ""});
+    row("Frame rate", {rate(sample.fps) + " fps", value(sample.frameMs) + " ms"});
+    row("Display", {sample.flipsPerSecond ? rate(*sample.flipsPerSecond) + " flips/s" : "", sample.presentsPerSecond ? rate(*sample.presentsPerSecond) + " presents/s" : ""});
+    row("Frames", {sample.droppedFrames ? count(*sample.droppedFrames) + " dropped/s" : "", sample.repeatedPresents ? count(*sample.repeatedPresents) + " repeated/s" : ""});
+    if (!sample.phases.empty() || !sample.busy.empty() || sample.queueWaits || sample.renderPassesPerFrame) {
+        sections.push_back({"Frame timing", OverlayShade::Violet, {}});
+        for (const auto& phase : sample.phases) row(phase.name, {value(phase.msPerFrame) + " ms/frame"});
+        std::string busy;
+        for (const auto& thread : sample.busy) {
+            if (busy.size() >= 30) {
+                row("Queue load", {busy});
+                busy.clear();
+            }
+            if (!busy.empty()) busy += " · ";
+            busy += thread.name + " " + count(thread.percent) + "%";
+        }
+        row("Queue load", {busy});
+        if (const auto& waits = sample.queueWaits) row("Q0 waits/frame", {"Memory " + value(waits->memoryMs) + " ms", "lock " + value(waits->lockMs) + " ms", "GPU " + value(waits->gpuMs) + " ms"});
+        if (sample.renderPassesPerFrame) row("Render passes/frame", {value(*sample.renderPassesPerFrame)});
+    }
+    sections.push_back({"Driver", OverlayShade::Pink, {}});
+    std::string remaining;
+    if (sample.pipelinesCompiling && sample.pipelinesPerSecond && *sample.pipelinesPerSecond > 0) remaining = rate(static_cast<double>(*sample.pipelinesCompiling) / *sample.pipelinesPerSecond) + " s left";
+    row("Pipelines", {sample.pipelinesCompiling ? count(*sample.pipelinesCompiling) + " compiling" : "", sample.pipelinesPerSecond ? count(*sample.pipelinesPerSecond) + " new/s" : "", remaining});
+    row("Cache hits", {sample.drawCacheHitPercent ? "Draw " + value(*sample.drawCacheHitPercent) + "%" : "", sample.pipelineCacheHitPercent ? "Pipelines " + value(*sample.pipelineCacheHitPercent) + "%" : ""});
+    row("Commit", {sample.commit ? memory(*sample.commit) : "", sample.pageFaultsPerSecond ? count(*sample.pageFaultsPerSecond) + " faults/s" : ""});
+    row("Host imports", {sample.hostImports ? count(*sample.hostImports) : "", sample.hostImportBytes ? memory(*sample.hostImportBytes) : ""});
+    row("CPU copies", {sample.cpuCopyMegabytesPerSecond ? value(*sample.cpuCopyMegabytesPerSecond) + " MB/s" : "", sample.addressCopyCapPercent ? value(*sample.addressCopyCapPercent) + "% of cap" : ""});
+    row("Unimplemented", {sample.unimplementedPerSecond ? rate(*sample.unimplementedPerSecond) + "/s" : "", sample.unimplementedTotal ? count(*sample.unimplementedTotal) + " total" : ""});
+    if (sections.back().rows.empty()) sections.pop_back();
+    return sections;
+}
+
 }
 
 void PerformanceOverlay::noteDetailPresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info) {
@@ -1077,6 +1131,7 @@ void PerformanceOverlay::sampleDetails(OverlayStatistics::Clock::time_point at, 
     if (info.fpsLimit > 0.0) detailSample.fpsLimit = info.fpsLimit;
     else detailSample.fpsLimit.reset();
     sampleTrace(at);
+    sections = std::make_shared<OverlayDetailSections>(detailSections(detailSample));
     detail.base = std::move(now);
     detail.repeats = 0;
     detail.sampledAt = at;

@@ -359,6 +359,7 @@ private:
     std::uint64_t frames = 0;
     double fpsLimit = 0;
     OverlayDetailSample detailSample;
+    std::shared_ptr<const OverlayDetailSections> sections;
     std::vector<std::string> runFlags = CurrentOverlayRunFlags();
     DetailState detail;
     std::optional<OverlayStatistics::Clock::time_point> sampledAt;

@@ -388,6 +388,7 @@ float drawRuntime(Painter& paint, const OverlayRuntimeFigures& runtime, float x,
 }
 
 bool hasRightColumn(const OverlayFrameFigures& figures) {
+    if (figures.sections && !figures.sections->empty()) return true;
     OverlayCanvas canvas(1);
     Painter paint{canvas};
     float y = drawMemory(paint, figures.memory, 0, 0);
@@ -432,6 +433,13 @@ Extent drawPanel(OverlayCanvas& canvas, const OverlayFrameFigures& figures, bool
     right = drawMemory(paint, figures.memory, x, right);
     right = drawLoading(paint, figures.loading, x, right);
     right = drawRuntime(paint, figures.runtime, x, right);
+    if (figures.sections) {
+        for (const auto& section : *figures.sections) {
+            paint.Title(x, right += 60, section.color, section.title);
+            right += 10;
+            for (const auto& row : section.rows) paint.Row(x, right += 35, Column, row.label, row.value);
+        }
+    }
     const float width = twoColumns ? 2 * Column + ColumnGap : Column;
     const float columns = std::max({left, right, 0.0f});
     float end = columns;

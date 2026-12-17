@@ -806,7 +806,18 @@ void pageTwoSamplerTest(const Device& device) {
     batch.SubmitAndWait();
     overlay.Release(0);
     const auto content = AgcDriver::ComposeOverlayDetails(sample);
-    Require(overlay.Figures().details.empty(), "page 2 repeats the trace as a text dump");
+    const auto figures = overlay.Figures();
+    Require(figures.details.empty(), "page 2 repeats the trace as a text dump");
+    const auto hasRow = [&](std::string_view title, std::string_view label, std::string_view value) {
+        if (!figures.sections) return false;
+        for (const auto& section : *figures.sections) {
+            if (section.title != title) continue;
+            for (const auto& row : section.rows) if (row.label == label && row.value.find(value) != std::string::npos) return true;
+        }
+        return false;
+    };
+    Require(hasRow("Presentation", "Display", "60.0 flips/s") && hasRow("Frame timing", "Driver.Packet", "36.7 ms/frame") &&
+            hasRow("Driver", "Cache hits", "Draw 90.0%") && hasRow("Driver", "CPU copies", "10.0 MB/s"), "page 2 lost sampled rows");
     Require(bounds.width > 0 && bounds.height > 0, "page 2 drew nothing");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
     for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
