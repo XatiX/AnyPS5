@@ -2,12 +2,15 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_OVERLAYFRAMELOG_HPP
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -29,7 +32,21 @@ public:
     static OverlayFrameLog* Configured();
 
 private:
+    struct Row {
+        double frameMs;
+        std::int64_t elapsed;
+        std::uint64_t vram;
+        std::uint64_t frame;
+        std::optional<std::uint64_t> gpuNs;
+        bool flush;
+    };
+
+    void writeRows(std::stop_token stop);
+
     std::mutex mutex;
+    std::condition_variable_any ready;
+    std::vector<Row> rows;
+    bool pending = false;
     std::FILE* file = nullptr;
     std::optional<Clock::time_point> previous;
     std::optional<Clock::time_point> firstRow;
@@ -37,6 +54,7 @@ private:
     std::optional<std::uint64_t> previousGpu;
     std::uint64_t vram = 0;
     std::uint64_t frame = 0;
+    std::jthread writer;
 };
 
 }
