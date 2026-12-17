@@ -773,7 +773,7 @@ void pageTwoSamplerTest(const Device& device) {
     const auto present = [&](std::chrono::milliseconds at, std::uint64_t address, std::uint64_t drops) { overlay.NotePresent(start + at, AgcDriver::OverlayPresentInfo{address, VK_PRESENT_MODE_FIFO_KHR, drops}); };
     present(0ms, 0x1000, 7);
     const auto& sample = overlay.DetailSample();
-    Require(sample.commit.has_value() == AgcDriver::ReadCommitCharge().has_value() && sample.unimplementedTotal.has_value() && sample.presentMode == "fifo" && sample.pipelinesCompiling == std::optional<std::uint64_t>{0}, "page 2's first sample does not read the commit charge where the system reports one, the unimplemented calls, the compile backlog and the present mode");
+    Require(sample.unimplementedTotal.has_value() && sample.presentMode == "fifo" && sample.pipelinesCompiling == std::optional<std::uint64_t>{0}, "page 2's first sample does not read the unimplemented calls, the compile backlog and the present mode");
     Require(!sample.flipsPerSecond && !sample.pageFaultsPerSecond && !sample.cpuCopyMegabytesPerSecond && sample.busy.empty() && sample.phases.empty(), "page 2's first sample shows rates before a second has passed");
     Require(sample.hostImports.has_value() == (context.hostImportAlignment != 0), "the host import line does not follow the device's host import support");
     std::thread([] {
@@ -825,6 +825,14 @@ void pageTwoSamplerTest(const Device& device) {
     Require(bounds.width > 0 && bounds.height > 0, "page 2 drew nothing");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
     for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
+    if (AgcDriver::ReadCommitCharge()) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!sample.commit && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            present(1110ms, 0x2000, 9);
+        }
+        Require(sample.commit && overlay.Figures().memory.commitBytes == sample.commit->used, "commit readings differ across the panel");
+    }
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceTrace::Recording() && !PerformanceTrace::OverlayTotals(), "hiding the overlay leaves the trace totals on");
     present(1200ms, 0x3000, 9);

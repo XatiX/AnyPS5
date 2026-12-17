@@ -5513,16 +5513,20 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         if (!state->padStatus) state->padStatus = std::make_unique<PerformanceOverlay>(graphicsContext(), state->presentSlots.size());
         state->padStatus->RecordRects(commands, static_cast<std::size_t>(&slot - state->presentSlots.data()), barrier.image, state->surfaceFormat, state->surfaceColorSpace, state->extent, drawn || upscaled || plane != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, LayOutPadStatus(*padStatusLines, state->extent, PerformanceOverlay::Corner()));
     }
-    if (auto* log = OverlayFrameLog::Configured()) {
+    auto* log = OverlayFrameLog::Configured();
+    const auto presented = overlay || log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (overlay) {
+        if (!state->overlay) state->overlay = std::make_unique<PerformanceOverlay>(graphicsContext(), state->presentSlots.size());
+        state->overlay->NotePresent(presented, OverlayPresentInfo{std::exchange(state->presentedAddress, 0), state->presentMode, presentCounters.acquireDrops, ConfiguredFrameLimit() ? ConfiguredFrameLimit()->FramesPerSecond() : 0.0, clearOnly ? VkExtent2D{} : VkExtent2D{width, height}, upscaled, OverlayGpuIdentity{state->properties.deviceName, state->driverVersionText, state->properties.vendorID, state->properties.deviceID}});
+    }
+    if (log) {
         const auto gpu = PerformanceCounters::GpuEnabled() ? std::optional(PerformanceCounters::GpuNanoseconds()) : std::nullopt;
-        log->AddPresent(std::chrono::steady_clock::now(), gpu, [this]() -> std::optional<std::uint64_t> {
-            const auto use = ReadVramBudget(graphicsContext());
+        log->AddPresent(presented, gpu, [this, overlay]() -> std::optional<std::uint64_t> {
+            const auto use = overlay ? state->overlay->Vram() : ReadVramBudget(graphicsContext());
             return use ? std::optional(use->used) : std::nullopt;
         });
     }
     if (overlay) {
-        if (!state->overlay) state->overlay = std::make_unique<PerformanceOverlay>(graphicsContext(), state->presentSlots.size());
-        state->overlay->NotePresent(std::chrono::steady_clock::now(), OverlayPresentInfo{std::exchange(state->presentedAddress, 0), state->presentMode, presentCounters.acquireDrops, ConfiguredFrameLimit() ? ConfiguredFrameLimit()->FramesPerSecond() : 0.0, clearOnly ? VkExtent2D{} : VkExtent2D{width, height}, upscaled, OverlayGpuIdentity{state->properties.deviceName, state->driverVersionText, state->properties.vendorID, state->properties.deviceID}});
         state->overlay->Record(commands, static_cast<std::size_t>(&slot - state->presentSlots.data()), barrier.image, state->surfaceFormat, state->surfaceColorSpace, state->extent, drawn || upscaled || plane != nullptr || keyboard || padStatusShown ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     } else if (!drawn && !upscaled && plane == nullptr && !keyboard && !padStatusShown) {
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

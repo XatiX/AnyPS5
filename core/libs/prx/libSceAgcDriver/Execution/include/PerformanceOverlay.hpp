@@ -289,6 +289,7 @@ public:
     static void SetDriverCounters(OverlayDriverCounters (*source)());
 
     void NotePresent(OverlayStatistics::Clock::time_point at, const OverlayPresentInfo& info = {});
+    std::optional<OverlayMemory> Vram() const { return details.vram; }
     const OverlayStatistics& Statistics() const { return statistics; }
     // What page 1 shows.
     OverlayFrameFigures Figures() const;

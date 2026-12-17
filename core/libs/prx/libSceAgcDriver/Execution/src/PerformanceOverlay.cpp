@@ -910,6 +910,7 @@ OverlayCorner PerformanceOverlay::Corner() {
 namespace {
 
 std::vector<std::string> storyLines();
+OverlayDetailSections detailSections(const OverlayDetailSample& sample);
 
 }
 
@@ -917,7 +918,6 @@ void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, co
     restartIfToggled();
     const auto packets = PacketCounters::Sum();
     statistics.AddPresent(at, OverlayCounters{PerformanceCounters::GpuEnabled() ? PerformanceCounters::GpuNanoseconds() : 0, PerformanceCounters::DriverEnabled() ? PerformanceCounters::DriverNanoseconds() : 0, packets.draws, packets.dispatches, PerformanceCounters::Pipelines()});
-    if (page == 2) noteDetailPresent(at, info);
     if (!startedAt) startedAt = at;
     if (presentedAt) history.Add(std::chrono::duration<double, std::milli>(at - *presentedAt).count());
     presentedAt = at;
@@ -934,9 +934,15 @@ void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, co
         sampleFigures(info);
         sampledAt = at;
     }
+    if (page == 2) noteDetailPresent(at, info);
     auto latest = hostSampler->Latest();
     if (latest != host) {
         host = std::move(latest);
+        if (page == 2) {
+            detailSample.commit.reset();
+            if (host && host->sample.commitBytes && host->sample.commitLimit) detailSample.commit = OverlayMemory{*host->sample.commitBytes, *host->sample.commitLimit};
+            sections = std::make_shared<OverlayDetailSections>(detailSections(detailSample));
+        }
         frameLayout.reset();
     }
 }
@@ -1130,10 +1136,8 @@ void PerformanceOverlay::sampleDetails(OverlayStatistics::Clock::time_point at, 
     }
     if (now.driver && before.driver && !now.driver->drawCache) now.driver->drawCache = before.driver->drawCache;
     detailSample.unimplementedTotal = now.unimplemented;
-    if (const auto pending = DriverDetail::RegistrationPreparationsPending()) detailSample.pipelinesCompiling = *pending;
-    if (const auto refused = DriverDetail::RefusedShaderCount()) detailSample.refusedShaders = *refused;
-    else detailSample.refusedShaders.reset();
-    detailSample.commit = ReadCommitCharge();
+    detailSample.pipelinesCompiling = facts.pipelinesMaking;
+    detailSample.refusedShaders = facts.refusedShaders;
     if (context.hostImportAlignment != 0) {
         const auto imports = Graphics::HostImportCounters();
         detailSample.hostImports = imports.live;
