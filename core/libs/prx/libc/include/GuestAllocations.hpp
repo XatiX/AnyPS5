@@ -164,6 +164,7 @@ void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std
 // Changes whenever a mutation ends, so callers can cache facts about guest mappings between changes.
 std::uint64_t GuestAllocationsGeneration_nid_postfix();
 std::uint64_t GuestAllocationsMapGeneration_nid_postfix();
+bool GuestAllocationsMappingUnchanged_nid_no_patch(std::uint64_t address, std::uint64_t bytes, std::uint64_t since, std::uint64_t through);
 // Precise invalidation for such caches: the callback runs, after the generation changed, for every
 // range whose mapping or protection changed (registry mutations and guest heap decommits).
 void GuestAllocationsSetInvalidator_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));

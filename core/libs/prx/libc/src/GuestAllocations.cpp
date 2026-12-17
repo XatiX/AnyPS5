@@ -219,6 +219,21 @@ struct ChangeEntry {
     std::uint64_t end;
 };
 
+struct MappingChange {
+    std::atomic_flag busy{};
+    ChangeEntry entry{};
+};
+
+std::array<MappingChange, 1024> mappingChanges{};
+
+void publishMappingChange(std::uint64_t begin, std::uint64_t end) noexcept {
+    const auto next = mapGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto& slot = mappingChanges[next % mappingChanges.size()];
+    if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+    slot.entry = {next, begin, end};
+    slot.busy.clear(std::memory_order_release);
+}
+
 constexpr std::size_t ChangeLogEntries = 16384;
 
 struct ChangeLog {
@@ -404,7 +419,17 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     } catch (...) {
         complete = false;
     }
-    if (state->mapChanged) mapGeneration.fetch_add(1, std::memory_order_release);
+    if (state->mapChanged) {
+        auto begin = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t end = 0;
+        bool known = complete;
+        for (const auto& [first, last] : spans) {
+            if (last <= first) known = false;
+            begin = std::min(begin, first);
+            end = std::max(end, last);
+        }
+        publishMappingChange(begin, known ? end : 0);
+    }
     const auto ended = logChanges(spans, complete);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
@@ -444,12 +469,27 @@ std::uint64_t GuestAllocationsMapGeneration_nid_postfix() {
     return mapGeneration.load(std::memory_order_acquire);
 }
 
+bool GuestAllocationsMappingUnchanged_nid_no_patch(std::uint64_t address, std::uint64_t bytes, std::uint64_t since, std::uint64_t through) {
+    if (since == 0 || since > through || through - since > mappingChanges.size()) return false;
+    if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
+    while (since != through) {
+        ++since;
+        auto& slot = mappingChanges[since % mappingChanges.size()];
+        if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+        const auto change = slot.entry;
+        slot.busy.clear(std::memory_order_release);
+        if (change.generation != since || change.end <= change.begin) return false;
+        if (change.begin < address + bytes && change.end > address) return false;
+    }
+    return mapGeneration.load(std::memory_order_acquire) == through;
+}
+
 void GuestAllocationsSetInvalidator_nid_postfix(void (*callback)(std::uintptr_t, std::size_t)) {
     invalidator.store(callback, std::memory_order_release);
 }
 
 void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-    mapGeneration.fetch_add(1, std::memory_order_release);
+    publishMappingChange(address, address + bytes);
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + bytes}}};
     logChanges(span, bytes <= std::numeric_limits<std::uint64_t>::max() - address);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) callback(address, bytes);
@@ -1048,7 +1088,8 @@ void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer
     const auto patch = replaceRange(pointer, bytes, false, readable, writable, gpu, gpuWritable);
     for (const auto& [begin, end] : patch.extents) recordReplaced(mutation, begin, end);
     StagedPatch staged(patch);
-    mapGeneration.fetch_add(1, std::memory_order_acq_rel);
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    publishMappingChange(address, address + bytes);
     apply();
     staged.apply();
     noteMapChange(mutation);
@@ -1083,7 +1124,7 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !allocationRemains(range, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);
-        mapGeneration.fetch_add(1, std::memory_order_acq_rel);
+        publishMappingChange(cursor, pieceEnd);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         staged.apply();
         noteMapChange(mutation);

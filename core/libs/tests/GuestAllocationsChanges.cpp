@@ -85,12 +85,37 @@ void Logged(const Region& region) {
     Require(Since(start, spans, current) && Covers(spans, region.At(0), region.At(0x10000)) && Covers(spans, region.At(0x20000), region.At(0x21000)), "older changes are not reported with newer ones");
 }
 
+void MappingHistory(const Region& region) {
+    using namespace GuestAllocations;
+    const auto before = GuestAllocationsMapGeneration_nid_postfix();
+    const auto unchanged = [&](std::uint64_t since, std::size_t offset) {
+        return GuestAllocationsMappingUnchanged_nid_no_patch(region.At(offset), 0x1000, since, GuestAllocationsMapGeneration_nid_postfix());
+    };
+    Mutation().Add(region.base, 0x10000, true, true, false);
+    Require(!unchanged(before, 0) && unchanged(before, 0x10000), "adding a mapping invalidated the wrong pages");
+    const auto added = GuestAllocationsMapGeneration_nid_postfix();
+    Mutation().Protect(region.base + 0x4000, 0x1000, true, false, false, [&] {
+        Require(!unchanged(added, 0x4000) && unchanged(added, 0x10000), "a protection was not visible before apply");
+    });
+    Require(!unchanged(added, 0x4000) && unchanged(added, 0x10000), "protection history lost after apply");
+    const auto protectedAt = GuestAllocationsMapGeneration_nid_postfix();
+    Mutation().Unmap(region.base, 0x10000, [&](const void*, std::size_t, const void*, bool) {
+        Require(!unchanged(protectedAt, 0), "an unmap was not visible before apply");
+    });
+    Require(!unchanged(protectedAt, 0xf000) && unchanged(protectedAt, 0x10000), "unmap history lost after apply");
+    const auto unmapped = GuestAllocationsMapGeneration_nid_postfix();
+    GuestAllocationsInvalidate_nid_postfix(region.At(0x20000), 0);
+    Require(!unchanged(unmapped, 0), "an unknown extent was treated as disjoint");
+}
+
 void Overflow(const Region& region) {
     Spans spans;
     std::uint64_t current = 0;
     const auto old = Generation();
+    const auto map = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
     for (std::size_t index = 0; index < 20000; ++index) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(region.At(0x30000), 0x10);
     Require(!Since(old, spans, current), "a generation whose changes were dropped is answered");
+    Require(!GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(region.At(0), 0x1000, map, GuestAllocations::GuestAllocationsMapGeneration_nid_postfix()), "overwritten mapping history was trusted");
     const auto recent = Generation();
     GuestAllocations::GuestAllocationsInvalidate_nid_postfix(region.At(0x31000), 0x10);
     Require(Since(recent, spans, current) && spans.size() == 1 && Covers(spans, region.At(0x31000), region.At(0x31010)), "a recent generation is refused after an overflow");
@@ -143,6 +168,7 @@ void Untracked() {
 int main() {
     const Region region;
     Logged(region);
+    MappingHistory(region);
     Overflow(region);
     Retiring(region);
     Untracked();

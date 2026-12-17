@@ -1051,8 +1051,15 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
             why = "mirror host unavailable";
             break;
         }
-        const auto mapping = current->CurrentMapping();
+        auto mapping = current->CurrentMapping();
+        const auto initialGeneration = mapping.first;
         const auto mapped = [&] {
+            if (current != host.load(std::memory_order_acquire)) return false;
+            const auto now = current->CurrentMapping();
+            if (now == mapping) return true;
+            if (attempt == 0 || now.second != mapping.second) return false;
+            if (!GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(page, PageBytes, mapping.first, now.first)) return false;
+            mapping = now;
             return current == host.load(std::memory_order_acquire) && current->CurrentMapping() == mapping;
         };
         auto* pageView = current->FaultView(page, PageBytes);
@@ -1201,6 +1208,13 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
             writeFaultEpoch.fetch_add(1, std::memory_order_release);
         }
         if (pages.StateOf(page) != PageState::GpuOwned) {
+            if (mapping.first != initialGeneration) {
+                static std::atomic<unsigned> reported{0};
+                if (reported.fetch_add(1, std::memory_order_relaxed) < 4u) {
+                    WriteFaultMessage("[recode-owned-fault] resolved %s after verifying %llu unrelated mapping changes\n",
+                                      write ? "write" : "read", static_cast<unsigned long long>(mapping.first - initialGeneration));
+                }
+            }
             noteHot(page);
             return true;
         }
