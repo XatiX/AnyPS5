@@ -1995,6 +1995,8 @@ struct SampledMemo {
     VkImage image = VK_NULL_HANDLE;
     std::uint64_t cleanStamp = 0;
     std::uint64_t surfaceGeneration = 0;
+    const Images::DeviceSurface* cachedDevice = nullptr;
+    Images::VulkanSurface* vulkan = nullptr;
 };
 
 struct SampledHoist {
@@ -2009,6 +2011,7 @@ struct SampledHoist {
     const Heap::VulkanHeapDevice* currentHeap = nullptr;
     std::uint64_t batchSerial = 0;
     bool deferDrain = false;
+    bool colorOptimalLayout = false;
 };
 
 constexpr std::size_t SampledMemosKept = 65536;
@@ -8228,6 +8231,7 @@ private:
             hoist.currentShared = Events::Shared().Serial();
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+            hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
         }
         const bool splitTimers = splitTimersEnabled();
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
@@ -8866,6 +8870,7 @@ private:
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
             hoist.deferDrain = true;
+            hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
         }
         auto& refusedImage = lastRefusedImage();
         bool memoryChanged = false;
@@ -8956,32 +8961,35 @@ private:
             std::uint64_t keptSerial = 0;
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
             const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
-            std::optional<Images::ImageKey> decodedKey;
-            const Images::ImageKey* decodedPtr = nullptr;
-            if (!kept && !memoHit && !overwrittenShapes.empty()) {
-                std::string keyWhy;
-                decodedKey = Images::KeyOf(deferred.request.words, keyWhy);
-                if (decodedKey.has_value()) {
-                    decodedPtr = &*decodedKey;
-                    if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, keptSerial, decodedPtr)) {
-                        kept = true;
-                        if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
-                        if (position < entry.overwritten.size()) entry.overwritten[position] = keptSerial;
+            bool slotOk = memoHit;
+            if (!memoHit) {
+                std::optional<Images::ImageKey> decodedKey;
+                const Images::ImageKey* decodedPtr = nullptr;
+                if (!kept && !overwrittenShapes.empty()) {
+                    std::string keyWhy;
+                    decodedKey = Images::KeyOf(deferred.request.words, keyWhy);
+                    if (decodedKey.has_value()) {
+                        decodedPtr = &*decodedKey;
+                        if (overwrittenShapeKept(deferred.request, hoist.table, keptAddress, keptSerial, decodedPtr)) {
+                            kept = true;
+                            if (entry.overwritten.size() < entry.records.size()) entry.overwritten.resize(entry.records.size(), 0u);
+                            if (position < entry.overwritten.size()) entry.overwritten[position] = keptSerial;
+                        }
                     }
                 }
+                if (kept) {
+                    if (overwrittenWaiting.size() >= 262144u) overwrittenWaiting.clear();
+                    overwrittenWaiting[keptAddress].emplace_back(tableKey, static_cast<std::uint32_t>(position));
+                    entry.slots[position] = 0u;
+                    if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
+                    if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
+                    entry.owners[position].reset();
+                    entry.records[position].reset();
+                    indexRecordPos(position);
+                    totals.tableOverwrittenKept++;
+                }
+                slotOk = kept || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             }
-            if (kept) {
-                if (overwrittenWaiting.size() >= 262144u) overwrittenWaiting.clear();
-                overwrittenWaiting[keptAddress].emplace_back(tableKey, static_cast<std::uint32_t>(position));
-                entry.slots[position] = 0u;
-                if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
-                if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
-                entry.owners[position].reset();
-                entry.records[position].reset();
-                indexRecordPos(position);
-                totals.tableOverwrittenKept++;
-            }
-            const bool slotOk = kept || memoHit || ownedSampledSlot(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, true, false, decodedPtr, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             if (splitTimers) totals.rebindSub[totals.sampledMemoHits != hitsBefore ? 1 : 2] += elapsed(slotMark);
             if (!slotOk) {
                 if (entry.bound != nullptr) retireMapId(entry.bound->id);
@@ -14067,6 +14075,7 @@ private:
             hoist.currentHeap = Resolve::HeapDevice();
             hoist.batchSerial = context.recorder->OpenBatchSerial();
             hoist.deferDrain = false;
+            hoist.colorOptimalLayout = Images::ColorOptimalLayoutEnabled();
         }
         const SampledHoist* hoistPtr = hasHoist ? &hoist : nullptr;
         GpuImages::PrepareNotes notes;
@@ -14203,8 +14212,7 @@ private:
             sampledFastPtrs[fastSlot] = nullptr;
             sampledMemos.erase(memoKey);
         } else {
-            const auto record = memoEntry->record.lock();
-            const auto memoView = memoEntry->view;
+            auto record = memoEntry->record.lock();
             bool depthOk = memoEntry->depths == depthGeneration;
             if (!depthOk && record != nullptr) {
                 if (!Images::Depths().Overlaps(record->key.address, record->key.bytes)) {
@@ -14237,21 +14245,35 @@ private:
                 const auto genBefore = record->generation;
                 if (hoist == nullptr || hoist->anyMetadataClears) applyMetadataClear(context, record, codeAddress);
                 if (record->generation != genBefore) return false;
-                flushPendingSurfaceClear(context, record);
+                const auto* devicePtr = record->device.get();
+                if (memoEntry->cachedDevice != devicePtr) {
+                    memoEntry->cachedDevice = devicePtr;
+                    memoEntry->vulkan = devicePtr != nullptr ? dynamic_cast<Images::VulkanSurface*>(record->device.get()) : nullptr;
+                }
+                auto* vulkan = memoEntry->vulkan;
+                if (vulkan != nullptr && vulkan->PendingClear() && context.recorder != nullptr) {
+                    vulkan->FlushPendingClear(context.recorder->Commands());
+                }
                 const auto* currentHeap = hoist != nullptr ? hoist->currentHeap : Resolve::HeapDevice();
                 std::uint32_t slot = memoEntry->slot;
                 bool boundSlotOk = false;
                 if (!record->retired && record->device != nullptr) {
                     if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
                         boundSlotOk = true;
-                    } else if (Resolve::BindViewSlot(deferred.request, memoView, record->device->Layout(), record->device, slot)) {
+                    } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, record->device->Layout(), record->device, slot)) {
                         memoEntry->slot = slot;
                         memoEntry->heap = currentHeap;
                         boundSlotOk = true;
                     }
                 }
                 if (boundSlotOk) {
-                    if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    if (record->device.get() != memoEntry->cachedDevice) {
+                        memoEntry->cachedDevice = record->device.get();
+                        memoEntry->vulkan = memoEntry->cachedDevice != nullptr ? dynamic_cast<Images::VulkanSurface*>(record->device.get()) : nullptr;
+                        vulkan = memoEntry->vulkan;
+                    }
+                    const bool colorOptimal = hoist != nullptr ? hoist->colorOptimalLayout : Images::ColorOptimalLayoutEnabled();
+                    if (colorOptimal && vulkan != nullptr && !vulkan->SupportsStorage() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         noteColorInAttachmentLayout(record);
                     }
                     const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u);
@@ -14262,8 +14284,6 @@ private:
                         if (context.recorder != nullptr && frameCapture().ops != 0u) captureRecord(context, *context.recorder, record, Downgrades::ProgramHash(codeAddress), true);
                     }
                     boundSlot = slot;
-                    if (bound != nullptr) *bound = record->device;
-                    if (boundRecord != nullptr) *boundRecord = record;
                     if (context.recorder != nullptr) {
                         const auto batchSerial = hoist != nullptr ? hoist->batchSerial : context.recorder->OpenBatchSerial();
                         if (batchSerial == 0u || memoEntry->keptSerial != batchSerial) {
@@ -14271,6 +14291,8 @@ private:
                             memoEntry->keptSerial = batchSerial;
                         }
                     }
+                    if (bound != nullptr && bound->get() != record->device.get()) *bound = record->device;
+                    if (boundRecord != nullptr && boundRecord->get() != record.get()) *boundRecord = std::move(record);
                     totals.recordSampled++;
                     totals.sampledMemoHits++;
                     return true;
