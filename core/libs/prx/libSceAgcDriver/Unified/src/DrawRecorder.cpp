@@ -8474,6 +8474,7 @@ private:
             }
         }
         const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
+        const TableImages* seedSource = nullptr;
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
         if (entryPtr == nullptr) {
             auto found = tableImages.find(tableKey);
@@ -8504,43 +8505,27 @@ private:
                         } else {
                             auto& pred = predIt->second;
                             if (pred.retirements != retirements) releaseRetired(pred);
-                            TableImages seeded;
-                            seeded.lineage = base->lineage;
-                            seeded.depths = pred.depths;
-                            seeded.sharedStamp = pred.sharedStamp;
-                            seeded.imagesStamp = pred.imagesStamp;
-                            seeded.retirements = pred.retirements;
-                            seeded.index = pred.index;
-                            seeded.elements = pred.elements;
-                            seeded.slots = pred.slots;
-                            seeded.memory = pred.memory;
-                            seeded.owners = pred.owners;
-                            seeded.records = pred.records;
-                            seeded.indexedRecords.assign(pred.records.size(), nullptr);
-                            seeded.depthPositions = pred.depthPositions;
-                            seeded.hasUnowned = pred.hasUnowned;
-                            found = tableImages.emplace(tableKey, std::move(seeded)).first;
-                            if (!sweepsAll) {
-                                auto& inserted = found->second;
-                                for (std::size_t pos = 0; pos < inserted.records.size(); ++pos) {
-                                    const auto* surface = inserted.records[pos].get();
-                                    if (surface == nullptr) continue;
-                                    inserted.indexedRecords[pos] = surface;
-                                    recordTables[surface].emplace_back(tableKey, pos);
-                                }
-                            }
+                            seedSource = &pred;
                         }
                     }
                 }
             }
             if (found == tableImages.end()) found = tableImages.emplace(tableKey, TableImages{}).first;
             entryPtr = &found->second;
+            if (seedSource != nullptr) {
+                entryPtr->depths = seedSource->depths;
+                entryPtr->sharedStamp = seedSource->sharedStamp;
+                entryPtr->imagesStamp = seedSource->imagesStamp;
+                entryPtr->retirements = seedSource->retirements;
+                entryPtr->hasUnowned = seedSource->hasUnowned;
+            }
             entryPtr->lineage = base->lineage;
             if (base->lineage != 0u) lineageLastId[base->lineage] = tableKey;
             lastTableLineage = tableKey;
             lastTableEntry = entryPtr;
         }
         auto& entry = *entryPtr;
+        const auto& prev = seedSource != nullptr ? *seedSource : entry;
         entry.lastUse = ++tableImagesClock;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
         else if (entry.retirements != retirements) releaseRetired(entry);
@@ -8552,18 +8537,18 @@ private:
             tMark = TickClock::now();
         }
         static const bool refinesDepth = std::getenv("APS5_RECODE_TABLE_DEPTH_WHOLE") == nullptr;
-        const bool emptyEntry = entry.bound == nullptr && entry.elements.empty();
+        const bool emptyEntry = entry.bound == nullptr && prev.elements.empty();
         const bool depthsMoved = entry.depths != depthGeneration;
         const bool fresh = emptyEntry || (depthsMoved && !refinesDepth);
         if (fresh && emptyEntry) totals.tableWholeNew++;
         else if (fresh) totals.tableWholeDepth++;
-        const bool rebased = !fresh && (entry.basePtr != base.get() || (entry.base.expired() ? entry.base.lock() != base : false));
+        const bool rebased = !fresh && (seedSource != nullptr || entry.basePtr != base.get() || (entry.base.expired() ? entry.base.lock() != base : false));
         auto& stale = staleScratch;
         bool staleInit = false;
         bool anyStale = false;
         const auto markStale = [&](std::size_t position) {
             if (!staleInit) {
-                stale.assign(entry.elements.size(), false);
+                stale.assign(prev.elements.size(), false);
                 staleInit = true;
             }
             stale[position] = true;
@@ -8572,10 +8557,10 @@ private:
         if (!fresh && depthsMoved) {
             totals.tableDepthRefreshes++;
             ensureDepthSnapshot(depthGeneration);
-            const auto count = std::min({entry.elements.size(), entry.memory.size(), entry.owners.size(), entry.records.size()});
-            for (const auto position : entry.depthPositions) {
+            const auto count = std::min({prev.elements.size(), prev.memory.size(), prev.owners.size(), prev.records.size()});
+            for (const auto position : prev.depthPositions) {
                 if (position >= count) continue;
-                const auto& span = entry.memory[position];
+                const auto& span = prev.memory[position];
                 if (span.bytes == 0u) continue;
                 const Images::DepthRecord* depth = nullptr;
                 for (const auto& candidate : depthSnapshotScratch) {
@@ -8584,31 +8569,31 @@ private:
                         break;
                     }
                 }
-                const bool wasDepth = entry.records[position] == nullptr && entry.owners[position] != nullptr;
-                if ((depth != nullptr) == wasDepth && (depth == nullptr || entry.owners[position].get() == depth)) continue;
+                const bool wasDepth = prev.records[position] == nullptr && prev.owners[position] != nullptr;
+                if ((depth != nullptr) == wasDepth && (depth == nullptr || prev.owners[position].get() == depth)) continue;
                 markStale(position);
                 totals.tableDepthRebinds++;
             }
             for (const auto& candidate : depthSnapshotScratch) {
                 depthQueryScratch.clear();
-                entry.index.AtAddress(candidate.address, depthQueryScratch);
-                if (candidate.stencilAddress != 0u && candidate.stencilAddress != candidate.address) entry.index.AtAddress(candidate.stencilAddress, depthQueryScratch);
+                prev.index.AtAddress(candidate.address, depthQueryScratch);
+                if (candidate.stencilAddress != 0u && candidate.stencilAddress != candidate.address) prev.index.AtAddress(candidate.stencilAddress, depthQueryScratch);
                 for (const auto position : depthQueryScratch) {
                     if (position >= count) continue;
                     if (staleInit && stale[position]) continue;
-                    const bool wasDepth = entry.records[position] == nullptr && entry.owners[position] != nullptr;
-                    if (wasDepth && entry.owners[position].get() == candidate.record) continue;
+                    const bool wasDepth = prev.records[position] == nullptr && prev.owners[position] != nullptr;
+                    if (wasDepth && prev.owners[position].get() == candidate.record) continue;
                     markStale(position);
                     totals.tableDepthRebinds++;
                 }
             }
             if (!anyStale) entry.depths = depthGeneration;
         }
-        if (!fresh && Images::DepthOptimalLayoutEnabled() && !entry.depthPositions.empty() && (entry.feedbackDepth != feedbackDepthAddress || entry.feedbackStencil != feedbackStencilAddress)) {
-            const auto count = std::min({entry.elements.size(), entry.memory.size(), entry.owners.size(), entry.records.size()});
-            for (const auto position : entry.depthPositions) {
+        if (!fresh && Images::DepthOptimalLayoutEnabled() && !prev.depthPositions.empty() && (entry.feedbackDepth != feedbackDepthAddress || entry.feedbackStencil != feedbackStencilAddress)) {
+            const auto count = std::min({prev.elements.size(), prev.memory.size(), prev.owners.size(), prev.records.size()});
+            for (const auto position : prev.depthPositions) {
                 if (position >= count) continue;
-                const auto addr = entry.memory[position].address;
+                const auto addr = prev.memory[position].address;
                 if (addr == 0u) continue;
                 const bool wasFeedback = (entry.feedbackDepth != 0u && addr == entry.feedbackDepth) || (entry.feedbackStencil != 0u && addr == entry.feedbackStencil);
                 const bool nowFeedback = (feedbackDepthAddress != 0u && addr == feedbackDepthAddress) || (feedbackStencilAddress != 0u && addr == feedbackStencilAddress);
@@ -8620,39 +8605,41 @@ private:
             }
         }
         if (!fresh && entry.bound == nullptr) {
-            const auto count = std::min({entry.elements.size(), entry.records.size(), entry.owners.size()});
-            if (!entry.retiredScanAll && !entry.retiredPositions.empty()) {
+            const auto count = std::min({prev.elements.size(), prev.records.size(), prev.owners.size()});
+            if (seedSource == nullptr && !entry.retiredScanAll && !entry.retiredPositions.empty()) {
                 for (const auto position : entry.retiredPositions) {
-                    if (position >= count || entry.records[position] != nullptr || entry.owners[position] != nullptr) continue;
+                    if (position >= count || prev.records[position] != nullptr || prev.owners[position] != nullptr) continue;
                     markStale(position);
                     totals.tableImageStaleUnbound++;
                 }
             } else {
                 for (std::size_t position = 0; position < count; ++position) {
-                    if (entry.records[position] != nullptr || entry.owners[position] != nullptr) continue;
+                    if (prev.records[position] != nullptr || prev.owners[position] != nullptr) continue;
                     markStale(position);
                     totals.tableImageStaleUnbound++;
                 }
             }
-            entry.retiredPositions.clear();
-            entry.retiredScanAll = false;
+            if (seedSource == nullptr) {
+                entry.retiredPositions.clear();
+                entry.retiredScanAll = false;
+            }
             anyStale = true;
         }
         auto& touched = touchedScratch;
         touched.clear();
         const bool checkImages = entry.hasUnowned && entry.imagesStamp != imagesStamp;
-        if (!fresh && (entry.sharedStamp != sharedStamp || checkImages)) entry.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), checkImages ? entry.imagesStamp : imagesStamp, touched, elementCandidatesScratch);
+        if (!fresh && (entry.sharedStamp != sharedStamp || checkImages)) prev.index.Changed(Events::Shared(), entry.sharedStamp, Events::Images(), checkImages ? entry.imagesStamp : imagesStamp, touched, elementCandidatesScratch);
         if (!touched.empty()) {
             auto* table = Resolve::Surfaces();
             bool refreshed = false;
             for (const auto position : touched) {
-                const auto& record = entry.records[position];
-                if (record == nullptr && entry.owners[position] != nullptr) {
+                const auto& record = prev.records[position];
+                if (record == nullptr && prev.owners[position] != nullptr) {
                     totals.tableImageDepthKept++;
                     continue;
                 }
                 if (record == nullptr && position < entry.overwritten.size() && entry.overwritten[position] != 0u) {
-                    const auto& mem = entry.memory[position];
+                    const auto& mem = prev.memory[position];
                     if (mem.bytes != 0u && Events::Shared().ChangedByCpuSince(mem.address, mem.bytes, entry.overwritten[position])) {
                         entry.overwritten[position] = 0u;
                         markStale(position);
@@ -8707,7 +8694,7 @@ private:
                 ownerBlockRetired.owners.push_back(std::move(entry.ownerBlocks[block]));
             }
         };
-        if (rebased) {
+        if (rebased && seedSource == nullptr) {
             const auto common = std::min(entry.elements.size(), base->deferred.size());
             inPlaceRebase = true;
             std::size_t mismatches = 0;
@@ -8794,14 +8781,14 @@ private:
             };
             if (rebased) {
                 std::size_t cap = 16u;
-                const auto minCap = std::max<std::size_t>(16u, entry.elements.size() * 2u);
+                const auto minCap = std::max<std::size_t>(16u, prev.elements.size() * 2u);
                 while (cap < minCap) cap <<= 1u;
                 rebaseMapScratch.assign(cap, {RebaseEmptyKey, 0u});
                 rebaseMask = cap - 1u;
                 rebaseReqScratch.assign(cap, ~std::uint32_t{0});
                 reqMask = cap - 1u;
-                for (std::size_t position = 0; position < entry.elements.size(); ++position) {
-                    const auto key = entry.elements[position].index;
+                for (std::size_t position = 0; position < prev.elements.size(); ++position) {
+                    const auto key = prev.elements[position].index;
                     if (key != RebaseEmptyKey) {
                         auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
                         while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
@@ -8810,10 +8797,10 @@ private:
                         if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
                     }
                     if (!staleInit || !stale[position]) {
-                        const auto& req = entry.elements[position].request;
+                        const auto& req = prev.elements[position].request;
                         auto rslot = hashRequest(req) & reqMask;
                         while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
-                            if (sameRequest(entry.elements[rebaseReqScratch[rslot]].request, req)) break;
+                            if (sameRequest(prev.elements[rebaseReqScratch[rslot]].request, req)) break;
                             rslot = (rslot + 1u) & reqMask;
                         }
                         if (rebaseReqScratch[rslot] == ~std::uint32_t{0}) rebaseReqScratch[rslot] = static_cast<std::uint32_t>(position);
@@ -8833,8 +8820,8 @@ private:
                 if (!rebased) return ~std::size_t{0};
                 auto rslot = hashRequest(req) & reqMask;
                 while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
-                    const auto prev = rebaseReqScratch[rslot];
-                    if (sameRequest(entry.elements[prev].request, req)) return prev;
+                    const auto prevIdx = rebaseReqScratch[rslot];
+                    if (sameRequest(prev.elements[prevIdx].request, req)) return prevIdx;
                     rslot = (rslot + 1u) & reqMask;
                 }
                 return ~std::size_t{0};
@@ -8850,16 +8837,16 @@ private:
                 const auto& element = base->deferred[position];
                 if ((element.request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
                 auto prevPos = findPrevious(element.index);
-                if (prevPos == ~std::size_t{0} || (staleInit && stale[prevPos]) || !sameRequest(entry.elements[prevPos].request, element.request)) {
+                if (prevPos == ~std::size_t{0} || (staleInit && stale[prevPos]) || !sameRequest(prev.elements[prevPos].request, element.request)) {
                     prevPos = findPreviousByRequest(element.request);
                 }
-                if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(entry.elements[prevPos].request, element.request)) {
-                    slots[position] = entry.slots[prevPos];
-                    memory[position] = entry.memory[prevPos];
-                    owners[position] = entry.owners[prevPos];
-                    records[position] = entry.records[prevPos];
-                    if (prevPos == position && prevPos < entry.indexedRecords.size()) {
-                        indexedRecords[position] = entry.indexedRecords[prevPos];
+                if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(prev.elements[prevPos].request, element.request)) {
+                    slots[position] = prev.slots[prevPos];
+                    memory[position] = prev.memory[prevPos];
+                    owners[position] = prev.owners[prevPos];
+                    records[position] = prev.records[prevPos];
+                    if (seedSource == nullptr && prevPos == position && prevPos < prev.indexedRecords.size()) {
+                        indexedRecords[position] = prev.indexedRecords[prevPos];
                     } else if (!sweepsAll && records[position] != nullptr) {
                         const auto* surface = records[position].get();
                         indexedRecords[position] = surface;
