@@ -3020,7 +3020,8 @@ private:
             const auto& heap = context.memory.memoryHeaps[i];
             if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) deviceLocal = std::max<std::uint64_t>(deviceLocal, heap.size);
         }
-        return std::clamp<std::uint64_t>(deviceLocal / 4u, std::uint64_t{3072} << 20u, std::uint64_t{3840} << 20u);
+        if (deviceLocal == 0u) return std::uint64_t{3072} << 20u;
+        return std::clamp<std::uint64_t>((deviceLocal / 8u) * 3u, std::uint64_t{2048} << 20u, std::uint64_t{12288} << 20u);
     }
 
     static std::uint64_t templateBudget() {
