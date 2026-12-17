@@ -729,11 +729,20 @@ void pageCycleTest(const Device& device) {
     const auto figures = overlay.Figures();
     Require(figures.details.empty(), "page 2 still appends raw lines below the columns");
     Require(figures.graph.size() == 9, "F10 lost the visible frame history");
+    for (int frame = 10; frame <= 1000; ++frame) {
+        present(frame);
+        if (frame == 99 || frame == 100 || frame == 999 || frame == 1000) {
+            const auto summary = overlay.Figures().summary;
+            Require(summary.low1Fps.has_value() == (frame >= 100) && summary.low01Fps.has_value() == (frame >= 1000), "low FPS did not appear at the first complete sample");
+        }
+    }
+    present(1200);
+    Require(!overlay.Figures().summary.low1Fps && overlay.Figures().graph.empty(), "a load left stale low FPS");
     const auto expected = AgcDriver::ComposeOverlayFrameStats(figures, extent.width, extent.height, false, false, 0);
     Require(pageTwo.width == static_cast<std::int32_t>(expected.width) && pageTwo.height == static_cast<std::int32_t>(expected.height), "page 2 is not the panel with its details: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceOverlay::Visible(), "the third F10 does not hide the overlay");
-    present(10);
+    present(1201);
     Require(overlay.ShownPage() == 0 && overlay.Statistics().FrameTimes().empty() && overlay.DetailSample().fps == 0, "hiding the overlay kept page 2's state");
     std::printf("F10 cycle: off, page 1 (%dx%d), page 2 (%dx%d), off; each change of page resets the statistics\n", pageOne.width, pageOne.height, pageTwo.width, pageTwo.height);
 }
