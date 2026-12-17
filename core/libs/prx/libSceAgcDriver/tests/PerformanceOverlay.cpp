@@ -727,7 +727,8 @@ void pageCycleTest(const Device& device) {
     const auto pageTwo = record();
     Require(!AgcDriver::Graphics::Recorder::BatchStampsEnabled() && !AgcDriver::PerformanceCounters::GpuEnabled(), "the GPU is timed off page 1");
     const auto figures = overlay.Figures();
-    Require(figures.details == AgcDriver::ComposeOverlayDetails(sample).lines && !figures.details.empty(), "page 2 does not carry its sample's lines");
+    Require(figures.details.empty(), "page 2 still appends raw lines below the columns");
+    Require(figures.graph.size() == 9, "F10 lost the visible frame history");
     const auto expected = AgcDriver::ComposeOverlayFrameStats(figures, extent.width, extent.height, false, false, 0);
     Require(pageTwo.width == static_cast<std::int32_t>(expected.width) && pageTwo.height == static_cast<std::int32_t>(expected.height), "page 2 is not the panel with its details: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
     PerformanceOverlay::Toggle();
@@ -796,7 +797,7 @@ void pageTwoSamplerTest(const Device& device) {
     batch.SubmitAndWait();
     overlay.Release(0);
     const auto content = AgcDriver::ComposeOverlayDetails(sample);
-    Require(overlay.Figures().details == content.lines, "page 2 is not drawn from its sample");
+    Require(overlay.Figures().details.empty(), "page 2 repeats the trace as a text dump");
     Require(bounds.width > 0 && bounds.height > 0, "page 2 drew nothing");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
     for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
@@ -835,7 +836,7 @@ void presentCostReport(const Device& device) {
     const auto later = start + std::chrono::hours(1);
     const auto pageTwoNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
-        static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(overlay.DetailSample()), extent, PerformanceOverlay::Corner()));
+        static_cast<void>(AgcDriver::ComposeOverlayFrameStats(overlay.Figures(), extent.width, extent.height, false, false, 0));
     });
     const auto sampled = later + std::chrono::hours(1);
     const auto sampleNs = perCall(200, [&](int second) { overlay.NotePresent(sampled + std::chrono::seconds(second), AgcDriver::OverlayPresentInfo{0x1000, VK_PRESENT_MODE_FIFO_KHR, 0}); });
