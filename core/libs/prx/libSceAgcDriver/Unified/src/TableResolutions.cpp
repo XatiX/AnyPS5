@@ -200,11 +200,16 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
     const Entry* latest = nullptr;
     if (const auto found = byKey.find(memoKey); found != byKey.end()) {
         known = !found->second.empty();
-        for (const auto entry : found->second) {
+        for (std::size_t i = found->second.size(); i-- > 0;) {
+            const auto entry = found->second[i];
             if (entry->samplers != samplersScratch) continue;
             bool usedContent = false;
             const bool columns = sameColumnsOnePass(entry->tables, snapshot.tables.tables, comparesContent, usedContent) && sameColumnsOnePass(entry->nested, snapshot.tables.nested, comparesContent, usedContent);
             if (columns) {
+                if (i + 1u < found->second.size()) {
+                    found->second.erase(found->second.begin() + static_cast<std::ptrdiff_t>(i));
+                    found->second.push_back(entry);
+                }
                 if (entry != order.begin()) order.splice(order.begin(), order, entry);
                 entry->used = ++clock;
                 entry->found = finds;
