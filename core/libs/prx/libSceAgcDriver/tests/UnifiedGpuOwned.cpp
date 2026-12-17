@@ -142,11 +142,15 @@ public:
     std::atomic<std::uint64_t> split{0};
     std::function<void()> onReadMirror;
     std::atomic<unsigned> reads{0};
+    std::atomic<std::uint64_t> removals{0};
     bool requireRecorder = false;
     bool failWait = false;
     bool failRead = false;
     bool failWide = false;
 
+    Mapping CurrentMapping() override {
+        return {GuestAllocations::GuestAllocationsMapGeneration_nid_postfix(), removals.load()};
+    }
     std::uint64_t Completed() override { return completed.load(); }
     bool WaitFor(std::uint64_t serial) override {
         waits.fetch_add(1);
@@ -311,6 +315,46 @@ void testFailedFaultsStayOwned() {
         Expect(!f.core->HandleFault(f.host.base, true) && f.held(8), "a missing alias cannot discard a completed write");
         f.host.hidden.store(false);
         Expect(f.core->HandleFault(f.host.base, true) && f.fresh(true), "the recovered alias receives the completed bytes");
+    }
+}
+
+void testFaultMappingChanges() {
+    for (bool write : {false, true}) {
+        FaultFixture f;
+        f.note(15, 0x51, 0, 2 * PageBytes);
+        f.host.completed.store(15);
+        f.host.onReadMirror = [&] {
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(f.host.base + PageBytes, 1);
+        };
+        Expect(f.core->HandleFault(f.host.base, write) && f.fresh(write) && f.held(15, PageBytes) &&
+               f.host.shadow[PageBytes] == std::byte{},
+               write ? "a write fault survives repeated remaps of a neighboring page" :
+                       "a read fault survives repeated remaps of a neighboring page");
+    }
+    {
+        FaultFixture f;
+        f.note(16, 0x61);
+        f.host.completed.store(16);
+        f.host.onReadMirror = [&] {
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(f.host.base + PageBytes, PageBytes);
+            if (f.host.reads != 2) return;
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(f.host.base + PageBytes - 1, 2);
+            std::memset(f.host.mirror.data(), 0x62, PageBytes);
+        };
+        Expect(f.core->HandleFault(f.host.base, false) && f.fresh(false) && f.host.reads == 3,
+               "a same-address remap during retry rejects stale bytes despite a stable alias");
+    }
+    for (bool unbind : {false, true}) {
+        FaultFixture f;
+        f.note(17, 0x71);
+        f.host.completed.store(17);
+        f.host.onReadMirror = [&] {
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(f.host.base + PageBytes, 1);
+            if (unbind) ++f.host.removals;
+            else GuestAllocations::GuestAllocationsInvalidate_nid_postfix(f.host.base - 1, 2);
+        };
+        Expect(!f.core->HandleFault(f.host.base, true) && f.held(17) && f.host.shadow[0] == std::byte{},
+               "overlapping remaps or residency changes keep the writer and leave the alias untouched");
     }
 }
 
@@ -663,6 +707,7 @@ int main() {
     testTakeForGpuAfterCompletionLeavesDirtyPagesOpen();
     testRecordHandoff();
     testFailedFaultsStayOwned();
+    testFaultMappingChanges();
     testFreshFaultCopies();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
