@@ -157,15 +157,16 @@ float drawHeader(Painter& paint, const OverlayFrameFigures& figures, float x) {
 
     const OverlayFrameSummary& summary = figures.summary;
     const bool measured = summary.averageMs > 0;
-    const auto figure = [&](float left, float baseline, std::string_view label, std::optional<double> value, int decimals) {
+    const auto figure = [&](float left, float baseline, std::string_view label, std::optional<double> value, int decimals, std::size_t needed = 0) {
         if (value) paint.Text(x + left, baseline, 31, Text, number(*value, decimals), SemiBold);
+        else if (needed) paint.Text(x + left, baseline, 24, Dim, std::to_string(figures.historyFrames) + " / " + std::to_string(needed), SemiBold);
         else paint.Box(x + left, baseline - 12, 30, 4, 2, Dim);
         paint.Text(x + left, baseline + 31, 22, Dim, label);
     };
     const auto ms = [measured](double value) { return measured ? std::optional<double>(value) : std::nullopt; };
     figure(0, 294, "Avg ms", ms(summary.averageMs), 1);
-    figure(236, 294, "1% low fps", summary.low1Fps, 0);
-    figure(471, 294, "0.1% low fps", summary.low01Fps, 0);
+    figure(236, 294, "1% low fps", summary.low1Fps, 0, 100);
+    figure(471, 294, "0.1% low fps", summary.low01Fps, 0, 1000);
     figure(0, 369, "Min ms", ms(summary.minimumMs), 1);
     figure(236, 369, "Max ms", ms(summary.maximumMs), 1);
     figure(471, 369, "99th pct ms", ms(summary.percentile99Ms), 1);

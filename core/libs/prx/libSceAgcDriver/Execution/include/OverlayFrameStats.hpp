@@ -132,6 +132,7 @@ struct OverlayFrameFigures {
     double fpsLimit = 0;
     std::optional<double> refreshHz;
     OverlayFrameSummary summary;
+    std::size_t historyFrames = 0;
     std::vector<double> graph;
     OverlayLatencyFigures latency;
     OverlayCpuFigures cpu;

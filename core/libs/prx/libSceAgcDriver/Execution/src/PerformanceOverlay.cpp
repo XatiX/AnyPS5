@@ -913,10 +913,12 @@ void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, co
     const auto packets = PacketCounters::Sum();
     statistics.AddPresent(at, OverlayCounters{PerformanceCounters::GpuEnabled() ? PerformanceCounters::GpuNanoseconds() : 0, PerformanceCounters::DriverEnabled() ? PerformanceCounters::DriverNanoseconds() : 0, packets.draws, packets.dispatches, PerformanceCounters::Pipelines()});
     if (!startedAt) startedAt = at;
+    if (presentedAt) history.Add(std::chrono::duration<double, std::milli>(at - *presentedAt).count());
     presentedAt = at;
     ++frames;
     fpsLimit = info.fpsLimit;
-    history.Add(statistics.LastFrameMs());
+    if (history.Size() == 0) summary = {};
+    if ((history.Size() == 100 && !summary.low1Fps) || (history.Size() == 1000 && !summary.low01Fps)) summary = history.Summarize();
     details.display = info.display;
     upscaled = info.upscaled;
     if (OverlaySampleDue(sampledAt, at)) {
@@ -978,6 +980,7 @@ OverlayFrameFigures PerformanceOverlay::Figures() const {
     if (const double gpuMs = PerformanceCounters::GpuEnabled() ? statistics.GpuMsPerFrame() : 0.0; gpuMs > 0) figures.gpuMs = gpuMs;
     figures.fpsLimit = fpsLimit;
     figures.summary = summary;
+    figures.historyFrames = history.Size();
     FillOverlaySystemFigures(details, figures);
     if (host) FillOverlayHostFigures(*host, figures);
     FillOverlayDriverFigures(facts, figures);
@@ -995,19 +998,22 @@ OverlayFrameFigures PerformanceOverlay::Figures() const {
 
 void PerformanceOverlay::restartIfToggled() {
     const auto current = toggleCount.load(std::memory_order_relaxed);
+    const auto previousPage = page;
     page = Page();
     if (current == toggles) return;
     statistics.Reset();
-    history.Reset();
+    if (previousPage == 0 || page <= previousPage || current - toggles != page - previousPage) {
+        history.Reset();
+        summary = {};
+        startedAt.reset();
+        presentedAt.reset();
+        frames = 0;
+    }
     details = {};
     facts = {};
     if (hostSampler) hostSampler->Reset();
     host.reset();
     upscaled = false;
-    summary = {};
-    startedAt.reset();
-    presentedAt.reset();
-    frames = 0;
     fpsLimit = 0;
     detailSample = {};
     detail = {};
