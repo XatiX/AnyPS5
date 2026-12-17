@@ -1982,7 +1982,7 @@ struct SampledHoist {
     bool deferDrain = false;
 };
 
-constexpr std::size_t SampledMemosKept = 16384;
+constexpr std::size_t SampledMemosKept = 65536;
 
 bool refreshesRecords() {
     static const bool refreshes = [] {
@@ -14088,7 +14088,7 @@ private:
         const auto codeAddress = program.codeAddress;
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
         const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
-        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 50u) & (sampledFastPtrs.size() - 1u);
+        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
         SampledMemo* memoEntry = nullptr;
         if (sampledFastPtrs[fastSlot] != nullptr && sampledFastKeys[fastSlot] == memoKey) {
             memoEntry = sampledFastPtrs[fastSlot];
@@ -14237,7 +14237,7 @@ private:
         const bool memoizes = hoist != nullptr ? hoist->memoizes : (memoizesSampled() && targetTraceList().empty() && !Downgrades::Watching());
         const SampledMemoKey memoKey{deferred.request.kind, deferred.request.words};
         const auto depthGeneration = hoist != nullptr ? hoist->depthGeneration : (Images::DepthRecordsOn() ? Images::Depths().Generation() : std::uint64_t{0});
-        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 50u) & (sampledFastPtrs.size() - 1u);
+        const std::size_t fastSlot = static_cast<std::size_t>((SampledMemoHash{}(memoKey) * 11400714819323198485ull) >> 48u) & (sampledFastPtrs.size() - 1u);
         std::string why;
         std::optional<Images::ImageKey> decoded;
         const Images::ImageKey* key = predecoded;
@@ -15820,8 +15820,8 @@ private:
     };
     std::array<WordsRingCacheEntry, 64> wordsRingCache{};
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> sampledMemos;
-    std::array<SampledMemoKey, 16384> sampledFastKeys{};
-    std::array<SampledMemo*, 16384> sampledFastPtrs{};
+    std::array<SampledMemoKey, SampledMemosKept> sampledFastKeys{};
+    std::array<SampledMemo*, SampledMemosKept> sampledFastPtrs{};
     std::unordered_map<SampledMemoKey, SampledMemo, SampledMemoHash> storageMemos;
     std::array<SampledMemoKey, 2048> storageFastKeys{};
     std::array<SampledMemo*, 2048> storageFastPtrs{};
