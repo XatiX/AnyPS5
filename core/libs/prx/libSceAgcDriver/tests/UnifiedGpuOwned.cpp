@@ -1,4 +1,6 @@
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -14,6 +16,9 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +26,22 @@
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
 #endif
+
+namespace AgcDriver {
+
+struct ShaderMemoryReadTest {
+    static bool Fetch(ShaderMemory& memory, std::uint64_t address, std::span<std::uint32_t> words) {
+        if (words.size() == 1) return ShaderMemory::read(&memory, address, words.data());
+        return ShaderMemory::readWords(&memory, address, words.data(), words.size());
+    }
+    // True when the capture holds the word's block as read (so a retry would not read it again).
+    static bool Valid(ShaderMemory& memory, std::uint64_t address) {
+        const auto& page = memory.page(address & ~static_cast<std::uint64_t>(ShaderMemory::PageBytes - 1u));
+        return page.valid.Test(static_cast<std::size_t>((address % ShaderMemory::PageBytes) / sizeof(std::uint32_t)));
+    }
+};
+
+}
 
 using namespace AgcDriver::Unified;
 
@@ -133,6 +154,7 @@ public:
     std::uint64_t base = 0;
     std::vector<std::byte> mirror = std::vector<std::byte>(Pages * PageBytes);
     std::vector<std::byte> shadow = std::vector<std::byte>(Pages * PageBytes);
+    std::byte* alias = nullptr;
     std::atomic<std::uint64_t> completed{0};
     std::atomic<std::uint64_t> waits{0};
     std::atomic<std::uint64_t> uploads{0};
@@ -175,12 +197,12 @@ public:
         if (viewBusy.load()) return nullptr;
         const auto boundary = split.load();
         if (hidden.load() || (address < boundary && address + bytes > boundary)) return nullptr;
-        return shadow.data() + (address - base);
+        return (alias != nullptr ? alias : shadow.data()) + (address - base);
     }
     std::byte* PatientView(std::uint64_t address, std::size_t bytes) override {
         const auto boundary = split.load();
         if (hidden.load() || (address < boundary && address + bytes > boundary)) return nullptr;
-        return shadow.data() + (address - base);
+        return (alias != nullptr ? alias : shadow.data()) + (address - base);
     }
     std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) override {
         const auto boundary = split.load();
@@ -229,6 +251,139 @@ struct FaultFixture {
                std::memcmp(host.shadow.data() + offset, host.mirror.data() + offset, PageBytes) == 0;
     }
 };
+
+void testShaderReadAfterDeclinedFault() {
+    using AgcDriver::ShaderMemory;
+    using AgcDriver::ShaderMemoryReadTest;
+    constexpr std::size_t words = PageBytes / sizeof(std::uint32_t);
+    alignas(PageBytes) static std::array<std::uint32_t, words> page;
+    const auto base = reinterpret_cast<std::uintptr_t>(page.data());
+    auto& core = MemoryCore::Get();
+    FakeHost host;
+    host.base = base;
+    host.alias = reinterpret_cast<std::byte*>(page.data());
+    core.Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+        *held = false;
+        return true;
+    });
+    core.SetHost(&host);
+    AgcDriver::GuestMemory::SetMirrorFlushHook([](std::uint64_t address, std::size_t size) {
+        MemoryCore::Get().FlushGpuWrites(address, size);
+    });
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const auto serial = mode + 41u;
+        const auto address = mode == 2 ? base : base + 128;
+        page.fill(0x11111111u);
+        core.Register(base, PageBytes);
+        static_cast<void>(core.ConsumeDirty());
+        ShaderMemory memory({});
+        std::array<std::uint32_t, words> result{};
+        auto output = std::span(result).first(mode == 2 ? words : 1);
+        if (mode == 1) {
+            Expect(ShaderMemoryReadTest::Fetch(memory, base, output) && result.front() == page.front(), "prime a different shader block");
+        }
+        const auto mark = core.NoteGpuWrite(base, PageBytes, serial);
+        std::fill_n(host.mirror.begin(), PageBytes, std::byte{0x22});
+        host.completed.store(serial);
+        host.failRead = true;
+        const auto prior = host.reads.load();
+        Expect(mark.owned.size() == 1 && !core.HandleFault(address, false) && host.reads.load() > prior, "decline a real owned fault on failed mirror read");
+        result.fill(0x33333333u);
+        const bool read = ShaderMemoryReadTest::Fetch(memory, address, output);
+        Expect(core.Pages().StateOf(base) == PageState::GpuOwned && core.Written().Pending(base, PageBytes) == serial, "failed shader read kept its GPU writer");
+        Expect(!read && std::ranges::all_of(output, [](auto value) { return value == 0x33333333u; }), "shader capture copied a declined GPU page");
+        Expect(!ShaderMemoryReadTest::Valid(memory, address) && !ShaderMemoryReadTest::Valid(memory, address + (output.size() - 1u) * sizeof(std::uint32_t)), "failed shader read marked its block valid");
+        host.failRead = false;
+        core.FlushGpuWrites(base, PageBytes);
+        Expect(core.Pages().StateOf(base) != PageState::GpuOwned && !core.Written().Any(base, PageBytes) &&
+               std::ranges::all_of(page, [](auto value) { return value == 0x22222222u; }), "retry landed the GPU page");
+        const bool retried = ShaderMemoryReadTest::Fetch(memory, address, output);
+        std::printf("shader read mode=%u accepted=%d retry=%d first=%08x last=%08x\n", mode, read, retried, output.front(), output.back());
+        Expect(retried && std::ranges::all_of(output, [](auto value) { return value == 0x22222222u; }), "shader retry reused a declined block");
+        core.Unregister(base, PageBytes);
+    }
+    constexpr std::size_t blockWords = 16;
+    // A writer claimed after block 0 was captured: block 1 was never read and must not come from the stale page,
+    // while block 0 stays captured and the retry reads only block 1 from the landed page.
+    {
+        page.fill(0x11111111u);
+        core.Register(base, PageBytes);
+        static_cast<void>(core.ConsumeDirty());
+        ShaderMemory memory({});
+        std::array<std::uint32_t, 2 * blockWords> pair{};
+        Expect(ShaderMemoryReadTest::Fetch(memory, base, std::span(pair).first(1)) && pair.front() == 0x11111111u, "capture block 0 before a writer claims the page");
+        static_cast<void>(core.NoteGpuWrite(base, PageBytes, 61u));
+        std::fill_n(host.mirror.begin(), PageBytes, std::byte{0x22});
+        host.completed.store(61u);
+        host.failRead = true;
+        pair.fill(0x33333333u);
+        const bool read = ShaderMemoryReadTest::Fetch(memory, base, pair);
+        Expect(!read && std::ranges::all_of(pair, [](auto value) { return value == 0x33333333u; }), "bulk read took a stale block after a writer claimed the page");
+        Expect(ShaderMemoryReadTest::Valid(memory, base) && !ShaderMemoryReadTest::Valid(memory, base + blockWords * sizeof(std::uint32_t)), "failed bulk read changed which blocks are captured");
+        host.failRead = false;
+        core.FlushGpuWrites(base, PageBytes);
+        const bool retried = ShaderMemoryReadTest::Fetch(memory, base, pair);
+        Expect(retried && std::ranges::all_of(std::span(pair).first(blockWords), [](auto value) { return value == 0x11111111u; }) &&
+               std::ranges::all_of(std::span(pair).last(blockWords), [](auto value) { return value == 0x22222222u; }), "bulk retry lost the captured block or reused the stale one");
+        core.Unregister(base, PageBytes);
+    }
+    // A page the GPU wrote and that can be served normally still reads, with the landed bytes.
+    for (unsigned bulk = 0; bulk < 2; ++bulk) {
+        page.fill(0x11111111u);
+        core.Register(base, PageBytes);
+        static_cast<void>(core.ConsumeDirty());
+        ShaderMemory memory({});
+        std::array<std::uint32_t, blockWords> block{};
+        Expect(ShaderMemoryReadTest::Fetch(memory, base, std::span(block).first(1)), "capture block 0 of a page that will be served");
+        static_cast<void>(core.NoteGpuWrite(base, PageBytes, 71u + bulk));
+        std::fill_n(host.mirror.begin(), PageBytes, std::byte{0x22});
+        host.completed.store(71u + bulk);
+        host.failRead = false;
+        block.fill(0x33333333u);
+        const bool served = ShaderMemoryReadTest::Fetch(memory, base + 128, std::span<std::uint32_t>(block).first(bulk != 0 ? blockWords : 1u));
+        Expect(served && block.front() == 0x22222222u && (bulk == 0 || block.back() == 0x22222222u), "a servable GPU page no longer reads");
+        Expect(core.Pages().StateOf(base) != PageState::GpuOwned, "a servable GPU page was left owned");
+        core.Unregister(base, PageBytes);
+    }
+    // A page that is not tracked at all reads as before.
+    {
+        alignas(PageBytes) static std::array<std::uint32_t, words> loose;
+        loose.fill(0x44444444u);
+        ShaderMemory memory({});
+        std::array<std::uint32_t, blockWords> block{};
+        Expect(ShaderMemoryReadTest::Fetch(memory, reinterpret_cast<std::uintptr_t>(loose.data()), std::span(block).first(1)) && block.front() == 0x44444444u, "an untracked word no longer reads");
+        Expect(ShaderMemoryReadTest::Fetch(memory, reinterpret_cast<std::uintptr_t>(loose.data()) + 256, block) && block.back() == 0x44444444u, "an untracked block no longer reads");
+    }
+#ifdef __linux__
+    // The same refusal on a page that really is unreadable: the capture must not touch it. Last, because
+    // code that does touch it ends the process.
+    {
+        host.alias = nullptr;
+        page.fill(0x11111111u);
+        core.Register(base, PageBytes);
+        static_cast<void>(core.ConsumeDirty());
+        ShaderMemory memory({});
+        std::array<std::uint32_t, 1> word{};
+        Expect(ShaderMemoryReadTest::Fetch(memory, base, word) && word.front() == 0x11111111u, "capture block 0 before the page is protected");
+        static_cast<void>(core.NoteGpuWrite(base, PageBytes, 81u));
+        std::fill_n(host.mirror.begin(), PageBytes, std::byte{0x22});
+        host.completed.store(81u);
+        host.failRead = true;
+        word.fill(0x33333333u);
+        bool read = true;
+        const bool locked = mprotect(page.data(), PageBytes, PROT_NONE) == 0;
+        Expect(locked, "protect the GPU-owned page");
+        if (locked) read = ShaderMemoryReadTest::Fetch(memory, base + 128, word);
+        static_cast<void>(mprotect(page.data(), PageBytes, PROT_READ | PROT_WRITE));
+        Expect(!read && word.front() == 0x33333333u && !ShaderMemoryReadTest::Valid(memory, base + 128), "a read of an unreadable GPU page was not refused");
+        host.failRead = false;
+        core.Unregister(base, PageBytes);
+    }
+#endif
+    AgcDriver::GuestMemory::SetMirrorFlushHook(nullptr);
+    core.SetHost(nullptr);
+    core.Protection().Track(nullptr);
+}
 
 void testRecordHandoff() {
     using namespace std::chrono_literals;
@@ -709,6 +864,7 @@ int main() {
     testFailedFaultsStayOwned();
     testFaultMappingChanges();
     testFreshFaultCopies();
+    testShaderReadAfterDeclinedFault();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();
