@@ -1,4 +1,5 @@
 #include "prx/libc/include/StoryFrame.hpp"
+#include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
@@ -535,9 +536,22 @@ constexpr std::uint32_t StaticPoolSets = 4096;
 constexpr std::uint32_t StaticPoolBuffers = 16384;
 constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
 constexpr std::uint64_t SpareMapBudgetBytes = 64ull << 20u;
-constexpr std::size_t TableImagesBound = 512;
+constexpr std::size_t TableImagesBound = 4096;
 constexpr std::size_t TableImagesExpiredSweepMin = 256;
+constexpr std::uint64_t TableImagesIdleUses = 16384;
 constexpr std::chrono::milliseconds TableRetirementSweepInterval{16};
+
+std::uint64_t tableImagesBudgetBytes() {
+    static const std::uint64_t bytes = []() -> std::uint64_t {
+        if (const char* value = std::getenv("APS5_RECODE_TABLE_IMAGES_MB"); value != nullptr && *value != '\0') {
+            return std::strtoull(value, nullptr, 10) << 20u;
+        }
+        const auto total = BuildBudget::TotalMemoryBytes();
+        if (total == 0u) return std::uint64_t{1024} << 20u;
+        return std::clamp<std::uint64_t>(total / 8u, std::uint64_t{512} << 20u, std::uint64_t{6144} << 20u);
+    }();
+    return bytes;
+}
 
 bool tableMapDeltaEnabled() {
     static const bool on = [] {
@@ -592,6 +606,21 @@ struct TableImages {
     bool hasUnowned = false;
     std::vector<std::uint64_t> overwritten;
 };
+
+std::size_t tableImagesBytes(const TableImages& entry) {
+    return sizeof(TableImages) +
+        entry.elements.capacity() * sizeof(Heap::DeferredImage) +
+        entry.slots.capacity() * sizeof(std::uint32_t) +
+        entry.memory.capacity() * sizeof(Heap::Span) +
+        entry.owners.capacity() * sizeof(std::shared_ptr<const void>) +
+        entry.ownerBlocks.capacity() * (sizeof(std::shared_ptr<const std::vector<std::shared_ptr<const void>>>) + TableImages::OwnerBlockSize * sizeof(std::shared_ptr<const void>)) +
+        entry.records.capacity() * sizeof(std::shared_ptr<Images::Surface>) +
+        entry.indexedRecords.capacity() * sizeof(const Images::Surface*) +
+        entry.storagePositions.capacity() * sizeof(std::size_t) +
+        entry.depthPositions.capacity() * sizeof(std::size_t) +
+        entry.retiredPositions.capacity() * sizeof(std::size_t) +
+        entry.overwritten.capacity() * sizeof(std::uint64_t);
+}
 
 class TableReaper {
 public:
@@ -8285,7 +8314,10 @@ private:
             for (auto it = tableImages.begin(); it != tableImages.end();) {
                 const auto lin = it->second.lineage != 0u ? lineageLastId.find(it->second.lineage) : lineageLastId.end();
                 const bool isLatestLineage = lin != lineageLastId.end() && lin->second == it->first;
-                if (it->second.base.expired() && !isLatestLineage) {
+                const bool expired = it->second.base.expired();
+                const bool idle = tableImagesClock > it->second.lastUse && (tableImagesClock - it->second.lastUse) >= TableImagesIdleUses;
+                if (expired && (!isLatestLineage || idle)) {
+                    if (isLatestLineage) lineageLastId.erase(lin);
                     if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
                     batch.tables.push_back(std::move(it->second));
                     it = tableImages.erase(it);
@@ -8293,20 +8325,41 @@ private:
                     ++it;
                 }
             }
-            if (tableImages.size() >= TableImagesBound) {
-                std::vector<std::pair<std::uint64_t, std::uint64_t>> ages;
-                ages.reserve(tableImages.size());
-                for (const auto& [k, v] : tableImages) ages.emplace_back(v.lastUse, k);
-                const std::size_t evictCount = tableImages.size() - (TableImagesBound * 3u) / 4u;
-                std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evictCount), ages.end());
-                for (std::size_t i = 0; i < evictCount; ++i) {
-                    if (const auto it = tableImages.find(ages[i].second); it != tableImages.end()) {
+            auto effectiveBudget = tableImagesBudgetBytes();
+            std::size_t totalBytes = 0u;
+            if (effectiveBudget != 0u) {
+                const auto freeNow = BuildBudget::Host().freeMemoryBytes;
+                if (freeNow != 0u && freeNow < (std::uint64_t{2048} << 20u)) effectiveBudget = std::min<std::uint64_t>(effectiveBudget, std::uint64_t{512} << 20u);
+                for (const auto& [k, v] : tableImages) totalBytes += tableImagesBytes(v);
+            }
+            if (tableImages.size() >= TableImagesBound || (effectiveBudget != 0u && totalBytes > effectiveBudget)) {
+                struct EvictCandidate {
+                    bool live = false;
+                    std::uint64_t lastUse = 0;
+                    std::uint64_t key = 0;
+                    std::size_t bytes = 0;
+                };
+                std::vector<EvictCandidate> candidates;
+                candidates.reserve(tableImages.size());
+                for (const auto& [k, v] : tableImages) {
+                    candidates.push_back({!v.base.expired(), v.lastUse, k, effectiveBudget != 0u ? tableImagesBytes(v) : 0u});
+                }
+                std::sort(candidates.begin(), candidates.end(), [](const EvictCandidate& left, const EvictCandidate& right) {
+                    if (left.live != right.live) return !left.live;
+                    return left.lastUse < right.lastUse;
+                });
+                const std::size_t countTarget = (TableImagesBound * 3u) / 4u;
+                const std::uint64_t byteTarget = effectiveBudget != 0u ? effectiveBudget - effectiveBudget / 4u : 0u;
+                for (const auto& candidate : candidates) {
+                    if (tableImages.size() <= countTarget && (effectiveBudget == 0u || totalBytes <= byteTarget)) break;
+                    if (const auto it = tableImages.find(candidate.key); it != tableImages.end()) {
                         if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
                         if (it->second.lineage != 0u) {
                             if (const auto lin = lineageLastId.find(it->second.lineage); lin != lineageLastId.end() && lin->second == it->first) lineageLastId.erase(lin);
                         }
                         batch.tables.push_back(std::move(it->second));
                         tableImages.erase(it);
+                        totalBytes -= std::min(totalBytes, candidate.bytes);
                     }
                 }
             }

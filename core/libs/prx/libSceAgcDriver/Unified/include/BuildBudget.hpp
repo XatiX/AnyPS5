@@ -17,6 +17,7 @@ struct Machine {
 };
 
 [[nodiscard]] Machine Host();
+[[nodiscard]] std::uint64_t TotalMemoryBytes();
 [[nodiscard]] std::uint32_t Threads(const Machine& machine);
 [[nodiscard]] std::uint32_t Share(const Machine& machine, bool frameWaits);
 [[nodiscard]] std::uint64_t MemoryBytes(std::uint64_t spirvBytes);
