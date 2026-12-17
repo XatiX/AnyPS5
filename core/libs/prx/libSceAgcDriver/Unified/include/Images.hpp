@@ -192,7 +192,7 @@ public:
     SurfaceTable& operator=(const SurfaceTable&) = delete;
 
     [[nodiscard]] std::optional<Found> Find(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason);
-    [[nodiscard]] std::optional<Found> FindResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason);
+    [[nodiscard]] std::optional<Found> FindFromResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason);
     [[nodiscard]] bool HasWork() const { return hasWork.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<std::shared_ptr<Surface>> TakeWork();
     void MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_t imageStamp);

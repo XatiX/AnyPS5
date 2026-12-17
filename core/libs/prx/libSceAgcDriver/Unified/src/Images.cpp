@@ -281,7 +281,7 @@ std::optional<Found> SurfaceTable::Find(const SurfaceKey& key, std::span<const s
     return findWith(key, [&](std::string& why) { return needStorage ? device.CreateStorage(key, words, why) : device.Create(key, words, why); }, reason);
 }
 
-std::optional<Found> SurfaceTable::FindResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
+std::optional<Found> SurfaceTable::FindFromResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
     const bool needStorage = NeedsStorageShape(key);
     return findWith(key, [&](std::string& why) { return needStorage ? device.CreateFromResourceWithUsage(key, resource, true, why) : device.CreateFromResource(key, resource, why); }, reason);
 }

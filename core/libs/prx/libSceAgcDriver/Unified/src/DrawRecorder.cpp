@@ -62,9 +62,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Targets.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanHeap.hpp"
 #include "ShaderCacheDirectory.hpp"
-#ifdef FindResource
-#undef FindResource
-#endif
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
@@ -3380,7 +3377,7 @@ public:
                     }
                 }
             } else {
-                const auto found = table->FindResource(srcKey->surface, srcResource, reason);
+                const auto found = table->FindFromResource(srcKey->surface, srcResource, reason);
                 if (found.has_value()) srcRecord = found->surface;
             }
             if (srcRecord == nullptr) return false;
@@ -3472,7 +3469,7 @@ public:
             std::string why;
             const auto key = Images::KeyOf(resource, why);
             if (!key.has_value()) continue;
-            const auto found = table->FindResource(key->surface, resource, why);
+            const auto found = table->FindFromResource(key->surface, resource, why);
             if (found.has_value() && found->surface != nullptr) applyMetadataClear(context, found->surface, 0u);
         }
         landWrites();
@@ -13052,7 +13049,7 @@ private:
         const auto resource = Graphics::SurfaceForTarget(color);
         const auto key = Images::KeyOf(resource, why);
         if (!key.has_value()) return refuse("target key: " + why);
-        const auto found = table->FindResource(key->surface, resource, why);
+        const auto found = table->FindFromResource(key->surface, resource, why);
         if (!found.has_value()) return refuse("target surface: " + why);
         auto record = found->surface;
         if (record == nullptr) return refuse("target written by another owner");
