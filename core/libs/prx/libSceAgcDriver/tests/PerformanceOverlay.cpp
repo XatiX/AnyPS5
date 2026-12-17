@@ -1271,12 +1271,15 @@ void FrameLogWritesOneRowPerPresentWithMangoHudColumns() {
         log.AddPresent(start, std::nullopt, vram);
         log.AddPresent(start + 20ms, 1000000, vram);
         log.AddPresent(start + 30ms, 5000000, vram);
+        for (int i = 1; i <= 201; ++i) log.AddPresent(start + 30ms + 10ms * i, std::nullopt, vram);
     }
     std::ifstream input(path);
     const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     input.close();
     std::filesystem::remove(path);
-    Require(text == "build x\nflags y\nfps,frametime,elapsed,gpu_vram_used,frame,gputime\n50.000,20.0000,0,1.0000,1,\n100.000,10.0000,10000000,1.0000,2,4.0000\n", "the frame log is not as its scorers read it: " + text);
+    std::string expected = "build x\nflags y\nfps,frametime,elapsed,gpu_vram_used,frame,gputime\n50.000,20.0000,0,1.0000,1,\n100.000,10.0000,10000000,1.0000,2,4.0000\n";
+    for (int i = 1; i <= 201; ++i) expected += "100.000,10.0000," + std::to_string((i + 1) * 10000000LL) + ",1.0000," + std::to_string(i + 2) + ",\n";
+    Require(text == expected, "the frame log lost or reordered rows");
 }
 
 int main(int argc, char** argv) {
