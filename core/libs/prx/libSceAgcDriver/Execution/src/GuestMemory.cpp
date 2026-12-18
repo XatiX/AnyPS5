@@ -4655,16 +4655,9 @@ bool CopyGuestBytesChecked(void* destination, const void* source, std::size_t by
     // The page can be claimed again between the resolve and the copy: look again once the bytes are in.
     for (unsigned attempt = 0; attempt < 3u; ++attempt) {
         if (!hook(address, bytes, true)) return false;
-        bool copied = false;
-#ifndef _WIN32
-        // Reports a fault instead of taking it, so a page claimed meanwhile cannot crash the copy.
-        copied = CopyMapped(address, std::span<std::byte>(static_cast<std::byte*>(destination), bytes)) == Compare::Equal;
-#endif
-        if (!copied && hook(address, bytes, false)) {
-            CopyGuestBytes(destination, source, bytes);
-            copied = true;
-        }
-        if (copied && hook(address, bytes, false)) return true;
+        // The same copy as without a mirror: faults and read traps behave as they always did.
+        CopyGuestBytes(destination, source, bytes);
+        if (hook(address, bytes, false)) return true;
     }
     return false;
 }
