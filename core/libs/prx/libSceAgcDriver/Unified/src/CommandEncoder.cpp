@@ -193,7 +193,7 @@ bool onOwner() {
     LOCKED(vkResetCommandPool) LOCKED(vkTrimCommandPool) LOCKED(vkDestroyCommandPool) \
     LOCKED(vkFreeDescriptorSets) \
     UNLOCKED(vkResetDescriptorPool) UNLOCKED(vkAllocateMemory) UNLOCKED(vkQueueBindSparse) \
-    UNLOCKED(vkQueueSubmit2) UNLOCKED(vkQueueSubmit2KHR) UNLOCKED(vkQueueWaitIdle) UNLOCKED(vkDeviceWaitIdle) UNLOCKED(vkDestroyDevice) \
+    UNLOCKED(vkQueueSubmit2) UNLOCKED(vkQueueSubmit2KHR) UNLOCKED(vkQueueWaitIdle) UNLOCKED(vkDeviceWaitIdle) CUSTOM(vkDestroyDevice) \
     DESTROY(vkDestroyImageView) DESTROY(vkDestroyBuffer) DESTROY(vkDestroyPipeline) DESTROY(vkDestroyPipelineLayout) DESTROY(vkDestroyDescriptorSetLayout) \
     DESTROY(vkDestroyImage) DESTROY(vkFreeMemory) DESTROY(vkDestroyDescriptorPool) DESTROY(vkDestroyRenderPass) DESTROY(vkDestroyFramebuffer) \
     DESTROY(vkDestroyQueryPool) DESTROY(vkDestroySampler)
@@ -1127,6 +1127,26 @@ VKAPI_ATTR void VKAPI_CALL freeCommandBuffers(VkDevice device, VkCommandPool poo
     if (!other.empty()) release(device, pool, static_cast<std::uint32_t>(other.size()), other.data());
 }
 
+VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+    Drain();
+    const auto destroy = real<PFN_vkDestroyDevice>(K_vkDestroyDevice);
+    {
+        std::lock_guard lock(poolMutex());
+        if (device != VK_NULL_HANDLE && device == encoderDevice) {
+            if (privatePool != VK_NULL_HANDLE) {
+                auto destroyPool = innerProc != nullptr ? reinterpret_cast<PFN_vkDestroyCommandPool>(innerProc(device, "vkDestroyCommandPool")) : nullptr;
+                if (destroyPool == nullptr) destroyPool = real<PFN_vkDestroyCommandPool>(K_vkDestroyCommandPool);
+                if (destroyPool != nullptr) destroyPool(device, privatePool, nullptr);
+                privatePool = VK_NULL_HANDLE;
+            }
+            if (privateBuffers != nullptr) privateBuffers->clear();
+            encoderDevice = VK_NULL_HANDLE;
+            innerProc = nullptr;
+        }
+    }
+    if (destroy != nullptr) destroy(device, allocator);
+}
+
 template<typename Pfn>
 struct DestroyCall;
 
@@ -1208,6 +1228,7 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkWaitSemaphores: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphores>);
     case K_vkWaitSemaphoresKHR: return reinterpret_cast<PFN_vkVoidFunction>(&waitSemaphores<K_vkWaitSemaphoresKHR>);
     case K_vkCmdSetCheckpointNV: replays[kind] = &replaySetCheckpointNV; return reinterpret_cast<PFN_vkVoidFunction>(&ValueCommand<PFN_vkCmdSetCheckpointNV>::template thunk<K_vkCmdSetCheckpointNV>);
+    case K_vkDestroyDevice: return reinterpret_cast<PFN_vkVoidFunction>(&destroyDevice);
     default: return nullptr;
     }
 }
