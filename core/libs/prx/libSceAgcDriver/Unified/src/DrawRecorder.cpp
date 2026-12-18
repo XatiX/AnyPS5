@@ -4354,6 +4354,7 @@ public:
         tableImages.clear();
         lineageLastId.clear();
         recordTables.clear();
+        lineageTables.clear();
         tableImagesSweepAt = TableImagesExpiredSweepMin;
         lastTableLineage = 0;
         lastTableEntry = nullptr;
@@ -8323,6 +8324,7 @@ private:
                 if (expired && (!isLatestLineage || idle)) {
                     if (isLatestLineage) lineageLastId.erase(lin);
                     if (it->second.bound != nullptr) retireMapId(it->second.bound->id);
+                    removeLineageTable(tableGroupKey(it->second.lineage, it->first), it->first);
                     batch.tables.push_back(std::move(it->second));
                     it = tableImages.erase(it);
                 } else {
@@ -8361,6 +8363,7 @@ private:
                         if (it->second.lineage != 0u) {
                             if (const auto lin = lineageLastId.find(it->second.lineage); lin != lineageLastId.end() && lin->second == it->first) lineageLastId.erase(lin);
                         }
+                        removeLineageTable(tableGroupKey(it->second.lineage, it->first), it->first);
                         batch.tables.push_back(std::move(it->second));
                         tableImages.erase(it);
                         totalBytes -= std::min(totalBytes, candidate.bytes);
@@ -8399,22 +8402,40 @@ private:
             }
             totals.tableImageEntriesDropped++;
         };
-        const auto releaseRetiredAt = [&](TableImages& held, const Images::Surface* surface, std::size_t position) {
+        const auto releaseRetiredMatching = [&](TableImages& held, std::span<const Images::Surface* const> targets) {
+            if (targets.size() > 16u) {
+                releaseRetired(held);
+                return;
+            }
             held.retirements = retirements;
-            if (position < held.records.size() && held.records[position].get() == surface) {
+            bool released = false;
+            for (std::size_t position = 0; position < held.records.size(); ++position) {
+                const auto* surface = held.records[position].get();
+                if (surface == nullptr) continue;
+                bool hit = false;
+                for (const auto* target : targets) {
+                    if (surface == target) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) continue;
                 if (keepsOverwrittenTableImages() && surface->handedToWrite) markOverwritten(held, position, surface->handedToWriteSerial);
                 retiredBatch.records.push_back(std::move(held.records[position]));
                 if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
                 const auto block = position / TableImages::OwnerBlockSize;
                 if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
                 if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
-                if (!held.retiredScanAll) held.retiredPositions.push_back(position);
-                if (held.bound != nullptr) {
-                    retireMapId(held.bound->id);
-                    retiredBatch.bounds.push_back(std::move(held.bound));
-                }
-                totals.tableImageEntriesDropped++;
+                released = true;
             }
+            if (!released) return;
+            held.retiredPositions.clear();
+            held.retiredScanAll = true;
+            if (held.bound != nullptr) {
+                retireMapId(held.bound->id);
+                retiredBatch.bounds.push_back(std::move(held.bound));
+            }
+            totals.tableImageEntriesDropped++;
         };
         static const bool sweepsEveryChange = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr;
         static const bool sweepsAll = sweepsEveryChange || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
@@ -8425,13 +8446,24 @@ private:
                     for (auto& [lineage, held] : tableImages) releaseRetired(held);
                     totals.tableRetirementFullSweeps++;
                 } else {
+                    static thread_local std::vector<std::uint64_t> dirtyGroupsScratch;
+                    dirtyGroupsScratch.clear();
                     for (const auto* surface : retiredScratch) {
                         const auto found = recordTables.find(surface);
                         if (found == recordTables.end()) continue;
-                        for (const auto& [lineage, position] : found->second) {
-                            if (const auto held = tableImages.find(lineage); held != tableImages.end()) releaseRetiredAt(held->second, surface, position);
-                        }
+                        for (const auto group : found->second) dirtyGroupsScratch.push_back(group);
                         recordTables.erase(found);
+                    }
+                    if (!dirtyGroupsScratch.empty()) {
+                        std::sort(dirtyGroupsScratch.begin(), dirtyGroupsScratch.end());
+                        dirtyGroupsScratch.erase(std::unique(dirtyGroupsScratch.begin(), dirtyGroupsScratch.end()), dirtyGroupsScratch.end());
+                        for (const auto group : dirtyGroupsScratch) {
+                            if (const auto lt = lineageTables.find(group); lt != lineageTables.end()) {
+                                for (const auto key : lt->second) {
+                                    if (const auto held = tableImages.find(key); held != tableImages.end()) releaseRetiredMatching(held->second, retiredScratch);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -8488,17 +8520,7 @@ private:
                                 retireMapId(stolen.bound->id);
                                 retiredBatch.bounds.push_back(std::move(stolen.bound));
                             }
-                            if (!sweepsAll) {
-                                for (std::size_t pos = 0; pos < stolen.indexedRecords.size(); ++pos) {
-                                    const auto* surface = stolen.indexedRecords[pos];
-                                    if (surface == nullptr) continue;
-                                    if (const auto rt = recordTables.find(surface); rt != recordTables.end()) {
-                                        for (auto& [k, p] : rt->second) {
-                                            if (k == predKey && p == pos) k = tableKey;
-                                        }
-                                    }
-                                }
-                            }
+                            removeLineageTable(tableGroupKey(stolen.lineage, predKey), predKey);
                             stolen.overwritten.clear();
                             tableImages.erase(predIt);
                             found = tableImages.emplace(tableKey, std::move(stolen)).first;
@@ -8520,11 +8542,13 @@ private:
                 entryPtr->hasUnowned = seedSource->hasUnowned;
             }
             entryPtr->lineage = base->lineage;
+            addLineageTable(tableGroupKey(entryPtr->lineage, tableKey), tableKey);
             if (base->lineage != 0u) lineageLastId[base->lineage] = tableKey;
             lastTableLineage = tableKey;
             lastTableEntry = entryPtr;
         }
         auto& entry = *entryPtr;
+        const std::uint64_t groupKey = tableGroupKey(entry.lineage, tableKey);
         const auto& prev = seedSource != nullptr ? *seedSource : entry;
         entry.lastUse = ++tableImagesClock;
         if (!sweepsAll && surfaces != nullptr) entry.retirements = retirements;
@@ -8876,12 +8900,13 @@ private:
                     memory[position] = prev.memory[prevPos];
                     owners[position] = prev.owners[prevPos];
                     records[position] = prev.records[prevPos];
-                    if (seedSource == nullptr && prevPos == position && prevPos < prev.indexedRecords.size()) {
-                        indexedRecords[position] = prev.indexedRecords[prevPos];
-                    } else if (!sweepsAll && records[position] != nullptr) {
-                        const auto* surface = records[position].get();
+                    if (const auto* surface = records[position].get(); surface != nullptr) {
                         indexedRecords[position] = surface;
-                        recordTables[surface].emplace_back(tableKey, position);
+                        const bool alreadyIndexed = prevPos < prev.indexedRecords.size() && prev.indexedRecords[prevPos] == surface;
+                        if (!sweepsAll && !alreadyIndexed) {
+                            auto& list = recordTables[surface];
+                            if (list.empty() || list.back() != groupKey) list.push_back(groupKey);
+                        }
                     }
                     totals.tableImageRebasedKept++;
                     continue;
@@ -8980,7 +9005,8 @@ private:
             }
             if (entry.indexedRecords[position] == surface) return;
             entry.indexedRecords[position] = surface;
-            recordTables[surface].emplace_back(tableKey, position);
+            auto& list = recordTables[surface];
+            if (list.empty() || list.back() != groupKey) list.push_back(groupKey);
         };
         const bool bindlessStorage = isBindlessStorageTable(entry);
         const bool speculativeStorage = bindlessStorage && tableStoresReported(*base);
@@ -15322,8 +15348,17 @@ private:
         };
         static const bool sweepsAll = std::getenv("APS5_RECODE_TABLE_RETIREMENTS_EVERY_DRAW") != nullptr || std::getenv("APS5_RECODE_TABLE_RETIREMENTS_SWEEP") != nullptr;
         if (const auto rt = recordTables.find(record.get()); rt != recordTables.end()) {
-            for (const auto& [lineage, position] : rt->second) {
-                if (const auto held = tableImages.find(lineage); held != tableImages.end()) invalidateTablePos(held->second, position);
+            std::vector<std::uint64_t> groups = rt->second;
+            std::sort(groups.begin(), groups.end());
+            groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+            for (const auto group : groups) {
+                if (const auto lt = lineageTables.find(group); lt != lineageTables.end()) {
+                    for (const auto key : lt->second) {
+                        if (const auto held = tableImages.find(key); held != tableImages.end()) {
+                            for (std::size_t pos = 0; pos < held->second.records.size(); ++pos) invalidateTablePos(held->second, pos);
+                        }
+                    }
+                }
             }
             recordTables.erase(rt);
         } else if (sweepsAll) {
@@ -16099,7 +16134,21 @@ private:
     bool askWrites = false;
     std::string handOverAsk;
     const Images::SurfaceKey* askKey = nullptr;
-    std::unordered_map<const Images::Surface*, std::vector<std::pair<std::uint64_t, std::size_t>>> recordTables;
+    static std::uint64_t tableGroupKey(std::uint64_t lineage, std::uint64_t key) noexcept {
+        return lineage != 0u ? lineage : key;
+    }
+    void addLineageTable(std::uint64_t groupKey, std::uint64_t key) {
+        auto& list = lineageTables[groupKey];
+        if (std::ranges::find(list, key) == list.end()) list.push_back(key);
+    }
+    void removeLineageTable(std::uint64_t groupKey, std::uint64_t key) {
+        const auto it = lineageTables.find(groupKey);
+        if (it == lineageTables.end()) return;
+        std::erase(it->second, key);
+        if (it->second.empty()) lineageTables.erase(it);
+    }
+    std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> lineageTables;
     TickClock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;
