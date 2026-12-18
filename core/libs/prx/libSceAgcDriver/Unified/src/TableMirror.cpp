@@ -603,7 +603,7 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
         const auto found = cache.find(previous->second);
         if (found != cache.end() && found->second.map == tables->map) base = found;
     }
-    const auto shapeIt = base == cache.end() ? shapePredecessors.find(shape) : shapePredecessors.end();
+    const auto shapeIt = shapePredecessors.find(shape);
     const bool hasShapeCandidates = shapeIt != shapePredecessors.end() && std::ranges::any_of(shapeIt->second, [&](const void* ptr) { return cache.contains(ptr); });
     if (base == cache.end() && !hasShapeCandidates) return false;
     std::vector<Heap::SlotRequest> requests;
@@ -611,18 +611,22 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
         out = nullptr;
         return true;
     }
-    if (base == cache.end()) {
-        std::size_t bestDiff = ~std::size_t{0};
+    const auto elementDiff = [&](const Cached& candidate, std::size_t limit) {
+        const auto candOld = candidate.requests.size();
+        const auto candNew = requests.size();
+        const auto candCommon = std::min(candOld, candNew);
+        std::size_t diff = candOld > candNew ? candOld - candNew : candNew - candOld;
+        for (std::size_t element = 0; element < candCommon && diff < limit; ++element) {
+            if (!sameRequest(requests[element], candidate.requests[element])) ++diff;
+        }
+        return diff;
+    };
+    std::size_t bestDiff = base != cache.end() ? elementDiff(base->second, ~std::size_t{0}) : ~std::size_t{0};
+    if (bestDiff > 0u && shapeIt != shapePredecessors.end()) {
         for (auto it = shapeIt->second.rbegin(); it != shapeIt->second.rend(); ++it) {
             const auto found = cache.find(*it);
-            if (found == cache.end()) continue;
-            const auto candOld = found->second.requests.size();
-            const auto candNew = requests.size();
-            const auto candCommon = std::min(candOld, candNew);
-            std::size_t diff = candOld > candNew ? candOld - candNew : candNew - candOld;
-            for (std::size_t element = 0; element < candCommon && diff < bestDiff; ++element) {
-                if (!sameRequest(requests[element], found->second.requests[element])) ++diff;
-            }
+            if (found == cache.end() || found == base) continue;
+            const auto diff = elementDiff(found->second, bestDiff);
             if (diff < bestDiff) {
                 bestDiff = diff;
                 base = found;
@@ -682,44 +686,65 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
         if (cache.size() >= pruneAt) prune();
         return true;
     }
-    if (oldCount == 0u) return false;
-    std::size_t cap = 16u;
-    const auto minCap = std::max<std::size_t>(16u, oldCount * 2u);
-    while (cap < minCap) cap <<= 1u;
-    requestHashScratch.assign(cap, ~std::uint32_t{0});
-    const auto mask = cap - 1u;
-    for (std::size_t oldIdx = 0; oldIdx < oldCount; ++oldIdx) {
-        if (base->second.placeholders[oldIdx]) continue;
-        const auto& req = base->second.requests[oldIdx];
-        auto slot = static_cast<std::size_t>(requestHash(req)) & mask;
-        while (requestHashScratch[slot] != ~std::uint32_t{0}) {
-            if (sameRequest(base->second.requests[requestHashScratch[slot]], req)) break;
-            slot = (slot + 1u) & mask;
-        }
-        if (requestHashScratch[slot] == ~std::uint32_t{0}) requestHashScratch[slot] = static_cast<std::uint32_t>(oldIdx);
-    }
-    static thread_local std::vector<std::uint32_t> matchScratch;
-    matchScratch.assign(newCount, ~std::uint32_t{0});
-    std::size_t matched = 0;
-    for (std::size_t newIdx = 0; newIdx < newCount; ++newIdx) {
-        const auto& req = requests[newIdx];
-        if (newIdx < oldCount && !base->second.placeholders[newIdx] && sameRequest(req, base->second.requests[newIdx])) {
-            matchScratch[newIdx] = static_cast<std::uint32_t>(newIdx);
-            matched++;
-            continue;
-        }
-        auto slot = static_cast<std::size_t>(requestHash(req)) & mask;
-        while (requestHashScratch[slot] != ~std::uint32_t{0}) {
-            const auto oldIdx = requestHashScratch[slot];
-            if (sameRequest(base->second.requests[oldIdx], req)) {
-                matchScratch[newIdx] = oldIdx;
-                matched++;
-                break;
+    const auto matchByHash = [&](const Cached& candidate, std::vector<std::uint32_t>& outMatches) -> std::size_t {
+        const auto candCount = candidate.requests.size();
+        if (candCount == 0u) return 0u;
+        std::size_t cap = 16u;
+        const auto minCap = std::max<std::size_t>(16u, candCount * 2u);
+        while (cap < minCap) cap <<= 1u;
+        requestHashScratch.assign(cap, ~std::uint32_t{0});
+        const auto mask = cap - 1u;
+        for (std::size_t oldIdx = 0; oldIdx < candCount; ++oldIdx) {
+            if (candidate.placeholders[oldIdx]) continue;
+            const auto& req = candidate.requests[oldIdx];
+            auto slot = static_cast<std::size_t>(requestHash(req)) & mask;
+            while (requestHashScratch[slot] != ~std::uint32_t{0}) {
+                if (sameRequest(candidate.requests[requestHashScratch[slot]], req)) break;
+                slot = (slot + 1u) & mask;
             }
-            slot = (slot + 1u) & mask;
+            if (requestHashScratch[slot] == ~std::uint32_t{0}) requestHashScratch[slot] = static_cast<std::uint32_t>(oldIdx);
+        }
+        outMatches.assign(newCount, ~std::uint32_t{0});
+        std::size_t matched = 0;
+        for (std::size_t newIdx = 0; newIdx < newCount; ++newIdx) {
+            const auto& req = requests[newIdx];
+            if (newIdx < candCount && !candidate.placeholders[newIdx] && sameRequest(req, candidate.requests[newIdx])) {
+                outMatches[newIdx] = static_cast<std::uint32_t>(newIdx);
+                matched++;
+                continue;
+            }
+            auto slot = static_cast<std::size_t>(requestHash(req)) & mask;
+            while (requestHashScratch[slot] != ~std::uint32_t{0}) {
+                const auto oldIdx = requestHashScratch[slot];
+                if (sameRequest(candidate.requests[oldIdx], req)) {
+                    outMatches[newIdx] = oldIdx;
+                    matched++;
+                    break;
+                }
+                slot = (slot + 1u) & mask;
+            }
+        }
+        return matched;
+    };
+    static thread_local std::vector<std::uint32_t> matchScratch;
+    static thread_local std::vector<std::uint32_t> candidateMatchScratch;
+    auto bestBase = base;
+    std::size_t bestMatched = matchByHash(base->second, matchScratch);
+    if (bestMatched < newCount && shapeIt != shapePredecessors.end()) {
+        for (auto it = shapeIt->second.rbegin(); it != shapeIt->second.rend(); ++it) {
+            const auto found = cache.find(*it);
+            if (found == cache.end() || found == base) continue;
+            const auto matched = matchByHash(found->second, candidateMatchScratch);
+            if (matched > bestMatched) {
+                bestMatched = matched;
+                bestBase = found;
+                matchScratch.swap(candidateMatchScratch);
+                if (bestMatched == newCount) break;
+            }
         }
     }
-    if (matched == 0u || matched * 2u < newCount) return false;
+    if (bestMatched == 0u || bestMatched * 2u < newCount) return false;
+    base = bestBase;
     const auto changed = changedSpans(base->second);
     Cached next;
     next.tables = tables;
