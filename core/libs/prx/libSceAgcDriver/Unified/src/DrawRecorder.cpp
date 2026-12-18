@@ -578,7 +578,7 @@ struct LineageMap {
 };
 
 struct TableImages {
-    static constexpr std::size_t OwnerBlockSize = 64u;
+    static constexpr std::size_t OwnerBlockSize = 256u;
     std::uint64_t lineage = 0;
     std::weak_ptr<const Tables::Mirror> base;
     const Tables::Mirror* basePtr = nullptr;
@@ -8769,8 +8769,11 @@ private:
             needsIndexBuild = true;
             if (rebased) totals.tableImageRebased++;
             static thread_local std::vector<std::uint32_t> rebaseReqScratch;
+            static thread_local std::vector<std::uint8_t> blockDirtyScratch;
             std::size_t rebaseMask = 0u;
             std::size_t reqMask = 0u;
+            bool indexMapBuilt = false;
+            bool reqMapBuilt = false;
             const auto hashRequest = [](const Heap::SlotRequest& req) noexcept -> std::size_t {
                 std::uint64_t hash = 0xcbf29ce484222325ull ^ req.kind ^ (static_cast<std::uint64_t>(req.flags) << 32u);
                 for (std::size_t i = 0; i < 8u; i += 2u) {
@@ -8779,36 +8782,46 @@ private:
                 }
                 return static_cast<std::size_t>(hash ^ (hash >> 29u));
             };
-            if (rebased) {
+            const auto ensureIndexMap = [&] {
+                if (indexMapBuilt) return;
+                indexMapBuilt = true;
                 std::size_t cap = 16u;
                 const auto minCap = std::max<std::size_t>(16u, prev.elements.size() * 2u);
                 while (cap < minCap) cap <<= 1u;
                 rebaseMapScratch.assign(cap, {RebaseEmptyKey, 0u});
                 rebaseMask = cap - 1u;
+                for (std::size_t position = 0; position < prev.elements.size(); ++position) {
+                    const auto key = prev.elements[position].index;
+                    if (key == RebaseEmptyKey) continue;
+                    auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
+                    while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
+                        slot = (slot + 1u) & rebaseMask;
+                    }
+                    if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
+                }
+            };
+            const auto ensureReqMap = [&] {
+                if (reqMapBuilt) return;
+                reqMapBuilt = true;
+                std::size_t cap = 16u;
+                const auto minCap = std::max<std::size_t>(16u, prev.elements.size() * 2u);
+                while (cap < minCap) cap <<= 1u;
                 rebaseReqScratch.assign(cap, ~std::uint32_t{0});
                 reqMask = cap - 1u;
                 for (std::size_t position = 0; position < prev.elements.size(); ++position) {
-                    const auto key = prev.elements[position].index;
-                    if (key != RebaseEmptyKey) {
-                        auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
-                        while (rebaseMapScratch[slot].first != RebaseEmptyKey && rebaseMapScratch[slot].first != key) {
-                            slot = (slot + 1u) & rebaseMask;
-                        }
-                        if (rebaseMapScratch[slot].first == RebaseEmptyKey) rebaseMapScratch[slot] = {key, position};
+                    if (staleInit && stale[position]) continue;
+                    const auto& req = prev.elements[position].request;
+                    auto rslot = hashRequest(req) & reqMask;
+                    while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
+                        if (sameRequest(prev.elements[rebaseReqScratch[rslot]].request, req)) break;
+                        rslot = (rslot + 1u) & reqMask;
                     }
-                    if (!staleInit || !stale[position]) {
-                        const auto& req = prev.elements[position].request;
-                        auto rslot = hashRequest(req) & reqMask;
-                        while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
-                            if (sameRequest(prev.elements[rebaseReqScratch[rslot]].request, req)) break;
-                            rslot = (rslot + 1u) & reqMask;
-                        }
-                        if (rebaseReqScratch[rslot] == ~std::uint32_t{0}) rebaseReqScratch[rslot] = static_cast<std::uint32_t>(position);
-                    }
+                    if (rebaseReqScratch[rslot] == ~std::uint32_t{0}) rebaseReqScratch[rslot] = static_cast<std::uint32_t>(position);
                 }
-            }
+            };
             const auto findPrevious = [&](std::uint32_t key) -> std::size_t {
                 if (!rebased || key == RebaseEmptyKey) return ~std::size_t{0};
+                ensureIndexMap();
                 auto slot = static_cast<std::size_t>(key * 2654435761u) & rebaseMask;
                 while (rebaseMapScratch[slot].first != RebaseEmptyKey) {
                     if (rebaseMapScratch[slot].first == key) return rebaseMapScratch[slot].second;
@@ -8818,6 +8831,7 @@ private:
             };
             const auto findPreviousByRequest = [&](const Heap::SlotRequest& req) -> std::size_t {
                 if (!rebased) return ~std::size_t{0};
+                ensureReqMap();
                 auto rslot = hashRequest(req) & reqMask;
                 while (rebaseReqScratch[rslot] != ~std::uint32_t{0}) {
                     const auto prevIdx = rebaseReqScratch[rslot];
@@ -8827,6 +8841,10 @@ private:
                 return ~std::size_t{0};
             };
             const auto count = base->deferred.size();
+            const auto newBlockCount = (count + TableImages::OwnerBlockSize - 1u) / TableImages::OwnerBlockSize;
+            if (seedSource != nullptr) blockDirtyScratch.assign(newBlockCount, 0u);
+            bool allSamePosition = rebased && count == prev.elements.size();
+            std::size_t positionalMisses = 0;
             std::vector<std::uint32_t> slots(count, 0u);
             std::vector<Heap::Span> memory(count);
             std::vector<std::shared_ptr<const void>> owners(count);
@@ -8836,11 +8854,24 @@ private:
             for (std::size_t position = 0; position < count; ++position) {
                 const auto& element = base->deferred[position];
                 if ((element.request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
-                auto prevPos = findPrevious(element.index);
-                if (prevPos == ~std::size_t{0} || (staleInit && stale[prevPos]) || !sameRequest(prev.elements[prevPos].request, element.request)) {
-                    prevPos = findPreviousByRequest(element.request);
+                std::size_t prevPos = ~std::size_t{0};
+                if (rebased) {
+                    if (position < prev.elements.size() && prev.elements[position].index == element.index) {
+                        prevPos = position;
+                    } else {
+                        prevPos = findPrevious(element.index);
+                    }
+                    if (prevPos == ~std::size_t{0} || (staleInit && stale[prevPos]) || !sameRequest(prev.elements[prevPos].request, element.request)) {
+                        positionalMisses++;
+                        if (positionalMisses > 64u) prevPos = findPreviousByRequest(element.request);
+                        else prevPos = ~std::size_t{0};
+                    }
                 }
                 if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(prev.elements[prevPos].request, element.request)) {
+                    if (prevPos != position) {
+                        allSamePosition = false;
+                        if (seedSource != nullptr) blockDirtyScratch[position / TableImages::OwnerBlockSize] = 1u;
+                    }
                     slots[position] = prev.slots[prevPos];
                     memory[position] = prev.memory[prevPos];
                     owners[position] = prev.owners[prevPos];
@@ -8855,6 +8886,7 @@ private:
                     totals.tableImageRebasedKept++;
                     continue;
                 }
+                if (seedSource != nullptr) blockDirtyScratch[position / TableImages::OwnerBlockSize] = 1u;
                 if (rebased) totals.tableImageRebasedChanged++;
                 rebind.push_back(position);
             }
@@ -8875,6 +8907,22 @@ private:
             entry.owners = std::move(owners);
             entry.records = std::move(records);
             entry.indexedRecords = std::move(indexedRecords);
+            if (seedSource != nullptr && allSamePosition && count == prev.elements.size() && rebind.size() <= 64u) {
+                entry.index = prev.index;
+                needsIndexBuild = false;
+            }
+            if (seedSource != nullptr) {
+                entry.ownerBlocks.assign(newBlockCount, nullptr);
+                const auto minOwners = std::min(count, prev.owners.size());
+                for (std::size_t b = 0; b < newBlockCount; ++b) {
+                    if (blockDirtyScratch[b] != 0u || b >= prev.ownerBlocks.size() || prev.ownerBlocks[b] == nullptr) continue;
+                    const auto endPos = std::min((b + 1u) * TableImages::OwnerBlockSize, count);
+                    if (endPos > minOwners) continue;
+                    if (endPos == count && count != prev.owners.size() && (count % TableImages::OwnerBlockSize) != 0u) continue;
+                    if (endPos == prev.owners.size() && count != prev.owners.size() && (prev.owners.size() % TableImages::OwnerBlockSize) != 0u) continue;
+                    entry.ownerBlocks[b] = prev.ownerBlocks[b];
+                }
+            }
             entry.base = base;
             entry.basePtr = base.get();
             entry.retiredPositions.clear();
@@ -9077,7 +9125,7 @@ private:
         entry.reportsStores = tableStoresReported(*base) && (bindlessStorage || anyRejectedStorage);
         if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
         if (needsIndexBuild) entry.index.Build(entry.memory);
-        else if (memoryChanged) entry.index.Update(entry.memory, rebind);
+        else if (memoryChanged || (seedSource != nullptr && !rebind.empty())) entry.index.Update(entry.memory, rebind);
         const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
         if (!fresh && !rebased && !entry.hasUnowned) {
             for (const auto position : rebind) {
