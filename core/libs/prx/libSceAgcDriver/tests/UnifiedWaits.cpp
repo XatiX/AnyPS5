@@ -429,6 +429,87 @@ void testIdleThreadsUseNoCpu() {
     Expect(cpu < 0.05 * wall, "sleeping consumers use under 5 % of a core over a second");
 }
 
+struct TeardownFakeState {
+    VkDevice expectedDevice = VK_NULL_HANDLE;
+    VkCommandPool createdPool = reinterpret_cast<VkCommandPool>(std::uintptr_t{0x9001});
+    std::uint32_t createPoolCalls = 0;
+    std::uint32_t destroyPoolCalls = 0;
+    std::uint32_t destroyDeviceCalls = 0;
+    std::uint32_t eventSequence = 0;
+    std::uint32_t destroyPoolOrder = 0;
+    std::uint32_t destroyDeviceOrder = 0;
+    VkCommandPool destroyedPool = VK_NULL_HANDLE;
+    const VkAllocationCallbacks* destroyedPoolAllocator = reinterpret_cast<const VkAllocationCallbacks*>(std::uintptr_t{0x1});
+    VkDevice lastDestroyedDevice = VK_NULL_HANDLE;
+};
+
+TeardownFakeState& teardownFake() {
+    static TeardownFakeState state;
+    return state;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL fakeCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool) {
+    auto& state = teardownFake();
+    ++state.createPoolCalls;
+    if (device != state.expectedDevice || pool == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    *pool = state.createdPool;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL fakeDestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* allocator) {
+    auto& state = teardownFake();
+    ++state.destroyPoolCalls;
+    state.destroyPoolOrder = ++state.eventSequence;
+    if (device == state.expectedDevice) {
+        state.destroyedPool = pool;
+        state.destroyedPoolAllocator = allocator;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks*) {
+    auto& state = teardownFake();
+    ++state.destroyDeviceCalls;
+    state.destroyDeviceOrder = ++state.eventSequence;
+    state.lastDestroyedDevice = device;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fakeTeardownProc(VkDevice, const char* name) {
+    if (std::strcmp(name, "vkCreateCommandPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&fakeCreateCommandPool);
+    if (std::strcmp(name, "vkDestroyCommandPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&fakeDestroyCommandPool);
+    if (std::strcmp(name, "vkDestroyDevice") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&fakeDestroyDevice);
+    return nullptr;
+}
+
+void testEncoderDestroysPrivatePoolOnDeviceDestroy() {
+    auto& state = teardownFake();
+    state = TeardownFakeState{};
+    const auto device = reinterpret_cast<VkDevice>(std::uintptr_t{0x4000});
+    const auto otherDevice = reinterpret_cast<VkDevice>(std::uintptr_t{0x5000});
+    state.expectedDevice = device;
+
+    const auto proc = CommandEncoder::Install(device, &fakeTeardownProc, 0u);
+    Expect(proc != nullptr && proc != &fakeTeardownProc, "the encoder installs over the teardown test device");
+    Expect(state.createPoolCalls == 1u, "installing the encoder creates its private command pool");
+
+    const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(proc(device, "vkDestroyDevice"));
+    Expect(destroy != nullptr && destroy != &fakeDestroyDevice, "the encoder wraps vkDestroyDevice");
+
+    destroy(otherDevice, nullptr);
+    Expect(state.destroyDeviceCalls == 1u && state.lastDestroyedDevice == otherDevice, "destroying a different device still forwards to vkDestroyDevice");
+    Expect(state.destroyPoolCalls == 0u, "destroying a different device leaves the encoder private pool alive");
+
+    destroy(device, nullptr);
+    Expect(state.destroyPoolCalls == 1u, "destroying the encoder device destroys its private command pool");
+    Expect(state.destroyedPool == state.createdPool, "vkDestroyDevice destroys the exact private pool created on install");
+    Expect(state.destroyedPoolAllocator == nullptr, "private pool teardown passes null allocation callbacks");
+    Expect(state.destroyDeviceCalls == 2u && state.lastDestroyedDevice == device, "vkDestroyDevice forwards to the underlying device destroy");
+    Expect(state.destroyPoolOrder < state.destroyDeviceOrder, "private pool is destroyed before vkDestroyDevice");
+
+    destroy(device, nullptr);
+    Expect(state.destroyPoolCalls == 1u, "a second vkDestroyDevice does not destroy the private pool twice");
+    Expect(state.destroyDeviceCalls == 3u, "a second vkDestroyDevice still forwards to the underlying destroy");
+}
+
 }
 
 int main() {
@@ -466,6 +547,8 @@ int main() {
     const auto record = recordLatency();
     step("idle cpu");
     testIdleThreadsUseNoCpu();
+    step("encoder teardown");
+    testEncoderDestroysPrivatePoolOnDeviceDestroy();
     std::printf("wake latency from push to resume (asleep consumer): encoder median %.1f us p99 %.1f us; lane median %.1f us p99 %.1f us; record median %.1f us p99 %.1f us\n", encoder.median, encoder.p99, lane.median, lane.p99, record.median, record.p99);
     Expect(encoder.p99 < 20000.0 && lane.p99 < 20000.0 && record.p99 < 20000.0, "a sleeping consumer resumes within 20 ms of a push at p99");
     std::printf("%s\n", Waits::CensusLine().c_str());

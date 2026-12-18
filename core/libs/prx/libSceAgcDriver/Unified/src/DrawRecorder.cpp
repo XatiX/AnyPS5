@@ -15329,10 +15329,6 @@ private:
         std::erase_if(colorsInAttachmentLayout, [&](const std::shared_ptr<Images::Surface>& held) { return held.get() == record.get(); });
         recordTargetMemo = {};
         crossPassTargets = {};
-        sampledMemos.clear();
-        sampledFastPtrs.fill(nullptr);
-        storageMemos.clear();
-        storageFastPtrs.fill(nullptr);
         const auto invalidateTablePos = [&](TableImages& held, std::size_t position) {
             if (position < held.records.size() && held.records[position].get() == record.get()) {
                 held.records[position].reset();
