@@ -122,6 +122,7 @@ public:
         bool (*written)(void* context, std::uint64_t page, bool proven, std::size_t pageIndex) = nullptr;
         void (*prepare)(void* context, std::span<const std::uint64_t> pages, std::span<const std::uint8_t> checkMask) = nullptr;
         std::uint64_t skipBusyEpoch = 0u;
+        bool* lastUnreadable = nullptr;
     };
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
@@ -179,6 +180,8 @@ public:
     void EndGrow(std::span<const DirtyRange> runs);
     void OpenWhole(std::uint64_t address, std::uint64_t size);
     void ClearWhole(std::uint64_t address, std::uint64_t size);
+    void ClearBusyChecked(std::uint64_t address, std::uint64_t size);
+    void ClearAllBusyChecked();
     [[nodiscard]] std::vector<UnprovenPage> TakeRearmedUnproven();
     static constexpr std::size_t GrowChunkPages = 16;
     static constexpr std::size_t WholeLimitPages = 64;

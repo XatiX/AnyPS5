@@ -254,6 +254,7 @@ void testBusyUploadReceipts() {
     core->Register(base, PageBytes);
     const std::array span{std::pair{base, PageBytes}};
     const auto consume = [&] {
+        core->BumpConsumeEpoch();
         const auto dirty = core->ConsumeDirtyIn(span);
         return core->WithoutGpuWritten(dirty);
     };
@@ -320,7 +321,7 @@ void testBusyUploadReceipts() {
     Expect(firstByte(partial, std::byte{0xf1}) && whole(send(consume())), "partial staging invalidates full page equality");
     Expect(consume().empty(), "full page after a fragment is settled");
     const auto released = uploads.Release({GuestSpan{base, ChunkBytes}}, {});
-    Expect(!released.empty() && !consume().empty(), "release retires the busy digest");
+    Expect(!released.empty() && !core->WithoutGpuWritten(core->ConsumeDirtyIn(span)).empty(), "release retires the busy digest");
     core->Unregister(base, PageBytes);
     trackStaging(*core, uploads, false);
 }

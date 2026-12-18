@@ -63,6 +63,7 @@ void testBinding(std::uint32_t* vertices, std::size_t bytes) {
     const auto consume = [&](Range range) {
         const std::array spans{range};
         const auto before = hashes.hashed + hashes.reused;
+        core.BumpConsumeEpoch();
         for (const auto& dirty : core.ConsumeDirtyIn(spans, true, &hashes)) {
             if (dirty.address < base || dirty.address - base > bytes || dirty.size > bytes - (dirty.address - base)) {
                 expect(false, "dirty range inside vertex buffer");

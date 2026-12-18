@@ -393,6 +393,32 @@ void PageTable::ClearWhole(std::uint64_t address, std::uint64_t size) {
     }
 }
 
+void PageTable::ClearBusyChecked(std::uint64_t address, std::uint64_t size) {
+    if (size == 0u) return;
+    std::lock_guard lock(mutex);
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        auto* region = regionOf(page, false);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        page += stop - slot;
+        if (region == nullptr || region->busyCheckedEpoch == 0u) continue;
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            region->busyChecked[at / 64u] &= ~mask;
+            at += span;
+        }
+    }
+}
+
+void PageTable::ClearAllBusyChecked() {
+    std::lock_guard lock(mutex);
+    for (auto& entry : regions) {
+        if (entry.second != nullptr) entry.second->busyCheckedEpoch = 0u;
+    }
+}
+
 std::vector<UnprovenPage> PageTable::TakeRearmedUnproven() {
     std::lock_guard lock(mutex);
     return std::exchange(rearmedUnproven, {});
@@ -799,7 +825,8 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
         }
         if (region->busyUntil[slot] != 0) {
             if (callbacks.written != nullptr && !callbacks.written(callbacks.context, page, false, idx)) {
-                if (skipEpoch != 0u && !wasUnproven) markBusyChecked(*region, slot, skipEpoch);
+                const bool unreadable = callbacks.lastUnreadable != nullptr && *callbacks.lastUnreadable;
+                if (skipEpoch != 0u && !wasUnproven && !unreadable) markBusyChecked(*region, slot, skipEpoch);
                 continue;
             }
             if (skipEpoch != 0u) clearBusyChecked(*region, slot);

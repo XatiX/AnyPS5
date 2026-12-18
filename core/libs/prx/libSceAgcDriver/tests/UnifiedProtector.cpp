@@ -98,6 +98,7 @@ void testRepeatedVertexHashes() {
         VertexPageHashes cache;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
         const auto consume = [&](bool changed) {
+            core.BumpConsumeEpoch();
             const auto ranges = core.ConsumeDirtyIn(span, true, &cache);
             Expect(changed ? ranges.size() == 1 && ranges.front() == DirtyRange{base, PageBytes} : ranges.empty(),
                 "vertex consume reports exactly the changed input");
@@ -130,6 +131,7 @@ void testRepeatedVertexHashes() {
             consume(false);
             Expect(cache.hashed == prior + 1, "failed sample invalidates the prior copy");
             data[PageBytes - 1] = 18;
+            core.BumpConsumeEpoch();
             Expect(!core.ConsumeDirtyIn(span, true).empty(), "uncached consume sees a change");
             data[PageBytes - 1] = 0;
             consume(true);
@@ -146,16 +148,26 @@ void testRepeatedVertexHashes() {
                 costs.known.retained == 6 && costs.filteredBytes == 6, "draw byte counts preserve both sources and merge filtered overlaps");
             {
                 DrawReadScope scope(costs);
+                core.BumpConsumeEpoch();
                 Expect(core.ConsumeDirtyIn(span, true).empty(), "draw probe keeps equal page clean");
                 data[0] = 41;
+                core.BumpConsumeEpoch();
                 Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "draw probe reports changed page");
                 Expect(::mprotect(data, PageBytes, PROT_NONE) == 0, "draw probe denies page");
+                core.BumpConsumeEpoch();
                 Expect(core.ConsumeDirtyIn(span, true).empty(), "draw probe preserves unreadable result");
                 Expect(::mprotect(data, PageBytes, PROT_READ | PROT_WRITE) == 0, "draw probe restores page");
             }
+            core.BumpConsumeEpoch();
             static_cast<void>(core.ConsumeDirtyIn(span, true));
             Expect(costs.equal == 1 && costs.changed == 1 && costs.unreadable == 1 && costs.repeats == 1 &&
                 costs.proven == 0 && costs.digestCalls == 2 && costs.postHashes == 0, "draw probe distinguishes equal, changed and failed reads only in scope");
+            data[0] = 91;
+            Expect(core.ConsumeDirtyIn(span, true).empty(), "same-epoch write is skipped");
+            core.BumpConsumeEpoch();
+            Expect(core.ConsumeDirtyIn(span, true) == std::vector<DirtyRange>{{base, PageBytes}}, "bumped epoch detects same-epoch write");
+            data[0] = 0;
+            consume(true);
         }
     }
     core.Unregister(base, PageBytes);
@@ -1005,6 +1017,7 @@ void testRangedProbes() {
         DrawReadCosts frame{};
         const DrawReadScope scope(frame);
         if (trace) std::fputs("ranged begin\n", stderr);
+        core.BumpConsumeEpoch();
         const auto ranges = core.ConsumeDirtyIn(all, true);
         if (trace) std::fputs("ranged end\n", stderr);
         const auto& c = frame;
@@ -1031,6 +1044,7 @@ void testRangedProbes() {
         Expect(outer.probeCalls == 0 && outer.pidCalls == 0, "no process ID without probes");
         consume(3, 0, 0);
         Expect(outer.probeCalls == 0, "nested probes belong to inner scope");
+        core.BumpConsumeEpoch();
         Expect(core.ConsumeDirtyIn(all, true).empty(), "outer walk unchanged");
         Expect(outer.probeCalls == 3 && outer.pidCalls == (control ? 3u : 1u), "outer scope restored with fresh walk");
     }
@@ -1039,6 +1053,7 @@ void testRangedProbes() {
     if (child == 0) {
         DrawReadCosts frame{};
         const DrawReadScope scope(frame);
+        core.BumpConsumeEpoch();
         const auto clean = core.ConsumeDirtyIn(all, true).empty();
         const auto& c = frame;
         _exit(clean && c.pidCalls == (control ? 3u : 1u) && c.digestCalls == 3 && frame.hashDigest == initial ? 0 : 1);
