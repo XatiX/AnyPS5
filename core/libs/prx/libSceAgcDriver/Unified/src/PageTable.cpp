@@ -87,12 +87,16 @@ PageTable::Region* PageTable::regionOf(std::uint64_t page, bool create) {
         farRegions.emplace(index, region);
         return region;
     }
-    auto* leaf = leaves[index >> LeafBits].load(std::memory_order_acquire);
+    const auto leafIndex = index >> LeafBits;
+    const auto regionInLeaf = index & (LeafRegions - 1);
+    auto* leaf = leaves[leafIndex].load(std::memory_order_acquire);
     if (leaf == nullptr) {
         leaf = ownedLeaves.emplace_back(std::make_unique<Leaf>()).get();
-        leaves[index >> LeafBits].store(leaf, std::memory_order_release);
+        leaves[leafIndex].store(leaf, std::memory_order_release);
+        leafPresent[leafIndex / 64u].fetch_or(std::uint64_t{1} << (leafIndex % 64u), std::memory_order_release);
     }
-    leaf->regions[index & (LeafRegions - 1)].store(region, std::memory_order_release);
+    leaf->regions[regionInLeaf].store(region, std::memory_order_release);
+    leaf->present[regionInLeaf / 64u].fetch_or(std::uint64_t{1} << (regionInLeaf % 64u), std::memory_order_release);
     return region;
 }
 
@@ -1517,14 +1521,15 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
             }
             bool anyDirty = false;
             const auto rangeEnd = range.first + range.second;
-            for (auto page = first; page < end;) {
-                const auto* region = tracked(page);
-                const auto slot = slotOf(page);
-                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-                const auto stop = slot + count;
-                if (region != nullptr && DirtyScan(*region, DirtyScan::Mode::All).any(slot, stop)) {
+            forEachTrackedRegion(first / RegionPages, (end - 1u) / RegionPages + 1u, [&](std::uint64_t regionIndex, const Region& region) {
+                const auto regionStart = regionIndex * RegionPages;
+                const auto page = std::max(first, regionStart);
+                const auto pageEnd = std::min(end, regionStart + RegionPages);
+                const auto slot = static_cast<std::size_t>(page - regionStart);
+                const auto stop = static_cast<std::size_t>(pageEnd - regionStart);
+                if (DirtyScan(region, DirtyScan::Mode::All).any(slot, stop)) {
                     const auto subBegin = std::max(range.first, page * PageBytes);
-                    const auto subEnd = std::min(rangeEnd, (page + count) * PageBytes);
+                    const auto subEnd = std::min(rangeEnd, pageEnd * PageBytes);
                     if (subEnd > subBegin) {
                         if (!dirty.empty() && dirty.back().first + dirty.back().second == subBegin) {
                             dirty.back().second += subEnd - subBegin;
@@ -1534,8 +1539,7 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                         anyDirty = true;
                     }
                 }
-                page += count;
-            }
+            });
             if (anyDirty) lockedCount++;
             else quietCount++;
         }
