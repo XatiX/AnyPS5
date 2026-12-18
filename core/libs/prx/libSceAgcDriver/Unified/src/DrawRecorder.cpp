@@ -8403,34 +8403,36 @@ private:
             totals.tableImageEntriesDropped++;
         };
         const auto releaseRetiredMatching = [&](TableImages& held, std::span<const Images::Surface* const> targets) {
-            if (targets.size() > 16u) {
+            if (held.records.empty()) return;
+            if (targets.size() > 64u) {
                 releaseRetired(held);
                 return;
             }
-            held.retirements = retirements;
-            bool released = false;
-            for (std::size_t position = 0; position < held.records.size(); ++position) {
-                const auto* surface = held.records[position].get();
-                if (surface == nullptr) continue;
-                bool hit = false;
-                for (const auto* target : targets) {
-                    if (surface == target) {
-                        hit = true;
-                        break;
-                    }
+            for (const auto* target : targets) {
+                if (target == nullptr || target->key.address == 0u || target->key.bytes == 0u) {
+                    releaseRetired(held);
+                    return;
                 }
-                if (!hit) continue;
-                if (keepsOverwrittenTableImages() && surface->handedToWrite) markOverwritten(held, position, surface->handedToWriteSerial);
-                retiredBatch.records.push_back(std::move(held.records[position]));
-                if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
-                const auto block = position / TableImages::OwnerBlockSize;
-                if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
-                if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
-                released = true;
+            }
+            held.retirements = retirements;
+            static thread_local std::vector<std::uint32_t> retirePosScratch;
+            bool released = false;
+            for (const auto* target : targets) {
+                retirePosScratch.clear();
+                held.index.AtAddress(target->key.address, retirePosScratch);
+                for (const auto position : retirePosScratch) {
+                    if (position >= held.records.size() || held.records[position].get() != target) continue;
+                    if (keepsOverwrittenTableImages() && target->handedToWrite) markOverwritten(held, position, target->handedToWriteSerial);
+                    retiredBatch.records.push_back(std::move(held.records[position]));
+                    if (position < held.owners.size() && held.owners[position] != nullptr) retiredBatch.owners.push_back(std::move(held.owners[position]));
+                    const auto block = position / TableImages::OwnerBlockSize;
+                    if (block < held.ownerBlocks.size() && held.ownerBlocks[block] != nullptr) retiredBatch.owners.push_back(std::move(held.ownerBlocks[block]));
+                    if (position < held.indexedRecords.size()) held.indexedRecords[position] = nullptr;
+                    if (!held.retiredScanAll) held.retiredPositions.push_back(position);
+                    released = true;
+                }
             }
             if (!released) return;
-            held.retiredPositions.clear();
-            held.retiredScanAll = true;
             if (held.bound != nullptr) {
                 retireMapId(held.bound->id);
                 retiredBatch.bounds.push_back(std::move(held.bound));
