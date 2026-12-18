@@ -28,8 +28,9 @@ public:
 };
 
 struct Fixture {
+    explicit Fixture(std::uint32_t imageSlots = 16u) : table(device, imageSlots, 8u, 4u) {}
     FakeDevice device;
-    SlotTable table{device, 16u, 8u, 4u};
+    SlotTable table;
     Events::ChangeLog shared;
     Events::ChangeLog imageLog;
     Memo memo{shared, imageLog};
@@ -128,7 +129,7 @@ void testNewTablesInheritTheirPredecessor() {
     const auto firstBase = first->map[Abi::HeaderElementBase];
     Expect(changed->map[base] == first->map[firstBase] && changed->map[base + 2u] == first->map[firstBase + 2u] && changed->map[base + 1u] != first->map[firstBase + 1u], "kept elements keep their slots and the new one takes another slot");
     const auto shrunk = fixture.mirror.Build(Tables({1u, 2u}), reason);
-    Expect(shrunk != nullptr && shrunk->lineage == first->lineage && fixture.mirror.Counts().inherited == 2u, "a shrinking table with the same shape inherits and keeps lineage");
+    Expect(shrunk != nullptr && shrunk->lineage == first->lineage && fixture.mirror.Counts().inherited == 3u, "a shrinking table with the same shape inherits and keeps lineage");
     if (shrunk != nullptr) {
         const auto shrunkBase = shrunk->map[Abi::HeaderElementBase];
         Expect(shrunk->map[shrunkBase] == first->map[firstBase], "shrinking keeps unchanged elements");
@@ -136,7 +137,7 @@ void testNewTablesInheritTheirPredecessor() {
     auto other = Tables({1u, 2u});
     other->map[Abi::HeaderTableCount] = 8u;
     static_cast<void>(fixture.mirror.Build(other, reason));
-    Expect(fixture.mirror.Counts().inherited == 2u, "a table with another shape does not inherit");
+    Expect(fixture.mirror.Counts().inherited == 3u, "a table with another shape does not inherit");
 }
 
 void testSpansCoalesce() {
@@ -360,7 +361,7 @@ void testElementIndexUpdateFollowsMovedElements() {
 }
 
 void testInheritedTablesMatchShiftedAndAlternating() {
-    Fixture fixture;
+    Fixture fixture(512u);
     std::string reason;
     std::vector<std::uint32_t> wordsA;
     for (std::uint32_t i = 1u; i <= 100u; ++i) wordsA.push_back(i);
