@@ -1976,8 +1976,10 @@ private:
                                 ReadbackAhead::Released(fence);
                             });
                         }, true)) {
-                        deliverInterrupt(target, interrupt);
-                        ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
+                        Record::AfterLandings([target, interrupt] {
+                            deliverInterrupt(target, interrupt);
+                            ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
+                        });
                     }
                     submitSoon(*context.recorder);
                 }
