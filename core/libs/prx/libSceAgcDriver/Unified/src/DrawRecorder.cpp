@@ -5348,7 +5348,15 @@ private:
     }
 
     VkDescriptorPool poolFor(const Context& context, std::uint64_t serial, std::uint64_t completed, bool fresh) {
-        while (!pools.empty() && pools.front().second <= completed) {
+        while (!pools.empty() && pools.front().second < serial && pools.front().second <= completed) {
+            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
+            if (valProbe) {
+                for (const auto s : probeBoundSets) {
+                    if (const auto it = probeSetPool.find(s); it != probeSetPool.end() && it->second == pools.front().first) {
+                        std::fprintf(stderr, "[val-probe] RESET POOL %p while set %p bound in serial=%llu (poolSerial=%llu completed=%llu)\n", static_cast<void*>(pools.front().first), static_cast<void*>(s), static_cast<unsigned long long>(probeBoundSerial), static_cast<unsigned long long>(pools.front().second), static_cast<unsigned long long>(completed));
+                    }
+                }
+            }
             CommandEncoder::ResetCompletedDescriptorPool(context.device, pools.front().first, 0, context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool"));
             spare.push_back(pools.front().first);
             pools.pop_front();
@@ -5391,6 +5399,10 @@ private:
             result = allocateFn(context.device, &info, batchSets.data());
         }
         if (result == VK_SUCCESS) {
+            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
+            if (valProbe) {
+                for (const auto s : batchSets) probeSetPool[s] = info.descriptorPool;
+            }
             bucket.insert(bucket.end(), batchSets.begin() + 1, batchSets.end());
             return batchSets[0];
         }
@@ -5399,6 +5411,8 @@ private:
         info.pSetLayouts = &layout;
         info.descriptorPool = poolFor(context, serial, completed, true);
         Graphics::Check(allocateFn(context.device, &info, &set), "vkAllocateDescriptorSets recode draw");
+        static const bool valProbeSingle = std::getenv("APS5_VAL_PROBE") != nullptr;
+        if (valProbeSingle) probeSetPool[set] = info.descriptorPool;
         return set;
     }
 
@@ -7025,6 +7039,11 @@ private:
         std::array<std::uint32_t, 16> offsets{};
         for (std::uint32_t index = 0; index < count; ++index) offsets[index] = static_cast<std::uint32_t>(values[5u + index]);
         bind(commands, point, layout, first, 1, &set, count, count != 0u ? offsets.data() : nullptr);
+        static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
+        if (valProbe) {
+            if (probeBoundSerial != serial) { probeBoundSets.clear(); probeBoundSerial = serial; }
+            probeBoundSets.insert(set);
+        }
         return true;
     }
 
@@ -7463,6 +7482,10 @@ private:
             writes.push_back(write);
         }
         if (flush && !writes.empty()) {
+            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
+            if (valProbe && probeBoundSets.contains(target)) {
+                std::fprintf(stderr, "[val-probe] writeSet UPDATE SET %p while bound in serial=%llu (current=%llu)\n", static_cast<void*>(target), static_cast<unsigned long long>(probeBoundSerial), static_cast<unsigned long long>(serial));
+            }
             const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
             updateFn(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0u, nullptr);
         }
@@ -12033,6 +12056,14 @@ private:
             }
         }
         if (anyWritten && !writeSetWrites.empty()) {
+            static const bool valProbe = std::getenv("APS5_VAL_PROBE") != nullptr;
+            if (valProbe) {
+                for (const auto& w : writeSetWrites) {
+                    if (probeBoundSets.contains(w.dstSet)) {
+                        std::fprintf(stderr, "[val-probe] drawUpdate UPDATE SET %p while bound in serial=%llu (current=%llu)\n", static_cast<void*>(w.dstSet), static_cast<unsigned long long>(probeBoundSerial), static_cast<unsigned long long>(serial));
+                    }
+                }
+            }
             const auto updateFn = updateDescriptorSetsFn != nullptr ? updateDescriptorSetsFn : context.Resolved(&Graphics::DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
             updateFn(context.device, static_cast<std::uint32_t>(writeSetWrites.size()), writeSetWrites.data(), 0u, nullptr);
         }
@@ -16034,6 +16065,9 @@ private:
     std::optional<RingSpace> space;
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
     std::deque<std::pair<VkDescriptorPool, std::uint64_t>> pools;
+    std::unordered_set<VkDescriptorSet> probeBoundSets;
+    std::uint64_t probeBoundSerial = 0;
+    std::unordered_map<VkDescriptorSet, VkDescriptorPool> probeSetPool;
     std::vector<VkDescriptorPool> spare;
     std::vector<VkDescriptorPool> staticPools;
     std::uint64_t mapRetireEpoch = 0;
