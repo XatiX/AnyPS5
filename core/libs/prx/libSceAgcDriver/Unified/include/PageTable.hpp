@@ -121,6 +121,7 @@ public:
         void* context = nullptr;
         bool (*written)(void* context, std::uint64_t page, bool proven, std::size_t pageIndex) = nullptr;
         void (*prepare)(void* context, std::span<const std::uint64_t> pages, std::span<const std::uint8_t> checkMask) = nullptr;
+        std::uint64_t skipBusyEpoch = 0u;
     };
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
@@ -237,6 +238,8 @@ private:
         std::array<std::uint32_t, RegionPages> lastConsume{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> listed{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> busy{};
+        std::uint64_t busyCheckedEpoch = 0;
+        std::array<std::uint64_t, RegionPages / 64> busyChecked{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> watched{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unchangedOpen{};
         std::array<std::uint64_t, RegionPages> watchedLastWrite{};
@@ -293,6 +296,16 @@ private:
     void account(Region& region, std::size_t slot, PageState state, PageState next);
     void settle(Region& region, std::uint64_t page, bool listed);
     bool beginOpening(Region& region, std::size_t slot, bool requireHash);
+    static void clearBusyChecked(Region& region, std::size_t slot) {
+        region.busyChecked[slot / 64u] &= ~(std::uint64_t{1} << (slot % 64u));
+    }
+    static void markBusyChecked(Region& region, std::size_t slot, std::uint64_t epoch) {
+        if (region.busyCheckedEpoch != epoch) {
+            region.busyChecked.fill(0u);
+            region.busyCheckedEpoch = epoch;
+        }
+        region.busyChecked[slot / 64u] |= std::uint64_t{1} << (slot % 64u);
+    }
     std::uint8_t noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch);
     static void forget(Region& region, std::size_t slot);
     static bool streamPage(const Region& region, std::size_t slot) { return ((region.stream.load(std::memory_order_acquire) >> (slot / StreamPages)) & 1u) != 0u; }
