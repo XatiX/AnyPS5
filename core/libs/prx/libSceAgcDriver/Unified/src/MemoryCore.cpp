@@ -481,14 +481,24 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
     return rehash(page, proven, okBegin, okEnd);
 }
 
-bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex, Protector::ProbeWalk* walk) {
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex, Protector::ProbeWalk* walk, bool* unreadable, bool* skipped) {
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
+    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+    if (!rehashEveryDraw && !proven && page != 0u) {
+        std::lock_guard lock(busyMutex);
+        const auto& fast = busyHashFast[slot];
+        if (fast.page == page && fast.epoch == epoch) {
+            if (skipped != nullptr) *skipped = true;
+            return false;
+        }
+    }
     const auto address = page * PageBytes;
     const bool isReadable = readableHint >= 0 ? (readableHint != 0) : pageReadableCached(address, okBegin, okEnd);
     std::uint64_t hash = 0;
 #ifdef __linux__
     if (vertex && vertex->entries && page != 0u) {
-        if (isReadable && readVertexHash(*vertex, page, hash)) return rehashKnown(page, proven, hash);
+        if (isReadable && readVertexHash(*vertex, page, hash)) return rehashKnown(page, proven, hash, epoch);
         vertex->entries[page % VertexPageHashes::Slots].page = 0;
     }
 #endif
@@ -497,65 +507,81 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
         if (vertex) ++vertex->failed;
         if (isReadable) readablePageFast[slot].page = 0u;
         unreadableHashes.fetch_add(1, std::memory_order_relaxed);
+        if (unreadable != nullptr) *unreadable = true;
         return proven;
     }
     if (vertex) ++vertex->hashed;
-    return rehashKnown(page, proven, hash);
+    return rehashKnown(page, proven, hash, epoch);
 }
 
 void MemoryCore::SetStagedHashes(bool enabled) {
-    std::lock_guard lock(busyMutex);
-    busyHashes.clear();
-    busyHashFast.fill({});
-    stagedHashes = enabled;
+    {
+        std::lock_guard lock(busyMutex);
+        busyHashes.clear();
+        busyHashFast.fill({});
+        stagedHashes = enabled;
+    }
+    pages.ClearAllBusyChecked();
 }
 
 void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
     if (!size) return;
     const auto first = address / PageBytes;
     const auto last = (address + std::min(size - 1, UINT64_MAX - address)) / PageBytes;
-    std::lock_guard lock(busyMutex);
-    if (last - first > FastCacheSlots + busyHashes.size()) {
-        std::erase_if(busyHashes, [&](const auto& entry) { return entry.first >= first && entry.first <= last; });
-        for (auto& fast : busyHashFast) {
-            if (fast.page >= first && fast.page <= last) fast = {};
+    {
+        std::lock_guard lock(busyMutex);
+        if (last - first > FastCacheSlots + busyHashes.size()) {
+            std::erase_if(busyHashes, [&](const auto& entry) { return entry.first >= first && entry.first <= last; });
+            for (auto& fast : busyHashFast) {
+                if (fast.page >= first && fast.page <= last) fast = {};
+            }
+        } else {
+            for (auto page = first; page <= last; ++page) {
+                auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+                if (fast.page == page) fast = {};
+                busyHashes.erase(page);
+            }
         }
-        return;
     }
-    for (auto page = first; page <= last; ++page) {
-        auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-        if (fast.page == page) fast = {};
-        busyHashes.erase(page);
-    }
+    pages.ClearBusyChecked(address, size);
 }
 
 void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> bytes) {
-    std::lock_guard lock(busyMutex);
-    if (!stagedHashes || busyHashes.empty()) return;
-    while (!bytes.empty()) {
-        const auto page = address / PageBytes;
-        const auto count = std::min<std::size_t>(PageBytes - address % PageBytes, bytes.size());
-        if (auto entry = busyHashes.find(page); entry != busyHashes.end()) {
-            auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-            std::uint64_t hash = 0;
-            if (count == PageBytes && hashBytes(bytes.data(), hash)) {
-                entry->second = hash;
-                fast = {page, hash, consumeEpoch.load(std::memory_order_relaxed)};
-            } else {
-                entry->second.reset();
-                if (fast.page == page) fast = {};
+    const auto startAddress = address;
+    const auto totalSize = bytes.size();
+    bool cleared = false;
+    {
+        std::lock_guard lock(busyMutex);
+        if (!stagedHashes || busyHashes.empty()) return;
+        while (!bytes.empty()) {
+            const auto page = address / PageBytes;
+            const auto count = std::min<std::size_t>(PageBytes - address % PageBytes, bytes.size());
+            if (auto entry = busyHashes.find(page); entry != busyHashes.end()) {
+                auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+                std::uint64_t hash = 0;
+                if (count == PageBytes && hashBytes(bytes.data(), hash)) {
+                    entry->second = hash;
+                    fast = {page, hash, 0u};
+                } else {
+                    entry->second.reset();
+                    if (fast.page == page) fast = {};
+                    cleared = true;
+                }
             }
+            address += count;
+            bytes = bytes.subspan(count);
         }
-        address += count;
-        bytes = bytes.subspan(count);
     }
+    if (cleared) pages.ClearBusyChecked(startAddress, totalSize);
 }
 
-bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash) {
-    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
+bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::uint64_t epoch) {
     std::lock_guard lock(busyMutex);
     auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-    if (!proven && page != 0u && fast.page == page && fast.hash == hash) return false;
+    if (!proven && page != 0u && fast.page == page && fast.hash == hash) {
+        if (epoch > fast.epoch) fast.epoch = epoch;
+        return false;
+    }
     auto& observed = busyHashes[page];
     if (!proven && observed == hash) {
         fast = {page, hash, epoch};
@@ -573,12 +599,13 @@ bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash
 
 bool MemoryCore::changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd) {
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
+    const auto epoch = consumeEpoch.load(std::memory_order_acquire);
     std::uint64_t hash = 0;
     if (!pageReadableCached(page * PageBytes, okBegin, okEnd) || !tryPageHash(page, hash)) {
         readablePageFast[slot].page = 0u;
         return false;
     }
-    return rehashKnown(page, false, hash);
+    return rehashKnown(page, false, hash, epoch);
 }
 
 std::string MemoryCore::ConsumeReport() {
@@ -594,8 +621,10 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     static const bool unlockedHash = std::getenv("APS5_RECODE_LOCKED_HASH") == nullptr;
     static const bool hashesOutsideLocks = std::getenv("APS5_RECODE_HASH_UNDER_HASH_LOCK") == nullptr;
     std::unordered_map<std::uint64_t, std::uint64_t> precomputed;
+    std::uint64_t precomputeEpoch = 0u;
     if (hashBusy && unlockedHash && hashesOutsideLocks && pages.BusyHashDue()) {
         const auto started = consumeClock();
+        precomputeEpoch = consumeEpoch.load(std::memory_order_acquire);
         for (const auto page : pages.BusyPages()) {
             std::uint64_t hash = 0;
             if (page == 0u || !Protector::Readable(page * PageBytes) || !tryPageHash(page, hash)) continue;
@@ -609,7 +638,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     std::uint64_t okEnd = 0;
     if (!precomputed.empty()) {
         hashed.reserve(precomputed.size());
-        for (const auto& [page, hash] : precomputed) hashed.emplace(page, rehashKnown(page, false, hash));
+        for (const auto& [page, hash] : precomputed) hashed.emplace(page, rehashKnown(page, false, hash, precomputeEpoch));
     } else if (hashBusy && unlockedHash && !hashesOutsideLocks && pages.BusyHashDue()) {
         const auto started = consumeClock();
         for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false, okBegin, okEnd));
@@ -746,6 +775,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
@@ -769,6 +799,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         std::vector<std::size_t>& batchIndices;
         std::vector<std::uint8_t>& batchOut;
         Protector::ProbeWalk walk{};
+        bool lastUnreadable = false;
     };
     consumeBatchReadableScratch.clear();
     ConsumeInCtx ctx{costs, vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
@@ -821,12 +852,14 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         auto* self = c->self;
         const int hint = pageIndex < c->batchReadable.size() && c->batchReadable[pageIndex] != 2u ? static_cast<int>(c->batchReadable[pageIndex]) : -1;
         auto* stats = c->costs;
-        const auto failed = stats ? stats->unreadable : 0;
         const auto start = stats ? readCostNow() : 0;
-        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex, &c->walk);
+        bool unreadable = false;
+        bool skipped = false;
+        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex, &c->walk, &unreadable, &skipped);
+        c->lastUnreadable = unreadable;
         if (stats) {
             stats->hashNs += readCostNow() - start;
-            if (failed == stats->unreadable) {
+            if (!unreadable && !skipped) {
                 stats->hashed(page);
                 if (proven) ++stats->proven;
                 else if (changed) ++stats->changed;
@@ -840,7 +873,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     watchedRanges.clear();
     fallbackRearm.clear();
     if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
-    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn};
+    const auto skipBusyEpoch = rehashEveryDraw ? 0u : consumeEpoch.load(std::memory_order_acquire);
+    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn, skipBusyEpoch, &ctx.lastUnreadable};
     const auto tableStart = costs ? readCostNow() : 0;
     auto ranges = [&] {
         if (!costs) return pages.ConsumeDirtyIn(spans, changes, callbacks);
