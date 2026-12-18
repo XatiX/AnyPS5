@@ -9,9 +9,9 @@ namespace AgcDriver {
 
 namespace {
 
-// Layout units. The panel is 0.58 pixels a unit at 1080p and, unless asked for or forced by the target, not below 0.5.
-constexpr float DesignScale = 0.58f;
-constexpr float SmallestScale = 0.5f;
+// Layout units. The panel is 0.435 pixels a unit at 1080p and, unless asked for or forced by the target, not below 0.375.
+constexpr float DesignScale = 0.435f;
+constexpr float SmallestScale = 0.375f;
 constexpr float Margin = 20;
 constexpr float Padding = 30;
 constexpr float Column = 706;
