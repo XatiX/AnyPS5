@@ -26,7 +26,10 @@ OverlayHostReader MakeOverlayHostReader(std::uint32_t vendorId, std::uint32_t de
         sample.cpuInfo = *state->cpuInfo;
         sample.cpuCelsius = OverlayReaders::ReadCpuCelsius();
         sample.processBytes = ReadProcessPrivateBytes();
-        if (const auto commit = ReadCommitCharge()) sample.commitBytes = commit->used;
+        if (const auto commit = ReadCommitCharge()) {
+            sample.commitBytes = commit->used;
+            sample.commitLimit = commit->budget;
+        }
         sample.memory = OverlayReaders::ReadSystemMemory();
         sample.gpu = state->gpu->Read();
         return sample;

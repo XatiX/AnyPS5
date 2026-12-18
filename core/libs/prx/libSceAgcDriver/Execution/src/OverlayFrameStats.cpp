@@ -9,9 +9,9 @@ namespace AgcDriver {
 
 namespace {
 
-// Layout units. The panel is 0.58 pixels a unit at 1080p and, unless asked for or forced by the target, not below 0.5.
-constexpr float DesignScale = 0.58f;
-constexpr float SmallestScale = 0.5f;
+// Layout units. The panel is 0.435 pixels a unit at 1080p and, unless asked for or forced by the target, not below 0.375.
+constexpr float DesignScale = 0.435f;
+constexpr float SmallestScale = 0.375f;
 constexpr float Margin = 20;
 constexpr float Padding = 30;
 constexpr float Column = 706;
@@ -118,8 +118,10 @@ struct Painter {
     }
 };
 
-float drawHeader(Painter& paint, const OverlayFrameFigures& figures, float x) {
-    const float fpsWidth = paint.Text(x, 89, 70, Text, number(figures.fps, figures.fps < 10 ? 1 : 0), SemiBold);
+constexpr float HeaderHeight = 400;
+
+void drawHeader(Painter& paint, const OverlayFrameFigures& figures, float x) {
+    const float fpsWidth = paint.Text(x, 89, 70, Text, number(figures.fps, figures.fps < 10 || figures.sections ? 1 : 0), SemiBold);
     paint.Text(x + fpsWidth + 14, 86, 24, Good, "FPS", SemiBold);
     const std::string frame = number(figures.frameMs, 1) + " ms";
     float taken = paint.Text(x + Column, 66, 36, Text, frame, SemiBold, OverlayAlign::Right);
@@ -157,19 +159,19 @@ float drawHeader(Painter& paint, const OverlayFrameFigures& figures, float x) {
 
     const OverlayFrameSummary& summary = figures.summary;
     const bool measured = summary.averageMs > 0;
-    const auto figure = [&](float left, float baseline, std::string_view label, std::optional<double> value, int decimals) {
+    const auto figure = [&](float left, float baseline, std::string_view label, std::optional<double> value, int decimals, std::size_t needed = 0) {
         if (value) paint.Text(x + left, baseline, 31, Text, number(*value, decimals), SemiBold);
+        else if (needed) paint.Text(x + left, baseline, 24, Dim, std::to_string(figures.historyFrames) + " / " + std::to_string(needed), SemiBold);
         else paint.Box(x + left, baseline - 12, 30, 4, 2, Dim);
         paint.Text(x + left, baseline + 31, 22, Dim, label);
     };
     const auto ms = [measured](double value) { return measured ? std::optional<double>(value) : std::nullopt; };
     figure(0, 294, "Avg ms", ms(summary.averageMs), 1);
-    figure(236, 294, "1% low fps", summary.low1Fps, 0);
-    figure(471, 294, "0.1% low fps", summary.low01Fps, 0);
+    figure(236, 294, "1% low fps", summary.low1Fps, 0, 100);
+    figure(471, 294, "0.1% low fps", summary.low01Fps, 0, 1000);
     figure(0, 369, "Min ms", ms(summary.minimumMs), 1);
     figure(236, 369, "Max ms", ms(summary.maximumMs), 1);
     figure(471, 369, "99th pct ms", ms(summary.percentile99Ms), 1);
-    return 400;
 }
 
 float drawLatency(Painter& paint, const OverlayLatencyFigures& latency, float x, float y) {
@@ -387,6 +389,7 @@ float drawRuntime(Painter& paint, const OverlayRuntimeFigures& runtime, float x,
 }
 
 bool hasRightColumn(const OverlayFrameFigures& figures) {
+    if (figures.sections && !figures.sections->empty()) return true;
     OverlayCanvas canvas(1);
     Painter paint{canvas};
     float y = drawMemory(paint, figures.memory, 0, 0);
@@ -417,11 +420,12 @@ std::vector<std::string> flagLines(const std::vector<std::string>& flags, float 
 struct Extent {
     float width;
     float height;
+    float footerY;
 };
 
 Extent drawPanel(OverlayCanvas& canvas, const OverlayFrameFigures& figures, bool twoColumns) {
     Painter paint{canvas};
-    float left = drawHeader(paint, figures, Padding);
+    float left = HeaderHeight;
     left = drawLatency(paint, figures.latency, Padding, left);
     left = drawCpu(paint, figures.cpu, Padding, left);
     left = drawGpu(paint, figures.gpu, Padding, left);
@@ -431,16 +435,23 @@ Extent drawPanel(OverlayCanvas& canvas, const OverlayFrameFigures& figures, bool
     right = drawMemory(paint, figures.memory, x, right);
     right = drawLoading(paint, figures.loading, x, right);
     right = drawRuntime(paint, figures.runtime, x, right);
+    if (figures.sections) {
+        for (const auto& section : *figures.sections) {
+            paint.Title(x, right += 60, section.color, section.title);
+            right += 10;
+            for (const auto& row : section.rows) paint.Row(x, right += 35, Column, row.label, row.value);
+        }
+    }
     const float width = twoColumns ? 2 * Column + ColumnGap : Column;
     const float columns = std::max({left, right, 0.0f});
     float end = columns;
     for (const std::string& line : figures.details) paint.Fitted(Padding, end += 27, 19, width, Text, line);
     end += 40;
-    paint.Fitted(Padding, end, 19, width, Dim, footer(figures));
+    const float footerY = end;
     if (figures.flags) {
         for (const std::string& line : flagLines(*figures.flags, width)) paint.Fitted(Padding, end += 27, 19, width, Dim, line);
     }
-    const Extent extent{2 * Padding + width, end + Padding};
+    const Extent extent{2 * Padding + width, end + Padding, footerY};
     if (twoColumns) paint.Fill(Padding + Column + ColumnGap / 2, Padding, 2, columns - Padding, Track);
     return extent;
 }
@@ -475,7 +486,7 @@ std::string OverlayBound(const OverlayFrameFigures& figures) {
     return *figures.gpuMs >= figures.frameMs * 0.9 ? "GPU-bound" : "CPU-bound";
 }
 
-OverlayPanel ComposeOverlayFrameStats(const OverlayFrameFigures& figures, std::uint32_t targetWidth, std::uint32_t targetHeight, bool right, bool bottom, std::int32_t scaleRequest) {
+OverlayFrameLayout LayoutOverlayFrameStats(const OverlayFrameFigures& figures, std::uint32_t targetWidth, std::uint32_t targetHeight, bool right, bool bottom, std::int32_t scaleRequest) {
     const float wanted = scaleRequest > 0 ? scaleRequest / 3.0f * DesignScale : std::max(targetHeight / 1080.0f * DesignScale, SmallestScale);
     OverlayCanvas measure(1);
     const auto scaleFor = [&](const Extent& extent) { return std::min({wanted, targetWidth / (extent.width + 2 * Margin), targetHeight / (extent.height + 2 * Margin)}); };
@@ -501,7 +512,24 @@ OverlayPanel ComposeOverlayFrameStats(const OverlayFrameFigures& figures, std::u
     panel.y = bottom ? static_cast<std::int32_t>(targetHeight - panel.height) - margin : margin;
     canvas.Translate(static_cast<float>(panel.x), static_cast<float>(panel.y));
     panel.shapes = canvas.Shapes();
-    return panel;
+    return {std::move(panel), scale, extent.footerY, extent.width - 2 * Padding};
+}
+
+OverlayPanel OverlayFrameLayout::Compose(const OverlayFrameFigures& figures) const {
+    OverlayCanvas canvas(scale);
+    Painter paint{canvas};
+    drawHeader(paint, figures, Padding);
+    paint.Fitted(Padding, footerY, 19, textWidth, Dim, footer(figures));
+    canvas.Translate(static_cast<float>(panel.x), static_cast<float>(panel.y));
+    OverlayPanel result{{}, panel.x, panel.y, panel.width, panel.height};
+    result.shapes.reserve(panel.shapes.size() + canvas.Shapes().size());
+    result.shapes.insert(result.shapes.end(), panel.shapes.begin(), panel.shapes.end());
+    result.shapes.insert(result.shapes.end(), canvas.Shapes().begin(), canvas.Shapes().end());
+    return result;
+}
+
+OverlayPanel ComposeOverlayFrameStats(const OverlayFrameFigures& figures, std::uint32_t targetWidth, std::uint32_t targetHeight, bool right, bool bottom, std::int32_t scaleRequest) {
+    return LayoutOverlayFrameStats(figures, targetWidth, targetHeight, right, bottom, scaleRequest).Compose(figures);
 }
 
 }

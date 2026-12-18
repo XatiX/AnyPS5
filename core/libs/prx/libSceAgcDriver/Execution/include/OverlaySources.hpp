@@ -42,6 +42,7 @@ struct OverlayHostSample {
     std::optional<double> cpuCelsius;
     std::optional<std::uint64_t> processBytes;
     std::optional<std::uint64_t> commitBytes;
+    std::optional<std::uint64_t> commitLimit;
     std::optional<OverlayReaders::SystemMemory> memory;
     OverlayReaders::GpuStatus gpu;
 };

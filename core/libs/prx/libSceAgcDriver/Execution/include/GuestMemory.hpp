@@ -334,6 +334,13 @@ void SetQueuedWriteSubmitter(void (*submitter)());
 void SubmitQueuedWrites();
 auto CurrentFlushHook() -> void (*)(std::uint64_t address, std::size_t bytes);
 void SetMirrorFlushHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+// Reads of guest memory that the mirror may still own for the GPU. The hook is called with resolve=true
+// before such a read, to land or open what it can and to say whether the range can be read now, and with
+// resolve=false to say whether no page of the range is GPU-owned. Without a hook nothing is checked.
+void SetMirrorReadHook(bool (*hook)(std::uint64_t address, std::size_t bytes, bool resolve));
+// CopyGuestBytes for a capture that keeps the result: false, with the destination not to be used, when
+// the range cannot be read now (an owned page whose mirror read failed, or one claimed during the copy).
+bool CopyGuestBytesChecked(void* destination, const void* source, std::size_t bytes);
 void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void GuardRead(std::uint64_t address, std::size_t bytes);
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes);

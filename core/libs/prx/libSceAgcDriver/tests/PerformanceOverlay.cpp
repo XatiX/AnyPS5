@@ -724,15 +724,29 @@ void pageCycleTest(const Device& device) {
     for (int frame = 6; frame < 10; ++frame) present(frame);
     const auto& sample = overlay.DetailSample();
     Require(std::abs(sample.frameMs - 16.0) < 1e-6 && sample.presentsPerSecond.has_value() && sample.pipelinesPerSecond.has_value(), "page 2 did not sample its frames");
+    const auto warm = overlay.FramePanel(extent, OverlayCorner::TopLeft, 0);
     const auto pageTwo = record();
     Require(!AgcDriver::Graphics::Recorder::BatchStampsEnabled() && !AgcDriver::PerformanceCounters::GpuEnabled(), "the GPU is timed off page 1");
     const auto figures = overlay.Figures();
-    Require(figures.details == AgcDriver::ComposeOverlayDetails(sample).lines && !figures.details.empty(), "page 2 does not carry its sample's lines");
+    Require(figures.details.empty(), "page 2 still appends raw lines below the columns");
+    Require(figures.graph.size() == 9, "F10 lost the visible frame history");
     const auto expected = AgcDriver::ComposeOverlayFrameStats(figures, extent.width, extent.height, false, false, 0);
+    const auto cached = overlay.FramePanel(extent, OverlayCorner::TopLeft, 0);
+    Require(warm.shapes.size() == expected.shapes.size() && cached.shapes.size() == expected.shapes.size() &&
+            std::memcmp(cached.shapes.data(), expected.shapes.data(), cached.shapes.size() * sizeof(AgcDriver::OverlayShape)) == 0, "cached shapes differ from fresh layout");
     Require(pageTwo.width == static_cast<std::int32_t>(expected.width) && pageTwo.height == static_cast<std::int32_t>(expected.height), "page 2 is not the panel with its details: " + std::to_string(pageTwo.width) + "x" + std::to_string(pageTwo.height));
+    for (int frame = 10; frame <= 1000; ++frame) {
+        present(frame);
+        if (frame == 99 || frame == 100 || frame == 999 || frame == 1000) {
+            const auto summary = overlay.Figures().summary;
+            Require(summary.low1Fps.has_value() == (frame >= 100) && summary.low01Fps.has_value() == (frame >= 1000), "low FPS did not appear at the first complete sample");
+        }
+    }
+    present(1200);
+    Require(!overlay.Figures().summary.low1Fps && overlay.Figures().graph.empty(), "a load left stale low FPS");
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceOverlay::Visible(), "the third F10 does not hide the overlay");
-    present(10);
+    present(1201);
     Require(overlay.ShownPage() == 0 && overlay.Statistics().FrameTimes().empty() && overlay.DetailSample().fps == 0, "hiding the overlay kept page 2's state");
     std::printf("F10 cycle: off, page 1 (%dx%d), page 2 (%dx%d), off; each change of page resets the statistics\n", pageOne.width, pageOne.height, pageTwo.width, pageTwo.height);
 }
@@ -759,7 +773,7 @@ void pageTwoSamplerTest(const Device& device) {
     const auto present = [&](std::chrono::milliseconds at, std::uint64_t address, std::uint64_t drops) { overlay.NotePresent(start + at, AgcDriver::OverlayPresentInfo{address, VK_PRESENT_MODE_FIFO_KHR, drops}); };
     present(0ms, 0x1000, 7);
     const auto& sample = overlay.DetailSample();
-    Require(sample.commit.has_value() == AgcDriver::ReadCommitCharge().has_value() && sample.unimplementedTotal.has_value() && sample.presentMode == "fifo" && sample.pipelinesCompiling == std::optional<std::uint64_t>{0}, "page 2's first sample does not read the commit charge where the system reports one, the unimplemented calls, the compile backlog and the present mode");
+    Require(sample.unimplementedTotal.has_value() && sample.presentMode == "fifo" && sample.pipelinesCompiling == std::optional<std::uint64_t>{0}, "page 2's first sample does not read the unimplemented calls, the compile backlog and the present mode");
     Require(!sample.flipsPerSecond && !sample.pageFaultsPerSecond && !sample.cpuCopyMegabytesPerSecond && sample.busy.empty() && sample.phases.empty(), "page 2's first sample shows rates before a second has passed");
     Require(sample.hostImports.has_value() == (context.hostImportAlignment != 0), "the host import line does not follow the device's host import support");
     std::thread([] {
@@ -796,10 +810,29 @@ void pageTwoSamplerTest(const Device& device) {
     batch.SubmitAndWait();
     overlay.Release(0);
     const auto content = AgcDriver::ComposeOverlayDetails(sample);
-    Require(overlay.Figures().details == content.lines, "page 2 is not drawn from its sample");
+    const auto figures = overlay.Figures();
+    Require(figures.details.empty(), "page 2 repeats the trace as a text dump");
+    const auto hasRow = [&](std::string_view title, std::string_view label, std::string_view value) {
+        if (!figures.sections) return false;
+        for (const auto& section : *figures.sections) {
+            if (section.title != title) continue;
+            for (const auto& row : section.rows) if (row.label == label && row.value.find(value) != std::string::npos) return true;
+        }
+        return false;
+    };
+    Require(hasRow("Presentation", "Display", "60.0 flips/s") && hasRow("Frame timing", "Driver.Packet", "36.7 ms/frame") &&
+            hasRow("Driver", "Cache hits", "Draw 90.0%") && hasRow("Driver", "CPU copies", "10.0 MB/s"), "page 2 lost sampled rows");
     Require(bounds.width > 0 && bounds.height > 0, "page 2 drew nothing");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
     for (const auto& line : content.lines) std::printf("  |%-46s|\n", line.c_str());
+    if (AgcDriver::ReadCommitCharge()) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!sample.commit && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            present(1110ms, 0x2000, 9);
+        }
+        Require(sample.commit && overlay.Figures().memory.commitBytes == sample.commit->used, "commit readings differ across the panel");
+    }
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceTrace::Recording() && !PerformanceTrace::OverlayTotals(), "hiding the overlay leaves the trace totals on");
     present(1200ms, 0x3000, 9);
@@ -829,13 +862,13 @@ void presentCostReport(const Device& device) {
     PerformanceOverlay::Toggle();
     const auto pageOneNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(start + std::chrono::microseconds(16667) * frame);
-        static_cast<void>(AgcDriver::ComposeOverlayFrameStats(overlay.Figures(), extent.width, extent.height, false, false, 0));
+        static_cast<void>(overlay.FramePanel(extent, OverlayCorner::TopLeft, 0));
     });
     PerformanceOverlay::Toggle();
     const auto later = start + std::chrono::hours(1);
     const auto pageTwoNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
-        static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(overlay.DetailSample()), extent, PerformanceOverlay::Corner()));
+        static_cast<void>(overlay.FramePanel(extent, OverlayCorner::TopLeft, 0));
     });
     const auto sampled = later + std::chrono::hours(1);
     const auto sampleNs = perCall(200, [&](int second) { overlay.NotePresent(sampled + std::chrono::seconds(second), AgcDriver::OverlayPresentInfo{0x1000, VK_PRESENT_MODE_FIFO_KHR, 0}); });
@@ -1238,12 +1271,15 @@ void FrameLogWritesOneRowPerPresentWithMangoHudColumns() {
         log.AddPresent(start, std::nullopt, vram);
         log.AddPresent(start + 20ms, 1000000, vram);
         log.AddPresent(start + 30ms, 5000000, vram);
+        for (int i = 1; i <= 201; ++i) log.AddPresent(start + 30ms + 10ms * i, std::nullopt, vram);
     }
     std::ifstream input(path);
     const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     input.close();
     std::filesystem::remove(path);
-    Require(text == "build x\nflags y\nfps,frametime,elapsed,gpu_vram_used,frame,gputime\n50.000,20.0000,0,1.0000,1,\n100.000,10.0000,10000000,1.0000,2,4.0000\n", "the frame log is not as its scorers read it: " + text);
+    std::string expected = "build x\nflags y\nfps,frametime,elapsed,gpu_vram_used,frame,gputime\n50.000,20.0000,0,1.0000,1,\n100.000,10.0000,10000000,1.0000,2,4.0000\n";
+    for (int i = 1; i <= 201; ++i) expected += "100.000,10.0000," + std::to_string((i + 1) * 10000000LL) + ",1.0000," + std::to_string(i + 2) + ",\n";
+    Require(text == expected, "the frame log lost or reordered rows");
 }
 
 int main(int argc, char** argv) {

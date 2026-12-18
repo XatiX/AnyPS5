@@ -888,7 +888,8 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
             if (!fastPage->valid.Test(index)) {
                 const auto first = index / BlockWords * BlockWords;
-                GuestMemory::CopyGuestBytes(&fastPage->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t));
+                // False leaves the block invalid: a GPU page whose mirror read failed is neither stale nor zero bytes.
+                if (!GuestMemory::CopyGuestBytesChecked(&fastPage->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t))) return false;
                 fastPage->valid.SetBlock(index);
             }
             fastPage->read.Set(index);
@@ -925,7 +926,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
     const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
     if (!page.valid.Test(index) && page.lazy) {
         const auto first = index / BlockWords * BlockWords;
-        GuestMemory::CopyGuestBytes(&page.words[first], reinterpret_cast<const void*>((address & ~static_cast<std::uint64_t>(PageBytes - 1)) + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t));
+        if (!GuestMemory::CopyGuestBytesChecked(&page.words[first], reinterpret_cast<const void*>((address & ~static_cast<std::uint64_t>(PageBytes - 1)) + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t))) return false;
         page.valid.SetBlock(index);
     }
     const auto spanNeedsSync = [](PendingWrite spanPolicy) {
@@ -1188,7 +1189,8 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                     }
                     auto last = first + BlockWords;
                     while (last < end && !page->valid.TestBlock(last)) last += BlockWords;
-                    GuestMemory::CopyGuestBytes(&page->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), (last - first) * sizeof(std::uint32_t));
+                    // Blocks captured before stay valid; this run stays invalid so a retry reads it again.
+                    if (!GuestMemory::CopyGuestBytesChecked(&page->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), (last - first) * sizeof(std::uint32_t))) return false;
                     page->valid.SetRun(first, last - first);
                     first = last;
                 }

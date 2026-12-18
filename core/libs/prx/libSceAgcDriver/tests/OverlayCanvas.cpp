@@ -229,15 +229,15 @@ void frameStatsTests() {
     figures.summary.low1Fps = 48.5;
     panelStaysInside(figures, 2048);
     const AgcDriver::OverlayPanel bare = AgcDriver::ComposeOverlayFrameStats(figures, 1920, 1080, false, false, 0);
-    require(bare.x == 11 && bare.width == 444, "without a right column 1080p is not one column at the design size");
+    require(bare.x == 8 && bare.width == 333, "without a right column 1080p is not one column at the design size");
     require(AgcDriver::ComposeOverlayFrameStats(figures, 1920, 1080, false, false, 6).width > bare.width, "ANYPS5_OVERLAY_SCALE does not scale");
 
     const AgcDriver::OverlayFrameFigures full = everyFigure();
     panelStaysInside(full, 4096);
     const AgcDriver::OverlayPanel wide = AgcDriver::ComposeOverlayFrameStats(full, 1920, 1080, false, false, 0);
-    require(wide.width == 890, "1080p is not two columns at the design size");
+    require(wide.width == 667, "1080p is not two columns at the design size");
     const AgcDriver::OverlayPanel small = AgcDriver::ComposeOverlayFrameStats(full, 1280, 720, false, false, 0);
-    require(small.width == 767, "720p is not two columns at the smallest legible size");
+    require(small.width == 575, "720p is not two columns at the smallest legible size");
     require(AgcDriver::ComposeOverlayFrameStats(full, 720, 1280, false, false, 0).width < 720 * 3 / 4, "a narrow target is not one column");
 
     AgcDriver::OverlayFrameFigures closed = full;

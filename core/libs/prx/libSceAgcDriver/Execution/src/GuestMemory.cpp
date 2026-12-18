@@ -4352,6 +4352,7 @@ unsigned long long CodeOffset(const void* address) {
 namespace {
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushHook{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> mirrorFlushHook{nullptr};
+std::atomic<bool (*)(std::uint64_t, std::size_t, bool)> mirrorReadHook{nullptr};
 std::atomic<bool> flushHookRetired{false};
 std::atomic<std::uint32_t> flushHooksRunning{0};
 std::atomic<std::uint64_t> flushHookGeneration{0};
@@ -4449,6 +4450,10 @@ void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
 
 void SetMirrorFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
     mirrorFlushHook.store(hook, std::memory_order_release);
+}
+
+void SetMirrorReadHook(bool (*hook)(std::uint64_t, std::size_t, bool)) {
+    mirrorReadHook.store(hook, std::memory_order_release);
 }
 
 void RetireFlushHook() {
@@ -4639,6 +4644,23 @@ void CopyGuestBytes(void* destination, const void* source, std::size_t bytes) {
 #endif
 }
 #endif
+
+bool CopyGuestBytesChecked(void* destination, const void* source, std::size_t bytes) {
+    const auto hook = mirrorReadHook.load(std::memory_order_acquire);
+    if (hook == nullptr) {
+        CopyGuestBytes(destination, source, bytes);
+        return true;
+    }
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(source));
+    // The page can be claimed again between the resolve and the copy: look again once the bytes are in.
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        if (!hook(address, bytes, true)) return false;
+        // The same copy as without a mirror: faults and read traps behave as they always did.
+        CopyGuestBytes(destination, source, bytes);
+        if (hook(address, bytes, false)) return true;
+    }
+    return false;
+}
 
 namespace {
 

@@ -542,6 +542,10 @@ void Attach(const std::shared_ptr<VulkanDevice>& device) {
         MemoryCore::Get().FlushGpuWrites(address, bytes);
         ShaderMemory::ThreadCostsOf().mirrorNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
     });
+    GuestMemory::SetMirrorReadHook([](std::uint64_t address, std::size_t bytes, bool resolve) {
+        auto& core = MemoryCore::Get();
+        return resolve ? core.PrepareHostRead(address, bytes) : core.Pages().NoGpuOwnedIn(address, bytes);
+    });
     if (writesBack()) Graphics::Recorder::SetBatchEndHook(&writeBackBatch);
 }
 

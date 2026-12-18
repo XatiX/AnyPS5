@@ -34,6 +34,7 @@ const Glyph& findGlyph(OverlayWeight weight, std::uint32_t codepoint) {
     const auto find = [weight](std::uint32_t wanted) -> const Glyph* {
         const Glyph* first = weight == OverlayWeight::Regular ? std::begin(kOverlayFontRegularGlyphs) : std::begin(kOverlayFontSemiBoldGlyphs);
         const Glyph* last = weight == OverlayWeight::Regular ? std::end(kOverlayFontRegularGlyphs) : std::end(kOverlayFontSemiBoldGlyphs);
+        if (wanted >= 32 && wanted <= 126 && last - first > wanted - 32 && static_cast<std::uint32_t>(first[wanted - 32][0]) == wanted) return first + (wanted - 32);
         const Glyph* found = std::lower_bound(first, last, wanted, [](const Glyph& glyph, std::uint32_t value) { return static_cast<std::uint32_t>(glyph[0]) < value; });
         return found != last && static_cast<std::uint32_t>((*found)[0]) == wanted ? found : nullptr;
     };

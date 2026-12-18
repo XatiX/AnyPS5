@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -123,6 +124,19 @@ struct OverlayRuntimeFigures {
     std::optional<std::uint64_t> refusedShaders;
 };
 
+struct OverlayDetailRow {
+    std::string label;
+    std::string value;
+};
+
+struct OverlayDetailSection {
+    std::string title;
+    OverlayShade color;
+    std::vector<OverlayDetailRow> rows;
+};
+
+using OverlayDetailSections = std::vector<OverlayDetailSection>;
+
 struct OverlayFrameFigures {
     double fps = 0;
     double frameMs = 0;
@@ -132,6 +146,7 @@ struct OverlayFrameFigures {
     double fpsLimit = 0;
     std::optional<double> refreshHz;
     OverlayFrameSummary summary;
+    std::size_t historyFrames = 0;
     std::vector<double> graph;
     OverlayLatencyFigures latency;
     OverlayCpuFigures cpu;
@@ -144,7 +159,7 @@ struct OverlayFrameFigures {
     std::uint64_t frame = 0;
     // The run settings, one "NAME=value" each, drawn under the sections; absent: no block.
     std::optional<std::vector<std::string>> flags;
-    // Extra lines of the second page.
+    std::shared_ptr<const OverlayDetailSections> sections;
     std::vector<std::string> details;
 };
 
@@ -155,6 +170,16 @@ struct OverlayPanel {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
 };
+
+struct OverlayFrameLayout {
+    OverlayPanel panel;
+    float scale = 0;
+    float footerY = 0;
+    float textWidth = 0;
+    OverlayPanel Compose(const OverlayFrameFigures& figures) const;
+};
+
+OverlayFrameLayout LayoutOverlayFrameStats(const OverlayFrameFigures& figures, std::uint32_t targetWidth, std::uint32_t targetHeight, bool right, bool bottom, std::int32_t scaleRequest);
 
 // What limits the frame rate, as far as the measured figures can tell; empty without GPU time.
 std::string OverlayBound(const OverlayFrameFigures& figures);
