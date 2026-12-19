@@ -1,7 +1,10 @@
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include <array>
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 
 namespace AgcDriver::Graphics {
 
@@ -478,6 +481,91 @@ void testBucketOverlapBoundariesAndLargeQueries() {
     Expect(table.Overlapping(0xe00000000ull, 512ull * 1024ull * 1024ull).size() == 2u, "huge query omits evicted multi-bucket surface");
 }
 
+namespace {
+
+struct FakePoolDriver {
+    std::atomic<std::uint64_t> nextHandle{1};
+    std::atomic<std::uint64_t> allocCalls{0};
+    std::atomic<std::uint64_t> freeCalls{0};
+    std::atomic<bool> failNext{false};
+};
+
+FakePoolDriver& fakePoolDriver() {
+    static FakePoolDriver driver;
+    return driver;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL fakeAllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* memory) {
+    auto& driver = fakePoolDriver();
+    driver.allocCalls.fetch_add(1, std::memory_order_relaxed);
+    if (driver.failNext.exchange(false, std::memory_order_acq_rel)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    *memory = reinterpret_cast<VkDeviceMemory>(static_cast<std::uintptr_t>(driver.nextHandle.fetch_add(1, std::memory_order_relaxed)));
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL fakeFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+    fakePoolDriver().freeCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fakePoolDeviceProc(VkDevice, const char* name) {
+    if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&fakeAllocateMemory);
+    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&fakeFreeMemory);
+    return nullptr;
+}
+
+}
+
+void testDedicatedSpareReuseAndRelease() {
+    auto& driver = fakePoolDriver();
+    driver.allocCalls.store(0, std::memory_order_relaxed);
+    driver.freeCalls.store(0, std::memory_order_relaxed);
+    driver.failNext.store(false, std::memory_order_relaxed);
+
+    AgcDriver::Graphics::Context context{};
+    context.device = reinterpret_cast<VkDevice>(static_cast<std::uintptr_t>(0x1000u));
+    context.deviceProc = &fakePoolDeviceProc;
+
+    ImagePool pool(context);
+    const VkMemoryRequirements req64{VkDeviceSize{64} << 20u, 65536u, 1u};
+    const VkMemoryRequirements req32{VkDeviceSize{32} << 20u, 65536u, 1u};
+
+    PooledMemory first{};
+    Expect(pool.Allocate(req64, 0u, first) == VK_SUCCESS, "first dedicated allocation succeeds");
+    Expect(first.dedicated && first.memory != VK_NULL_HANDLE, "first allocation is dedicated");
+    Expect(driver.allocCalls.load() == 1u, "first dedicated allocation calls vkAllocateMemory once");
+
+    pool.Free(first);
+    auto counts = pool.Counts();
+    Expect(counts.dedicated == 0u && counts.spareDedicated == 1u && counts.spareDedicatedBytes == req64.size, "freed dedicated allocation is cached as spare");
+
+    PooledMemory second{};
+    Expect(pool.Allocate(req64, 0u, second) == VK_SUCCESS, "second dedicated allocation succeeds");
+    Expect(second.memory == first.memory && second.dedicated, "second dedicated allocation reuses cached VkDeviceMemory");
+    Expect(driver.allocCalls.load() == 1u, "reused dedicated allocation skips vkAllocateMemory");
+    counts = pool.Counts();
+    Expect(counts.dedicatedReused == 1u && counts.spareDedicated == 0u && counts.spareDedicatedBytes == 0u, "dedicated reuse counters updated");
+
+    PooledMemory diffType{};
+    pool.Free(second);
+    Expect(pool.Allocate(req64, 1u, diffType) == VK_SUCCESS, "different memoryType does not reuse type 0 spare");
+    Expect(diffType.memory != second.memory && driver.allocCalls.load() == 2u, "different memoryType allocates fresh memory");
+    pool.Free(diffType);
+
+    const auto released = pool.ReleaseSpares();
+    Expect(released == req64.size * 2u, "ReleaseSpares releases all cached dedicated bytes");
+    counts = pool.Counts();
+    Expect(counts.spareDedicated == 0u && counts.spareDedicatedBytes == 0u, "ReleaseSpares clears spare dedicated cache");
+
+    PooledMemory third{};
+    Expect(pool.Allocate(req32, 0u, third) == VK_SUCCESS, "32 MiB dedicated allocation succeeds");
+    pool.Free(third);
+    driver.failNext.store(true, std::memory_order_release);
+    PooledMemory oomRetry{};
+    Expect(pool.Allocate(req64, 0u, oomRetry) == VK_SUCCESS, "OOM releases dedicated spares synchronously and retries");
+    Expect(pool.Counts().spareDedicated == 0u, "OOM retry emptied dedicated spares");
+    pool.Free(oomRetry);
+}
+
 int main() {
     testMultisampleKeys();
     testBudgetDropsLeastRecentlyUsed();
@@ -497,6 +585,7 @@ int main() {
     testOverlapQuery();
     testRecordsHoldTheirRangesAndRefusalsAreCounted();
     testBucketOverlapBoundariesAndLargeQueries();
+    testDedicatedSpareReuseAndRelease();
     if (failures != 0) return 1;
     std::printf("unified images tests passed\n");
     return 0;

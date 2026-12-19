@@ -13,6 +13,7 @@ namespace AgcDriver::Unified::Images {
 
 inline constexpr VkDeviceSize PoolBlockBytes = VkDeviceSize{16} << 20u;
 inline constexpr VkDeviceSize PooledLimitBytes = VkDeviceSize{8} << 20u;
+inline constexpr VkDeviceSize DefaultDedicatedSpareBytes = VkDeviceSize{256} << 20u;
 
 struct PooledMemory {
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -20,6 +21,7 @@ struct PooledMemory {
     VkDeviceSize size = 0;
     std::uint32_t block = 0;
     bool dedicated = false;
+    std::uint32_t memoryType = 0;
 };
 
 struct PoolCounts {
@@ -30,8 +32,11 @@ struct PoolCounts {
     std::uint64_t dedicated = 0;
     std::uint64_t dedicatedBytes = 0;
     std::uint64_t spareBlocks = 0;
+    std::uint64_t spareDedicated = 0;
+    std::uint64_t spareDedicatedBytes = 0;
     std::uint64_t blocksAllocated = 0;
     std::uint64_t dedicatedAllocated = 0;
+    std::uint64_t dedicatedReused = 0;
     std::uint64_t sparesReleased = 0;
     std::uint64_t bufferBytesReclaimed = 0;
     std::uint64_t pressureReliefs = 0;
@@ -59,13 +64,20 @@ private:
         VkDeviceSize largestFree = PoolBlockBytes;
     };
 
+    struct SpareDedicated {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint32_t memoryType = 0;
+        VkDeviceSize size = 0;
+    };
+
     [[nodiscard]] bool take(Block& block, VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset);
     static void giveBack(Block& block, VkDeviceSize offset, VkDeviceSize size);
-    std::uint64_t releaseSpares();
+    VkDeviceSize releaseSpares(bool synchronous = false);
 
     VkDevice device = VK_NULL_HANDLE;
     VkDeviceSize blockBytes = PoolBlockBytes;
     std::uint64_t spareLimit = 1;
+    VkDeviceSize dedicatedSpareLimit = DefaultDedicatedSpareBytes;
     PFN_vkAllocateMemory allocateMemory = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
     std::shared_ptr<const Graphics::Context> accountingContext;
@@ -78,6 +90,7 @@ private:
     void reportMemory();
     mutable std::mutex mutex;
     std::vector<std::unique_ptr<Block>> blocks;
+    std::vector<SpareDedicated> spareDedicated;
     PoolCounts counts;
 };
 

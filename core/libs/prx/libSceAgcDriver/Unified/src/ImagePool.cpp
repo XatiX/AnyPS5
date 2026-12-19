@@ -38,12 +38,19 @@ ImagePool::ImagePool(const Graphics::Context& context) : device(context.device),
         if (megabytes >= 16u && megabytes <= 256u) blockBytes = static_cast<VkDeviceSize>(megabytes) << 20u;
     }
     if (const char* value = std::getenv("APS5_RECODE_POOL_SPARE_BLOCKS"); value != nullptr) spareLimit = std::min<std::uint64_t>(std::strtoull(value, nullptr, 10), 64u);
+    if (const char* value = std::getenv("APS5_RECODE_POOL_DEDICATED_SPARE_MB"); value != nullptr) {
+        const auto megabytes = std::min<std::uint64_t>(std::strtoull(value, nullptr, 10), 1024u);
+        dedicatedSpareLimit = static_cast<VkDeviceSize>(megabytes) << 20u;
+    }
 }
 
 ImagePool::~ImagePool() {
     std::lock_guard lock(mutex);
     for (auto& block : blocks) {
         if (block != nullptr && block->memory != VK_NULL_HANDLE) freeMemory(device, block->memory, nullptr);
+    }
+    for (const auto& spare : spareDedicated) {
+        if (spare.memory != VK_NULL_HANDLE) freeMemory(device, spare.memory, nullptr);
     }
 }
 
@@ -136,13 +143,13 @@ void ImagePool::relieve(std::uint32_t memoryType) {
     if (budget == 0u || usage < budget / 100u * 92u) return;
     const auto target = budget / 100u * 85u;
     const auto needed = usage > target ? usage - target : VkDeviceSize{0};
-    std::uint64_t released = 0;
+    std::uint64_t releasedBytes = 0;
     {
         std::lock_guard lock(mutex);
-        released = releaseSpares();
+        releasedBytes = releaseSpares();
     }
     const auto reclaimed = buffers != nullptr ? buffers->ReclaimIdleDevice(needed, now) : VkDeviceSize{0};
-    const auto freed = released * blockBytes + reclaimed;
+    const auto freed = releasedBytes + reclaimed;
     if (needed > freed) pendingSurfaceRelief.store(needed - freed, std::memory_order_release);
     std::lock_guard lock(mutex);
     counts.pressureReliefs++;
@@ -155,21 +162,37 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     relieve(memoryType);
     const auto alignment = std::max<VkDeviceSize>(requirements.alignment, 1u);
     if (requirements.size > std::min(pooledLimit, blockBytes)) {
+        {
+            std::lock_guard lock(mutex);
+            for (std::size_t index = spareDedicated.size(); index-- > 0;) {
+                const auto& spare = spareDedicated[index];
+                if (spare.memoryType != memoryType || spare.size != requirements.size) continue;
+                out = {spare.memory, 0u, spare.size, 0u, true, memoryType};
+                spareDedicated.erase(spareDedicated.begin() + static_cast<std::ptrdiff_t>(index));
+                if (counts.spareDedicated != 0u) counts.spareDedicated--;
+                counts.spareDedicatedBytes -= out.size;
+                counts.dedicated++;
+                counts.dedicatedBytes += out.size;
+                counts.dedicatedReused++;
+                return VK_SUCCESS;
+            }
+        }
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memoryType;
         auto result = allocateMemory(device, &allocation, nullptr, &out.memory);
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             std::unique_lock lock(mutex);
-            const auto released = releaseSpares();
+            const auto releasedBytes = releaseSpares(true);
             const bool reclaimed = reclaimIdle(requirements.size);
             lock.unlock();
-            if (released != 0u || reclaimed) result = allocateMemory(device, &allocation, nullptr, &out.memory);
+            if (releasedBytes != 0u || reclaimed) result = allocateMemory(device, &allocation, nullptr, &out.memory);
         }
         if (result != VK_SUCCESS) return result;
         account(out.memory, allocation, "recode dedicated image");
         out.size = requirements.size;
         out.dedicated = true;
+        out.memoryType = memoryType;
         std::lock_guard lock(mutex);
         counts.dedicated++;
         counts.dedicatedBytes += requirements.size;
@@ -203,8 +226,8 @@ VkResult ImagePool::Allocate(const VkMemoryRequirements& requirements, std::uint
     allocation.memoryTypeIndex = memoryType;
     auto result = allocateMemory(device, &allocation, nullptr, &block->memory);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-        const auto released = releaseSpares();
-        if (released != 0u || reclaimIdle(blockBytes)) result = allocateMemory(device, &allocation, nullptr, &block->memory);
+        const auto releasedBytes = releaseSpares(true);
+        if (releasedBytes != 0u || reclaimIdle(blockBytes)) result = allocateMemory(device, &allocation, nullptr, &block->memory);
     }
     if (result != VK_SUCCESS) return result;
     account(block->memory, allocation, "recode image pool block");
@@ -272,12 +295,12 @@ void runDeferredFrees() {
     }
 }
 
-void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free) {
+void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free, bool synchronous = false) {
     if (Graphics::MemoryAccounting::Enabled()) {
         Graphics::MemoryAccounting::Free(free, device, memory, nullptr);
         return;
     }
-    if (freesInline()) {
+    if (synchronous || freesInline()) {
         free(device, memory, nullptr);
         return;
     }
@@ -295,34 +318,62 @@ void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free
 
 }
 
-std::uint64_t ImagePool::releaseSpares() {
-    std::uint64_t released = 0;
+VkDeviceSize ImagePool::releaseSpares(bool synchronous) {
+    VkDeviceSize releasedBytes = 0;
+    std::uint64_t releasedCount = 0;
     for (auto& block : blocks) {
         if (block == nullptr || block->used != 0u) continue;
-        releaseMemory(device, block->memory, freeMemory);
+        releaseMemory(device, block->memory, freeMemory, synchronous);
         block.reset();
         counts.blocks--;
         counts.blockBytes -= blockBytes;
-        ++released;
+        releasedBytes += blockBytes;
+        ++releasedCount;
     }
     counts.spareBlocks = 0;
-    counts.sparesReleased += released;
-    return released;
+    for (const auto& spare : spareDedicated) {
+        releaseMemory(device, spare.memory, freeMemory, synchronous);
+        releasedBytes += spare.size;
+        ++releasedCount;
+    }
+    spareDedicated.clear();
+    counts.spareDedicated = 0;
+    counts.spareDedicatedBytes = 0;
+    counts.sparesReleased += releasedCount;
+    return releasedBytes;
 }
 
 std::uint64_t ImagePool::ReleaseSpares() {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return 0u;
-    return releaseSpares() * blockBytes;
+    return releaseSpares();
 }
 
 void ImagePool::Free(const PooledMemory& allocation) {
     if (allocation.memory == VK_NULL_HANDLE) return;
     if (allocation.dedicated) {
-        releaseMemory(device, allocation.memory, freeMemory);
-        std::lock_guard lock(mutex);
-        counts.dedicated--;
-        counts.dedicatedBytes -= allocation.size;
+        std::vector<VkDeviceMemory> evicted;
+        bool kept = false;
+        {
+            std::lock_guard lock(mutex);
+            if (counts.dedicated != 0u) counts.dedicated--;
+            counts.dedicatedBytes -= allocation.size;
+            if (dedicatedSpareLimit != 0u && allocation.size <= dedicatedSpareLimit) {
+                while (!spareDedicated.empty() && counts.spareDedicatedBytes + allocation.size > dedicatedSpareLimit) {
+                    const auto oldest = spareDedicated.front();
+                    spareDedicated.erase(spareDedicated.begin());
+                    if (counts.spareDedicated != 0u) counts.spareDedicated--;
+                    counts.spareDedicatedBytes -= oldest.size;
+                    evicted.push_back(oldest.memory);
+                }
+                spareDedicated.push_back({allocation.memory, allocation.memoryType, allocation.size});
+                counts.spareDedicated++;
+                counts.spareDedicatedBytes += allocation.size;
+                kept = true;
+            }
+        }
+        for (const auto memory : evicted) releaseMemory(device, memory, freeMemory);
+        if (!kept) releaseMemory(device, allocation.memory, freeMemory);
         return;
     }
     std::lock_guard lock(mutex);
@@ -380,8 +431,11 @@ PoolCounts TotalPoolCounts() {
         total.dedicated += counts.dedicated;
         total.dedicatedBytes += counts.dedicatedBytes;
         total.spareBlocks += counts.spareBlocks;
+        total.spareDedicated += counts.spareDedicated;
+        total.spareDedicatedBytes += counts.spareDedicatedBytes;
         total.blocksAllocated += counts.blocksAllocated;
         total.dedicatedAllocated += counts.dedicatedAllocated;
+        total.dedicatedReused += counts.dedicatedReused;
         total.sparesReleased += counts.sparesReleased;
         total.bufferBytesReclaimed += counts.bufferBytesReclaimed;
         total.pressureReliefs += counts.pressureReliefs;
