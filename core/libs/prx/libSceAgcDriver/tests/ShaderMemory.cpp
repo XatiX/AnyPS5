@@ -8416,6 +8416,117 @@ void verifyBindlessHeapLowering() {
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
 }
 
+void verifySamplerLaneCoverage(std::span<const std::uint32_t> words) {
+    using Id = std::uint32_t;
+    using Instruction = std::span<const Id>;
+    struct Component {
+        Id sampler;
+        Id lane;
+        Id channel;
+    };
+    std::map<Id, std::vector<Instruction>> functions;
+    std::map<Id, Id> constants;
+    Id trueId = 0, falseId = 0;
+    Id entry = 0, function = 0, width = 0, localId = 0, localIndex = 0;
+    for (std::size_t at = 5; at < words.size();) {
+        const auto length = words[at] >> 16u;
+        require(length && length <= words.size() - at, "descriptor Phi: truncated wave64 instruction");
+        const auto inst = words.subspan(at, length);
+        const auto op = inst[0] & 0xffffu;
+        if (op == spv::OpEntryPoint && length >= 3) entry = inst[2];
+        if (op == spv::OpExecutionMode && length >= 3 && inst[1] == entry && inst[2] == spv::ExecutionModeLocalSize) {
+            require(length == 6 && inst[4] == 1 && inst[5] == 1, "descriptor Phi: expected a one-dimensional workgroup");
+            width = inst[3];
+        }
+        if (op == spv::OpDecorate && length == 4 && inst[2] == spv::DecorationBuiltIn) {
+            if (inst[3] == spv::BuiltInLocalInvocationId) localId = inst[1];
+            if (inst[3] == spv::BuiltInLocalInvocationIndex) localIndex = inst[1];
+        }
+        if (op == spv::OpConstantTrue) trueId = inst[2];
+        if (op == spv::OpConstantFalse) falseId = inst[2];
+        if (op == spv::OpConstant && length == 4) constants[inst[2]] = inst[3];
+        if (op == spv::OpFunction) function = inst[2];
+        if (op == spv::OpFunctionEnd) function = 0;
+        if (function) functions[function].push_back(inst);
+        at += length;
+    }
+    require(width == 32 || width == 64, "descriptor Phi: unexpected wave64 local size");
+    std::array<std::array<bool, 64>, 2> sampled{};
+    std::array<std::array<bool, 4>, 64> selected{};
+    for (Id invocation = 0; invocation < width; ++invocation) {
+        const auto visit = [&](auto&& self, Id fn, Id argument) -> std::vector<Component> {
+            auto scalar = constants;
+            std::map<Id, Id> pointers, samplers, coordinates;
+            std::map<Id, std::vector<Component>> texels;
+            std::map<Id, Component> choices;
+            Id condition = 0;
+            for (const auto& inst : functions.at(fn)) {
+                const auto op = inst[0] & 0xffffu;
+                if (op == spv::OpReturnValue && inst.size() == 2) return texels.at(inst[1]);
+                if (inst.size() < 4 && !(op == spv::OpFunctionParameter && inst.size() == 3)) continue;
+                const Id id = inst[2];
+                if (op == spv::OpFunctionCall) {
+                    require(fn == entry && inst.size() == 5 && inst[3] != entry, "descriptor Phi: unexpected sampler helper signature");
+                    texels[id] = self(self, inst[3], scalar.at(inst[4]));
+                } else if (op == spv::OpFunctionParameter) {
+                    scalar[id] = argument;
+                } else if (op == spv::OpAccessChain && inst.size() == 5 && constants.contains(inst[4])) {
+                    const auto index = constants.at(inst[4]);
+                    pointers[id] = inst[3] == localId ? (index == 0 ? invocation : 0u) : index;
+                } else if (op == spv::OpLoad) {
+                    if (inst[3] == localIndex) scalar[id] = invocation;
+                    else if (pointers.contains(inst[3])) scalar[id] = pointers.at(inst[3]);
+                } else if (op == spv::OpBitcast) {
+                    if (scalar.contains(inst[3])) scalar[id] = scalar.at(inst[3]);
+                    if (texels.contains(inst[3])) texels[id] = texels.at(inst[3]);
+                } else if (op == spv::OpCompositeConstruct && inst.size() >= 4) {
+                    if (inst.size() == 5 && scalar.contains(inst[3]) && scalar.contains(inst[4]) && scalar.at(inst[4]) == 0) coordinates[id] = scalar.at(inst[3]);
+                    if (inst.size() == 7 && choices.contains(inst[3])) {
+                        const auto lane = choices.at(inst[3]).lane;
+                        for (Id channel = 0; channel < 4; ++channel) {
+                            const auto part = choices.at(inst[3 + channel]);
+                            require(part.lane == lane && part.channel == channel && !selected[lane][channel], "descriptor Phi: mixed or repeated lane components");
+                            selected[lane][channel] = true;
+                        }
+                    }
+                    if (texels.contains(inst[3])) {
+                        for (std::size_t i = 3; i < inst.size(); ++i) texels[id].push_back(texels.at(inst[i]).at(0));
+                    }
+                } else if (op == spv::OpCompositeExtract && inst.size() == 5 && texels.contains(inst[3])) {
+                    texels[id] = {texels.at(inst[3]).at(inst[4])};
+                } else if (op == spv::OpSampledImage && inst.size() == 5) {
+                    samplers[id] = scalar.at(inst[4]);
+                } else if (op == spv::OpImageSampleExplicitLod && inst.size() >= 5) {
+                    const auto sampler = samplers.at(inst[3]);
+                    const auto lane = coordinates.at(inst[4]);
+                    require(sampler < 2 && lane < 64 && !sampled[sampler][lane], "descriptor Phi: duplicate or invalid sampler lane");
+                    sampled[sampler][lane] = true;
+                    for (Id channel = 0; channel < 4; ++channel) texels[id].push_back({sampler, lane, channel});
+                } else if (op == spv::OpPhi && inst.size() == 7 && inst[3] == trueId && inst[5] == falseId) {
+                    condition = id;
+                } else if (op == spv::OpSelect && inst.size() == 6 && (texels.contains(inst[4]) || texels.contains(inst[5]))) {
+                    require(texels.contains(inst[4]) && texels.contains(inst[5]), "descriptor Phi: one sampler arm is missing");
+                    const auto a = texels.at(inst[4]).at(0);
+                    const auto b = texels.at(inst[5]).at(0);
+                    require(inst[3] == condition && a.sampler == 0 && b.sampler == 1 && a.lane == b.lane && a.channel == b.channel,
+                            "descriptor Phi: mismatched sampler choice for a lane component");
+                    choices[id] = a;
+                } else if (inst.size() == 5 && scalar.contains(inst[3]) && scalar.contains(inst[4])) {
+                    const auto a = scalar.at(inst[3]), b = scalar.at(inst[4]);
+                    if (op == spv::OpIAdd) scalar[id] = a + b;
+                    if (op == spv::OpBitwiseAnd) scalar[id] = a & b;
+                    if (op == spv::OpUDiv && b) scalar[id] = a / b;
+                    if (op == spv::OpUMod && b) scalar[id] = a % b;
+                }
+            }
+            return {};
+        };
+        visit(visit, entry, 0);
+    }
+    for (const auto& sampler : sampled) require(std::ranges::find(sampler, false) == sampler.end(), "descriptor Phi: missing sampler lane");
+    for (const auto& lane : selected) require(std::ranges::find(lane, false) == lane.end(), "descriptor Phi: missing lane component choice");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -8544,12 +8655,12 @@ void verifyDescriptorPhis() {
     };
     require(holdsImage(first) && holdsImage(second), "descriptor Phi: the snapshot T#s are not the two edges' T#s");
 
-    auto twoLane = makeRequest(samplerCode, 64u);
-    AgcDriver::ShaderMemory twoLaneMemory({});
-    const auto twoLaneCapture = twoLaneMemory.Capture(twoLane);
-    const auto twoLaneRegions = twoLaneMemory.Regions();
-    twoLane.context.memory = twoLaneRegions;
-    require(countOps(Recompile(twoLane, *twoLaneCapture)->spirv, OpImageSampleExplicitLod) == 4u, "descriptor Phi: the specialized two-lane SPIR-V does not sample once per edge and half");
+    auto wave64 = makeRequest(samplerCode, 64u);
+    AgcDriver::ShaderMemory wave64Memory({});
+    const auto wave64Capture = wave64Memory.Capture(wave64);
+    const auto wave64Regions = wave64Memory.Regions();
+    wave64.context.memory = wave64Regions;
+    verifySamplerLaneCoverage(Recompile(wave64, *wave64Capture)->spirv);
 
     auto dynamic = makeRequest(dynamicCode);
     const auto dynamicPlan = GetResourcePlan(dynamic);
