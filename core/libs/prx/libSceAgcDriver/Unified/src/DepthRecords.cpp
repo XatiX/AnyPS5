@@ -108,7 +108,7 @@ struct SpareDepthImages {
     std::atomic<std::uint64_t> reused{0};
 };
 
-constexpr std::size_t SpareDepthLimit = 16;
+constexpr std::size_t SpareDepthLimit = 32;
 constexpr VkDeviceSize DepthPooledLimitBytes = VkDeviceSize{32} << 20u;
 
 SpareDepthImages& spareDepthImages() {

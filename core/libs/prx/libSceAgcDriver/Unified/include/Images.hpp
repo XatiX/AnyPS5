@@ -336,6 +336,7 @@ public:
     void NoteStorageShape(const SurfaceKey& key);
     [[nodiscard]] bool NeedsStorageShape(const SurfaceKey& key) const;
     void ClearStorageShapes();
+    [[nodiscard]] std::shared_ptr<DeviceSurface> TakeParked(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, bool requireStorage) { return takeParked(key, resource, requireStorage); }
     void ReleaseAllStorageSlotOwners();
 
 private:

@@ -557,7 +557,7 @@ namespace {
 std::size_t parkedRecordLimit() {
     static const std::size_t limit = [] {
         const char* text = std::getenv("APS5_RECODE_PARKED_RECORDS");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{512};
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{1024};
     }();
     return limit;
 }
@@ -580,8 +580,8 @@ bool revivesAcrossAddresses() {
 
 std::uint64_t SurfaceTable::parkedByteBudget() const {
     if (const auto overrideLimit = parkedByteLimitOverride(); overrideLimit.has_value()) return *overrideLimit;
-    if (budget == 0u) return std::uint64_t{512} << 20u;
-    return std::clamp<std::uint64_t>(budget / 10u, std::uint64_t{256} << 20u, std::uint64_t{512} << 20u);
+    if (budget == 0u) return std::uint64_t{768} << 20u;
+    return std::clamp<std::uint64_t>(budget / 8u, std::uint64_t{256} << 20u, std::uint64_t{768} << 20u);
 }
 
 SurfaceTable::ParkedList::iterator SurfaceTable::eraseParkedLocked(ParkedList::iterator it) {

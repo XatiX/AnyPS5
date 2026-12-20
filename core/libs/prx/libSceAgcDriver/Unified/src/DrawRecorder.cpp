@@ -15721,8 +15721,18 @@ private:
         if (record == nullptr || record->device == nullptr) return;
         auto* oldVulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (oldVulkan == nullptr || oldVulkan->Samples() > 1u || (oldVulkan->SupportsStorage() && oldVulkan->AllowsAllFormats())) return;
-        if (auto* table = Resolve::Surfaces(); table != nullptr) table->NoteStorageShape(record->key);
-        auto replacement = std::make_shared<Images::VulkanSurface>(oldVulkan->DeviceContext(), oldVulkan->Resource(), oldVulkan->Geometry(), oldVulkan->Format(), true);
+        std::shared_ptr<Images::VulkanSurface> replacement;
+        if (auto* table = Resolve::Surfaces(); table != nullptr) {
+            table->NoteStorageShape(record->key);
+            if (auto revived = table->TakeParked(record->key, oldVulkan->Resource(), true)) {
+                if (auto vulkan = std::dynamic_pointer_cast<Images::VulkanSurface>(revived); vulkan != nullptr && vulkan->SupportsStorage() && vulkan->AllowsAllFormats()) {
+                    replacement = std::move(vulkan);
+                }
+            }
+        }
+        if (replacement == nullptr) {
+            replacement = std::make_shared<Images::VulkanSurface>(oldVulkan->DeviceContext(), oldVulkan->Resource(), oldVulkan->Geometry(), oldVulkan->Format(), true);
+        }
         auto oldSlotOwner = record->RotateSlotOwner();
         auto oldStorageSlotOwner = record->ReleaseStorageSlotOwner();
         if (context.recorder != nullptr) {
