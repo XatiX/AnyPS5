@@ -16656,12 +16656,30 @@ void hostCopyLoop() {
         drainInFlight(false, false);
         for (std::size_t i = 0; i < batch.size();) {
             if (batch[i].writes != nullptr) {
-                if (batch[i].writes->inlineRecorded) {
+                bool isInline = false;
+                {
+                    std::lock_guard heldLock(batch[i].writes->mutex);
+                    isInline = batch[i].writes->inlineRecorded;
+                }
+                if (isInline) {
                     auto held = std::move(batch[i].writes);
-                    try {
-                        applyLandedInline(held->writes, held->inlineAhead, *held->inlineReadBack, held->inlineInvalidated);
-                    } catch (const std::exception& error) {
-                        std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                    std::vector<KnownWrite> writes;
+                    MemoryCore::AheadPages ahead;
+                    std::optional<ResidencyService::InlineReadBack> readBack;
+                    bool invalidated = false;
+                    {
+                        std::lock_guard heldLock(held->mutex);
+                        writes = std::move(held->writes);
+                        ahead = std::move(held->inlineAhead);
+                        readBack = std::move(held->inlineReadBack);
+                        invalidated = held->inlineInvalidated;
+                    }
+                    if (readBack.has_value()) {
+                        try {
+                            applyLandedInline(writes, ahead, *readBack, invalidated);
+                        } catch (const std::exception& error) {
+                            std::fprintf(stderr, "[recode-landings] a landing after its batch failed: %s\n", error.what());
+                        }
                     }
                     retiredNow += 1u;
                     ++i;
@@ -16670,11 +16688,14 @@ void hostCopyLoop() {
                 if (coalesceWrites) {
                     std::size_t j = i;
                     std::vector<KnownWrite> merged;
-                    while (j < batch.size() && batch[j].writes != nullptr && !batch[j].writes->inlineRecorded) {
-                        auto held = std::move(batch[j].writes);
-                        std::lock_guard heldLock(held->mutex);
-                        for (auto& written : held->writes) merged.push_back(std::move(written));
-                        held->writes.clear();
+                    while (j < batch.size() && batch[j].writes != nullptr) {
+                        {
+                            std::lock_guard heldLock(batch[j].writes->mutex);
+                            if (batch[j].writes->inlineRecorded) break;
+                            for (auto& written : batch[j].writes->writes) merged.push_back(std::move(written));
+                            batch[j].writes->writes.clear();
+                        }
+                        batch[j].writes.reset();
                         ++j;
                     }
                     const auto groupCount = j - i;
@@ -16808,24 +16829,47 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
     }
     if (usesHostCopyThread()) {
         recorder.OnComplete([held = std::move(held)]() mutable {
-            if (held->inlineChecked && !held->inlineRecorded && held->writes.empty()) {
+            bool emptySkip = false;
+            bool runAhead = false;
+            bool writesEmpty = false;
+            MemoryCore::AheadPages ahead;
+            std::optional<ResidencyService::InlineReadBack> onlyReadBack;
+            {
+                std::lock_guard heldLock(held->mutex);
+                if (held->inlineChecked && !held->inlineRecorded && held->writes.empty()) {
+                    emptySkip = true;
+                } else if (held->inlineRecorded && !held->inlineAhead.pages.empty() && held->inlineReadBack.has_value()) {
+                    runAhead = true;
+                    ahead = std::move(held->inlineAhead);
+                    held->inlineAhead.pages.clear();
+                    writesEmpty = held->writes.empty();
+                    if (writesEmpty) {
+                        onlyReadBack = std::move(held->inlineReadBack);
+                        held->inlineReadBack.reset();
+                    }
+                }
+            }
+            if (emptySkip) {
                 batchLandings().pending.fetch_sub(1, std::memory_order_acq_rel);
                 return;
             }
-            if (held->inlineRecorded && !held->inlineAhead.pages.empty() && held->inlineReadBack.has_value()) {
+            if (runAhead) {
                 auto& residency = ResidencyService::Get();
-                residency.CompleteInlineReadBack(*held->inlineReadBack);
-                held->inlineInvalidated = true;
-                if (held->inlineReadBack->staging != nullptr) {
-                    const auto bytes = held->inlineReadBack->staging->Bytes();
-                    std::vector<MemoryCore::MirrorPiece> mirrorPieces;
-                    mirrorPieces.reserve(held->inlineReadBack->pieces.size());
-                    for (const auto& piece : held->inlineReadBack->pieces) mirrorPieces.push_back({piece.guest, bytes.subspan(piece.stagingOffset, piece.size)});
-                    if (!mirrorPieces.empty()) MemoryCore::Get().ApplyLandAhead(held->inlineAhead, mirrorPieces);
+                auto& rb = writesEmpty ? *onlyReadBack : *held->inlineReadBack;
+                residency.CompleteInlineReadBack(rb);
+                if (!writesEmpty) {
+                    std::lock_guard heldLock(held->mutex);
+                    held->inlineInvalidated = true;
                 }
-                held->inlineAhead.pages.clear();
-                if (held->writes.empty()) {
-                    residency.ReleaseInlineReadBack(*held->inlineReadBack);
+                if (rb.staging != nullptr) {
+                    const auto bytes = rb.staging->Bytes();
+                    std::vector<MemoryCore::MirrorPiece> mirrorPieces;
+                    mirrorPieces.reserve(rb.pieces.size());
+                    for (const auto& piece : rb.pieces) mirrorPieces.push_back({piece.guest, bytes.subspan(piece.stagingOffset, piece.size)});
+                    if (!mirrorPieces.empty()) MemoryCore::Get().ApplyLandAhead(ahead, mirrorPieces);
+                }
+                if (writesEmpty) {
+                    residency.ReleaseInlineReadBack(rb);
                     batchLandings().ran.fetch_add(1, std::memory_order_relaxed);
                     batchLandings().pending.fetch_sub(1, std::memory_order_acq_rel);
                     return;
@@ -16837,16 +16881,26 @@ void landWritesAfterBatch(Graphics::Recorder& recorder, std::shared_ptr<BatchedW
     }
     recorder.OnComplete([held = std::move(held)] {
         runLanding([held] {
-            if (held->inlineRecorded) {
-                applyLandedInline(held->writes, held->inlineAhead, *held->inlineReadBack);
+            bool inlineRecorded = false;
+            bool inlineChecked = false;
+            std::vector<KnownWrite> writes;
+            MemoryCore::AheadPages ahead;
+            std::optional<ResidencyService::InlineReadBack> readBack;
+            {
+                std::lock_guard heldLock(held->mutex);
+                inlineRecorded = held->inlineRecorded;
+                inlineChecked = held->inlineChecked;
+                writes = std::move(held->writes);
+                if (inlineRecorded) {
+                    ahead = std::move(held->inlineAhead);
+                    readBack = std::move(held->inlineReadBack);
+                }
+            }
+            if (inlineRecorded && readBack.has_value()) {
+                applyLandedInline(writes, ahead, *readBack);
                 return;
             }
-            if (held->inlineChecked && held->writes.empty()) return;
-            std::vector<KnownWrite> writes;
-            {
-                std::lock_guard lock(held->mutex);
-                writes = std::move(held->writes);
-            }
+            if (inlineChecked && writes.empty()) return;
             landInCompletion(writes);
         });
     });
