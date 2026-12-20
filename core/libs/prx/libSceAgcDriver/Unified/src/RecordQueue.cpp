@@ -13,8 +13,8 @@ namespace AgcDriver::Unified::Loop {
 namespace {
 
 struct WakeSignal {
-    std::mutex mutex;
-    std::condition_variable changed;
+    SrwMutex mutex;
+    SrwCondVar changed;
     std::atomic<std::uint64_t> serial{0};
     std::atomic<std::uint32_t> waiters{0};
 };
@@ -187,7 +187,7 @@ QueueCounts RecordQueue::Counts() const {
 }
 
 RecordQueue& QueueFor(std::uint32_t queue) {
-    static std::mutex queuesMutex;
+    static SrwMutex queuesMutex;
     static std::map<std::uint32_t, std::unique_ptr<RecordQueue>> queues;
     std::lock_guard lock(queuesMutex);
     auto& held = queues[queue];

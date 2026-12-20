@@ -77,6 +77,7 @@ private:
     static std::uint32_t regionBloomBit(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 56u); }
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
     void rebuildSpanFilterLocked();
+    void noteSpanErasedLocked();
     void addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end);
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
@@ -152,6 +153,7 @@ private:
     std::atomic<std::uint64_t> pendingGeneration{0};
     std::atomic<std::uint64_t> spanMin{~std::uint64_t{0}};
     std::atomic<std::uint64_t> spanMax{0};
+    std::uint32_t spanFilterStaleCount = 0;
     std::array<std::atomic<std::uint64_t>, 4> spanBloom{};
     std::array<std::atomic<std::uint64_t>, 4> regionBloom{};
 };

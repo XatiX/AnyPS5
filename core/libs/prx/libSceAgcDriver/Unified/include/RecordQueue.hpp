@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RECORDQUEUE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RECORDQUEUE_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Operation.hpp"
 #include "prx/libSceAgcDriver/Unified/include/OperationGuard.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -72,8 +73,8 @@ public:
 private:
     void syncFrontLocked();
 
-    mutable std::mutex mutex;
-    std::condition_variable ready;
+    mutable SrwMutex mutex;
+    SrwCondVar ready;
     std::deque<Item> items;
     QueueCounts counts;
     bool closed = false;

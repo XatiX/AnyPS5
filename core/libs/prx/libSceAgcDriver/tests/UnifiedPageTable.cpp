@@ -725,7 +725,62 @@ void testGpuWrittenGapNotCoalescedAndNeverPromotedBusy() {
     }
 }
 
+void testAlreadyCheckedInAndLoopHooks() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.Register(Base, 2 * PageBytes));
+    static_cast<void>(table.ConsumeDirty(changes));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span0{{{Base, PageBytes}}};
+    Expect(table.AlreadyCheckedIn(span0, 10u), "AlreadyCheckedIn is true on clean pages");
+    for (int frame = 0; frame < 4; ++frame) {
+        table.AdvanceFrame();
+        changes.clear();
+        static_cast<void>(table.HandleWrite(Base, changes));
+        changes.clear();
+        static_cast<void>(table.ConsumeDirty(changes));
+    }
+    Expect(table.HasBusyIn(Base, PageBytes), "AlreadyCheckedIn setup promotes page to busy");
+    Expect(!table.AlreadyCheckedIn(span0, 10u), "AlreadyCheckedIn is false before busy page is checked in epoch");
+    struct HookState {
+        int begins = 0;
+        int ends = 0;
+        bool returnChanged = false;
+    } state{};
+    PageTable::ConsumeCallbacks cb{};
+    cb.context = &state;
+    cb.skipBusyEpoch = 10u;
+    cb.written = [](void* ctx, std::uint64_t, bool, std::size_t) -> bool { return static_cast<HookState*>(ctx)->returnChanged; };
+    cb.onLoopBegin = [](void* ctx) { ++static_cast<HookState*>(ctx)->begins; };
+    cb.onLoopEnd = [](void* ctx) { ++static_cast<HookState*>(ctx)->ends; };
+    changes.clear();
+    const auto r1 = table.ConsumeDirtyIn(span0, changes, cb);
+    Expect(r1.empty() && state.begins == 1 && state.ends == 1, "ConsumeDirtyIn invokes loop hooks once when scanning pages");
+    Expect(table.AlreadyCheckedIn(span0, 10u), "AlreadyCheckedIn is true after unchanged busy check in same epoch");
+    Expect(!table.AlreadyCheckedIn(span0, 11u), "AlreadyCheckedIn is false for newer epoch");
+    changes.clear();
+    const auto r2 = table.ConsumeDirtyIn(span0, changes, cb);
+    Expect(r2.empty() && state.begins == 1 && state.ends == 1, "ConsumeDirtyIn skips loop hooks when all pages are skipped");
+    table.ClearBusyChecked(Base, PageBytes);
+    Expect(!table.AlreadyCheckedIn(span0, 10u), "ClearBusyChecked clears AlreadyCheckedIn for range");
+    cb.skipBusyEpoch = 12u;
+    state.returnChanged = true;
+    changes.clear();
+    const auto r3 = table.ConsumeDirtyIn(span0, changes, cb);
+    Expect(r3.size() == 1u && !table.AlreadyCheckedIn(span0, 12u), "changed busy page stays unchecked in epoch");
+    state.returnChanged = false;
+    changes.clear();
+    static_cast<void>(table.ConsumeDirtyIn(span0, changes, cb));
+    Expect(!table.AlreadyCheckedIn(span0, 12u), "busyChangedInEpoch prevents marking busyChecked in same epoch");
+    cb.skipBusyEpoch = 13u;
+    changes.clear();
+    static_cast<void>(table.ConsumeDirtyIn(span0, changes, cb));
+    Expect(table.AlreadyCheckedIn(span0, 13u), "AlreadyCheckedIn succeeds in next epoch");
+    table.ClearAllBusyChecked();
+    Expect(!table.AlreadyCheckedIn(span0, 13u), "ClearAllBusyChecked invalidates AlreadyCheckedIn");
+}
+
 int main() {
+    testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();
     testWriteWatchTracking();
     testNoFaultsInChecksOnlyTheTargetRange();

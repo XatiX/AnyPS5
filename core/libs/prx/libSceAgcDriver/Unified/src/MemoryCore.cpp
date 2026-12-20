@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -58,7 +59,7 @@ struct DrawTableScope {
 };
 
 static std::uint64_t readCostNow() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    return static_cast<std::uint64_t>(TickClock::now().time_since_epoch().count());
 }
 
 DrawReadScope::DrawReadScope(DrawReadCosts& costs) : previous(nullptr) {
@@ -587,7 +588,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven) {
     return rehash(page, proven, okBegin, okEnd);
 }
 
-bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex, Protector::ProbeWalk* walk, bool* unreadable, bool* skipped, bool guarded) {
+bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint, VertexPageHashes* vertex, Protector::ProbeWalk* walk, bool* unreadable, bool* skipped, bool guarded, std::shared_lock<SrwMutex>* busySharedLock) {
     static_cast<void>(skipped);
     const auto slot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
     const auto address = page * PageBytes;
@@ -595,7 +596,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
     std::uint64_t hash = 0;
 #ifdef __linux__
     if (vertex && vertex->entries && page != 0u) {
-        if (isReadable && readVertexHash(*vertex, page, hash)) return rehashKnown(page, proven, hash);
+        if (isReadable && readVertexHash(*vertex, page, hash)) return rehashKnown(page, proven, hash, busySharedLock);
         vertex->entries[page % VertexPageHashes::Slots].page = 0;
     }
 #endif
@@ -608,7 +609,7 @@ bool MemoryCore::rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin,
         return proven;
     }
     if (vertex) ++vertex->hashed;
-    return rehashKnown(page, proven, hash);
+    return rehashKnown(page, proven, hash, busySharedLock);
 }
 
 void MemoryCore::SetStagedHashes(bool enabled) {
@@ -698,16 +699,33 @@ void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> byt
     }
 }
 
-bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash) {
+bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::shared_lock<SrwMutex>* busySharedLock) {
+    const auto fastSlot = (page * 0x9e3779b97f4a7c15ull) >> FastCacheShift;
+    const bool hadShared = busySharedLock != nullptr && busySharedLock->owns_lock();
     if (!proven && page != 0u) {
-        std::shared_lock lock(busyMutex);
-        const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
-        if (fast.page == page && fast.hash == hash) {
-            return false;
+        if (hadShared) {
+            const auto& fast = busyHashFast[fastSlot];
+            if (fast.page == page && fast.hash == hash) {
+                return false;
+            }
+        } else {
+            std::shared_lock lock(busyMutex);
+            const auto& fast = busyHashFast[fastSlot];
+            if (fast.page == page && fast.hash == hash) {
+                return false;
+            }
         }
     }
+    struct ReacquireShared {
+        std::shared_lock<SrwMutex>* lock;
+        ~ReacquireShared() {
+            if (lock != nullptr) lock->lock();
+        }
+    };
+    if (hadShared) busySharedLock->unlock();
+    const ReacquireShared reacquire{hadShared ? busySharedLock : nullptr};
     std::lock_guard lock(busyMutex);
-    auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+    auto& fast = busyHashFast[fastSlot];
     if (!proven && page != 0u && fast.page == page && fast.hash == hash) {
         return false;
     }
@@ -1014,7 +1032,13 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
 std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, DeferredConsumeWork* deferred) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-    if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
+    if (!alwaysLocked && !rehashEveryDraw) {
+        const auto fastEpoch = consumeEpoch.load(std::memory_order_acquire);
+        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastEpoch, 262144u) && consumeEpoch.load(std::memory_order_acquire) == fastEpoch) {
+            quietConsumes.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
+    } else if (!skipQuietCheck && !alwaysLocked && pages.NoDirtyIn(spans, 512u)) {
         quietConsumes.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
@@ -1036,11 +1060,12 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         std::vector<std::uint64_t>& batchAddrs;
         std::vector<std::size_t>& batchIndices;
         std::vector<std::uint8_t>& batchOut;
+        std::shared_lock<SrwMutex> busySharedLock;
         Protector::ProbeWalk walk{};
         bool lastUnreadable = false;
     };
     consumeBatchReadableScratch.clear();
-    ConsumeInCtx ctx{costs, vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch};
+    ConsumeInCtx ctx{costs, vertex, this, 0u, 0u, consumeBatchReadableScratch, consumeBatchAddrsScratch, consumeBatchIndicesScratch, consumeBatchOutScratch, std::shared_lock<SrwMutex>(busyMutex, std::defer_lock)};
     const auto prepareFn = [](void* context, std::span<const std::uint64_t> dirtyPages, std::span<const std::uint8_t> checkMask) {
         auto* c = static_cast<ConsumeInCtx*>(context);
         auto* self = c->self;
@@ -1093,7 +1118,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         const auto start = stats ? readCostNow() : 0;
         bool unreadable = false;
         bool skipped = false;
-        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex, &c->walk, &unreadable, &skipped, true);
+        const bool changed = self->rehash(page, proven, c->okBegin, c->okEnd, hint, proven ? nullptr : c->vertex, &c->walk, &unreadable, &skipped, true, &c->busySharedLock);
         c->lastUnreadable = unreadable;
         if (stats) {
             stats->hashNs += readCostNow() - start;
@@ -1106,6 +1131,14 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
         }
         return changed;
     };
+    const auto loopBeginFn = [](void* context) {
+        auto* c = static_cast<ConsumeInCtx*>(context);
+        if (!c->busySharedLock.owns_lock()) c->busySharedLock.lock();
+    };
+    const auto loopEndFn = [](void* context) {
+        auto* c = static_cast<ConsumeInCtx*>(context);
+        if (c->busySharedLock.owns_lock()) c->busySharedLock.unlock();
+    };
     auto& watchedRanges = consumeWatchedScratch;
     auto& fallbackRearm = consumeFallbackScratch;
     watchedRanges.clear();
@@ -1113,7 +1146,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
     const auto skipBusyEpoch = rehashEveryDraw ? 0u : consumeEpoch.load(std::memory_order_acquire);
     std::vector<std::uint64_t> unchanged;
-    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn, skipBusyEpoch, &ctx.lastUnreadable, &unchanged};
+    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn, skipBusyEpoch, &ctx.lastUnreadable, &unchanged, loopBeginFn, loopEndFn};
     const auto tableStart = costs ? readCostNow() : 0;
     auto ranges = [&] {
         const ProbeReadGuard probeGuard;

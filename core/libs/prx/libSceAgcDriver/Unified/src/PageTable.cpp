@@ -412,11 +412,11 @@ void PageTable::ClearBusyChecked(std::uint64_t address, std::uint64_t size) {
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
         page += stop - slot;
-        if (region == nullptr || region->busyCheckedEpoch == 0u) continue;
+        if (region == nullptr || region->busyCheckedEpoch.load(std::memory_order_relaxed) == 0u) continue;
         for (auto at = slot; at < stop;) {
             const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
             const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-            region->busyChecked[at / 64u] &= ~mask;
+            region->busyChecked[at / 64u].fetch_and(~mask, std::memory_order_acq_rel);
             region->busyChangedInEpoch[at / 64u] &= ~mask;
             at += span;
         }
@@ -426,7 +426,7 @@ void PageTable::ClearBusyChecked(std::uint64_t address, std::uint64_t size) {
 void PageTable::ClearAllBusyChecked() {
     std::lock_guard lock(mutex);
     for (auto& entry : regions) {
-        if (entry.second != nullptr) entry.second->busyCheckedEpoch = 0u;
+        if (entry.second != nullptr) entry.second->busyCheckedEpoch.store(0u, std::memory_order_release);
     }
 }
 
@@ -744,7 +744,8 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
 
 std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const ConsumeCallbacks& callbacks) {
     if (spans.empty()) return {};
-    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> mergedSpans;
+    std::lock_guard lock(mutex);
+    auto& mergedSpans = consumeSpansScratch;
     mergedSpans.clear();
     for (const auto& [address, size] : spans) {
         if (size == 0u) continue;
@@ -763,7 +764,6 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
         }
         mergedSpans.resize(out);
     }
-    std::lock_guard lock(mutex);
     auto& pages = consumePagesScratch;
     auto& regionsScratch = consumeRegionsScratch;
     auto& slotsScratch = consumeSlotsScratch;
@@ -789,13 +789,13 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
             }
             if (region != nullptr && region->dirtyPages.load(std::memory_order_relaxed) != 0) {
                 const auto regionBase = (page / RegionPages) * RegionPages;
-                const bool hasSkip = skipEpoch != 0u && region->busyCheckedEpoch == skipEpoch;
+                const bool hasSkip = skipEpoch != 0u && region->busyCheckedEpoch.load(std::memory_order_relaxed) == skipEpoch;
                 for (auto at = slot; at < stop;) {
                     const auto word = at / 64u;
                     const auto bitOffset = at % 64u;
                     const auto span = std::min<std::size_t>(stop - at, 64u - bitOffset);
                     const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << bitOffset;
-                    const auto skipMask = hasSkip ? region->busyChecked[word] : 0u;
+                    const auto skipMask = hasSkip ? region->busyChecked[word].load(std::memory_order_relaxed) : 0u;
                     auto bits = region->listed[word].load(std::memory_order_relaxed) & mask & ~skipMask;
                     while (bits != 0u) {
                         const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
@@ -829,6 +829,16 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
         }
         if (checkCount > 1u) callbacks.prepare(callbacks.context, pages, checkMask);
     }
+    struct LoopScope {
+        const ConsumeCallbacks& cb;
+        bool active = false;
+        LoopScope(const ConsumeCallbacks& callbacksRef, bool run) : cb(callbacksRef), active(run) {
+            if (active && cb.onLoopBegin != nullptr) cb.onLoopBegin(cb.context);
+        }
+        ~LoopScope() {
+            if (active && cb.onLoopEnd != nullptr) cb.onLoopEnd(cb.context);
+        }
+    } loopScope(callbacks, !pages.empty());
     for (std::size_t idx = 0; idx < pages.size(); ++idx) {
         const auto page = pages[idx];
         auto* region = regionsScratch[idx];
@@ -1602,6 +1612,55 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
                 const auto page = std::max(first, regionStart);
                 const auto pageEnd = std::min(end, regionStart + RegionPages);
                 return DirtyScan(region, DirtyScan::Mode::All).any(static_cast<std::size_t>(page - regionStart), static_cast<std::size_t>(pageEnd - regionStart));
+            })) return false;
+    }
+    return true;
+}
+
+bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t skipBusyEpoch, std::uint64_t pageLimit) const {
+    std::uint64_t total = 0;
+    for (const auto& [address, size] : spans) {
+        if (size == 0u) continue;
+        total += endPage(address, size) - firstPage(address);
+        if (total > pageLimit) return false;
+    }
+    for (const auto& [address, size] : spans) {
+        if (size == 0u) continue;
+        const auto first = firstPage(address);
+        const auto end = endPage(address, size);
+        if ((end - 1u) / RegionPages >= LeafCount * LeafRegions) return false;
+        if (forEachDirtyRegion(first / RegionPages, (end - 1u) / RegionPages + 1u, [&](std::uint64_t regionIndex, const Region& region) {
+                const auto regionStart = regionIndex * RegionPages;
+                const auto slot = static_cast<std::size_t>(std::max(first, regionStart) - regionStart);
+                const auto stop = static_cast<std::size_t>(std::min(end, regionStart + RegionPages) - regionStart);
+                if (slot >= stop) return false;
+                const bool opening = region.openingPages.load(std::memory_order_acquire) != 0u;
+                const bool faulted = opening || region.faultedPages.load(std::memory_order_acquire) != 0u;
+                const bool listed = faulted || region.dirtyPages.load(std::memory_order_acquire) != 0u;
+                const bool watched = faulted || listed || region.watchedPages.load(std::memory_order_acquire) != 0u;
+                if (!faulted && !listed && !watched) return false;
+                const bool hasSkip = skipBusyEpoch != 0u && listed && region.busyCheckedEpoch.load(std::memory_order_acquire) == skipBusyEpoch;
+                const auto firstWord = slot / 64u;
+                const auto lastWord = (stop - 1u) / 64u;
+                for (auto word = firstWord; word <= lastWord; ++word) {
+                    std::uint64_t bits = 0u;
+                    if (opening) bits |= region.opening[word].load(std::memory_order_acquire);
+                    if (faulted) bits |= region.faulted[word].load(std::memory_order_acquire);
+                    if (listed) {
+                        auto dirty = region.listed[word].load(std::memory_order_acquire);
+                        if (hasSkip) dirty &= ~region.busyChecked[word].load(std::memory_order_acquire);
+                        bits |= dirty;
+                    }
+                    if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
+                    if (word == firstWord) bits &= ~std::uint64_t{0} << (slot % 64u);
+                    if (word == lastWord) bits &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                    if (bits != 0u) return true;
+                }
+                if (hasSkip) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != skipBusyEpoch) return true;
+                }
+                return false;
             })) return false;
     }
     return true;

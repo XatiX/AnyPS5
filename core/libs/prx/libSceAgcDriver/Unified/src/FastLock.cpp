@@ -16,6 +16,8 @@ namespace AgcDriver::Unified {
 #ifdef _WIN32
 static_assert(sizeof(SRWLOCK) == sizeof(void*));
 static_assert(alignof(SRWLOCK) == alignof(void*));
+static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*));
+static_assert(alignof(CONDITION_VARIABLE) == alignof(void*));
 
 void SrwMutex::lock() noexcept {
     AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
@@ -39,6 +41,22 @@ bool SrwMutex::try_lock_shared() noexcept {
 
 void SrwMutex::unlock_shared() noexcept {
     ReleaseSRWLockShared(reinterpret_cast<PSRWLOCK>(&state));
+}
+
+void SrwCondVar::notify_one() noexcept {
+    WakeConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&state));
+}
+
+void SrwCondVar::notify_all() noexcept {
+    WakeAllConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&state));
+}
+
+void SrwCondVar::waitInfinite(SrwMutex& mutex) noexcept {
+    SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(&state), reinterpret_cast<PSRWLOCK>(&mutex.state), INFINITE, 0);
+}
+
+void SrwCondVar::waitMs(SrwMutex& mutex, std::uint32_t milliseconds) noexcept {
+    SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(&state), reinterpret_cast<PSRWLOCK>(&mutex.state), milliseconds, 0);
 }
 
 std::uint32_t CurrentThreadIdFast() noexcept {

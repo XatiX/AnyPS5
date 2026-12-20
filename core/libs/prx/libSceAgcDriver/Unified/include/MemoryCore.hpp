@@ -18,6 +18,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <shared_mutex>
 #include <source_location>
 #include <span>
 #include <string>
@@ -372,8 +373,8 @@ private:
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
-    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr, Protector::ProbeWalk* walk = nullptr, bool* unreadable = nullptr, bool* skipped = nullptr, bool guarded = false);
-    bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash);
+    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr, Protector::ProbeWalk* walk = nullptr, bool* unreadable = nullptr, bool* skipped = nullptr, bool guarded = false, std::shared_lock<SrwMutex>* busySharedLock = nullptr);
+    bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::shared_lock<SrwMutex>* busySharedLock = nullptr);
     bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd, bool guarded = false);
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges, bool useView = false);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);

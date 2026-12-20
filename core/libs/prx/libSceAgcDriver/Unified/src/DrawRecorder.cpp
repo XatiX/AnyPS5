@@ -580,7 +580,7 @@ struct LineageMap {
 };
 
 struct TableImages {
-    static constexpr std::size_t OwnerBlockSize = 32u;
+    static constexpr std::size_t OwnerBlockSize = 64u;
     std::uint64_t lineage = 0;
     std::weak_ptr<const Tables::Mirror> base;
     const Tables::Mirror* basePtr = nullptr;
@@ -3226,7 +3226,7 @@ public:
         bool anyPatched = false;
         using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         const bool drawsAnyCount = !indirectCountGuardEnabled();
-        thread_local std::vector<Graphics::Recorder::DrawArgumentBatchItem> gpuBatch;
+        auto& gpuBatch = gpuBatchScratch;
         gpuBatch.clear();
         auto* surfaceTable = Resolve::Surfaces();
         for (const auto& item : items) {
@@ -4390,7 +4390,6 @@ public:
         mirrorSpanCache.fill({});
         storesThroughAddrCache.fill({});
         unattributedBdaCache.fill({});
-        consumedBusyCache.fill({});
         staticSetCache.clear();
         staticSetVictim.clear();
         tableImages.clear();
@@ -5055,7 +5054,7 @@ private:
                     }
                 };
                 if (sourceId != 0u && lin.buffer != nullptr && lin.lastSourceId == sourceId && lin.buffer->Bytes().size() >= bytes && lin.shadow.size() == words.size() && (mirror.overrides.size() + lin.lastOverridePositions.size()) <= words.size() / 4u) {
-                    thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> candidateUpdates;
+                    auto& candidateUpdates = candidateUpdatesScratch;
                     candidateUpdates.clear();
                     candidateUpdates.reserve(lin.lastOverridePositions.size() + mirror.overrides.size());
                     for (const auto pos : lin.lastOverridePositions) {
@@ -8643,7 +8642,6 @@ private:
                 }
             }
             held.retirements = retirements;
-            static thread_local std::vector<std::uint32_t> retirePosScratch;
             bool released = false;
             for (const auto* target : targets) {
                 retirePosScratch.clear();
@@ -8676,7 +8674,6 @@ private:
                     for (auto& [lineage, held] : tableImages) releaseRetired(held);
                     totals.tableRetirementFullSweeps++;
                 } else {
-                    static thread_local std::vector<std::uint64_t> dirtyGroupsScratch;
                     dirtyGroupsScratch.clear();
                     for (const auto* surface : retiredScratch) {
                         const auto found = recordTables.find(surface);
@@ -9023,8 +9020,6 @@ private:
         } else if (fresh || rebased) {
             needsIndexBuild = true;
             if (rebased) totals.tableImageRebased++;
-            static thread_local std::vector<std::uint32_t> rebaseReqScratch;
-            static thread_local std::vector<std::uint8_t> blockDirtyScratch;
             std::size_t rebaseMask = 0u;
             std::size_t reqMask = 0u;
             bool indexMapBuilt = false;
@@ -11521,7 +11516,7 @@ private:
         guardStream(draw, false);
         consumeForUses(draw);
         if (!pendingGhosts.empty() && context.recorder != nullptr) {
-            thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> drawReadRanges;
+            auto& drawReadRanges = drawReadRangesScratch;
             drawReadRanges.clear();
             if (!draw.stages.empty()) {
                 for (const auto& attribute : draw.stages.front().program.vertexAttributes) {
@@ -13836,7 +13831,7 @@ private:
 
     std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::string& why, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr) {
         auto ownedMark = TickClock::now();
-        thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
+        auto& overlapping = ownedOverlapScratch;
         struct OverlapGuard {
             std::vector<std::shared_ptr<Images::Surface>>& v;
             ~OverlapGuard() { v.clear(); }
@@ -14680,7 +14675,7 @@ private:
     }
 
     std::shared_ptr<Images::Surface> heldRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t& layer) {
-        thread_local std::vector<std::shared_ptr<Images::Surface>> overlapping;
+        auto& overlapping = heldOverlapScratch;
         struct OverlapGuard {
             std::vector<std::shared_ptr<Images::Surface>>& v;
             ~OverlapGuard() { v.clear(); }
@@ -15320,22 +15315,16 @@ private:
     static constexpr std::uint64_t CleanConsumePageLimit = 262144u;
     std::size_t consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u, bool alreadyFiltered = false) {
         static_cast<void>(submission);
+        static_cast<void>(alreadyFiltered);
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
-        const auto cacheSlot = [](std::uint64_t address, std::uint64_t bytes) -> std::size_t {
-            return static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 53u) & std::size_t{2047};
-        };
         const auto epoch = !rehashEveryDraw ? core.ConsumeEpoch() : std::uint64_t{0};
-        if (!rehashEveryDraw) {
+        if (!rehashEveryDraw && epoch != 0u) {
             std::size_t kept = 0;
             for (const auto& range : ranges) {
                 if (range.second == 0u) continue;
-                if (!alreadyFiltered && pages.NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), CleanConsumePageLimit)) {
-                    continue;
-                }
-                const auto& entry = consumedBusyCache[cacheSlot(range.first, range.second)];
-                if (entry.address == range.first && entry.bytes == range.second && entry.epoch == epoch && pages.NoFreshDirtyIn(range.first, range.second, CleanConsumePageLimit, true)) {
+                if (pages.AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), epoch, CleanConsumePageLimit) && core.ConsumeEpoch() == epoch) {
                     continue;
                 }
                 ranges[kept++] = range;
@@ -15343,15 +15332,7 @@ private:
             ranges.resize(kept);
             if (ranges.empty()) return 0;
         }
-        const auto consumed = RouteMemory::ConsumeIn(ranges, true);
-        if (!rehashEveryDraw && consumed == 0u && core.ConsumeEpoch() == epoch) {
-            for (const auto& range : ranges) {
-                if (range.second != 0u && pages.NoFreshDirtyIn(range.first, range.second, CleanConsumePageLimit, true)) {
-                    consumedBusyCache[cacheSlot(range.first, range.second)] = {range.first, range.second, epoch};
-                }
-            }
-        }
-        return consumed;
+        return RouteMemory::ConsumeIn(ranges, true);
     }
 
     struct StoresThroughAddrEntry {
@@ -16627,12 +16608,15 @@ private:
     std::uint64_t colorPromoteMetaGen = ~std::uint64_t{0};
     std::uint8_t colorPromoteCount = 0;
     std::array<ColorPromoteKey, 8> colorPromoteKeys{};
-    struct ConsumedBusyEntry {
-        std::uint64_t address = 0;
-        std::uint64_t bytes = 0;
-        std::uint64_t epoch = 0;
-    };
-    std::array<ConsumedBusyEntry, 2048> consumedBusyCache{};
+    std::vector<Graphics::Recorder::DrawArgumentBatchItem> gpuBatchScratch;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> candidateUpdatesScratch;
+    std::vector<std::uint32_t> retirePosScratch;
+    std::vector<std::uint64_t> dirtyGroupsScratch;
+    std::vector<std::uint32_t> rebaseReqScratch;
+    std::vector<std::uint8_t> blockDirtyScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> drawReadRangesScratch;
+    std::vector<std::shared_ptr<Images::Surface>> ownedOverlapScratch;
+    std::vector<std::shared_ptr<Images::Surface>> heldOverlapScratch;
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
