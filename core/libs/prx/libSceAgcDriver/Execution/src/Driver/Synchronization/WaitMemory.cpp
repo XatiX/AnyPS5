@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -582,6 +583,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     StallWatch stall(queue);
     std::uint64_t producerToken = 0;
     auto lastProducerScan = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+    std::optional<HostStall::Scope> waitStall;
     while (!memorySatisfied()) {
         if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
             attribution.Exit(StoreWaitExit(writer));
@@ -707,6 +709,9 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 if (waiting == 0) std::fprintf(stderr, "[gpu]   %s\n", NoUnacceptedSubmitText);
                 context.Print(stderr, "[gpu]   preceding packet %s\n");
             }
+        }
+        if (!waitStall.has_value() && std::chrono::steady_clock::now() - entered > std::chrono::milliseconds(500)) {
+            waitStall.emplace();
         }
         if (!stuckReported && std::chrono::steady_clock::now() - entered > std::chrono::milliseconds(10 * waitTimeoutMs())) {
             stuckReported = true;
