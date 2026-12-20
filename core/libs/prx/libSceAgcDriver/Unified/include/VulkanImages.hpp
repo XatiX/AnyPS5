@@ -33,6 +33,12 @@ public:
     [[nodiscard]] std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string& reason) override;
     [[nodiscard]] std::uint32_t Layout() const override { return OptimalLayout() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL; }
     [[nodiscard]] bool SupportsStorage() const noexcept override { return storageUsage; }
+    [[nodiscard]] bool MatchesUsage(bool requireStorage) const noexcept override {
+        if (Samples() > 1u) return !requireStorage;
+        if (compressed) return !requireStorage || storageUsage;
+        const bool wantStorage = requireStorage || !ColorOptimalLayoutEnabled();
+        return storageUsage == wantStorage;
+    }
     [[nodiscard]] bool OptimalLayout() const noexcept { return !storageUsage && ColorOptimalLayoutEnabled(); }
     [[nodiscard]] bool AllowsFormat(VkFormat viewFormat) const noexcept {
         if (allowedFormatCount == 0u) return true;

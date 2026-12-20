@@ -566,6 +566,123 @@ void testDedicatedSpareReuseAndRelease() {
     pool.Free(oomRetry);
 }
 
+class ParkableSurface final : public DeviceSurface {
+public:
+    ParkableSurface(AgcDriver::Graphics::GuestTextureResource resource, bool storage, bool flexibleUsage) : resource(resource), storage(storage), flexibleUsage(flexibleUsage) {}
+
+    std::uint64_t View(const ViewKey& view, std::uint32_t kind, std::string&) override { return 0x200u + view.baseLevel + kind; }
+    std::uint32_t Layout() const override { return 1u; }
+    bool SupportsStorage() const noexcept override { return storage; }
+    bool MatchesUsage(bool requireStorage) const noexcept override { return flexibleUsage ? (!requireStorage || storage) : (requireStorage ? storage : !storage); }
+    bool Matches(const AgcDriver::Graphics::GuestTextureResource& other) const override {
+        return resource.baseAddress == other.baseAddress && resource.width == other.width && resource.height == other.height && resource.format == other.format && resource.dstSelX == other.dstSelX;
+    }
+    bool MatchesShape(const AgcDriver::Graphics::GuestTextureResource& other) const override {
+        return resource.width == other.width && resource.height == other.height && resource.format == other.format;
+    }
+    void Rebase(const AgcDriver::Graphics::GuestTextureResource& other) override {
+        resource = other;
+        ++rebased;
+    }
+    void Recycle() override { ++recycled; }
+
+    AgcDriver::Graphics::GuestTextureResource resource;
+    bool storage = true;
+    bool flexibleUsage = false;
+    std::uint32_t rebased = 0;
+    std::uint32_t recycled = 0;
+};
+
+class ParkableDevice final : public SurfaceDevice {
+public:
+    std::uint32_t created = 0;
+    bool flexibleUsage = false;
+
+    std::shared_ptr<DeviceSurface> Create(const SurfaceKey&, std::span<const std::uint32_t, 8>, std::string&) override {
+        ++created;
+        return std::make_shared<ParkableSurface>(AgcDriver::Graphics::GuestTextureResource{}, false, flexibleUsage);
+    }
+
+    std::shared_ptr<DeviceSurface> CreateFromResource(const SurfaceKey&, const AgcDriver::Graphics::GuestTextureResource& resource, std::string&) override {
+        ++created;
+        return std::make_shared<ParkableSurface>(resource, true, flexibleUsage);
+    }
+
+    std::shared_ptr<DeviceSurface> CreateFromResourceWithUsage(const SurfaceKey&, const AgcDriver::Graphics::GuestTextureResource& resource, bool requireStorage, std::string&) override {
+        ++created;
+        return std::make_shared<ParkableSurface>(resource, requireStorage || flexibleUsage, flexibleUsage);
+    }
+};
+
+void testParkedShapeIndexUsageAndFindRevival() {
+    namespace G = AgcDriver::Graphics;
+    ParkableDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites, std::uint64_t{4096} << 20u);
+    std::string reason;
+
+    G::GuestTextureResource resA{};
+    resA.baseAddress = 0x300000000ull;
+    resA.width = 128;
+    resA.height = 128;
+    resA.format = 10;
+    resA.mipCount = resA.allocatedMipCount = 1;
+    resA.dstSelX = 4;
+
+    auto keyA = Key(resA.baseAddress);
+    keyA.width = 128;
+    keyA.height = 128;
+
+    auto first = table.CreateResource(keyA, resA, reason, true);
+    Expect(first != nullptr && device.created == 1u, "first resource created");
+    auto* firstDev = static_cast<ParkableSurface*>(first->device.get());
+    table.Retire(first, "test retire");
+    first.reset();
+    Expect(table.ParkedMemory() == keyA.bytes, "retired surface is parked");
+
+    auto resAViewDiff = resA;
+    resAViewDiff.dstSelX = 5;
+    auto sameKeyRevived = table.CreateResource(keyA, resAViewDiff, reason, true);
+    Expect(sameKeyRevived != nullptr && sameKeyRevived->device.get() == firstDev && device.created == 1u, "same-address view-only change revives parked device");
+    Expect(firstDev->rebased == 1u && firstDev->recycled == 1u, "view-only revival rebases and recycles parked device");
+
+    table.Retire(sameKeyRevived, "test retire 2");
+    sameKeyRevived.reset();
+
+    auto resB = resA;
+    resB.baseAddress = 0x310000000ull;
+    auto keyB = keyA;
+    keyB.address = resB.baseAddress;
+    auto foundRevived = table.FindFromResource(keyB, resB, reason);
+    Expect(foundRevived.has_value() && foundRevived->surface != nullptr && foundRevived->surface->device.get() == firstDev && device.created == 1u, "FindFromResource revives parked surface across addresses");
+    Expect(firstDev->rebased == 2u && firstDev->recycled == 2u, "FindFromResource cross-address revival rebases and recycles");
+
+    table.Retire(foundRevived->surface, "test retire 3");
+    foundRevived.reset();
+    static_cast<void>(table.TakeWork());
+    Expect(table.Reclaim(keyB.bytes) == keyB.bytes && table.ParkedMemory() == 0u, "Reclaim purges parked entry from list and shape index");
+
+    auto afterReclaim = table.CreateResource(keyB, resB, reason, true);
+    Expect(afterReclaim != nullptr && device.created == 2u, "after Reclaim, CreateResource allocates fresh device");
+
+    device.flexibleUsage = true;
+    auto resC = resA;
+    resC.baseAddress = 0x320000000ull;
+    auto keyC = keyA;
+    keyC.address = resC.baseAddress;
+    keyC.format = 36;
+    resC.format = 36;
+    auto blockSurf = table.CreateResource(keyC, resC, reason, false);
+    Expect(blockSurf != nullptr && blockSurf->device->SupportsStorage() && device.created == 3u, "flexible-usage surface created with storage flag");
+    auto* blockDev = blockSurf->device.get();
+    table.Retire(blockSurf, "test retire block");
+    blockSurf.reset();
+
+    auto blockRevived = table.CreateResource(keyC, resC, reason, false);
+    Expect(blockRevived != nullptr && blockRevived->device.get() == blockDev && device.created == 3u, "MatchesUsage revives block-storage surface for requireStorage=false");
+}
+
 int main() {
     testMultisampleKeys();
     testBudgetDropsLeastRecentlyUsed();
@@ -586,6 +703,7 @@ int main() {
     testRecordsHoldTheirRangesAndRefusalsAreCounted();
     testBucketOverlapBoundariesAndLargeQueries();
     testDedicatedSpareReuseAndRelease();
+    testParkedShapeIndexUsageAndFindRevival();
     if (failures != 0) return 1;
     std::printf("unified images tests passed\n");
     return 0;

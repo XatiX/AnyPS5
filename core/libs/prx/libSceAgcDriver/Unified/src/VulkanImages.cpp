@@ -428,11 +428,8 @@ bool VulkanSurface::Matches(const Graphics::GuestTextureResource& other) const {
 }
 
 bool VulkanSurface::MatchesShape(const Graphics::GuestTextureResource& other) const {
-    auto moved = other;
-    moved.baseAddress = resource.baseAddress;
-    moved.dccAddress = (other.dccAddress == 0u) == (resource.dccAddress == 0u) ? resource.dccAddress : other.dccAddress;
-    moved.fmaskCmaskAddress = (other.fmaskCmaskAddress == 0u) == (resource.fmaskCmaskAddress == 0u) ? resource.fmaskCmaskAddress : other.fmaskCmaskAddress;
-    return Matches(moved);
+    const auto& own = resource;
+    return own.width == other.width && own.height == other.height && own.depthOrLastArray == other.depthOrLastArray && own.mipCount == other.mipCount && own.allocatedMipCount == other.allocatedMipCount && own.tileMode == other.tileMode && own.dimension == other.dimension && own.format == other.format && own.samples == other.samples && own.gcnPitch == other.gcnPitch && own.gcnPow2Pad == other.gcnPow2Pad && own.gcnLinearGeneral == other.gcnLinearGeneral && own.linearPitch == other.linearPitch && (own.dccAddress == 0u) == (other.dccAddress == 0u) && (own.fmaskCmaskAddress == 0u) == (other.fmaskCmaskAddress == 0u);
 }
 
 void VulkanSurface::EnsureLayout(VkCommandBuffer commands, VkImageLayout target) {

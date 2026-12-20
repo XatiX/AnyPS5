@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -74,6 +75,7 @@ public:
     [[nodiscard]] virtual std::uint32_t Layout() const = 0;
     [[nodiscard]] virtual std::uintptr_t NativeImageHandle() const noexcept { return 0; }
     [[nodiscard]] virtual bool SupportsStorage() const noexcept { return true; }
+    [[nodiscard]] virtual bool MatchesUsage(bool requireStorage) const noexcept { return requireStorage ? SupportsStorage() : !SupportsStorage(); }
     [[nodiscard]] virtual bool HasPendingClear() const noexcept { return false; }
     [[nodiscard]] virtual bool Matches(const Graphics::GuestTextureResource&) const { return false; }
     [[nodiscard]] virtual bool MatchesShape(const Graphics::GuestTextureResource&) const { return false; }
@@ -257,6 +259,35 @@ private:
         std::size_t operator()(const SurfaceKey& key) const;
     };
 
+    struct ShapeKey {
+        std::uint64_t bytes = 0;
+        std::uint32_t format = 0;
+        std::uint32_t tileMode = 0;
+        std::uint32_t dimension = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t depth = 0;
+        std::uint32_t mips = 0;
+        std::uint32_t pitch = 0;
+        std::uint32_t samples = 1;
+        bool operator==(const ShapeKey&) const = default;
+    };
+
+    struct ShapeKeyHash {
+        std::size_t operator()(const ShapeKey& key) const;
+    };
+
+    struct ParkedEntry {
+        SurfaceKey key;
+        std::shared_ptr<DeviceSurface> device;
+    };
+
+    using ParkedList = std::list<ParkedEntry>;
+
+    static ShapeKey shapeOf(const SurfaceKey& key) noexcept;
+    [[nodiscard]] std::uint64_t parkedByteBudget() const;
+    ParkedList::iterator eraseParkedLocked(ParkedList::iterator it);
+    void parkLocked(const SurfaceKey& key, std::shared_ptr<DeviceSurface> device);
     void evict();
     void evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface);
     std::uint64_t reclaimLocked(std::uint64_t bytes);
@@ -294,8 +325,10 @@ private:
     std::atomic<bool> hasEvicted{false};
     std::vector<std::shared_ptr<Surface>> newer;
     mutable std::vector<std::weak_ptr<Surface>> retiredSurfaces;
-    std::deque<std::pair<SurfaceKey, std::shared_ptr<DeviceSurface>>> parked;
+    ParkedList parked;
+    std::unordered_map<ShapeKey, std::vector<ParkedList::iterator>, ShapeKeyHash> parkedByShape;
     std::uint64_t parkedBytes = 0;
+    std::uint32_t parkedRetiresSinceTrim = 0;
     std::atomic<std::uint64_t> retirements{0};
     std::deque<std::pair<std::uint64_t, const Surface*>> retiredLog;
     std::atomic<std::uint64_t> creations{0};
