@@ -110,6 +110,7 @@ struct MemoryCoreCounts {
     std::uint64_t unchangedFaults = 0;
     std::uint64_t unchangedOpenPromotions = 0;
     std::uint64_t unchangedOpenRevocations = 0;
+    std::uint64_t unwrittenOwnedReads = 0;
 };
 
 struct GpuWriteMark {
@@ -272,6 +273,7 @@ public:
     // Before a host read that keeps its bytes: lands what can land, lets the fault path open or wait out
     // the rest, and is false while a page of the range stays GPU-owned (a failed mirror read).
     bool PrepareHostRead(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool TryReadUnwrittenOwned(std::uint64_t address, void* destination, std::size_t size) const;
     enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
@@ -572,6 +574,9 @@ private:
     std::atomic<std::uint64_t> unchangedFaults{0};
     std::atomic<std::uint64_t> unchangedOpenPromotions{0};
     std::atomic<std::uint64_t> unchangedOpenRevocations{0};
+    mutable std::atomic<std::uint64_t> unwrittenOwnedReads{0};
+    std::atomic<std::uint64_t> viewWriteSeq{0};
+    std::atomic<std::uint32_t> viewWriteActive{0};
     std::atomic<std::uint64_t> watchFrame{1};
 };
 

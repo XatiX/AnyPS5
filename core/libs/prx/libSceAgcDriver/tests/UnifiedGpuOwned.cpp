@@ -1161,6 +1161,49 @@ void testPipelinedLandDiffPreservesCpuWriteAndUploads() {
            "non-pipelined diff still lands a genuine GPU revert to a previously landed byte");
 }
 
+void testUnwrittenOwnedReadAndSubpageOffset() {
+    {
+        FaultFixture f;
+        f.host.shadow[0x200] = std::byte{0x5a};
+        f.host.shadow[0x201] = std::byte{0xa5};
+        f.host.shadow[0x202] = std::byte{0x3c};
+        f.host.shadow[0x203] = std::byte{0xc3};
+        f.core->Register(f.host.base, PageBytes);
+        static_cast<void>(f.core->ConsumeDirty());
+        static_cast<void>(f.core->NoteGpuWrite(f.host.base, PageBytes, 40));
+        f.core->NoteLandedGpuWrite(f.host.base + 0x200, 4, 40);
+        Expect(f.core->Pages().StateOf(f.host.base) == PageState::GpuOwned, "page stays GPU-owned");
+        Expect(!f.core->Written().Any(f.host.base + 0x200, 4), "sub-range [0x200..0x204) is unwritten");
+        Expect(f.core->Written().Any(f.host.base, 4), "sub-range [0..4) is still GPU-written");
+
+        std::uint32_t out = 0;
+        const auto readsBefore = f.host.reads.load();
+        const auto waitsBefore = f.host.waits.load();
+        const auto okUnwritten = f.core->TryReadUnwrittenOwned(f.host.base + 0x200, &out, sizeof(out));
+        Expect(okUnwritten && out == 0xc33ca55au, "TryReadUnwrittenOwned reads exact bytes from unwritten sub-range");
+        Expect(f.host.reads.load() == readsBefore && f.host.waits.load() == waitsBefore, "TryReadUnwrittenOwned performs zero GPU waits or mirror reads");
+        Expect(f.core->Pages().StateOf(f.host.base) == PageState::GpuOwned, "TryReadUnwrittenOwned leaves page GPU-owned");
+
+        std::uint32_t writtenOut = 0xdeadbeefu;
+        Expect(!f.core->TryReadUnwrittenOwned(f.host.base, &writtenOut, sizeof(writtenOut)), "TryReadUnwrittenOwned declines a GPU-written sub-range");
+    }
+    {
+        FaultFixture f;
+        f.host.shadow.assign(f.host.shadow.size(), std::byte{0x11});
+        f.host.mirror.assign(f.host.mirror.size(), std::byte{0x11});
+        const auto beforePromos = f.core->Counts().unchangedOpenPromotions;
+        for (std::uint64_t serial = 50; serial <= 51; ++serial) {
+            f.note(serial, 0x11);
+            f.host.mirror[0] = static_cast<std::byte>(0x70 + serial);
+            f.host.mirror[0x200] = std::byte{0x11};
+            f.host.completed.store(serial - 1u);
+            Expect(f.core->PrepareHostRead(f.host.base + 0x200, 4), "PrepareHostRead resolves non-zero sub-page offset");
+        }
+        Expect(f.core->Counts().unchangedOpenPromotions == beforePromos + 1u,
+               "PrepareHostRead promotes subpageUnchangedOpen using actual sub-page offset rather than offset 0");
+    }
+}
+
 void testConsumeDirtyDefersPostWork() {
     FaultFixture fixture;
     const auto base = fixture.host.base;
@@ -1196,6 +1239,7 @@ int main() {
     testOutOfOrderLandGpuWriteDoesNotClobberNewerBatch();
     testPipelinedLandDiffPreservesCpuWriteAndUploads();
     testConsumeDirtyDefersPostWork();
+    testUnwrittenOwnedReadAndSubpageOffset();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();

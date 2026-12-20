@@ -548,6 +548,9 @@ void Attach(const std::shared_ptr<VulkanDevice>& device) {
         auto& core = MemoryCore::Get();
         return resolve ? core.PrepareHostRead(address, bytes) : core.Pages().NoGpuOwnedIn(address, bytes);
     });
+    GuestMemory::SetMirrorUnwrittenReadHook([](void* destination, std::uint64_t address, std::size_t bytes) {
+        return MemoryCore::Get().TryReadUnwrittenOwned(address, destination, bytes);
+    });
     if (writesBack()) Graphics::Recorder::SetBatchEndHook(&writeBackBatch);
 }
 

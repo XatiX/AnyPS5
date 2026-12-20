@@ -53,6 +53,21 @@ void WriteFaultMessage(const char* format, ...) {
 
 namespace {
 
+struct ViewWriteGuard {
+    std::atomic<std::uint64_t>& seq;
+    std::atomic<std::uint32_t>& active;
+    ViewWriteGuard(std::atomic<std::uint64_t>& s, std::atomic<std::uint32_t>& a) : seq(s), active(a) {
+        active.fetch_add(1u, std::memory_order_acq_rel);
+        seq.fetch_add(1u, std::memory_order_release);
+    }
+    ~ViewWriteGuard() {
+        seq.fetch_add(1u, std::memory_order_release);
+        active.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    ViewWriteGuard(const ViewWriteGuard&) = delete;
+    ViewWriteGuard& operator=(const ViewWriteGuard&) = delete;
+};
+
 constexpr std::uint64_t pageOf(std::uint64_t address) {
     return address & ~(PageBytes - 1);
 }
@@ -632,6 +647,7 @@ void MemoryCore::recordLandedPage(std::uint64_t page, const std::byte* view, con
 
 void MemoryCore::landWholePageThrough(std::uint64_t page, std::byte* view, const std::byte* data, std::uint64_t serial, std::uint64_t generation) {
     if (view == nullptr || data == nullptr) return;
+    const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     const auto prevIt = serial != 0u ? landedPages.find(page) : landedPages.end();
     if (prevIt != landedPages.end() && prevIt->second.view == reinterpret_cast<std::uintptr_t>(view) && prevIt->second.hasSerialAbove(0u, static_cast<std::uint16_t>(PageBytes), serial)) {
         landGpuWriteThrough(page, view, {data, PageBytes}, serial, generation);
@@ -710,6 +726,7 @@ void MemoryCore::recordLandedRange(std::uint64_t address, const std::byte* view,
 
 void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t generation) {
     if (bytes.empty() || view == nullptr) return;
+    const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     const auto currentGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     std::uint64_t cachedChangesGen = 0;
     bool cachedChangesReady = false;
@@ -786,6 +803,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
     const bool allEqual = std::memcmp(before.data(), after.data(), bytes) == 0;
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
+    const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     Downgrades::WatchTouch("a diff landing", address, bytes);
     Downgrades::WatchWords("a diff landing, before", address, before);
     Downgrades::WatchWords("a diff landing, after", address, after);
@@ -1028,6 +1046,7 @@ std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t compl
     const auto found = preImages.find(page);
     auto* view = preView != nullptr ? preView : current->View(begin, static_cast<std::size_t>(span));
     if (found == preImages.end() || view == nullptr) return 0;
+    const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     std::vector<WrittenRange> pieces;
     auto retirement = written.TakeOpen(begin, span, snapshot, pieces);
     auto& before = found->second;
@@ -1858,14 +1877,63 @@ bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
     return true;
 }
 
+bool MemoryCore::TryReadUnwrittenOwned(std::uint64_t address, void* destination, std::size_t size) const {
+    if (size == 0u || destination == nullptr || address + size < address) return false;
+    auto* current = host.load(std::memory_order_acquire);
+    if (current == nullptr) return false;
+    if (written.Any(address, size)) return false;
+    const auto mappingBefore = current->CurrentMapping();
+    const auto landSeqBefore = viewWriteSeq.load(std::memory_order_acquire);
+    if (viewWriteActive.load(std::memory_order_acquire) != 0u) return false;
+    const auto wfBefore = writeFaultEpoch.load(std::memory_order_acquire);
+    const auto end = address + size;
+    for (auto page = pageOf(address); page < end; page += PageBytes) {
+        const auto state = pages.StateOf(page);
+        if (state != PageState::GpuOwned && state != PageState::CpuClean && state != PageState::CpuDirty) return false;
+    }
+    auto* view = current->View(address, size);
+    if (view == nullptr) return false;
+    if (!tryCopyGuest(reinterpret_cast<std::uintptr_t>(view), destination, size)) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (host.load(std::memory_order_acquire) != current) return false;
+    if (current->CurrentMapping() != mappingBefore) return false;
+    if (viewWriteActive.load(std::memory_order_acquire) != 0u || viewWriteSeq.load(std::memory_order_acquire) != landSeqBefore) return false;
+    if (writeFaultEpoch.load(std::memory_order_acquire) != wfBefore) return false;
+    if (written.Any(address, size)) return false;
+    for (auto page = pageOf(address); page < end; page += PageBytes) {
+        const auto state = pages.StateOf(page);
+        if (state != PageState::GpuOwned && state != PageState::CpuClean && state != PageState::CpuDirty) return false;
+    }
+    unwrittenOwnedReads.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
 bool MemoryCore::PrepareHostRead(std::uint64_t address, std::uint64_t size) {
     if (size == 0 || pages.NoGpuOwnedIn(address, size)) return true;
     if (address + size < address) return false;
     FlushGpuWrites(address, size);
     const auto end = address + size;
+    static const bool traceOwned = std::getenv("APS5_RECODE_TRACE_OWNED_FAULTS") != nullptr;
+    static std::atomic<std::uint32_t> traceBudget{64u};
     // Not under the core mutex: HandleFault takes it itself and may wait for the writer.
     for (auto page = pageOf(address); page < end; page += PageBytes) {
-        if (pages.StateOf(page) == PageState::GpuOwned && !HandleFault(page, false)) return false;
+        if (pages.StateOf(page) == PageState::GpuOwned) {
+            const auto faultAddr = std::max(page, address);
+            if (traceOwned && traceBudget.load(std::memory_order_relaxed) != 0u) {
+                const auto remaining = traceBudget.fetch_sub(1u, std::memory_order_relaxed);
+                if (remaining != 0u && remaining <= 64u) {
+                    auto* current = host.load(std::memory_order_acquire);
+                    const bool img = current != nullptr && current->ImagePage(page);
+                    const auto subEnd = std::min(end, page + PageBytes);
+                    const bool subWritten = written.Any(faultAddr, subEnd - faultAddr);
+                    const bool pageWritten = written.Any(page, PageBytes);
+                    WriteFaultMessage("[recode-prepare-read] addr=0x%llx size=%llu page=0x%llx subWritten=%d pageWritten=%d imagePage=%d\n",
+                                      static_cast<unsigned long long>(faultAddr), static_cast<unsigned long long>(subEnd - faultAddr),
+                                      static_cast<unsigned long long>(page), subWritten ? 1 : 0, pageWritten ? 1 : 0, img ? 1 : 0);
+                }
+            }
+            if (!HandleFault(faultAddr, false)) return false;
+        }
     }
     return true;
 }

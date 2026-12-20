@@ -888,9 +888,20 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
             if (!fastPage->valid.Test(index)) {
                 const auto first = index / BlockWords * BlockWords;
+                const auto* blockPtr = reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t));
+                constexpr auto blockBytes = BlockWords * sizeof(std::uint32_t);
                 // False leaves the block invalid: a GPU page whose mirror read failed is neither stale nor zero bytes.
-                if (!GuestMemory::CopyGuestBytesChecked(&fastPage->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t))) return false;
-                fastPage->valid.SetBlock(index);
+                if (!GuestMemory::RangeHasGpuOwned(blockPtr, blockBytes)) {
+                    if (!GuestMemory::CopyGuestBytesChecked(&fastPage->words[first], blockPtr, blockBytes)) return false;
+                    fastPage->valid.SetBlock(index);
+                } else if (GuestMemory::CopyGuestBytesUnwritten(&fastPage->words[first], blockPtr, blockBytes)) {
+                    fastPage->valid.SetBlock(index);
+                } else if (GuestMemory::CopyGuestBytesUnwritten(&fastPage->words[index], reinterpret_cast<const void*>(address), sizeof(*value))) {
+                    fastPage->valid.Set(index);
+                } else {
+                    if (!GuestMemory::CopyGuestBytesChecked(&fastPage->words[index], reinterpret_cast<const void*>(address), sizeof(*value))) return false;
+                    fastPage->valid.Set(index);
+                }
             }
             fastPage->read.Set(index);
             fastPage->recent.Set(index);
@@ -926,8 +937,19 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
     const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
     if (!page.valid.Test(index) && page.lazy) {
         const auto first = index / BlockWords * BlockWords;
-        if (!GuestMemory::CopyGuestBytesChecked(&page.words[first], reinterpret_cast<const void*>((address & ~static_cast<std::uint64_t>(PageBytes - 1)) + first * sizeof(std::uint32_t)), BlockWords * sizeof(std::uint32_t))) return false;
-        page.valid.SetBlock(index);
+        const auto* blockPtr = reinterpret_cast<const void*>((address & ~static_cast<std::uint64_t>(PageBytes - 1)) + first * sizeof(std::uint32_t));
+        constexpr auto blockBytes = BlockWords * sizeof(std::uint32_t);
+        if (!GuestMemory::RangeHasGpuOwned(blockPtr, blockBytes)) {
+            if (!GuestMemory::CopyGuestBytesChecked(&page.words[first], blockPtr, blockBytes)) return false;
+            page.valid.SetBlock(index);
+        } else if (GuestMemory::CopyGuestBytesUnwritten(&page.words[first], blockPtr, blockBytes)) {
+            page.valid.SetBlock(index);
+        } else if (GuestMemory::CopyGuestBytesUnwritten(&page.words[index], reinterpret_cast<const void*>(address), sizeof(*value))) {
+            page.valid.Set(index);
+        } else {
+            if (!GuestMemory::CopyGuestBytesChecked(&page.words[index], reinterpret_cast<const void*>(address), sizeof(*value))) return false;
+            page.valid.Set(index);
+        }
     }
     const auto spanNeedsSync = [](PendingWrite spanPolicy) {
         return spanPolicy == PendingWrite::Sync || spanPolicy == PendingWrite::VerifyRaw || spanPolicy == PendingWrite::VerifyKnownValue;

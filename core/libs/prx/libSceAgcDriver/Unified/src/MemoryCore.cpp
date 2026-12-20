@@ -1836,6 +1836,7 @@ MemoryCoreCounts MemoryCore::Counts() const {
     counts.unchangedFaults = unchangedFaults.load(std::memory_order_relaxed);
     counts.unchangedOpenPromotions = unchangedOpenPromotions.load(std::memory_order_relaxed);
     counts.unchangedOpenRevocations = unchangedOpenRevocations.load(std::memory_order_relaxed);
+    counts.unwrittenOwnedReads = unwrittenOwnedReads.load(std::memory_order_relaxed);
     return counts;
 }
 

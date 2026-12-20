@@ -682,7 +682,10 @@ ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t lea
     const auto page = address & ~(PageBytes - 1u);
     if (page != cache.page) {
         const auto state = core.Pages().StateOf(address);
-        if (state == PageState::GpuOwned) return ReadStatus::GpuOwned;
+        if (state == PageState::GpuOwned) {
+            if (core.TryReadUnwrittenOwned(address, &value, sizeof(value))) return ReadStatus::Ok;
+            return ReadStatus::GpuOwned;
+        }
         if (state == PageState::Reserved) return ReadStatus::Unreadable;
         if (state == PageState::Untracked && page != (learnedAddress & ~(PageBytes - 1u)) && !GuestMemory::Accessible(reinterpret_cast<const void*>(page), PageBytes)) return ReadStatus::Unreadable;
         cache.page = page;

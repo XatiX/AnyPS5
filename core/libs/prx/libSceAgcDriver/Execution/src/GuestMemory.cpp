@@ -4353,6 +4353,7 @@ namespace {
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushHook{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> mirrorFlushHook{nullptr};
 std::atomic<bool (*)(std::uint64_t, std::size_t, bool)> mirrorReadHook{nullptr};
+std::atomic<bool (*)(void*, std::uint64_t, std::size_t)> mirrorUnwrittenReadHook{nullptr};
 std::atomic<bool> flushHookRetired{false};
 std::atomic<std::uint32_t> flushHooksRunning{0};
 std::atomic<std::uint64_t> flushHookGeneration{0};
@@ -4454,6 +4455,10 @@ void SetMirrorFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
 
 void SetMirrorReadHook(bool (*hook)(std::uint64_t, std::size_t, bool)) {
     mirrorReadHook.store(hook, std::memory_order_release);
+}
+
+void SetMirrorUnwrittenReadHook(bool (*hook)(void*, std::uint64_t, std::size_t)) {
+    mirrorUnwrittenReadHook.store(hook, std::memory_order_release);
 }
 
 void RetireFlushHook() {
@@ -4645,6 +4650,18 @@ void CopyGuestBytes(void* destination, const void* source, std::size_t bytes) {
 }
 #endif
 
+bool CopyGuestBytesUnwritten(void* destination, const void* source, std::size_t bytes) {
+    const auto hook = mirrorUnwrittenReadHook.load(std::memory_order_acquire);
+    if (hook == nullptr) return false;
+    return hook(destination, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(source)), bytes);
+}
+
+bool RangeHasGpuOwned(const void* source, std::size_t bytes) {
+    const auto hook = mirrorReadHook.load(std::memory_order_acquire);
+    if (hook == nullptr) return false;
+    return !hook(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(source)), bytes, false);
+}
+
 bool CopyGuestBytesChecked(void* destination, const void* source, std::size_t bytes) {
     const auto hook = mirrorReadHook.load(std::memory_order_acquire);
     if (hook == nullptr) {
@@ -4652,6 +4669,8 @@ bool CopyGuestBytesChecked(void* destination, const void* source, std::size_t by
         return true;
     }
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(source));
+    const auto unwrittenHook = mirrorUnwrittenReadHook.load(std::memory_order_acquire);
+    if (unwrittenHook != nullptr && !hook(address, bytes, false) && unwrittenHook(destination, address, bytes)) return true;
     // The page can be claimed again between the resolve and the copy: look again once the bytes are in.
     for (unsigned attempt = 0; attempt < 3u; ++attempt) {
         if (!hook(address, bytes, true)) return false;
