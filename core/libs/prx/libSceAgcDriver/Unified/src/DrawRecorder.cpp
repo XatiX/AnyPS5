@@ -1177,7 +1177,7 @@ bool servesFaultPages() {
 bool overlapsDispatches() {
     static const bool overlaps = [] {
         const char* value = std::getenv("APS5_RECODE_NO_DISPATCH_OVERLAP");
-        return value != nullptr && std::strcmp(value, "0") == 0;
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0;
     }();
     return overlaps;
 }
@@ -15362,6 +15362,9 @@ private:
         const ShaderRecompiler::IrResourcePlan* plan = nullptr;
         bool unattributedRead = false;
         bool unattributedStore = false;
+        std::uint64_t readMask = 0;
+        std::uint64_t storedMask = 0;
+        bool hasPhysicalPointers = false;
     };
     bool shaderStoresThroughAddresses(const ShaderRecompiler::RecompileResult* result) {
         if (result == nullptr) return false;
@@ -15378,35 +15381,52 @@ private:
         const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
         bool unattributedRead = false;
         bool unattributedStore = false;
+        std::uint64_t readMask = 0;
+        std::uint64_t storedMask = 0;
+        bool hasPhysicalPointers = false;
         auto& entry = unattributedBdaCache[((reinterpret_cast<std::uintptr_t>(result) ^ reinterpret_cast<std::uintptr_t>(variant) ^ reinterpret_cast<std::uintptr_t>(plan)) >> 4u) & (unattributedBdaCache.size() - 1u)];
         if (entry.result == result && entry.variant == variant && entry.plan == plan) {
             unattributedRead = entry.unattributedRead;
             unattributedStore = entry.unattributedStore;
+            readMask = entry.readMask;
+            storedMask = entry.storedMask;
+            hasPhysicalPointers = entry.hasPhysicalPointers;
         } else {
             const std::uint32_t kbDword = variant != nullptr ? variant->info.bindings.KnownBufferDword() : 0u;
             const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
             const auto guestBases = variant != nullptr ? Graphics::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Graphics::KnownBufferGuestBase>{};
             const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
-            entry = {result, variant, plan, analysis.unattributedRead, analysis.unattributedStore};
+            entry = {result, variant, plan, analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers};
             unattributedRead = analysis.unattributedRead;
             unattributedStore = analysis.unattributedStore;
+            readMask = analysis.readMask;
+            storedMask = analysis.storedMask;
+            hasPhysicalPointers = analysis.hasPhysicalPointers;
         }
-        if (!stage.knownBuffers.empty()) {
-            for (const auto& kb : stage.knownBuffers) {
-                if (kb.pointer && kb.address != 0u && kb.bytes == 0u) {
-                    unattributedRead = true;
-                    if (kb.written) unattributedStore = true;
+        if (hasPhysicalPointers) {
+            const std::size_t trackedCount = variant != nullptr ? std::min<std::size_t>(variant->info.bindings.knownBufferCount, 64u) : std::size_t{0};
+            if (!stage.knownBuffers.empty()) {
+                for (std::size_t index = 0; index < stage.knownBuffers.size(); ++index) {
+                    const auto& kb = stage.knownBuffers[index];
+                    if (kb.pointer && kb.address != 0u && kb.bytes == 0u) {
+                        const bool accessedRead = index >= trackedCount || ((readMask >> index) & 1ull) != 0ull;
+                        const bool accessedStore = index >= trackedCount || ((storedMask >> index) & 1ull) != 0ull;
+                        if (accessedRead) unattributedRead = true;
+                        if (accessedStore) unattributedStore = true;
+                    }
                 }
-            }
-        } else if (variant != nullptr && stage.program.capture != nullptr) {
-            const auto& infos = variant->info.info.knownBuffers;
-            const auto& values = stage.program.capture->snapshot.knownBuffers;
-            for (std::size_t index = 0; index < infos.size() && index < values.size(); ++index) {
-                if (!infos[index].Pointer()) continue;
-                const auto [address, bytes] = Resolve::KnownBufferSpan(infos[index], values[index]);
-                if (address != 0u && bytes == 0u) {
-                    unattributedRead = true;
-                    if (infos[index].written) unattributedStore = true;
+            } else if (variant != nullptr && stage.program.capture != nullptr) {
+                const auto& infos = variant->info.info.knownBuffers;
+                const auto& values = stage.program.capture->snapshot.knownBuffers;
+                for (std::size_t index = 0; index < infos.size() && index < values.size(); ++index) {
+                    if (!infos[index].Pointer()) continue;
+                    const auto [address, bytes] = Resolve::KnownBufferSpan(infos[index], values[index]);
+                    if (address != 0u && bytes == 0u) {
+                        const bool accessedRead = index >= trackedCount || ((readMask >> index) & 1ull) != 0ull;
+                        const bool accessedStore = index >= trackedCount || ((storedMask >> index) & 1ull) != 0ull;
+                        if (accessedRead) unattributedRead = true;
+                        if (accessedStore) unattributedStore = true;
+                    }
                 }
             }
         }

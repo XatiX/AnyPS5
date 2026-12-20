@@ -319,7 +319,7 @@ std::uint64_t SpirvKnownBufferWriteOnlyMask(std::span<const std::uint32_t> words
 }
 
 SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t> words, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
-    if (words.size() < 5u || words[0] != spv::MagicNumber) return {0ull, true, true};
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return {0ull, true, true, 0ull, 0ull, true};
     const auto count = std::min<std::uint32_t>(knownBufferCount, 64u);
     std::unordered_map<std::uint32_t, std::uint32_t> sets;
     std::unordered_map<std::uint32_t, std::uint32_t> bindings;
@@ -356,8 +356,8 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         else if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && inst.size() > 2u && inst[2] == spv::StorageClassPhysicalStorageBuffer) physPtrTypes.insert(inst[1]);
         if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpIAdd || opcode == spv::OpISub) && inst.size() > 3u) defs[inst[2]] = inst;
     });
-    if (!readable) return {0ull, true, true};
-    if (physPtrTypes.empty()) return {0ull, false, false};
+    if (!readable) return {0ull, true, true, 0ull, 0ull, true};
+    if (physPtrTypes.empty()) return {0ull, false, false, 0ull, 0ull, false};
     std::unordered_set<std::uint32_t> shaderDataVars;
     std::unordered_set<std::uint32_t> flattenedSrtVars;
     std::unordered_set<std::uint32_t> faultVars = std::move(namedFaultVars);
@@ -482,7 +482,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         }
         fn.insts.push_back(inst);
     });
-    if (entryFuncs.empty()) return {0ull, false, false};
+    if (entryFuncs.empty()) return {0ull, false, false, 0ull, 0ull, false};
     struct HelperSummary {
         std::uint64_t readParamMask = 0ull;
         std::uint64_t storeParamMask = 0ull;
@@ -1127,7 +1127,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     const std::uint64_t allMask = count == 64u ? ~0ull : ((std::uint64_t{1} << count) - 1ull);
     const bool hasAnyStore = storedMask != 0ull || unattributedStore;
     const std::uint64_t writeOnlyMask = (unattributedRead || !hasAnyStore) ? 0ull : ((~readMask) & allMask);
-    return {writeOnlyMask, unattributedRead, unattributedStore};
+    return {writeOnlyMask, unattributedRead, unattributedStore, readMask, storedMask, true};
 }
 
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {

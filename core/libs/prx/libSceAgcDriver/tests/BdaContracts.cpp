@@ -483,7 +483,7 @@ void RunBdaContractTests() {
         pushModule.Op(spv::OpFunctionEnd, {});
         const std::array<KnownBufferGuestBase, 1> vsharpBase{{{0u, false, false, 0u, 1u}}};
         const auto vsharpAttributed = SpirvAnalyzeKnownBuffers(pushModule.words, 8u, 1u, vsharpBase);
-        AgcDriver::Graphics::Require(vsharpAttributed.writeOnlyMask == 1ull && !vsharpAttributed.unattributedRead && !vsharpAttributed.unattributedStore, "push-constant V# store helper was not attributed to knownBuffer 0");
+        AgcDriver::Graphics::Require(vsharpAttributed.writeOnlyMask == 1ull && !vsharpAttributed.unattributedRead && !vsharpAttributed.unattributedStore && vsharpAttributed.hasPhysicalPointers && vsharpAttributed.readMask == 0ull && vsharpAttributed.storedMask == 1ull, "push-constant V# store helper was not attributed to knownBuffer 0");
         const auto vsharpUnattributed = SpirvAnalyzeKnownBuffers(pushModule.words, 8u, 1u);
         AgcDriver::Graphics::Require(vsharpUnattributed.unattributedStore && !vsharpUnattributed.unattributedRead, "push-constant store without guestBase metadata was not flagged unattributedStore");
 
@@ -529,7 +529,19 @@ void RunBdaContractTests() {
         fragModule.Op(spv::OpReturn, {});
         fragModule.Op(spv::OpFunctionEnd, {});
         const auto fragAttributed = SpirvAnalyzeKnownBuffers(fragModule.words, 37u, 1u);
-        AgcDriver::Graphics::Require(!fragAttributed.unattributedRead && !fragAttributed.unattributedStore && fragAttributed.writeOnlyMask == 0ull, "outlined fragment helper reading knownBuffer anchor from shader_data was flagged unattributed");
+        AgcDriver::Graphics::Require(!fragAttributed.unattributedRead && !fragAttributed.unattributedStore && fragAttributed.writeOnlyMask == 0ull && fragAttributed.hasPhysicalPointers && fragAttributed.readMask == 1ull && fragAttributed.storedMask == 0ull, "outlined fragment helper reading knownBuffer anchor from shader_data was flagged unattributed");
+        ScanWords noPhysModule{{spv::MagicNumber, 0x00010500u, 0u, 16u, 0u}};
+        noPhysModule.Op(spv::OpCapability, {spv::CapabilityShader});
+        noPhysModule.Op(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+        noPhysModule.OpString(spv::OpEntryPoint, {spv::ExecutionModelGLCompute, 4u}, "main");
+        noPhysModule.Op(spv::OpTypeVoid, {1u});
+        noPhysModule.Op(spv::OpTypeFunction, {2u, 1u});
+        noPhysModule.Op(spv::OpFunction, {1u, 4u, spv::FunctionControlMaskNone, 2u});
+        noPhysModule.Op(spv::OpLabel, {5u});
+        noPhysModule.Op(spv::OpReturn, {});
+        noPhysModule.Op(spv::OpFunctionEnd, {});
+        const auto noPhysAnalysis = SpirvAnalyzeKnownBuffers(noPhysModule.words, 0u, 2u);
+        AgcDriver::Graphics::Require(!noPhysAnalysis.hasPhysicalPointers && !noPhysAnalysis.unattributedRead && !noPhysAnalysis.unattributedStore && noPhysAnalysis.readMask == 0ull && noPhysAnalysis.storedMask == 0ull, "module without PhysicalStorageBuffer pointers reported physical pointers or BDA access");
         const auto fragWrongOffset = SpirvAnalyzeKnownBuffers(fragModule.words, 45u, 1u);
         AgcDriver::Graphics::Require(fragWrongOffset.unattributedRead && !fragWrongOffset.unattributedStore, "outlined fragment helper reading unknown shader_data dword was not flagged unattributedRead");
     }

@@ -107,6 +107,9 @@ struct SpirvKnownBufferAnalysis {
     std::uint64_t writeOnlyMask = 0;
     bool unattributedRead = false;
     bool unattributedStore = false;
+    std::uint64_t readMask = 0;
+    std::uint64_t storedMask = 0;
+    bool hasPhysicalPointers = false;
 };
 struct KnownBufferGuestBase {
     std::uint32_t knownIndex = 0;
