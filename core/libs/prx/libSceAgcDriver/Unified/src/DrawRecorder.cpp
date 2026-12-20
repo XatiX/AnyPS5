@@ -3517,8 +3517,8 @@ public:
                     Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
                     context.recorder->Keep(std::move(framebuffer));
                 }
+                destVulkan->SetInitialized();
             }
-            destVulkan->SetInitialized();
             markRecordWritten(*context.recorder, *table, *destRecord);
             context.recorder->Keep(srcRecord->device);
             context.recorder->Keep(srcRecord);
@@ -9796,9 +9796,9 @@ private:
         const bool optimal = vulkan->OptimalLayout();
         const VkImageLayout clearLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         const VkImageLayout finalLayout = optimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-        constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
+        barrier.srcAccessMask = reused ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = clearLayout;
@@ -9806,13 +9806,13 @@ private:
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = vulkan->Image();
         barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? ClearSurfaceStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, vulkan->Image(), clearLayout, &value, 1, &barrier.subresourceRange);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = optimal ? VK_ACCESS_SHADER_READ_BIT : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        barrier.dstAccessMask = optimal ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT) : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         barrier.oldLayout = clearLayout;
         barrier.newLayout = finalLayout;
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         vulkan->SetLayout(finalLayout);
         vulkan->SetInitialized();
     }
@@ -10523,7 +10523,7 @@ private:
             totals.dispatchesInConflict++;
             const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
             if ((covered & needed) != needed) {
-                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
             }
         } else {
             if (runs) totals.dispatchesAfterOther++;
@@ -12698,11 +12698,12 @@ private:
         desiredColorLayouts.fill(VK_IMAGE_LAYOUT_GENERAL);
         std::uint64_t colorLayoutBits = 0u;
         bool colorLayoutMismatch = false;
+        auto* colorGpuTable = (useOptimalColor && gpuImagesProgram(draw) != nullptr) ? GpuImages::Installed() : nullptr;
         for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size() && i < 8u; ++i) {
-            if (state.colors[i].partialWriteMask != 0u) continue;
             auto* vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[i]->device.get());
             if (vulkan == nullptr) continue;
-            const VkImageLayout wanted = (useOptimalColor && vulkan->OptimalLayout()) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            const bool bindlessFeedback = colorGpuTable != nullptr && targetRecords[i]->key.bytes != 0u && colorGpuTable->OverlapsLive(targetRecords[i]->key.address, targetRecords[i]->key.address + targetRecords[i]->key.bytes);
+            const VkImageLayout wanted = (state.colors[i].partialWriteMask == 0u && useOptimalColor && vulkan->OptimalLayout() && !bindlessFeedback) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
             desiredColorLayouts[i] = wanted;
             if (wanted == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) colorLayoutBits |= (std::uint64_t{1} << i);
             if (vulkan->CurrentLayout() != wanted) colorLayoutMismatch = true;
@@ -12956,7 +12957,6 @@ private:
                 }
             }
             for (std::size_t i = 0; i < targetRecords.size() && i < state.colors.size() && i < 8u; ++i) {
-                if (state.colors[i].partialWriteMask != 0u) continue;
                 auto* vulkan = dynamic_cast<Images::VulkanSurface*>(targetRecords[i]->device.get());
                 if (vulkan == nullptr) continue;
                 vulkan->EnsureLayout(commands, desiredColorLayouts[i]);
@@ -14610,7 +14610,7 @@ private:
                         vulkan = memoEntry->vulkan;
                     }
                     const bool colorOptimal = hoist != nullptr ? hoist->colorOptimalLayout : Images::ColorOptimalLayoutEnabled();
-                    if (colorOptimal && vulkan != nullptr && !vulkan->SupportsStorage() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    if (colorOptimal && vulkan != nullptr && vulkan->OptimalLayout() && vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         noteColorInAttachmentLayout(record);
                     }
                     const bool hasHooks = hoist != nullptr ? hoist->hasSampledHooks : (sourcesOfProgram() != 0u || dumpsSampledEnabled() || nanCensus().draws != 0u || frameCapture().ops != 0u);
@@ -15493,8 +15493,18 @@ private:
                 ++kept;
                 continue;
             }
+            if (vulkan->PendingClear()) {
+                vulkan->FlushPendingClear(commands);
+                if (vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) continue;
+            }
             const VkImageLayout from = vulkan->CurrentLayout();
             if (from == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) continue;
+            if (from == VK_IMAGE_LAYOUT_UNDEFINED && !vulkan->Compressed()) {
+                VkClearColorValue zero{};
+                vulkan->SetPendingClear(zero);
+                vulkan->FlushPendingClear(commands);
+                continue;
+            }
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             if (from == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
                 barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -15516,6 +15526,7 @@ private:
             barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
             barriers.push_back(barrier);
             vulkan->SetLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (from == VK_IMAGE_LAYOUT_UNDEFINED) vulkan->SetInitialized();
         }
         colorsInAttachmentLayout.resize(kept);
         if (!barriers.empty()) {
