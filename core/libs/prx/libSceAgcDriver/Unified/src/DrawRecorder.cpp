@@ -9744,6 +9744,7 @@ private:
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
         if (vulkan == nullptr) return;
         clearRecord(context, recorder, *vulkan, VkClearColorValue{});
+        recorder.Keep(record.device);
         table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
         totals.zeroedChains++;
     }
@@ -9760,6 +9761,7 @@ private:
         if (record == nullptr || context.recorder == nullptr) return;
         if (auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get()); vulkan != nullptr && vulkan->PendingClear()) {
             vulkan->FlushPendingClear(context.recorder->Commands());
+            context.recorder->Keep(record->device);
         }
     }
 
@@ -9770,6 +9772,7 @@ private:
             vulkan->SetPendingClear(VkClearColorValue{});
         } else {
             clearRecord(context, recorder, *vulkan, VkClearColorValue{});
+            recorder.Keep(record.device);
         }
         if (!clobberGhosts) record.speculative = true;
         table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
@@ -9786,6 +9789,7 @@ private:
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan == nullptr || vulkan->Initialized() || vulkan->Compressed()) return;
         clearRecord(context, *context.recorder, *vulkan, *value);
+        context.recorder->Keep(record->device);
         totals.poisonedRecords++;
     }
 
@@ -12919,7 +12923,7 @@ private:
                 }
             }
             if (!depthsInAttachmentLayout.empty()) {
-                transitionDepthsForSamplingCommands(commands, desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? depthRecord.get() : nullptr);
+                transitionDepthsForSamplingCommands(commands, recorder, desiredDepthLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? depthRecord.get() : nullptr);
             }
             if (!colorsInAttachmentLayout.empty()) {
                 transitionColorsForSamplingCommands(context, commands, targetRecords);
@@ -15423,7 +15427,7 @@ private:
         }
     }
 
-    void transitionDepthsForSamplingCommands(VkCommandBuffer commands, const Images::DepthRecord* keepWritable = nullptr) {
+    void transitionDepthsForSamplingCommands(VkCommandBuffer commands, Graphics::Recorder* recorder, const Images::DepthRecord* keepWritable = nullptr) {
         if (!Images::DepthOptimalLayoutEnabled() || depthsInAttachmentLayout.empty()) return;
         std::size_t kept = 0;
         for (std::size_t index = 0; index < depthsInAttachmentLayout.size(); ++index) {
@@ -15436,6 +15440,7 @@ private:
             }
             if (record->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && record->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                 record->EnsureLayout(commands, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                if (recorder != nullptr) recorder->Keep(record);
             }
         }
         depthsInAttachmentLayout.resize(kept);
@@ -15456,6 +15461,7 @@ private:
             if (record->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED && record->CurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
                 if (commands == VK_NULL_HANDLE) commands = recorder.Commands();
                 record->EnsureLayout(commands, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                recorder.Keep(record);
             }
         }
         depthsInAttachmentLayout.resize(kept);
@@ -15495,6 +15501,7 @@ private:
             }
             if (vulkan->PendingClear()) {
                 vulkan->FlushPendingClear(commands);
+                if (context.recorder != nullptr) context.recorder->Keep(record->device);
                 if (vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) continue;
             }
             const VkImageLayout from = vulkan->CurrentLayout();
@@ -15503,6 +15510,7 @@ private:
                 VkClearColorValue zero{};
                 vulkan->SetPendingClear(zero);
                 vulkan->FlushPendingClear(commands);
+                if (context.recorder != nullptr) context.recorder->Keep(record->device);
                 continue;
             }
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -15527,6 +15535,7 @@ private:
             barriers.push_back(barrier);
             vulkan->SetLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             if (from == VK_IMAGE_LAYOUT_UNDEFINED) vulkan->SetInitialized();
+            if (context.recorder != nullptr) context.recorder->Keep(record->device);
         }
         colorsInAttachmentLayout.resize(kept);
         if (!barriers.empty()) {

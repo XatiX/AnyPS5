@@ -650,8 +650,7 @@ std::shared_ptr<DeviceSurface> SurfaceTable::takeParked(const SurfaceKey& key, c
         counts.revived++;
         return revived;
     };
-    static const bool revivesShared = std::getenv("APS5_RECODE_PARKED_REVIVE_SHARED") != nullptr;
-    const auto free = [&](const auto& candidate) { return revivesShared || candidate.use_count() == 1; };
+    const auto free = [&](const auto& candidate) { return candidate.use_count() == 1; };
     const bool across = revivesAcrossAddresses();
     auto sameKeyShape = parked.end();
     auto shapeMatch = parked.end();
