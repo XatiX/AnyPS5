@@ -229,8 +229,8 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
     const auto rawTicks = GuestCpu::ReadTsc();
     const auto offsetNanos = pause.pausedNanos.load(std::memory_order_relaxed);
     const auto offsetTicks = pause.pausedTicks.load(std::memory_order_relaxed);
-    const auto nextAtNanos = rawNanos > offsetNanos ? rawNanos - offsetNanos : 0ULL;
-    const auto nextAtTicks = rawTicks > offsetTicks ? rawTicks - offsetTicks : 0ULL;
+    const auto nextAtNanos = rawNanos > offsetNanos ? rawNanos - offsetNanos : std::uint64_t{0};
+    const auto nextAtTicks = rawTicks > offsetTicks ? rawTicks - offsetTicks : std::uint64_t{0};
     pause.pausedAt.store(std::max(nextAtNanos, pause.pausedAt.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     pause.pausedAtTicks.store(std::max(nextAtTicks, pause.pausedAtTicks.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     pause.paused.store(true, std::memory_order_relaxed);
