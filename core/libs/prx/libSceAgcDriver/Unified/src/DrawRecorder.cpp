@@ -4341,10 +4341,28 @@ public:
             for (const auto pool : staticPools) {
                 if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
             }
+            for (const auto pool : tableMapStaticPools) {
+                if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
+            }
+            for (const auto& [pool, serial] : retiredTableMapPools) {
+                if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
+            }
+            for (const auto pool : spareTableMapPools) {
+                if (pool != VK_NULL_HANDLE) destroyPool(replaced, pool, nullptr);
+            }
         }
         pools.clear();
         spare.clear();
         staticPools.clear();
+        tableMapStaticPools.clear();
+        retiredTableMapPools.clear();
+        spareTableMapPools.clear();
+        cachedStaticSets.clear();
+        cachedTableMapSets.clear();
+        staticSetsAllocated = 0;
+        tableMapStaticSets = 0;
+        tableMapPoolEpoch = 0;
+        tableMapStaticEpoch = 1;
         mapRetireEpoch = 0;
         maps.clear();
         lineageMaps.clear();
@@ -4372,7 +4390,8 @@ public:
         mirrorSpanCache.fill({});
         storesThroughAddrCache.fill({});
         unattributedBdaCache.fill({});
-        staticSetCache.fill({});
+        staticSetCache.clear();
+        staticSetVictim.clear();
         tableImages.clear();
         lineageLastId.clear();
         recordTables.clear();
@@ -5353,20 +5372,117 @@ private:
         return pool;
     }
 
-    VkDescriptorSet allocateStaticSet(const Context& context, VkDescriptorSetLayout layout) {
+    static constexpr std::uint32_t MaxStaticSets = StaticPoolSets * 8u;
+    static constexpr std::uint32_t MaxTableMapStaticSets = StaticPoolSets * 4u;
+
+    void drainRetiredTableMapPools(const Context& context, std::uint64_t serial, std::uint64_t completed) {
+        while (!retiredTableMapPools.empty() && retiredTableMapPools.front().second < serial && retiredTableMapPools.front().second <= completed) {
+            CommandEncoder::ResetCompletedDescriptorPool(context.device, retiredTableMapPools.front().first, 0, context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool"));
+            spareTableMapPools.push_back(retiredTableMapPools.front().first);
+            retiredTableMapPools.pop_front();
+        }
+    }
+
+    void rotateTableMapStaticPools(const Context& context, std::uint64_t serial, std::uint64_t completed) {
+        for (const auto pool : tableMapStaticPools) {
+            if (pool != VK_NULL_HANDLE) retiredTableMapPools.emplace_back(pool, serial);
+        }
+        tableMapStaticPools.clear();
+        cachedTableMapSets.clear();
+        tableMapStaticSets = 0;
+        tableMapPoolEpoch = mapRetireEpoch;
+        ++tableMapStaticEpoch;
+        drainRetiredTableMapPools(context, serial, completed);
+    }
+
+    VkDescriptorSet allocateStaticSet(const Context& context, VkDescriptorSetLayout layout, bool hasTableMap, std::uint64_t serial, std::uint64_t completed, bool& cached) {
+        cached = true;
         const auto allocateFn = allocateDescriptorSetsFn != nullptr ? allocateDescriptorSetsFn : context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets");
+        constexpr std::uint32_t Batch = 16u;
+        if (hasTableMap) {
+            if (tableMapPoolEpoch != mapRetireEpoch || tableMapStaticSets >= MaxTableMapStaticSets) {
+                rotateTableMapStaticPools(context, serial, completed);
+            } else {
+                drainRetiredTableMapPools(context, serial, completed);
+            }
+            auto& bucket = cachedTableMapSets[layout];
+            if (!bucket.empty()) {
+                const auto set = bucket.back();
+                bucket.pop_back();
+                ++tableMapStaticSets;
+                return set;
+            }
+            const auto takePool = [&] {
+                if (!spareTableMapPools.empty()) {
+                    const auto pool = spareTableMapPools.back();
+                    spareTableMapPools.pop_back();
+                    tableMapStaticPools.push_back(pool);
+                } else {
+                    tableMapStaticPools.push_back(createPool(context, StaticPoolSets, StaticPoolBuffers));
+                }
+            };
+            if (tableMapStaticPools.empty()) takePool();
+            std::array<VkDescriptorSetLayout, Batch> batchLayouts;
+            batchLayouts.fill(layout);
+            std::array<VkDescriptorSet, Batch> batchSets{};
+            VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            info.descriptorSetCount = Batch;
+            info.pSetLayouts = batchLayouts.data();
+            info.descriptorPool = tableMapStaticPools.back();
+            VkResult result = allocateFn(context.device, &info, batchSets.data());
+            if (result != VK_SUCCESS) {
+                takePool();
+                info.descriptorPool = tableMapStaticPools.back();
+                result = allocateFn(context.device, &info, batchSets.data());
+            }
+            if (result == VK_SUCCESS) {
+                bucket.insert(bucket.end(), batchSets.begin() + 1, batchSets.end());
+                ++tableMapStaticSets;
+                return batchSets[0];
+            }
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            info.descriptorSetCount = 1u;
+            info.pSetLayouts = &layout;
+            info.descriptorPool = tableMapStaticPools.back();
+            Graphics::Check(allocateFn(context.device, &info, &set), "vkAllocateDescriptorSets recode static table map");
+            ++tableMapStaticSets;
+            return set;
+        }
+        auto& bucket = cachedStaticSets[layout];
+        if (!bucket.empty()) {
+            const auto set = bucket.back();
+            bucket.pop_back();
+            return set;
+        }
+        if (staticSetsAllocated >= MaxStaticSets) {
+            cached = false;
+            return allocateSet(context, layout, serial, completed);
+        }
         if (staticPools.empty()) staticPools.push_back(createPool(context, StaticPoolSets, StaticPoolBuffers));
+        std::array<VkDescriptorSetLayout, Batch> batchLayouts;
+        batchLayouts.fill(layout);
+        std::array<VkDescriptorSet, Batch> batchSets{};
         VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        info.descriptorSetCount = 1;
-        info.pSetLayouts = &layout;
+        info.descriptorSetCount = Batch;
+        info.pSetLayouts = batchLayouts.data();
         info.descriptorPool = staticPools.back();
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        VkResult result = allocateFn(context.device, &info, &set);
+        VkResult result = allocateFn(context.device, &info, batchSets.data());
         if (result != VK_SUCCESS) {
             staticPools.push_back(createPool(context, StaticPoolSets, StaticPoolBuffers));
             info.descriptorPool = staticPools.back();
-            Graphics::Check(allocateFn(context.device, &info, &set), "vkAllocateDescriptorSets recode static");
+            result = allocateFn(context.device, &info, batchSets.data());
         }
+        if (result == VK_SUCCESS) {
+            staticSetsAllocated += Batch;
+            bucket.insert(bucket.end(), batchSets.begin() + 1, batchSets.end());
+            return batchSets[0];
+        }
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        info.descriptorSetCount = 1u;
+        info.pSetLayouts = &layout;
+        info.descriptorPool = staticPools.back();
+        Graphics::Check(allocateFn(context.device, &info, &set), "vkAllocateDescriptorSets recode static");
+        ++staticSetsAllocated;
         return set;
     }
 
@@ -7446,18 +7562,38 @@ private:
             buffers[count++] = buffer;
         }
         if (count == 0u) return false;
+        if (hasTableMap && tableMapPoolEpoch != mapRetireEpoch) {
+            rotateTableMapStaticPools(context, serial, completed);
+        }
+        if (staticSetCache.empty()) {
+            staticSetCache.resize(StaticSetBuckets);
+            staticSetVictim.assign(StaticSetBuckets, 0u);
+        }
         std::uint64_t hash = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(layout));
         for (std::uint32_t index = 0; index < count; ++index) {
             hash ^= static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(buffers[index])) * 0x9e3779b97f4a7c15ull;
             hash *= 0x100000001b3ull;
         }
-        auto& slot = staticSetCache[(hash ^ (hash >> 16u)) & (staticSetCache.size() - 1u)];
-        if (slot.layout == layout && slot.count == count && slot.buffers == buffers && slot.set != VK_NULL_HANDLE && (!hasTableMap || slot.mapRetireEpoch == mapRetireEpoch)) {
-            outSet = slot.set;
-            return true;
+        const std::size_t bucketIndex = static_cast<std::size_t>((hash ^ (hash >> 16u)) & (StaticSetBuckets - 1u));
+        auto& ways = staticSetCache[bucketIndex];
+        StaticSetEntry* emptyOrStale = nullptr;
+        for (auto& slot : ways) {
+            if (slot.set == VK_NULL_HANDLE || (slot.hasTableMap && slot.mapRetireEpoch != tableMapStaticEpoch)) {
+                if (emptyOrStale == nullptr) emptyOrStale = &slot;
+                continue;
+            }
+            if (slot.layout == layout && slot.count == count && slot.buffers == buffers) {
+                outSet = slot.set;
+                return true;
+            }
         }
-        outKey = {layout, count, buffers, hasTableMap ? mapRetireEpoch : 0u, hasTableMap, VK_NULL_HANDLE};
-        outSlot = &slot;
+        StaticSetEntry* targetSlot = emptyOrStale;
+        if (targetSlot == nullptr) {
+            const std::uint8_t victim = staticSetVictim[bucketIndex]++ & 3u;
+            targetSlot = &ways[victim];
+        }
+        outKey = {layout, count, buffers, hasTableMap ? tableMapStaticEpoch : 0u, hasTableMap, VK_NULL_HANDLE};
+        outSlot = targetSlot;
         return false;
     }
 
@@ -10327,7 +10463,16 @@ private:
         const auto setsStart = splitTimers ? TickClock::now() : TickClock::time_point{};
         const bool emittedSet = emitStaticSet(context, dispatch, stages, 0u, serial, completed, pageTableHandle, set);
         const bool reusedSet = emittedSet || tryReuseStaticSet(context, dispatch, stages, 0, main, serial, completed, pageTableHandle, faultHandle, set, staticSlot, staticKey, &dynamicBindings, &dynamicBindingCount);
-        if (!reusedSet) set = staticSlot != nullptr ? allocateStaticSet(context, main) : allocateSet(context, main, serial, completed);
+        if (!reusedSet) {
+            if (staticSlot != nullptr) {
+                bool cachedStatic = false;
+                set = allocateStaticSet(context, main, staticKey.hasTableMap, serial, completed, cachedStatic);
+                if (!cachedStatic) staticSlot = nullptr;
+                else if (staticKey.hasTableMap) staticKey.mapRetireEpoch = tableMapStaticEpoch;
+            } else {
+                set = allocateSet(context, main, serial, completed);
+            }
+        }
         std::array<std::byte, Graphics::ComputePushConstantBytes> block{};
         const auto& push = stageWords(0u, stage).pushConstants;
         bool setWritten = reusedSet || writeSet(context, dispatch, stages, 0, set, serial, completed, pageTableHandle, reason, true, true, &faultHandle);
@@ -12108,7 +12253,14 @@ private:
             const bool emittedSet = emitStaticSet(context, draw, stages, set, serial, completed, pageTableHandle, descriptorSets[set]);
             const bool reusedSet = emittedSet || tryReuseStaticSet(context, draw, stages, set, layout, serial, completed, pageTableHandle, faultHandle, descriptorSets[set], staticSlot, staticKey, &dynamicBindings, &dynamicBindingCount);
             if (!reusedSet) {
-                descriptorSets[set] = staticSlot != nullptr ? allocateStaticSet(context, layout) : allocateSet(context, layout, serial, completed);
+                if (staticSlot != nullptr) {
+                    bool cachedStatic = false;
+                    descriptorSets[set] = allocateStaticSet(context, layout, staticKey.hasTableMap, serial, completed, cachedStatic);
+                    if (!cachedStatic) staticSlot = nullptr;
+                    else if (staticKey.hasTableMap) staticKey.mapRetireEpoch = tableMapStaticEpoch;
+                } else {
+                    descriptorSets[set] = allocateSet(context, layout, serial, completed);
+                }
                 if (!writeSet(context, draw, stages, set, descriptorSets[set], serial, completed, pageTableHandle, reason, !anyWritten, false, &faultHandle)) return false;
                 anyWritten = true;
                 if (staticSlot != nullptr) {
@@ -15272,7 +15424,11 @@ private:
     std::array<MappedKnownEntry, 8192> mappedKnownCache{};
     std::array<OwnedKnownEntry, 8192> ownedKnownCache{};
     std::array<MappedKnownEntry, 4096> mirrorSpanCache{};
-    std::array<StaticSetEntry, 1024> staticSetCache{};
+    static constexpr std::size_t StaticSetBuckets = 4096u;
+    std::vector<std::array<StaticSetEntry, 4>> staticSetCache;
+    std::vector<std::uint8_t> staticSetVictim;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> cachedStaticSets;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> cachedTableMapSets;
     PFN_vkAllocateDescriptorSets allocateDescriptorSetsFn = nullptr;
     std::uint64_t cachedSetSerial = 0;
     std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> cachedSets;
@@ -16301,6 +16457,13 @@ private:
     std::unordered_map<VkDescriptorSet, VkDescriptorPool> probeSetPool;
     std::vector<VkDescriptorPool> spare;
     std::vector<VkDescriptorPool> staticPools;
+    std::vector<VkDescriptorPool> tableMapStaticPools;
+    std::deque<std::pair<VkDescriptorPool, std::uint64_t>> retiredTableMapPools;
+    std::vector<VkDescriptorPool> spareTableMapPools;
+    std::uint32_t staticSetsAllocated = 0;
+    std::uint32_t tableMapStaticSets = 0;
+    std::uint64_t tableMapPoolEpoch = 0;
+    std::uint64_t tableMapStaticEpoch = 1;
     std::uint64_t mapRetireEpoch = 0;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> outputs;
     std::unordered_map<std::uint64_t, MapBuffer> maps;
