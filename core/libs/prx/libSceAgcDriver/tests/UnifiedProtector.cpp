@@ -764,6 +764,60 @@ void testPageHashGuarded() {
 
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
+
+void testTryCopyGuestAndStageBusyFilter() {
+    const auto base = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, 4u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Expect(base != 0u, "VirtualAlloc for testTryCopyGuestAndStageBusyFilter");
+    if (base == 0u) return;
+
+    std::memset(reinterpret_cast<void*>(base), 0x3cu, PageBytes);
+    std::memset(reinterpret_cast<void*>(base + PageBytes), 0xa5u, PageBytes);
+    std::vector<std::byte> copied(PageBytes + 137u);
+    Expect(MemoryCore::TryCopyGuest(base + 17u, copied.data(), copied.size()), "TryCopyGuest copies across readable page boundary");
+    Expect(copied.front() == std::byte{0x3cu} && copied.back() == std::byte{0xa5u}, "TryCopyGuest preserves copied bytes");
+
+    DWORD oldProtect = 0;
+    Expect(VirtualProtect(reinterpret_cast<void*>(base + 2u * PageBytes), PageBytes, PAGE_NOACCESS, &oldProtect) != 0, "VirtualProtect PAGE_NOACCESS for TryCopyGuest");
+    Expect(!MemoryCore::TryCopyGuest(base + 2u * PageBytes, copied.data(), 64u), "TryCopyGuest returns false on PAGE_NOACCESS");
+    Expect(!MemoryCore::TryCopyGuest(base + PageBytes + 100u, copied.data(), PageBytes), "TryCopyGuest returns false when copy crosses into PAGE_NOACCESS");
+    Expect(VirtualProtect(reinterpret_cast<void*>(base + 2u * PageBytes), PageBytes, PAGE_READWRITE, &oldProtect) != 0, "restore PAGE_READWRITE");
+
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(true);
+    core.Register(base, 2u * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    std::vector<std::byte> scratch(PageBytes, std::byte{0x77u});
+    core.StageBusy(base + 3u * PageBytes, scratch);
+
+    _putenv_s("APS5_NO_PROTECT_TRACKING", "");
+    _putenv_s("APS5_PROTECT_TRACKING", "1");
+    Expect(core.Install(), "install write faults for StageBusy filter test");
+    core.Protection().Track(nullptr);
+    void* handler = AddVectoredExceptionHandler(1, routeToGuestArena);
+    for (int round = 0; round < 6; ++round) {
+        *reinterpret_cast<volatile std::uint8_t*>(base + 16u) = static_cast<std::uint8_t>(0x10u + round);
+        static_cast<void>(core.ConsumeDirty());
+    }
+    const bool becameBusy = core.Pages().StateOf(base) == PageState::CpuDirty;
+    if (becameBusy) {
+        std::memcpy(scratch.data(), reinterpret_cast<const void*>(base), PageBytes);
+        core.StageBusy(base, scratch);
+        core.BumpConsumeEpoch();
+        const auto afterStaged = core.ConsumeDirty();
+        const bool reuploaded = std::any_of(afterStaged.begin(), afterStaged.end(), [&](const DirtyRange& r) { return r.address <= base && r.address + r.size > base; });
+        Expect(!reuploaded, "StageBusy updates busy hash through filter so unchanged page is not re-uploaded");
+        *reinterpret_cast<volatile std::uint8_t*>(base + 16u) = 0xeeu;
+        core.BumpConsumeEpoch();
+        const auto afterWrite = core.ConsumeDirty();
+        const bool dirtyAgain = std::any_of(afterWrite.begin(), afterWrite.end(), [&](const DirtyRange& r) { return r.address <= base && r.address + r.size > base; });
+        Expect(dirtyAgain, "modified busy page is detected after StageBusy");
+    }
+    RemoveVectoredExceptionHandler(handler);
+    core.Uninstall();
+    core.Unregister(base, 2u * PageBytes);
+    core.SetStagedHashes(false);
+    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+}
 #endif
 
 void testAnyBitSetAndNot64() {
@@ -1126,6 +1180,7 @@ int main() {
     testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen();
     testListedDirtyTransitionsBumpDirtyEpoch();
     testPageHashGuarded();
+    testTryCopyGuestAndStageBusyFilter();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

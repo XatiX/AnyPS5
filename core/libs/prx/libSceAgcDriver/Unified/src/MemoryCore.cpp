@@ -421,6 +421,10 @@ bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector:
     return ok;
 }
 
+bool MemoryCore::TryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes) {
+    return tryCopyGuest(address, destination, bytes);
+}
+
 bool MemoryCore::tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes) {
     if (bytes == 0u) return true;
     if (address == 0u || destination == nullptr) return false;
@@ -520,6 +524,9 @@ void MemoryCore::SetStagedHashes(bool enabled) {
         busyHashes.clear();
         busyHashFast.fill({});
         stagedHashes = enabled;
+        for (auto& word : busyFilter) word.store(0u, std::memory_order_relaxed);
+        busyHashCount.store(0u, std::memory_order_release);
+        stagedHashesActive.store(enabled, std::memory_order_release);
     }
     pages.ClearAllBusyChecked();
 }
@@ -542,11 +549,26 @@ void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
                 busyHashes.erase(page);
             }
         }
+        busyHashCount.store(busyHashes.size(), std::memory_order_release);
     }
     pages.ClearBusyChecked(address, size);
 }
 
 void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> bytes) {
+    if (bytes.empty() || !stagedHashesActive.load(std::memory_order_acquire) || busyHashCount.load(std::memory_order_acquire) == 0u) return;
+    const auto firstPage = address / PageBytes;
+    const auto lastPage = (address + std::min<std::uint64_t>(bytes.size() - 1u, UINT64_MAX - address)) / PageBytes;
+    if (lastPage - firstPage < 256u) {
+        bool anyBusy = false;
+        for (auto page = firstPage; page <= lastPage; ++page) {
+            const auto bit = page % (BusyFilterWords * 64u);
+            if ((busyFilter[bit / 64u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit % 64u))) != 0u) {
+                anyBusy = true;
+                break;
+            }
+        }
+        if (!anyBusy) return;
+    }
     const auto startAddress = address;
     const auto totalSize = bytes.size();
     bool cleared = false;
@@ -582,7 +604,13 @@ bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash
         if (epoch > fast.epoch) fast.epoch = epoch;
         return false;
     }
-    auto& observed = busyHashes[page];
+    auto [entry, inserted] = busyHashes.try_emplace(page);
+    if (inserted) {
+        const auto bit = page % (BusyFilterWords * 64u);
+        busyFilter[bit / 64u].fetch_or(std::uint64_t{1} << (bit % 64u), std::memory_order_seq_cst);
+        busyHashCount.store(busyHashes.size(), std::memory_order_release);
+    }
+    auto& observed = entry->second;
     if (!proven && observed == hash) {
         fast = {page, hash, epoch};
         return false;
@@ -625,10 +653,23 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     if (hashBusy && unlockedHash && hashesOutsideLocks && pages.BusyHashDue()) {
         const auto started = consumeClock();
         precomputeEpoch = consumeEpoch.load(std::memory_order_acquire);
-        for (const auto page : pages.BusyPages()) {
-            std::uint64_t hash = 0;
-            if (page == 0u || !Protector::Readable(page * PageBytes) || !tryPageHash(page, hash)) continue;
-            precomputed.emplace(page, hash);
+        const auto busyPages = pages.BusyPages();
+        thread_local std::vector<std::uint64_t> busyAddrs;
+        thread_local std::vector<std::uint8_t> busyReadable;
+        busyAddrs.clear();
+        busyAddrs.reserve(busyPages.size());
+        for (const auto page : busyPages) {
+            if (page != 0u) busyAddrs.push_back(page * PageBytes);
+        }
+        if (!busyAddrs.empty()) {
+            Protector::QueryReadableBatch(busyAddrs, busyReadable);
+            for (std::size_t index = 0; index < busyAddrs.size(); ++index) {
+                if (busyReadable[index] == 0u) continue;
+                const auto page = busyAddrs[index] / PageBytes;
+                std::uint64_t hash = 0;
+                if (!tryPageHash(page, hash)) continue;
+                precomputed.emplace(page, hash);
+            }
         }
         unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
     }
@@ -681,16 +722,32 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
     if (!watchedRanges.empty()) ranges.insert(ranges.end(), watchedRanges.begin(), watchedRanges.end());
     stage(2);
     okBegin = okEnd = 0;
-    for (const auto& [page, hash] : pages.TakeRearmedUnproven()) {
-        if (pages.StateOf(page * PageBytes) != PageState::CpuClean) continue;
-        std::uint64_t current = 0;
-        if (!Protector::Readable(page * PageBytes) || !tryPageHash(page, current)) {
-            unreadableHashes.fetch_add(1, std::memory_order_relaxed);
-            continue;
+    const auto rearmed = pages.TakeRearmedUnproven();
+    if (!rearmed.empty()) {
+        thread_local std::vector<std::uint64_t> rearmedAddrs;
+        thread_local std::vector<std::uint64_t> rearmedHashes;
+        thread_local std::vector<std::uint8_t> rearmedReadable;
+        rearmedAddrs.clear();
+        rearmedHashes.clear();
+        for (const auto& [page, hash] : rearmed) {
+            if (pages.StateOf(page * PageBytes) != PageState::CpuClean) continue;
+            rearmedAddrs.push_back(page * PageBytes);
+            rearmedHashes.push_back(hash);
         }
-        if (current == hash) continue;
-        ranges.push_back({page * PageBytes, PageBytes});
-        rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+        if (!rearmedAddrs.empty()) {
+            Protector::QueryReadableBatch(rearmedAddrs, rearmedReadable);
+            for (std::size_t index = 0; index < rearmedAddrs.size(); ++index) {
+                const auto page = rearmedAddrs[index] / PageBytes;
+                std::uint64_t current = 0;
+                if (rearmedReadable[index] == 0u || !tryPageHash(page, current)) {
+                    unreadableHashes.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (current == rearmedHashes[index]) continue;
+                ranges.push_back({page * PageBytes, PageBytes});
+                rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     stage(3);
     for (const auto page : unchanged) {
@@ -718,25 +775,43 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty() {
 void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
     if (!growsFaults()) return;
     constexpr std::uint64_t MaxPagesPerCall = 4096u;
+    constexpr std::size_t ChunkPages = 1024u;
+    thread_local std::vector<std::uint64_t> batchAddrs;
+    thread_local std::vector<std::uint8_t> batchReadable;
+    batchAddrs.clear();
     std::uint64_t hashedPages = 0;
+    const auto flush = [&] {
+        if (batchAddrs.empty()) return;
+        Protector::QueryReadableBatch(batchAddrs, batchReadable);
+        for (std::size_t index = 0; index < batchAddrs.size() && hashedPages < MaxPagesPerCall; ++index) {
+            if (batchReadable[index] == 0u) continue;
+            const auto page = batchAddrs[index] / PageBytes;
+            std::uint64_t hash = 0;
+            if (!tryPageHash(page, hash)) {
+                if (drawReadCosts) ++drawReadCosts->postFailed;
+                continue;
+            }
+            if (drawReadCosts) ++drawReadCosts->postHashes;
+            pages.StoreHash(page, hash);
+            ++hashedPages;
+        }
+        batchAddrs.clear();
+    };
     for (const auto& change : changes) {
+        if (hashedPages >= MaxPagesPerCall) return;
         if (change.protection != Protection::ReadOnly || change.size == 0) continue;
-        for (const auto& span : Protector::ReadableRanges(change.address, change.size)) {
-            const auto first = span.address / PageBytes;
-            const auto end = (span.address + span.size) / PageBytes;
-            for (auto page = first; page < end; ++page) {
+        const auto first = change.address / PageBytes;
+        const auto end = (change.address + change.size) / PageBytes;
+        for (auto page = first; page < end; ++page) {
+            batchAddrs.push_back(page * PageBytes);
+            const auto limit = std::min<std::size_t>(ChunkPages, static_cast<std::size_t>(MaxPagesPerCall - hashedPages));
+            if (batchAddrs.size() >= limit) {
+                flush();
                 if (hashedPages >= MaxPagesPerCall) return;
-                std::uint64_t hash = 0;
-                if (!tryPageHash(page, hash)) {
-                    if (drawReadCosts) ++drawReadCosts->postFailed;
-                    continue;
-                }
-                if (drawReadCosts) ++drawReadCosts->postHashes;
-                pages.StoreHash(page, hash);
-                ++hashedPages;
             }
         }
     }
+    flush();
 }
 
 void MemoryCore::reopenRacedDirty(std::span<const ProtectionChange> changes) {

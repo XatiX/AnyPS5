@@ -248,6 +248,7 @@ public:
     void ClearWhole(std::uint64_t address, std::uint64_t size) { pages.ClearWhole(address, size); }
     void MakeResident(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const { return pages.OwnedBy(address, size); }
+    static bool TryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     void Unregister(std::uint64_t address, std::uint64_t size);
     std::vector<DirtyRange> ConsumeDirty();
     static std::string ConsumeReport();
@@ -390,6 +391,10 @@ private:
     PageTable pages;
     std::mutex busyMutex;
     bool stagedHashes = false;
+    std::atomic<bool> stagedHashesActive{false};
+    std::atomic<std::size_t> busyHashCount{0};
+    static constexpr std::size_t BusyFilterWords = 4096;
+    std::array<std::atomic<std::uint64_t>, BusyFilterWords> busyFilter{};
     std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> busyHashes;
     struct BusyHashEntry {
         std::uint64_t page = 0;

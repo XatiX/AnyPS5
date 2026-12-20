@@ -3,12 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__linux__)
+#if defined(__linux__)
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -81,8 +76,7 @@ void removeDeferred(std::vector<FlatUpload>& pending, const Intervals& deferred)
 
 bool readBytes(std::byte* destination, const std::byte* source, std::size_t bytes) {
 #ifdef _WIN32
-    SIZE_T copied = 0;
-    return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
+    return MemoryCore::TryCopyGuest(reinterpret_cast<std::uintptr_t>(source), destination, bytes);
 #elif defined(__linux__)
     iovec local{destination, bytes};
     iovec remote{const_cast<std::byte*>(source), bytes};
