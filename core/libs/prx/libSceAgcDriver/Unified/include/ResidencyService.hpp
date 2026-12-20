@@ -176,6 +176,7 @@ private:
     void ensureSettleFunctions(const Graphics::Context& c);
     void recordReadBackCopies(VkCommandBuffer commands, PFN_vkCmdCopyBuffer copyFn, std::span<const PendingUpload> pieces, VkBuffer staging);
     std::vector<VkFence> settleFreeFences;
+    std::vector<VkCommandBuffer> settleFreeCmds;
     PFN_vkAllocateCommandBuffers settleAllocateFn = nullptr;
     PFN_vkBeginCommandBuffer settleBeginFn = nullptr;
     PFN_vkCmdCopyBuffer settleCopyFn = nullptr;

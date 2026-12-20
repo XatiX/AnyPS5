@@ -196,18 +196,24 @@ void ResidencyService::Detach() {
             cleanSlots();
         }
     }
-    if (!settleFreeFences.empty() && context.has_value() && settleDestroyFenceFn != nullptr) {
-        auto cleanFences = [&] {
-            for (const VkFence fence : settleFreeFences) {
-                if (fence != VK_NULL_HANDLE) settleDestroyFenceFn(context->device, fence, nullptr);
+    if ((!settleFreeFences.empty() || !settleFreeCmds.empty()) && context.has_value()) {
+        auto cleanPooled = [&] {
+            if (settleDestroyFenceFn != nullptr) {
+                for (const VkFence fence : settleFreeFences) {
+                    if (fence != VK_NULL_HANDLE) settleDestroyFenceFn(context->device, fence, nullptr);
+                }
             }
             settleFreeFences.clear();
+            if (settleFreeCmdFn != nullptr && !settleFreeCmds.empty() && context->settlePool != VK_NULL_HANDLE) {
+                settleFreeCmdFn(context->device, context->settlePool, static_cast<std::uint32_t>(settleFreeCmds.size()), settleFreeCmds.data());
+            }
+            settleFreeCmds.clear();
         };
         if (context->settleQueueMutex != nullptr) {
             std::lock_guard queueLock(*context->settleQueueMutex);
-            cleanFences();
+            cleanPooled();
         } else {
-            cleanFences();
+            cleanPooled();
         }
     }
     settleAllocateFn = nullptr;
@@ -564,7 +570,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
                     slot.fence = VK_NULL_HANDLE;
                 }
             }
-            if (ok) {
+            if (ok && slot.commands == VK_NULL_HANDLE) {
                 VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
                 allocate.commandPool = c.settlePool;
                 allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -635,13 +641,13 @@ bool ResidencyService::PollReadBack(AsyncReadBack& ticket, bool wait) {
             if (status == VK_NOT_READY) return false;
         }
         auto& slot = asyncReadBackSlots[ticket.slot];
-        if (slot.commands != VK_NULL_HANDLE) {
-            settleFreeCmdFn(c.device, c.settlePool, 1, &slot.commands);
-            slot.commands = VK_NULL_HANDLE;
-        }
         staging = std::move(slot.staging);
         slot.inUse = false;
         if (status != VK_SUCCESS) {
+            if (slot.commands != VK_NULL_HANDLE) {
+                settleFreeCmdFn(c.device, c.settlePool, 1, &slot.commands);
+                slot.commands = VK_NULL_HANDLE;
+            }
             if (slot.fence != VK_NULL_HANDLE) {
                 settleDestroyFenceFn(c.device, slot.fence, nullptr);
                 slot.fence = VK_NULL_HANDLE;
@@ -845,12 +851,17 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
     std::shared_lock gate(GuestMemory::SubmitGate());
     std::unique_lock queueLock(*c.settleQueueMutex);
     ensureSettleFunctions(c);
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = c.settlePool;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
     VkCommandBuffer commands = VK_NULL_HANDLE;
-    if (settleAllocateFn(c.device, &allocate, &commands) != VK_SUCCESS) return false;
+    if (!settleFreeCmds.empty()) {
+        commands = settleFreeCmds.back();
+        settleFreeCmds.pop_back();
+    } else {
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = c.settlePool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        if (settleAllocateFn(c.device, &allocate, &commands) != VK_SUCCESS) return false;
+    }
     const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     bool done = settleBeginFn(commands, &begin) == VK_SUCCESS;
     if (done) {
@@ -890,14 +901,16 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
         queueLock.lock();
         if (waited) {
             settleFreeFences.push_back(fence);
+            settleFreeCmds.push_back(commands);
         } else {
             settleDestroyFenceFn(c.device, fence, nullptr);
+            settleFreeCmdFn(c.device, c.settlePool, 1, &commands);
             done = false;
         }
-    } else if (fence != VK_NULL_HANDLE) {
-        settleDestroyFenceFn(c.device, fence, nullptr);
+    } else {
+        if (fence != VK_NULL_HANDLE) settleDestroyFenceFn(c.device, fence, nullptr);
+        settleFreeCmdFn(c.device, c.settlePool, 1, &commands);
     }
-    settleFreeCmdFn(c.device, c.settlePool, 1, &commands);
     return done;
 }
 
