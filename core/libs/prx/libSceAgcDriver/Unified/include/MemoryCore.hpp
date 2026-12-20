@@ -398,8 +398,9 @@ private:
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
     void noteHot(std::uint64_t page);
     void noteWriteBack(std::uint64_t page);
-    const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
-    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr);
+    void invalidateWriteBackStaging();
+    const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed, bool alreadyInvalidated = false);
+    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr, bool alreadyInvalidated = false);
     void resolverLoop();
 
     SrwMutex hashMutex;
@@ -497,6 +498,7 @@ private:
     std::vector<std::uint32_t> freeWriteBackSlots;
     const std::byte* writeBackBytes = nullptr;
     std::function<void()> writeBackInvalidate;
+    std::atomic<bool> hasWriteBackInvalidate{false};
     std::atomic<std::uint64_t> writeBackCopies{0};
     std::atomic<std::uint64_t> writeBackLanded{0};
     std::array<std::atomic<std::uint64_t>, 4> writeBackMisses{};

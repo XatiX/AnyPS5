@@ -1298,10 +1298,21 @@ void MemoryCore::SetWriteBackStaging(const std::byte* bytes, std::function<void(
     MemoryCoreHold lock(mutex);
     writeBackBytes = bytes;
     writeBackInvalidate = std::move(invalidate);
+    hasWriteBackInvalidate.store(static_cast<bool>(writeBackInvalidate), std::memory_order_release);
     writeBacks.clear();
     writeBackCount.store(0u, std::memory_order_release);
     freeWriteBackSlots.clear();
     for (std::uint32_t slot = WriteBackSlots; slot != 0; --slot) freeWriteBackSlots.push_back(slot - 1);
+}
+
+void MemoryCore::invalidateWriteBackStaging() {
+    if (!hasWriteBackInvalidate.load(std::memory_order_acquire) || writeBackCount.load(std::memory_order_relaxed) == 0u) return;
+    std::function<void()> fn;
+    {
+        MemoryCoreHold lock(mutex);
+        fn = writeBackInvalidate;
+    }
+    if (fn) fn();
 }
 
 void MemoryCore::noteWriteBack(std::uint64_t page) {
@@ -1378,15 +1389,16 @@ void MemoryCore::LandStagedPages(std::span<const std::uint64_t> stagedPages, std
     for (std::size_t index = 0; index < stagedPages.size(); ++index) {
         if (pages.StateOf(stagedPages[index]) == PageState::GpuOwned) views[index] = current->PatientView(stagedPages[index], PageBytes);
     }
+    invalidateWriteBackStaging();
     MemoryCoreHold lock(mutex);
     for (std::size_t index = 0; index < stagedPages.size(); ++index) {
         const auto page = stagedPages[index];
         if (pages.StateOf(page) != PageState::GpuOwned) continue;
-        static_cast<void>(landStaged(page, completed, *current, false, false, {}, views[index]));
+        static_cast<void>(landStaged(page, completed, *current, false, false, {}, views[index], true));
     }
 }
 
-const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t completed) {
+const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t completed, bool alreadyInvalidated) {
     const auto found = writeBacks.find(page);
     if (found == writeBacks.end()) {
         if (writeBackBytes != nullptr) writeBackMisses[0].fetch_add(1, std::memory_order_relaxed);
@@ -1405,7 +1417,7 @@ const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t comple
         return nullptr;
     }
     back.life = WriteBackLifetime;
-    if (writeBackInvalidate) writeBackInvalidate();
+    if (!alreadyInvalidated && writeBackInvalidate) writeBackInvalidate();
     if (back.source != host.load(std::memory_order_acquire) || back.source->View(page, PageBytes) != back.view || back.source->CurrentMapping() != back.mapping) {
         back.serial = 0;
         return nullptr;
@@ -1413,9 +1425,9 @@ const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t comple
     return writeBackBytes + static_cast<std::size_t>(back.slot) * PageBytes;
 }
 
-bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write, bool fromFault, std::span<const std::uint16_t> faultOffsets, std::byte* preResolvedView) {
+bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write, bool fromFault, std::span<const std::uint16_t> faultOffsets, std::byte* preResolvedView, bool alreadyInvalidated) {
     if (written.Pending(page, PageBytes) > completed) return false;
-    const auto* staged = stagedPage(page, completed);
+    const auto* staged = stagedPage(page, completed, alreadyInvalidated);
     if (staged == nullptr) return false;
     auto& back = writeBacks.at(page);
     if (back.source != &current || (preResolvedView != nullptr && preResolvedView != back.view)) {
@@ -1983,6 +1995,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     landable.reserve(candidateOwned.size());
     std::vector<std::uint64_t> lockTransitioned;
     std::uint64_t lockedPending = 0;
+    invalidateWriteBackStaging();
     {
         const bool timed = timesHolds();
         const auto lockStarted = timed ? holdNow() : 0;
@@ -2002,7 +2015,7 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
                 continue;
             }
             auto* preView = index < stagedViews.size() ? stagedViews[index] : nullptr;
-            const bool landed = tryStaged && landStaged(page, lockedCompleted, *current, false, false, {}, preView);
+            const bool landed = tryStaged && landStaged(page, lockedCompleted, *current, false, false, {}, preView, true);
             if (landed) continue;
             if (notesWriteBack) noteWriteBack(page);
             landable.push_back(page);
