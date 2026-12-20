@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_READBACKAHEAD_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_READBACKAHEAD_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -135,7 +136,7 @@ private:
     [[nodiscard]] std::uint64_t lastSeen(const BlockAge& age) const;
 
     Settings settings;
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::unordered_map<std::uint64_t, Entry> learned;
     std::atomic<std::size_t> learnedBlockCount{0};
     std::unordered_map<std::uint64_t, std::uint64_t> landed;

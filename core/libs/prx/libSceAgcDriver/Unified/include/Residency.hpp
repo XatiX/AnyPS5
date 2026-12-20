@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RESIDENCY_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RESIDENCY_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -183,7 +184,7 @@ private:
     ResidencyDevice& device;
     Keep keep = nullptr;
     std::uint64_t sharedPages = 0;
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     Ranges ranges;
     std::map<std::uint64_t, DeviceBuffer> segments;
     std::unordered_map<std::uint64_t, Held> bound;

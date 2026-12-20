@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <limits>
+#include <shared_mutex>
 
 namespace AgcDriver::Unified {
 
@@ -130,7 +131,7 @@ bool Residency::Cover(std::uint64_t address, std::uint64_t size, std::vector<Gue
 std::vector<GuestSpan> Residency::Covering(std::uint64_t address, std::uint64_t size) const {
     std::vector<GuestSpan> pieces;
     if (size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return pieces;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     const auto end = address + size;
     auto it = rangeOf(address);
     for (auto cursor = address; cursor < end; ++it) {
@@ -387,7 +388,7 @@ std::optional<DeviceSpan> Residency::Translate(std::uint64_t address, std::uint6
 std::uint64_t Residency::HeldPrefix(std::uint64_t address, std::uint64_t size) const {
     if (size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return 0;
     const auto end = address + size;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     auto it = rangeOf(address);
     auto cursor = address;
     std::uint64_t segment = ~std::uint64_t{0};
@@ -416,7 +417,7 @@ std::vector<ResidentPiece> Residency::ResidentPieces(std::uint64_t address, std:
     std::vector<ResidentPiece> pieces;
     if (size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return pieces;
     const auto end = address + size;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     auto it = ranges.upper_bound(address);
     if (it != ranges.begin() && std::prev(it)->second.end > address) --it;
     for (; it != ranges.end() && it->first < end; ++it) {
@@ -443,7 +444,7 @@ std::vector<ResidentPiece> Residency::ResidentPieces(std::uint64_t address, std:
 }
 
 std::optional<DeviceSpan> Residency::Base(std::uint64_t address) const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     const auto it = rangeOf(address);
     if (it == ranges.end()) return std::nullopt;
     const auto* segment = segmentOf(address);
@@ -453,7 +454,7 @@ std::optional<DeviceSpan> Residency::Base(std::uint64_t address) const {
 }
 
 std::uint64_t Residency::MirrorAddress(std::uint64_t address) const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     const auto* segment = segmentOf(address);
     return segment != nullptr ? segment->address + (address - segmentBase(address)) : 0u;
 }
@@ -644,7 +645,7 @@ void Residency::SetKeep(Keep next) {
 }
 
 ResidencyCounts Residency::Counts() const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return {ranges.size(), livePools, boundBytes, budget, boundCount, evictedCount, refusedCount, sharedPages, segments.size(), removals, sharedChunks, gapRanges};
 }
 

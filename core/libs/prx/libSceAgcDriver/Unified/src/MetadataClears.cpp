@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <shared_mutex>
 #include <string_view>
 #include <utility>
 
@@ -866,7 +867,7 @@ void MetadataClears::setPending(std::uint64_t address, Target& target, bool dcc,
 bool MetadataClears::Pending(std::uint64_t target, std::uint64_t bytes) const {
     const auto bit = pendingBit(target);
     if ((pendingMask[bit >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit & 63u))) == 0u) return false;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     const auto found = targets.find(target);
     return found != targets.end() && found->second.bytes == bytes && (found->second.dccPending || found->second.cmaskPending);
 }
@@ -881,7 +882,7 @@ bool MetadataClears::CanApplyOptimal(std::uint64_t address, const VulkanSurface&
     if (slices == 0u || slices > MaxOptimalSlices) return false;
     Target target;
     {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         const auto found = targets.find(address);
         if (found == targets.end() || (!found->second.dccPending && !found->second.cmaskPending)) return false;
         target = found->second;

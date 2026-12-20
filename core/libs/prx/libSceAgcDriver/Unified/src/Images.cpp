@@ -14,6 +14,7 @@
 #include <exception>
 #include <mutex>
 #include <map>
+#include <shared_mutex>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -304,8 +305,8 @@ std::shared_ptr<DeviceSurface> SurfaceDevice::CreateFromResource(const SurfaceKe
 }
 
 std::optional<Found> SurfaceTable::Find(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason) {
-    const bool needStorage = NeedsStorageShape(key);
     return findWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
+        const bool needStorage = NeedsStorageShape(key);
         if (revivesFromWords()) {
             const auto decoded = Graphics::TryDecodeTextureResource(words);
             if (decoded.rejection == nullptr) {
@@ -317,8 +318,8 @@ std::optional<Found> SurfaceTable::Find(const SurfaceKey& key, std::span<const s
 }
 
 std::optional<Found> SurfaceTable::FindFromResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason) {
-    const bool needStorage = NeedsStorageShape(key);
     return findWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
+        const bool needStorage = NeedsStorageShape(key);
         if (auto revived = takeParked(key, resource, true)) return revived;
         return needStorage ? device.CreateFromResourceWithUsage(key, resource, true, why) : device.CreateFromResource(key, resource, why);
     }, reason);
@@ -708,8 +709,8 @@ void SurfaceTable::noteRecreated(const SurfaceKey& key, const std::shared_ptr<De
 }
 
 std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<const std::uint32_t, 8> words, std::string& reason, bool requireStorage) {
-    const bool needStorage = requireStorage || NeedsStorageShape(key);
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
+        const bool needStorage = requireStorage || NeedsStorageShape(key);
         if (revivesFromWords()) {
             const auto decoded = Graphics::TryDecodeTextureResource(words);
             if (decoded.rejection == nullptr) {
@@ -721,8 +722,8 @@ std::shared_ptr<Surface> SurfaceTable::Create(const SurfaceKey& key, std::span<c
 }
 
 std::shared_ptr<Surface> SurfaceTable::CreateResource(const SurfaceKey& key, const Graphics::GuestTextureResource& resource, std::string& reason, bool requireStorage) {
-    const bool needStorage = requireStorage || NeedsStorageShape(key);
     return createWith(key, [&](std::string& why) -> std::shared_ptr<DeviceSurface> {
+        const bool needStorage = requireStorage || NeedsStorageShape(key);
         if (auto revived = takeParked(key, resource, needStorage)) return revived;
         return device.CreateFromResourceWithUsage(key, resource, needStorage, why);
     }, reason);
@@ -1041,8 +1042,14 @@ void SurfaceTable::Touch(Surface& surface) {
 }
 
 bool SurfaceTable::RefreshIfChanged(const std::shared_ptr<Surface>& surface) {
+    if (surface == nullptr) return false;
+    {
+        std::shared_lock lock(mutex);
+        if (surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
+        if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
+    }
     std::lock_guard lock(mutex);
-    if (surface == nullptr || surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
+    if (surface->retired || surface->gpuNewer || surface->mirrorStale || surface->state != State::Ready) return false;
     const auto serial = shared.Serial();
     if (!shared.ChangedSince(surface->key.address, surface->key.bytes, surface->stamp, OwnerOf(*surface))) return false;
     if (surface->speculative && !shared.ChangedByCpuSince(surface->key.address, surface->key.bytes, surface->stamp)) {
@@ -1224,7 +1231,7 @@ bool SurfaceTable::OccupiedIn(std::span<const std::pair<std::uint64_t, std::uint
 
 void SurfaceTable::NoteStorageShape(const SurfaceKey& key) {
     if (key.samples > 1u) return;
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(storageShapesMutex);
     if (storageShapes.size() >= 65536u) storageShapes.clear();
     storageShapes.insert(storageShapeKeyOf(key));
     storageShapeCount.store(storageShapes.size(), std::memory_order_release);
@@ -1233,12 +1240,12 @@ void SurfaceTable::NoteStorageShape(const SurfaceKey& key) {
 bool SurfaceTable::NeedsStorageShape(const SurfaceKey& key) const {
     if (key.samples > 1u) return false;
     if (storageShapeCount.load(std::memory_order_acquire) == 0u) return false;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(storageShapesMutex);
     return storageShapes.contains(storageShapeKeyOf(key));
 }
 
 void SurfaceTable::ClearStorageShapes() {
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(storageShapesMutex);
     storageShapes.clear();
     storageShapeCount.store(0u, std::memory_order_release);
 }

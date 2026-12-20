@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -99,7 +100,7 @@ private:
 
     const Graphics::Context context;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::map<std::uint64_t, Target> targets;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> spans;
     struct FlatSpan {

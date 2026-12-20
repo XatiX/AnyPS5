@@ -86,6 +86,7 @@ void RecordQueue::Push(Item item) {
 }
 
 std::optional<Item> RecordQueue::TryPop() {
+    if (!hasFront.load(std::memory_order_acquire)) return std::nullopt;
     std::lock_guard lock(mutex);
     if (items.empty()) return std::nullopt;
     auto item = std::move(items.front());
@@ -96,6 +97,7 @@ std::optional<Item> RecordQueue::TryPop() {
 }
 
 void RecordQueue::ForEachLeading(const std::function<bool(const Item&)>& visitor) const {
+    if (!hasFront.load(std::memory_order_acquire)) return;
     std::lock_guard lock(mutex);
     for (const auto& item : items) {
         if (!visitor(item)) break;
@@ -103,6 +105,7 @@ void RecordQueue::ForEachLeading(const std::function<bool(const Item&)>& visitor
 }
 
 bool RecordQueue::TryForEachLeading(const std::function<bool(const Item&)>& visitor) const {
+    if (!hasFront.load(std::memory_order_acquire)) return true;
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
     for (const auto& item : items) {
@@ -112,6 +115,7 @@ bool RecordQueue::TryForEachLeading(const std::function<bool(const Item&)>& visi
 }
 
 std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit, std::vector<std::shared_ptr<const Resolve::ResolvedDraw>>& out) const {
+    if (!hasFront.load(std::memory_order_acquire)) return 0u;
     std::lock_guard lock(mutex);
     if (skip >= items.size()) return 0u;
     const auto end = skip + std::min(limit, items.size() - skip);
@@ -123,6 +127,7 @@ std::size_t RecordQueue::CollectLeadingDraws(std::size_t skip, std::size_t limit
 }
 
 std::size_t RecordQueue::CollectLeadingPipelineOps(std::size_t skip, std::size_t limit, std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>& out) const {
+    if (!hasFront.load(std::memory_order_acquire)) return 0u;
     std::lock_guard lock(mutex);
     if (skip >= items.size()) return 0u;
     const auto end = skip + std::min(limit, items.size() - skip);

@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_IMAGES_HPP
 
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -229,7 +230,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint32_t> high;
     std::atomic<std::size_t> highCount{0};
     std::atomic<std::uint64_t> blocks{0};
-    mutable std::mutex highMutex;
+    mutable SrwMutex highMutex;
 };
 
 [[nodiscard]] bool MetadataRecords();
@@ -392,7 +393,7 @@ private:
     SurfaceDevice& device;
     const Events::ChangeLog& shared;
     const Events::ChangeLog& gpuWrites;
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::unordered_map<SurfaceKey, std::shared_ptr<Surface>, KeyHash> surfaces;
     std::unordered_map<SurfaceKey, std::weak_ptr<DeviceSurface>, KeyHash> recentlyRetired;
     std::unordered_map<SurfaceKey, std::string, KeyHash> recentlyRetiredWhy;
@@ -420,7 +421,7 @@ private:
     std::deque<std::pair<std::uint64_t, std::uint64_t>> createdLog;
     std::vector<std::pair<std::string, std::uint64_t>> refusals;
     std::uint64_t refusedImages = 0;
-    mutable std::mutex staleMutex;
+    mutable SrwMutex staleMutex;
     std::map<std::uint64_t, std::shared_ptr<Surface>> stale;
     struct StaleSpan {
         std::uint64_t begin = 0;
@@ -458,6 +459,7 @@ private:
         return {key.address, key.width, key.height, key.depth, key.mips, key.format};
     }
 
+    mutable SrwMutex storageShapesMutex;
     std::unordered_set<StorageShapeKey, StorageShapeKeyHash> storageShapes;
     std::atomic<std::size_t> storageShapeCount{0};
     TableCounts counts;

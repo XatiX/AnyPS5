@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include <shared_mutex>
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -324,11 +326,22 @@ bool Active() {
 }
 
 std::uint64_t ProgramHash(std::uint64_t codeAddress) {
-    static std::mutex mutex;
+    struct LocalHashEntry {
+        std::uint64_t address = 0;
+        std::uint64_t hash = 0;
+        bool valid = false;
+    };
+    thread_local std::array<LocalHashEntry, 64> localCache{};
+    const auto slot = static_cast<std::size_t>((codeAddress * 11400714819323198485ull) >> 58u) & 63u;
+    if (localCache[slot].valid && localCache[slot].address == codeAddress) return localCache[slot].hash;
+    static SrwMutex mutex;
     static std::unordered_map<std::uint64_t, std::uint64_t> hashes;
     {
-        std::lock_guard lock(mutex);
-        if (const auto found = hashes.find(codeAddress); found != hashes.end()) return found->second;
+        std::shared_lock lock(mutex);
+        if (const auto found = hashes.find(codeAddress); found != hashes.end()) {
+            localCache[slot] = {codeAddress, found->second, true};
+            return found->second;
+        }
     }
     std::uint64_t hash = codeAddress | UnreadableCode;
     std::uint64_t bytesHash = 0;
@@ -349,7 +362,9 @@ std::uint64_t ProgramHash(std::uint64_t codeAddress) {
     }
     {
         std::lock_guard lock(mutex);
-        if (!hashes.emplace(codeAddress, hash).second) return hash;
+        const auto [it, inserted] = hashes.emplace(codeAddress, hash);
+        localCache[slot] = {codeAddress, it->second, true};
+        if (!inserted) return it->second;
     }
     if (Active()) std::fprintf(stderr, "[recode-program] code 0x%llx hash %016llx bytes %016llx\n", static_cast<unsigned long long>(codeAddress), static_cast<unsigned long long>(hash), static_cast<unsigned long long>(bytesHash));
     return hash;
