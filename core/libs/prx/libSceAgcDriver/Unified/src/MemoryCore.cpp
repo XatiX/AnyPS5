@@ -622,14 +622,17 @@ void MemoryCore::SetStagedHashes(bool enabled) {
         stagedHashesActive.store(enabled, std::memory_order_release);
     }
     pages.ClearAllBusyChecked();
+    consumeEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
     if (!size) return;
     const auto first = address / PageBytes;
     const auto last = (address + std::min(size - 1, UINT64_MAX - address)) / PageBytes;
+    bool erased = false;
     {
         std::lock_guard lock(busyMutex);
+        const auto before = busyHashes.size();
         if (last - first > FastCacheSlots + busyHashes.size()) {
             std::erase_if(busyHashes, [&](const auto& entry) { return entry.first >= first && entry.first <= last; });
             for (auto& fast : busyHashFast) {
@@ -642,9 +645,11 @@ void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
                 busyHashes.erase(page);
             }
         }
+        erased = busyHashes.size() != before;
         busyHashCount.store(busyHashes.size(), std::memory_order_release);
     }
     pages.ClearBusyChecked(address, size);
+    if (erased) consumeEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -687,10 +692,20 @@ void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> byt
             bytes = bytes.subspan(count);
         }
     }
-    if (cleared) pages.ClearBusyChecked(startAddress, totalSize);
+    if (cleared) {
+        pages.ClearBusyChecked(startAddress, totalSize);
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+    }
 }
 
 bool MemoryCore::rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash) {
+    if (!proven && page != 0u) {
+        std::shared_lock lock(busyMutex);
+        const auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
+        if (fast.page == page && fast.hash == hash) {
+            return false;
+        }
+    }
     std::lock_guard lock(busyMutex);
     auto& fast = busyHashFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
     if (!proven && page != 0u && fast.page == page && fast.hash == hash) {
@@ -1614,6 +1629,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         return false;
     };
     bool opens = false;
+    bool anyTracked = false;
     for (auto page = address & ~(PageBytes - 1); page < end; page += PageBytes) {
         const auto state = pages.StateOf(page);
         if (state == PageState::GpuOwned || state == PageState::Arming) {
@@ -1621,6 +1637,8 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
             return false;
         }
         if (raced(state, page)) return false;
+        if (state == PageState::Untracked || state == PageState::Reserved) continue;
+        anyTracked = true;
         if (state != PageState::CpuClean) continue;
         if (shared(page)) {
             note(FastHostWrite::Shared);
@@ -1628,8 +1646,12 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         }
         opens = true;
     }
-    consumeEpoch.fetch_add(1, std::memory_order_release);
-    writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    if (opens || (anyTracked && pages.HasBusyIn(address, size))) {
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+    }
+    if (anyTracked) {
+        writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    }
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
     if (!opens) {

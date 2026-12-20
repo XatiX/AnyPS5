@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 
 namespace AgcDriver::Unified {
 
@@ -377,7 +378,7 @@ private:
         }
     }
 
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::array<std::atomic<Leaf*>, LeafCount> leaves{};
     std::array<std::atomic<std::uint64_t>, LeafCount / 64> leafPresent{};
     std::vector<std::unique_ptr<Leaf>> ownedLeaves;

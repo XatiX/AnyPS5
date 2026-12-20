@@ -5633,7 +5633,7 @@ private:
             }
             dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
             if (isWritten && mirrorPart("writes")) {
-                const auto subMark = TickClock::now();
+                const auto subMark = serveTimers ? TickClock::now() : TickClock::time_point{};
                 auto served = bytes;
                 const auto [noteAddress, noteBytes] = index < known.size() && index < infos.size() ? Resolve::KnownWriteSpan(infos[index], known[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
                 auto mapped = mirrorKnownWrite(address, bytes, serial, noteAddress, noteBytes);
@@ -5652,7 +5652,7 @@ private:
                     totals.knownWriteLookups++;
                     noteKnown(stage, Downgrades::Kind::KnownWriteRefused, index, address, bytes, 0u);
                 }
-                totals.serveSub[0] += elapsed(subMark);
+                if (serveTimers) totals.serveSub[0] += elapsed(subMark);
                 write(mapped != 0u ? mapped : zero, mapped != 0u ? served : 0u, mapped != 0u ? RecordPlans::KnownPath::WriteMirror : RecordPlans::KnownPath::Refused);
                 continue;
             }
@@ -15333,7 +15333,7 @@ private:
                     continue;
                 }
                 const auto& entry = consumedBusyCache[cacheSlot(range.first, range.second)];
-                if (entry.address == range.first && entry.bytes == range.second && entry.epoch == epoch && pages.NoFreshDirtyIn(range.first, range.second, 32768u, true)) {
+                if (entry.address == range.first && entry.bytes == range.second && entry.epoch == epoch && pages.NoFreshDirtyIn(range.first, range.second, CleanConsumePageLimit, true)) {
                     continue;
                 }
                 ranges[kept++] = range;
@@ -15344,7 +15344,7 @@ private:
         const auto consumed = RouteMemory::ConsumeIn(ranges, true);
         if (!rehashEveryDraw && consumed == 0u && core.ConsumeEpoch() == epoch) {
             for (const auto& range : ranges) {
-                if (range.second != 0u && pages.NoFreshDirtyIn(range.first, range.second, 32768u, true)) {
+                if (range.second != 0u && pages.NoFreshDirtyIn(range.first, range.second, CleanConsumePageLimit, true)) {
                     consumedBusyCache[cacheSlot(range.first, range.second)] = {range.first, range.second, epoch};
                 }
             }
