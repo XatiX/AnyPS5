@@ -542,6 +542,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
     std::uint32_t slotIndex = MaxAsyncReadBacks;
     bool ok = false;
     {
+        std::shared_lock gate(GuestMemory::SubmitGate());
         std::lock_guard queueLock(*c.settleQueueMutex);
         for (std::uint32_t i = 0; i < MaxAsyncReadBacks; ++i) {
             if (!asyncReadBackSlots[i].inUse) {
@@ -585,7 +586,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
                 VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers = &slot.commands;
-                ok = [&] { std::shared_lock gate(GuestMemory::SubmitGate()); return settleQueueSubmitFn(c.settleQueue, 1, &submit, slot.fence); }() == VK_SUCCESS;
+                ok = settleQueueSubmitFn(c.settleQueue, 1, &submit, slot.fence) == VK_SUCCESS;
             }
             if (ok) {
                 slot.inUse = true;
@@ -841,6 +842,7 @@ void ResidencyService::ReleaseInlineReadBack(InlineReadBack& readBack) {
 
 bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging) {
     const auto& c = *context;
+    std::shared_lock gate(GuestMemory::SubmitGate());
     std::unique_lock queueLock(*c.settleQueueMutex);
     ensureSettleFunctions(c);
     VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -878,11 +880,12 @@ bool ResidencyService::readOnSettleQueue(std::span<const PendingUpload> pieces, 
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &commands;
-        submitted = [&] { std::shared_lock gate(GuestMemory::SubmitGate()); return settleQueueSubmitFn(c.settleQueue, 1, &submit, fence); }() == VK_SUCCESS;
+        submitted = settleQueueSubmitFn(c.settleQueue, 1, &submit, fence) == VK_SUCCESS;
         done = submitted;
     }
     if (submitted) {
         queueLock.unlock();
+        gate.unlock();
         const bool waited = settleWaitForFencesFn(c.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
         queueLock.lock();
         if (waited) {
