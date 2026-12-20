@@ -11,8 +11,8 @@
 
 namespace AgcDriver::Unified::Images {
 
-inline constexpr VkDeviceSize PoolBlockBytes = VkDeviceSize{16} << 20u;
-inline constexpr VkDeviceSize PooledLimitBytes = VkDeviceSize{8} << 20u;
+inline constexpr VkDeviceSize PoolBlockBytes = VkDeviceSize{64} << 20u;
+inline constexpr VkDeviceSize PooledLimitBytes = VkDeviceSize{32} << 20u;
 inline constexpr VkDeviceSize DefaultDedicatedSpareBytes = VkDeviceSize{256} << 20u;
 
 struct PooledMemory {
