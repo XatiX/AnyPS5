@@ -107,28 +107,68 @@ bool registerRange(std::uint64_t begin, std::uint64_t end) {
     return true;
 }
 
+std::atomic<std::uint32_t> activeConsumePublishes{0};
+std::atomic<std::uint32_t> consumePublishWaiters{0};
+thread_local std::uint32_t localConsumePublishDepth = 0;
+
+struct ConsumePublishScope {
+    ConsumePublishScope() noexcept {
+        ++localConsumePublishDepth;
+        activeConsumePublishes.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ~ConsumePublishScope() noexcept {
+        --localConsumePublishDepth;
+        activeConsumePublishes.fetch_sub(1u, std::memory_order_seq_cst);
+        if (consumePublishWaiters.load(std::memory_order_seq_cst) != 0u) activeConsumePublishes.notify_all();
+    }
+    ConsumePublishScope(const ConsumePublishScope&) = delete;
+    ConsumePublishScope& operator=(const ConsumePublishScope&) = delete;
+};
+
+void waitForConsumePublishes() noexcept {
+    auto seen = activeConsumePublishes.load(std::memory_order_acquire);
+    if (seen <= localConsumePublishDepth) return;
+    if ((Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex()) return;
+    consumePublishWaiters.fetch_add(1u, std::memory_order_seq_cst);
+    seen = activeConsumePublishes.load(std::memory_order_seq_cst);
+    while (seen > localConsumePublishDepth) {
+        activeConsumePublishes.wait(seen, std::memory_order_acquire);
+        seen = activeConsumePublishes.load(std::memory_order_acquire);
+    }
+    consumePublishWaiters.fetch_sub(1u, std::memory_order_release);
+}
+
 void consumeMemory() {
     if (!Installed()) return;
     const auto start = std::chrono::steady_clock::now();
-    const auto ranges = MemoryCore::Get().ConsumeDirty();
-    if (Downgrades::Watching()) {
-        for (const auto& range : ranges) Downgrades::WatchTouch("a CPU-dirty range", range.address, range.size);
-        Downgrades::WatchPoll();
-    }
-    if (Mirror::WritesEnabled()) {
-        const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
-        UploadClash::CheckUploads(upload);
-        if (Images::DepthRecordsOn()) {
-            for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
-        }
+    MemoryCore::DeferredConsumeWork deferred;
+    std::vector<DirtyRange> ranges;
+    {
+        const ConsumePublishScope publishScope;
+        const auto writtenSeq = MemoryCore::Get().Written().Capture(0u).sequence;
+        ranges = MemoryCore::Get().ConsumeDirty(&deferred);
         if (Downgrades::Watching()) {
-            for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
+            for (const auto& range : ranges) Downgrades::WatchTouch("a CPU-dirty range", range.address, range.size);
+            Downgrades::WatchPoll();
         }
-        ResidencyService::Get().NoteDirty(upload);
+        if (Mirror::WritesEnabled()) {
+            const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
+            UploadClash::CheckUploads(upload);
+            if (Images::DepthRecordsOn()) {
+                for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+            }
+            if (Downgrades::Watching()) {
+                for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
+            }
+            ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, writtenSeq);
+        } else {
+            ResidencyService::Get().NoteDirty(ranges);
+        }
+    }
+    MemoryCore::Get().FinishConsume(deferred);
+    if (Mirror::WritesEnabled()) {
         MemoryCore::Get().LandAhead();
         MemoryCore::Get().LandOpened();
-    } else {
-        ResidencyService::Get().NoteDirty(ranges);
     }
     const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     auto& totals = Counts();
@@ -555,7 +595,7 @@ void ServeFaultPages(std::span<const std::uint64_t> pages) {
 }
 
 
-void LandGpuWrites(GuestRanges ranges) {
+void LandGpuWrites(GuestRanges ranges, std::span<const std::uint64_t> serials) {
     static const bool ahead = std::getenv("APS5_RECODE_NO_READBACK_AHEAD") == nullptr;
     if (!ahead || ranges.empty() || !ServesOwned()) return;
     static const bool landingsLocked = std::getenv("APS5_RECODE_LANDINGS_LOCKED") != nullptr;
@@ -563,7 +603,15 @@ void LandGpuWrites(GuestRanges ranges) {
     if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread() && (landingsLocked || !ResidencyService::Get().ReadsOffGpuMutex())) recordLock.lock();
     const auto pieces = ResidencyService::Get().ReadBack(ranges);
     auto& core = MemoryCore::Get();
-    for (const auto& piece : pieces) core.LandGpuWrite(piece.guest, piece.bytes, GuestMemory::OwnStoreTarget(piece.guest, piece.bytes.size()));
+    for (const auto& piece : pieces) {
+        std::uint64_t pieceSerial = 0;
+        const auto pieceEnd = piece.guest + piece.bytes.size();
+        for (std::size_t index = 0; index < ranges.size() && index < serials.size(); ++index) {
+            const auto [begin, size] = ranges[index];
+            if (begin < pieceEnd && piece.guest < begin + size && serials[index] > pieceSerial) pieceSerial = serials[index];
+        }
+        core.LandGpuWrite(piece.guest, piece.bytes, GuestMemory::OwnStoreTarget(piece.guest, piece.bytes.size()), pieceSerial);
+    }
 }
 
 void NoteDriverStore(std::uint64_t address, std::uint64_t bytes) {
@@ -636,30 +684,42 @@ void ConsumeNow() {
 
 std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex) {
     if (!Active() || !Installed() || !Mirror::WritesEnabled()) return 0;
-    const auto ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex);
-    if (ranges.empty()) return 0;
-    const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
-    UploadClash::CheckUploads(upload);
-    if (Images::DepthRecordsOn()) {
-        for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+    MemoryCore::DeferredConsumeWork deferred;
+    std::vector<DirtyRange> ranges;
+    {
+        const ConsumePublishScope publishScope;
+        ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred);
+        if (!ranges.empty()) {
+            const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
+            UploadClash::CheckUploads(upload);
+            if (Images::DepthRecordsOn()) {
+                for (const auto& range : upload) Images::Depths().NoteCpuWrites(range.address, range.size);
+            }
+            if (Downgrades::Watching()) {
+                for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by a consume of a draw's reads", range.address, range.size);
+            }
+            ResidencyService::Get().NoteDirty(upload);
+        }
     }
-    if (Downgrades::Watching()) {
-        for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by a consume of a draw's reads", range.address, range.size);
-    }
-    ResidencyService::Get().NoteDirty(upload);
+    if (!deferred.changes.empty() || !deferred.notifyRanges.empty()) MemoryCore::Get().FinishConsume(deferred);
     return ranges.size();
 }
 
 bool UploadsPending() {
-    return ServesOwned() && ResidencyService::Get().Pending();
+    if (!ServesOwned()) return false;
+    waitForConsumePublishes();
+    return ResidencyService::Get().Pending();
 }
 
 bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) {
-    return ServesOwned() && ResidencyService::Get().PendingOverlaps(overlaps);
+    if (!ServesOwned()) return false;
+    waitForConsumePublishes();
+    return ResidencyService::Get().PendingOverlaps(overlaps);
 }
 
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
     if (!ServesOwned()) return 0;
+    waitForConsumePublishes();
     const auto start = std::chrono::steady_clock::now();
     auto& service = ResidencyService::Get();
     const auto result = service.Record(commands, kept, true);

@@ -142,6 +142,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     clearMappedCache();
     MemoryCore::Get().SetStagedHashes(true);
     uploads->TrackBusy(MemoryCore::Get());
+    preparesOffRecordMutex.store(batchedBinds || (context->sparseQueue != VK_NULL_HANDLE && context->sparseQueueMutex != nullptr), std::memory_order_release);
     attached.store(true, std::memory_order_release);
     return true;
 }
@@ -226,6 +227,7 @@ void ResidencyService::Detach() {
     context.reset();
     windowDevice.store(0, std::memory_order_release);
     detaches.fetch_add(1, std::memory_order_relaxed);
+    preparesOffRecordMutex.store(false, std::memory_order_release);
     attached.store(false, std::memory_order_release);
     std::fprintf(stderr, "[recode-residency] detached from the replaced device; %zu ranges queued for the next device\n", queued.size());
 }
@@ -250,6 +252,29 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached()) return;
     const MemoryCore::OpensOwnedReads opens;
     uploads->NoteDirty(ranges);
+    if (served.empty() || bindBlocked.load(std::memory_order_acquire)) {
+        refreshPendingLocked();
+        return;
+    }
+    const auto now = frame.load(std::memory_order_relaxed);
+    for (const auto& range : ranges) {
+        auto it = served.upper_bound(range.address);
+        if (it == served.begin()) continue;
+        --it;
+        if (range.address < it->second) uploads->Prepare(range.address, std::min(range.size, it->second - range.address), now);
+    }
+    refreshPendingLocked();
+}
+
+void ResidencyService::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq) {
+    if (!Attached() || ranges.empty()) return;
+    if (Downgrades::Watching()) {
+        for (const auto& range : ranges) Downgrades::WatchTouch("any range queued for upload", range.address, range.size);
+    }
+    BindLock lock(*this, BindLock::Work::Prepare);
+    if (!Attached()) return;
+    const MemoryCore::OpensOwnedReads opens;
+    uploads->NoteDirtyUnlessWrittenAfter(ranges, writtenSeq);
     if (served.empty() || bindBlocked.load(std::memory_order_acquire)) {
         refreshPendingLocked();
         return;
@@ -1069,6 +1094,7 @@ void ResidencyService::SetBatchedBinds(bool enabled) {
     std::lock_guard lock(mutex);
     batchedBinds = enabled;
     if (device) device->SetBatched(enabled);
+    preparesOffRecordMutex.store(context.has_value() && (batchedBinds || (context->sparseQueue != VK_NULL_HANDLE && context->sparseQueueMutex != nullptr)), std::memory_order_release);
 }
 
 std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required) {

@@ -94,6 +94,7 @@ public:
     void SetView(View next);
     void SetAccessible(Accessible next);
     void NoteDirty(std::span<const DirtyRange> ranges);
+    void NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq);
     bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     std::vector<PendingUpload> Take();

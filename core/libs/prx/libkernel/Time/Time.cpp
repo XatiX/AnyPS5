@@ -132,6 +132,8 @@ struct GuestClockPause {
     std::atomic<bool> paused{false};
     std::atomic<std::uint64_t> pausedAt{0};
     std::atomic<std::uint64_t> pausedNanos{0};
+    std::atomic<std::uint64_t> pausedAtTicks{0};
+    std::atomic<std::uint64_t> pausedTicks{0};
 };
 
 GuestClockPause& ClockPause() {
@@ -176,10 +178,38 @@ bool HoldSleepsForHostStalls() {
 static std::uint64_t PausedRawMonotonicNanos() {
     auto& pause = ClockPause();
     for (;;) {
-        const auto sequence = pause.sequence.load();
+        const auto sequence = pause.sequence.load(std::memory_order_acquire);
         if ((sequence & 1u) != 0) continue;
-        const auto now = pause.paused.load() ? pause.pausedAt.load() : RawMonotonicNanos() - pause.pausedNanos.load();
-        if (pause.sequence.load() == sequence) return now;
+        const bool isPaused = pause.paused.load(std::memory_order_relaxed);
+        const auto floor = pause.pausedAt.load(std::memory_order_relaxed);
+        std::uint64_t now = floor;
+        if (!isPaused) {
+            const auto offset = pause.pausedNanos.load(std::memory_order_relaxed);
+            const auto raw = RawMonotonicNanos();
+            now = raw > offset ? raw - offset : 0ULL;
+            if (now < floor) now = floor;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (pause.sequence.load(std::memory_order_relaxed) == sequence) return now;
+    }
+}
+
+static std::uint64_t PausedReadTsc() {
+    auto& pause = ClockPause();
+    for (;;) {
+        const auto sequence = pause.sequence.load(std::memory_order_acquire);
+        if ((sequence & 1u) != 0) continue;
+        const bool isPaused = pause.paused.load(std::memory_order_relaxed);
+        const auto floor = pause.pausedAtTicks.load(std::memory_order_relaxed);
+        std::uint64_t now = floor;
+        if (!isPaused) {
+            const auto offset = pause.pausedTicks.load(std::memory_order_relaxed);
+            const auto raw = GuestCpu::ReadTsc();
+            now = raw > offset ? raw - offset : 0ULL;
+            if (now < floor) now = floor;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (pause.sequence.load(std::memory_order_relaxed) == sequence) return now;
     }
 }
 
@@ -194,10 +224,17 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth++ != 0) return;
-    pause.sequence.fetch_add(1);
-    pause.pausedAt.store(RawMonotonicNanos() - pause.pausedNanos.load());
-    pause.paused.store(true);
-    pause.sequence.fetch_add(1);
+    pause.sequence.fetch_add(1, std::memory_order_acq_rel);
+    const auto rawNanos = RawMonotonicNanos();
+    const auto rawTicks = GuestCpu::ReadTsc();
+    const auto offsetNanos = pause.pausedNanos.load(std::memory_order_relaxed);
+    const auto offsetTicks = pause.pausedTicks.load(std::memory_order_relaxed);
+    const auto nextAtNanos = rawNanos > offsetNanos ? rawNanos - offsetNanos : 0ULL;
+    const auto nextAtTicks = rawTicks > offsetTicks ? rawTicks - offsetTicks : 0ULL;
+    pause.pausedAt.store(std::max(nextAtNanos, pause.pausedAt.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+    pause.pausedAtTicks.store(std::max(nextAtTicks, pause.pausedAtTicks.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+    pause.paused.store(true, std::memory_order_relaxed);
+    pause.sequence.fetch_add(1, std::memory_order_release);
 }
 
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
@@ -229,10 +266,15 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth == 0 || --pause.depth != 0) return;
-    pause.sequence.fetch_add(1);
-    pause.pausedNanos.store(RawMonotonicNanos() - pause.pausedAt.load());
-    pause.paused.store(false);
-    pause.sequence.fetch_add(1);
+    pause.sequence.fetch_add(1, std::memory_order_acq_rel);
+    const auto rawNanos = RawMonotonicNanos();
+    const auto rawTicks = GuestCpu::ReadTsc();
+    const auto atNanos = pause.pausedAt.load(std::memory_order_relaxed);
+    const auto atTicks = pause.pausedAtTicks.load(std::memory_order_relaxed);
+    pause.pausedNanos.store(rawNanos > atNanos ? rawNanos - atNanos : 0ULL, std::memory_order_relaxed);
+    pause.pausedTicks.store(rawTicks > atTicks ? rawTicks - atTicks : 0ULL, std::memory_order_relaxed);
+    pause.paused.store(false, std::memory_order_relaxed);
+    pause.sequence.fetch_add(1, std::memory_order_release);
 }
 
 static std::uint64_t GetStartNanos() {
@@ -1158,7 +1200,7 @@ int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
 }
 
 uint64_t APS5_VABI sceKernelReadTsc(void) {
-    return GuestCpu::ReadTsc();
+    return PausedReadTsc();
 }
 
 std::uint64_t APS5_VABI HostTscFrequency_nid_no_patch() {

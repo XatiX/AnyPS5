@@ -358,7 +358,6 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     });
     if (!readable) return {0ull, true, true};
     if (physPtrTypes.empty()) return {0ull, false, false};
-    if (count == 0u) return {0ull, false, SpirvStoresThroughAddresses(words)};
     std::unordered_set<std::uint32_t> shaderDataVars;
     std::unordered_set<std::uint32_t> flattenedSrtVars;
     std::unordered_set<std::uint32_t> faultVars = std::move(namedFaultVars);

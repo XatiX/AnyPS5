@@ -1035,7 +1035,7 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
     Recheck outcome = Recheck::Refreshed;
     if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
         unindexLiveSpan(entry.bound, entry.noBacking);
-        if (fresh.owner != entry.bound.owner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
+        if (fresh.owner != entry.bound.owner || fresh.slotOwner != entry.bound.slotOwner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
         entry.bound = std::move(fresh);
         indexLiveSpan(entry.bound, entry.noBacking);
         ++counts.refreshes;

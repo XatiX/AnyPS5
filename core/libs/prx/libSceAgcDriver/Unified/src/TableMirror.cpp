@@ -348,7 +348,8 @@ bool TableMirror::fill(const Cached* base, Cached& out, std::string& reason) {
     out.complete = true;
     for (std::size_t index = 0; index < count; ++index) {
         const auto& request = out.requests[index];
-        if (base != nullptr && index < base->requests.size() && !base->placeholders[index] && sameRequest(request, base->requests[index]) && !overlapsAny(base->memory[index], changed)) {
+        const bool keptDeferred = deferredStable && base != nullptr && index < base->deferred.size() && base->deferred[index] && (request.flags & Heap::RequestFlag::Written) == 0u;
+        if (base != nullptr && index < base->requests.size() && !base->placeholders[index] && sameRequest(request, base->requests[index]) && (keptDeferred || !overlapsAny(base->memory[index], changed))) {
             out.slots[index] = base->slots[index];
             out.memory[index] = base->memory[index];
             out.owners[index] = base->owners[index];
@@ -378,25 +379,38 @@ void TableMirror::index(Cached& out) {
     for (std::size_t element = 0; element < count; ++element) {
         if (out.memory[element].bytes != 0u) out.uses.push_back({out.memory[element], false});
     }
-    out.spans = CoalescedSpans(out.uses);
-    out.regions.clear();
-    for (const auto& [begin, end] : out.spans) Events::ChangeLog::AppendRegions(begin, end - begin, out.regions);
-    std::sort(out.regions.begin(), out.regions.end());
-    out.regions.erase(std::unique(out.regions.begin(), out.regions.end()), out.regions.end());
+    const auto allSpans = CoalescedSpans(out.uses);
     out.uses.clear();
-    for (const auto& [begin, end] : boundsUses() ? BoundedSpans(out.spans, TableUseSpans) : out.spans) out.uses.push_back({{begin, end - begin}, false});
+    for (const auto& [begin, end] : boundsUses() ? BoundedSpans(allSpans, TableUseSpans) : allSpans) out.uses.push_back({{begin, end - begin}, false});
     std::vector<Heap::ImageUse> written;
     for (std::size_t element = 0; element < count; ++element) {
         if (out.memory[element].bytes != 0u && (out.requests[element].flags & Heap::RequestFlag::Written) != 0u) written.push_back({out.memory[element], true});
     }
     for (const auto& [begin, end] : CoalescedSpans(written)) out.uses.push_back({{begin, end - begin}, true});
+    const auto stableDeferred = [&](std::size_t element) {
+        return deferredStable && out.deferred[element] && (out.requests[element].flags & Heap::RequestFlag::Written) == 0u;
+    };
+    if (deferredStable) {
+        std::vector<Heap::ImageUse> watched;
+        watched.reserve(count);
+        for (std::size_t element = 0; element < count; ++element) {
+            if (out.memory[element].bytes != 0u && !stableDeferred(element)) watched.push_back({out.memory[element], false});
+        }
+        out.spans = CoalescedSpans(watched);
+    } else {
+        out.spans = allSpans;
+    }
+    out.regions.clear();
+    for (const auto& [begin, end] : out.spans) Events::ChangeLog::AppendRegions(begin, end - begin, out.regions);
+    std::sort(out.regions.begin(), out.regions.end());
+    out.regions.erase(std::unique(out.regions.begin(), out.regions.end()), out.regions.end());
     std::vector<std::uint32_t> spanOf(count, NoSpan);
     out.spanStarts.assign(out.spans.size() + 1u, 0u);
     out.pending.clear();
     for (std::size_t element = 0; element < count; ++element) {
         if (out.placeholders[element]) out.pending.push_back(static_cast<std::uint32_t>(element));
         const auto& memory = out.memory[element];
-        if (memory.bytes == 0u) continue;
+        if (memory.bytes == 0u || stableDeferred(element)) continue;
         const auto next = std::upper_bound(out.spans.begin(), out.spans.end(), memory.address, [](std::uint64_t address, const auto& span) { return address < span.first; });
         if (next == out.spans.begin()) continue;
         const auto span = static_cast<std::uint32_t>(std::prev(next) - out.spans.begin());
@@ -468,9 +482,10 @@ bool TableMirror::refillInPlace(Cached& entry, const SpanScan& scan, std::string
         bool deferred = false;
         const auto slot = refill.FillOne(entry.requests[element], reason, memory, owner, &deferred);
         if (slot == Heap::NoSlot) return false;
-        if (slot != entry.slots[element] || deferred != entry.deferred[element] || (deferred && std::binary_search(differing.begin(), differing.end(), element))) slotsChanged = true;
+        const bool deferredChanged = deferred != entry.deferred[element];
+        if (slot != entry.slots[element] || deferredChanged || (deferred && std::binary_search(differing.begin(), differing.end(), element))) slotsChanged = true;
         entry.deferred[element] = deferred;
-        if (memory.address != entry.memory[element].address || memory.bytes != entry.memory[element].bytes) memoryMoved = true;
+        if (memory.address != entry.memory[element].address || memory.bytes != entry.memory[element].bytes || (deferredStable && deferredChanged)) memoryMoved = true;
         entry.slots[element] = slot;
         entry.memory[element] = memory;
         entry.owners[element] = std::move(owner);
@@ -726,8 +741,6 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
         }
         return matched;
     };
-    static thread_local std::vector<std::uint32_t> matchScratch;
-    static thread_local std::vector<std::uint32_t> candidateMatchScratch;
     auto bestBase = base;
     std::size_t bestMatched = matchByHash(base->second, matchScratch);
     if (bestMatched < newCount && shapeIt != shapePredecessors.end()) {
@@ -761,7 +774,8 @@ bool TableMirror::inherit(const std::shared_ptr<const ShaderRecompiler::Resolved
     next.complete = true;
     for (std::size_t newIdx = 0; newIdx < newCount; ++newIdx) {
         const auto oldIdx = matchScratch[newIdx];
-        if (oldIdx != ~std::uint32_t{0} && !overlapsAny(base->second.memory[oldIdx], changed)) {
+        const bool keptDeferred = deferredStable && oldIdx != ~std::uint32_t{0} && base->second.deferred[oldIdx] && (next.requests[newIdx].flags & Heap::RequestFlag::Written) == 0u;
+        if (oldIdx != ~std::uint32_t{0} && (keptDeferred || !overlapsAny(base->second.memory[oldIdx], changed))) {
             next.slots[newIdx] = base->second.slots[oldIdx];
             next.memory[newIdx] = base->second.memory[oldIdx];
             next.owners[newIdx] = base->second.owners[oldIdx];

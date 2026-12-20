@@ -35,6 +35,7 @@ public:
     void Detach();
     void Add(std::uint64_t address, std::uint64_t size);
     void NoteDirty(std::span<const DirtyRange> ranges);
+    void NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq);
     bool Prepare(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::optional<DeviceSpan> Translate(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::uint64_t TranslateMapped(std::uint64_t address, std::uint64_t size) const;
@@ -75,6 +76,7 @@ public:
     void AdvanceFrame();
     void SetKeep(Residency::Keep next);
     void SetBatchedBinds(bool enabled);
+    [[nodiscard]] bool PreparesOffRecordMutex() const noexcept { return preparesOffRecordMutex.load(std::memory_order_acquire); }
     [[nodiscard]] bool ReadsOffGpuMutex() const;
     std::optional<DeviceSpan> MirrorSpan(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::uint64_t Frame() const { return frame.load(std::memory_order_relaxed); }
@@ -146,6 +148,7 @@ private:
     std::uint64_t ownerRanges = 0;
     std::atomic<std::uint64_t> frame{1};
     std::atomic<bool> attached{false};
+    std::atomic<bool> preparesOffRecordMutex{false};
     std::atomic<bool> bindBlocked{false};
     std::atomic<VkResult> bindFailure{VK_SUCCESS};
     std::atomic<bool> pendingWork{false};

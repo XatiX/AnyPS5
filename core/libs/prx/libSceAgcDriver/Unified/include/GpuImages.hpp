@@ -127,6 +127,7 @@ struct Bound {
     std::uint32_t slot = 0;
     std::uint32_t samplerSlot = 0;
     std::shared_ptr<const void> owner;
+    std::shared_ptr<const void> slotOwner;
     std::shared_ptr<const void> samplerOwner;
     std::function<bool()> current;
     std::function<bool()> refresh;

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_EVENTS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_EVENTS_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -39,11 +40,17 @@ public:
     static constexpr std::size_t Stripes = 32;
 
     void Add() noexcept { slots[Stripe()].value.fetch_add(1, std::memory_order_relaxed); }
+    void Add(std::size_t stripe) noexcept { slots[stripe].value.fetch_add(1, std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t Sum() const noexcept;
     static inline std::size_t Stripe() noexcept {
+#ifdef _WIN32
+        const auto tid = CurrentThreadIdFast();
+        return static_cast<std::size_t>(((tid >> 2u) * 0x9e3779b1u) >> 27u) & (Stripes - 1u);
+#else
         static std::atomic<std::size_t> next{0};
         static thread_local const std::size_t cached = next.fetch_add(1, std::memory_order_relaxed) & (Stripes - 1u);
         return cached;
+#endif
     }
 
 private:

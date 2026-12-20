@@ -408,7 +408,9 @@ void RunBdaContractTests() {
     {
         using AgcDriver::Graphics::SpirvAnalyzeKnownBuffers;
         const auto readAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaTestShader(0x1000, 32), 0u, 0u);
-        AgcDriver::Graphics::Require(!readAnalysis.unattributedStore && readAnalysis.writeOnlyMask == 0ull, "BDA read-only shader was flagged with an unattributed store");
+        AgcDriver::Graphics::Require(readAnalysis.unattributedRead && !readAnalysis.unattributedStore && readAnalysis.writeOnlyMask == 0ull, "BDA read-only shader with zero known buffers was not flagged with unattributedRead");
+        const auto headerOnlyZero = SpirvAnalyzeKnownBuffers(headerOnly, 0u, 0u);
+        AgcDriver::Graphics::Require(!headerOnlyZero.unattributedRead && !headerOnlyZero.unattributedStore && headerOnlyZero.writeOnlyMask == 0ull, "header-only module with zero known buffers flagged unattributed BDA access");
         const auto writeAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0u, 0u);
         AgcDriver::Graphics::Require(writeAnalysis.unattributedStore, "unattributed BDA write shader was not flagged with unattributedStore");
         const auto pureWriteAnalysis = SpirvAnalyzeKnownBuffers(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0u, 1u);

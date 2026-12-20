@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,6 +36,7 @@ struct ImageRef {
     std::uint64_t view = 0;
     std::uint32_t layout = 0;
     std::shared_ptr<const void> owner;
+    std::shared_ptr<const void> viewOwner{};
 };
 
 struct SlotCounts {
@@ -48,9 +50,11 @@ class SlotTable {
 public:
     explicit SlotTable(HeapDevice& device, std::uint32_t sampledSlots = SampledSlots, std::uint32_t samplerSlots = SamplerSlots, std::uint32_t storageSlots = StorageSlots);
 
-    [[nodiscard]] std::uint32_t ImageSlot(std::uint32_t kind, const ImageRef& image);
+    [[nodiscard]] std::uint32_t ImageSlot(std::uint32_t kind, const ImageRef& image, std::uint32_t minFreeSlots = 0u);
     [[nodiscard]] std::uint32_t SamplerSlot(std::uint64_t sampler, std::shared_ptr<const void> keep);
     [[nodiscard]] SlotCounts Counts() const;
+    [[nodiscard]] bool StoragePressure() const noexcept { return storagePressure.load(std::memory_order_acquire); }
+    std::size_t SweepStorage();
 
 private:
     struct SlotKey {
@@ -67,6 +71,16 @@ private:
     struct Entry {
         std::uint32_t index = 0;
         std::weak_ptr<const void> owner;
+        std::weak_ptr<const void> viewOwner;
+        std::vector<std::weak_ptr<const void>> extraOwners;
+
+        [[nodiscard]] bool Alive() const {
+            if (!owner.expired()) return true;
+            for (const auto& extra : extraOwners) {
+                if (!extra.expired()) return true;
+            }
+            return false;
+        }
     };
     struct KindSlots {
         std::unordered_map<SlotKey, Entry, SlotKeyHash> slots;
@@ -74,11 +88,15 @@ private:
         std::uint32_t next = 1;
     };
 
+    void updateStoragePressureLocked(std::uint32_t kind) noexcept;
+
     HeapDevice& device;
     std::uint32_t sampledSlots;
     std::uint32_t samplerSlots;
     std::uint32_t storageSlots;
     std::array<KindSlots, LastStorageKind + 1> kinds;
+    std::array<bool, LastStorageKind + 1> kindPressured{};
+    std::atomic<bool> storagePressure{false};
     std::unordered_map<std::uint64_t, std::uint32_t> samplers;
     std::vector<std::shared_ptr<const void>> keptSamplers;
     std::uint32_t nextSampler = FirstSamplerSlot;

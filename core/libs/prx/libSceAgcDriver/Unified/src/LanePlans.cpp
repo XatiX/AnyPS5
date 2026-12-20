@@ -634,10 +634,21 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         if (!relocate(*movedState, deltas) || !reachable(*movedState, deltas)) return fail(Check::TargetMemory);
     }
     const auto stageCount = plan.stages.size();
-    thread_local std::vector<std::vector<std::uint32_t>> userData;
-    thread_local std::vector<ShaderRecompiler::ShaderVertexStageInfo> vertices;
-    thread_local std::vector<Graphics::DecodeRead> reads;
-    thread_local ReadLists::RunState runState;
+    struct ReplayScratch {
+        std::vector<std::vector<std::uint32_t>> userData;
+        std::vector<ShaderRecompiler::ShaderVertexStageInfo> vertices;
+        std::vector<Graphics::DecodeRead> reads;
+        ReadLists::RunState runState;
+        std::vector<StageProgram> programs;
+        std::array<std::vector<Heap::ImageUse>, 8> movedImageUses{};
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+        std::vector<std::uint32_t> pattern;
+    };
+    thread_local ReplayScratch scratch;
+    auto& userData = scratch.userData;
+    auto& vertices = scratch.vertices;
+    auto& reads = scratch.reads;
+    auto& runState = scratch.runState;
     if (userData.size() < stageCount) userData.resize(stageCount);
     if (vertices.size() < stageCount) vertices.resize(stageCount);
     out = ResolvedDraw{operation, {}, {}, true};
@@ -666,7 +677,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         }
         if (VertexFormatHash(vertices[index]) != plan.stages[index].program.vertexKey) return fail(Check::Vertex);
     }
-    thread_local std::vector<StageProgram> programs;
+    auto& programs = scratch.programs;
     programs.clear();
     programs.resize(stageCount);
     std::array<bool, 8> stageMovedImage{};
@@ -754,7 +765,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     }
     std::size_t imageCount = 0;
     std::size_t tableUseCount = 0;
-    thread_local std::array<std::vector<Heap::ImageUse>, 8> movedImageUses{};
+    auto& movedImageUses = scratch.movedImageUses;
     for (std::size_t i = 0; i < movedImageUses.size(); ++i) movedImageUses[i].clear();
     out.stages.reserve(stageCount);
     for (std::size_t index = 0; index < stageCount; ++index) {
@@ -812,7 +823,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     out.imageBegin = out.uses.size();
     out.uses.reserve(out.uses.size() + tableUseCount + imageCount);
     if (tableUseCount != 0u) {
-        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
+        auto& held = scratch.held;
         held.clear();
         if (!plan.dispatch) {
             for (auto idx = out.targetBegin; idx < out.targetEnd; ++idx) held.emplace_back(out.uses[idx].address, out.uses[idx].address + out.uses[idx].size);
@@ -841,7 +852,7 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         for (const auto& use : usesVec) out.uses.push_back({use.memory.address, use.memory.bytes, use.write});
     }
     if (!plan.dispatch) {
-        thread_local std::vector<std::uint32_t> pattern;
+        auto& pattern = scratch.pattern;
         OverlapPattern(out, pattern);
         if (pattern != plan.overlaps) return Miss::TargetOverlap;
     }

@@ -772,11 +772,43 @@ void testReleaseKeepsExcludedAndSharedChunks() {
     Expect(residency.Translate(guest.base + ChunkBytes, 0x8000 + ChunkBytes).has_value() && residency.Translate(guest.base + 2 * ChunkBytes + 0x8000, 0x8000).has_value(), "the kept chunks still translate");
 }
 
+void testGuardedDirtyUploadSkipsNewerGpuWrite() {
+    auto& core = MemoryCore::Get();
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency, nullptr, &core.Written());
+    GuestBlock guest;
+    const auto base = guest.base;
+    residency.Add(base, ChunkBytes);
+    Expect(uploads.Prepare(base, PageBytes, 1), "guarded upload test page is resident");
+    static_cast<void>(uploads.Take());
+    core.Written().Discard(base, PageBytes);
+    const auto beforeSeq = core.Written().Capture(0u).sequence;
+    static_cast<void>(core.Written().Note(base + 0x100, 0x80, 10));
+    uploads.NoteDirtyUnlessWrittenAfter(std::array{DirtyRange{base, PageBytes}}, beforeSeq);
+    std::vector<FlatUpload> flat;
+    UploadByteSlab slab;
+    uploads.TakeFlat(flat, slab);
+    core.Written().Discard(base, PageBytes);
+    Expect(flat.size() == 2u &&
+           flat[0].guest == base && flat[0].dataSize == 0x100 &&
+           flat[1].guest == base + 0x180 && flat[1].dataSize == PageBytes - 0x180,
+           "guarded dirty upload carves out ranges written by the GPU after capture sequence");
+    const auto beforeDispatchSeq = core.Written().Capture(0u).sequence;
+    uploads.NoteDirtyUnlessWrittenAfter(std::array{DirtyRange{base, PageBytes}}, beforeDispatchSeq);
+    static_cast<void>(core.Written().Note(base, PageBytes, 11));
+    uploads.TakeFlat(flat, slab);
+    core.Written().Discard(base, PageBytes);
+    Expect(flat.size() == 1u && flat[0].guest == base && flat[0].dataSize == PageBytes,
+           "already-queued guarded CPU upload is preserved when a later dispatch notes a GPU write before RecordUploads");
+}
+
 int main() {
     testRejectedEvictionKeepsBytesAndSlot();
     testRejectedRemovePreservesSharedHolder();
     testReleaseKeepsPendingSlices();
     testBusyUploadReceipts();
+    testGuardedDirtyUploadSkipsNewerGpuWrite();
     testSupersededUpload(false);
     testSupersededUpload(true);
     testChangingUploadView(true);

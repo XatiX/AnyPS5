@@ -164,12 +164,14 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             static const bool hooked = [] {
                 Lanes().SetPrepare([](bool frameEnd) {
                     RouteMemory::ConsumeNow();
+                    MemoryCore::Get().BumpConsumeEpoch();
                     if (frameEnd) RouteMemory::AdvanceFrame();
                     StreamMemory::NoteSubmission();
                 });
                 return true;
             }();
             static_cast<void>(hooked);
+            MemoryCore::Get().BumpConsumeEpoch();
             const bool hasFlips = !submission.flips.empty();
             Lanes().Push(take(), true, hasFlips);
             Reports::Report();
@@ -177,6 +179,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         }
         const auto consumeStarted = FrameTimeline::Now();
         RouteMemory::ConsumeNow();
+        MemoryCore::Get().BumpConsumeEpoch();
         FrameTimeline::NoteConsume(consumeStarted);
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
     }

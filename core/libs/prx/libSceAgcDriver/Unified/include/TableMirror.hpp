@@ -77,6 +77,7 @@ private:
 class TableMirror {
 public:
     TableMirror(Heap::Refill& refill, const Events::ChangeLog& shared, const Events::ChangeLog& images) : refill(refill), shared(shared), images(images) {}
+    void SetDeferredStable(bool stable) { deferredStable = stable; }
 
     [[nodiscard]] std::shared_ptr<const Mirror> Build(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::string& reason, std::vector<Heap::ImageUse>* uses = nullptr);
     [[nodiscard]] MirrorCounts Counts() const { return counts; }
@@ -138,6 +139,9 @@ private:
     std::unordered_map<std::uint64_t, const void*> predecessors;
     std::unordered_map<std::uint64_t, std::vector<const void*>> shapePredecessors;
     std::vector<std::uint32_t> requestHashScratch;
+    std::vector<std::uint32_t> matchScratch;
+    std::vector<std::uint32_t> candidateMatchScratch;
+    bool deferredStable = false;
     std::uint64_t nextId = 1;
     std::size_t pruneAt = MirrorPruneFloor;
     MirrorCounts counts;

@@ -115,11 +115,14 @@ struct SurfaceAccess {
 [[nodiscard]] SurfaceAccess TrySurfaces();
 [[nodiscard]] Images::SurfaceTable* Surfaces();
 [[nodiscard]] std::shared_ptr<Images::Surface> BindDeferredRecord(const Heap::SlotRequest& request, std::uint32_t& slot);
-[[nodiscard]] std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer = 0);
+[[nodiscard]] std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer = 0, std::uint32_t reserveSlots = 0u, bool* heapFull = nullptr);
+[[nodiscard]] bool StorageHeapPressure();
+std::size_t SweepStorageHeap();
+void NoteStorageHeapFull();
 [[nodiscard]] bool StorageRecordShape(const Heap::SlotRequest& request);
 [[nodiscard]] bool SampledRecordsAll();
 [[nodiscard]] bool SampledRecordFor(std::uint64_t address, std::uint64_t bytes);
-[[nodiscard]] bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot);
+[[nodiscard]] bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot, std::shared_ptr<const void> viewOwner = {});
 [[nodiscard]] bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
 [[nodiscard]] bool BindSamplerSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner);
 

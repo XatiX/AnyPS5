@@ -456,6 +456,7 @@ std::uint64_t SurfaceTable::Reclaim(std::uint64_t bytes) {
 void SurfaceTable::evictEntryLocked(const SurfaceKey& key, const std::shared_ptr<Surface>& surface) {
     watchLife("evicted", *surface);
     surface->retired = true;
+    static_cast<void>(surface->ReleaseSlotOwner());
     RaiseGeneration(*surface);
     retiredSurfaces.push_back(surface);
     const auto serial = retirements.fetch_add(1, std::memory_order_release) + 1u;
@@ -1382,6 +1383,7 @@ void SurfaceTable::Retire(const std::shared_ptr<Surface>& surface, const char* w
     watchLife("retired", *surface, why);
     surface->retired = true;
     surface->gpuNewer = false;
+    static_cast<void>(surface->ReleaseSlotOwner());
     RaiseGeneration(*surface);
     if (recentlyRetired.size() >= 8192u) {
         recentlyRetired.clear();
@@ -1553,6 +1555,13 @@ std::pair<std::uint64_t, std::uint64_t> SurfaceTable::RetiredAlive() const {
         if (const auto surface = weak.lock()) bytes += surface->key.bytes;
     }
     return {retiredSurfaces.size(), bytes};
+}
+
+void SurfaceTable::ReleaseAllStorageSlotOwners() {
+    std::lock_guard lock(mutex);
+    for (const auto& [key, surface] : surfaces) {
+        if (surface != nullptr) static_cast<void>(surface->ReleaseStorageSlotOwner());
+    }
 }
 
 }

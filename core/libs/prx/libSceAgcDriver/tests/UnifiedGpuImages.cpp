@@ -1284,6 +1284,45 @@ void testLiveSpansNoBacking(const Fixture& fixture) {
     Expect(!directory.OverlapsLive(0x99990000ull, 0x99991000ull), "overlapsLive: retired unbounded entry still overlapped");
 }
 
+void testSlotOwnerHeldUntilRelease(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    const auto key = KeyOf(served, 0u, uses[0]);
+    GpuImages::Directory directory(32u, 64u);
+    directory.Advance(1u, 1u);
+    directory.Want(key, true);
+    auto sharedDevice = std::make_shared<int>(1);
+    auto firstLease = std::make_shared<int>(10);
+    std::weak_ptr<const void> weakFirst = firstLease;
+    auto secondLease = std::make_shared<int>(20);
+    std::weak_ptr<const void> weakSecond = secondLease;
+    bool current = true;
+    std::uint32_t bindCount = 0;
+    const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string&) {
+        ++bindCount;
+        out.slot = 42u;
+        out.samplerSlot = requests.sampled ? 7u : 0u;
+        out.owner = sharedDevice;
+        out.slotOwner = bindCount == 1u ? firstLease : secondLease;
+        out.current = [&] { return current; };
+        return true;
+    };
+    Expect(directory.Bind(binder, 1u) == 1u, "slotOwner: initial bind failed");
+    firstLease.reset();
+    Expect(!weakFirst.expired(), "slotOwner: live directory entry did not keep slotOwner alive");
+    current = false;
+    Expect(directory.Check(5u, binder) == 0u && bindCount == 2u, "slotOwner: same-slot refresh with rotated slotOwner did not refresh in place");
+    secondLease.reset();
+    Expect(!weakFirst.expired(), "slotOwner: same-slot refresh with same device owner dropped prior slotOwner before completion");
+    Expect(!weakSecond.expired(), "slotOwner: refreshed entry did not keep new slotOwner alive");
+    Expect(directory.Release(4u) == 0u && !weakFirst.expired(), "slotOwner: prior slotOwner released before its completion serial");
+    Expect(directory.Release(5u) == 1u && weakFirst.expired(), "slotOwner: prior slotOwner stayed alive past its completion serial");
+    Expect(directory.Retire([&](const GpuImages::Key& k) { return k == key; }, 8u) == 1u, "slotOwner: retire did not drop live entry");
+    Expect(!weakSecond.expired(), "slotOwner: retiring entry dropped slotOwner before completion");
+    Expect(directory.Release(7u) == 0u && !weakSecond.expired(), "slotOwner: retired slotOwner released early");
+    Expect(directory.Release(8u) == 1u && weakSecond.expired(), "slotOwner: retired slotOwner stayed alive past completion");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1318,6 +1357,7 @@ int main(int argc, char** argv) {
         testBindBenchmark(*served);
         testPrepareOnceSetCurrentAndPrimer(*served);
         testLiveSpansNoBacking(*served);
+        testSlotOwnerHeldUntilRelease(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;

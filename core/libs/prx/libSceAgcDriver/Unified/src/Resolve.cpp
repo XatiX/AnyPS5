@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -24,6 +25,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
@@ -53,10 +55,12 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace AgcDriver::Unified::Resolve {
@@ -1036,6 +1040,7 @@ public:
                 char name[16];
                 std::snprintf(name, sizeof(name), "rc builder %zu", i);
                 AgcDriver::DriverDetail::NameDriverThread(name);
+                HostStall::MarkGuestBlockingThread();
                 if (i == 0u) StartBuilderSampler();
                 worker();
             }).detach();
@@ -1117,6 +1122,7 @@ public:
         attachedShared.store(device, std::memory_order_release);
         attachedDevice.store(device.get(), std::memory_order_release);
         published.store(nullptr, std::memory_order_release);
+        publishedTable.store(nullptr, std::memory_order_release);
         mirror.reset();
         fastTables.fill({});
         fastLayouts.fill({});
@@ -1165,8 +1171,10 @@ public:
                 targetViews = std::make_unique<Images::TargetViews>(*context);
                 publishedSurfaces.store(surfaces.get(), std::memory_order_release);
             }
+            mirror->SetDeferredStable(surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll());
             hasRefill.store(true, std::memory_order_release);
             published.store(heap.get(), std::memory_order_release);
+            publishedTable.store(table.get(), std::memory_order_release);
             std::fprintf(stderr, "[recode-resolve] descriptor heap: %u sampled, %u storage, %u sampler slots\n", heap->SampledSlotCount(), heap->StorageSlotCount(), heap->SamplerSlotCount());
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[recode-resolve] descriptor heap unavailable: %s\n", error.what());
@@ -1458,18 +1466,15 @@ public:
     std::optional<Heap::Span> storageWrittenRead(const Heap::SlotRequest& request) {
         if ((request.flags & Heap::RequestFlag::Storage) != 0u) return std::nullopt;
         if (surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll()) return decodedSpanCached(request.words);
-        {
-            std::lock_guard lock(storageWrittenMutex);
-            if (storageWritten.empty()) return std::nullopt;
-        }
+        if (storageWrittenVersion.load(std::memory_order_acquire) == 0u) return std::nullopt;
         const auto span = decodedSpanCached(request.words);
-        if (!span.has_value()) return std::nullopt;
+        if (!span.has_value() || span->bytes == 0u) return std::nullopt;
         const auto begin = span->address;
         const auto end = begin + span->bytes;
-        std::lock_guard lock(storageWrittenMutex);
-        for (const auto& [writtenBegin, writtenEnd] : storageWritten) {
-            if (begin < writtenEnd && writtenBegin < end) return span;
-        }
+        std::shared_lock lock(storageWrittenMutex);
+        auto it = storageWritten.upper_bound(begin);
+        if (it != storageWritten.begin() && std::prev(it)->second > begin) return span;
+        if (it != storageWritten.end() && it->first < end) return span;
         return std::nullopt;
     }
 
@@ -1486,7 +1491,8 @@ public:
         return recordStorageShape((request.kind - Heap::LastSampledKind - 1u) % StorageShapes);
     }
 
-    std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer = 0) {
+    std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer = 0, std::uint32_t reserveSlots = 0u, bool* heapFull = nullptr) {
+        if (heapFull != nullptr) *heapFull = false;
         if (table == nullptr || record == nullptr) return nullptr;
         auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
         if (vulkan == nullptr) return noteRecordRefusal("storage surface without a Vulkan image");
@@ -1499,14 +1505,36 @@ public:
             if (wide && (!StorageRecordShape(request) || layer != 0u || record->retired || !record->seeded || record->state != Images::State::Ready)) return noteRecordRefusal("unprepared 64-bit atomic storage");
             const auto view = vulkan->ShapedStorageView(mip, storageShapeOf(shape), (request.flags & Heap::RequestFlag::UintView) != 0u, (request.flags & Heap::RequestFlag::Atomic) != 0u, why, layer + resource.baseArray, resource.format, wide);
             if (view == VK_NULL_HANDLE) return noteRecordRefusal(why);
-            slot = table->ImageSlot(request.kind, {reinterpret_cast<std::uint64_t>(view), static_cast<std::uint32_t>(VK_IMAGE_LAYOUT_GENERAL), record->device});
-            if (slot == Heap::NoSlot) return noteRecordRefusal("image heap full");
+            auto slotOwner = record->StorageSlotOwner();
+            if (slotOwner == nullptr) return noteRecordRefusal("retired storage surface");
+            slot = table->ImageSlot(request.kind, {reinterpret_cast<std::uint64_t>(view), static_cast<std::uint32_t>(VK_IMAGE_LAYOUT_GENERAL), std::move(slotOwner), record->device}, reserveSlots);
+            if (slot == Heap::NoSlot) {
+                if (heapFull != nullptr) {
+                    *heapFull = true;
+                    return nullptr;
+                }
+                return noteRecordRefusal("image heap full");
+            }
         } catch (const std::exception& error) {
             return noteRecordRefusal(std::string("storage record: ") + error.what());
         }
         std::lock_guard lock(recordMutex);
         storageRecords++;
         return record;
+    }
+
+    bool StorageHeapPressure() const noexcept {
+        const auto* current = publishedTable.load(std::memory_order_acquire);
+        return current != nullptr && current->StoragePressure();
+    }
+
+    std::size_t SweepStorageHeap() {
+        auto* current = publishedTable.load(std::memory_order_acquire);
+        return current != nullptr ? current->SweepStorage() : 0u;
+    }
+
+    void NoteStorageHeapFull() {
+        static_cast<void>(noteRecordRefusal("image heap full"));
     }
 
 private:
@@ -1516,9 +1544,9 @@ private:
     }
 
 public:
-    bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot) {
+    bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot, std::shared_ptr<const void> viewOwner = {}) {
         if (table == nullptr || view == 0u || owner == nullptr) return false;
-        slot = table->ImageSlot(request.kind, {view, layout, std::move(owner)});
+        slot = table->ImageSlot(request.kind, {view, layout, std::move(owner), std::move(viewOwner)});
         return slot != Heap::NoSlot;
     }
 
@@ -3114,6 +3142,18 @@ private:
     }
 
     void noteTargetWrites(std::span<const GuestUse> uses) {
+        bool anyMissing = false;
+        {
+            std::shared_lock lock(writtenTargetsMutex);
+            for (const auto& use : uses) {
+                if (!use.write || use.size == 0u) continue;
+                if (!writtenTargets.contains({use.address, use.size})) {
+                    anyMissing = true;
+                    break;
+                }
+            }
+        }
+        if (!anyMissing) return;
         std::lock_guard lock(writtenTargetsMutex);
         for (const auto& use : uses) {
             if (!use.write || use.size == 0u || !writtenTargets.emplace(use.address, use.size).second) continue;
@@ -3156,11 +3196,25 @@ private:
                 const GuestUse use{deferred.memory.address, deferred.memory.bytes, true};
                 if (const auto record = storageRecordFor(request)) static_cast<void>(Events::GpuWrites().Note(record->key.address, record->key.bytes, Images::OwnerOf(*record)));
                 else noteTargetWrites(std::span<const GuestUse>(&use, 1));
-                std::lock_guard lock(storageWrittenMutex);
-                const std::pair range{deferred.memory.address, deferred.memory.address + deferred.memory.bytes};
-                if (std::ranges::find(storageWritten, range) == storageWritten.end()) {
-                    storageWritten.push_back(range);
-                    storageWrittenVersion.fetch_add(1, std::memory_order_relaxed);
+                if (!(surfaces != nullptr && Images::OwnersEnabled() && SampledRecordsAll())) {
+                    const auto begin = deferred.memory.address;
+                    const auto end = begin + deferred.memory.bytes;
+                    if (end > begin) {
+                        std::lock_guard lock(storageWrittenMutex);
+                        auto it = storageWritten.upper_bound(begin);
+                        if (it != storageWritten.begin() && std::prev(it)->second >= begin) --it;
+                        if (it == storageWritten.end() || it->first > begin || it->second < end) {
+                            auto mergedBegin = begin;
+                            auto mergedEnd = end;
+                            while (it != storageWritten.end() && it->first <= mergedEnd) {
+                                mergedBegin = std::min(mergedBegin, it->first);
+                                mergedEnd = std::max(mergedEnd, it->second);
+                                it = storageWritten.erase(it);
+                            }
+                            storageWritten.emplace(mergedBegin, mergedEnd);
+                            storageWrittenVersion.fetch_add(1, std::memory_order_release);
+                        }
+                    }
                 }
             }
             return deferred;
@@ -3225,6 +3279,7 @@ private:
     std::unique_ptr<GpuImages::DeviceTable> gpuImages;
     std::unique_ptr<Heap::VulkanHeapDevice> heap;
     std::atomic<const Heap::VulkanHeapDevice*> published{nullptr};
+    std::atomic<Heap::SlotTable*> publishedTable{nullptr};
     std::unique_ptr<Images::VulkanSurfaceDevice> surfaceDevice;
     std::unique_ptr<Images::SurfaceTable> surfaces;
     std::atomic<Images::SurfaceTable*> publishedSurfaces{nullptr};
@@ -3296,10 +3351,16 @@ private:
     std::set<std::string> seenReasons;
     std::set<std::string> seenSurfaceReasons;
     std::set<std::uint64_t> missedTargets;
-    std::mutex writtenTargetsMutex;
-    std::set<std::pair<std::uint64_t, std::uint64_t>> writtenTargets;
-    std::mutex storageWrittenMutex;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> storageWritten;
+    struct RangePairHash {
+        std::size_t operator()(const std::pair<std::uint64_t, std::uint64_t>& range) const noexcept {
+            const auto h = range.first * 0x9e3779b97f4a7c15ull ^ (range.second * 0xc2b2ae3d27d4eb4full);
+            return static_cast<std::size_t>(h ^ (h >> 32u));
+        }
+    };
+    SrwMutex writtenTargetsMutex;
+    std::unordered_set<std::pair<std::uint64_t, std::uint64_t>, RangePairHash> writtenTargets;
+    SrwMutex storageWrittenMutex;
+    std::map<std::uint64_t, std::uint64_t> storageWritten;
     std::atomic<std::uint64_t> storageWrittenVersion{0};
     std::map<std::string, std::uint64_t> surfaceReasons;
     bool firstBuilt = false;
@@ -3368,6 +3429,7 @@ ResolveJobs& resolveJobs() {
 
 void resolveLoop() {
     AgcDriver::DriverDetail::NameDriverThread("rc resolve");
+    HostStall::MarkGuestBlockingThread();
     auto& jobs = resolveJobs();
     std::unique_lock lock(jobs.mutex);
     for (;;) {
@@ -3543,16 +3605,28 @@ std::shared_ptr<Images::Surface> BindDeferredRecord(const Heap::SlotRequest& req
     return shared().BindDeferredRecord(request, slot);
 }
 
-std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer) {
-    return shared().BindRecordSlot(request, std::move(record), slot, layer);
+std::shared_ptr<Images::Surface> BindRecordSlot(const Heap::SlotRequest& request, std::shared_ptr<Images::Surface> record, std::uint32_t& slot, std::uint32_t layer, std::uint32_t reserveSlots, bool* heapFull) {
+    return shared().BindRecordSlot(request, std::move(record), slot, layer, reserveSlots, heapFull);
+}
+
+bool StorageHeapPressure() {
+    return shared().StorageHeapPressure();
+}
+
+std::size_t SweepStorageHeap() {
+    return shared().SweepStorageHeap();
+}
+
+void NoteStorageHeapFull() {
+    shared().NoteStorageHeapFull();
 }
 
 bool StorageRecordShape(const Heap::SlotRequest& request) {
     return Resolver::StorageRecordShape(request);
 }
 
-bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot) {
-    return shared().BindViewSlot(request, view, layout, std::move(owner), slot);
+bool BindViewSlot(const Heap::SlotRequest& request, std::uint64_t view, std::uint32_t layout, std::shared_ptr<const void> owner, std::uint32_t& slot, std::shared_ptr<const void> viewOwner) {
+    return shared().BindViewSlot(request, view, layout, std::move(owner), slot, std::move(viewOwner));
 }
 
 bool BindImageSlot(const Heap::SlotRequest& request, std::uint32_t& slot, std::shared_ptr<const void>& owner) {

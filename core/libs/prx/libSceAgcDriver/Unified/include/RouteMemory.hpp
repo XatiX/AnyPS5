@@ -75,7 +75,7 @@ bool ServesOwned();
 bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::uint64_t size, OwnedSpan* span);
 [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> OwnedServedSince(std::uint64_t frame);
 void ServeFaultPages(std::span<const std::uint64_t> pages);
-void LandGpuWrites(GuestRanges ranges);
+void LandGpuWrites(GuestRanges ranges, std::span<const std::uint64_t> serials = {});
 bool ResidentDrawInputs();
 void NoteDriverStore(std::uint64_t address, std::uint64_t bytes);
 void NoteGpuWrites(GuestRanges ranges);

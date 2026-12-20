@@ -207,6 +207,7 @@ namespace {
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
     const HostStall::Scope stall(prepared.pending);
+    const HostStall::ClockPauseScope clockPause(prepared.pending);
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -957,7 +958,11 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> SourceHandleFor(const Shad
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, request);
     lock.unlock();
-    auto handle = PrepareShaderWithDiagnostics(request);
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+    {
+        const HostStall::ClockPauseScope clockPause;
+        handle = PrepareShaderWithDiagnostics(request);
+    }
     lock.lock();
     const auto duplicate = std::ranges::any_of(snapshot.prepared->entries, [&](const auto& existing) { return existing.codeOffset == codeOffset && existing.handle->artifact == handle->artifact; });
     if (!duplicate) snapshot.prepared->entries.push_back({codeOffset, handle});
@@ -1895,14 +1900,19 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, source);
     lock.unlock();
-    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle = PrepareAtUse(snapshot, codeOffset, source, key, deferPreparation);
-    invocationRequest = source;
-    invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
-    auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
-    if (!invocation.has_value()) {
-        handle = PrepareShaderWithDiagnostics(source);
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+    std::optional<ShaderRecompiler::PreparedShaderInvocation> invocation;
+    {
+        const HostStall::ClockPauseScope clockPause;
+        handle = PrepareAtUse(snapshot, codeOffset, source, key, deferPreparation);
+        invocationRequest = source;
         invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
         invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
+        if (!invocation.has_value()) {
+            handle = PrepareShaderWithDiagnostics(source);
+            invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
+            invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
+        }
     }
     if (!invocation.has_value()) throw std::runtime_error("AGC driver: an artifact prepared at use does not match its invocation");
     lock.lock();
@@ -2221,10 +2231,12 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
         const HostStall::Scope stall;
+        const HostStall::ClockPauseScope clockPause;
         prepared.settled.wait(lock, [&] { return !prepared.deferredPreparing; });
         return std::nullopt;
     }
     if (prepared.deferredAbis.empty()) return std::nullopt;
+    const HostStall::ClockPauseScope clockPause;
     std::vector<PreparedShaders::DeferredAbi> deferred;
     deferred.swap(prepared.deferredAbis);
     prepared.deferredPreparing = true;

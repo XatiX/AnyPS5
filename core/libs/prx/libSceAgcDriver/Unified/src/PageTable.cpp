@@ -323,7 +323,7 @@ std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address) {
     for (auto at = first; at <= last; ++at) {
         if (at == slot) continue;
         const auto bit = std::uint64_t{1} << (at % 64);
-        if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean || !test(region->hashed, at)) continue;
+        if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean || !test(region->hashed, at) || test(region->gpuWritten, at)) continue;
         if (!beginOpening(*region, at, true)) continue;
         region->unproven[at / 64].fetch_or(bit, std::memory_order_acq_rel);
         region->faultedPages.fetch_add(1, std::memory_order_acq_rel);
@@ -411,6 +411,7 @@ void PageTable::ClearBusyChecked(std::uint64_t address, std::uint64_t size) {
             const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
             const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
             region->busyChecked[at / 64u] &= ~mask;
+            region->busyChangedInEpoch[at / 64u] &= ~mask;
             at += span;
         }
     }
@@ -608,7 +609,8 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             const auto slot = slotOf(page);
             const auto bit = std::uint64_t{1} << (slot % 64);
             if ((region->listed[slot / 64].load(std::memory_order_relaxed) & bit) == 0) return true;
-            if ((region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
+            const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+            if (!pageGpuWritten && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0 && region->states[slot] == PageState::CpuDirty) return false;
             pages.push_back(page);
             return true;
         });
@@ -625,7 +627,8 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             unlist(page);
             continue;
         }
-        if (leavesBusy && region->busyUntil[slot] > frameEpoch && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0) {
+        const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
+        if (!pageGpuWritten && leavesBusy && region->busyUntil[slot] > frameEpoch && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0) {
             ++counts.busyLeftForFrame;
             if (parksBusy()) parkedBusy.push_back(page);
             else dirty.push_back(page);
@@ -648,7 +651,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         if (region->busyUntil[slot] != 0 && written && !written(page, false)) {
             ++counts.unchangedBusy;
             const auto epoch = framePaced ? frameEpoch : consumeEpoch;
-            if (region->busyUntil[slot] > epoch && epoch - region->lastConsume[slot] < (framePaced && windowed ? HistoryFrames : QuietEpochs)) {
+            if (!pageGpuWritten && region->busyUntil[slot] > epoch && epoch - region->lastConsume[slot] < (framePaced && windowed ? HistoryFrames : QuietEpochs)) {
                 dirty.push_back(page);
                 continue;
             }
@@ -665,8 +668,11 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         const auto gapSafe = [&] {
             for (auto gap = (ranges.back().address + ranges.back().size) / PageBytes; gap < page; ++gap) {
                 const auto* holder = regionOf(gap);
-                const auto state = holder == nullptr ? PageState::Untracked : holder->states[slotOf(gap)].load(std::memory_order_acquire);
+                if (holder == nullptr) return false;
+                const auto gSlot = slotOf(gap);
+                const auto state = holder->states[gSlot].load(std::memory_order_acquire);
                 if (state != PageState::CpuClean && state != PageState::CpuDirty) return false;
+                if ((holder->gpuWritten[gSlot / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (gSlot % 64))) != 0u) return false;
             }
             return true;
         };
@@ -678,11 +684,11 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         auto& busyUntil = region->busyUntil[slot];
         const auto epoch = framePaced ? frameEpoch : consumeEpoch;
         const auto streak = noteWritten(*region, page, epoch);
-        if (busyUntil > epoch) {
+        if (!pageGpuWritten && busyUntil > epoch) {
             dirty.push_back(page);
             continue;
         }
-        if (busyUntil == 0 && streak >= BusyAfterWrites) {
+        if (!pageGpuWritten && busyUntil == 0 && streak >= BusyAfterWrites) {
             setBusy(*region, slot, epoch + BusyConsumes);
             ++counts.keptBusy;
             if (written) static_cast<void>(written(page, true));
@@ -827,22 +833,42 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
             std::uint64_t now = 0;
             if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) continue;
         }
+        const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
         if (region->busyUntil[slot] != 0) {
             if (callbacks.written != nullptr && !callbacks.written(callbacks.context, page, false, idx)) {
                 const bool unreadable = callbacks.lastUnreadable != nullptr && *callbacks.lastUnreadable;
+                if (pageGpuWritten && !unreadable) {
+                    unlist(page);
+                    setBusy(*region, slot, 0u);
+                    forget(*region, slot);
+                    ++counts.rearmed;
+                    setState(page, PageState::CpuClean);
+                    appendChange(changes, page, Protection::ReadOnly);
+                    if (callbacks.unchanged != nullptr) callbacks.unchanged->push_back(page);
+                    continue;
+                }
                 if (skipEpoch != 0u && !wasUnproven && !unreadable) markBusyChecked(*region, slot, skipEpoch);
                 continue;
             }
-            if (skipEpoch != 0u) clearBusyChecked(*region, slot);
-            region->lastConsume[slot] = epoch;
-            if (streams) noteStreamWrite(*region, page);
+            if (pageGpuWritten) {
+                unlist(page);
+                setBusy(*region, slot, 0u);
+                forget(*region, slot);
+                ++counts.rearmed;
+                setState(page, PageState::CpuClean);
+                appendChange(changes, page, Protection::ReadOnly);
+            } else {
+                if (skipEpoch != 0u) markBusyChanged(*region, slot, skipEpoch);
+                region->lastConsume[slot] = epoch;
+                if (streams) noteStreamWrite(*region, page);
+            }
             if (!ranges.empty() && ranges.back().address + ranges.back().size == address) ranges.back().size += PageBytes;
             else ranges.push_back({address, PageBytes});
             ++counts.rangedPages;
             continue;
         }
         const auto streak = noteWritten(*region, page, epoch);
-        if (framePaced && streak >= BusyAfterWrites) {
+        if (!pageGpuWritten && framePaced && streak >= BusyAfterWrites) {
             setBusy(*region, slot, epoch + BusyConsumes);
             region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
             ++counts.keptBusy;
@@ -1401,25 +1427,24 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
     const auto end = endPage(address, bytes);
     for (auto page = firstPage(address); page < end;) {
         const auto* region = tracked(page);
+        if (region == nullptr) return false;
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        if (region != nullptr) {
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            if ((region->faulted[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
+            at += span;
+        }
+        if (region->watchedPages.load(std::memory_order_acquire) != 0u) {
             for (auto at = slot; at < stop;) {
                 const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
                 const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                if ((region->faulted[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
+                if ((region->watched[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
                 at += span;
             }
-            if (region->watchedPages.load(std::memory_order_acquire) != 0u) {
-                for (auto at = slot; at < stop;) {
-                    const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-                    const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-                    if ((region->watched[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
-                    at += span;
-                }
-            }
-            if (!CpuCacheProfile::AllBytesEqual(&region->states[slot], stop - slot, static_cast<std::uint8_t>(PageState::CpuClean))) return false;
         }
+        if (!CpuCacheProfile::AllBytesEqual(&region->states[slot], stop - slot, static_cast<std::uint8_t>(PageState::CpuClean))) return false;
         page += stop - slot;
     }
     std::atomic_thread_fence(std::memory_order_acquire);

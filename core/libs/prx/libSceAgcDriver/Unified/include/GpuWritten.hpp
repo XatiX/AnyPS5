@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUWRITTEN_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -37,7 +38,7 @@ public:
         std::uint64_t sequence = 0;
     };
     [[nodiscard]] Snapshot Capture(std::uint64_t completed) const;
-    [[nodiscard]] std::unique_lock<std::mutex> TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot);
+    [[nodiscard]] std::unique_lock<SrwMutex> TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot);
     std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy = WritePolicy::Normal);
     [[nodiscard]] bool MayNeedHostSettle(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool NeedsHostSettle(std::uint64_t address, std::uint64_t size) const;
@@ -46,8 +47,9 @@ public:
     [[nodiscard]] bool Empty() const { return !hasPieces.load(std::memory_order_acquire); }
     [[nodiscard]] bool Any(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<WrittenRange> In(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::vector<WrittenRange> InAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const;
     std::vector<WrittenRange> Take(std::uint64_t address, std::uint64_t size, std::uint64_t completed);
-    [[nodiscard]] std::unique_lock<std::mutex> TakeOpen(std::uint64_t address, std::uint64_t size, Snapshot snapshot, std::vector<WrittenRange>& taken);
+    [[nodiscard]] std::unique_lock<SrwMutex> TakeOpen(std::uint64_t address, std::uint64_t size, Snapshot snapshot, std::vector<WrittenRange>& taken);
     std::uint64_t Discard(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] GpuWrittenCounts Counts() const;
 
@@ -61,8 +63,8 @@ private:
     };
     using Pieces = std::map<std::uint64_t, Piece>;
 
-    static constexpr std::uint32_t RegionShift = 22u;
-    static constexpr std::size_t RegionBuckets = 1024u;
+    static constexpr std::uint32_t RegionShift = 18u;
+    static constexpr std::size_t RegionBuckets = 4096u;
     static constexpr std::size_t RegionWords = RegionBuckets / 64u;
 
     Pieces::iterator firstOverlapping(std::uint64_t begin);
@@ -71,7 +73,7 @@ private:
     void markRange(std::uint64_t begin, std::uint64_t end, std::int32_t delta);
     bool mayOverlap(std::uint64_t address, std::uint64_t end) const;
 
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     Pieces pieces;
     std::atomic<bool> hasPieces{false};
     std::atomic<bool> tracksHostWrites{false};

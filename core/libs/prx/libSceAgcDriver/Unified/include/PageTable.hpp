@@ -124,6 +124,7 @@ public:
         void (*prepare)(void* context, std::span<const std::uint64_t> pages, std::span<const std::uint8_t> checkMask) = nullptr;
         std::uint64_t skipBusyEpoch = 0u;
         bool* lastUnreadable = nullptr;
+        std::vector<std::uint64_t>* unchanged = nullptr;
     };
     std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
@@ -244,6 +245,7 @@ private:
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> busy{};
         std::uint64_t busyCheckedEpoch = 0;
         std::array<std::uint64_t, RegionPages / 64> busyChecked{};
+        std::array<std::uint64_t, RegionPages / 64> busyChangedInEpoch{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> watched{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unchangedOpen{};
         std::array<std::uint64_t, RegionPages> watchedLastWrite{};
@@ -302,14 +304,28 @@ private:
     void settle(Region& region, std::uint64_t page, bool listed);
     bool beginOpening(Region& region, std::size_t slot, bool requireHash);
     static void clearBusyChecked(Region& region, std::size_t slot) {
-        region.busyChecked[slot / 64u] &= ~(std::uint64_t{1} << (slot % 64u));
+        const auto mask = ~(std::uint64_t{1} << (slot % 64u));
+        region.busyChecked[slot / 64u] &= mask;
+        region.busyChangedInEpoch[slot / 64u] &= mask;
     }
     static void markBusyChecked(Region& region, std::size_t slot, std::uint64_t epoch) {
         if (region.busyCheckedEpoch != epoch) {
             region.busyChecked.fill(0u);
+            region.busyChangedInEpoch.fill(0u);
             region.busyCheckedEpoch = epoch;
         }
-        region.busyChecked[slot / 64u] |= std::uint64_t{1} << (slot % 64u);
+        const auto bit = std::uint64_t{1} << (slot % 64u);
+        if ((region.busyChangedInEpoch[slot / 64u] & bit) == 0u) region.busyChecked[slot / 64u] |= bit;
+    }
+    static void markBusyChanged(Region& region, std::size_t slot, std::uint64_t epoch) {
+        if (region.busyCheckedEpoch != epoch) {
+            region.busyChecked.fill(0u);
+            region.busyChangedInEpoch.fill(0u);
+            region.busyCheckedEpoch = epoch;
+        }
+        const auto bit = std::uint64_t{1} << (slot % 64u);
+        region.busyChecked[slot / 64u] &= ~bit;
+        region.busyChangedInEpoch[slot / 64u] |= bit;
     }
     std::uint8_t noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch);
     static void forget(Region& region, std::size_t slot);

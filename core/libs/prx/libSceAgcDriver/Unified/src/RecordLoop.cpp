@@ -20,6 +20,7 @@
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
@@ -850,7 +851,10 @@ public:
         storeBytes(context, address, std::as_bytes(std::span(&value, 1)));
     }
 #endif
-    ~Runner() { setDispatchPipelineWait(false); }
+    ~Runner() {
+        setDispatchPipelineWait(false);
+        setPipelineClockPause(false);
+    }
     Runner(const Runner&) = delete;
     Runner& operator=(const Runner&) = delete;
 
@@ -858,6 +862,7 @@ public:
         char name[16];
         std::snprintf(name, sizeof(name), "rc runner %x", static_cast<unsigned>(queue));
         AgcDriver::DriverDetail::NameDriverThread(name);
+        HostStall::MarkGuestBlockingThread();
         StartLoopSampler(queue);
         auto& items = QueueFor(queue);
         Attach();
@@ -898,11 +903,18 @@ public:
         requireResidency(item.operation.submission);
         auto& progress = *busy;
         stage("operation");
-        if (item.operation.submission != lastSubmission) {
-            lastSubmission = item.operation.submission;
-            MemoryCore::Get().BumpConsumeEpoch();
-        }
         lastWork = TickClock::now();
+        static thread_local std::uint32_t lastThreadQueue = ~0u;
+        static thread_local TickClock::time_point lastThreadEpochBump{};
+        if (item.operation.submission != lastSubmission || (parkable && queue != lastThreadQueue) || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(1))) {
+            lastSubmission = item.operation.submission;
+            lastThreadQueue = queue;
+            lastThreadEpochBump = lastWork;
+            MemoryCore::Get().BumpConsumeEpoch();
+        } else if (lastThreadEpochBump == TickClock::time_point{}) {
+            lastThreadQueue = queue;
+            lastThreadEpochBump = lastWork;
+        }
         noteSharedWork(lastWork);
         progress.busySubmission.store(item.operation.submission, std::memory_order_relaxed);
         progress.busyOffset.store(item.operation.packetOffset, std::memory_order_relaxed);
@@ -927,6 +939,7 @@ public:
                     parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
                 }
                 parked = std::move(item);
+                if (parkedForPipeline) setPipelineClockPause(true);
                 parkedSince = lastWork;
                 parkedWarned = lastWork;
                 progress.busySince.store(0, std::memory_order_release);
@@ -935,6 +948,10 @@ public:
             }
             stage("finishing an operation");
         } catch (const std::exception& error) {
+            parkNext = false;
+            parkedForPipeline = false;
+            setDispatchPipelineWait(false);
+            setPipelineClockPause(false);
             requireResidency(item.operation.submission);
             Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
             totals().refused.fetch_add(1, std::memory_order_relaxed);
@@ -997,9 +1014,11 @@ public:
             }
             parkedForPipeline = false;
             setDispatchPipelineWait(false);
+            setPipelineClockPause(false);
             StoryQueueParked_nid_no_patch(queue, false);
             auto item = std::move(*parked);
             parked.reset();
+            MemoryCore::Get().BumpConsumeEpoch();
             Step(std::move(item));
             return true;
         }
@@ -1031,6 +1050,7 @@ public:
         }
         auto item = std::move(*parked);
         parked.reset();
+        MemoryCore::Get().BumpConsumeEpoch();
         stage("finishing an operation");
         finish(item);
         CommandEncoder::Flush();
@@ -1549,6 +1569,7 @@ private:
                 return;
             }
         } else {
+            const HostStall::ClockPauseScope clockPause;
             Record::PrebuildDraw(device.graphicsContextRef(), *item.resolved);
         }
         std::lock_guard lock(RecordMutex());
@@ -1687,10 +1708,13 @@ private:
             return;
         }
         stage("dispatch precheck");
-        if (!Record::RecordDispatchPrecheck(context, device, *item.resolved, reason)) {
-            Record::RefuseUnrecorded("dispatch", codeOf(item), reason);
-            totals().refused.fetch_add(1, std::memory_order_relaxed);
-            return;
+        {
+            const HostStall::ClockPauseScope clockPause(!parkable);
+            if (!Record::RecordDispatchPrecheck(context, device, *item.resolved, reason)) {
+                Record::RefuseUnrecorded("dispatch", codeOf(item), reason);
+                totals().refused.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
         }
         std::lock_guard lock(RecordMutex());
         {
@@ -2071,6 +2095,7 @@ private:
             if (readable() && compares(Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)))) {
                 totals().waitsFromGuest.fetch_add(1, std::memory_order_relaxed);
                 MemoryCore::Get().BumpConsumeEpoch();
+                RouteMemory::ConsumeNow();
                 noteWait(operation, 'g', Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)), started);
                 return true;
             }
@@ -2205,8 +2230,17 @@ private:
         else Record::EndDispatchPipelineWait();
     }
 
+    void setPipelineClockPause(bool active) {
+        if (pipelineClockPaused == active) return;
+        pipelineClockPaused = active;
+        if (!HostStall::PauseClockForCompilation()) return;
+        if (active) KernelPauseGuestClock_nid_no_patch();
+        else KernelResumeGuestClock_nid_no_patch();
+    }
+
     bool parkedForPipeline = false;
     bool dispatchPipelineWaitNoted = false;
+    bool pipelineClockPaused = false;
     std::size_t aheadScanned = 0;
     std::uint64_t aheadPending = 0;
     TickClock::time_point parkedSince{};
@@ -2291,6 +2325,7 @@ std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool a
 
 void runSharedThread() {
     AgcDriver::DriverDetail::NameDriverThread("rc record");
+    HostStall::MarkGuestBlockingThread();
     CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Record, "rc record");
     CommandEncoder::AttachThisThread();
     auto& shared = sharedThread();

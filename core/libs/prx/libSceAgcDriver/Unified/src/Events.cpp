@@ -214,37 +214,38 @@ ChangeLog::Seen ChangeLog::read(const Bucket& bucket) const {
 
 bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp, std::uintptr_t owner, bool* exemptedOut) const {
     if (bytes == 0) return false;
+    const auto stripe = StripedCount::Stripe();
     if (stamp >= serial.load(std::memory_order_acquire)) {
-        queries.Add();
-        regionSkips.Add();
+        queries.Add(stripe);
+        regionSkips.Add(stripe);
         if (exemptedOut != nullptr) *exemptedOut = false;
         return false;
     }
-    queries.Add();
+    queries.Add(stripe);
     const auto firstRegion = address / RegionBytes;
     const auto lastRegion = (address + bytes - 1) / RegionBytes;
     bool regionMoved = lastRegion - firstRegion + 1 >= RegionCount;
     for (auto region = firstRegion; !regionMoved && region <= lastRegion; ++region) regionMoved = regions[regionOf(region * RegionBytes)].load(std::memory_order_acquire) > stamp;
     if (!regionMoved) {
-        regionSkips.Add();
+        regionSkips.Add(stripe);
         return false;
     }
     const auto first = address / BucketBytes;
     const auto last = (address + bytes - 1) / BucketBytes;
     if (last - first + 1 >= BucketCount) {
-        changed.Add();
+        changed.Add(stripe);
         return true;
     }
     if (owner == 0u) {
         for (auto index = first; index <= last; ++index) {
             if (index == first || index % BucketsPerBlock == 0) {
                 if (blocks[blockOf(index)].epoch.load(std::memory_order_acquire) > stamp) {
-                    changed.Add();
+                    changed.Add(stripe);
                     return true;
                 }
             }
             if (buckets[bucketOf(index * BucketBytes)].epoch.load(std::memory_order_acquire) > stamp) {
-                changed.Add();
+                changed.Add(stripe);
                 return true;
             }
         }
@@ -255,17 +256,17 @@ bool ChangeLog::ChangedSince(std::uint64_t address, std::uint64_t bytes, std::ui
         if (index == first || index % BucketsPerBlock == 0) {
             const auto& blk = blocks[blockOf(index)];
             if (blk.epoch.load(std::memory_order_acquire) > stamp && moved(read(blk), stamp, owner, exempted)) {
-                changed.Add();
+                changed.Add(stripe);
                 return true;
             }
         }
         const auto& bkt = buckets[bucketOf(index * BucketBytes)];
         if (bkt.epoch.load(std::memory_order_acquire) <= stamp || !moved(read(bkt), stamp, owner, exempted)) continue;
-        changed.Add();
+        changed.Add(stripe);
         return true;
     }
     if (exempted) {
-        ownerExempt.Add();
+        ownerExempt.Add(stripe);
         if (exemptedOut != nullptr) *exemptedOut = true;
     }
     return false;

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/Heap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
@@ -683,6 +684,107 @@ void testParkedShapeIndexUsageAndFindRevival() {
     Expect(blockRevived != nullptr && blockRevived->device.get() == blockDev && device.created == 3u, "MatchesUsage revives block-storage surface for requireStorage=false");
 }
 
+void testRetiredParkedSurfaceRecyclesHeapSlot() {
+    struct FakeHeapDevice final : public Heap::HeapDevice {
+        std::uint64_t writes = 0;
+        void WriteImage(std::uint32_t, std::uint32_t, std::uint64_t, std::uint32_t) override { ++writes; }
+        void WriteSampler(std::uint32_t, std::uint64_t) override { ++writes; }
+    };
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable surfaces(device, shared, gpuWrites);
+    FakeHeapDevice heapDevice;
+    Heap::SlotTable slots(heapDevice, 4u, 4u, 3u);
+    std::string reason;
+    const auto storageKind = Heap::LastSampledKind + 1u;
+
+    auto first = surfaces.Create(Key(0x410000000ull), words, reason, true);
+    auto second = surfaces.Create(Key(0x420000000ull), words, reason, true);
+    Expect(first != nullptr && second != nullptr, "created two storage surfaces for slot lease test");
+    if (first == nullptr || second == nullptr) return;
+
+    Expect(first->device.use_count() == 1, "SlotOwner does not inflate device use_count");
+    auto firstBatchKeep = first->SlotOwner();
+    auto secondBatchKeep = second->SlotOwner();
+    Expect(firstBatchKeep != nullptr && secondBatchKeep != nullptr, "fresh surfaces provide non-null SlotOwner");
+    Expect(first->device.use_count() == 1, "holding SlotOwner leaves device use_count at 1");
+
+    const auto slot1 = slots.ImageSlot(storageKind, {0x1001u, 1u, firstBatchKeep});
+    const auto slot2 = slots.ImageSlot(storageKind, {0x1002u, 1u, secondBatchKeep});
+    Expect(slot1 == 1u && slot2 == 2u, "two storage surfaces fill the 2 usable storage slots");
+
+    surfaces.Retire(first, "slot lease test retire");
+    Expect(first->SlotOwner() == nullptr, "Retire releases surface SlotOwner");
+    Expect(surfaces.ParkedMemory() == first->key.bytes, "retired surface device remains parked");
+    first.reset();
+
+    auto third = surfaces.Create(Key(0x430000000ull), words, reason, true);
+    Expect(third != nullptr, "created third storage surface");
+    if (third == nullptr) return;
+    Expect(slots.ImageSlot(storageKind, {0x1003u, 1u, third->SlotOwner()}) == Heap::NoSlot, "in-flight GPU batch lease pins slot until batch finishes");
+
+    firstBatchKeep.reset();
+    Expect(surfaces.ParkedMemory() == third->key.bytes, "retired device stays parked after batch releases lease");
+    const auto recycledSlot = slots.ImageSlot(storageKind, {0x1003u, 1u, third->SlotOwner()});
+    Expect(recycledSlot == slot1 && slots.Counts().recycled == 1u, "releasing batch lease recycles storage slot even while device stays parked");
+
+    auto promotedOldLease = third->RotateSlotOwner();
+    Expect(promotedOldLease != nullptr && third->SlotOwner() != nullptr && third->SlotOwner() != promotedOldLease, "RotateSlotOwner issues a distinct lease");
+    promotedOldLease.reset();
+    const auto rewritten = slots.ImageSlot(storageKind, {0x1003u, 1u, third->SlotOwner()});
+    Expect(rewritten == recycledSlot && slots.Counts().recycled == 2u, "expired rotated lease forces descriptor rewrite on same view handle");
+}
+
+void testStorageSlotOwnerIndependentOfSampled() {
+    struct FakeHeapDevice : Heap::HeapDevice {
+        void WriteImage(std::uint32_t, std::uint32_t, std::uint64_t, std::uint32_t) override {}
+        void WriteSampler(std::uint32_t, std::uint64_t) override {}
+    };
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable surfaces(device, shared, gpuWrites);
+    FakeHeapDevice heapDevice;
+    Heap::SlotTable slots(heapDevice, 4u, 4u, 3u);
+    std::string reason;
+    const auto sampledKind = Heap::FirstImageKind;
+    const auto storageKind = Heap::LastSampledKind + 1u;
+
+    auto first = surfaces.Create(Key(0x510000000ull), words, reason, true);
+    auto second = surfaces.Create(Key(0x520000000ull), words, reason, true);
+    auto third = surfaces.Create(Key(0x530000000ull), words, reason, true);
+    Expect(first != nullptr && second != nullptr && third != nullptr, "created three live surfaces for independent storage lease test");
+    if (first == nullptr || second == nullptr || third == nullptr) return;
+
+    auto firstStorage = first->StorageSlotOwner();
+    auto secondStorage = second->StorageSlotOwner();
+    Expect(firstStorage != nullptr && firstStorage != first->SlotOwner(), "StorageSlotOwner is distinct from sampled SlotOwner");
+    Expect(first->PeekStorageSlotOwner() == firstStorage, "PeekStorageSlotOwner observes active storage lease");
+    Expect(slots.ImageSlot(sampledKind, {0x2001u, 1u, first->SlotOwner()}) == 1u, "first sampled slot binds");
+    Expect(slots.ImageSlot(sampledKind, {0x2002u, 1u, second->SlotOwner()}) == 2u, "second sampled slot binds");
+    const auto storageSlot1 = slots.ImageSlot(storageKind, {0x3001u, 1u, firstStorage});
+    const auto storageSlot2 = slots.ImageSlot(storageKind, {0x3002u, 1u, secondStorage});
+    Expect(storageSlot1 == 1u && storageSlot2 == 2u, "two live surfaces fill both usable storage slots");
+
+    secondStorage.reset();
+    surfaces.ReleaseAllStorageSlotOwners();
+    Expect(first->SlotOwner() != nullptr && second->SlotOwner() != nullptr, "ReleaseAllStorageSlotOwners preserves sampled SlotOwner");
+    Expect(first->PeekStorageSlotOwner() == nullptr && second->PeekStorageSlotOwner() == nullptr, "ReleaseAllStorageSlotOwners drops surface storage leases");
+    Expect(slots.SweepStorage() == 1u, "SweepStorage frees idle storage slot while in-flight batch lease stays pinned");
+    Expect(slots.ImageSlot(sampledKind, {0x2003u, 1u, third->SlotOwner()}) == 3u, "sampled slots of live surfaces remain intact");
+
+    const auto recycled = slots.ImageSlot(storageKind, {0x3003u, 1u, third->StorageSlotOwner()});
+    Expect(recycled == storageSlot2, "third surface reuses idle second surface storage slot while second stays live");
+
+    first->RestoreStorageSlotOwner(firstStorage);
+    Expect(first->PeekStorageSlotOwner() == firstStorage, "RestoreStorageSlotOwner reattaches preserved active-table lease");
+    surfaces.Retire(first, "independent storage lease retire");
+    Expect(first->SlotOwner() == nullptr && first->StorageSlotOwner() == nullptr, "Retire clears both sampled and storage slot owners");
+    first->RestoreStorageSlotOwner(firstStorage);
+    Expect(first->PeekStorageSlotOwner() == nullptr, "RestoreStorageSlotOwner refuses retired surface");
+}
+
 int main() {
     testMultisampleKeys();
     testBudgetDropsLeastRecentlyUsed();
@@ -704,6 +806,8 @@ int main() {
     testBucketOverlapBoundariesAndLargeQueries();
     testDedicatedSpareReuseAndRelease();
     testParkedShapeIndexUsageAndFindRevival();
+    testRetiredParkedSurfaceRecyclesHeapSlot();
+    testStorageSlotOwnerIndependentOfSampled();
     if (failures != 0) return 1;
     std::printf("unified images tests passed\n");
     return 0;

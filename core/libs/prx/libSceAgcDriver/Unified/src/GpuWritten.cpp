@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
 #include <algorithm>
 #include <limits>
+#include <shared_mutex>
 
 namespace AgcDriver::Unified {
 
@@ -165,11 +166,11 @@ std::uint64_t GpuWritten::TakeNoted(std::uint64_t address, std::uint64_t size, s
 }
 
 GpuWritten::Snapshot GpuWritten::Capture(std::uint64_t completed) const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return {completed, nextSequence};
 }
 
-std::unique_lock<std::mutex> GpuWritten::TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot) {
+std::unique_lock<SrwMutex> GpuWritten::TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot) {
     std::unique_lock lock(mutex);
     const auto end = endOf(address, size);
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) {
@@ -186,7 +187,7 @@ std::uint64_t GpuWritten::Pending(std::uint64_t address, std::uint64_t size) con
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return 0;
     const auto end = endOf(address, size);
     if (!mayOverlap(address, end)) return 0;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     std::uint64_t serial = 0;
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) serial = std::max(serial, it->second.serial);
     return serial;
@@ -196,7 +197,7 @@ bool GpuWritten::Any(std::uint64_t address, std::uint64_t size) const {
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return false;
     const auto end = endOf(address, size);
     if (!mayOverlap(address, end)) return false;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     const auto it = firstOverlapping(address);
     return it != pieces.end() && it->first < end;
 }
@@ -206,8 +207,20 @@ std::vector<WrittenRange> GpuWritten::In(std::uint64_t address, std::uint64_t si
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return ranges;
     const auto end = endOf(address, size);
     if (!mayOverlap(address, end)) return ranges;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) ranges.push_back({std::max(it->first, address), std::min(it->second.end, end), it->second.serial});
+    return ranges;
+}
+
+std::vector<WrittenRange> GpuWritten::InAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const {
+    std::vector<WrittenRange> ranges;
+    if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return ranges;
+    const auto end = endOf(address, size);
+    if (!mayOverlap(address, end)) return ranges;
+    std::shared_lock lock(mutex);
+    for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) {
+        if (it->second.lastNote > afterSequence) ranges.push_back({std::max(it->first, address), std::min(it->second.end, end), it->second.serial});
+    }
     return ranges;
 }
 
@@ -222,7 +235,7 @@ std::vector<WrittenRange> GpuWritten::Take(std::uint64_t address, std::uint64_t 
     return taken;
 }
 
-std::unique_lock<std::mutex> GpuWritten::TakeOpen(std::uint64_t address, std::uint64_t size, Snapshot snapshot, std::vector<WrittenRange>& taken) {
+std::unique_lock<SrwMutex> GpuWritten::TakeOpen(std::uint64_t address, std::uint64_t size, Snapshot snapshot, std::vector<WrittenRange>& taken) {
     std::unique_lock lock(mutex);
     taken.clear();
     counts.takenBytes += carve(address, endOf(address, size), snapshot.completed, &taken, 0, snapshot.sequence);
@@ -238,7 +251,7 @@ bool GpuWritten::MayNeedHostSettle(std::uint64_t address, std::uint64_t size) co
 bool GpuWritten::NeedsHostSettle(std::uint64_t address, std::uint64_t size) const {
     if (!MayNeedHostSettle(address, size)) return false;
     const auto end = endOf(address, size);
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) {
         if (it->second.policy == WritePolicy::SettleBeforeHostWrite) return true;
     }
@@ -255,7 +268,7 @@ std::uint64_t GpuWritten::Discard(std::uint64_t address, std::uint64_t size) {
 }
 
 GpuWrittenCounts GpuWritten::Counts() const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     auto result = counts;
     result.pieces = pieces.size();
     result.bytes = heldBytes;

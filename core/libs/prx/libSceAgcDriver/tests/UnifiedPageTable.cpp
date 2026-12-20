@@ -674,6 +674,7 @@ void testNoFaultsInChecksOnlyTheTargetRange() {
 
 void testWriteWatchTracking() {
     PageTable table;
+    Expect(!table.QuietIn(Base, PageBytes), "untracked region is never reported quiet");
     std::vector<ProtectionChange> changes;
     table.Register(Base, 4 * PageBytes);
     table.ConsumeDirty(changes);
@@ -698,7 +699,34 @@ void testWriteWatchTracking() {
     Expect(!table.AnyWatched(), "watched: Unregister clears watched bit");
 }
 
+void testGpuWrittenGapNotCoalescedAndNeverPromotedBusy() {
+    PageTable table;
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.Register(Base, 3 * PageBytes));
+    static_cast<void>(table.ConsumeDirty(changes));
+    table.NoteGpuWritten(Base + PageBytes, PageBytes);
+    changes.clear();
+    static_cast<void>(table.HandleWrite(Base, changes));
+    static_cast<void>(table.HandleWrite(Base + 2 * PageBytes, changes));
+    changes.clear();
+    const auto ranges = table.ConsumeDirty(changes);
+    Expect(ranges.size() == 2u &&
+           ranges[0] == DirtyRange{Base, PageBytes} &&
+           ranges[1] == DirtyRange{Base + 2 * PageBytes, PageBytes},
+           "ConsumeDirty does not coalesce across a clean GPU-written gap page");
+    for (int frame = 0; frame < 6; ++frame) {
+        table.AdvanceFrame();
+        changes.clear();
+        static_cast<void>(table.HandleWrite(Base + PageBytes, changes));
+        changes.clear();
+        static_cast<void>(table.ConsumeDirty(changes));
+        Expect(table.StateOf(Base + PageBytes) == PageState::CpuClean && !table.HasBusyIn(Base + PageBytes, PageBytes),
+               "GPU-written page is never promoted to busy and always rearms clean");
+    }
+}
+
 int main() {
+    testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();
     testWriteWatchTracking();
     testNoFaultsInChecksOnlyTheTargetRange();
     testBusyPagesAreHashedOncePerFrame();

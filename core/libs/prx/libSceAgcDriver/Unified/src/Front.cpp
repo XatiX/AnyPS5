@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/StructKey.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include <algorithm>
 #include <chrono>
@@ -121,6 +122,7 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
             char name[16];
             std::snprintf(name, sizeof(name), "rc lane %x", static_cast<unsigned>(queue));
             AgcDriver::DriverDetail::NameDriverThread(name);
+            HostStall::MarkGuestBlockingThread();
             if (queue == 0u) CpuCacheProfile::PinStageThread(CpuCacheProfile::StageThread::Lane, name);
             StartLaneSampler(queue);
             run(created);

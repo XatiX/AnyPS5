@@ -381,6 +381,52 @@ void testInheritedTablesMatchShiftedAndAlternating() {
     Expect(tableA2 != nullptr && tableA2->lineage == tableA1->lineage && fixture.mirror.Counts().inherited == 2u, "alternating table re-inherits from its own predecessor");
 }
 
+void testStableDeferredElementsSkipChangeRefills() {
+    FakeDevice device;
+    SlotTable table(device, 16u, 8u, 4u);
+    Events::ChangeLog shared;
+    Events::ChangeLog imageLog;
+    Memo memo(shared, imageLog);
+    std::map<std::uint32_t, std::shared_ptr<const void>> textures;
+    std::uint64_t lookups = 0;
+    Refill refill(table, memo,
+                  [&](const SlotRequest& request) -> std::optional<ResolvedImage> {
+                      ++lookups;
+                      const Span span{0x300000000ull + request.words[0] * Events::RegionBytes, 0x1000u};
+                      if (request.words[0] != 3u) return ResolvedImage{{}, span, true};
+                      auto& owner = textures[request.words[0]];
+                      if (owner == nullptr) owner = std::make_shared<int>(0);
+                      return ResolvedImage{{0x1000u + request.words[0], 1u, owner}, span, false};
+                  },
+                  [](const SlotRequest&) -> std::optional<ResolvedSampler> { return std::nullopt; });
+    Tables::TableMirror mirror(refill, shared, imageLog);
+    mirror.SetDeferredStable(true);
+    const auto tables = Tables({1u, 2u, 3u});
+    std::string reason;
+    std::vector<ImageUse> uses;
+    const auto first = mirror.Build(tables, reason, &uses);
+    Expect(first != nullptr && first->deferred.size() == 2u && uses.size() == 3u, "stable deferred mirror still reports all element uses");
+    const auto afterInitial = lookups;
+    static_cast<void>(shared.Note(0x300000000ull + 1u * Events::RegionBytes, 0x100u));
+    static_cast<void>(imageLog.Note(0x300000000ull + 2u * Events::RegionBytes, 0x100u));
+    uses.clear();
+    const auto unchanged = mirror.Build(tables, reason, &uses);
+    Expect(unchanged == first && lookups == afterInitial && mirror.Counts().unchanged == 1u && uses.size() == 3u, "writes to stable deferred elements skip refills and keep full uses");
+    static_cast<void>(imageLog.Note(0x300000000ull + 3u * Events::RegionBytes, 0x100u));
+    const auto nonDeferredRefill = mirror.Build(tables, reason);
+    Expect(nonDeferredRefill == first && lookups == afterInitial + 1u && mirror.Counts().elements == 4u && mirror.Counts().kept == 2u, "writes to non-deferred elements still refill those elements alone");
+    const auto updated = mirror.Build(Tables({1u, 4u, 3u}), reason);
+    Expect(updated != nullptr && updated != first && lookups == afterInitial + 2u && updated->deferred.size() == 2u && updated->deferred[1].request.words[0] == 4u, "a changed deferred element in a new table is refilled");
+    auto writtenStorage = Tables({5u, 6u});
+    writtenStorage->elements[0].kind = static_cast<ShaderRecompiler::DescriptorBindingKind>(LastSampledKind + 1u);
+    const auto storageMirror = mirror.Build(writtenStorage, reason);
+    Expect(storageMirror != nullptr && storageMirror->deferred.size() == 2u, "written storage deferred elements mirror");
+    const auto beforeStorageWrite = lookups;
+    static_cast<void>(imageLog.Note(0x300000000ull + 5u * Events::RegionBytes, 0x100u));
+    static_cast<void>(mirror.Build(writtenStorage, reason));
+    Expect(lookups == beforeStorageWrite + 1u, "written deferred storage elements still watch changes");
+}
+
 }
 
 int main() {
@@ -402,6 +448,7 @@ int main() {
     testMirrorRefusesStorage();
     testMirrorAppendsSamplerSlots();
     testInheritedTablesMatchShiftedAndAlternating();
+    testStableDeferredElementsSkipChangeRefills();
     if (failures != 0) return 1;
     std::printf("unified table mirror tests passed\n");
     return 0;

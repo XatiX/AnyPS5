@@ -238,10 +238,12 @@ public:
     }
 
     void Upload(std::uint64_t address, std::uint64_t size) override {
+        auto& core = MemoryCore::Get();
+        const auto writtenSeq = core.Written().Capture(0u).sequence;
         const std::array ranges{DirtyRange{address, size}};
-        const auto kept = MemoryCore::Get().WithoutGpuWritten(ranges);
+        const auto kept = core.WithoutGpuWritten(ranges);
         if (kept.size() != 1u || kept.front().size != size) skippedUploadBytes.fetch_add(size - std::accumulate(kept.begin(), kept.end(), std::uint64_t{0}, [](std::uint64_t sum, const DirtyRange& range) { return sum + range.size; }), std::memory_order_relaxed);
-        if (!kept.empty()) ResidencyService::Get().NoteDirty(kept);
+        if (!kept.empty()) ResidencyService::Get().NoteDirtyUnlessWrittenAfter(kept, writtenSeq);
     }
 
     bool Bypass() override {

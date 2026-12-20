@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -1205,6 +1206,21 @@ struct PreparedMemoEntry {
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
 };
 
+std::array<std::atomic<std::uint64_t>, 65536>& preparedSeen() {
+    static auto& table = *new std::array<std::atomic<std::uint64_t>, 65536>{};
+    return table;
+}
+
+bool shaderPreparedBefore(std::uint64_t keyHash) {
+    const auto tag = keyHash != 0u ? keyHash : 1u;
+    return preparedSeen()[(tag ^ (tag >> 16u)) & 65535u].load(std::memory_order_relaxed) == tag;
+}
+
+void noteShaderPrepared(std::uint64_t keyHash) {
+    const auto tag = keyHash != 0u ? keyHash : 1u;
+    preparedSeen()[(tag ^ (tag >> 16u)) & 65535u].store(tag, std::memory_order_relaxed);
+}
+
 std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, bool probed,
         std::optional<ShaderRecompiler::PreparedShaderInvocation>& invocation, std::shared_ptr<const DriverDetail::PreparedShaderState::UserDataLink>& linking) {
     const auto prepare = [&] {
@@ -1214,8 +1230,18 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
         }
         return ShaderRecompiler::PrepareShader(request);
     };
+    const auto prepareWithPause = [&](std::uint64_t keyHash) {
+        if (shaderPreparedBefore(keyHash)) return prepare();
+        const HostStall::ClockPauseScope clockPause;
+        auto handle = prepare();
+        if (handle != nullptr) noteShaderPrepared(keyHash);
+        return handle;
+    };
     static const bool enabled = std::getenv("APS5_RECODE_NO_PREPARE_MEMO") == nullptr;
-    if (!enabled || probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) return prepare();
+    if (!enabled || probed || !request.useCache || request.shader.code.data() != snapshot.code.data() + codeOffset || request.shader.code.size() != snapshot.code.size() - codeOffset) {
+        const std::uint64_t fallbackHash = (request.shader.codeAddress * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(request.shader.stage) << 56u) ^ (codeOffset * 0x100000001b3ull);
+        return prepareWithPause(fallbackHash);
+    }
     constexpr std::size_t Slots = 1024;
     thread_local std::vector<PreparedMemoEntry> entries(Slots);
     thread_local std::vector<std::uint64_t> key;
@@ -1226,7 +1252,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
     auto& entry = entries[(hash ^ (hash >> 29u)) % Slots];
     const auto& layout = request.layout;
     if (entry.handle != nullptr && entry.code.SharesWith(snapshot.code) && entry.codeOffset == codeOffset && entry.codeAddress == request.shader.codeAddress && entry.layout.descriptorSet == layout.descriptorSet && entry.layout.firstBinding == layout.firstBinding && entry.layout.pushConstantOffsetBytes == layout.pushConstantOffsetBytes && entry.layout.pushConstantSizeBytes == layout.pushConstantSizeBytes && entry.handle->staticKey == key) return entry.handle;
-    auto handle = prepare();
+    auto handle = prepareWithPause(hash);
     if (!invocation && handle != nullptr && handle->artifact != nullptr && handle->staticKey == key) entry = {snapshot.code, codeOffset, request.shader.codeAddress, layout, handle};
     return handle;
 }
@@ -1559,6 +1585,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         shape = inputs.templates->Find(key);
         const bool stale = shape != nullptr && !shape->refillable && shape->snapshotKey != invocation.TemplateSnapshotKey(*capture);
         if (shape == nullptr || stale) {
+            const HostStall::ClockPauseScope clockPause;
             noteTemplateMiss(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t), capture->snapshot, invocation.Request());
             const auto built = invocation.BuildTemplate(*capture);
             inputs.templates->CountBuild(stale);

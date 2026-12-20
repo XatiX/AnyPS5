@@ -535,6 +535,7 @@ void testGuardedReadRecoversUnderCoreMutexAndPreApplyMapGen() {
     }
     Expect(core.Pages().StateOf(base) == PageState::CpuDirty, "page 0 stays busy and dirty after repeated writes");
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
+    Expect(core.ConsumeDirtyIn(span, true).empty(), "first ConsumeDirtyIn checks unchanged busy page in current consumeEpoch");
     *reinterpret_cast<volatile std::uint32_t*>(base + 32) = 0x11223344u;
     const auto sameEpochRewrite = core.ConsumeDirtyIn(span, true);
     Expect(sameEpochRewrite.empty(), "ConsumeDirtyIn does not rehash busy page mid-submission within same consumeEpoch");
@@ -818,6 +819,38 @@ void testTryCopyGuestAndStageBusyFilter() {
     core.SetStagedHashes(false);
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
+
+void testConsumeDirtyDoesNotPoisonConsumeDirtyIn() {
+    auto* block = VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Expect(block != nullptr, "VirtualAlloc for ConsumeDirty isolation test");
+    if (block == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(block, 0x21, 2u * PageBytes);
+
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(false);
+    core.Register(base, 2u * PageBytes);
+    core.AdvanceFrame();
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
+    for (unsigned step = 0; step < PageTable::BusyAfterWrites; ++step) {
+        core.AdvanceFrame();
+        std::vector<ProtectionChange> changes;
+        Expect(core.Pages().HandleWrite(base, changes), "HandleWrite promotes page to busy for isolation test");
+        core.Protection().Apply(changes);
+        *reinterpret_cast<volatile std::uint8_t*>(base + 8u) = static_cast<std::uint8_t>(0x30u + step);
+        core.BumpConsumeEpoch();
+        static_cast<void>(core.ConsumeDirtyIn(span, true));
+    }
+    Expect(core.Pages().HasBusyIn(base, PageBytes), "page became busy before ConsumeDirty");
+    core.BumpConsumeEpoch();
+    static_cast<void>(core.ConsumeDirty());
+    *reinterpret_cast<volatile std::uint8_t*>(base + 8u) = 0xfau;
+    const auto dirty = core.ConsumeDirtyIn(span, true);
+    Expect(dirty.size() == 1u && dirty.front() == DirtyRange{base, PageBytes}, "ConsumeDirty does not poison same-epoch ConsumeDirtyIn for a modified busy page");
+
+    core.Unregister(base, 2u * PageBytes);
+    VirtualFree(block, 0, MEM_RELEASE);
+}
 #endif
 
 void testAnyBitSetAndNot64() {
@@ -944,6 +977,69 @@ void testPageTableFastScansAndConsumeCallbacks() {
 
     static_cast<void>(table.MarkGpuOwned(target, PageBytes));
     Expect(!table.HasBusyIn(base, bytes), "MarkGpuOwned clears busy");
+}
+
+void testBusyChangedInEpochStaysUnchecked() {
+    PageTable table;
+    constexpr std::uint64_t base = 0x280000000ull;
+    constexpr std::uint64_t bytes = 2u * PageBytes;
+    const auto page0 = base;
+    const auto page1 = base + PageBytes;
+    table.Reserve(base, bytes);
+    static_cast<void>(table.MakeResident(base, bytes));
+    std::vector<ProtectionChange> changes;
+    static_cast<void>(table.ConsumeDirty(changes));
+    table.AdvanceFrame();
+    for (unsigned step = 0; step < PageTable::BusyAfterWrites; ++step) {
+        table.AdvanceFrame();
+        changes.clear();
+        Expect(table.HandleWrite(page0, changes) && table.HandleWrite(page1, changes), "HandleWrite promotes both pages to busy");
+        static_cast<void>(table.ConsumeDirty(changes));
+    }
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, bytes}}};
+    struct State {
+        bool page0Changed = false;
+        std::size_t p0Calls = 0;
+        std::size_t p1Calls = 0;
+        std::uint64_t p0Index = 0;
+    } state{true, 0u, 0u, page0 / PageBytes};
+    PageTable::ConsumeCallbacks cb{};
+    cb.context = &state;
+    cb.skipBusyEpoch = 10u;
+    cb.written = [](void* ctx, std::uint64_t page, bool, std::size_t) -> bool {
+        auto* s = static_cast<State*>(ctx);
+        if (page == s->p0Index) {
+            ++s->p0Calls;
+            return s->page0Changed;
+        }
+        ++s->p1Calls;
+        return false;
+    };
+
+    changes.clear();
+    const auto first = table.ConsumeDirtyIn(span, changes, cb);
+    Expect(first.size() == 1u && first.front() == DirtyRange{page0, PageBytes}, "epoch 10 first pass detects page0 change");
+    Expect(state.p0Calls == 1u && state.p1Calls == 1u, "epoch 10 first pass checks both busy pages");
+
+    state.page0Changed = false;
+    changes.clear();
+    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "epoch 10 second pass sees no change");
+    Expect(state.p0Calls == 2u && state.p1Calls == 1u, "epoch 10 second pass skips unchanged page1 but rechecks page0");
+
+    state.page0Changed = true;
+    changes.clear();
+    const auto third = table.ConsumeDirtyIn(span, changes, cb);
+    Expect(third.size() == 1u && third.front() == DirtyRange{page0, PageBytes}, "epoch 10 third pass still catches subsequent write to page0");
+    Expect(state.p0Calls == 3u && state.p1Calls == 1u, "busyChangedInEpoch keeps mutated page0 unchecked for remainder of epoch");
+
+    cb.skipBusyEpoch = 11u;
+    state.page0Changed = false;
+    changes.clear();
+    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "epoch 11 first pass rechecks both pages");
+    Expect(state.p0Calls == 4u && state.p1Calls == 2u, "new epoch resets busyChangedInEpoch and busyChecked");
+    changes.clear();
+    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "epoch 11 second pass skips both unchanged pages");
+    Expect(state.p0Calls == 4u && state.p1Calls == 2u, "once quiet in new epoch both pages skip cleanly");
 }
 
 void testRegionFaultIsolationAndDirtyRangesNarrowing() {
@@ -1166,6 +1262,7 @@ int main() {
     testAnyBitSetAndNot64();
     PageTableScanTest::run();
     testPageTableFastScansAndConsumeCallbacks();
+    testBusyChangedInEpochStaysUnchecked();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef __linux__
     testDrawReadPostTable();
@@ -1181,6 +1278,7 @@ int main() {
     testListedDirtyTransitionsBumpDirtyEpoch();
     testPageHashGuarded();
     testTryCopyGuestAndStageBusyFilter();
+    testConsumeDirtyDoesNotPoisonConsumeDirtyIn();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

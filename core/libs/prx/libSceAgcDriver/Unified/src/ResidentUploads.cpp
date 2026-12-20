@@ -212,6 +212,29 @@ void ResidentUploads::NoteDirty(std::span<const DirtyRange> ranges) {
     }
 }
 
+void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq) {
+    std::lock_guard lock(mutex);
+    for (const auto& range : ranges) {
+        if (range.size == 0) continue;
+        if (written == nullptr) {
+            snapshot(range.address, range.size, false);
+            continue;
+        }
+        const auto newer = written->InAfter(range.address, range.size, writtenSeq);
+        if (newer.empty()) {
+            snapshot(range.address, range.size, false);
+            continue;
+        }
+        auto cursor = range.address;
+        const auto stop = range.address + range.size;
+        for (const auto& gpu : newer) {
+            if (gpu.begin > cursor) snapshot(cursor, gpu.begin - cursor, false);
+            cursor = std::max(cursor, gpu.end);
+        }
+        if (cursor < stop) snapshot(cursor, stop - cursor, false);
+    }
+}
+
 bool ResidentUploads::Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame) {
     if (size == 0) return true;
     std::lock_guard lock(mutex);

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_MEMORYCORE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_MEMORYCORE_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
@@ -199,6 +200,7 @@ public:
     static constexpr int ResolveAttempts = 8;
     static constexpr std::uint64_t UnviewedReports = 8;
     static constexpr std::uint64_t LandedDiffBudgetBytes = 32u * 1024u * 1024u;
+    static constexpr std::size_t LandedPageLimit = static_cast<std::size_t>(LandedDiffBudgetBytes / PageBytes);
     static constexpr std::uint64_t DiffReports = 16;
 
     static MemoryCore& Get();
@@ -250,10 +252,16 @@ public:
     [[nodiscard]] bool OwnedBy(std::uint64_t address, std::uint64_t size) const { return pages.OwnedBy(address, size); }
     static bool TryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     void Unregister(std::uint64_t address, std::uint64_t size);
-    std::vector<DirtyRange> ConsumeDirty();
+    struct DeferredConsumeWork {
+        std::vector<ProtectionChange> changes;
+        std::vector<DirtyRange> notifyRanges;
+        const char* watchLabel = nullptr;
+    };
+    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr);
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr);
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr);
+    void FinishConsume(const DeferredConsumeWork& deferred);
     void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t WriteFaultEpoch() const noexcept { return writeFaultEpoch.load(std::memory_order_acquire); }
@@ -268,7 +276,7 @@ public:
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
     bool OpenCleanForImport(std::uint64_t address, std::uint64_t size);
-    void LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view = nullptr);
+    void LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view = nullptr, std::uint64_t serial = 0u);
     void CollectWrites(std::uint64_t address, std::uint64_t size, PageTable::WrittenRun written, void* context);
     std::vector<DirtyRange> NoteDriverWrite(std::uint64_t address, std::uint64_t size, std::uint64_t storedAddress, std::uint64_t storedSize);
     void SetHost(MemoryHost* next);
@@ -285,7 +293,7 @@ public:
     std::uint64_t NoteStoredBytes(std::uint64_t address, std::span<const std::byte> before, std::uint64_t serial);
     void ReleaseStoredBytes(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);
     void TrackGpuShared(std::uint64_t address, std::uint64_t size);
-    void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial);
+    void LandDiff(std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, bool pipelined = false);
     void FlushGpuWrites(std::uint64_t address, std::uint64_t size);
     bool SettleGpuWrites(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> SettleFailures() const { return {settleWaitsFailed.load(std::memory_order_relaxed), settleStillPending.load(std::memory_order_relaxed)}; }
@@ -350,11 +358,11 @@ private:
         std::uint32_t life = 0;
     };
 
-    static bool hashBytes(const std::byte* data, std::uint64_t& hash);
+    static bool hashBytes(const std::byte* data, std::uint64_t& hash, bool guarded = false);
 #ifdef __linux__
     static bool readVertexHash(VertexPageHashes& cache, std::uint64_t page, std::uint64_t& hash);
 #endif
-    static bool tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk = nullptr);
+    static bool tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk = nullptr, bool guarded = false);
     static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
     static bool checksResidentFirst();
@@ -362,10 +370,10 @@ private:
     void storeHashes(std::span<const ProtectionChange> changes);
     void reopenRacedDirty(std::span<const ProtectionChange> changes);
     bool rehash(std::uint64_t page, bool proven);
-    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr, Protector::ProbeWalk* walk = nullptr, bool* unreadable = nullptr, bool* skipped = nullptr);
-    bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::uint64_t epoch);
-    bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd);
-    std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges);
+    bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr, Protector::ProbeWalk* walk = nullptr, bool* unreadable = nullptr, bool* skipped = nullptr, bool guarded = false);
+    bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash);
+    bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd, bool guarded = false);
+    std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges, bool useView = false);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
     void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot);
@@ -375,9 +383,18 @@ private:
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
-    void landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current);
+    void landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current, bool pipelined = false);
+    void landGpuWriteThrough(std::uint64_t address, std::byte* view, std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t generation);
+    void landWholePageThrough(std::uint64_t page, std::byte* view, const std::byte* data, std::uint64_t serial, std::uint64_t generation);
+    void recordLandedRange(std::uint64_t address, const std::byte* view, std::span<const std::byte> data, std::uint64_t serial, std::uint64_t generation);
+    void recordLandedPage(std::uint64_t page, const std::byte* view, const std::byte* data, std::uint64_t serial, std::uint64_t generation);
+    void evictLandedPagesIfNeeded();
     void openWithPreImage(std::uint64_t page, std::byte* preResolvedView = nullptr);
     void keepSharedPreImage(std::uint64_t page);
+    [[nodiscard]] bool isSharedPageFast(std::uint64_t page) const noexcept {
+        const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
+        return (sharedFilter[bit / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (bit % 64u))) != 0u;
+    }
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
     void noteHot(std::uint64_t page);
     void noteWriteBack(std::uint64_t page);
@@ -385,11 +402,11 @@ private:
     bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr);
     void resolverLoop();
 
-    std::mutex hashMutex;
-    std::mutex collectMutex;
+    SrwMutex hashMutex;
+    SrwMutex collectMutex;
     CoreMutex mutex;
     PageTable pages;
-    std::mutex busyMutex;
+    SrwMutex busyMutex;
     bool stagedHashes = false;
     std::atomic<bool> stagedHashesActive{false};
     std::atomic<std::size_t> busyHashCount{0};
@@ -399,7 +416,6 @@ private:
     struct BusyHashEntry {
         std::uint64_t page = 0;
         std::uint64_t hash = 0;
-        std::uint64_t epoch = 0;
     };
     static constexpr std::size_t FastCacheSlots = 32768u;
     static constexpr unsigned FastCacheShift = 49u;
@@ -429,12 +445,26 @@ private:
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> preImages;
-    struct LandedDiff {
-        std::vector<std::byte> bytes;
+    struct LandedSerialSpan {
+        std::uint16_t begin = 0;
+        std::uint16_t end = 0;
+        std::uint64_t serial = 0;
+    };
+    struct LandedPage {
+        std::array<std::byte, PageBytes> bytes{};
+        std::array<std::uint64_t, PageBytes / 64u> valid{};
+        std::vector<LandedSerialSpan> serials;
         std::uintptr_t view = 0;
         std::uint64_t generation = 0;
+        std::uint64_t useOrder = 0;
+
+        [[nodiscard]] std::uint64_t serialAt(std::uint16_t offset) const;
+        [[nodiscard]] bool hasSerialAbove(std::uint16_t begin, std::uint16_t end, std::uint64_t serial) const;
+        void recordSerial(std::uint16_t begin, std::uint16_t end, std::uint64_t serial);
+        void clearSerial(std::uint16_t begin, std::uint16_t end);
     };
-    std::unordered_map<std::uint64_t, LandedDiff> landedDiffs;
+    std::unordered_map<std::uint64_t, LandedPage> landedPages;
+    std::uint64_t landedPageClock = 0;
     struct StoredBefore {
         std::vector<std::byte> bytes;
         std::uint64_t sequence = 0;
@@ -445,9 +475,8 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
     std::atomic<std::uint64_t> sharedNarrowedBytes{0};
-    mutable std::mutex storedMutex;
+    mutable SrwMutex storedMutex;
     std::map<std::uint64_t, StoredBefore> storedBefore;
-    std::uint64_t landedDiffBytes = 0;
     std::vector<Hot> hot;
     std::atomic<std::size_t> hotCount{0};
     using DwordMask = std::array<std::uint64_t, 16>;

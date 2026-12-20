@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -115,6 +116,88 @@ struct Surface {
     std::uint64_t generation = 0;
     std::uint64_t targetGeneration = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> published{};
+
+    [[nodiscard]] std::shared_ptr<void> SlotOwner() const {
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        auto owner = slotLease;
+        slotLeaseLock.clear(std::memory_order_release);
+        return owner;
+    }
+
+    [[nodiscard]] std::shared_ptr<void> StorageSlotOwner() const {
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        if (slotLease == nullptr) {
+            slotLeaseLock.clear(std::memory_order_release);
+            return nullptr;
+        }
+        if (storageSlotLease != nullptr) {
+            auto owner = storageSlotLease;
+            slotLeaseLock.clear(std::memory_order_release);
+            return owner;
+        }
+        slotLeaseLock.clear(std::memory_order_release);
+        auto created = std::make_shared<std::uint8_t>(0u);
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        if (slotLease == nullptr) {
+            slotLeaseLock.clear(std::memory_order_release);
+            return nullptr;
+        }
+        if (storageSlotLease == nullptr) storageSlotLease = std::move(created);
+        auto owner = storageSlotLease;
+        slotLeaseLock.clear(std::memory_order_release);
+        return owner;
+    }
+
+    [[nodiscard]] std::shared_ptr<void> PeekStorageSlotOwner() const {
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        auto owner = storageSlotLease;
+        slotLeaseLock.clear(std::memory_order_release);
+        return owner;
+    }
+
+    void RestoreStorageSlotOwner(std::shared_ptr<void> owner) const {
+        if (owner == nullptr) return;
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        if (slotLease != nullptr && storageSlotLease == nullptr) storageSlotLease = std::move(owner);
+        slotLeaseLock.clear(std::memory_order_release);
+    }
+
+    std::shared_ptr<void> ReleaseSlotOwner() {
+        std::shared_ptr<void> previousStorage;
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        auto previous = std::move(slotLease);
+        previousStorage = std::move(storageSlotLease);
+        slotLeaseLock.clear(std::memory_order_release);
+        return previous;
+    }
+
+    std::shared_ptr<void> ReleaseStorageSlotOwner() {
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        auto previous = std::move(storageSlotLease);
+        slotLeaseLock.clear(std::memory_order_release);
+        return previous;
+    }
+
+    std::shared_ptr<void> RotateSlotOwner() {
+        auto next = std::make_shared<std::uint8_t>(0u);
+        while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
+        }
+        auto previous = std::exchange(slotLease, std::move(next));
+        slotLeaseLock.clear(std::memory_order_release);
+        return previous;
+    }
+
+private:
+    mutable std::atomic_flag slotLeaseLock{};
+    std::shared_ptr<void> slotLease = std::make_shared<std::uint8_t>(0u);
+    mutable std::shared_ptr<void> storageSlotLease{};
 };
 
 [[nodiscard]] std::uint64_t NextGeneration();
@@ -253,6 +336,7 @@ public:
     void NoteStorageShape(const SurfaceKey& key);
     [[nodiscard]] bool NeedsStorageShape(const SurfaceKey& key) const;
     void ClearStorageShapes();
+    void ReleaseAllStorageSlotOwners();
 
 private:
     struct KeyHash {

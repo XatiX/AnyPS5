@@ -211,7 +211,13 @@ public:
         if (address >= boundary || address + size <= boundary) return {{address, size}};
         return {{address, boundary - address}, {boundary, address + size - boundary}};
     }
-    void Upload(std::uint64_t, std::uint64_t) override { uploads.fetch_add(1); }
+    std::mutex uploadMutex;
+    std::vector<DirtyRange> uploadedRanges;
+    void Upload(std::uint64_t address, std::uint64_t size) override {
+        uploads.fetch_add(1);
+        std::lock_guard lock(uploadMutex);
+        uploadedRanges.push_back({address, size});
+    }
     bool Bypass() override { return bypass.load(); }
 };
 
@@ -970,6 +976,205 @@ void testFlushLandsPageOpenedDuringCoalesceWait() {
     Expect(fixture.host.shadow[0] == std::byte{0x7C} && fixture.host.shadow[PageBytes - 1] == std::byte{0x7C}, "mirror bytes landed onto opened page");
 }
 
+void testOverlappingLandDiffChainsWithoutSplice() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x00});
+    const std::vector<std::byte> before1(0x400, std::byte{0x00});
+    auto after1 = before1;
+    after1[0xc0] = std::byte{0x00};
+    after1[0xc1] = std::byte{0x9b};
+    after1[0xc2] = std::byte{0xed};
+    after1[0xc3] = std::byte{0xc4};
+    fixture.core->LandDiff(base, before1, after1, 100);
+    Expect(fixture.host.shadow[0xc1] == std::byte{0x9b} && fixture.host.shadow[0xc3] == std::byte{0xc4}, "first overlapping diff lands into view");
+
+    const std::vector<std::byte> before2(PageBytes - 0xc0, std::byte{0x00});
+    auto after2 = before2;
+    after2[0] = std::byte{0x02};
+    const auto countsBefore = fixture.core->Counts();
+    fixture.core->LandDiff(base + 0xc0, before2, after2, 101);
+    const auto countsAfter = fixture.core->Counts();
+    Expect(fixture.host.shadow[0xc0] == std::byte{0x02} && fixture.host.shadow[0xc1] == std::byte{0x00} &&
+           fixture.host.shadow[0xc2] == std::byte{0x00} && fixture.host.shadow[0xc3] == std::byte{0x00},
+           "overlapping diff at different base address chains instead of splicing stale bytes");
+    Expect(countsAfter.diffForeignBytes == countsBefore.diffForeignBytes && countsAfter.diffChainedBytes == countsBefore.diffChainedBytes + 3u,
+           "overlapping diff counts chained bytes and zero foreign bytes");
+    Expect(fixture.host.uploads.load() == 0u, "overlapping chained diff requests no upload");
+}
+
+void testLandDiffChainsAfterWholePageFlush() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x00});
+    std::ranges::fill(fixture.host.mirror, std::byte{0x00});
+    fixture.host.mirror[0xc1] = std::byte{0x9b};
+    fixture.host.mirror[0xc2] = std::byte{0xed};
+    fixture.host.mirror[0xc3] = std::byte{0xc4};
+    static_cast<void>(fixture.core->NoteGpuWrite(base, PageBytes, 10));
+    fixture.host.completed.store(10);
+    fixture.core->FlushGpuWrites(base, PageBytes);
+    Expect(fixture.host.shadow[0xc3] == std::byte{0xc4}, "whole-page flush lands first batch bytes");
+
+    const std::vector<std::byte> before(PageBytes - 0xc0, std::byte{0x00});
+    auto after = before;
+    after[0] = std::byte{0x02};
+    const auto countsBefore = fixture.core->Counts();
+    fixture.core->LandDiff(base + 0xc0, before, after, 11);
+    const auto countsAfter = fixture.core->Counts();
+    Expect(fixture.host.shadow[0xc0] == std::byte{0x02} && fixture.host.shadow[0xc1] == std::byte{0x00} &&
+           fixture.host.shadow[0xc2] == std::byte{0x00} && fixture.host.shadow[0xc3] == std::byte{0x00},
+           "diff landing chains cleanly against a prior whole-page GPU landing");
+    Expect(countsAfter.diffForeignBytes == countsBefore.diffForeignBytes && fixture.host.uploads.load() == 0u,
+           "diff chaining after whole-page flush leaves zero foreign bytes and zero uploads");
+}
+
+void testOutOfOrderLandDiffDoesNotClobberNewerBatch() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x00});
+    const std::vector<std::byte> beforeNew(0x40, std::byte{0x00});
+    std::vector<std::byte> afterNew(0x40, std::byte{0x00});
+    afterNew[0] = std::byte{0xaa};
+    afterNew[1] = std::byte{0xbb};
+    afterNew[2] = std::byte{0xcc};
+    afterNew[3] = std::byte{0xdd};
+    fixture.core->LandDiff(base + 0xc0, beforeNew, afterNew, 200);
+
+    const std::vector<std::byte> beforeOld(0x200, std::byte{0x00});
+    const std::vector<std::byte> afterOld(0x200, std::byte{0x55});
+    const auto countsBefore = fixture.core->Counts();
+    fixture.core->LandDiff(base, beforeOld, afterOld, 195);
+    const auto countsAfter = fixture.core->Counts();
+    Expect(fixture.host.shadow[0x00] == std::byte{0x55} && fixture.host.shadow[0xbf] == std::byte{0x55} &&
+           fixture.host.shadow[0x100] == std::byte{0x55},
+           "non-superseded bytes of delayed diff still land");
+    Expect(fixture.host.shadow[0xc0] == std::byte{0xaa} && fixture.host.shadow[0xc1] == std::byte{0xbb} &&
+           fixture.host.shadow[0xc2] == std::byte{0xcc} && fixture.host.shadow[0xc3] == std::byte{0xdd},
+           "delayed diff does not clobber bytes landed by a newer batch");
+    Expect(countsAfter.diffForeignBytes == countsBefore.diffForeignBytes && fixture.host.uploads.load() == 0u,
+           "superseded bytes do not trigger foreign uploads");
+}
+
+void testLandDiffUploadsOnlyForeignBytes() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x10});
+    const std::vector<std::byte> baseBytes(0x100, std::byte{0x10});
+    fixture.core->LandDiff(base, baseBytes, baseBytes, 10);
+    fixture.host.shadow[0x20] = std::byte{0x77};
+    fixture.host.shadow[0x21] = std::byte{0x88};
+    auto after = baseBytes;
+    after[0x40] = std::byte{0x99};
+    fixture.core->LandDiff(base, baseBytes, after, 11);
+    Expect(fixture.host.shadow[0x20] == std::byte{0x77} && fixture.host.shadow[0x21] == std::byte{0x88} &&
+           fixture.host.shadow[0x40] == std::byte{0x99},
+           "foreign CPU bytes are preserved while GPU diff byte lands");
+    Expect(fixture.host.uploadedRanges.size() == 1u &&
+           fixture.host.uploadedRanges[0].address == base + 0x20 &&
+           fixture.host.uploadedRanges[0].size == 2u,
+           "diff landing uploads only the foreign byte run");
+}
+
+void testLandOpenPiecesUploadsOnlyCpuModifiedBytes() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x11});
+    std::ranges::fill(fixture.host.mirror, std::byte{0x11});
+    fixture.host.mirror[8] = std::byte{0x99};
+    fixture.host.mirror[PageBytes + 8] = std::byte{0x99};
+    static_cast<void>(fixture.core->NoteGpuWrite(base, 2 * PageBytes, 1));
+    {
+        MemoryCore::OpensOwnedReads opens;
+        Expect(fixture.core->HandleFault(base, false), "first page opens with pre-image");
+        Expect(fixture.core->HandleFault(base + PageBytes, false), "second page opens with pre-image");
+    }
+    fixture.host.shadow[PageBytes + 16] = std::byte{0x42};
+    fixture.host.completed.store(1);
+    fixture.core->FlushGpuWrites(base, 2 * PageBytes);
+    Expect(fixture.host.shadow[8] == std::byte{0x99} && fixture.host.shadow[PageBytes + 8] == std::byte{0x99} &&
+           fixture.host.shadow[PageBytes + 16] == std::byte{0x42},
+           "opened pages land GPU changes while preserving CPU writes");
+    Expect(fixture.host.uploadedRanges.size() == 1u &&
+           fixture.host.uploadedRanges[0].address == base + PageBytes + 16 &&
+           fixture.host.uploadedRanges[0].size == 1u,
+           "landOpenPieces uploads zero bytes when clean and only CPU-modified bytes when dirty");
+}
+
+void testOutOfOrderLandGpuWriteDoesNotClobberNewerBatch() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x00});
+    const std::vector<std::byte> beforeNew(0x40, std::byte{0x00});
+    std::vector<std::byte> afterNew(0x40, std::byte{0x00});
+    afterNew[0] = std::byte{0xaa};
+    afterNew[1] = std::byte{0xbb};
+    afterNew[2] = std::byte{0xcc};
+    afterNew[3] = std::byte{0xdd};
+    fixture.core->LandDiff(base + 0xc0, beforeNew, afterNew, 200);
+
+    const std::vector<std::byte> staleCopy(0x200, std::byte{0x55});
+    fixture.core->LandGpuWrite(base, staleCopy, nullptr, 195);
+    Expect(fixture.host.shadow[0x00] == std::byte{0x55} && fixture.host.shadow[0xbf] == std::byte{0x55} &&
+           fixture.host.shadow[0x100] == std::byte{0x55},
+           "non-superseded bytes of delayed LandGpuWrite still land");
+    Expect(fixture.host.shadow[0xc0] == std::byte{0xaa} && fixture.host.shadow[0xc1] == std::byte{0xbb} &&
+           fixture.host.shadow[0xc2] == std::byte{0xcc} && fixture.host.shadow[0xc3] == std::byte{0xdd},
+           "delayed LandGpuWrite does not clobber bytes landed by a newer batch");
+}
+
+void testPipelinedLandDiffPreservesCpuWriteAndUploads() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    std::ranges::fill(fixture.host.shadow, std::byte{0x00});
+    const std::vector<std::byte> before1(0x100, std::byte{0x00});
+    auto after1 = before1;
+    after1[0x00] = std::byte{0x11};
+    static_cast<void>(fixture.core->NoteGpuWrite(base, 0x100, 10));
+    fixture.host.shadow[0x20] = std::byte{0x33};
+    const std::vector<std::byte> before2(fixture.host.shadow.begin(), fixture.host.shadow.begin() + 0x100);
+    static_cast<void>(fixture.core->NoteGpuWrite(base, 0x100, 11));
+    fixture.core->LandDiff(base, before1, after1, 10, false);
+    Expect(fixture.host.shadow[0x00] == std::byte{0x11} && fixture.host.shadow[0x20] == std::byte{0x33},
+           "first pipelined diff lands GPU byte and preserves CPU byte");
+    Expect(fixture.host.uploadedRanges.empty(), "foreign upload from S1 is deferred while S2 is still unlanded");
+
+    auto after2 = after1;
+    after2[0x04] = std::byte{0x22};
+    fixture.core->LandDiff(base, before2, after2, 11, true);
+    Expect(fixture.host.shadow[0x00] == std::byte{0x11} && fixture.host.shadow[0x04] == std::byte{0x22} &&
+           fixture.host.shadow[0x20] == std::byte{0x33},
+           "pipelined S2 diff lands its byte without clobbering CPU write that missed upload");
+    Expect(fixture.host.uploadedRanges.size() == 1u &&
+           fixture.host.uploadedRanges[0].address == base + 0x20 &&
+           fixture.host.uploadedRanges[0].size == 1u,
+           "pipelined S2 diff uploads preserved CPU byte once S2 retires");
+
+    fixture.host.uploadedRanges.clear();
+    fixture.host.shadow[0x40] = std::byte{0x55};
+    auto before3 = after2;
+    before3[0x40] = std::byte{0x55};
+    auto after3 = before3;
+    after3[0x40] = std::byte{0x00};
+    fixture.core->LandDiff(base, before3, after3, 12, false);
+    Expect(fixture.host.shadow[0x40] == std::byte{0x00},
+           "non-pipelined diff still lands a genuine GPU revert to a previously landed byte");
+}
+
+void testConsumeDirtyDefersPostWork() {
+    FaultFixture fixture;
+    const auto base = fixture.host.base;
+    fixture.core->Register(base, PageBytes);
+    Expect(fixture.core->HandleFault(base, true), "write fault opens page");
+    MemoryCore::DeferredConsumeWork deferred;
+    const auto ranges = fixture.core->ConsumeDirty(&deferred);
+    Expect(ranges.size() == 1u && ranges[0].address == base && ranges[0].size == PageBytes,
+           "deferred ConsumeDirty returns dirty range immediately");
+    Expect(!deferred.changes.empty() && !deferred.notifyRanges.empty(),
+           "deferred ConsumeDirty captures post-publish work for FinishConsume");
+    fixture.core->FinishConsume(deferred);
+}
+
 }
 
 int main() {
@@ -983,6 +1188,14 @@ int main() {
     testShaderReadAfterDeclinedFault();
     testConcurrentFlushCoalescesReadBacks();
     testFlushLandsPageOpenedDuringCoalesceWait();
+    testOverlappingLandDiffChainsWithoutSplice();
+    testLandDiffChainsAfterWholePageFlush();
+    testOutOfOrderLandDiffDoesNotClobberNewerBatch();
+    testLandDiffUploadsOnlyForeignBytes();
+    testLandOpenPiecesUploadsOnlyCpuModifiedBytes();
+    testOutOfOrderLandGpuWriteDoesNotClobberNewerBatch();
+    testPipelinedLandDiffPreservesCpuWriteAndUploads();
+    testConsumeDirtyDefersPostWork();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();
