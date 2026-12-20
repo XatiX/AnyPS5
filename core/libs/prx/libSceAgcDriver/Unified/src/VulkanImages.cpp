@@ -440,7 +440,7 @@ void VulkanSurface::EnsureLayout(VkCommandBuffer commands, VkImageLayout target)
     VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkAccessFlags dstAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     colorLayoutSync(from, srcStage, srcAccess);
-    if (from == VK_IMAGE_LAYOUT_UNDEFINED && (TakeRecycled() || initialized)) {
+    if (from == VK_IMAGE_LAYOUT_UNDEFINED && (TakeRecycled() || initialized.load(std::memory_order_acquire))) {
         srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         srcAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     }
@@ -456,14 +456,13 @@ void VulkanSurface::EnsureLayout(VkCommandBuffer commands, VkImageLayout target)
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
     context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout.store(target, std::memory_order_release);
-    if (target != VK_IMAGE_LAYOUT_UNDEFINED) initialized = true;
+    if (target != VK_IMAGE_LAYOUT_UNDEFINED) initialized.store(true, std::memory_order_release);
 }
 
 void VulkanSurface::TransitionForAttachmentClear(VkCommandBuffer commands, VkImageLayout targetLayout) {
-    const bool reused = TakeRecycled() || initialized;
-    constexpr VkPipelineStageFlags PriorStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const bool reused = TakeRecycled() || initialized.load(std::memory_order_acquire);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
+    barrier.srcAccessMask = reused ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = targetLayout;
@@ -471,21 +470,21 @@ void VulkanSurface::TransitionForAttachmentClear(VkCommandBuffer commands, VkIma
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? PriorStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout.store(targetLayout, std::memory_order_release);
-    initialized = true;
+    initialized.store(true, std::memory_order_release);
 }
 
 void VulkanSurface::FlushPendingClear(VkCommandBuffer commands) {
-    if (!pendingClear) return;
-    pendingClear = false;
-    const bool reused = TakeRecycled() || initialized;
+    VkClearColorValue clearValue{};
+    if (!TakePendingClear(clearValue)) return;
+    const bool reused = TakeRecycled() || initialized.load(std::memory_order_acquire);
     const bool optimal = OptimalLayout();
     const VkImageLayout clearLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     const VkImageLayout finalLayout = optimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr VkPipelineStageFlags ClearSurfaceStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask = reused ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
+    barrier.srcAccessMask = reused ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = clearLayout;
@@ -493,25 +492,25 @@ void VulkanSurface::FlushPendingClear(VkCommandBuffer commands) {
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? ClearSurfaceStages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, clearLayout, &pendingClearValue, 1, &barrier.subresourceRange);
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, clearLayout, &clearValue, 1, &barrier.subresourceRange);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = optimal ? VK_ACCESS_SHADER_READ_BIT : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    barrier.dstAccessMask = optimal ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT) : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     barrier.oldLayout = clearLayout;
     barrier.newLayout = finalLayout;
-    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : ClearSurfaceStages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout.store(finalLayout, std::memory_order_release);
-    initialized = true;
+    initialized.store(true, std::memory_order_release);
 }
 
 void VulkanSurface::EnsureGeneral(VkCommandBuffer commands) {
-    if (pendingClear) {
+    if (PendingClear()) {
         FlushPendingClear(commands);
         if (currentLayout.load(std::memory_order_acquire) == VK_IMAGE_LAYOUT_GENERAL) return;
     }
-    if (initialized && currentLayout.load(std::memory_order_acquire) == VK_IMAGE_LAYOUT_GENERAL) return;
+    if (initialized.load(std::memory_order_acquire) && currentLayout.load(std::memory_order_acquire) == VK_IMAGE_LAYOUT_GENERAL) return;
     EnsureLayout(commands, VK_IMAGE_LAYOUT_GENERAL);
-    initialized = true;
+    initialized.store(true, std::memory_order_release);
 }
 
 void CopyImageContent(const Graphics::Context& context, VkCommandBuffer commands, VkImage source, VkImage destination, std::uint32_t width, std::uint32_t height, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer) {
@@ -529,18 +528,24 @@ void CopyImageContent(const Graphics::Context& context, VkCommandBuffer commands
 }
 
 void CopySurfaceContent(const Graphics::Context& context, VkCommandBuffer commands, VulkanSurface& source, VulkanSurface& destination, std::uint32_t levels, std::uint32_t layers, std::uint32_t destinationLayer) {
+    source.FlushPendingClear(commands);
+    const bool volume = source.Volume() && destination.Volume();
+    const bool line = source.Line() || destination.Line();
+    const auto dstLevels = static_cast<std::uint32_t>(std::max<std::size_t>(destination.Geometry().mips.size(), 1u));
+    const auto dstLayers = volume ? 1u : std::max(destination.Geometry().imageLayers, 1u);
+    const std::uint32_t copyLayerCount = volume ? 1u : std::max(layers, 1u);
+    if (destination.PendingClear() && (destinationLayer != 0u || copyLayerCount < dstLayers || levels < dstLevels)) {
+        destination.FlushPendingClear(commands);
+    }
     const VkImageLayout srcSaved = source.CurrentLayout();
     const VkImageLayout dstSaved = destination.CurrentLayout();
     const VkImageLayout srcCopyLayout = source.OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     const VkImageLayout dstCopyLayout = destination.OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     source.EnsureLayout(commands, srcCopyLayout);
     destination.EnsureLayout(commands, dstCopyLayout);
-    const bool volume = source.Volume() && destination.Volume();
-    const bool line = source.Line() || destination.Line();
     const std::uint32_t width = std::max(source.Resource().width, 1u);
     const std::uint32_t height = line ? 1u : std::max(source.Resource().height, 1u);
     const std::uint32_t depth = volume ? std::max(source.Geometry().imageDepth, 1u) : 1u;
-    const std::uint32_t copyLayerCount = volume ? 1u : std::max(layers, 1u);
     std::vector<VkImageCopy> regions;
     regions.reserve(levels);
     for (std::uint32_t level = 0; level < levels; ++level) {

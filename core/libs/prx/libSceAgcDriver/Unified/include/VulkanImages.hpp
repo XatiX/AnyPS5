@@ -66,34 +66,33 @@ public:
     [[nodiscard]] VkImage Image() const { return image; }
     [[nodiscard]] const Graphics::Context& DeviceContext() const noexcept { return context; }
     [[nodiscard]] std::uintptr_t NativeImageHandle() const noexcept override { return reinterpret_cast<std::uintptr_t>(image); }
-    [[nodiscard]] bool HasPendingClear() const noexcept override { return pendingClear; }
+    [[nodiscard]] bool HasPendingClear() const noexcept override { return pendingClear.load(std::memory_order_acquire); }
     [[nodiscard]] VkFormat Format() const { return format; }
     [[nodiscard]] const Graphics::GuestTextureResource& Resource() const { return resource; }
     [[nodiscard]] const Graphics::SurfaceGeometry& Geometry() const { return geometry; }
-    [[nodiscard]] bool Initialized() const { return initialized; }
+    [[nodiscard]] bool Initialized() const { return initialized.load(std::memory_order_acquire); }
     [[nodiscard]] bool Matches(const Graphics::GuestTextureResource& other) const override;
     [[nodiscard]] bool MatchesShape(const Graphics::GuestTextureResource& other) const override;
     void Rebase(const Graphics::GuestTextureResource& other) override { resource = other; }
     void Recycle() override {
-        initialized = false;
-        recycled = true;
-        pendingClear = false;
+        initialized.store(false, std::memory_order_release);
+        recycled.store(true, std::memory_order_release);
+        pendingClear.store(false, std::memory_order_release);
         currentLayout.store(VK_IMAGE_LAYOUT_UNDEFINED, std::memory_order_release);
     }
-    [[nodiscard]] bool TakeRecycled() { return std::exchange(recycled, false); }
+    [[nodiscard]] bool TakeRecycled() { return recycled.exchange(false, std::memory_order_acq_rel); }
     [[nodiscard]] bool Compressed() const { return compressed; }
     void SetInitialized() {
-        initialized = true;
-        pendingClear = false;
+        pendingClear.store(false, std::memory_order_release);
+        initialized.store(true, std::memory_order_release);
     }
     void SetPendingClear(const VkClearColorValue& value) {
-        pendingClear = true;
         pendingClearValue = value;
+        pendingClear.store(true, std::memory_order_release);
     }
-    [[nodiscard]] bool PendingClear() const { return pendingClear; }
+    [[nodiscard]] bool PendingClear() const { return pendingClear.load(std::memory_order_acquire); }
     bool TakePendingClear(VkClearColorValue& value) {
-        if (!pendingClear) return false;
-        pendingClear = false;
+        if (!pendingClear.exchange(false, std::memory_order_acq_rel)) return false;
         value = pendingClearValue;
         return true;
     }
@@ -111,9 +110,9 @@ private:
     std::shared_ptr<ImagePool> pool;
     PooledMemory pooled;
     std::atomic<VkImageLayout> currentLayout{VK_IMAGE_LAYOUT_UNDEFINED};
-    bool initialized = false;
-    bool recycled = false;
-    bool pendingClear = false;
+    std::atomic<bool> initialized{false};
+    std::atomic<bool> recycled{false};
+    std::atomic<bool> pendingClear{false};
     VkClearColorValue pendingClearValue{};
     bool compressed = false;
     bool blockStorage = false;
