@@ -8459,10 +8459,18 @@ void verifySamplerLaneCoverage(std::span<const std::uint32_t> words) {
             std::map<Id, Id> pointers, samplers, coordinates;
             std::map<Id, std::vector<Component>> texels;
             std::map<Id, Component> choices;
-            Id condition = 0;
+            Id condition = 0, outputLane = 0, outputChannel = 0;
+            const auto recordChoice = [&](Component part) {
+                if (outputChannel == 0) outputLane = part.lane;
+                require(part.lane == outputLane && part.channel == outputChannel && !selected[part.lane][part.channel],
+                        "descriptor Phi: mixed or repeated lane components");
+                selected[part.lane][part.channel] = true;
+                outputChannel = (outputChannel + 1) % 4;
+            };
             for (const auto& inst : functions.at(fn)) {
                 const auto op = inst[0] & 0xffffu;
                 if (op == spv::OpReturnValue && inst.size() == 2) return texels.at(inst[1]);
+                if (op == spv::OpStore && inst.size() >= 3 && choices.contains(inst[2])) recordChoice(choices.at(inst[2]));
                 if (inst.size() < 4 && !(op == spv::OpFunctionParameter && inst.size() == 3)) continue;
                 const Id id = inst[2];
                 if (op == spv::OpFunctionCall) {
@@ -8482,12 +8490,7 @@ void verifySamplerLaneCoverage(std::span<const std::uint32_t> words) {
                 } else if (op == spv::OpCompositeConstruct && inst.size() >= 4) {
                     if (inst.size() == 5 && scalar.contains(inst[3]) && scalar.contains(inst[4]) && scalar.at(inst[4]) == 0) coordinates[id] = scalar.at(inst[3]);
                     if (inst.size() == 7 && choices.contains(inst[3])) {
-                        const auto lane = choices.at(inst[3]).lane;
-                        for (Id channel = 0; channel < 4; ++channel) {
-                            const auto part = choices.at(inst[3 + channel]);
-                            require(part.lane == lane && part.channel == channel && !selected[lane][channel], "descriptor Phi: mixed or repeated lane components");
-                            selected[lane][channel] = true;
-                        }
+                        for (Id channel = 0; channel < 4; ++channel) recordChoice(choices.at(inst[3 + channel]));
                     }
                     if (texels.contains(inst[3])) {
                         for (std::size_t i = 3; i < inst.size(); ++i) texels[id].push_back(texels.at(inst[i]).at(0));
@@ -8616,7 +8619,7 @@ void verifyDescriptorPhis() {
     };
     constexpr std::uint32_t OpImageSampleExplicitLod = 88;
 
-    const std::vector<std::uint32_t> samplerCode{0xf40c0200u, 0xfa000000u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf4080500u, 0xfa000020u, 0xbf820002u, 0xf4080500u, 0xfa000030u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    const std::vector<std::uint32_t> samplerCode{0xf40c0200u, 0xfa000000u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf4080500u, 0xfa000020u, 0xbf820002u, 0xf4080500u, 0xfa000030u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0780000u, 0x80060000u, 0xbf810000u};
     const std::vector<std::uint32_t> imageCode{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf40c0200u, 0xfa000000u, 0xbf820002u, 0xf40c0200u, 0xfa000060u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
     const std::vector<std::uint32_t> dynamicCode{0xf40c0200u, 0xfa000000u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf4080500u, 0xfa000020u, 0xbf820002u, 0xf4080500u, 0x20000000u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
 
