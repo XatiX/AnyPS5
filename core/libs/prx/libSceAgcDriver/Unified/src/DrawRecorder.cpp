@@ -580,7 +580,7 @@ struct LineageMap {
 };
 
 struct TableImages {
-    static constexpr std::size_t OwnerBlockSize = 256u;
+    static constexpr std::size_t OwnerBlockSize = 32u;
     std::uint64_t lineage = 0;
     std::weak_ptr<const Tables::Mirror> base;
     const Tables::Mirror* basePtr = nullptr;
@@ -9163,7 +9163,7 @@ private:
             entry.owners = std::move(owners);
             entry.records = std::move(records);
             entry.indexedRecords = std::move(indexedRecords);
-            if (seedSource != nullptr && allSamePosition && count == prev.elements.size() && rebind.size() <= 64u) {
+            if (seedSource != nullptr && allSamePosition && count == prev.elements.size() && rebind.size() * 8u <= count + 64u) {
                 entry.index = prev.index;
                 needsIndexBuild = false;
             }
@@ -9302,8 +9302,8 @@ private:
             bool kept = position < entry.overwritten.size() && entry.overwritten[position] != 0u && keepsOverwritten(deferred.request, hoist.table, entry.overwritten[position], keptAddress);
             const bool memoHit = !kept && trySampledMemoHit(context, stage.program, deferred, entry.slots[position], &entry.owners[position], &entry.records[position], &hoist, nullptr, feedbackDepthAddress, feedbackStencilAddress);
             bool slotOk = memoHit;
+            std::optional<Images::ImageKey> decodedKey;
             if (!memoHit) {
-                std::optional<Images::ImageKey> decodedKey;
                 const Images::ImageKey* decodedPtr = nullptr;
                 if (!kept && !overwrittenShapes.empty()) {
                     std::string keyWhy;
@@ -9346,6 +9346,8 @@ private:
             }
             if (entry.records[position] != nullptr) {
                 entry.memory[position] = {entry.records[position]->key.address, entry.records[position]->key.bytes};
+            } else if (decodedKey.has_value()) {
+                entry.memory[position] = {decodedKey->surface.address, decodedKey->surface.bytes};
             } else {
                 try {
                     const auto resource = Graphics::DecodeTextureResource(deferred.request.words);

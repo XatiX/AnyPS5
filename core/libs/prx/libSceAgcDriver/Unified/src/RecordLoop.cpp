@@ -904,15 +904,12 @@ public:
         auto& progress = *busy;
         stage("operation");
         lastWork = TickClock::now();
-        static thread_local std::uint32_t lastThreadQueue = ~0u;
         static thread_local TickClock::time_point lastThreadEpochBump{};
-        if (item.operation.submission != lastSubmission || (parkable && queue != lastThreadQueue) || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(1))) {
+        if (item.operation.submission != lastSubmission || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(16))) {
             lastSubmission = item.operation.submission;
-            lastThreadQueue = queue;
             lastThreadEpochBump = lastWork;
             MemoryCore::Get().BumpConsumeEpoch();
         } else if (lastThreadEpochBump == TickClock::time_point{}) {
-            lastThreadQueue = queue;
             lastThreadEpochBump = lastWork;
         }
         noteSharedWork(lastWork);

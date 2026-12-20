@@ -224,6 +224,7 @@ private:
     static constexpr std::size_t LeafCount = std::size_t{1} << 13;
 
     struct Region {
+        std::uint64_t regionIndex = 0;
         std::atomic<std::uint32_t> openingPages{0};
         std::atomic<std::uint32_t> faultedPages{0};
         std::atomic<std::uint32_t> dirtyPages{0};
@@ -292,7 +293,42 @@ private:
     struct Leaf {
         std::array<std::atomic<Region*>, LeafRegions> regions{};
         std::array<std::atomic<std::uint64_t>, LeafRegions / 64> present{};
+        std::array<std::atomic<std::uint64_t>, LeafRegions / 64> dirty{};
     };
+
+    void markRegionDirty(std::uint64_t regionIndex) noexcept {
+        if (regionIndex >= LeafCount * LeafRegions) return;
+        auto* leaf = leaves[regionIndex >> LeafBits].load(std::memory_order_acquire);
+        if (leaf == nullptr) return;
+        const auto regInLeaf = regionIndex & (LeafRegions - 1u);
+        const auto bit = std::uint64_t{1} << (regInLeaf % 64u);
+        auto& word = leaf->dirty[regInLeaf / 64u];
+        if ((word.load(std::memory_order_seq_cst) & bit) == 0u) word.fetch_or(bit, std::memory_order_seq_cst);
+    }
+
+    void maybeClearRegionDirtyLocked(const Region& region) noexcept {
+        if (region.regionIndex >= LeafCount * LeafRegions) return;
+        if (region.dirtyPages.load(std::memory_order_relaxed) != 0u ||
+            region.watchedPages.load(std::memory_order_relaxed) != 0u ||
+            region.faultedPages.load(std::memory_order_acquire) != 0u ||
+            region.openingPages.load(std::memory_order_acquire) != 0u) return;
+        auto* leaf = leaves[region.regionIndex >> LeafBits].load(std::memory_order_acquire);
+        if (leaf == nullptr) return;
+        const auto regInLeaf = region.regionIndex & (LeafRegions - 1u);
+        const auto bit = std::uint64_t{1} << (regInLeaf % 64u);
+        auto& word = leaf->dirty[regInLeaf / 64u];
+        if ((word.load(std::memory_order_relaxed) & bit) == 0u) return;
+        const auto seq = regionDirtyClearSeq.load(std::memory_order_relaxed);
+        regionDirtyClearSeq.store(seq + 1u, std::memory_order_seq_cst);
+        word.fetch_and(~bit, std::memory_order_seq_cst);
+        if (region.openingPages.load(std::memory_order_seq_cst) != 0u ||
+            region.faultedPages.load(std::memory_order_seq_cst) != 0u ||
+            region.dirtyPages.load(std::memory_order_relaxed) != 0u ||
+            region.watchedPages.load(std::memory_order_relaxed) != 0u) {
+            word.fetch_or(bit, std::memory_order_seq_cst);
+        }
+        regionDirtyClearSeq.store(seq + 2u, std::memory_order_release);
+    }
 
     Region* regionOf(std::uint64_t page, bool create);
     const Region* regionOf(std::uint64_t page) const;
@@ -378,7 +414,54 @@ private:
         }
     }
 
+    template <typename Fn>
+    bool forEachDirtyRegion(std::uint64_t firstRegion, std::uint64_t endRegion, Fn&& fn) const {
+        if (firstRegion >= endRegion) return false;
+        const auto firstLeaf = firstRegion >> LeafBits;
+        const auto lastLeaf = (endRegion - 1u) >> LeafBits;
+        const auto firstLeafWord = firstLeaf / 64u;
+        const auto lastLeafWord = lastLeaf / 64u;
+        for (auto leafWord = firstLeafWord; leafWord <= lastLeafWord; ++leafWord) {
+            auto leafBits = leafPresent[leafWord].load(std::memory_order_acquire);
+            if (leafWord == firstLeafWord) leafBits &= ~std::uint64_t{0} << (firstLeaf % 64u);
+            if (leafWord == lastLeafWord) leafBits &= ~std::uint64_t{0} >> (63u - (lastLeaf % 64u));
+            while (leafBits != 0u) {
+                const auto leafIndex = leafWord * 64u + static_cast<std::size_t>(std::countr_zero(leafBits));
+                leafBits &= leafBits - 1u;
+                const auto* leaf = leaves[leafIndex].load(std::memory_order_acquire);
+                if (leaf == nullptr) continue;
+                const auto regStart = leafIndex == firstLeaf ? (firstRegion & (LeafRegions - 1u)) : 0u;
+                const auto regLast = leafIndex == lastLeaf ? ((endRegion - 1u) & (LeafRegions - 1u)) : (LeafRegions - 1u);
+                const auto firstRegWord = regStart / 64u;
+                const auto lastRegWord = regLast / 64u;
+                for (auto regWord = firstRegWord; regWord <= lastRegWord; ++regWord) {
+                    const auto seq1 = regionDirtyClearSeq.load(std::memory_order_acquire);
+                    std::uint64_t regBits = 0u;
+                    if ((seq1 & 1u) != 0u) {
+                        regBits = leaf->present[regWord].load(std::memory_order_acquire);
+                    } else {
+                        regBits = leaf->dirty[regWord].load(std::memory_order_acquire);
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        if (regionDirtyClearSeq.load(std::memory_order_relaxed) != seq1) {
+                            regBits = leaf->present[regWord].load(std::memory_order_acquire);
+                        }
+                    }
+                    if (regWord == firstRegWord) regBits &= ~std::uint64_t{0} << (regStart % 64u);
+                    if (regWord == lastRegWord) regBits &= ~std::uint64_t{0} >> (63u - (regLast % 64u));
+                    while (regBits != 0u) {
+                        const auto regInLeaf = regWord * 64u + static_cast<std::size_t>(std::countr_zero(regBits));
+                        regBits &= regBits - 1u;
+                        const auto* region = leaf->regions[regInLeaf].load(std::memory_order_acquire);
+                        if (region != nullptr && fn((static_cast<std::uint64_t>(leafIndex) << LeafBits) | regInLeaf, *region)) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     mutable SrwMutex mutex;
+    std::atomic<std::uint64_t> regionDirtyClearSeq{0};
     std::array<std::atomic<Leaf*>, LeafCount> leaves{};
     std::array<std::atomic<std::uint64_t>, LeafCount / 64> leafPresent{};
     std::vector<std::unique_ptr<Leaf>> ownedLeaves;
