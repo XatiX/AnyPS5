@@ -505,17 +505,23 @@ struct Context {
     class ComputeBinder {
     public:
         void operator()(VkCommandBuffer commands, VkPipeline pipeline) const {
+            if (skip != nullptr && skip(recorder, commands, pipeline)) return;
             bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         }
 
     private:
         friend struct Context;
-        explicit ComputeBinder(PFN_vkCmdBindPipeline function) : bind(function) {}
+        ComputeBinder(PFN_vkCmdBindPipeline function, Recorder* activeRecorder, bool (*skipFn)(Recorder*, VkCommandBuffer, VkPipeline))
+            : bind(function), recorder(activeRecorder), skip(skipFn) {}
         PFN_vkCmdBindPipeline bind;
+        Recorder* recorder;
+        bool (*skip)(Recorder*, VkCommandBuffer, VkPipeline);
     };
 
+    bool (*trySkipComputePipeline)(Recorder* recorder, VkCommandBuffer commands, VkPipeline pipeline) = nullptr;
+
     ComputeBinder ComputeBinding() const {
-        return ComputeBinder(tracked(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline"));
+        return ComputeBinder(tracked(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline"), recorder, trySkipComputePipeline);
     }
 
     void BindComputePipeline(VkCommandBuffer commands, VkPipeline pipeline) const {

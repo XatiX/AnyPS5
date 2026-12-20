@@ -4389,6 +4389,7 @@ public:
         ownedKnownCache.fill({});
         mirrorSpanCache.fill({});
         storesThroughAddrCache.fill({});
+        hasBdaPagetableCache.fill({});
         unattributedBdaCache.fill({});
         staticSetCache.clear();
         staticSetVictim.clear();
@@ -5570,8 +5571,7 @@ private:
         const auto& infos = stage.program.variant->info.info.knownBuffers;
         static const bool ownedGraphicsReads = std::getenv("APS5_RECODE_NO_OWNED_GRAPHICS_KNOWN") == nullptr;
         const bool preferOwnedReads = (ownedGraphicsReads || stage.program.stage == ShaderRecompiler::ShaderStage::Compute || stage.program.stage == ShaderRecompiler::ShaderStage::Mesh) &&
-            RouteMemory::ServesOwned() && stage.program.result != nullptr &&
-            std::ranges::any_of(stage.program.result->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
+            RouteMemory::ServesOwned() && shaderHasBdaPagetable(stage.program.result.get());
         landKnownWrites(completed);
         const char* const traced = tracedDrawState();
         if (traced != nullptr) {
@@ -5729,7 +5729,7 @@ private:
             const auto currentGpuWrittenEpoch = pageState.GpuWrittenEpoch();
             bool gpuWritten = copiedSawGpuWritten;
             const bool pendingOwned = !gpuWritten && bytes <= KnownBufferLimitBytes &&
-                (gpuPending(address, bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))));
+                ((checkedPending ? pendingRead : gpuPending(address, bytes)) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes))));
             OwnedKnownEntry* ownedSlot = nullptr;
             if (!gpuWritten && !pendingOwned && bytes <= KnownBufferLimitBytes) {
                 ownedSlot = &ownedKnownCache[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
@@ -8533,6 +8533,11 @@ private:
         return stage.tableMap != nullptr && !stage.tableMap->deferred.empty();
     }
 
+    static bool tableBaseUnreferenced(const TableImages& entry) noexcept {
+        const long selfRefs = (entry.bound != nullptr && entry.bound->source.get() == entry.basePtr) ? 1l : 0l;
+        return entry.base.use_count() <= selfRefs;
+    }
+
     bool bindTableImages(const Context& context, const Resolve::ResolvedStage& stage, std::shared_ptr<const Tables::Mirror>& outTableMap, std::string& reason, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0) {
         const auto base = stage.tableMap;
         if (base == nullptr || base->deferred.empty()) return true;
@@ -8546,7 +8551,7 @@ private:
             for (auto it = tableImages.begin(); it != tableImages.end();) {
                 const auto lin = it->second.lineage != 0u ? lineageLastId.find(it->second.lineage) : lineageLastId.end();
                 const bool isLatestLineage = lin != lineageLastId.end() && lin->second == it->first;
-                const bool expired = it->second.base.expired();
+                const bool expired = tableBaseUnreferenced(it->second);
                 const bool idle = tableImagesClock > it->second.lastUse && (tableImagesClock - it->second.lastUse) >= TableImagesIdleUses;
                 if (expired && (!isLatestLineage || idle)) {
                     if (isLatestLineage) lineageLastId.erase(lin);
@@ -8575,7 +8580,7 @@ private:
                 std::vector<EvictCandidate> candidates;
                 candidates.reserve(tableImages.size());
                 for (const auto& [k, v] : tableImages) {
-                    candidates.push_back({!v.base.expired(), v.lastUse, k, effectiveBudget != 0u ? tableImagesBytes(v) : 0u});
+                    candidates.push_back({!tableBaseUnreferenced(v), v.lastUse, k, effectiveBudget != 0u ? tableImagesBytes(v) : 0u});
                 }
                 std::sort(candidates.begin(), candidates.end(), [](const EvictCandidate& left, const EvictCandidate& right) {
                     if (left.live != right.live) return !left.live;
@@ -8741,14 +8746,18 @@ private:
                 if (const auto linIt = lineageLastId.find(base->lineage); linIt != lineageLastId.end() && linIt->second != tableKey) {
                     const auto predKey = linIt->second;
                     if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
-                        if (predIt->second.base.expired()) {
+                        if (tableBaseUnreferenced(predIt->second)) {
                             TableImages stolen = std::move(predIt->second);
                             if (stolen.bound != nullptr) {
                                 retireMapId(stolen.bound->id);
                                 retiredBatch.bounds.push_back(std::move(stolen.bound));
                             }
                             removeLineageTable(tableGroupKey(stolen.lineage, predKey), predKey);
-                            stolen.overwritten.clear();
+                            if (!stolen.overwritten.empty()) {
+                                stolen.overwritten.clear();
+                                stolen.retiredScanAll = true;
+                                stolen.retiredPositions.clear();
+                            }
                             tableImages.erase(predIt);
                             found = tableImages.emplace(tableKey, std::move(stolen)).first;
                         } else {
@@ -8927,8 +8936,9 @@ private:
                 }
             }
             outTableMap = entry.bound;
-            noteTableStorage(context, entry);
-            entry.lastBatchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+            const auto batchSerial = context.recorder != nullptr ? context.recorder->OpenBatchSerial() : 0u;
+            noteTableStorage(context, entry, batchSerial != 0u && entry.lastBatchSerial == batchSerial);
+            entry.lastBatchSerial = batchSerial;
             return true;
         }
         if (splitTimers) {
@@ -9487,7 +9497,7 @@ private:
         return true;
     }
 
-    void noteTableStorage(const Context& context, const TableImages& entry) {
+    void noteTableStorage(const Context& context, const TableImages& entry, bool alreadyKeptInBatch = false) {
         const bool reported = entry.reportsStores;
         for (const auto position : entry.storagePositions) {
             if (position >= entry.elements.size() || position >= entry.records.size()) continue;
@@ -9495,11 +9505,13 @@ private:
             const auto& record = entry.records[position];
             if (record == nullptr) continue;
             const bool written = (request.flags & Heap::RequestFlag::Written) != 0u;
-            if (context.recorder != nullptr) {
+            if (!alreadyKeptInBatch && context.recorder != nullptr) {
                 context.recorder->Keep(record);
                 if (auto slotOwner = record->StorageSlotOwner()) context.recorder->Keep(std::move(slotOwner));
             }
-            if (const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get())) stageStorageImages.emplace_back(vulkan->Image(), written);
+            if (record->device != nullptr) {
+                if (const auto handle = record->device->NativeImageHandle(); handle != 0u) stageStorageImages.emplace_back(reinterpret_cast<VkImage>(handle), written);
+            }
             if (written && !reported) writtenRecords.push_back(record);
         }
     }
@@ -15349,6 +15361,14 @@ private:
         std::uint64_t storedMask = 0;
         bool hasPhysicalPointers = false;
     };
+    bool shaderHasBdaPagetable(const ShaderRecompiler::RecompileResult* result) {
+        if (result == nullptr) return false;
+        auto& entry = hasBdaPagetableCache[(reinterpret_cast<std::uintptr_t>(result) >> 4u) & (hasBdaPagetableCache.size() - 1u)];
+        if (entry.result == result) return entry.stores;
+        const bool has = std::ranges::any_of(result->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
+        entry = {result, has};
+        return has;
+    }
     bool shaderStoresThroughAddresses(const ShaderRecompiler::RecompileResult* result) {
         if (result == nullptr) return false;
         auto& entry = storesThroughAddrCache[(reinterpret_cast<std::uintptr_t>(result) >> 4u) & (storesThroughAddrCache.size() - 1u)];
@@ -15496,6 +15516,7 @@ private:
         }
     }
     std::array<StoresThroughAddrEntry, 256> storesThroughAddrCache{};
+    std::array<StoresThroughAddrEntry, 256> hasBdaPagetableCache{};
     std::array<UnattributedBdaEntry, 256> unattributedBdaCache{};
     std::unordered_map<std::uint64_t, LineageMap> lineageMaps;
     std::vector<VkBufferCopy> deltaRunsScratch;

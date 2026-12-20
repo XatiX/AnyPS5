@@ -6041,6 +6041,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.settleFamily = state->settleFamily;
     context.settleQueueMutex = &state->settleQueueMutex;
     context.recorder = state->recorder.get();
+    context.trySkipComputePipeline = &Graphics::Recorder::TrySkipComputePipeline;
     context.descriptorCache = state->descriptorCache.get();
     context.vertexInputs = state->vertexInputs.get();
     context.vertexFormats = &state->vertexFormats;

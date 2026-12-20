@@ -331,8 +331,43 @@ bool ChangeLog::RegionsChangedSince(std::span<const std::uint32_t> regionIndices
     return std::ranges::any_of(regionIndices, [&](std::uint32_t region) { return regions[region].load(std::memory_order_acquire) > stamp; });
 }
 
-bool ChangeLog::RegionChangedSince(std::uint32_t regionIndex, std::uint64_t stamp) const {
-    return regions[regionIndex & (RegionCount - 1)].load(std::memory_order_acquire) > stamp;
+bool ChangeLog::RecentRangesSince(std::uint64_t stamp, std::span<std::pair<std::uint64_t, std::uint64_t>> out, std::size_t& outCount, std::size_t maxSteps) const {
+    if (!recent) return false;
+    const auto curSerial = serial.load(std::memory_order_acquire);
+    if (stamp >= curSerial) return true;
+    const auto expected = curSerial - stamp;
+    if (expected > maxSteps) return false;
+    const auto next = recentNext.load(std::memory_order_acquire);
+    const auto limit = std::min<std::uint64_t>(next, static_cast<std::uint64_t>(maxSteps) * 2u + 8u);
+    std::uint64_t foundInWindow = 0;
+    std::uint32_t older = 0;
+    RecentEntry entry;
+    const auto baseCount = outCount;
+    for (std::uint64_t step = 1; step <= limit; ++step) {
+        const auto status = readRecent(next - step, entry);
+        if (status != RecentRead::Read) {
+            outCount = baseCount;
+            return false;
+        }
+        if (entry.epoch <= stamp) {
+            if (++older >= 16u || foundInWindow >= expected) break;
+            continue;
+        }
+        older = 0;
+        if (entry.epoch <= curSerial) ++foundInWindow;
+        if (entry.end > entry.begin) {
+            if (outCount >= out.size()) {
+                outCount = baseCount;
+                return false;
+            }
+            out[outCount++] = {entry.begin, entry.end};
+        }
+    }
+    if (foundInWindow < expected) {
+        outCount = baseCount;
+        return false;
+    }
+    return true;
 }
 
 void ChangeLog::AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices) {

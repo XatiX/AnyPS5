@@ -186,7 +186,7 @@ bool onOwner() {
     CUSTOM(vkCmdCopyBufferToImage) CUSTOM(vkCmdCopyImageToBuffer) CUSTOM(vkCmdBlitImage) CUSTOM(vkCmdResolveImage) CUSTOM(vkCmdUpdateBuffer) \
     CUSTOM(vkCmdClearColorImage) CUSTOM(vkCmdClearDepthStencilImage) CUSTOM(vkCmdClearAttachments) CUSTOM(vkCmdBeginRenderPass) \
     CUSTOM(vkCmdBeginRendering) CUSTOM(vkCmdBeginRenderingKHR) CUSTOM(vkAllocateCommandBuffers) CUSTOM(vkFreeCommandBuffers) CUSTOM(vkBeginCommandBuffer) \
-    LOCKED(vkCmdPipelineBarrier2) LOCKED(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
+    CUSTOM(vkCmdPipelineBarrier2) CUSTOM(vkCmdPipelineBarrier2KHR) LOCKED(vkCmdWaitEvents) LOCKED(vkCmdWaitEvents2) LOCKED(vkCmdWaitEvents2KHR) \
     LOCKED(vkCmdSetEvent2) LOCKED(vkCmdSetEvent2KHR) LOCKED(vkCmdPushDescriptorSetKHR) LOCKED(vkCmdBindShadersEXT) LOCKED(vkCmdTraceRaysKHR) \
     CUSTOM(vkEndCommandBuffer) CUSTOM(vkQueueSubmit) CUSTOM(vkQueuePresentKHR) CUSTOM(vkWaitForFences) CUSTOM(vkWaitSemaphores) CUSTOM(vkWaitSemaphoresKHR) CUSTOM(vkCmdSetCheckpointNV) \
     LOCKED(vkCmdSetDepthBias2EXT) LOCKED(vkCmdSetBlendConstants) LOCKED(vkCmdSetLineWidth) LOCKED(vkResetCommandBuffer) \
@@ -786,6 +786,40 @@ void replayPipelineBarrier(const std::byte* at) {
     real<PFN_vkCmdPipelineBarrier>(K_vkCmdPipelineBarrier)(commands, source, destination, dependency, memoryCount, memory, bufferCount, buffers, imageCount, images);
 }
 
+template<std::uint32_t Kind>
+struct PipelineBarrier2 {
+    static void VKAPI_CALL thunk(VkCommandBuffer commands, const VkDependencyInfo* info) {
+        if (info == nullptr) return direct<Kind, PFN_vkCmdPipelineBarrier2>(commands, info);
+        const auto payload = 16u * 5u + arrayBytes<VkMemoryBarrier2>(info->memoryBarrierCount) + arrayBytes<VkBufferMemoryBarrier2>(info->bufferMemoryBarrierCount) + arrayBytes<VkImageMemoryBarrier2>(info->imageMemoryBarrierCount);
+        if (!onOwner() || !fitsInRing(payload) || info->pNext != nullptr || !chainFree(info->pMemoryBarriers, info->memoryBarrierCount) || !chainFree(info->pBufferMemoryBarriers, info->bufferMemoryBarrierCount) || !chainFree(info->pImageMemoryBarriers, info->imageMemoryBarrierCount)) {
+            return direct<Kind, PFN_vkCmdPipelineBarrier2>(commands, info);
+        }
+        Out out{reserve(payload, Kind)};
+        out.value(commands);
+        out.value(info->dependencyFlags);
+        out.value(info->memoryBarrierCount);
+        out.value(info->bufferMemoryBarrierCount);
+        out.value(info->imageMemoryBarrierCount);
+        out.array(info->pMemoryBarriers, info->memoryBarrierCount);
+        out.array(info->pBufferMemoryBarriers, info->bufferMemoryBarrierCount);
+        out.array(info->pImageMemoryBarriers, info->imageMemoryBarrierCount);
+        commit();
+    }
+    static void replay(const std::byte* at) {
+        In in{at};
+        const auto commands = in.value<VkCommandBuffer>();
+        VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.dependencyFlags = in.value<VkDependencyFlags>();
+        info.memoryBarrierCount = in.value<std::uint32_t>();
+        info.bufferMemoryBarrierCount = in.value<std::uint32_t>();
+        info.imageMemoryBarrierCount = in.value<std::uint32_t>();
+        info.pMemoryBarriers = in.array<VkMemoryBarrier2>(info.memoryBarrierCount);
+        info.pBufferMemoryBarriers = in.array<VkBufferMemoryBarrier2>(info.bufferMemoryBarrierCount);
+        info.pImageMemoryBarriers = in.array<VkImageMemoryBarrier2>(info.imageMemoryBarrierCount);
+        real<PFN_vkCmdPipelineBarrier2>(Kind)(commands, &info);
+    }
+};
+
 VKAPI_ATTR void VKAPI_CALL copyBuffer(VkCommandBuffer commands, VkBuffer source, VkBuffer destination, std::uint32_t count, const VkBufferCopy* regions) {
     const auto payload = 16u * 4u + arrayBytes<VkBufferCopy>(count);
     if (!onOwner() || !fitsInRing(payload)) return direct<K_vkCmdCopyBuffer, PFN_vkCmdCopyBuffer>(commands, source, destination, count, regions);
@@ -1205,6 +1239,8 @@ PFN_vkVoidFunction customThunk(std::uint32_t kind) {
     case K_vkCmdSetScissorWithCountEXT: replays[kind] = &CountArray<K_vkCmdSetScissorWithCountEXT, PFN_vkCmdSetScissorWithCount, VkRect2D>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&CountArray<K_vkCmdSetScissorWithCountEXT, PFN_vkCmdSetScissorWithCount, VkRect2D>::thunk);
     case K_vkCmdExecuteCommands: replays[kind] = &CountArray<K_vkCmdExecuteCommands, PFN_vkCmdExecuteCommands, VkCommandBuffer>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&CountArray<K_vkCmdExecuteCommands, PFN_vkCmdExecuteCommands, VkCommandBuffer>::thunk);
     case K_vkCmdPipelineBarrier: replays[kind] = &replayPipelineBarrier; return reinterpret_cast<PFN_vkVoidFunction>(&pipelineBarrier);
+    case K_vkCmdPipelineBarrier2: replays[kind] = &PipelineBarrier2<K_vkCmdPipelineBarrier2>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&PipelineBarrier2<K_vkCmdPipelineBarrier2>::thunk);
+    case K_vkCmdPipelineBarrier2KHR: replays[kind] = &PipelineBarrier2<K_vkCmdPipelineBarrier2KHR>::replay; return reinterpret_cast<PFN_vkVoidFunction>(&PipelineBarrier2<K_vkCmdPipelineBarrier2KHR>::thunk);
     case K_vkCmdCopyBuffer: replays[kind] = &replayCopyBuffer; return reinterpret_cast<PFN_vkVoidFunction>(&copyBuffer);
     case K_vkCmdCopyImage: replays[kind] = &replayCopyImage; return reinterpret_cast<PFN_vkVoidFunction>(&copyImage);
     case K_vkCmdCopyBufferToImage: replays[kind] = &replayCopyBufferToImage; return reinterpret_cast<PFN_vkVoidFunction>(&copyBufferToImage);

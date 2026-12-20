@@ -195,6 +195,38 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
     const bool sharedMoved = sharedStamp != shared.Serial();
     const bool imagesMoved = imagesStamp != images.Serial();
     if (!sharedMoved && !imagesMoved) return;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 64> recentRanges;
+    std::size_t recentCount = 0;
+    bool recentOk = true;
+    if (sharedMoved) recentOk = shared.RecentRangesSince(sharedStamp, recentRanges, recentCount, 32u);
+    if (recentOk && imagesMoved) recentOk = images.RecentRangesSince(imagesStamp, recentRanges, recentCount, 32u);
+    if (recentOk) {
+        if (recentCount == 0u) return;
+        const auto startSize = elements.size();
+        for (std::size_t idx = 0; idx < recentCount; ++idx) {
+            const auto [begin, end] = recentRanges[idx];
+            for (const auto element : moved) {
+                const auto& piece = memory[element];
+                if (piece.bytes != 0u && piece.address < end && begin < piece.address + piece.bytes) elements.push_back(element);
+            }
+            if (spans.empty()) continue;
+            auto it = std::lower_bound(spans.begin(), spans.end(), begin, [](const auto& span, std::uint64_t addr) { return span.second <= addr; });
+            for (; it != spans.end() && it->first < end; ++it) {
+                const auto spanIdx = static_cast<std::size_t>(it - spans.begin());
+                for (auto at = spanStarts[spanIdx]; at < spanStarts[spanIdx + 1u]; ++at) {
+                    const auto element = spanElements[at];
+                    if (isMoved[element] != 0u) continue;
+                    const auto& piece = memory[element];
+                    if (piece.bytes != 0u && piece.address < end && begin < piece.address + piece.bytes) elements.push_back(element);
+                }
+            }
+        }
+        if (recentCount > 1u && elements.size() - startSize > 1u) {
+            std::sort(elements.begin() + static_cast<std::ptrdiff_t>(startSize), elements.end());
+            elements.erase(std::unique(elements.begin() + static_cast<std::ptrdiff_t>(startSize), elements.end()), elements.end());
+        }
+        return;
+    }
     const auto changedPiece = [&](const Heap::Span& piece) {
         return (sharedMoved && shared.ChangedSince(piece.address, piece.bytes, sharedStamp)) || (imagesMoved && images.ChangedSince(piece.address, piece.bytes, imagesStamp));
     };

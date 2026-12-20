@@ -84,7 +84,10 @@ public:
     std::uint64_t NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source);
     [[nodiscard]] bool ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const;
     [[nodiscard]] bool RegionsChangedSince(std::span<const std::uint32_t> regionIndices, std::uint64_t stamp) const;
-    [[nodiscard]] bool RegionChangedSince(std::uint32_t regionIndex, std::uint64_t stamp) const;
+    [[nodiscard]] bool RegionChangedSince(std::uint32_t regionIndex, std::uint64_t stamp) const noexcept {
+        return regions[regionIndex & (RegionCount - 1u)].load(std::memory_order_acquire) > stamp;
+    }
+    [[nodiscard]] bool RecentRangesSince(std::uint64_t stamp, std::span<std::pair<std::uint64_t, std::uint64_t>> out, std::size_t& outCount, std::size_t maxSteps = 32u) const;
     static void AppendRegions(std::uint64_t address, std::uint64_t bytes, std::vector<std::uint32_t>& regionIndices);
 
 private:

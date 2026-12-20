@@ -76,6 +76,7 @@ public:
     bool Known(Slot slot) const { return (valid & Mask(slot)) != 0; }
     VkPipeline BoundPipeline() const { return pipelineKnown ? pipeline : VK_NULL_HANDLE; }
     void BindPipeline(const Context& context, VkPipeline pipeline, std::uint32_t dynamicSlots);
+    bool TrySkipComputePipeline(VkPipeline pipeline) noexcept;
     void ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers);
     void SetViewport(const Context& context, const VkViewport& viewport);
     void SetScissor(const Context& context, const VkRect2D& scissor);
@@ -121,6 +122,7 @@ private:
     std::uint32_t dynamicSlots = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool pipelineKnown = false;
+    VkPipeline computePipeline = VK_NULL_HANDLE;
     VkViewport viewport{};
     VkRect2D scissor{};
     std::array<float, 3> depthBias{};
@@ -504,6 +506,7 @@ public:
     void EndPassSamples();
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
+    static bool TrySkipComputePipeline(Recorder* recorder, VkCommandBuffer commands, VkPipeline pipeline) noexcept;
     struct SampleDumpStatistics {
         std::uint64_t queued;
         std::uint64_t queuedInPass;
@@ -1266,6 +1269,7 @@ private:
     // table is empty (most of the time between label groups).
     std::atomic<std::size_t> recordedLabels{0};
     std::unique_ptr<Batch> open;
+    std::atomic<VkCommandBuffer> openCommands{VK_NULL_HANDLE};
     struct RetentionSlot {
         const void* object = nullptr;
         std::uint64_t epoch = 0;

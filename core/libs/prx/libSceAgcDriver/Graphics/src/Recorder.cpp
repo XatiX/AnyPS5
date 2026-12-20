@@ -82,6 +82,7 @@ namespace AgcDriver::Graphics {
 namespace {
 
 Recorder* activeRecorder = nullptr;
+std::atomic<Recorder*> activeRecorderAtomic{nullptr};
 std::atomic<Recorder::BatchEndHook> batchEndHook{nullptr};
 std::atomic<Recorder::ProgressHook> progressHook{nullptr};
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
@@ -1545,6 +1546,7 @@ struct Recorder::ProgressWatcher {
 };
 
 Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(context), id(nextRecorderId.fetch_add(1)) {
+    this->context.recorder = this;
     static_cast<void>(ClassTimingPeriod());
     {
         std::lock_guard lock(liveRecordersMutex);
@@ -1597,6 +1599,7 @@ Recorder::~Recorder() {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
     }
     setWriteOnlyHazards(false);
+    openCommands.store(VK_NULL_HANDLE, std::memory_order_release);
     if (open != nullptr) discard(std::move(open));
     if (context.bufferPool) context.bufferPool->DetachRecorder(id);
     ForgetHtileMasks_nid_no_patch(id);
@@ -1604,6 +1607,7 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        activeRecorderAtomic.store(nullptr, std::memory_order_release);
         oldestInFlightSerial.store(0, std::memory_order_release);
         watchedReachedSerial.store(0, std::memory_order_release);
         pendingWrites.store(nullptr, std::memory_order_release);
@@ -1801,6 +1805,7 @@ void CommandState::Invalidate() noexcept {
     dynamicSlots = 0;
     pipeline = VK_NULL_HANDLE;
     pipelineKnown = false;
+    computePipeline = VK_NULL_HANDLE;
 }
 
 template<typename TValue, typename TEqual, typename TEmit>
@@ -1836,6 +1841,23 @@ void CommandState::BindPipeline(const Context& context, VkPipeline bound, std::u
     dynamicSlots = slots;
     valid &= slots;
     overwritten = 0;
+}
+
+bool CommandState::TrySkipComputePipeline(VkPipeline bound) noexcept {
+    if (trackable == 0u || bound == VK_NULL_HANDLE) {
+        computePipeline = VK_NULL_HANDLE;
+        return false;
+    }
+    if (computePipeline == bound) return true;
+    computePipeline = bound;
+    return false;
+}
+
+bool Recorder::TrySkipComputePipeline(Recorder* recorder, VkCommandBuffer commands, VkPipeline pipeline) noexcept {
+    auto* target = recorder != nullptr ? recorder : activeRecorderAtomic.load(std::memory_order_acquire);
+    if (target == nullptr || commands == VK_NULL_HANDLE) return false;
+    if (target->openCommands.load(std::memory_order_acquire) != commands) return false;
+    return target->open->graphicsState.TrySkipComputePipeline(pipeline);
 }
 
 void CommandState::SetViewport(const Context& context, const VkViewport& value) {
@@ -1954,6 +1976,7 @@ bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
 
 void Recorder::Activate() {
     activeRecorder = this;
+    activeRecorderAtomic.store(this, std::memory_order_release);
     watchedReachedSerial.store(progressWatcher ? progressWatcher->reached.load(std::memory_order_acquire) : 0u, std::memory_order_release);
     publishOldestInFlight();
     {
@@ -2656,6 +2679,7 @@ void Recorder::ensureOpen() {
         dropStaleHoldKept();
         batch->kept.insert(batch->kept.end(), holdKept.begin(), holdKept.end());
         open = std::move(batch);
+        openCommands.store(open->commands, std::memory_order_release);
         retentionCount = 0;
         if (++retentionEpoch == 0) {
             for (auto& slot : retention) slot = {};
@@ -5794,6 +5818,7 @@ void Recorder::Submit() {
         // it) fails UnchangedSince at the presenter's check (VulkanDevice RetirePresents).
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
+    openCommands.store(VK_NULL_HANDLE, std::memory_order_release);
     auto pending = std::move(open);
     auto* batch = pending.get();
     setWriteOnlyHazards(false);

@@ -427,9 +427,41 @@ void testStableDeferredElementsSkipChangeRefills() {
     Expect(lookups == beforeStorageWrite + 1u, "written deferred storage elements still watch changes");
 }
 
+void testElementIndexRecentRangesFastpath() {
+    Events::ChangeLog shared;
+    Events::ChangeLog imageLog;
+    Tables::ElementIndex index;
+    const std::vector<Heap::Span> spans{
+        {0x400000000ull, 0x1000u},
+        {0x400004000ull, 0x1000u},
+        {0x400400000ull, 0x2000u},
+    };
+    index.Build(spans);
+    const auto s0 = shared.Serial();
+    const auto i0 = imageLog.Serial();
+    static_cast<void>(shared.Note(0x400002000ull, 0x1000u));
+    std::vector<std::uint32_t> hit;
+    index.Changed(shared, s0, imageLog, i0, hit);
+    Expect(hit.empty(), "recent-range fastpath skips non-overlapping writes in the same bucket");
+    const auto s1 = shared.Serial();
+    static_cast<void>(shared.Note(0x400004100ull, 0x100u));
+    static_cast<void>(shared.Note(0x400004200ull, 0x100u));
+    static_cast<void>(imageLog.Note(0x400400800ull, 0x200u));
+    index.Changed(shared, s1, imageLog, i0, hit);
+    Expect(hit == std::vector<std::uint32_t>({1u, 2u}), "recent-range fastpath finds and deduplicates overlapping elements");
+    const auto s2 = shared.Serial();
+    const auto i2 = imageLog.Serial();
+    for (std::uint64_t k = 0; k < 40u; ++k) static_cast<void>(shared.Note(0x500000000ull + k * 0x10000ull, 0x100u));
+    static_cast<void>(shared.Note(0x400000000ull, 0x100u));
+    hit.clear();
+    index.Changed(shared, s2, imageLog, i2, hit);
+    Expect(hit == std::vector<std::uint32_t>({0u, 1u}), "ElementIndex falls back cleanly when delta exceeds recent window");
+}
+
 }
 
 int main() {
+    testElementIndexRecentRangesFastpath();
     testElementIndexAtAddressAndChanged();
     testElementIndexUpdateFollowsMovedElements();
     testReleasedTablesAreDropped();
