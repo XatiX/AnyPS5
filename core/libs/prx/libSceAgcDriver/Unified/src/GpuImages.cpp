@@ -1897,7 +1897,7 @@ void Directory::CopyLiveSpans(std::vector<std::pair<std::uint64_t, std::uint64_t
 
 bool DeviceTable::OverlapsLive(std::uint64_t begin, std::uint64_t end) const {
     if (end <= begin) return false;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return directory.OverlapsLive(begin, end);
 }
 

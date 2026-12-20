@@ -258,7 +258,7 @@ public:
         std::vector<DirtyRange> notifyRanges;
         const char* watchLabel = nullptr;
     };
-    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr);
+    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, void (*onPublishBegin)(void*) = nullptr, void* onPublishContext = nullptr);
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr);

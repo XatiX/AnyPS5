@@ -157,7 +157,10 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
                 dataOffset = pendingBytes.Size();
                 dst = pendingBytes.Allocate(last - first);
             }
-            if (!due.empty()) subtract(due, first, last);
+            if (!due.empty()) {
+                subtract(due, first, last);
+                invalidateIntervalsLocked();
+            }
             if (!deferred.empty()) subtract(deferred, first, last);
             if (copy(dst + (first - base), first, last - first)) return;
             for (auto at = first; at < last;) {
@@ -184,7 +187,10 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         append(stop);
     }
     counts.skippedBytes += size - covered;
-    if (failed && !retry && !pending.empty()) removeDeferred(pending, deferred);
+    if (failed && !retry && !pending.empty()) {
+        removeDeferred(pending, deferred);
+        invalidateIntervalsLocked();
+    }
     if (pending.empty()) pendingBytes.Clear();
     else pendingBytes.Truncate(pending.back().dataOffset + pending.back().dataSize);
 }
@@ -193,6 +199,7 @@ void ResidentUploads::retryDue() {
     if (due.empty()) return;
     Intervals ranges;
     ranges.swap(due);
+    invalidateIntervalsLocked();
     for (const auto& [first, last] : ranges) {
         auto at = first;
         if (written) {
@@ -268,6 +275,7 @@ std::vector<PendingUpload> ResidentUploads::Take() {
     }
     pending.clear();
     pendingBytes.Clear();
+    invalidateIntervalsLocked();
     return taken;
 }
 
@@ -278,22 +286,97 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
     retryDue();
     outUploads.swap(pending);
     std::swap(outBytes, pendingBytes);
+    invalidateIntervalsLocked();
+}
+
+void ResidentUploads::invalidateIntervalsLocked() const {
+    pendingIntervalsDirty = true;
+    pendingIndexed = 0;
+}
+
+void ResidentUploads::ensureIntervalsLocked() const {
+    if (!pendingIntervalsDirty && pendingIndexed == pending.size()) return;
+    if (pendingIntervalsDirty) {
+        pendingIntervals.clear();
+        pendingIntervals.reserve(due.size() + pending.size());
+        for (const auto& [first, last] : due) {
+            if (last > first) pendingIntervals.emplace_back(first, last);
+        }
+        for (const auto& item : pending) {
+            if (item.dataSize != 0u) pendingIntervals.emplace_back(item.guest, item.guest + item.dataSize);
+        }
+        pendingIntervalsDirty = false;
+    } else {
+        for (std::size_t i = pendingIndexed; i < pending.size(); ++i) {
+            const auto& item = pending[i];
+            if (item.dataSize != 0u) pendingIntervals.emplace_back(item.guest, item.guest + item.dataSize);
+        }
+    }
+    pendingIndexed = pending.size();
+    if (pendingIntervals.size() > 1u) {
+        std::sort(pendingIntervals.begin(), pendingIntervals.end());
+        std::size_t out = 0;
+        for (const auto& span : pendingIntervals) {
+            if (out != 0u && span.first <= pendingIntervals[out - 1u].second) {
+                pendingIntervals[out - 1u].second = std::max(pendingIntervals[out - 1u].second, span.second);
+            } else {
+                pendingIntervals[out++] = span;
+            }
+        }
+        pendingIntervals.resize(out);
+    }
+}
+
+bool ResidentUploads::pendingOverlapsLocked(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
+    for (const auto& [first, last] : pendingIntervals) {
+        if (overlaps(first, last)) return true;
+    }
+    return false;
+}
+
+bool ResidentUploads::pendingOverlapsRangesLocked(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
+    if (pendingIntervals.empty()) return false;
+    const auto minBegin = pendingIntervals.front().first;
+    const auto maxEnd = pendingIntervals.back().second;
+    for (const auto& [begin, end] : ranges) {
+        if (end <= begin) continue;
+        if (probes != nullptr) ++(*probes);
+        if (end <= minBegin || begin >= maxEnd) continue;
+        const auto it = std::lower_bound(pendingIntervals.begin(), pendingIntervals.end(), begin, [](const auto& span, std::uint64_t target) { return span.second <= target; });
+        if (it != pendingIntervals.end() && it->first < end) return true;
+    }
+    if (extra) {
+        for (const auto& [first, last] : pendingIntervals) {
+            if (probes != nullptr) ++(*probes);
+            if (extra(first, last)) return true;
+        }
+    }
+    return false;
 }
 
 bool ResidentUploads::Pending() const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return !pending.empty() || !due.empty();
 }
 
 bool ResidentUploads::PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
+    {
+        std::shared_lock lock(mutex);
+        if (!pendingIntervalsDirty && pendingIndexed == pending.size()) return pendingOverlapsLocked(overlaps);
+    }
     std::lock_guard lock(mutex);
-    for (const auto& [first, last] : due) {
-        if (overlaps(first, last)) return true;
+    ensureIntervalsLocked();
+    return pendingOverlapsLocked(overlaps);
+}
+
+bool ResidentUploads::PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
+    {
+        std::shared_lock lock(mutex);
+        if (!pendingIntervalsDirty && pendingIndexed == pending.size()) return pendingOverlapsRangesLocked(ranges, extra, probes);
     }
-    for (const auto& item : pending) {
-        if (item.dataSize != 0u && overlaps(item.guest, item.guest + item.dataSize)) return true;
-    }
-    return false;
+    std::lock_guard lock(mutex);
+    ensureIntervalsLocked();
+    return pendingOverlapsRangesLocked(ranges, extra, probes);
 }
 
 void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
@@ -303,6 +386,7 @@ void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
         subtract(due, span.address, span.address + span.size);
         subtract(deferred, span.address, span.address + span.size);
     }
+    invalidateIntervalsLocked();
     if (pending.empty()) return;
     std::vector<FlatUpload> kept;
     kept.reserve(pending.size());
@@ -320,11 +404,14 @@ std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     auto evicted = residency.Evict(frame);
     counts.evictedRanges += evicted.size();
     trim(evicted);
-    if (due.empty()) {
-        due.swap(deferred);
-    } else {
-        for (const auto& [first, last] : deferred) includeRange(due, first, last);
-        deferred.clear();
+    if (!deferred.empty()) {
+        if (due.empty()) {
+            due.swap(deferred);
+        } else {
+            for (const auto& [first, last] : deferred) includeRange(due, first, last);
+            deferred.clear();
+        }
+        invalidateIntervalsLocked();
     }
     return evicted;
 }

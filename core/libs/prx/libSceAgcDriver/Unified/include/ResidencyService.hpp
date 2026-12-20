@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RESIDENCYSERVICE_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanResidency.hpp"
 #include "BdaAbi.hpp"
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,6 +73,7 @@ public:
     void ReleaseInlineReadBack(InlineReadBack& readBack);
     [[nodiscard]] bool Pending() const;
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
+    [[nodiscard]] bool PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr) const;
     [[nodiscard]] std::optional<std::size_t> Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required = false);
     [[nodiscard]] VkResult BindFailure() const { return bindFailure.load(std::memory_order_acquire); }
     void AdvanceFrame();
@@ -108,7 +111,7 @@ private:
     void noteRefusal(const char* why, std::uint64_t address, std::uint64_t size);
     bool readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging);
 
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::optional<Graphics::Context> context;
     std::unique_ptr<VulkanResidency> device;
     std::unique_ptr<Residency> ledger;

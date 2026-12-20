@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_GPUIMAGES_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotRequests.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -404,7 +406,7 @@ private:
     static void readUsed(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Graphics::Buffer>& readback, std::uint64_t layout);
 
     const Graphics::Context& context;
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     Directory directory;
     std::uint32_t ringCapacity;
     std::uint32_t seenSlots = 0;

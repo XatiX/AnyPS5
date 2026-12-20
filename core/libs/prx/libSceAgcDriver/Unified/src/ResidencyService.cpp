@@ -55,7 +55,7 @@ constexpr std::size_t StagingIdleBytes = std::size_t{64} << 20u;
 struct ResidencyService::BindLock {
     enum class Work { Prepare, Submit };
     std::unique_lock<Loop::RecordMutexType> recorder{Loop::RecordMutex(), std::defer_lock};
-    std::unique_lock<std::mutex> residency;
+    std::unique_lock<SrwMutex> residency;
 
     BindLock(ResidencyService& service, Work work) : residency(service.mutex) {
         if (!service.context || (work == Work::Prepare && service.batchedBinds)) return;
@@ -405,7 +405,7 @@ void ResidencyService::MapImports(std::uint64_t serial, std::shared_ptr<const st
 std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address, std::uint64_t size) const {
     std::vector<std::uint64_t> missing;
     if (!Attached() || size == 0) return missing;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
         if (bindBlocked.load(std::memory_order_acquire) || !ledger->Translate(page, ChunkBytes)) missing.push_back(page);
     }
@@ -466,7 +466,7 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std
 
 std::shared_ptr<Graphics::Buffer> ResidencyService::MirrorTable() const {
     if (!Attached()) return nullptr;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     if (bindBlocked.load(std::memory_order_acquire)) return nullptr;
     return mirrorTable;
 }
@@ -995,7 +995,7 @@ std::uint64_t ResidencyService::ReleaseIdle(std::uint64_t idleFrames, std::vecto
 std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std::uint64_t size) const {
     if (!Attached()) return std::nullopt;
     NoteUse(address, size);
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
     return ledger->Translate(address, size);
 }
@@ -1101,9 +1101,16 @@ bool ResidencyService::Pending() const {
 
 bool ResidencyService::PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const {
     if (!Pending()) return false;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     if (device != nullptr && device->Queued()) return true;
     return uploads != nullptr && uploads->PendingOverlaps(overlaps);
+}
+
+bool ResidencyService::PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const {
+    if (!Pending()) return false;
+    std::shared_lock lock(mutex);
+    if (device != nullptr && device->Queued()) return true;
+    return uploads != nullptr && uploads->PendingOverlapsRanges(ranges, extra, probes);
 }
 
 void ResidencyService::SetBatchedBinds(bool enabled) {
@@ -1304,19 +1311,19 @@ std::uint64_t ResidencyService::Removals() const {
 }
 
 std::uint64_t ResidencyService::ReadBackBytes() const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return readBackBytes;
 }
 
 std::uint64_t ResidencyService::BoundBytes() const {
     if (!Attached()) return 0;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return ledger->Counts().boundBytes;
 }
 
 std::uint64_t ResidencyService::IdleBytes(std::uint64_t since) const {
     if (!Attached()) return 0;
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     return ledger->IdleBytes(since);
 }
 

@@ -735,7 +735,7 @@ std::string MemoryCore::ConsumeReport() {
     return text + dirtyRegionReport();
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, void (*onPublishBegin)(void*), void* onPublishContext) {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
     static const bool unlockedHash = std::getenv("APS5_RECODE_LOCKED_HASH") == nullptr;
     static const bool hashesOutsideLocks = std::getenv("APS5_RECODE_HASH_UNDER_HASH_LOCK") == nullptr;
@@ -768,14 +768,19 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred) 
         }
         unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
     }
+    bool publishEntered = false;
+    const auto enterPublish = [&] {
+        if (!publishEntered && onPublishBegin != nullptr) {
+            publishEntered = true;
+            onPublishBegin(onPublishContext);
+        }
+    };
     std::unique_lock hashLock(hashMutex);
     std::unordered_map<std::uint64_t, bool> hashed;
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    if (!precomputed.empty()) {
-        hashed.reserve(precomputed.size());
-        for (const auto& [page, hash] : precomputed) hashed.emplace(page, rehashKnown(page, false, hash));
-    } else if (hashBusy && unlockedHash && !hashesOutsideLocks && pages.BusyHashDue()) {
+    if (precomputed.empty() && hashBusy && unlockedHash && !hashesOutsideLocks && pages.BusyHashDue()) {
+        enterPublish();
         const auto started = consumeClock();
         for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false, okBegin, okEnd));
         unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
@@ -783,6 +788,11 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred) 
     const auto lockStarted = consumeClock();
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
+    enterPublish();
+    if (!precomputed.empty()) {
+        hashed.reserve(precomputed.size());
+        for (const auto& [page, hash] : precomputed) hashed.emplace(page, rehashKnown(page, false, hash));
+    }
     auto stageStarted = consumeClock();
     consumeStageNanoseconds[0].fetch_add(stageStarted - lockStarted, std::memory_order_relaxed);
     const auto stage = [&](std::size_t index) {
@@ -1198,17 +1208,29 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
     if (sharedPages.empty() && sharedPreImages.empty()) return ranges;
     auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
     std::vector<DirtyRange> narrowed;
+    narrowed.reserve(ranges.size());
+    const auto emit = [&](std::uint64_t addr, std::uint64_t len) {
+        if (len == 0u) return;
+        if (!narrowed.empty() && narrowed.back().address + narrowed.back().size == addr) narrowed.back().size += len;
+        else narrowed.push_back({addr, len});
+    };
     for (const auto& range : ranges) {
         const auto end = range.address + range.size;
         for (auto at = range.address; at < end;) {
             const std::uint64_t page = at & ~(PageBytes - 1u);
             const auto stop = std::min(end, page + PageBytes);
             const auto found = sharedPreImages.find(page);
+            const bool isShared = found != sharedPreImages.end() || sharedPages.contains(page);
+            if (!isShared) {
+                emit(at, stop - at);
+                at = stop;
+                continue;
+            }
             thread_local std::array<std::byte, PageBytes> pageCopy;
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
-            const bool readable = (found != sharedPreImages.end() || sharedPages.contains(page)) && src != nullptr && (useView || Protector::Readable(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
+            const bool readable = src != nullptr && (useView || Protector::Readable(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
             if (found == sharedPreImages.end() || !readable) {
-                narrowed.push_back({at, stop - at});
+                emit(at, stop - at);
                 if (found == sharedPreImages.end() && readable && pages.StateOf(page) == PageState::CpuDirty) {
                     sharedPreImages[page].assign(pageCopy.data(), pageCopy.data() + PageBytes);
                 }
@@ -1217,18 +1239,51 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             }
             const auto* now = pageCopy.data();
             const auto& before = found->second;
-            for (auto offset = at - page; offset < stop - page;) {
-                if (now[offset] == before[offset]) {
-                    ++offset;
+            const auto beginOff = static_cast<std::size_t>(at - page);
+            const auto endOff = static_cast<std::size_t>(stop - page);
+            const bool stillDirty = pages.StateOf(page) == PageState::CpuDirty;
+            if (std::memcmp(now + beginOff, before.data() + beginOff, endOff - beginOff) == 0) {
+                if (stillDirty) {
+                    if (beginOff == 0u && endOff == PageBytes && stagedHashesActive.load(std::memory_order_acquire)) {
+                        std::uint64_t hash = 0;
+                        if (hashBytes(now, hash)) {
+                            const auto pageIndex = page / PageBytes;
+                            std::lock_guard busyLock(busyMutex);
+                            if (const auto entry = busyHashes.find(pageIndex); entry != busyHashes.end() && !entry->second.has_value()) {
+                                entry->second = hash;
+                                busyHashFast[(pageIndex * 0x9e3779b97f4a7c15ull) >> FastCacheShift] = {pageIndex, hash};
+                            }
+                        }
+                    }
+                } else {
+                    sharedPreImages.erase(found);
+                }
+                at = stop;
+                continue;
+            }
+            constexpr std::size_t Granule = 4u;
+            const auto firstWord = beginOff & ~(Granule - 1u);
+            for (auto offset = firstWord; offset < endOff;) {
+                const auto step = std::min(Granule, PageBytes - offset);
+                if (std::memcmp(now + offset, before.data() + offset, step) == 0) {
+                    offset += step;
                     continue;
                 }
-                auto last = offset + 1u;
-                while (last < stop - page && now[last] != before[last]) ++last;
-                narrowed.push_back({page + offset, last - offset});
-                sharedNarrowedBytes.fetch_add(last - offset, std::memory_order_relaxed);
+                auto last = offset + step;
+                while (last < endOff) {
+                    const auto nextStep = std::min(Granule, PageBytes - last);
+                    if (std::memcmp(now + last, before.data() + last, nextStep) == 0) break;
+                    last += nextStep;
+                }
+                const auto runBegin = std::max(offset, beginOff);
+                const auto runEnd = std::min(last, endOff);
+                if (runEnd > runBegin) {
+                    emit(page + runBegin, runEnd - runBegin);
+                    sharedNarrowedBytes.fetch_add(runEnd - runBegin, std::memory_order_relaxed);
+                }
                 offset = last;
             }
-            if (pages.StateOf(page) == PageState::CpuDirty) {
+            if (stillDirty) {
                 found->second.assign(now, now + PageBytes);
             } else {
                 sharedPreImages.erase(found);

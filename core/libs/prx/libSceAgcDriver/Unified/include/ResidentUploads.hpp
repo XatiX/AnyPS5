@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RESIDENTUPLOADS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_RESIDENTUPLOADS_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -101,6 +103,7 @@ public:
     void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
     [[nodiscard]] bool Pending() const;
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
+    [[nodiscard]] bool PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr) const;
     std::vector<GuestSpan> Evict(std::uint64_t frame);
     std::vector<GuestSpan> Release(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] UploadCounts Counts() const;
@@ -109,6 +112,10 @@ private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
     void retryDue();
     void trim(const std::vector<GuestSpan>& released);
+    void invalidateIntervalsLocked() const;
+    void ensureIntervalsLocked() const;
+    [[nodiscard]] bool pendingOverlapsLocked(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
+    [[nodiscard]] bool pendingOverlapsRangesLocked(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) const;
 
     MemoryCore* busy = nullptr;
     Residency& residency;
@@ -119,9 +126,12 @@ private:
     std::map<std::uint64_t, std::uint64_t> due;
     std::map<std::uint64_t, std::uint64_t> deferred;
     bool copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const;
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::vector<FlatUpload> pending;
     UploadByteSlab pendingBytes;
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingIntervals;
+    mutable std::size_t pendingIndexed = 0;
+    mutable bool pendingIntervalsDirty = false;
     UploadCounts counts;
 };
 

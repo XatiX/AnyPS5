@@ -10592,12 +10592,39 @@ private:
         if (pageTableHandle != VK_NULL_HANDLE || !stage.knownBuffers.empty() || stage.program.capture != nullptr) {
             consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(dispatch.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, std::span<const Resolve::ResolvedStage>(&stage, 1u), dispatch.operation.submission, splitTimers);
         }
-        if (RouteMemory::UploadsPending() && (!recorder->RunOpen() || computeNeedsFullFlush() || RouteMemory::UploadsPendingOverlapping(computeTouches))) {
-            const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
-            std::vector<std::shared_ptr<void>> kept;
-            if (RouteMemory::RecordUploads(recorder->Commands(), kept) != 0u) totals.residencyLands++;
-            for (auto& object : kept) recorder->Keep(std::move(object));
-            if (splitTimers) totals.hotSplit[3] += elapsed(hMark);
+        if (RouteMemory::UploadsPending()) {
+            const bool needUpload = !recorder->RunOpen() || computeNeedsFullFlush() || (dispatchUsesGpuImages && dispatchGpuTable == nullptr) || [&] {
+                touchRangesScratch.clear();
+                if (dispatchUsesGds) {
+                    const auto gds = Pm4::GdsAddress();
+                    touchRangesScratch.emplace_back(gds, gds + Pm4::GdsBytes);
+                }
+                for (const auto& use : dispatch.uses) {
+                    if (use.size != 0u) touchRangesScratch.emplace_back(use.address, use.address + use.size);
+                }
+                forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool) {
+                    if (address != 0u && bytes != 0u) touchRangesScratch.emplace_back(address, address + bytes);
+                });
+                for (const auto& [rBegin, rBytes] : dispatch.decodeReads) {
+                    if (rBytes != 0u) touchRangesScratch.emplace_back(rBegin, rBegin + rBytes);
+                }
+                if (indirect) {
+                    const auto argAddr = dispatch.operation.dispatch.indirectAddress;
+                    touchRangesScratch.emplace_back(argAddr, argAddr + 3u * sizeof(std::uint32_t));
+                }
+                std::function<bool(std::uint64_t, std::uint64_t)> gpuExtra;
+                if (dispatchUsesGpuImages && dispatchGpuTable != nullptr) {
+                    gpuExtra = [dispatchGpuTable](std::uint64_t begin, std::uint64_t end) { return dispatchGpuTable->OverlapsLive(begin, end); };
+                }
+                return RouteMemory::UploadsPendingOverlappingRanges(touchRangesScratch, gpuExtra);
+            }();
+            if (needUpload) {
+                const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
+                std::vector<std::shared_ptr<void>> kept;
+                if (RouteMemory::RecordUploads(recorder->Commands(), kept) != 0u) totals.residencyLands++;
+                for (auto& object : kept) recorder->Keep(std::move(object));
+                if (splitTimers) totals.hotSplit[3] += elapsed(hMark);
+            }
         }
         if (splitTimers) {
             totals.dispatchSplit[3] += elapsed(dMark);
@@ -12741,13 +12768,52 @@ private:
         consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers, readCosts);
         const auto pendingStart = readCosts ? TickClock::now() : TickClock::time_point{};
         const auto pendingOverlap = [&] {
-            if (!readCosts) return RouteMemory::UploadsPendingOverlapping(drawTouches);
+            if (drawUsesGpuImages && drawGpuTable == nullptr) return true;
+            touchRangesScratch.clear();
+            if (drawUsesGds) {
+                const auto gds = Pm4::GdsAddress();
+                touchRangesScratch.emplace_back(gds, gds + Pm4::GdsBytes);
+            }
+            for (const auto& use : draw.uses) {
+                if (use.size != 0u) touchRangesScratch.emplace_back(use.address, use.address + use.size);
+            }
+            for (const auto& stage : stages) {
+                forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool) {
+                    if (address != 0u && bytes != 0u) touchRangesScratch.emplace_back(address, address + bytes);
+                });
+            }
+            for (const auto& [rBegin, rBytes] : draw.decodeReads) {
+                if (rBytes != 0u) touchRangesScratch.emplace_back(rBegin, rBegin + rBytes);
+            }
+            for (const auto& [vBegin, vEnd] : inputUnionsScratch) {
+                if (vEnd > vBegin) touchRangesScratch.emplace_back(vBegin, vEnd);
+            }
+            if (parameters.indexed && parameters.indexAddress != 0u && parameters.indexCount != 0u && parameters.indexSize != 0u) {
+                touchRangesScratch.emplace_back(parameters.indexAddress, parameters.indexAddress + static_cast<std::uint64_t>(parameters.indexCount) * parameters.indexSize);
+            }
+            if (parameters.indirect.has_value()) {
+                const auto argBytes = parameters.indirect->RangeBytes();
+                if (parameters.indirect->arguments != 0u && argBytes != 0u) touchRangesScratch.emplace_back(parameters.indirect->arguments, parameters.indirect->arguments + argBytes);
+                if (parameters.indirect->countIndirect && parameters.indirect->countAddress != 0u) touchRangesScratch.emplace_back(parameters.indirect->countAddress, parameters.indirect->countAddress + sizeof(std::uint32_t));
+            }
+            for (const auto& color : state.colors) {
+                if (color.dccAddress != 0u) {
+                    const auto dccBytes = Graphics::DccKeyBytes(color.bytes);
+                    if (dccBytes != 0u) touchRangesScratch.emplace_back(color.dccAddress, color.dccAddress + dccBytes);
+                }
+                if (color.cmaskAddress != 0u && color.cmaskBytes != 0u) touchRangesScratch.emplace_back(color.cmaskAddress, color.cmaskAddress + color.cmaskBytes);
+            }
+            if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u) {
+                touchRangesScratch.emplace_back(state.depth->htileAddress, state.depth->htileAddress + depthRecord->HtileBytes());
+            }
+            std::function<bool(std::uint64_t, std::uint64_t)> gpuExtra;
+            if (drawUsesGpuImages && drawGpuTable != nullptr) {
+                gpuExtra = [drawGpuTable](std::uint64_t begin, std::uint64_t end) { return drawGpuTable->OverlapsLive(begin, end); };
+            }
+            if (!readCosts) return RouteMemory::UploadsPendingOverlappingRanges(touchRangesScratch, gpuExtra);
             ++readCosts->overlaps;
             const auto start = TickClock::now();
-            const bool hit = RouteMemory::UploadsPendingOverlapping([&](std::uint64_t begin, std::uint64_t end) {
-                ++readCosts->probes;
-                return drawTouches(begin, end);
-            });
+            const bool hit = RouteMemory::UploadsPendingOverlappingRanges(touchRangesScratch, gpuExtra, &readCosts->probes);
             readCosts->overlapNs += elapsed(start);
             readCosts->hits += hit;
             return hit;
@@ -16550,6 +16616,7 @@ private:
     std::vector<const Images::Surface*> retiredScratch;
     std::uint64_t createdCursor = 0;
     std::vector<Graphics::Recorder::RunAccess> runAccessScratch;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> touchRangesScratch;
     std::vector<std::uint64_t> createdScratch;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint32_t>>> overwrittenWaiting;
     std::unordered_map<std::uint64_t, std::uint64_t> overwrittenShapes;

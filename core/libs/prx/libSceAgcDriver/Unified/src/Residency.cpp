@@ -187,7 +187,7 @@ std::uint64_t Residency::Unbinds() {
 }
 
 bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     const auto it = rangeOf(address);
     return it != ranges.end() && size <= it->second.end - address;
 }
@@ -360,7 +360,7 @@ std::vector<GuestSpan> Residency::MakeResident(std::uint64_t address, std::uint6
 }
 
 std::optional<DeviceSpan> Residency::Translate(std::uint64_t address, std::uint64_t size) const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     auto it = rangeOf(address);
     if (it == ranges.end() || size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return std::nullopt;
     const auto end = address + size;

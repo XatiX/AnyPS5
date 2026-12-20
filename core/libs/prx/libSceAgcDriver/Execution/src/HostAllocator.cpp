@@ -51,6 +51,11 @@ struct Cache {
 
 constexpr std::size_t DepotSlots = 64;
 constexpr std::size_t DepotClassBytes = 256 * 1024;
+constexpr std::size_t MediumMin = LargestCached + Granule;
+constexpr std::size_t MediumFirstBucketBytes = 8192;
+constexpr std::size_t MediumBuckets = 8;
+constexpr std::size_t MediumMax = MediumFirstBucketBytes << (MediumBuckets - 1);
+constexpr std::size_t MediumBucketBytes = 1024 * 1024;
 
 constexpr std::size_t ListBytes(std::size_t sizeClass) {
     return Depth(sizeClass) * (sizeClass + 1) * Granule;
@@ -60,15 +65,76 @@ constexpr std::size_t KeptLists(std::size_t sizeClass) {
     return std::min(DepotSlots, DepotClassBytes / ListBytes(sizeClass));
 }
 
+constexpr std::size_t MediumBucketLimit(std::size_t bucket) {
+    return std::max<std::size_t>(2, MediumBucketBytes / (MediumFirstBucketBytes << bucket));
+}
+
+std::size_t MediumBucketIndex(std::size_t bytes) noexcept {
+    if (bytes <= MediumFirstBucketBytes) return 0;
+    unsigned long bit = 0;
+    _BitScanReverse64(&bit, static_cast<unsigned long long>(bytes - 1));
+    return static_cast<std::size_t>(bit) - 12u;
+}
+
 static_assert(KeptLists(SharedClasses - 1) >= 1);
 
-struct Depot {
+struct alignas(64) Depot {
     SRWLOCK lock = SRWLOCK_INIT;
     FreeBlock* lists[DepotSlots] = {};
     std::uint16_t count = 0;
 };
 
 Depot depots[SharedClasses];
+
+struct MediumFreeBlock {
+    MediumFreeBlock* next;
+    std::size_t held;
+};
+
+struct alignas(64) MediumDepot {
+    SRWLOCK lock = SRWLOCK_INIT;
+    MediumFreeBlock* head = nullptr;
+    std::atomic<std::uint32_t> count{0};
+};
+
+MediumDepot mediumDepots[MediumBuckets];
+
+void* TakeMedium(std::size_t bytes) noexcept {
+    const auto bucket = MediumBucketIndex(bytes);
+    auto& depot = mediumDepots[bucket];
+    while (depot.count.load(std::memory_order_relaxed) != 0u) {
+        AcquireSRWLockExclusive(&depot.lock);
+        MediumFreeBlock* block = depot.head;
+        if (block != nullptr) {
+            depot.head = block->next;
+            depot.count.store(depot.count.load(std::memory_order_relaxed) - 1u, std::memory_order_relaxed);
+        }
+        ReleaseSRWLockExclusive(&depot.lock);
+        if (block == nullptr) break;
+        if (block->held >= bytes || _msize(block) >= bytes) return block;
+        std::free(block);
+    }
+    return std::malloc(MediumFirstBucketBytes << bucket);
+}
+
+bool KeepMedium(void* raw, std::size_t held) noexcept {
+    const auto bucket = MediumBucketIndex(held);
+    const auto limit = static_cast<std::uint32_t>(MediumBucketLimit(bucket));
+    auto& depot = mediumDepots[bucket];
+    if (depot.count.load(std::memory_order_relaxed) >= limit) return false;
+    auto* block = static_cast<MediumFreeBlock*>(raw);
+    AcquireSRWLockExclusive(&depot.lock);
+    const auto current = depot.count.load(std::memory_order_relaxed);
+    const bool kept = current < limit;
+    if (kept) {
+        block->next = depot.head;
+        block->held = held;
+        depot.head = block;
+        depot.count.store(current + 1u, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&depot.lock);
+    return kept;
+}
 
 bool KeepList(std::size_t sizeClass, FreeBlock* list) noexcept {
     auto& depot = depots[sizeClass];
@@ -219,20 +285,23 @@ void* TryAllocate(std::size_t bytes) noexcept {
                 }
             }
             if (FreeBlock* block = cache->heads[sizeClass]) {
-                FreeBlock* next = Next(block);
+                const std::uintptr_t link = block->link;
+                FreeBlock* next = reinterpret_cast<FreeBlock*>(link & ~HeldBits);
+                const std::size_t blockHeld = sizeClass * Granule + (link & HeldBits) + 1;
                 cache->heads[sizeClass] = next;
                 --cache->counts[sizeClass];
                 if (sizeClass >= SharedClasses) {
-                    cache->largeBytes -= Held(block, sizeClass);
+                    cache->largeBytes -= blockHeld;
                     cache->touched[sizeClass] = 1;
                 }
                 if (next != nullptr) _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
-                if (Held(block, sizeClass) >= bytes || _msize(block) >= bytes) return block;
+                if (blockHeld >= bytes || _msize(block) >= bytes) return block;
                 if (sizeClass == 0 || !Keep(cache, block, sizeClass * Granule)) std::free(block);
             }
         }
         return std::malloc((sizeClass + 1) * Granule);
     }
+    if (bytes >= MediumMin && bytes <= MediumMax) return TakeMedium(bytes);
     return std::malloc(bytes);
 }
 
@@ -255,11 +324,11 @@ void Release(void* block, std::size_t bytes = 0) noexcept {
     if (block == nullptr) return;
     if (const auto hook = releasedHook.load(std::memory_order_relaxed)) hook(block);
     if ((reinterpret_cast<std::uintptr_t>(block) & HeldBits) == 0) {
-        if (auto* cache = CurrentCache()) {
-            const auto held = bytes >= SmallestKept ? bytes : _msize(block);
-            if (held >= SmallestKept && held < LargestCached + Granule
-                && Keep(cache, static_cast<FreeBlock*>(block), std::min(held, LargestCached)))
-                return;
+        const auto held = bytes >= SmallestKept ? bytes : _msize(block);
+        if (held >= SmallestKept && held < LargestCached + Granule) {
+            if (auto* cache = CurrentCache(); cache != nullptr && Keep(cache, static_cast<FreeBlock*>(block), std::min(held, LargestCached))) return;
+        } else if (held >= MediumMin && held <= MediumMax && KeepMedium(block, held)) {
+            return;
         }
     }
     std::free(block);

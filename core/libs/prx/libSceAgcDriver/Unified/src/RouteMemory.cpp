@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
@@ -114,7 +115,7 @@ thread_local std::uint32_t localConsumePublishDepth = 0;
 struct ConsumePublishScope {
     ConsumePublishScope() noexcept {
         ++localConsumePublishDepth;
-        activeConsumePublishes.fetch_add(1u, std::memory_order_acq_rel);
+        activeConsumePublishes.fetch_add(1u, std::memory_order_seq_cst);
     }
     ~ConsumePublishScope() noexcept {
         --localConsumePublishDepth;
@@ -144,9 +145,20 @@ void consumeMemory() {
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
-        const ConsumePublishScope publishScope;
-        const auto writtenSeq = MemoryCore::Get().Written().Capture(0u).sequence;
-        ranges = MemoryCore::Get().ConsumeDirty(&deferred);
+        std::optional<ConsumePublishScope> publishScope;
+        std::uint64_t writtenSeq = 0;
+        struct PublishStart {
+            std::optional<ConsumePublishScope>* scope;
+            std::uint64_t* writtenSeq;
+        } publishStart{&publishScope, &writtenSeq};
+        ranges = MemoryCore::Get().ConsumeDirty(
+            &deferred,
+            [](void* context) {
+                auto* publish = static_cast<PublishStart*>(context);
+                publish->scope->emplace();
+                *publish->writtenSeq = MemoryCore::Get().Written().Capture(0u).sequence;
+            },
+            &publishStart);
         if (Downgrades::Watching()) {
             for (const auto& range : ranges) Downgrades::WatchTouch("a CPU-dirty range", range.address, range.size);
             Downgrades::WatchPoll();
@@ -374,7 +386,7 @@ struct OwnedServe {
     OwnedSpan span;
 };
 
-std::mutex ownedServesMutex;
+SrwMutex ownedServesMutex;
 std::uint64_t ownedServesGen = 0;
 std::uint64_t ownedOverflowGen = 0;
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ownedChangesScratch;
@@ -715,6 +727,12 @@ bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint
     if (!ServesOwned()) return false;
     waitForConsumePublishes();
     return ResidencyService::Get().PendingOverlaps(overlaps);
+}
+
+bool UploadsPendingOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) {
+    if (!ServesOwned()) return false;
+    waitForConsumePublishes();
+    return ResidencyService::Get().PendingOverlapsRanges(ranges, extra, probes);
 }
 
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
