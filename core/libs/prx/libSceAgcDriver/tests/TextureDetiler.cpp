@@ -31,6 +31,8 @@ struct Push {
     std::uint32_t rowBegin;
     std::uint32_t pipeBankXor;
     std::uint32_t splitStride;
+    std::uint32_t srcSliceStride;
+    std::uint32_t dstSliceStride;
 };
 
 Push decodePush(const std::vector<std::byte>& bytes) {
@@ -76,9 +78,10 @@ void RunTextureDetilerTests(const Context& context, const TextureDetilerTestAcce
     const auto layout = makeLayout(20, 12, 96, 5, 64, 48);
     detiler.Dispatch(commands, TextureTileMode::kStandard4KB, 4, source, 20, destination, 40, layout, 0);
     auto capture = access.lastDispatch();
-    Require(capture.groupsX == 3 && capture.groupsY == 2 && capture.groupsZ == 1, "dispatch group counts were computed incorrectly");
+    Require(capture.groupsX == 2 && capture.groupsY == 2 && capture.groupsZ == 1, "dispatch group counts were computed incorrectly");
     auto push = decodePush(capture.pushConstants);
     Require(push.srcBase == 4 && push.dstBase == 8, "push constant buffer bases must account for storage buffer offset alignment");
+    Require(push.srcSliceStride == 0 && push.dstSliceStride == 0, "a single-slice dispatch must have zero slice strides");
     Require(push.width == 20 && push.height == 12, "push constant dimensions changed");
     Require(push.pitchBytes == 96 && push.blocksPerRow == 5, "push constant row layout changed");
     Require(push.tail == 0 && push.tailX == 0 && push.tailY == 0, "push constant tail fields must reflect a non-tail mip");
@@ -140,7 +143,7 @@ void RunTextureDetilerTests(const Context& context, const TextureDetilerTestAcce
         rows.rowBegin = 8;
         detiler.Dispatch(commands, TextureTileMode::kStandard4KB, 4, source, 0, destination, 0, layout, false, 0, false, rows);
         capture = access.lastDispatch();
-        Require(capture.groupsX == 3 && capture.groupsY == 1, "a row window must dispatch whole rows from its first row");
+        Require(capture.groupsX == 2 && capture.groupsY == 1, "a row window must dispatch whole rows from its first row");
         reject([&] {
             DetileWindow outside{0, 64, 0, 0, 0};
             outside.rowBegin = 12;
@@ -226,7 +229,7 @@ void RunTextureDetilerTests(const Context& context, const TextureDetilerTestAcce
         const auto lookups = DeviceProcLookups() - before;
         Require(lookups == 0, "a detile dispatch looked up " + std::to_string(lookups) + " Vulkan functions by name while the device's function table holds them");
         const auto tabledCapture = access.lastDispatch();
-        Require(tabledCapture.groupsX == 3 && tabledCapture.groupsY == 2 && tabledCapture.groupsZ == 1, "a detile dispatch through the device's function table recorded the wrong group counts");
+        Require(tabledCapture.groupsX == 2 && tabledCapture.groupsY == 2 && tabledCapture.groupsZ == 1, "a detile dispatch through the device's function table recorded the wrong group counts");
     }
 
     reject([&] { detiler.Dispatch(VK_NULL_HANDLE, TextureTileMode::kStandard4KB, 4, source, 0, destination, 0, layout, 0); }, "active command buffer");
