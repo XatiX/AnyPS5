@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -1407,78 +1408,233 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
     if (current == nullptr) return;
     flushes.fetch_add(1, std::memory_order_relaxed);
     constexpr std::size_t FlushRunPages = 256;
-    std::vector<std::uint64_t> landable;
-    const auto end = address + size;
+    static const bool coalesceFlushes = std::getenv("APS5_RECODE_NO_FLUSH_COALESCE") == nullptr;
+    const auto end = size > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + size;
+    const auto firstPage = pageOf(address);
+    const auto lastPage = pageOf(end - 1u);
+    const auto span = (lastPage - firstPage) <= std::numeric_limits<std::uint64_t>::max() - PageBytes ? (lastPage - firstPage) + PageBytes : std::numeric_limits<std::uint64_t>::max() - firstPage;
+    const auto pieces = written.In(firstPage, span);
+    if (pieces.empty()) return;
+    const auto completed = current->Completed();
     const bool notesWriteBack = size <= WriteBackNoteBytes;
-    for (auto page = pageOf(address); page < end; page += PageBytes) {
-        if (!written.Any(page, PageBytes) || pages.UnchangedOpenIn(page, PageBytes)) continue;
-        const auto completed = current->Completed();
-        bool owned = pages.StateOf(page) == PageState::GpuOwned;
-        if (owned) {
-            auto* pageView = current->PatientView(page, PageBytes);
-            const bool timed = timesHolds();
-            const auto lockStarted = timed ? holdNow() : 0;
-            MemoryCoreHold lock(mutex);
-            const auto locked = timed ? holdNow() : 0;
-            ThreadFlushCosts().lockWait += static_cast<std::uint64_t>(locked - lockStarted);
-            owned = pages.StateOf(page) == PageState::GpuOwned;
-            if (owned && written.Pending(page, PageBytes) > completed) {
-                flushPendingBytes.fetch_add(PageBytes, std::memory_order_relaxed);
-                continue;
-            }
-            const bool landed = owned && landStaged(page, completed, *current, false, false, {}, pageView);
-            if (timed) ThreadFlushCosts().staged += static_cast<std::uint64_t>(holdNow() - locked);
-            if (landed) continue;
-            if (owned && notesWriteBack) noteWriteBack(page);
+    const auto landFallbackOpen = [&](std::uint64_t page) {
+        if (page < firstPage || page > lastPage) return;
+        if (pages.UnchangedOpenIn(page, PageBytes) || !written.Any(page, PageBytes)) return;
+        const auto pageEnd = page <= std::numeric_limits<std::uint64_t>::max() - PageBytes ? page + PageBytes : std::numeric_limits<std::uint64_t>::max();
+        const bool small = size <= SmallReadBytes;
+        const auto begin = small ? std::max(address, page) : page;
+        const auto stop = small ? std::min(end, pageEnd) : pageEnd;
+        const auto nowCompleted = current->Completed();
+        if (landOpenPieces(page, nowCompleted, begin, stop, notesWriteBack) == 0 && written.Pending(begin, stop - begin) > nowCompleted) {
+            flushPendingBytes.fetch_add(stop - begin, std::memory_order_relaxed);
         }
-        if (!owned) {
-            const bool small = size <= SmallReadBytes;
-            const auto begin = small ? std::max(address, page) : page;
-            const auto stop = small ? std::min(end, page + PageBytes) : page + PageBytes;
-            if (landOpenPieces(page, completed, begin, stop, notesWriteBack) == 0 && written.Pending(begin, stop - begin) > completed) flushPendingBytes.fetch_add(stop - begin, std::memory_order_relaxed);
+    };
+    std::vector<std::uint64_t> candidateOwned;
+    std::uint64_t pendingBytes = 0;
+    std::size_t pieceIndex = 0;
+    for (auto page = firstPage; pieceIndex < pieces.size() && page <= lastPage;) {
+        if (pieces[pieceIndex].end <= page) {
+            ++pieceIndex;
             continue;
         }
-        landable.push_back(page);
+        const auto piecePage = pageOf(pieces[pieceIndex].begin);
+        if (piecePage > page) page = piecePage;
+        if (page > lastPage) break;
+        const auto pageEnd = page <= std::numeric_limits<std::uint64_t>::max() - PageBytes ? page + PageBytes : std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t pageMaxSerial = 0;
+        std::size_t scan = pieceIndex;
+        while (scan < pieces.size() && pieces[scan].begin < pageEnd) {
+            pageMaxSerial = std::max(pageMaxSerial, pieces[scan].serial);
+            ++scan;
+        }
+        if (!pages.UnchangedOpenIn(page, PageBytes)) {
+            if (pages.StateOf(page) == PageState::GpuOwned) {
+                if (pageMaxSerial > completed) {
+                    pendingBytes += PageBytes;
+                } else {
+                    candidateOwned.push_back(page);
+                }
+            } else {
+                const bool small = size <= SmallReadBytes;
+                const auto begin = small ? std::max(address, page) : page;
+                const auto stop = small ? std::min(end, pageEnd) : pageEnd;
+                bool subHasCompleted = false;
+                std::uint64_t subMaxSerial = 0;
+                for (std::size_t j = pieceIndex; j < scan; ++j) {
+                    if (pieces[j].end <= begin || pieces[j].begin >= stop) continue;
+                    subMaxSerial = std::max(subMaxSerial, pieces[j].serial);
+                    if (pieces[j].serial <= completed) subHasCompleted = true;
+                }
+                if (subHasCompleted) {
+                    if (landOpenPieces(page, completed, begin, stop, notesWriteBack) == 0 && written.Pending(begin, stop - begin) > completed) pendingBytes += stop - begin;
+                } else if (subMaxSerial > completed) {
+                    pendingBytes += stop - begin;
+                }
+            }
+        }
+        if (page == lastPage) break;
+        page += PageBytes;
     }
-    if (!landable.empty() && landable.size() < ownedReadAround() && ownedReadAround() > ReadAheadPages) {
-        const auto completed = current->Completed();
+    if (pendingBytes != 0u) flushPendingBytes.fetch_add(pendingBytes, std::memory_order_relaxed);
+    if (candidateOwned.empty()) return;
+    if (coalesceFlushes && inFlightFlushCount.load(std::memory_order_acquire) != 0u) {
+        std::unique_lock waitLock(flushWaitMutex);
+        const auto overlapsCandidate = [&] {
+            for (const auto& active : inFlightFlushes) {
+                for (const auto page : candidateOwned) {
+                    if (page >= active.begin && page < active.end) return true;
+                }
+            }
+            return false;
+        };
+        if (overlapsCandidate()) {
+            flushWaitCv.wait(waitLock, [&] { return !overlapsCandidate(); });
+            waitLock.unlock();
+            std::vector<std::uint64_t> remaining;
+            std::vector<std::uint64_t> transitioned;
+            remaining.reserve(candidateOwned.size());
+            for (const auto page : candidateOwned) {
+                if (pages.StateOf(page) == PageState::GpuOwned) remaining.push_back(page);
+                else transitioned.push_back(page);
+            }
+            candidateOwned = std::move(remaining);
+            for (const auto page : transitioned) landFallbackOpen(page);
+            if (candidateOwned.empty()) {
+                coalescedFlushes.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    const bool hasWriteBacks = writeBackCount.load(std::memory_order_acquire) != 0u;
+    std::vector<std::byte*> stagedViews;
+    if (hasWriteBacks && candidateOwned.size() <= 16u) {
+        stagedViews.resize(candidateOwned.size(), nullptr);
+        for (std::size_t index = 0; index < candidateOwned.size(); ++index) stagedViews[index] = current->PatientView(candidateOwned[index], PageBytes);
+    }
+    std::vector<std::uint64_t> landable;
+    landable.reserve(candidateOwned.size());
+    std::vector<std::uint64_t> lockTransitioned;
+    std::uint64_t lockedPending = 0;
+    {
+        const bool timed = timesHolds();
+        const auto lockStarted = timed ? holdNow() : 0;
         MemoryCoreHold lock(mutex);
-        const auto lands = [&](std::uint64_t page) { return pages.StateOf(page) == PageState::GpuOwned && written.Any(page, PageBytes) && written.Pending(page, PageBytes) <= completed; };
-        while (landable.size() < ownedReadAround() && lands(landable.back() + PageBytes)) landable.push_back(landable.back() + PageBytes);
-        std::vector<std::uint64_t> before;
-        for (auto page = landable.front(); landable.size() + before.size() < ownedReadAround() && page >= PageBytes && lands(page - PageBytes); page -= PageBytes) before.push_back(page - PageBytes);
-        landable.insert(landable.begin(), before.rbegin(), before.rend());
+        const auto locked = timed ? holdNow() : 0;
+        if (timed) ThreadFlushCosts().lockWait += static_cast<std::uint64_t>(locked - lockStarted);
+        const auto lockedCompleted = current->Completed();
+        const bool tryStaged = writeBackCount.load(std::memory_order_relaxed) != 0u;
+        for (std::size_t index = 0; index < candidateOwned.size(); ++index) {
+            const auto page = candidateOwned[index];
+            if (pages.StateOf(page) != PageState::GpuOwned) {
+                lockTransitioned.push_back(page);
+                continue;
+            }
+            if (written.Pending(page, PageBytes) > lockedCompleted) {
+                lockedPending += PageBytes;
+                continue;
+            }
+            auto* preView = index < stagedViews.size() ? stagedViews[index] : nullptr;
+            const bool landed = tryStaged && landStaged(page, lockedCompleted, *current, false, false, {}, preView);
+            if (landed) continue;
+            if (notesWriteBack) noteWriteBack(page);
+            landable.push_back(page);
+        }
+        if (timed) ThreadFlushCosts().staged += static_cast<std::uint64_t>(holdNow() - locked);
+        if (!landable.empty() && landable.size() < ownedReadAround() && ownedReadAround() > ReadAheadPages) {
+            const auto lands = [&](std::uint64_t p) { return pages.StateOf(p) == PageState::GpuOwned && written.Any(p, PageBytes) && written.Pending(p, PageBytes) <= lockedCompleted; };
+            while (landable.size() < ownedReadAround() && lands(landable.back() + PageBytes)) landable.push_back(landable.back() + PageBytes);
+            std::vector<std::uint64_t> before;
+            for (auto p = landable.front(); landable.size() + before.size() < ownedReadAround() && p >= PageBytes && lands(p - PageBytes); p -= PageBytes) before.push_back(p - PageBytes);
+            landable.insert(landable.begin(), before.rbegin(), before.rend());
+        }
     }
+    if (lockedPending != 0u) flushPendingBytes.fetch_add(lockedPending, std::memory_order_relaxed);
+    for (const auto page : lockTransitioned) landFallbackOpen(page);
+    if (landable.empty()) return;
+    struct InFlightGuard {
+        MemoryCore* owner = nullptr;
+        std::uint64_t token = 0;
+        InFlightGuard() = default;
+        InFlightGuard(const InFlightGuard&) = delete;
+        InFlightGuard& operator=(const InFlightGuard&) = delete;
+        ~InFlightGuard() {
+            if (owner == nullptr || token == 0u) return;
+            {
+                std::lock_guard lock(owner->flushWaitMutex);
+                std::erase_if(owner->inFlightFlushes, [&](const InFlightFlush& active) { return active.token == token; });
+                owner->inFlightFlushCount.store(owner->inFlightFlushes.size(), std::memory_order_release);
+            }
+            owner->flushWaitCv.notify_all();
+        }
+    };
     std::vector<std::byte> mirror;
     for (std::size_t first = 0; first < landable.size();) {
         auto last = first + 1;
         while (last < landable.size() && last - first < FlushRunPages && landable[last] == landable[last - 1] + PageBytes) ++last;
-        const auto run = landable[first];
-        const auto count = last - first;
+        auto run = landable[first];
+        auto runEnd = run + (last - first) * PageBytes;
         first = last;
-        mirror.resize(count * PageBytes);
-        const auto snapshot = written.Capture(current->Completed());
-        if (!timedReadMirror(*current, run, mirror)) continue;
-        std::vector<std::byte*> views(count, nullptr);
-        for (std::size_t index = 0; index < count; ++index) views[index] = current->PatientView(run + index * PageBytes, PageBytes);
-        MemoryCoreHold lock(mutex);
-        std::vector<ProtectionChange> changes;
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto page = run + index * PageBytes;
-            if (pages.StateOf(page) != PageState::GpuOwned) continue;
-            auto* view = views[index] != nullptr ? views[index] : current->View(page, PageBytes);
-            if (view == nullptr) continue;
-            Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
-            auto retirement = written.TakeForRead(page, PageBytes, snapshot);
-            if (!retirement) continue;
-            std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
-            const auto reclaimed = pages.Reclaim(page, PageBytes, false);
-            retirement.unlock();
-            changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
-            ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+        std::vector<std::uint64_t> postTransitioned;
+        {
+            InFlightGuard guard;
+            if (coalesceFlushes) {
+                std::unique_lock waitLock(flushWaitMutex);
+                const auto overlapsRun = [&] {
+                    return std::ranges::any_of(inFlightFlushes, [&](const InFlightFlush& active) { return active.begin < runEnd && run < active.end; });
+                };
+                if (overlapsRun()) flushWaitCv.wait(waitLock, [&] { return !overlapsRun(); });
+                while (run < runEnd && pages.StateOf(run) != PageState::GpuOwned) {
+                    postTransitioned.push_back(run);
+                    run += PageBytes;
+                }
+                while (runEnd > run && pages.StateOf(runEnd - PageBytes) != PageState::GpuOwned) {
+                    runEnd -= PageBytes;
+                    postTransitioned.push_back(runEnd);
+                }
+                if (run >= runEnd) {
+                    waitLock.unlock();
+                    for (const auto page : postTransitioned) landFallbackOpen(page);
+                    coalescedFlushes.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto token = nextFlushToken.fetch_add(1, std::memory_order_relaxed);
+                inFlightFlushes.push_back({run, runEnd, token});
+                inFlightFlushCount.store(inFlightFlushes.size(), std::memory_order_release);
+                guard.owner = this;
+                guard.token = token;
+            }
+            const auto count = static_cast<std::size_t>((runEnd - run) / PageBytes);
+            mirror.resize(count * PageBytes);
+            const auto snapshot = written.Capture(current->Completed());
+            if (timedReadMirror(*current, run, mirror)) {
+                std::vector<std::byte*> views(count, nullptr);
+                for (std::size_t index = 0; index < count; ++index) views[index] = current->PatientView(run + index * PageBytes, PageBytes);
+                {
+                    MemoryCoreHold lock(mutex);
+                    std::vector<ProtectionChange> changes;
+                    for (std::size_t index = 0; index < count; ++index) {
+                        const auto page = run + index * PageBytes;
+                        if (pages.StateOf(page) != PageState::GpuOwned) {
+                            postTransitioned.push_back(page);
+                            continue;
+                        }
+                        auto* view = views[index] != nullptr ? views[index] : current->View(page, PageBytes);
+                        if (view == nullptr) continue;
+                        Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
+                        auto retirement = written.TakeForRead(page, PageBytes, snapshot);
+                        if (!retirement) continue;
+                        std::memcpy(view, mirror.data() + index * PageBytes, PageBytes);
+                        const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+                        retirement.unlock();
+                        changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
+                        ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+                    }
+                    tryPromoteToWatch(changes);
+                    protector.Apply(changes);
+                }
+            }
         }
-        tryPromoteToWatch(changes);
-        protector.Apply(changes);
+        for (const auto page : postTransitioned) landFallbackOpen(page);
     }
 }
 

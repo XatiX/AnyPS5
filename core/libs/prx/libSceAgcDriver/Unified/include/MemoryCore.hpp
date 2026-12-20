@@ -501,6 +501,17 @@ private:
     std::atomic<std::uint64_t> diffUnchangedBytes{0};
     std::atomic<std::uint64_t> flushes{0};
     std::atomic<std::uint64_t> flushPendingBytes{0};
+    std::atomic<std::uint64_t> coalescedFlushes{0};
+    struct InFlightFlush {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t token = 0;
+    };
+    std::mutex flushWaitMutex;
+    std::condition_variable flushWaitCv;
+    std::vector<InFlightFlush> inFlightFlushes;
+    std::atomic<std::size_t> inFlightFlushCount{0};
+    std::atomic<std::uint64_t> nextFlushToken{1};
     std::atomic<std::uint64_t> settleWaitsFailed{0};
     std::atomic<std::uint64_t> settleStillPending{0};
     std::atomic<std::uint64_t> hotLandedPages{0};

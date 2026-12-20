@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <chrono>
@@ -859,6 +860,116 @@ void testAWriteOverTwoMappingsIsSplitAtTheirBoundary() {
 }
 #endif
 
+void testConcurrentFlushCoalescesReadBacks() {
+    FaultFixture fixture;
+    std::ranges::fill(fixture.host.mirror, std::byte{0x5A});
+    std::ranges::fill(fixture.host.shadow, std::byte{0x00});
+    static_cast<void>(fixture.core->NoteGpuWrite(fixture.host.base, 2 * PageBytes, 1));
+    fixture.host.completed.store(1);
+
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool enteredRead = false;
+    bool releaseRead = false;
+    fixture.host.onReadMirror = [&] {
+        std::unique_lock lock(gateMutex);
+        enteredRead = true;
+        gateCv.notify_all();
+        gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return releaseRead; });
+    };
+
+    std::atomic<int> waitersStarted{0};
+    std::thread first([&] { fixture.core->FlushGpuWrites(fixture.host.base, 2 * PageBytes); });
+    {
+        std::unique_lock lock(gateMutex);
+        gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return enteredRead; });
+    }
+    Expect(enteredRead, "first thread entered ReadMirror");
+
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 3; ++i) {
+        waiters.emplace_back([&] {
+            waitersStarted.fetch_add(1, std::memory_order_release);
+            fixture.core->FlushGpuWrites(fixture.host.base, 2 * PageBytes);
+        });
+    }
+    while (waitersStarted.load(std::memory_order_acquire) < 3) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    {
+        std::lock_guard lock(gateMutex);
+        releaseRead = true;
+    }
+    gateCv.notify_all();
+
+    first.join();
+    for (auto& worker : waiters) worker.join();
+
+    Expect(fixture.host.reads.load() == 1u, "four concurrent flushes share a single mirror readback");
+    Expect(fixture.core->Pages().StateOf(fixture.host.base) == PageState::CpuClean && fixture.core->Pages().StateOf(fixture.host.base + PageBytes) == PageState::CpuClean, "all flushed pages become CpuClean");
+    Expect(fixture.host.shadow[0] == std::byte{0x5A} && fixture.host.shadow[2 * PageBytes - 1] == std::byte{0x5A}, "landed mirror bytes are visible after coalesced flush");
+
+    fixture.host.onReadMirror = nullptr;
+    static_cast<void>(fixture.core->NoteGpuWrite(fixture.host.base, 2 * PageBytes, 2));
+    fixture.core->FlushGpuWrites(fixture.host.base, 2 * PageBytes);
+    Expect(fixture.host.reads.load() == 1u, "pending GPU-owned pages are skipped without mirror readback");
+    Expect(fixture.core->Pages().StateOf(fixture.host.base) == PageState::GpuOwned, "pending page remains GpuOwned");
+}
+
+void testFlushLandsPageOpenedDuringCoalesceWait() {
+    FaultFixture fixture;
+    std::ranges::fill(fixture.host.mirror, std::byte{0x7C});
+    std::ranges::fill(fixture.host.shadow, std::byte{0x11});
+    static_cast<void>(fixture.core->NoteGpuWrite(fixture.host.base, PageBytes, 1));
+    fixture.host.completed.store(1);
+
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool enteredRead = false;
+    bool releaseRead = false;
+    std::atomic<int> readCalls{0};
+    fixture.host.onReadMirror = [&] {
+        if (readCalls.fetch_add(1) != 0) return;
+        std::unique_lock lock(gateMutex);
+        enteredRead = true;
+        gateCv.notify_all();
+        gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return releaseRead; });
+    };
+
+    std::thread first([&] { fixture.core->FlushGpuWrites(fixture.host.base, PageBytes); });
+    {
+        std::unique_lock lock(gateMutex);
+        gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return enteredRead; });
+    }
+    Expect(enteredRead, "first flush entered mirror readback");
+
+    std::atomic<bool> waiterStarted{false};
+    std::thread waiter([&] {
+        waiterStarted.store(true, std::memory_order_release);
+        fixture.core->FlushGpuWrites(fixture.host.base, PageBytes);
+    });
+    while (!waiterStarted.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    {
+        MemoryCore::OpensOwnedReads opens;
+        Expect(fixture.core->HandleFault(fixture.host.base, false), "bypass fault opens GPU-owned page with pre-image during in-flight flush");
+    }
+    Expect(fixture.core->Pages().StateOf(fixture.host.base) == PageState::CpuDirty, "opened page left GpuOwned state with unlanded pieces");
+    Expect(fixture.core->Written().Any(fixture.host.base, PageBytes), "unlanded GPU write still tracked after pre-image open");
+
+    {
+        std::lock_guard lock(gateMutex);
+        releaseRead = true;
+    }
+    gateCv.notify_all();
+
+    first.join();
+    waiter.join();
+
+    Expect(!fixture.core->Written().Any(fixture.host.base, PageBytes), "flush lands open pieces when page transitions out of GpuOwned mid-flush");
+    Expect(fixture.host.shadow[0] == std::byte{0x7C} && fixture.host.shadow[PageBytes - 1] == std::byte{0x7C}, "mirror bytes landed onto opened page");
+}
+
 }
 
 int main() {
@@ -870,6 +981,8 @@ int main() {
     testFaultMappingChanges();
     testFreshFaultCopies();
     testShaderReadAfterDeclinedFault();
+    testConcurrentFlushCoalescesReadBacks();
+    testFlushLandsPageOpenedDuringCoalesceWait();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();
     testAViewLookupWaitsOutABusyResolver();
