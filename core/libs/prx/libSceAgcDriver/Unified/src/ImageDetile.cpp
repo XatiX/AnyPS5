@@ -216,10 +216,12 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
         postBarriers.reserve(directCount);
         for (const auto& one : served) {
             if (!one.direct) continue;
+            const bool wasInit = one.vulkan->Initialized();
+            const bool reused = wasInit || one.vulkan->TakeRecycled();
             VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            pre.srcAccessMask = reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
             pre.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            pre.oldLayout = one.vulkan->Initialized() ? one.vulkan->CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
+            pre.oldLayout = wasInit ? one.vulkan->CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
             pre.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -228,15 +230,16 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
             preBarriers.push_back(pre);
             VkImageMemoryBarrier post = pre;
             post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
             post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
             postBarriers.push_back(post);
         }
-        const auto shaderStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
+        constexpr VkPipelineStageFlags shaderStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         const auto barrierFn = context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
         barrierFn(commands, shaderStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(preBarriers.size()), preBarriers.data());
         for (const auto& one : served) {
             if (!one.direct) continue;
+            one.vulkan->SetLayout(VK_IMAGE_LAYOUT_GENERAL);
             try {
                 const auto& resource = one.vulkan->Resource();
                 const auto& geometry = one.vulkan->Geometry();
@@ -350,7 +353,7 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 const VkImageLayout copyLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
                 const VkImageLayout postLayout = optimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
                 VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-                pre.srcAccessMask = reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
+                pre.srcAccessMask = reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u;
                 pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 pre.oldLayout = wasInit ? copy.one->vulkan->CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
                 pre.newLayout = copyLayout;
@@ -361,7 +364,7 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 preBarriers.push_back(pre);
                 VkImageMemoryBarrier post = pre;
                 post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
                 post.oldLayout = copyLayout;
                 post.newLayout = postLayout;
                 postBarriers.push_back(post);
@@ -435,7 +438,8 @@ void SurfaceDetiler::recordOne(Graphics::Recorder& recorder, VkCommandBuffer com
         if (!recordThroughBuffer(recorder, commands, vulkan, buffer, base, layers, reason)) throw std::runtime_error(reason);
     } else {
         const bool initialized = vulkan.Initialized();
-        imageBarrier(context, commands, vulkan.Image(), initialized ? vulkan.CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED, initialized ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, initialized ? VK_ACCESS_SHADER_READ_BIT : 0u, VK_ACCESS_SHADER_WRITE_BIT);
+        const bool reused = initialized || vulkan.TakeRecycled();
+        imageBarrier(context, commands, vulkan.Image(), initialized ? vulkan.CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED, reused ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u, VK_ACCESS_SHADER_WRITE_BIT);
         Graphics::DetileWindow window;
         window.pipeBankXor = resource.pipeBankXor;
         for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
@@ -446,7 +450,7 @@ void SurfaceDetiler::recordOne(Graphics::Recorder& recorder, VkCommandBuffer com
                 counts.dispatches++;
             }
         }
-        imageBarrier(context, commands, vulkan.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        imageBarrier(context, commands, vulkan.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
         vulkan.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
     }
     vulkan.SetInitialized();
@@ -562,13 +566,14 @@ bool SurfaceDetiler::recordThroughBuffer(Graphics::Recorder& recorder, VkCommand
         if (!initialized) surface.SetLayout(VK_IMAGE_LAYOUT_UNDEFINED);
         surface.EnsureLayout(commands, copyLayout);
     } else {
-        imageBarrier(context, commands, surface.Image(), initialized ? surface.CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED, initialized ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, initialized ? VK_ACCESS_SHADER_READ_BIT : 0u, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const bool reused = initialized || surface.TakeRecycled();
+        imageBarrier(context, commands, surface.Image(), initialized ? surface.CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED, reused ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, reused ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u, VK_ACCESS_TRANSFER_WRITE_BIT);
     }
     context.Resolved(&Graphics::DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage")(commands, scratch->Handle(), surface.Image(), copyLayout, static_cast<std::uint32_t>(regions.size()), regions.data());
     if (optimal) {
         surface.EnsureLayout(commands, postLayout);
     } else {
-        imageBarrier(context, commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        imageBarrier(context, commands, surface.Image(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
         surface.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
     }
     recorder.Keep(scratch);
@@ -743,7 +748,7 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
         imageBarrier(context, commands, vulkan->Image(), vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED ? vulkan->CurrentLayout() : VK_IMAGE_LAYOUT_GENERAL, WriteBackSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         vulkan->SetLayout(VK_IMAGE_LAYOUT_GENERAL);
     }
-    Graphics::RecordMemoryBarrier(context, commands, WriteBackSrcStages | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, WriteBackSrcStages | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     const auto elementBytes = Graphics::BytesPerElement(resource.format);
     const auto layers = copyLayers(geometry);
     Graphics::DetileWindow window;
@@ -866,7 +871,7 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     const auto commands = depthCommands(recorder);
     const auto timing = recorder.BeginGpuTiming(DetileTimingKey);
     auto staging = acquireScratch(static_cast<std::size_t>(stagingBytes));
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     try {
         for (const auto& plane : planes) {
             const auto& mip = plane.geometry.mips.front();
@@ -884,20 +889,20 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     const bool optimal = DepthOptimalLayoutEnabled();
     const VkImageLayout copyLayout = optimal ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     const VkImageLayout postLayout = optimal ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    const bool priorUse = record->Initialized() || record->ReusedImage();
+    const bool priorUse = record->Initialized() || record->TakeReusedImage();
     if (optimal && record->Initialized()) {
         record->EnsureLayout(commands, copyLayout);
     } else {
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcAccessMask = priorUse ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0u;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.oldLayout = record->Initialized() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.oldLayout = record->Initialized() ? record->CurrentLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = copyLayout;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = record->Image();
         barrier.subresourceRange = {record->Initialized() ? activeMask : record->Aspects(), 0u, 1u, 0u, 1u};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, priorUse ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, priorUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         record->SetLayout(copyLayout);
     }
     for (const auto& plane : planes) {
@@ -914,14 +919,14 @@ bool SurfaceDetiler::SeedDepth(Graphics::Recorder& recorder, const std::shared_p
     } else {
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = record->Image();
         barrier.subresourceRange = {record->Initialized() ? activeMask : record->Aspects(), 0u, 1u, 0u, 1u};
-        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     }
     recorder.EndGpuTiming(timing);
     recorder.Keep(staging);
@@ -950,13 +955,14 @@ bool SurfaceDetiler::WriteBackDepth(Graphics::Recorder& recorder, const std::sha
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.oldLayout = savedLayout != VK_IMAGE_LAYOUT_UNDEFINED ? savedLayout : VK_IMAGE_LAYOUT_GENERAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = record->Image();
         barrier.subresourceRange = {activeMask, 0u, 1u, 0u, 1u};
         context.Resolved(&Graphics::DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        if (savedLayout != VK_IMAGE_LAYOUT_GENERAL) record->SetLayout(VK_IMAGE_LAYOUT_GENERAL);
     }
     for (const auto& plane : planes) {
         const auto& mip = plane.geometry.mips.front();

@@ -53,12 +53,11 @@ public:
     [[nodiscard]] bool Initialized() const { return initialized; }
     void Initialize(VkCommandBuffer commands, float clearDepth, std::uint8_t clearStencil);
     void SetPendingClear(float clearDepth, std::uint8_t clearStencil) {
-        pendingPriorUse = initialized || reusedImage;
+        pendingPriorUse = pendingPriorUse || initialized || reusedImage;
         pendingClear = true;
         pendingClearDepth = clearDepth;
         pendingClearStencil = clearStencil;
         initialized = true;
-        reusedImage = false;
         writtenAspects.store(0u, std::memory_order_release);
         drawSerial.fetch_add(1u, std::memory_order_acq_rel);
     }
@@ -92,6 +91,7 @@ public:
     [[nodiscard]] bool Drawn() const { return drawn.load(std::memory_order_relaxed); }
     [[nodiscard]] bool TakeDrawn() { return drawn.exchange(false, std::memory_order_relaxed); }
     [[nodiscard]] bool ReusedImage() const { return reusedImage; }
+    [[nodiscard]] bool TakeReusedImage() { return std::exchange(reusedImage, false); }
     void SetInitialized() { initialized = true; }
     void NoteHtileWrite() { htileWritten.store(true, std::memory_order_release); }
     [[nodiscard]] bool TakeHtileWrite() { return htileWritten.exchange(false, std::memory_order_acq_rel); }
