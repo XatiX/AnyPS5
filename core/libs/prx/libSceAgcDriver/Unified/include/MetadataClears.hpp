@@ -72,9 +72,12 @@ private:
         std::uint64_t checkedEarlySerial = 0;
     };
 
+    static constexpr std::size_t SpanBloomWords = 64u;
     static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
-    static std::uint32_t spanBloomBit(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 56u); }
-    static std::uint32_t regionBloomBit(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 56u); }
+    static std::uint32_t spanBloomBit(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 52u); }
+    static std::uint32_t regionBloomBit(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 52u); }
+    void publishLastEarlyLocked(std::uint64_t begin, std::uint64_t end) noexcept;
+    [[nodiscard]] bool matchesLastEarlyFast(std::uint64_t begin, std::uint64_t end) const noexcept;
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
     void rebuildSpanFilterLocked();
     void noteSpanErasedLocked();
@@ -154,8 +157,11 @@ private:
     std::atomic<std::uint64_t> spanMin{~std::uint64_t{0}};
     std::atomic<std::uint64_t> spanMax{0};
     std::uint32_t spanFilterStaleCount = 0;
-    std::array<std::atomic<std::uint64_t>, 4> spanBloom{};
-    std::array<std::atomic<std::uint64_t>, 4> regionBloom{};
+    std::array<std::atomic<std::uint64_t>, SpanBloomWords> spanBloom{};
+    std::array<std::atomic<std::uint64_t>, SpanBloomWords> regionBloom{};
+    std::atomic<std::uint64_t> lastEarlySeq{0};
+    std::atomic<std::uint64_t> lastEarlyBegin{0};
+    std::atomic<std::uint64_t> lastEarlyEnd{0};
 };
 
 [[nodiscard]] bool MetadataClearsOn();

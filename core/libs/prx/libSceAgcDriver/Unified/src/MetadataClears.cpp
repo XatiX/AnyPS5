@@ -575,9 +575,10 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
             counts.pendingCmask++;
             counts.earlyWrites++;
         }
-        std::erase_if(earlyWrites, [&](const auto& write) {
+        const auto erasedEarly = std::erase_if(earlyWrites, [&](const auto& write) {
             return (target.dcc != 0u && write.first < target.dcc + target.dccKeys && target.dcc < write.second) || (target.cmask != 0u && write.first < target.cmask + target.cmaskBytes && target.cmask < write.second);
         });
+        if (erasedEarly != 0u) publishLastEarlyLocked(0u, 0u);
         earlyNext = std::min(earlyNext, earlyWrites.size());
         target.checkedEarlySerial = earlyWriteSerial;
     };
@@ -636,11 +637,29 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     }
 }
 
+void MetadataClears::publishLastEarlyLocked(std::uint64_t begin, std::uint64_t end) noexcept {
+    const auto seq = lastEarlySeq.load(std::memory_order_relaxed);
+    lastEarlySeq.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    lastEarlyBegin.store(begin, std::memory_order_relaxed);
+    lastEarlyEnd.store(end, std::memory_order_relaxed);
+    lastEarlySeq.store(seq + 2u, std::memory_order_release);
+}
+
+bool MetadataClears::matchesLastEarlyFast(std::uint64_t begin, std::uint64_t end) const noexcept {
+    const auto seq = lastEarlySeq.load(std::memory_order_acquire);
+    if ((seq & 1u) != 0u || seq == 0u) return false;
+    const auto cachedBegin = lastEarlyBegin.load(std::memory_order_relaxed);
+    const auto cachedEnd = lastEarlyEnd.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return lastEarlySeq.load(std::memory_order_relaxed) == seq && cachedEnd != 0u && cachedBegin == begin && cachedEnd == end;
+}
+
 void MetadataClears::addSpanToFilterLocked(std::uint64_t begin, std::uint64_t end) {
     if (end <= begin) return;
     const auto firstPage = begin >> 16u;
     const auto lastPage = (end - 1u) >> 16u;
-    if (lastPage - firstPage >= 256u) {
+    if (lastPage - firstPage >= 2048u) {
         for (auto& word : spanBloom) word.store(~std::uint64_t{0}, std::memory_order_release);
     } else {
         for (auto p = firstPage; p <= lastPage; ++p) {
@@ -651,7 +670,7 @@ void MetadataClears::addSpanToFilterLocked(std::uint64_t begin, std::uint64_t en
     }
     const auto firstRegion = begin >> 21u;
     const auto lastRegion = (end - 1u) >> 21u;
-    if (lastRegion - firstRegion >= 256u) {
+    if (lastRegion - firstRegion >= 2048u) {
         for (auto& word : regionBloom) word.store(~std::uint64_t{0}, std::memory_order_release);
     } else {
         for (auto r = firstRegion; r <= lastRegion; ++r) {
@@ -682,14 +701,14 @@ void MetadataClears::rebuildSpanFilterLocked() {
     spanFilterStaleCount = 0u;
     std::uint64_t lo = ~std::uint64_t{0};
     std::uint64_t hi = 0u;
-    std::array<std::uint64_t, 4> bloom{};
-    std::array<std::uint64_t, 4> regBloom{};
+    std::array<std::uint64_t, SpanBloomWords> bloom{};
+    std::array<std::uint64_t, SpanBloomWords> regBloom{};
     for (const auto& [key, spanEnd] : spans) {
         lo = std::min(lo, key.first);
         hi = std::max(hi, spanEnd);
         const auto firstPage = key.first >> 16u;
         const auto lastPage = (spanEnd - 1u) >> 16u;
-        if (lastPage - firstPage >= 256u) {
+        if (lastPage - firstPage >= 2048u) {
             bloom.fill(~std::uint64_t{0});
         } else {
             for (auto p = firstPage; p <= lastPage; ++p) {
@@ -699,7 +718,7 @@ void MetadataClears::rebuildSpanFilterLocked() {
         }
         const auto firstRegion = key.first >> 21u;
         const auto lastRegion = (spanEnd - 1u) >> 21u;
-        if (lastRegion - firstRegion >= 256u) {
+        if (lastRegion - firstRegion >= 2048u) {
             regBloom.fill(~std::uint64_t{0});
         } else {
             for (auto r = firstRegion; r <= lastRegion; ++r) {
@@ -744,6 +763,7 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     const bool mayOverlap = mayOverlapSpans(address, size);
     const bool plausibleEarly = keepsEarlyWrites() && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u);
     if (!plausibleEarly && !mayOverlap) return;
+    if (!mayOverlap && matchesLastEarlyFast(address, address + size)) return;
     std::lock_guard lock(mutex);
     if (!mayOverlap && !mayOverlapSpans(address, size)) {
         const auto end = address + size;
@@ -756,6 +776,7 @@ void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
             earlyWrites[earlyNext % EarlyWrites] = {address, end};
             earlyNext = (earlyNext + 1u) % EarlyWrites;
         }
+        publishLastEarlyLocked(address, end);
         ++earlyWriteSerial;
         return;
     }
@@ -790,6 +811,7 @@ void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::ui
                 earlyWrites[earlyNext % EarlyWrites] = {address, end};
                 earlyNext = (earlyNext + 1u) % EarlyWrites;
             }
+            publishLastEarlyLocked(address, end);
             ++earlyWriteSerial;
         }
     }
@@ -834,11 +856,13 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
             }
         }
         if (!matched && keepsEarlyWrites() && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u)) {
-            if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, address + size);
+            const auto writeEnd = address + size;
+            if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, writeEnd);
             else {
-                earlyWrites[earlyNext % EarlyWrites] = {address, address + size};
+                earlyWrites[earlyNext % EarlyWrites] = {address, writeEnd};
                 earlyNext = (earlyNext + 1u) % EarlyWrites;
             }
+            publishLastEarlyLocked(address, writeEnd);
             ++earlyWriteSerial;
         }
         return;
