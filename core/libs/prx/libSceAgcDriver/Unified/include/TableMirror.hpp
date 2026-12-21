@@ -66,10 +66,6 @@ private:
     std::vector<std::uint32_t> regionStarts;
     std::vector<std::uint32_t> regionSpans;
     std::vector<Heap::Span> memory;
-    std::vector<std::uint32_t> spanOfScratch;
-    std::vector<std::uint32_t> cursorScratch;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> regionSpanScratch;
-    std::vector<std::uint32_t> touchedScratch;
     std::vector<std::uint32_t> moved;
     std::vector<std::uint8_t> isMoved;
 };

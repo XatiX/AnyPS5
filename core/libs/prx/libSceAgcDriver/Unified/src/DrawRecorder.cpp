@@ -8706,9 +8706,11 @@ private:
                     totals.tableRetirementFullSweeps++;
                 } else {
                     dirtyGroupsScratch.clear();
+                    matchedRetiredScratch.clear();
                     for (const auto* surface : retiredScratch) {
                         const auto found = recordTables.find(surface);
                         if (found == recordTables.end()) continue;
+                        matchedRetiredScratch.push_back(surface);
                         for (const auto group : found->second) dirtyGroupsScratch.push_back(group);
                         recordTables.erase(found);
                     }
@@ -8718,7 +8720,7 @@ private:
                         for (const auto group : dirtyGroupsScratch) {
                             if (const auto lt = lineageTables.find(group); lt != lineageTables.end()) {
                                 for (const auto key : lt->second) {
-                                    if (const auto held = tableImages.find(key); held != tableImages.end()) releaseRetiredMatching(held->second, retiredScratch);
+                                    if (const auto held = tableImages.find(key); held != tableImages.end()) releaseRetiredMatching(held->second, matchedRetiredScratch);
                                 }
                             }
                         }
@@ -9141,19 +9143,24 @@ private:
                 const auto& element = base->deferred[position];
                 if ((element.request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
                 std::size_t prevPos = ~std::size_t{0};
+                bool matchedPrev = false;
                 if (rebased) {
                     if (position < prev.elements.size() && prev.elements[position].index == element.index) {
                         prevPos = position;
                     } else {
                         prevPos = findPrevious(element.index);
                     }
-                    if (prevPos == ~std::size_t{0} || (staleInit && stale[prevPos]) || !sameRequest(prev.elements[prevPos].request, element.request)) {
+                    if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(prev.elements[prevPos].request, element.request)) {
+                        matchedPrev = true;
+                    } else {
                         positionalMisses++;
-                        if (positionalMisses > 64u) prevPos = findPreviousByRequest(element.request);
-                        else prevPos = ~std::size_t{0};
+                        if (positionalMisses > 64u) {
+                            prevPos = findPreviousByRequest(element.request);
+                            matchedPrev = prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]);
+                        }
                     }
                 }
-                if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(prev.elements[prevPos].request, element.request)) {
+                if (matchedPrev) {
                     if (prevPos != position) {
                         allSamePosition = false;
                         if (seedSource != nullptr) blockDirtyScratch[position / TableImages::OwnerBlockSize] = 1u;
@@ -9413,16 +9420,13 @@ private:
                 }
             }
         }
-        if (!sweepsAll) {
-            for (const auto position : rebind) indexRecordPos(position);
-        }
         const bool anyRejectedStorage = std::ranges::any_of(entry.storagePositions, [&](std::size_t position) { return position < entry.records.size() && entry.records[position] == nullptr; });
         entry.reportsStores = tableStoresReported(*base) && (bindlessStorage || anyRejectedStorage);
         if (entry.reportsStores != prevReportsStores) anyOverrideChanged = true;
         if (needsIndexBuild) entry.index.Build(entry.memory);
         else if (memoryChanged || (seedSource != nullptr && !rebind.empty())) entry.index.Update(entry.memory, rebind);
         const auto ownCount = std::min({entry.memory.size(), entry.records.size(), entry.owners.size()});
-        if (!fresh && !rebased && !entry.hasUnowned) {
+        if ((!fresh && !rebased && !entry.hasUnowned) || (seedSource != nullptr && !prev.hasUnowned)) {
             for (const auto position : rebind) {
                 if (position < ownCount && entry.memory[position].bytes != 0u && entry.records[position] == nullptr && entry.owners[position] == nullptr) {
                     entry.hasUnowned = true;
@@ -16743,6 +16747,7 @@ private:
     std::uint64_t tableRetirements = 0;
     std::uint64_t retiredCursor = 0;
     std::vector<const Images::Surface*> retiredScratch;
+    std::vector<const Images::Surface*> matchedRetiredScratch;
     std::uint64_t createdCursor = 0;
     std::vector<Graphics::Recorder::RunAccess> runAccessScratch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> touchRangesScratch;

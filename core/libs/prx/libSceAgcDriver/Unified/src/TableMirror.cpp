@@ -145,7 +145,15 @@ void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
         }
         spans.resize(kept + 1u);
     }
-    auto& spanOf = spanOfScratch;
+    struct ElementIndexBuildScratch {
+        std::vector<std::uint32_t> spanOf;
+        std::vector<std::uint32_t> cursor;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> regionSpan;
+        std::vector<std::uint32_t> touched;
+    };
+    static FastTls<ElementIndexBuildScratch> buildScratchTls;
+    auto& buildScratch = buildScratchTls.Get();
+    auto& spanOf = buildScratch.spanOf;
     spanOf.assign(memory.size(), NoSpan);
     spanStarts.assign(spans.size() + 1u, 0u);
     for (std::size_t element = 0; element < memory.size(); ++element) {
@@ -157,15 +165,15 @@ void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
     }
     for (std::size_t span = 0; span < spans.size(); ++span) spanStarts[span + 1u] += spanStarts[span];
     spanElements.assign(spanStarts.back(), 0u);
-    auto& cursor = cursorScratch;
+    auto& cursor = buildScratch.cursor;
     cursor.assign(spanStarts.begin(), spanStarts.end());
     for (std::size_t element = 0; element < memory.size(); ++element) {
         if (spanOf[element] != NoSpan) spanElements[cursor[spanOf[element]]++] = static_cast<std::uint32_t>(element);
     }
-    auto& regionSpan = regionSpanScratch;
+    auto& regionSpan = buildScratch.regionSpan;
     regionSpan.clear();
     regionSpan.reserve(spans.size() * 2u);
-    auto& touched = touchedScratch;
+    auto& touched = buildScratch.touched;
     for (std::size_t span = 0; span < spans.size(); ++span) {
         touched.clear();
         Events::ChangeLog::AppendRegions(spans[span].first, spans[span].second - spans[span].first, touched);
