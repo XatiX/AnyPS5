@@ -218,7 +218,14 @@ void Front::run(Lane& lane) {
             }
         }
         if (next->reset) lane.state.ResetQueueState();
-        if (next->prepared && prepare) prepare(next->frameEnd);
+        if (next->prepared) {
+            Prepare callback;
+            {
+                std::lock_guard lock(prepareMutex);
+                callback = prepare;
+            }
+            if (callback) callback(next->frameEnd);
+        }
         lane.state.Hold(next->submission);
         const auto decodeStart = lane.timesDecode ? std::chrono::steady_clock::now() : start;
         const auto decodedBefore = lane.state.Counts().operations;

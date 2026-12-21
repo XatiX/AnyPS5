@@ -125,14 +125,6 @@ std::shared_ptr<DriverDetail::Submission> Copy(const DriverDetail::Submission& s
     return copy;
 }
 
-static bool streamConsumeOnDemand() {
-    static const bool on = [] {
-        const char* value = std::getenv("APS5_RECODE_STREAM_CONSUME_ON_DEMAND");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
-    }();
-    return on;
-}
-
 static std::shared_ptr<DriverDetail::Submission> moveSubmission(DriverDetail::Submission&& submission) {
     auto moved = std::make_shared<DriverDetail::Submission>();
     moved->serial = submission.serial;
@@ -159,8 +151,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
         MemoryCore::Get().BumpConsumeEpoch();
     } else if (RouteMemory::Active()) {
-        static const bool explicitOnLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
-        const bool onLane = explicitOnLane || (StreamMemory::Enabled() && (!streamConsumeOnDemand() || MemoryCore::Get().Pages().AnyStream()));
+        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
         if (decoding && onLane) {
             static const bool hooked = [] {
                 Lanes().SetPrepare([](bool frameEnd) {
@@ -184,6 +175,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         MemoryCore::Get().BumpStateEpoch();
         FrameTimeline::NoteConsume(consumeStarted);
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
+        StreamMemory::NoteSubmission();
     }
     if (decoding) Lanes().Push(take());
     Reports::Report();

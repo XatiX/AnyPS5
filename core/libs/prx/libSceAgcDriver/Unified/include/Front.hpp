@@ -37,7 +37,10 @@ public:
     using Prepare = std::function<void(bool frameEnd)>;
 
     void Push(std::shared_ptr<const DriverDetail::Submission> submission, bool prepared = false, bool frameEnd = false);
-    void SetPrepare(Prepare next) { prepare = std::move(next); }
+    void SetPrepare(Prepare next) {
+        std::lock_guard lock(prepareMutex);
+        prepare = std::move(next);
+    }
     void NoteSuspend() { graphicsReset.store(true, std::memory_order_relaxed); }
     void Flush();
     [[nodiscard]] std::vector<LaneTotals> Totals(bool flush = true);
@@ -59,6 +62,7 @@ private:
     };
 
     Consumer consumer;
+    std::mutex prepareMutex;
     Prepare prepare;
     std::atomic<bool> graphicsReset{false};
     bool resolve;

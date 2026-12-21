@@ -782,7 +782,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     const auto busyGenBefore = busyHashGen.load(std::memory_order_acquire);
     const auto consumeEpochBefore = consumeEpoch.load(std::memory_order_acquire);
     const auto writeFaultBefore = writeFaultEpoch.load(std::memory_order_acquire);
-    if (hashBusy && unlockedHash && hashesOutsideLocks && pages.BusyHashDue()) {
+    if (hashBusy && unlockedHash && hashesOutsideLocks && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
         const auto started = consumeClock();
         const auto busyPages = pages.BusyPages();
         struct BusyBatchScratch {
@@ -822,19 +822,23 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     std::unordered_map<std::uint64_t, bool> hashed;
     std::uint64_t okBegin = 0;
     std::uint64_t okEnd = 0;
-    if (precomputed.empty() && hashBusy && unlockedHash && !hashesOutsideLocks && pages.BusyHashDue()) {
+    if (precomputed.empty() && hashBusy && unlockedHash && !hashesOutsideLocks && stagedHashesActive.load(std::memory_order_acquire) && pages.BusyHashDue()) {
         enterPublish();
         const auto started = consumeClock();
-        for (const auto page : pages.BusyPages()) hashed.emplace(page, rehash(page, false, okBegin, okEnd));
+        for (const auto page : pages.BusyPages()) {
+            if (rehash(page, false, okBegin, okEnd)) hashed.emplace(page, true);
+        }
         unlockedHashNanoseconds.fetch_add(consumeClock() - started, std::memory_order_relaxed);
     }
     const auto lockStarted = consumeClock();
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
     enterPublish();
-    if (!precomputed.empty() && busyHashGen.load(std::memory_order_acquire) == busyGenBefore && consumeEpoch.load(std::memory_order_acquire) == consumeEpochBefore && writeFaultEpoch.load(std::memory_order_acquire) == writeFaultBefore) {
+    if (!precomputed.empty() && stagedHashes && busyHashGen.load(std::memory_order_acquire) == busyGenBefore && consumeEpoch.load(std::memory_order_acquire) == consumeEpochBefore && writeFaultEpoch.load(std::memory_order_acquire) == writeFaultBefore) {
         hashed.reserve(precomputed.size());
-        for (const auto& [page, hash] : precomputed) hashed.emplace(page, rehashKnown(page, false, hash));
+        for (const auto& [page, hash] : precomputed) {
+            if (rehashKnown(page, false, hash)) hashed.emplace(page, true);
+        }
     }
     auto stageStarted = consumeClock();
     consumeStageNanoseconds[0].fetch_add(stageStarted - lockStarted, std::memory_order_relaxed);
