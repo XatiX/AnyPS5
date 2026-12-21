@@ -10805,7 +10805,30 @@ private:
                 Graphics::RecordMemoryBarrier(context, commands, computeSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
             }
         }
-        if (indirect && !argumentCpuChecked) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset, dispatchMaxTotal, false));
+        if (!joined || checkedDispatchRunSerial != serial) {
+            runCheckedDispatchArgs.clear();
+            checkedDispatchRunSerial = serial;
+        }
+        if (indirect && !argumentCpuChecked) {
+            const auto argAddr = dispatch.operation.dispatch.indirectAddress;
+            const VkDeviceAddress sourceDevice = argumentDevice;
+            bool reusedChecked = false;
+            if (joined && sourceDevice != 0u) {
+                for (const auto& cached : runCheckedDispatchArgs) {
+                    if (cached.address == argAddr && cached.source == sourceDevice && cached.maxTotal == dispatchMaxTotal) {
+                        argumentBuffer = cached.buffer;
+                        argumentOffset = cached.offset;
+                        reusedChecked = true;
+                        break;
+                    }
+                }
+            }
+            if (!reusedChecked && checkDispatchArguments(*recorder, commands, serial, completed, sourceDevice, argumentBuffer, argumentOffset, dispatchMaxTotal, false)) {
+                if (runs && sourceDevice != 0u && runCheckedDispatchArgs.size() < 64u) {
+                    runCheckedDispatchArgs.push_back({argAddr, sourceDevice, dispatchMaxTotal, argumentBuffer, argumentOffset});
+                }
+            }
+        }
         markHang(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), groups[0] * groups[1] * groups[2], dispatch);
         const auto bind = context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
         const auto pushFn = cmdPushConstantsFn != nullptr ? cmdPushConstantsFn : context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
@@ -16816,6 +16839,15 @@ private:
     std::vector<const Images::Surface*> matchedRetiredScratch;
     std::uint64_t createdCursor = 0;
     std::vector<Graphics::Recorder::RunAccess> runAccessScratch;
+    struct CheckedDispatchArg {
+        std::uint64_t address = 0;
+        VkDeviceAddress source = 0;
+        std::uint32_t maxTotal = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+    };
+    std::uint64_t checkedDispatchRunSerial = 0;
+    std::vector<CheckedDispatchArg> runCheckedDispatchArgs;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> touchRangesScratch;
     std::vector<std::uint64_t> createdScratch;
     std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint32_t>>> overwrittenWaiting;
