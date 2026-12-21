@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "configurePresets": [
+    {
+      "name": "bench-replay",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/bench-replay",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANYPS5_GPU_BACKEND": "unified",
+        "ANYPS5_ENABLE_SPIRV_TOOLS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "bench-replay",
+      "configurePreset": "bench-replay",
+      "targets": [
+        "agc_journal_compute_bench",
+        "agc_compute_pipeline_replay",
+        "agc_shader_replay",
+        "agc_frame_replay",
+        "agc_pm4_replay"
+      ]
+    }
+  ]
+}

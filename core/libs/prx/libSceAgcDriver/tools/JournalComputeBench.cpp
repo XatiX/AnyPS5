@@ -218,7 +218,7 @@ std::string Bench(const Options& options, std::span<const AgcDriver::Graphics::J
                     if (cancelled.load(std::memory_order_acquire)) return;
                     try {
                         build.startSeconds = seconds();
-                        build.result = device.ReplayComputePipeline(build.capture, {}, !options.spirv.empty(), false);
+                        build.result = device.ReplayComputePipeline(build.capture, {}, true, false);
                         build.endSeconds = seconds();
                     } catch (...) {
                         build.error = std::current_exception();
@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
                      "agc_journal_compute_bench JOURNAL --identity HEX [--identity HEX]... [--salt N] [--spirv FILE] [--write-capture DIR] [--output FILE]\n"
                      "Reads finished compute pipelines from a copy of a pipeline journal written by this build. --list decodes the modules of at least N bytes and prints their SPIR-V size.\n"
                      "With --identity, describes each module's pipeline the way the title builds it and compiles all of them at once, one thread each, on a compile-only device with a fresh application cache and no dispatch.\n"
-                     "Journal modules bypass SPIRV-Tools validation. --spirv FILE validates and compiles a replacement over the selected module's layout and specialization; it needs a build with ANYPS5_ENABLE_SPIRV_TOOLS=ON, which journal modules do not.\n"
+                     "Compilation requires ANYPS5_ENABLE_SPIRV_TOOLS=ON and validates each module before calling Vulkan. --spirv FILE replaces the selected module while keeping its layout and specialization.\n"
                      "--salt N adds the unused constant N+i to build i, so each build compiles different module bytes; whether a driver cache keys on those bytes is the driver's choice, so check it by repeating a salt.\n"
                      "All selected builds start together and run unthrottled, unlike the title, which admits background builds by memory. Peak memory figures are the process's lifetime peaks, read before and after the builds.\n";
         return 0;

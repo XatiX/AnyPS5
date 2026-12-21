@@ -3406,7 +3406,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
-    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+    Graphics::PipelineJournalHooks hooks;
+    hooks.compute = [this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); };
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    hooks.validate = [target = Target()](const ShaderRecompiler::RecompileResult& shader) {
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(shader.spirv.Words(), target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false));
+    };
+#endif
+    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), std::move(hooks));
 }
 
 VulkanDevice::~VulkanDevice() = default;

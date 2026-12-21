@@ -16578,12 +16578,15 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             receivedPush = pushConstants;
             return true;
         }};
+        std::atomic<unsigned> validated{0};
+        hooks.validate = [&](const ShaderRecompiler::RecompileResult&) { ++validated; };
         ++journalDevice.driverVersion;
         auto replay = StartPipelineJournalReplay(context, PipelineJournalDeviceFingerprint(journalDevice), hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
         const auto totals = PipelineJournalTotals();
+        Require(validated == 3, "the journal did not validate both graphics stages and the compute module");
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
@@ -16670,6 +16673,17 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             cancelled->Wait();
             const auto after = PipelineJournalTotals();
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
+        }
+        {
+            const auto before = PipelineJournalTotals();
+            const auto calls = computeCalls;
+            auto reject = hooks;
+            reject.validate = [](const ShaderRecompiler::RecompileResult&) { throw std::runtime_error("injected validation failure"); };
+            auto invalid = StartPipelineJournalReplay(context, fingerprint, reject);
+            Require(invalid != nullptr, "the validation failure replay did not start");
+            invalid->Wait();
+            const auto after = PipelineJournalTotals();
+            Require(after.replayFailed > before.replayFailed && computeCalls == calls && after.replayedGraphics == before.replayedGraphics && after.replayPresent == before.replayPresent, "a failed validation reached pipeline creation");
         }
         {
             std::vector<std::byte> currentJournal;

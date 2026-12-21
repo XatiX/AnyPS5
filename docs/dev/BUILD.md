@@ -456,6 +456,17 @@ ctest --test-dir build/edge-watch --output-on-failure
 
 On Windows MinGW frees `thread_local` objects before their destructors run, so the Tracy client is built without `thread_local` destructors and never destroys its event queue: a thread that emitted a zone and ended keeps its event blocks (2 MiB each) until the process exits.
 
+## Benchmarks and replay
+
+Use a separate build directory for the replay tools and compute benchmark. The preset enables SPIRV-Tools. Ordinary game builds keep validation off by default.
+
+```sh
+cmake --preset bench-replay
+cmake --build --preset bench-replay
+```
+
+The tools are in `build/bench-replay/core/libs/prx/libSceAgcDriver`. The compute benchmark validates journal modules and replacements before pipeline creation. Background journal replay in this build also validates each decoded graphics and compute module. Validation failures skip that pipeline and appear in the replay failure count.
+
 ## Compute pipeline replay
 
 Build `agc_compute_pipeline_replay` in the full build with `-DANYPS5_ENABLE_SPIRV_TOOLS=ON`; replay validates the captured module before calling Vulkan. Set `APS5_DUMP_COMPUTE_PIPELINES` to a dedicated empty directory before starting a title to save each uncached compute pipeline's final SPIR-V, descriptor layouts, push constant ranges, specialization values, subgroup size and creation flags before compilation. Files are named `compute-<identity>/capture.aps5cp`; identical records are deduplicated. The pipelines of the start-up f32 denormal flush, f16 conversion and f16 NaN probes are not captured. At 128 records or 256 MiB in total, capture turns itself off for the rest of the run after a `[compute-capture] optional capture disabled` line and the title keeps running; a single record over 36 MiB (at most 8,388,608 SPIR-V words, or 32 MiB of shader code) is an error. Capture files contain shader code and device metadata, but no guest buffers or textures; review them before sharing.
