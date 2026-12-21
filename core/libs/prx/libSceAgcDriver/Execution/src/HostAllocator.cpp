@@ -50,9 +50,9 @@ constexpr std::size_t ThreadMediumBuckets = 5;
 constexpr std::uint32_t MediumTrimInterval = 1u << 12;
 
 constexpr std::uint8_t ThreadMediumDepth(std::size_t bucket) {
-    if (bucket < 2) return 8;
-    if (bucket < 4) return 4;
-    return 2;
+    if (bucket < 2) return 16;
+    if (bucket < 4) return 8;
+    return 4;
 }
 
 struct Cache {
@@ -75,7 +75,9 @@ constexpr std::size_t MediumMin = LargestCached + Granule;
 constexpr std::size_t MediumFirstBucketBytes = 8192;
 constexpr std::size_t MediumBuckets = 8;
 constexpr std::size_t MediumMax = MediumFirstBucketBytes << (MediumBuckets - 1);
-constexpr std::size_t MediumBucketBytes = 1024 * 1024;
+constexpr std::size_t MediumBucketBytes = 4 * 1024 * 1024;
+constexpr std::size_t LargeClasses = Classes - SharedClasses;
+constexpr std::size_t LargeDepotClassBytes = 64 * 1024;
 
 constexpr std::size_t ListBytes(std::size_t sizeClass) {
     return Depth(sizeClass) * (sizeClass + 1) * Granule;
@@ -101,10 +103,22 @@ static_assert(KeptLists(SharedClasses - 1) >= 1);
 struct alignas(64) Depot {
     SRWLOCK lock = SRWLOCK_INIT;
     FreeBlock* lists[DepotSlots] = {};
-    std::uint16_t count = 0;
+    std::atomic<std::uint16_t> count{0};
 };
 
 Depot depots[SharedClasses];
+
+struct alignas(64) LargeDepot {
+    SRWLOCK lock = SRWLOCK_INIT;
+    FreeBlock* head = nullptr;
+    std::atomic<std::uint32_t> count{0};
+};
+
+LargeDepot largeDepots[LargeClasses];
+
+constexpr std::uint32_t LargeDepotLimit(std::size_t sizeClass) {
+    return static_cast<std::uint32_t>(std::max<std::size_t>(2, LargeDepotClassBytes / ((sizeClass + 1) * Granule)));
+}
 
 struct alignas(64) MediumDepot {
     SRWLOCK lock = SRWLOCK_INIT;
@@ -188,20 +202,61 @@ bool KeepMedium(void* raw, std::size_t held) noexcept {
     return kept;
 }
 
+bool KeepLarge(std::size_t sizeClass, FreeBlock* block, std::size_t held) noexcept {
+    if (held != (sizeClass + 1) * Granule) return false;
+    const auto limit = LargeDepotLimit(sizeClass);
+    auto& depot = largeDepots[sizeClass - SharedClasses];
+    if (depot.count.load(std::memory_order_relaxed) >= limit) return false;
+    AcquireSRWLockExclusive(&depot.lock);
+    const auto current = depot.count.load(std::memory_order_relaxed);
+    const bool kept = current < limit;
+    if (kept) {
+        block->link = reinterpret_cast<std::uintptr_t>(depot.head);
+        depot.head = block;
+        depot.count.store(current + 1u, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&depot.lock);
+    return kept;
+}
+
+void* TakeLarge(std::size_t sizeClass) noexcept {
+    auto& depot = largeDepots[sizeClass - SharedClasses];
+    if (depot.count.load(std::memory_order_relaxed) == 0u) return nullptr;
+    AcquireSRWLockExclusive(&depot.lock);
+    FreeBlock* block = depot.head;
+    if (block != nullptr) {
+        depot.head = reinterpret_cast<FreeBlock*>(block->link);
+        depot.count.store(depot.count.load(std::memory_order_relaxed) - 1u, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&depot.lock);
+    return block;
+}
+
 bool KeepList(std::size_t sizeClass, FreeBlock* list) noexcept {
     auto& depot = depots[sizeClass];
     const auto limit = KeptLists(sizeClass);
+    if (depot.count.load(std::memory_order_relaxed) >= limit) return false;
     AcquireSRWLockExclusive(&depot.lock);
-    const bool kept = depot.count < limit;
-    if (kept) depot.lists[depot.count++] = list;
+    const auto current = depot.count.load(std::memory_order_relaxed);
+    const bool kept = current < limit;
+    if (kept) {
+        depot.lists[current] = list;
+        depot.count.store(static_cast<std::uint16_t>(current + 1u), std::memory_order_relaxed);
+    }
     ReleaseSRWLockExclusive(&depot.lock);
     return kept;
 }
 
 FreeBlock* TakeList(std::size_t sizeClass) noexcept {
     auto& depot = depots[sizeClass];
+    if (depot.count.load(std::memory_order_relaxed) == 0u) return nullptr;
     AcquireSRWLockExclusive(&depot.lock);
-    FreeBlock* list = depot.count != 0 ? depot.lists[--depot.count] : nullptr;
+    const auto current = depot.count.load(std::memory_order_relaxed);
+    FreeBlock* list = nullptr;
+    if (current != 0u) {
+        list = depot.lists[current - 1u];
+        depot.count.store(static_cast<std::uint16_t>(current - 1u), std::memory_order_relaxed);
+    }
     ReleaseSRWLockExclusive(&depot.lock);
     return list;
 }
@@ -209,7 +264,9 @@ FreeBlock* TakeList(std::size_t sizeClass) noexcept {
 Cache* const Closed = reinterpret_cast<Cache*>(std::uintptr_t{1});
 
 constexpr unsigned long TlsSlotsOffset = 0x1480;
+constexpr unsigned long TlsExpansionSlotsOffset = 0x1780;
 constexpr DWORD DirectSlots = 64;
+constexpr DWORD ExpansionSlots = 1024;
 
 constexpr DWORD Unset = TLS_OUT_OF_INDEXES;
 constexpr DWORD Failed = TLS_OUT_OF_INDEXES - 1;
@@ -269,6 +326,10 @@ DWORD Slot() noexcept {
 
 Cache* SlotValue(DWORD slot) noexcept {
     if (slot < DirectSlots) return reinterpret_cast<Cache*>(__readgsqword(TlsSlotsOffset + slot * sizeof(void*)));
+    if (slot < DirectSlots + ExpansionSlots) {
+        const auto expansion = reinterpret_cast<Cache* const*>(__readgsqword(TlsExpansionSlotsOffset));
+        return expansion != nullptr ? expansion[slot - DirectSlots] : nullptr;
+    }
     const DWORD error = GetLastError();
     auto* value = static_cast<Cache*>(TlsGetValue(slot));
     SetLastError(error);
@@ -317,7 +378,9 @@ bool Keep(Cache* cache, FreeBlock* block, std::size_t held) noexcept {
     const auto sizeClass = (held - 1) / Granule;
     if (sizeClass >= SharedClasses) {
         if ((++cache->largeOperations & (TrimInterval - 1)) == 0) TrimLarge(cache);
-        if (cache->counts[sizeClass] == Depth(sizeClass) || cache->largeBytes + held > LargeThreadBytes) return false;
+        if (cache->counts[sizeClass] == Depth(sizeClass) || cache->largeBytes + held > LargeThreadBytes) {
+            return KeepLarge(sizeClass, block, held);
+        }
         cache->largeBytes += held;
     } else {
         if (cache->counts[sizeClass] == Depth(sizeClass) && KeepList(sizeClass, cache->heads[sizeClass])) {
@@ -337,10 +400,15 @@ void* TryAllocate(std::size_t bytes) noexcept {
     if (bytes <= LargestCached) {
         const auto sizeClass = (bytes - 1) / Granule;
         if (auto* cache = CurrentCache()) {
-            if (cache->heads[sizeClass] == nullptr && sizeClass < SharedClasses) {
-                if (FreeBlock* list = TakeList(sizeClass)) {
-                    cache->heads[sizeClass] = list;
-                    cache->counts[sizeClass] = Depth(sizeClass);
+            if (cache->heads[sizeClass] == nullptr) {
+                if (sizeClass < SharedClasses) {
+                    if (FreeBlock* list = TakeList(sizeClass)) {
+                        cache->heads[sizeClass] = list;
+                        cache->counts[sizeClass] = Depth(sizeClass);
+                    }
+                } else if (void* sharedBlock = TakeLarge(sizeClass)) {
+                    cache->touched[sizeClass] = 1;
+                    return sharedBlock;
                 }
             }
             if (FreeBlock* block = cache->heads[sizeClass]) {
@@ -405,7 +473,7 @@ std::size_t HostAllocatorDepotBytes(std::size_t blockBytes) noexcept {
     const auto sizeClass = (blockBytes - 1) / Granule;
     auto& depot = depots[sizeClass];
     AcquireSRWLockExclusive(&depot.lock);
-    const auto bytes = depot.count * ListBytes(sizeClass);
+    const auto bytes = depot.count.load(std::memory_order_relaxed) * ListBytes(sizeClass);
     ReleaseSRWLockExclusive(&depot.lock);
     return bytes;
 }
