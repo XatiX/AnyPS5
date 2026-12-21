@@ -3495,6 +3495,24 @@ void SetGpuWriteHook(StoreHook hook) {
     gpuWriteHook.store(hook, std::memory_order_release);
 }
 
+static std::atomic<const ViewWriteHooks*> viewWriteHooks{nullptr};
+
+void SetViewWriteHooks(const ViewWriteHooks* hooks) {
+    viewWriteHooks.store(hooks, std::memory_order_release);
+}
+
+struct NoteViewWrite {
+    const ViewWriteHooks* hooks;
+    NoteViewWrite() : hooks(viewWriteHooks.load(std::memory_order_acquire)) {
+        if (hooks != nullptr && hooks->begin != nullptr) hooks->begin();
+    }
+    ~NoteViewWrite() {
+        if (hooks != nullptr && hooks->end != nullptr) hooks->end();
+    }
+    NoteViewWrite(const NoteViewWrite&) = delete;
+    NoteViewWrite& operator=(const NoteViewWrite&) = delete;
+};
+
 static std::atomic<bool> ownStoreCompare{false};
 
 void SetOwnStoreCompare(bool compare) {
@@ -3522,6 +3540,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     BreakProofs();
     const BreakWhenStored breakStored;
     const NoteStore noteStore(address, bytes);
+    const NoteViewWrite noteViewWrite;
     const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
         if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
         ++tracker.generation;

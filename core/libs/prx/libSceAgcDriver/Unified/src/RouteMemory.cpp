@@ -74,7 +74,13 @@ bool Refused() {
 bool Installed() {
     static const bool installed = [] {
         const bool ok = MemoryCore::Get().Install();
-        if (!ok) {
+        if (ok) {
+            static const GuestMemory::ViewWriteHooks hooks{
+                [] { MemoryCore::Get().BeginViewWrite(); },
+                [] { MemoryCore::Get().EndViewWrite(); },
+            };
+            GuestMemory::SetViewWriteHooks(&hooks);
+        } else {
             refusedFlag().store(true, std::memory_order_relaxed);
             std::fputs("[recode-memory] write faults refused (no APS5RZ01 mark and no APS5_PROTECT_TRACKING, or APS5_NO_PROTECT_TRACKING); memory core off\n", stderr);
         }

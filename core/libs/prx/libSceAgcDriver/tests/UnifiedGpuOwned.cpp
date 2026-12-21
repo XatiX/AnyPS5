@@ -1199,8 +1199,32 @@ void testUnwrittenOwnedReadAndSubpageOffset() {
             f.host.completed.store(serial - 1u);
             Expect(f.core->PrepareHostRead(f.host.base + 0x200, 4), "PrepareHostRead resolves non-zero sub-page offset");
         }
-        Expect(f.core->Counts().unchangedOpenPromotions == beforePromos + 1u,
-               "PrepareHostRead promotes subpageUnchangedOpen using actual sub-page offset rather than offset 0");
+        Expect(f.core->Counts().unchangedOpenPromotions == beforePromos,
+               "PrepareHostRead does not promote whole page to UnchangedOpen when another sub-page offset changed");
+        f.note(52, 0x11);
+        f.host.mirror[0] = std::byte{0xaa};
+        f.host.completed.store(52);
+        Expect(f.core->SettleGpuWrites(f.host.base, 4), "SettleGpuWrites lands GPU-written offset after sub-page PrepareHostRead");
+        Expect(f.host.shadow[0] == std::byte{0xaa}, "SettleGpuWrites lands updated byte at offset 0");
+    }
+    {
+        FaultFixture f;
+        f.host.shadow.assign(f.host.shadow.size(), std::byte{0x11});
+        f.host.mirror.assign(f.host.mirror.size(), std::byte{0x11});
+        for (std::uint64_t serial = 60; serial <= 61; ++serial) {
+            f.note(serial, 0x11);
+            f.host.mirror[0] = static_cast<std::byte>(0x80 + serial);
+            f.host.mirror[0x200] = std::byte{0x11};
+            f.host.completed.store(serial - 1u);
+            Expect(f.core->HandleFault(f.host.base + 0x200, false), "VEH fault resolves non-zero sub-page offset");
+        }
+        Expect(f.core->Pages().UnchangedOpenIn(f.host.base, PageBytes), "VEH fault promotes subpageUnchangedOpen");
+        f.note(62, 0x11);
+        f.host.mirror[0] = std::byte{0xbb};
+        f.host.completed.store(62);
+        Expect(f.core->SettleGpuWrites(f.host.base, 4), "SettleGpuWrites revokes UnchangedOpen and lands pending GPU write");
+        Expect(f.host.shadow[0] == std::byte{0xbb}, "SettleGpuWrites lands updated byte even after UnchangedOpen");
+        Expect(!f.core->Pages().UnchangedOpenIn(f.host.base, PageBytes), "SettleGpuWrites revokes UnchangedOpen on settled page");
     }
 }
 

@@ -199,6 +199,11 @@ void BreakProofs();
 using StoreHook = void (*)(std::uint64_t address, std::uint64_t bytes);
 void SetStoreHook(StoreHook hook);
 void SetGpuWriteHook(StoreHook hook);
+struct ViewWriteHooks {
+    void (*begin)() = nullptr;
+    void (*end)() = nullptr;
+};
+void SetViewWriteHooks(const ViewWriteHooks* hooks);
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();

@@ -275,6 +275,14 @@ public:
     // the rest, and is false while a page of the range stays GPU-owned (a failed mirror read).
     bool PrepareHostRead(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool TryReadUnwrittenOwned(std::uint64_t address, void* destination, std::size_t size) const;
+    void BeginViewWrite() noexcept {
+        viewWriteActive.fetch_add(1u, std::memory_order_acq_rel);
+        viewWriteSeq.fetch_add(1u, std::memory_order_release);
+    }
+    void EndViewWrite() noexcept {
+        viewWriteSeq.fetch_add(1u, std::memory_order_release);
+        viewWriteActive.fetch_sub(1u, std::memory_order_acq_rel);
+    }
     enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
@@ -355,6 +363,7 @@ private:
         bool done = false;
         bool opened = false;
         std::uint16_t faultOffset = 0;
+        bool trackSubpage = true;
     };
     struct Hot {
         std::uint64_t page = 0;
@@ -381,7 +390,8 @@ private:
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
     void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot);
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
-    bool resolveOwnedFault(std::uint64_t address, bool write);
+    bool handleFault(std::uint64_t address, bool write, bool trackSubpage);
+    bool resolveOwnedFault(std::uint64_t address, bool write, bool trackSubpage = true);
     bool resolvePage(std::uint64_t page, bool write, std::span<const std::uint16_t> faultOffsets = {});
     void takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, bool takeDirty);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
@@ -412,6 +422,7 @@ private:
     SrwMutex busyMutex;
     bool stagedHashes = false;
     std::atomic<bool> stagedHashesActive{false};
+    std::atomic<std::uint64_t> busyHashGen{1};
     std::atomic<std::size_t> busyHashCount{0};
     static constexpr std::size_t BusyFilterWords = 4096;
     std::array<std::atomic<std::uint64_t>, BusyFilterWords> busyFilter{};

@@ -1720,7 +1720,7 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
     return false;
 }
 
-bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
+bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write, bool trackSubpage) {
     const auto page = pageOf(address);
     const auto faultOffset = static_cast<std::uint16_t>(address & (PageBytes - 1u));
     auto* current = host.load(std::memory_order_acquire);
@@ -1733,12 +1733,13 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         if (seenSites.size() < 400u && seenSites.emplace(site, page).second) WriteFaultMessage("[recode-owned-fault] %s at 0x%llx from %s\n", write ? "write" : "read", static_cast<unsigned long long>(address), FaultSites::Describe(site).c_str());
     }
     if (current->ImagePage(page)) (write ? imageWriteFaults : imageFaults).fetch_add(1, std::memory_order_relaxed);
+    const std::array<std::uint16_t, 1> singleOffset{faultOffset};
+    const auto directOffsets = trackSubpage ? std::span<const std::uint16_t>(singleOffset) : std::span<const std::uint16_t>{};
     const bool opens = opensOwnedReads;
     if (opens || current->Bypass() || std::this_thread::get_id() == resolverThread) {
         if (!opens && std::this_thread::get_id() != resolverThread && written.Pending(page, PageBytes) <= current->Completed()) {
             bypassLanded.fetch_add(1, std::memory_order_relaxed);
-            const std::array<std::uint16_t, 1> singleOffset{faultOffset};
-            return resolvePage(page, write, singleOffset);
+            return resolvePage(page, write, directOffsets);
         }
         auto* bypassView = current->PatientView(page, PageBytes);
         MemoryCoreHold lock(mutex);
@@ -1755,8 +1756,7 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
     if (direct == 2 || (direct == 1 && !pendingAtPark)) {
         const auto site = FaultSites::PendingSite();
         const auto started = std::chrono::steady_clock::now();
-        const std::array<std::uint16_t, 1> singleOffset{faultOffset};
-        const bool opened = resolvePage(page, write, singleOffset);
+        const bool opened = resolvePage(page, write, directOffsets);
         if (opened) faultsResolved.fetch_add(1, std::memory_order_relaxed);
         const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
         parkNanoseconds.fetch_add(spent, std::memory_order_relaxed);
@@ -1764,12 +1764,11 @@ bool MemoryCore::resolveOwnedFault(std::uint64_t address, bool write) {
         noteOwnedSite(site, spent, pendingAtPark);
         return opened;
     }
-    Parked request{page, write, false, false, faultOffset};
+    Parked request{page, write, false, false, faultOffset, trackSubpage};
     std::unique_lock lock(parkMutex);
     if (!resolverStarted || resolverStop) {
         lock.unlock();
-        const std::array<std::uint16_t, 1> singleOffset{faultOffset};
-        return resolvePage(page, write, singleOffset);
+        return resolvePage(page, write, directOffsets);
     }
     parked.push_back(&request);
     faultsParked.fetch_add(1, std::memory_order_relaxed);
@@ -1820,21 +1819,25 @@ void MemoryCore::resolverLoop() {
         coalesced.clear();
         coalesced.push_back(request);
         std::array<std::uint16_t, 16> offsets{};
-        std::size_t offsetCount = 1u;
-        offsets[0] = request->faultOffset;
+        std::size_t offsetCount = 0u;
+        bool allTrackSubpage = request->trackSubpage;
+        if (request->trackSubpage) offsets[offsetCount++] = request->faultOffset;
         bool anyWrite = request->write;
         for (auto it = parked.begin(); it != parked.end();) {
             if ((*it)->page == request->page) {
                 anyWrite = anyWrite || (*it)->write;
-                const auto off = (*it)->faultOffset;
-                bool seen = false;
-                for (std::size_t k = 0; k < offsetCount; ++k) {
-                    if ((offsets[k] & ~std::uint16_t{3}) == (off & ~std::uint16_t{3})) {
-                        seen = true;
-                        break;
+                allTrackSubpage = allTrackSubpage && (*it)->trackSubpage;
+                if (allTrackSubpage) {
+                    const auto off = (*it)->faultOffset;
+                    bool seen = false;
+                    for (std::size_t k = 0; k < offsetCount; ++k) {
+                        if ((offsets[k] & ~std::uint16_t{3}) == (off & ~std::uint16_t{3})) {
+                            seen = true;
+                            break;
+                        }
                     }
+                    if (!seen && offsetCount < offsets.size()) offsets[offsetCount++] = off;
                 }
-                if (!seen && offsetCount < offsets.size()) offsets[offsetCount++] = off;
                 coalesced.push_back(*it);
                 it = parked.erase(it);
             } else {
@@ -1842,7 +1845,7 @@ void MemoryCore::resolverLoop() {
             }
         }
         lock.unlock();
-        const bool opened = resolvePage(request->page, anyWrite, std::span<const std::uint16_t>(offsets.data(), offsetCount));
+        const bool opened = resolvePage(request->page, anyWrite, allTrackSubpage ? std::span<const std::uint16_t>(offsets.data(), offsetCount) : std::span<const std::uint16_t>{});
         if (opened) faultsResolved.fetch_add(coalesced.size(), std::memory_order_relaxed);
         lock.lock();
         for (auto* item : coalesced) {
@@ -1870,6 +1873,43 @@ bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
         return false;
     }
     FlushGpuWrites(address, size);
+    if (written.Any(address, size)) {
+        const auto end = size > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + size;
+        const auto firstPage = pageOf(address);
+        const auto lastPage = pageOf(end - 1u);
+        const auto span = (lastPage - firstPage) <= std::numeric_limits<std::uint64_t>::max() - PageBytes ? (lastPage - firstPage) + PageBytes : std::numeric_limits<std::uint64_t>::max() - firstPage;
+        bool cleared = false;
+        {
+            MemoryCoreHold lock(mutex);
+            if (pages.ClearUnchangedOpen(firstPage, span)) {
+                cleared = true;
+                unchangedOpenRevocations.fetch_add(1, std::memory_order_relaxed);
+                for (auto page = firstPage; page <= lastPage; page += PageBytes) {
+                    watchedUnchangedDwords.erase(page);
+                    if (page > std::numeric_limits<std::uint64_t>::max() - PageBytes) break;
+                }
+            }
+        }
+        if (cleared) {
+            FlushGpuWrites(address, size);
+            if (written.Any(address, size)) {
+                const auto snapshot = written.Capture(current->Completed());
+                if (written.Pending(address, size) <= snapshot.completed) {
+                    std::vector<std::byte> mirror(static_cast<std::size_t>(size));
+                    if (timedReadMirror(*current, address, mirror)) {
+                        const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                        auto* view = current->PatientView(address, static_cast<std::size_t>(size));
+                        MemoryCoreHold lock(mutex);
+                        if (view != nullptr) {
+                            if (auto retirement = written.TakeForRead(address, size, snapshot)) {
+                                landGpuWriteThrough(address, view, mirror, snapshot.completed, generation);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (written.Any(address, size)) {
         settleStillPending.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -1932,7 +1972,7 @@ bool MemoryCore::PrepareHostRead(std::uint64_t address, std::uint64_t size) {
                                       static_cast<unsigned long long>(page), subWritten ? 1 : 0, pageWritten ? 1 : 0, img ? 1 : 0);
                 }
             }
-            if (!HandleFault(faultAddr, false)) return false;
+            if (!handleFault(page, false, false)) return false;
         }
     }
     return true;
