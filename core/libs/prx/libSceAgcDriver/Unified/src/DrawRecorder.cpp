@@ -5633,7 +5633,7 @@ private:
                         noted = {stage.program.codeAddress, index};
                     }
                 }
-                write(zero, 0u, RecordPlans::KnownPath::Zero);
+                write(isWritten ? 0u : zero, 0u, RecordPlans::KnownPath::Zero);
                 continue;
             }
             dumpKnownBuffer(stage, index, address, bytes, index < known.size() ? &known[index] : nullptr);
@@ -5644,7 +5644,7 @@ private:
                 auto mapped = mirrorKnownWrite(address, bytes, serial, noteAddress, noteBytes);
                 if (mapped == 0u) {
                     const auto committed = GuestMemory::CommittedRanges(address, static_cast<std::size_t>(bytes));
-                    if (!committed.empty() && committed.front().first == address && committed.front().second > address && committed.front().second - address < bytes) {
+                    if (committed.size() == 1u && committed.front().first == address && committed.front().second > address && committed.front().second - address < bytes) {
                         served = committed.front().second - address;
                         mapped = mirrorKnownWrite(address, served, serial, noteAddress, noteBytes);
                     }
@@ -5658,14 +5658,14 @@ private:
                     noteKnown(stage, Downgrades::Kind::KnownWriteRefused, index, address, bytes, 0u);
                 }
                 if (serveTimers) totals.serveSub[0] += elapsed(subMark);
-                write(mapped != 0u ? mapped : zero, mapped != 0u ? served : 0u, mapped != 0u ? RecordPlans::KnownPath::WriteMirror : RecordPlans::KnownPath::Refused);
+                write(mapped, mapped != 0u ? served : 0u, mapped != 0u ? RecordPlans::KnownPath::WriteMirror : RecordPlans::KnownPath::Refused);
                 continue;
             }
             if (isWritten) {
                 noteKnownPath("write-refused", address, bytes);
                 totals.knownWriteLookups++;
                 noteKnown(stage, Downgrades::Kind::KnownWriteRefused, index, address, bytes, 0u);
-                write(zero, 0u, RecordPlans::KnownPath::Refused);
+                write(0u, 0u, RecordPlans::KnownPath::Refused);
                 continue;
             }
             if (anyStream && MemoryCore::Get().Pages().StreamIn(address, bytes)) {
@@ -6475,7 +6475,14 @@ private:
         tapeUseRanges(work, false);
         if (!pendingGhosts.empty()) {
             if (pendingGhostsOverlap(tapeReadersScratch, tapeWritersScratch) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads))) return false;
-            if (!work.complete || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); })) return false;
+            if (!work.complete) return false;
+            bool anyBindless = false;
+            for (const auto& stage : work.stages) {
+                const auto access = shaderUnattributedBdaAccess(stage);
+                if (access.reads || access.stores) return false;
+                if (access.bindlessRead) anyBindless = true;
+            }
+            if (anyBindless && pendingGhostsOverlapGpuImages(GpuImages::Installed())) return false;
         }
         if (RecordPlans::PreciseTapeChecksEnabled()) std::erase_if(tapeWritersScratch, [](const auto& range) { return wideWrite(range.second); });
         if (!Images::DepthRecordsOn()) {
@@ -6499,7 +6506,19 @@ private:
             std::erase_if(writers, [](const auto& range) { return wideWrite(range.second); });
             acted = !table->StaleOverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !table->GpuNewerOverlappingIn(writers).empty());
             if (!acted && !pendingGhosts.empty()) {
-                acted = pendingGhostsOverlap(tapeReadersScratch, writers) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads)) || !work.complete || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) { return shaderHasUnattributedBdaAccess(stage); });
+                acted = pendingGhostsOverlap(tapeReadersScratch, writers) || (!work.decodeReads.empty() && pendingGhostsOverlap(work.decodeReads)) || !work.complete;
+                if (!acted) {
+                    bool anyBindless = false;
+                    for (const auto& stage : work.stages) {
+                        const auto access = shaderUnattributedBdaAccess(stage);
+                        if (access.reads || access.stores) {
+                            acted = true;
+                            break;
+                        }
+                        if (access.bindlessRead) anyBindless = true;
+                    }
+                    if (!acted && anyBindless) acted = pendingGhostsOverlapGpuImages(GpuImages::Installed());
+                }
             }
             if (!acted && Images::DepthRecordsOn()) acted = !Images::Depths().OverlappingIn(tapeReadersScratch).empty() || (handsOverForWriters() && !Images::Depths().OverlappingAspectsIn(writers).empty());
         }
@@ -7052,7 +7071,7 @@ private:
             std::uint64_t device = 0;
             std::uint64_t bytes = 0;
             if (replay == RecordPlans::KnownReplay::Zero) {
-                device = zero;
+                device = span.written ? 0u : zero;
             } else if (replay == RecordPlans::KnownReplay::Stream && ringAddress != 0u) {
                 if (pages.GpuWrittenIn(span.address, span.bytes)) return KnownEmit::Derive;
                 const auto copied = servedStream(span.address, span.bytes, serial, completed);
@@ -10587,9 +10606,9 @@ private:
             if (!computeBdaChecked) {
                 computeBdaChecked = true;
                 if (pageTableHandle != VK_NULL_HANDLE) {
-                    const auto [reads, stores] = shaderUnattributedBdaAccess(stage);
-                    computeUnattributedRead = reads;
-                    computeUnattributedStore = stores;
+                    const auto access = shaderUnattributedBdaAccess(stage);
+                    computeUnattributedRead = access.reads || access.bindlessRead;
+                    computeUnattributedStore = access.stores;
                 }
             }
         };
@@ -11292,11 +11311,17 @@ private:
         if (!pendingGhosts.empty()) {
             std::uint64_t unattributedProgram = 0u;
             bool anyUnattributedAccess = !work.complete;
+            bool anyBindlessRead = false;
             for (const auto& stage : work.stages) {
-                if (shaderHasUnattributedBdaAccess(stage)) {
+                const auto access = shaderUnattributedBdaAccess(stage);
+                if (access.reads || access.stores) {
                     anyUnattributedAccess = true;
                     unattributedProgram = Downgrades::ProgramHash(stage.program.codeAddress);
                     break;
+                }
+                if (access.bindlessRead) {
+                    anyBindlessRead = true;
+                    if (unattributedProgram == 0u) unattributedProgram = Downgrades::ProgramHash(stage.program.codeAddress);
                 }
             }
             if (anyUnattributedAccess) {
@@ -11313,6 +11338,13 @@ private:
             } else {
                 if (!readerRanges.empty()) flushPendingGhostsIn(context, *context.recorder, readerRanges, 1u);
                 if (!work.decodeReads.empty() && !pendingGhosts.empty()) flushPendingGhostsIn(context, *context.recorder, work.decodeReads, 1u);
+                if (anyBindlessRead && !pendingGhosts.empty()) {
+                    if (const auto* gpuTable = GpuImages::Installed(); gpuTable != nullptr) {
+                        flushPendingGhostsOverlappingGpuImages(context, *context.recorder, *gpuTable, 1u);
+                    } else {
+                        static_cast<void>(flushAllPendingGhosts(context, *context.recorder, 0u));
+                    }
+                }
             }
         }
         if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
@@ -11505,7 +11537,7 @@ private:
                     std::uint64_t overlapBytes = 0;
                     for (const auto& [lo, hi] : overlap) overlapBytes += hi - lo;
                     const bool unattributed = !work.complete || std::ranges::any_of(work.stages, [&](const Resolve::ResolvedStage& stage) {
-                        return shaderHasUnattributedBdaAccess(stage);
+                        return shaderHasUnattributedDataBdaAccess(stage);
                     });
                     if (!unattributed && !overlap.empty() && overlapBytes * 4u <= record->key.bytes * 3u && handOverPartialAndDeferGhost(context, *table, record, overlap, why)) {
                     } else {
@@ -15368,6 +15400,12 @@ private:
         std::uint64_t readMask = 0;
         std::uint64_t storedMask = 0;
         bool hasPhysicalPointers = false;
+        bool bindlessDescriptorRead = false;
+    };
+    struct UnattributedBdaAccess {
+        bool reads = false;
+        bool stores = false;
+        bool bindlessRead = false;
     };
     bool shaderHasBdaPagetable(const ShaderRecompiler::RecompileResult* result) {
         if (result == nullptr) return false;
@@ -15385,14 +15423,15 @@ private:
         entry = {result, stores};
         return stores;
     }
-    std::pair<bool, bool> shaderUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
+    UnattributedBdaAccess shaderUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
         const auto* result = stage.program.result.get();
-        if (result == nullptr) return {false, false};
+        if (result == nullptr) return {};
         const auto* variant = stage.program.variant.get();
         const auto planShared = stage.program.capture != nullptr ? stage.program.capture->plan : std::shared_ptr<const ShaderRecompiler::IrResourcePlan>{};
         const auto* plan = planShared.get();
         bool unattributedRead = false;
         bool unattributedStore = false;
+        bool bindlessDescriptorRead = false;
         std::uint64_t readMask = 0;
         std::uint64_t storedMask = 0;
         bool hasPhysicalPointers = false;
@@ -15403,17 +15442,19 @@ private:
             readMask = entry.readMask;
             storedMask = entry.storedMask;
             hasPhysicalPointers = entry.hasPhysicalPointers;
+            bindlessDescriptorRead = entry.bindlessDescriptorRead;
         } else {
             const std::uint32_t kbDword = variant != nullptr ? variant->info.bindings.KnownBufferDword() : 0u;
             const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
             const auto guestBases = variant != nullptr ? Graphics::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Graphics::KnownBufferGuestBase>{};
             const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
-            entry = {result, variant, plan, planShared, analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers};
+            entry = {result, variant, plan, planShared, analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers, analysis.bindlessDescriptorRead};
             unattributedRead = analysis.unattributedRead;
             unattributedStore = analysis.unattributedStore;
             readMask = analysis.readMask;
             storedMask = analysis.storedMask;
             hasPhysicalPointers = analysis.hasPhysicalPointers;
+            bindlessDescriptorRead = analysis.bindlessDescriptorRead;
         }
         if (hasPhysicalPointers) {
             const std::size_t knownCount = variant != nullptr ? static_cast<std::size_t>(variant->info.bindings.knownBufferCount) : std::size_t{0};
@@ -15444,11 +15485,15 @@ private:
                 }
             }
         }
-        return {unattributedRead, unattributedStore};
+        return {unattributedRead, unattributedStore, bindlessDescriptorRead};
     }
     bool shaderHasUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
-        const auto [reads, stores] = shaderUnattributedBdaAccess(stage);
-        return reads || stores;
+        const auto access = shaderUnattributedBdaAccess(stage);
+        return access.reads || access.stores || access.bindlessRead;
+    }
+    bool shaderHasUnattributedDataBdaAccess(const Resolve::ResolvedStage& stage) {
+        const auto access = shaderUnattributedBdaAccess(stage);
+        return access.reads || access.stores;
     }
     void consumeCombinedReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> decodeReads, std::span<const Resolve::ResolvedStage> stages, std::uint64_t submission, bool splitTimers, DrawReadCosts* costs = nullptr) {
         auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
@@ -16138,6 +16183,36 @@ private:
                     }
                 }
                 if (hit) break;
+            }
+            if (hit) {
+                static_cast<void>(flushPendingGhostAt(context, recorder, index, cause));
+                continue;
+            }
+            ++index;
+        }
+    }
+
+    bool pendingGhostsOverlapGpuImages(const GpuImages::DeviceTable* gpuTable) const {
+        if (pendingGhosts.empty()) return false;
+        if (gpuTable == nullptr) return true;
+        for (const auto& ghost : pendingGhosts) {
+            for (const auto& [liveBegin, liveEnd] : ghost.live) {
+                if (gpuTable->OverlapsLive(liveBegin, liveEnd)) return true;
+            }
+        }
+        return false;
+    }
+
+    void flushPendingGhostsOverlappingGpuImages(const Context& context, Graphics::Recorder& recorder, const GpuImages::DeviceTable& gpuTable, std::uint32_t cause = 1u) {
+        if (pendingGhosts.empty()) return;
+        if (!recorder.RenderPassOpen()) agePendingGhosts(context, recorder);
+        for (std::size_t index = 0; index < pendingGhosts.size();) {
+            bool hit = false;
+            for (const auto& [liveBegin, liveEnd] : pendingGhosts[index].live) {
+                if (gpuTable.OverlapsLive(liveBegin, liveEnd)) {
+                    hit = true;
+                    break;
+                }
             }
             if (hit) {
                 static_cast<void>(flushPendingGhostAt(context, recorder, index, cause));

@@ -110,6 +110,7 @@ struct SpirvKnownBufferAnalysis {
     std::uint64_t readMask = 0;
     std::uint64_t storedMask = 0;
     bool hasPhysicalPointers = false;
+    bool bindlessDescriptorRead = false;
 };
 struct KnownBufferGuestBase {
     std::uint32_t knownIndex = 0;

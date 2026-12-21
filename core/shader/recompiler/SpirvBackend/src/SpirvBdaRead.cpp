@@ -773,7 +773,8 @@ bool KnownBdaBuffer(const SpirvEmitterState& state, const MemoryInfo& memory) {
 }
 
 bool StraightKnownBdaRead(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory, std::uint32_t bits) {
-    return bits == 32u && KnownBdaBuffer(state, memory) && !BdaCoherent(state, inst);
+    const auto& known = state.program.Info().knownBuffers;
+    return bits == 32u && KnownBdaBuffer(state, memory) && memory.knownBuffer < known.size() && !known[memory.knownBuffer].written && !BdaCoherent(state, inst);
 }
 
 namespace {
@@ -866,9 +867,10 @@ std::array<std::uint32_t, 4> EmitBoundedBdaRead(SpirvEmitterState& state, const 
         bytes = (last - first + 1u) * 4u;
     }
     const bool coherent = BdaCoherent(state, inst);
+    const bool volatileRead = coherent || !anchor.alwaysServed;
     std::uint32_t translated = 0;
     const auto inside = BdaAnchorHolds(state, anchor, low, static_cast<std::int32_t>(static_cast<std::uint32_t>(immediate) + first * 4u), bytes, translated);
-    if (bits == 32u && !coherent && !BdaKnownReadsBranch()) {
+    if (bits == 32u && !volatileRead && !BdaKnownReadsBranch()) {
         static const bool scalarAligned = std::getenv("APS5_NO_SCALAR_ALIGNED_READS") == nullptr;
         const auto& memories = state.program.Resources().memoryInfo;
         const auto memoryIndex = inst.Flags<MemoryFlags>().index;
@@ -886,7 +888,7 @@ std::array<std::uint32_t, 4> EmitBoundedBdaRead(SpirvEmitterState& state, const 
         state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, address);
         const auto loaded = state.module.AllocateId();
         if (atomic) state.module.AddFunction(spv::OpAtomicLoad, u32, loaded, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
-        else state.module.AddFunction(spv::OpLoad, u32, loaded, pointer, BdaAccessMask(coherent), 4u);
+        else state.module.AddFunction(spv::OpLoad, u32, loaded, pointer, BdaAccessMask(volatileRead), 4u);
         return loaded;
     };
     std::array<std::uint32_t, 4> insideValues = values;
@@ -934,7 +936,7 @@ std::array<std::uint32_t, 4> EmitBoundedBdaRead(SpirvEmitterState& state, const 
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpConvertUToPtr, bytePointer, pointer, element);
             const auto loaded = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, byteType, loaded, pointer, BdaAccessMask(coherent || bits == 16u), 1u);
+            state.module.AddFunction(spv::OpLoad, byteType, loaded, pointer, BdaAccessMask(volatileRead || bits == 16u), 1u);
             value = Binary(state, spv::OpBitwiseOr, u32, value, Binary(state, spv::OpShiftLeftLogical, u32, Unary(state, spv::OpUConvert, u32, loaded), ConstantU32(state, byte * 8u)));
         }
         insideValues[0] = value;

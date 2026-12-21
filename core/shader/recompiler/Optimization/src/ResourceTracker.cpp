@@ -3014,7 +3014,14 @@ private:
         for (auto& memory : m_program.Resources().memoryInfo) {
             if (memory.knownBuffer >= m_info.knownBuffers.size()) continue;
             const auto& known = m_info.knownBuffers[memory.knownBuffer];
-            if (!known.written && !known.Pointer() && m_writtenSources.contains(known.source)) memory.knownBuffer = NoKnownBuffer;
+            if (!known.written && !known.Pointer() && m_writtenSources.contains(known.source)) {
+                const auto writtenIt = std::ranges::find_if(m_info.knownBuffers, [&](const KnownBuffer& other) {
+                    return other.written && !other.Pointer() && other.source == known.source;
+                });
+                memory.knownBuffer = writtenIt != m_info.knownBuffers.end()
+                    ? static_cast<std::uint32_t>(writtenIt - m_info.knownBuffers.begin())
+                    : NoKnownBuffer;
+            }
         }
     }
 
