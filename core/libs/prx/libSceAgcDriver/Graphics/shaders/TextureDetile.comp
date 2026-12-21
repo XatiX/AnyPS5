@@ -2,6 +2,10 @@
 #ifdef LINEAR_IMAGE
 #extension GL_EXT_shader_image_load_formatted : require
 #endif
+#ifdef WORD_GROUPS_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 layout(constant_id = 0) const uint ELEMENT_BYTES = 4u;
 layout(constant_id = 1) const uint BLOCK_BYTES = 256u;
@@ -302,6 +306,55 @@ void moveElement(uvec2 p) {
 }
 
 #ifdef WORD_GROUPS
+#ifdef WORD_GROUPS_SUBGROUP
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy + uvec2(params.columnBegin, params.rowBegin);
+    bool inside = p.x < params.width && p.y < params.height;
+    uint count = 4u / ELEMENT_BYTES;
+    uint index = gl_SubgroupInvocationID & (count - 1u);
+    uint base = gl_SubgroupInvocationID & ~(count - 1u);
+    uint src = 0u;
+    uint dst = 0u;
+    uint ranged = 0u;
+    bool valid = inside && locate(p, src, dst, ranged);
+    uint value = 0u;
+    if (valid) {
+        uint mask = ELEMENT_BYTES == 1u ? 0xffu : 0xffffu;
+#ifdef LINEAR_IMAGE
+        value = imageLoad(linearImage, ivec2(p)).x & mask;
+#else
+        value = (inputBuffer.data[src >> 2] >> ((src & 3u) * 8u)) & mask;
+#endif
+    }
+    uint first = subgroupShuffle(dst, base);
+    bool laneOk = valid && ((first & 3u) == 0u) && (dst == first + index * ELEMENT_BYTES);
+    uint ok = laneOk ? 1u : 0u;
+    ok &= subgroupShuffleXor(ok, 1u);
+    if (count == 4u) {
+        ok &= subgroupShuffleXor(ok, 2u);
+    }
+    uint packed = valid ? (value << (index * ELEMENT_BYTES * 8u)) : 0u;
+    packed |= subgroupShuffleXor(packed, 1u);
+    if (count == 4u) {
+        packed |= subgroupShuffleXor(packed, 2u);
+    }
+    if (ok != 0u) {
+        if (index == 0u) {
+#ifdef LINEAR_IMAGE
+            tiledBuffer.data[first >> 2] = packed;
+#else
+            outputBuffer.data[first >> 2] = packed;
+#endif
+        }
+    } else if (valid) {
+#ifdef LINEAR_IMAGE
+        loadElement(p, dst);
+#else
+        copyElement(src, dst);
+#endif
+    }
+}
+#else
 shared uint groupWords[64];
 shared uint groupLanes[64];
 shared uint groupDestinations[128];
@@ -355,6 +408,7 @@ void main() {
 #endif
     }
 }
+#endif
 #else
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy + uvec2(params.columnBegin, params.rowBegin);

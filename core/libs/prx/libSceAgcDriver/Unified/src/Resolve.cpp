@@ -3067,9 +3067,11 @@ private:
             knownMemo->clear();
             knownMemo->reserve(memoCount);
         }
+        const bool cleanSnapshot = snapshot.srtPoison.empty() && snapshot.nullRootReads == 0u;
         for (std::size_t index = 0; index < loopCount; ++index) {
             const auto& info = index < known.size() ? known[index] : ShaderRecompiler::KnownBuffer{};
             const auto [address, bytes] = index < snapshot.knownBuffers.size() ? KnownBufferSpan(info, snapshot.knownBuffers[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
+            const bool resolvedEmpty = cleanSnapshot && !info.Pointer() && index < snapshot.knownBuffers.size() && snapshot.knownBuffers[index].dwordCount >= 4u && (address == 0u || bytes == 0u);
             if (address != 0u && bytes != 0u && index < snapshot.knownBuffers.size()) {
                 const auto [useAddress, useBytes] = info.written ? KnownWriteSpan(info, snapshot.knownBuffers[index], address, bytes) : std::pair<std::uint64_t, std::uint64_t>{address, bytes};
                 bool writeOnly = info.written && !info.Pointer() && index < 64u && ((writeOnlyMask >> index) & 1ull) != 0ull;
@@ -3090,7 +3092,7 @@ private:
                     mapped = translateKnownRead(address, bytes, removals);
                     if (mapped != 0u) itemRemovals = removals;
                 }
-                knownMemo->push_back({address, bytes, mapped, itemRemovals, info.written, info.Pointer()});
+                knownMemo->push_back({address, bytes, mapped, itemRemovals, info.written, info.Pointer(), resolvedEmpty});
             }
         }
     }

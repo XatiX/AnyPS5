@@ -122,6 +122,28 @@ add_custom_command(
         DEPENDS "${agcTextureDetileShaderSource}" glslang-standalone
         VERBATIM
 )
+set(agcTextureDetileWordsSubgroupShaderSpv ${agcTextureDetileGeneratedDir}/TextureDetileWordsSubgroup.spv)
+set(agcTextureDetileWordsSubgroupShaderHeader ${agcTextureDetileGeneratedDir}/TextureDetileWordsSubgroup_spv.h)
+add_custom_command(
+        OUTPUT "${agcTextureDetileWordsSubgroupShaderHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DWORD_GROUPS=1 -DWORD_GROUPS_SUBGROUP=1 -o "${agcTextureDetileWordsSubgroupShaderSpv}" "${agcTextureDetileShaderSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcTextureDetileWordsSubgroupShaderSpv} -DOUTPUT=${agcTextureDetileWordsSubgroupShaderHeader}
+        -DSYMBOL=TEXTURE_DETILE_WORDS_SUBGROUP_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcTextureDetileShaderSource}" glslang-standalone
+        VERBATIM
+)
+set(agcTextureDetileImageWordsSubgroupShaderSpv ${agcTextureDetileGeneratedDir}/TextureDetileImageWordsSubgroup.spv)
+set(agcTextureDetileImageWordsSubgroupShaderHeader ${agcTextureDetileGeneratedDir}/TextureDetileImageWordsSubgroup_spv.h)
+add_custom_command(
+        OUTPUT "${agcTextureDetileImageWordsSubgroupShaderHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DLINEAR_IMAGE=1 -DWORD_GROUPS=1 -DWORD_GROUPS_SUBGROUP=1 -o "${agcTextureDetileImageWordsSubgroupShaderSpv}" "${agcTextureDetileShaderSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcTextureDetileImageWordsSubgroupShaderSpv} -DOUTPUT=${agcTextureDetileImageWordsSubgroupShaderHeader}
+        -DSYMBOL=TEXTURE_DETILE_IMAGE_WORDS_SUBGROUP_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcTextureDetileShaderSource}" glslang-standalone
+        VERBATIM
+)
 
 set(agcMeshArgumentsShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/MeshArguments.comp)
 foreach(agcReadbackKind IN ITEMS Uint Depth)
@@ -646,6 +668,8 @@ set(agcDriverSources
         ${agcStorePageGatherShaderHeader}
         ${agcTextureDetileWordsShaderHeader}
         ${agcTextureDetileImageWordsShaderHeader}
+        ${agcTextureDetileWordsSubgroupShaderHeader}
+        ${agcTextureDetileImageWordsSubgroupShaderHeader}
         ${agcSampleCounterShaderHeader}
         ${agcSampleDumpsShaderHeader}
         ${agcPresentationShaderHeaders}

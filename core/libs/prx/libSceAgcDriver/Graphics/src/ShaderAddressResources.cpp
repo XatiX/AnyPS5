@@ -135,7 +135,9 @@ std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32
     const auto headerVariable = [&](std::uint32_t id) {
         const auto set = sets.find(id);
         const auto binding = bindings.find(id);
-        return set != sets.end() && binding != bindings.end() && set->second == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding->second == ShaderRecompiler::BindlessImageAbi::HeaderBinding;
+        if (set == sets.end() || binding == bindings.end()) return false;
+        return (set->second == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding->second == ShaderRecompiler::BindlessImageAbi::HeaderBinding) ||
+               (set->second == ShaderRecompiler::RuntimeAbi::DirectHeapSet && binding->second == ShaderRecompiler::RuntimeAbi::DirectHeapImageTableBinding);
     };
     const auto headerWide = [&](std::uint32_t id) {
         const auto widened = definition(id, spv::OpUConvert, 1u);
@@ -353,6 +355,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     std::unordered_map<std::uint32_t, std::uint32_t> bindings;
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
     std::unordered_set<std::uint32_t> zeroIds;
+    std::unordered_set<std::uint32_t> mask48Ids;
     std::unordered_set<std::uint32_t> pushVars;
     std::unordered_set<std::uint32_t> namedFaultVars;
     std::unordered_set<std::uint32_t> internalFuncs;
@@ -384,6 +387,8 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         } else if (opcode == spv::OpConstant && inst.size() == 5u && inst[4] == 0u) {
             constants[inst[2]] = inst[3];
             if (inst[3] == 0u) zeroIds.insert(inst[2]);
+        } else if (opcode == spv::OpConstant && inst.size() == 5u && inst[3] == 0xffffffffu && inst[4] == 0xffffu) {
+            mask48Ids.insert(inst[2]);
         } else if (opcode == spv::OpConstantNull && inst.size() == 3u) zeroIds.insert(inst[2]);
         else if (opcode == spv::OpVariable && inst.size() >= 4u && inst[3] == spv::StorageClassPushConstant) pushVars.insert(inst[2]);
         else if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && inst.size() > 2u && inst[2] == spv::StorageClassPhysicalStorageBuffer) physPtrTypes.insert(inst[1]);
@@ -401,7 +406,8 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         const auto setIt = sets.find(id);
         if (setIt == sets.end()) continue;
         const auto set = setIt->second;
-        if (set == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding == ShaderRecompiler::BindlessImageAbi::HeaderBinding) {
+        if ((set == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding == ShaderRecompiler::BindlessImageAbi::HeaderBinding) ||
+            (set == ShaderRecompiler::RuntimeAbi::DirectHeapSet && binding == ShaderRecompiler::RuntimeAbi::DirectHeapImageTableBinding)) {
             headerVars.insert(id);
         } else if ((set == ShaderRecompiler::RuntimeAbi::DescriptorSet || set == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet) && binding < MaxNativeBinding) {
             const auto kind = binding % BindingCount;
@@ -594,6 +600,9 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         std::unordered_map<std::uint32_t, std::uint64_t> u64LoMask;
         std::unordered_map<std::uint32_t, std::uint64_t> u64HiPreMask;
         std::unordered_map<std::uint32_t, std::uint64_t> u64HiShiftedMask;
+        std::unordered_map<std::uint32_t, std::uint64_t> u64HiRawPreMask;
+        std::unordered_map<std::uint32_t, std::uint64_t> u64HiRawShiftedMask;
+        std::unordered_map<std::uint32_t, std::uint64_t> u64Raw48PairMask;
         const bool trackGuest = useKnownLoads && (!guestLoLoadMask.empty() || !guestHiLoadMask.empty());
         for (int pass = 0; pass < 8; ++pass) {
             bool changed = false;
@@ -649,6 +658,13 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                                             changed = true;
                                         }
                                     }
+                                    if (const auto rawHm = mapLookup(guestHiLoadMask, inst[3]); rawHm != 0ull) {
+                                        auto& dst = u64HiRawPreMask[res];
+                                        if ((dst | rawHm) != dst) {
+                                            dst |= rawHm;
+                                            changed = true;
+                                        }
+                                    }
                                 }
                             }
                             nextMask |= maskOf(inst[3]);
@@ -663,6 +679,13 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                                     auto& dst = u64HiShiftedMask[res];
                                     if ((dst | hm) != dst) {
                                         dst |= hm;
+                                        changed = true;
+                                    }
+                                }
+                                if (const auto rawHm = mapLookup(u64HiRawPreMask, inst[3]); rawHm != 0ull) {
+                                    auto& dst = u64HiRawShiftedMask[res];
+                                    if ((dst | rawHm) != dst) {
+                                        dst |= rawHm;
                                         changed = true;
                                     }
                                 }
@@ -685,6 +708,18 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                             } else {
                                 if (trackGuest && opcode == spv::OpBitwiseOr) {
                                     nextMask |= (mapLookup(u64LoMask, inst[3]) & mapLookup(u64HiShiftedMask, inst[4])) | (mapLookup(u64LoMask, inst[4]) & mapLookup(u64HiShiftedMask, inst[3]));
+                                    const auto rawPair = (mapLookup(u64LoMask, inst[3]) & mapLookup(u64HiRawShiftedMask, inst[4])) | (mapLookup(u64LoMask, inst[4]) & mapLookup(u64HiRawShiftedMask, inst[3]));
+                                    if (rawPair != 0ull) {
+                                        auto& dst = u64Raw48PairMask[res];
+                                        if ((dst | rawPair) != dst) {
+                                            dst |= rawPair;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if (trackGuest && opcode == spv::OpBitwiseAnd) {
+                                    if (mask48Ids.contains(inst[4])) nextMask |= mapLookup(u64Raw48PairMask, inst[3]);
+                                    else if (mask48Ids.contains(inst[3])) nextMask |= mapLookup(u64Raw48PairMask, inst[4]);
                                 }
                                 nextMask |= maskOf(inst[3]) | maskOf(inst[4]);
                             }

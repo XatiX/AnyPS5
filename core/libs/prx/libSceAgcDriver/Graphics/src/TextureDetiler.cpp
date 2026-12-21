@@ -10,7 +10,9 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureRepack_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/DepthConvert_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImageWords_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImageWordsSubgroup_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileWords_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileWordsSubgroup_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/Bc1Decode_spv.h"
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -19,6 +21,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -315,10 +318,12 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
         std::copy(equation->bits.begin(), equation->bits.end(), values.begin() + 4);
     }
     const bool words = UsesWordGroups(context.detileWordGroupsFaulty, elementBytes, values[2] == 2u, retile, image);
+    static const bool subgroupWordsAllowed = std::getenv("APS5_NO_DETILE_SUBGROUP") == nullptr;
+    const bool useSubgroupWords = subgroupWordsAllowed && (context.subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 && (context.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0 && context.subgroup.subgroupSize >= 4u && std::has_single_bit(context.subgroup.subgroupSize);
     auto& shader = image ? (words ? imageWordModule : imageModule) : (words ? wordModule : module);
     if (shader == VK_NULL_HANDLE) {
-        if (!image) shader = CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
-        else if (words) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SPV), "vkCreateShaderModule detile image words");
+        if (!image) shader = useSubgroupWords ? CreateShaderModule(context, TEXTURE_DETILE_WORDS_SUBGROUP_SPV, sizeof(TEXTURE_DETILE_WORDS_SUBGROUP_SPV), "vkCreateShaderModule detile words subgroup") : CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
+        else if (words) shader = useSubgroupWords ? CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SUBGROUP_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SUBGROUP_SPV), "vkCreateShaderModule detile image words subgroup") : CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SPV), "vkCreateShaderModule detile image words");
         else shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_SPV, sizeof(TEXTURE_DETILE_IMAGE_SPV), "vkCreateShaderModule");
     }
     std::array<VkSpecializationMapEntry, 26> entries{};

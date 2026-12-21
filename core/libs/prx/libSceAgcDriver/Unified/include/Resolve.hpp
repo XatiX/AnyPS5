@@ -47,6 +47,7 @@ struct KnownBufferMemo {
     std::uint64_t removals = 0;
     bool written = false;
     bool pointer = false;
+    bool empty = false;
 };
 
 struct ResolvedStage {

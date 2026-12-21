@@ -11473,16 +11473,22 @@ private:
             }
         }
         if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return wantWriters;
-        for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
+        const auto staleRecords = table->StaleOverlappingIn(readerRanges);
+        if (staleRecords.empty()) return wantWriters;
+        for (const auto& record : staleRecords) {
+            if (record->retired || table->ChangedSinceWrite(*record)) continue;
+            applyMetadataClear(context, record, 0u);
+        }
+        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+        Images::SurfaceDetiler::WriteBackScope wbScope(surfaceDetiler.get(), context.recorder);
+        for (const auto& record : staleRecords) {
             if (record->retired) continue;
             if (table->ChangedSinceWrite(*record)) {
                 table->MarkWrittenBack(*record);
                 totals.readerStale++;
                 continue;
             }
-            applyMetadataClear(context, record, 0u);
             writeBackOlderFirst(context, *table, record);
-            if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
             std::string reason;
             if (!surfaceDetiler->WriteBack(*context.recorder, record, reason)) {
                 totals.readerWriteBackRefusals++;
@@ -15604,7 +15610,7 @@ private:
             if (!stage.knownBuffers.empty()) {
                 const std::size_t totalCount = std::max(stage.knownBuffers.size(), knownCount);
                 for (std::size_t index = 0; index < totalCount; ++index) {
-                    const bool missing = index >= stage.knownBuffers.size() || stage.knownBuffers[index].address == 0u || stage.knownBuffers[index].bytes == 0u;
+                    const bool missing = index >= stage.knownBuffers.size() || (!stage.knownBuffers[index].empty && (stage.knownBuffers[index].address == 0u || stage.knownBuffers[index].bytes == 0u));
                     if (missing) {
                         const bool accessedRead = index >= trackedCount || ((readMask >> index) & 1ull) != 0ull;
                         const bool accessedStore = index >= trackedCount || ((storedMask >> index) & 1ull) != 0ull;
@@ -15615,10 +15621,12 @@ private:
             } else if (variant != nullptr && stage.program.capture != nullptr) {
                 const auto& infos = variant->info.info.knownBuffers;
                 const auto& values = stage.program.capture->snapshot.knownBuffers;
+                const bool cleanSnapshot = stage.program.capture->snapshot.srtPoison.empty() && stage.program.capture->snapshot.nullRootReads == 0u;
                 const std::size_t totalCount = std::max(infos.size(), knownCount);
                 for (std::size_t index = 0; index < totalCount; ++index) {
                     const auto [address, bytes] = index < infos.size() && index < values.size() ? Resolve::KnownBufferSpan(infos[index], values[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
-                    if (address == 0u || bytes == 0u) {
+                    const bool resolvedEmpty = cleanSnapshot && index < infos.size() && !infos[index].Pointer() && index < values.size() && values[index].dwordCount >= 4u && (address == 0u || bytes == 0u);
+                    if (!resolvedEmpty && (address == 0u || bytes == 0u)) {
                         const bool accessedRead = index >= trackedCount || ((readMask >> index) & 1ull) != 0ull;
                         const bool accessedStore = index >= trackedCount || ((storedMask >> index) & 1ull) != 0ull;
                         if (accessedRead) unattributedRead = true;
@@ -16325,6 +16333,8 @@ private:
 
     void flushPendingGhostsIn(const Context& context, Graphics::Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint32_t cause = 6u) {
         if (pendingGhosts.empty()) return;
+        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+        Images::SurfaceDetiler::WriteBackScope wbScope(surfaceDetiler.get(), &recorder);
         if (!recorder.RenderPassOpen()) agePendingGhosts(context, recorder);
         for (std::size_t index = 0; index < pendingGhosts.size();) {
             bool hit = false;
@@ -16358,6 +16368,8 @@ private:
 
     void flushPendingGhostsOverlappingGpuImages(const Context& context, Graphics::Recorder& recorder, const GpuImages::DeviceTable& gpuTable, std::uint32_t cause = 1u) {
         if (pendingGhosts.empty()) return;
+        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+        Images::SurfaceDetiler::WriteBackScope wbScope(surfaceDetiler.get(), &recorder);
         if (!recorder.RenderPassOpen()) agePendingGhosts(context, recorder);
         for (std::size_t index = 0; index < pendingGhosts.size();) {
             bool hit = false;
@@ -16376,6 +16388,9 @@ private:
     }
 
     std::uint64_t flushAllPendingGhosts(const Context& context, Graphics::Recorder& recorder, std::uint32_t cause = 6u) {
+        if (pendingGhosts.empty()) return 0u;
+        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+        Images::SurfaceDetiler::WriteBackScope wbScope(surfaceDetiler.get(), &recorder);
         std::uint64_t flushed = 0;
         while (!pendingGhosts.empty()) {
             if (flushPendingGhostAt(context, recorder, 0u, cause)) ++flushed;

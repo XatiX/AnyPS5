@@ -55,6 +55,24 @@ public:
 
     using Refused = std::function<void(const std::string&)>;
 
+    class WriteBackScope {
+    public:
+        WriteBackScope(SurfaceDetiler* owner, Graphics::Recorder* recorder) noexcept : owner(owner), recorder(recorder) {
+            if (owner != nullptr && recorder != nullptr) owner->BeginWriteBackBatch(*recorder);
+        }
+        ~WriteBackScope() {
+            if (owner != nullptr && recorder != nullptr) owner->EndWriteBackBatch(*recorder);
+        }
+        WriteBackScope(const WriteBackScope&) = delete;
+        WriteBackScope& operator=(const WriteBackScope&) = delete;
+
+    private:
+        SurfaceDetiler* owner = nullptr;
+        Graphics::Recorder* recorder = nullptr;
+    };
+
+    void BeginWriteBackBatch(Graphics::Recorder& recorder) noexcept;
+    void EndWriteBackBatch(Graphics::Recorder& recorder);
     void Record(Graphics::Recorder& recorder, SurfaceTable& table, std::span<const std::shared_ptr<Surface>> surfaces, const Refused& refused);
     bool WriteBack(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, std::string& reason);
     bool WriteBackRanges(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, std::span<const std::pair<std::uint64_t, std::uint64_t>> liveRanges, std::string& reason);
@@ -79,11 +97,21 @@ private:
     void recordOne(Graphics::Recorder& recorder, VkCommandBuffer commands, SurfaceTable& table, Surface& surface, VulkanSurface& vulkan, VkBuffer buffer, std::uint64_t base, std::uint64_t stamp, std::uint64_t imageStamp);
     bool recordThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer source, std::uint64_t base, std::uint32_t layers, std::string& reason);
     void writeBackThroughBuffer(Graphics::Recorder& recorder, VkCommandBuffer commands, VulkanSurface& surface, VkBuffer destination, std::uint64_t base, std::uint32_t layers);
+    bool batchOverlaps(std::uint64_t begin, std::uint64_t end) const noexcept;
+    void noteBatchRange(std::uint64_t begin, std::uint64_t end);
+    void emitWriteBackSync(VkCommandBuffer commands, VkPipelineStageFlags2 srcStage, VkPipelineStageFlags2 dstStage, VkAccessFlags2 srcAccess, VkAccessFlags2 dstAccess, const VkImageMemoryBarrier2* imgBarrier = nullptr) const;
     std::shared_ptr<Graphics::DeviceBuffer> acquireScratch(std::size_t bytes);
 
     const Graphics::Context context;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     std::uint64_t batch = 0;
+    std::uint32_t wbBatchDepth = 0;
+    Graphics::Recorder* wbBatchRecorder = nullptr;
+    std::uint64_t wbBatchSerial = 0;
+    std::uint32_t wbBatchTiming = 0xffffffffu;
+    bool wbBatchPreEmitted = false;
+    bool wbBatchHasWrite = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> wbBatchRanges;
     DetileCounts counts;
     struct Scratch {
         std::shared_ptr<Graphics::DeviceBuffer> buffer;

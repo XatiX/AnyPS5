@@ -293,6 +293,7 @@ void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPip
 
 void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
     functions.cmdPipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    if (context.synchronization2) functions.cmdPipelineBarrier2 = context.Function<PFN_vkCmdPipelineBarrier2KHR>("vkCmdPipelineBarrier2KHR");
     functions.cmdCopyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     functions.cmdUpdateBuffer = context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");
     functions.cmdFillBuffer = context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
