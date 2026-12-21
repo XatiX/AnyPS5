@@ -860,7 +860,6 @@ public:
     Runner& operator=(const Runner&) = delete;
 
     void Run() {
-        HostStall::MarkGuestBlockingThread();
         char name[16];
         std::snprintf(name, sizeof(name), "rc runner %x", static_cast<unsigned>(queue));
         AgcDriver::DriverDetail::NameDriverThread(name);
