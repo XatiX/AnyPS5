@@ -797,9 +797,11 @@ void testAlreadyCheckedInAndLoopHooks() {
 
 void testUnprovenPageMarkedBusyCheckedInSameEpoch() {
     PageTable table;
-    std::uint64_t hashCalls = 0;
-    std::uint64_t hashValue = 0x1111u;
-    table.SetHasher([&](std::uint64_t, std::uint64_t& out) {
+    static std::uint64_t hashCalls = 0;
+    static std::uint64_t hashValue = 0x1111u;
+    hashCalls = 0;
+    hashValue = 0x1111u;
+    table.SetHasher([](std::uint64_t, std::uint64_t& out) {
         ++hashCalls;
         out = hashValue;
         return true;

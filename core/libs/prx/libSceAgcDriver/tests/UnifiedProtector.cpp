@@ -778,6 +778,8 @@ void testHostWriteScopedBusyInvalidation() {
     *bytesC = 0x42u;
     Expect(core.BusyCheckEpoch() == epochBefore, "TryPrepareHostWrite on unrelated page preserves BusyCheckEpoch");
     Expect(core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u) && core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "unrelated host write keeps pages A and B checked");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanC{{{pageC, PageBytes}}};
+    static_cast<void>(core.ConsumeDirtyIn(spanC, true));
     Expect(core.TryPrepareHostWrite(pageA, 64u), "TryPrepareHostWrite on busy page A succeeds");
     *bytesA = 0x77u;
     Expect(core.BusyCheckEpoch() == epochBefore, "TryPrepareHostWrite on busy page A avoids global BusyCheckEpoch bump");
