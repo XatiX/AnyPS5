@@ -192,7 +192,7 @@ std::string Bench(const Options& options, std::span<const AgcDriver::Graphics::J
     if (statistics != nullptr && *statistics != '\0' && std::string_view(statistics) != "0") throw std::runtime_error("unset APS5_PIPELINE_STATS before benchmarking");
     AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
     for (const auto& identity : options.identities) {
-        if (Find(entries, identity).device != device.JournalDeviceFingerprint()) throw std::runtime_error("the journal was written for another GPU or driver; its modules were recompiled for that device");
+        if (Find(entries, identity).device != device.JournalDeviceFingerprint()) throw std::runtime_error("the journal was written for another GPU; its modules were recompiled for that device");
     }
     std::vector<Build> builds(options.identities.size());
     for (std::size_t index = 0; index < builds.size(); ++index) {

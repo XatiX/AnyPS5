@@ -421,7 +421,7 @@ void DeviceFingerprintTests() {
     Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDevice) != fingerprint, "the journal fingerprint did not change with the device ID");
     auto otherDriver = properties;
     otherDriver.driverVersion ^= 1u;
-    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver) != fingerprint, "the journal fingerprint did not change with the driver version");
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver) == fingerprint, "the journal fingerprint changed with the driver version");
 }
 
 void JournalTests() {

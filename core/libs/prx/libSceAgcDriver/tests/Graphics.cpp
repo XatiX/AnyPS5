@@ -16542,7 +16542,11 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         compute.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 2, std::vector<std::uint32_t>(8)));
         compute.pushConstants.resize(16);
         compute.hostSubgroupSize = 32;
-        constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0001ull;
+        VkPhysicalDeviceProperties journalDevice{};
+        journalDevice.vendorID = 13;
+        journalDevice.deviceID = 42;
+        journalDevice.driverVersion = 1;
+        const auto fingerprint = PipelineJournalDeviceFingerprint(journalDevice);
         {
             auto bound = StartPipelineJournalReplay(context, fingerprint, {});
             Require(bound != nullptr, "the first replay did not start");
@@ -16574,7 +16578,8 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             receivedPush = pushConstants;
             return true;
         }};
-        auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
+        ++journalDevice.driverVersion;
+        auto replay = StartPipelineJournalReplay(context, PipelineJournalDeviceFingerprint(journalDevice), hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
