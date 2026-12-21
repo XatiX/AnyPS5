@@ -10646,7 +10646,7 @@ private:
             totals.dispatchSplit[3] += elapsed(dMark);
             dMark = TickClock::now();
         }
-        const bool runs = overlapsDispatches();
+        const bool runs = overlapsDispatches() && workgroupDwords == 0u;
         bool joined = false;
         Graphics::Recorder::RunImageReader imageReader{};
         if (runs) {
@@ -15362,6 +15362,7 @@ private:
         const ShaderRecompiler::RecompileResult* result = nullptr;
         const ShaderRecompiler::CompiledVariant* variant = nullptr;
         const ShaderRecompiler::IrResourcePlan* plan = nullptr;
+        std::weak_ptr<const ShaderRecompiler::IrResourcePlan> planWeak;
         bool unattributedRead = false;
         bool unattributedStore = false;
         std::uint64_t readMask = 0;
@@ -15388,14 +15389,15 @@ private:
         const auto* result = stage.program.result.get();
         if (result == nullptr) return {false, false};
         const auto* variant = stage.program.variant.get();
-        const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
+        const auto planShared = stage.program.capture != nullptr ? stage.program.capture->plan : std::shared_ptr<const ShaderRecompiler::IrResourcePlan>{};
+        const auto* plan = planShared.get();
         bool unattributedRead = false;
         bool unattributedStore = false;
         std::uint64_t readMask = 0;
         std::uint64_t storedMask = 0;
         bool hasPhysicalPointers = false;
         auto& entry = unattributedBdaCache[((reinterpret_cast<std::uintptr_t>(result) ^ reinterpret_cast<std::uintptr_t>(variant) ^ reinterpret_cast<std::uintptr_t>(plan)) >> 4u) & (unattributedBdaCache.size() - 1u)];
-        if (entry.result == result && entry.variant == variant && entry.plan == plan) {
+        if (entry.result == result && entry.variant == variant && entry.plan == plan && (plan == nullptr || !entry.planWeak.expired())) {
             unattributedRead = entry.unattributedRead;
             unattributedStore = entry.unattributedStore;
             readMask = entry.readMask;
@@ -15406,7 +15408,7 @@ private:
             const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
             const auto guestBases = variant != nullptr ? Graphics::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Graphics::KnownBufferGuestBase>{};
             const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
-            entry = {result, variant, plan, analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers};
+            entry = {result, variant, plan, planShared, analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers};
             unattributedRead = analysis.unattributedRead;
             unattributedStore = analysis.unattributedStore;
             readMask = analysis.readMask;
@@ -15414,11 +15416,13 @@ private:
             hasPhysicalPointers = analysis.hasPhysicalPointers;
         }
         if (hasPhysicalPointers) {
-            const std::size_t trackedCount = variant != nullptr ? std::min<std::size_t>(variant->info.bindings.knownBufferCount, 64u) : std::size_t{0};
+            const std::size_t knownCount = variant != nullptr ? static_cast<std::size_t>(variant->info.bindings.knownBufferCount) : std::size_t{0};
+            const std::size_t trackedCount = std::min<std::size_t>(knownCount, 64u);
             if (!stage.knownBuffers.empty()) {
-                for (std::size_t index = 0; index < stage.knownBuffers.size(); ++index) {
-                    const auto& kb = stage.knownBuffers[index];
-                    if (kb.pointer && kb.address != 0u && kb.bytes == 0u) {
+                const std::size_t totalCount = std::max(stage.knownBuffers.size(), knownCount);
+                for (std::size_t index = 0; index < totalCount; ++index) {
+                    const bool missing = index >= stage.knownBuffers.size() || stage.knownBuffers[index].address == 0u || stage.knownBuffers[index].bytes == 0u;
+                    if (missing) {
                         const bool accessedRead = index >= trackedCount || ((readMask >> index) & 1ull) != 0ull;
                         const bool accessedStore = index >= trackedCount || ((storedMask >> index) & 1ull) != 0ull;
                         if (accessedRead) unattributedRead = true;
@@ -15428,10 +15432,10 @@ private:
             } else if (variant != nullptr && stage.program.capture != nullptr) {
                 const auto& infos = variant->info.info.knownBuffers;
                 const auto& values = stage.program.capture->snapshot.knownBuffers;
-                for (std::size_t index = 0; index < infos.size() && index < values.size(); ++index) {
-                    if (!infos[index].Pointer()) continue;
-                    const auto [address, bytes] = Resolve::KnownBufferSpan(infos[index], values[index]);
-                    if (address != 0u && bytes == 0u) {
+                const std::size_t totalCount = std::max(infos.size(), knownCount);
+                for (std::size_t index = 0; index < totalCount; ++index) {
+                    const auto [address, bytes] = index < infos.size() && index < values.size() ? Resolve::KnownBufferSpan(infos[index], values[index]) : std::pair<std::uint64_t, std::uint64_t>{0u, 0u};
+                    if (address == 0u || bytes == 0u) {
                         const bool accessedRead = index >= trackedCount || ((readMask >> index) & 1ull) != 0ull;
                         const bool accessedStore = index >= trackedCount || ((storedMask >> index) & 1ull) != 0ull;
                         if (accessedRead) unattributedRead = true;
