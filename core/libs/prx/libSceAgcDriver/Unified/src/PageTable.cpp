@@ -856,7 +856,10 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
         const bool wasUnproven = (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
         if (wasUnproven) {
             std::uint64_t now = 0;
-            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) continue;
+            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) {
+                if (skipEpoch != 0u) markBusyChecked(*region, slot, skipEpoch);
+                continue;
+            }
         }
         const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
         if (region->busyUntil[slot] != 0) {
@@ -1777,6 +1780,41 @@ bool PageTable::HasBusyIn(std::uint64_t address, std::uint64_t size) const {
             const auto span = stop - at;
             const auto mask = (std::uint64_t{1} << span) - 1u;
             if ((region.busy[at / 64u].load(std::memory_order_acquire) & mask) != 0u) return true;
+        }
+        return false;
+    });
+}
+
+bool PageTable::HasBusyCheckedIn(std::uint64_t address, std::uint64_t size) const {
+    if (size == 0u) return false;
+    const auto first = firstPage(address);
+    const auto end = endPage(address, size);
+    if ((end - 1u) / RegionPages >= LeafCount * LeafRegions) return true;
+    return forEachDirtyRegion(first / RegionPages, (end - 1u) / RegionPages + 1u, [&](std::uint64_t regionIndex, const Region& region) {
+        if (region.dirtyPages.load(std::memory_order_acquire) == 0u || region.busyCheckedEpoch.load(std::memory_order_acquire) == 0u) return false;
+        const auto regionStart = regionIndex * RegionPages;
+        const auto slot = static_cast<std::size_t>(std::max(first, regionStart) - regionStart);
+        const auto stop = static_cast<std::size_t>(std::min(end, regionStart + RegionPages) - regionStart);
+        auto at = slot;
+        if (at < stop && (at % 64u != 0u || stop - at < 64u)) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            if ((region.busyChecked[at / 64u].load(std::memory_order_acquire) & mask) != 0u) return true;
+            at += span;
+        }
+        const auto fullWords = (stop - at) / 64u;
+        if (fullWords >= 4u) {
+            if (CpuCacheProfile::AnyBitSet64(reinterpret_cast<const std::uint64_t*>(&region.busyChecked[at / 64u]), fullWords)) return true;
+        } else {
+            for (std::size_t w = 0; w < fullWords; ++w) {
+                if (region.busyChecked[at / 64u + w].load(std::memory_order_acquire) != 0u) return true;
+            }
+        }
+        at += fullWords * 64u;
+        if (at < stop) {
+            const auto span = stop - at;
+            const auto mask = (std::uint64_t{1} << span) - 1u;
+            if ((region.busyChecked[at / 64u].load(std::memory_order_acquire) & mask) != 0u) return true;
         }
         return false;
     });

@@ -270,7 +270,7 @@ public:
     }
     void BumpStateEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     void InvalidateBusyCheckedIn(std::uint64_t address, std::uint64_t size) {
-        if (size != 0u && pages.HasBusyIn(address, size)) pages.ClearBusyChecked(address, size);
+        if (size != 0u && pages.HasBusyCheckedIn(address, size)) pages.ClearBusyChecked(address, size);
         BumpStateEpoch();
     }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }

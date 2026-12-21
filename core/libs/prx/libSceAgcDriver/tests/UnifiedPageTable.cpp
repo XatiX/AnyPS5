@@ -795,7 +795,42 @@ void testAlreadyCheckedInAndLoopHooks() {
     Expect(dirtyOut.size() == 1u && !skippedBusy, "DirtyRangesIn reports newly written non-busy sibling page in same region");
 }
 
+void testUnprovenPageMarkedBusyCheckedInSameEpoch() {
+    PageTable table;
+    std::uint64_t hashCalls = 0;
+    std::uint64_t hashValue = 0x1111u;
+    table.SetHasher([&](std::uint64_t, std::uint64_t& out) {
+        ++hashCalls;
+        out = hashValue;
+        return true;
+    });
+    armed(table, 16);
+    for (std::uint64_t index = 0; index < 16; ++index) table.StoreHash(pageOf(index), hashValue);
+    Expect(table.BeginWriteFault(Base + 2 * PageBytes), "open first fault page");
+    table.EndWriteFault(Base + 2 * PageBytes);
+    Expect(table.BeginWriteFault(Base + 3 * PageBytes), "open neighbour fault page");
+    const auto runs = table.GrowWriteFault(Base + 3 * PageBytes);
+    table.EndWriteFault(Base + 3 * PageBytes);
+    table.EndGrow(runs);
+    const auto unprovenAddr = Base + 8 * PageBytes;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{unprovenAddr, PageBytes}}};
+    std::vector<ProtectionChange> changes;
+    PageTable::ConsumeCallbacks cb{};
+    cb.skipBusyEpoch = 20u;
+    Expect(table.ConsumeDirtyIn(span, changes, cb).empty(), "unchanged unproven page returns no dirty ranges");
+    Expect(hashCalls == 1u, "unchanged unproven page hashed once on first check");
+    Expect(table.HasBusyCheckedIn(unprovenAddr, PageBytes), "HasBusyCheckedIn sees checked unproven page");
+    Expect(table.AlreadyCheckedIn(span, 20u), "unchanged unproven page is skipped by AlreadyCheckedIn in same epoch");
+    Expect(table.ConsumeDirtyIn(span, changes, cb).empty() && hashCalls == 1u, "second ConsumeDirtyIn in same epoch skips rehashing unproven page");
+    table.ClearBusyChecked(unprovenAddr, PageBytes);
+    Expect(!table.HasBusyCheckedIn(unprovenAddr, PageBytes) && !table.AlreadyCheckedIn(span, 20u), "ClearBusyChecked clears unproven page");
+    hashValue = 0x2222u;
+    const auto changed = table.ConsumeDirtyIn(span, changes, cb);
+    Expect(changed.size() == 1u && changed.front() == DirtyRange{unprovenAddr, PageBytes}, "modified unproven page is reported after invalidation");
+}
+
 int main() {
+    testUnprovenPageMarkedBusyCheckedInSameEpoch();
     testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();
     testWriteWatchTracking();

@@ -161,6 +161,7 @@ public:
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
     [[nodiscard]] bool NoFreshDirtyIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 262144u, bool includeWatched = true) const;
     [[nodiscard]] bool HasBusyIn(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool HasBusyCheckedIn(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::uint64_t DirtyMutationEpoch() const noexcept { return dirtyMutationEpoch.load(std::memory_order_acquire); }
     void MarkWatched(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     void ClearWatched(std::uint64_t address, std::uint64_t size);
