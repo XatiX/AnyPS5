@@ -322,6 +322,7 @@ public:
     struct AheadPages {
         std::vector<std::uint64_t> pages;
         GpuWritten::Snapshot snapshot;
+        std::pair<std::uint64_t, std::uint64_t> mapping{};
         auto begin() const { return pages.begin(); }
         auto end() const { return pages.end(); }
     };
@@ -393,7 +394,7 @@ private:
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges, bool useView = false);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
-    void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot);
+    void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot, std::pair<std::uint64_t, std::uint64_t> mapping = {});
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool handleFault(std::uint64_t address, bool write, bool trackSubpage);
     bool resolveOwnedFault(std::uint64_t address, bool write, bool trackSubpage = true);

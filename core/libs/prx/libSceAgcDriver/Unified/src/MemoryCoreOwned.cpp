@@ -373,19 +373,40 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
 
 void MemoryCore::dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier) {
     if (earlier.empty() || mark.upload.empty()) return;
+    auto sorted = earlier;
+    std::ranges::sort(sorted, {}, &WrittenRange::begin);
     std::vector<DirtyRange> kept;
+    kept.reserve(mark.upload.size());
+    const auto keep = [&](std::uint64_t begin, std::uint64_t stop) {
+        if (stop <= begin) return;
+        if (!kept.empty() && kept.back().address + kept.back().size == begin) kept.back().size += stop - begin;
+        else kept.push_back({begin, stop - begin});
+    };
     for (const auto& range : mark.upload) {
         auto cursor = range.address;
         const auto end = range.address + range.size;
+        std::size_t pieceIndex = 0;
         while (cursor < end) {
             const auto next = std::min(end, pageOf(cursor) + PageBytes);
-            const bool gpuNewer = std::any_of(earlier.begin(), earlier.end(), [&](const WrittenRange& write) { return write.begin < next && cursor < write.end; });
-            if (gpuNewer) {
-                keptGpuPages.fetch_add(1, std::memory_order_relaxed);
-            } else if (!kept.empty() && kept.back().address + kept.back().size == cursor) {
-                kept.back().size += next - cursor;
+            while (pieceIndex < sorted.size() && sorted[pieceIndex].end <= cursor) ++pieceIndex;
+            if (pieceIndex >= sorted.size() || sorted[pieceIndex].begin >= next) {
+                keep(cursor, next);
             } else {
-                kept.push_back({cursor, next - cursor});
+                keptGpuPages.fetch_add(1, std::memory_order_relaxed);
+                auto at = cursor;
+                for (std::size_t k = pieceIndex; k < sorted.size() && sorted[k].begin < next; ++k) {
+                    const auto pieceBegin = std::max(sorted[k].begin, cursor);
+                    const auto pieceEnd = std::min(sorted[k].end, next);
+                    if (pieceBegin > at) {
+                        keep(at, pieceBegin);
+                        uploadedBesideGpuBytes.fetch_add(pieceBegin - at, std::memory_order_relaxed);
+                    }
+                    at = std::max(at, pieceEnd);
+                }
+                if (at < next) {
+                    keep(at, next);
+                    uploadedBesideGpuBytes.fetch_add(next - at, std::memory_order_relaxed);
+                }
             }
             cursor = next;
         }
@@ -1058,6 +1079,7 @@ std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t compl
     if (begin >= end) return 0;
     const auto span = end - begin;
     std::vector<std::byte> mirror(static_cast<std::size_t>(span));
+    auto mapping = current->CurrentMapping();
     auto snapshot = written.Capture(completed);
     bool staged = false;
     std::uint64_t landedSerial = completed;
@@ -1074,6 +1096,7 @@ std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t compl
         if (const auto* bytes = stagedPage(page, completed); bytes != nullptr) {
             auto& back = writeBacks.at(page);
             snapshot = back.snapshot;
+            mapping = back.mapping;
             landedSerial = back.serial;
             back.serial = 0;
             std::memcpy(mirror.data(), bytes + (begin - page), mirror.size());
@@ -1090,7 +1113,10 @@ std::uint64_t MemoryCore::landOpenPieces(std::uint64_t page, std::uint64_t compl
     std::unique_lock lock(timedMutex);
     const auto found = preImages.find(page);
     auto* view = preView != nullptr ? preView : current->View(begin, static_cast<std::size_t>(span));
-    if (found == preImages.end() || view == nullptr) return 0;
+    const auto nowMapping = current->CurrentMapping();
+    const bool mappingValid = current == host.load(std::memory_order_acquire) &&
+        (nowMapping == mapping || (nowMapping.second == mapping.second && GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(begin, span, mapping.first, nowMapping.first)));
+    if (found == preImages.end() || view == nullptr || !mappingValid) return 0;
     const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     std::vector<WrittenRange> pieces;
     auto retirement = written.TakeOpen(begin, span, snapshot, pieces);
@@ -1384,9 +1410,15 @@ std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t 
     std::vector<WriteBackCopy> copies;
     if (writeBackCount.load(std::memory_order_acquire) == 0u || lastGpuWriteSerial.load(std::memory_order_acquire) < serial) return copies;
     MemoryCoreHold lock(mutex);
+    auto* currentHost = host.load(std::memory_order_acquire);
+    const auto completedSerial = currentHost != nullptr ? currentHost->Completed() : ~std::uint64_t{0};
     for (auto entry = writeBacks.begin(); entry != writeBacks.end();) {
         auto& back = entry->second;
         if (back.life == 0) {
+            if (back.serial != 0u && back.serial > completedSerial) {
+                ++entry;
+                continue;
+            }
             freeWriteBackSlots.push_back(back.slot);
             entry = writeBacks.erase(entry);
             continue;
@@ -2226,35 +2258,41 @@ void MemoryCore::FlushGpuWrites(std::uint64_t address, std::uint64_t size) {
             }
             const auto count = static_cast<std::size_t>((runEnd - run) / PageBytes);
             mirror.resize(count * PageBytes);
+            const auto mapping = current->CurrentMapping();
             const auto snapshot = written.Capture(current->Completed());
             if (timedReadMirror(*current, run, mirror)) {
                 std::vector<std::byte*> views(count, nullptr);
                 for (std::size_t index = 0; index < count; ++index) views[index] = current->PatientView(run + index * PageBytes, PageBytes);
                 {
                     MemoryCoreHold lock(mutex);
-                    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-                    std::vector<ProtectionChange> changes;
-                    for (std::size_t index = 0; index < count; ++index) {
-                        const auto page = run + index * PageBytes;
-                        if (pages.StateOf(page) != PageState::GpuOwned) {
-                            postTransitioned.push_back(page);
-                            continue;
+                    if (current == host.load(std::memory_order_acquire)) {
+                        const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                        const auto nowMapping = current->CurrentMapping();
+                        std::vector<ProtectionChange> changes;
+                        for (std::size_t index = 0; index < count; ++index) {
+                            const auto page = run + index * PageBytes;
+                            if (pages.StateOf(page) != PageState::GpuOwned) {
+                                postTransitioned.push_back(page);
+                                continue;
+                            }
+                            const bool mappingValid = nowMapping == mapping || (nowMapping.second == mapping.second && GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(page, PageBytes, mapping.first, nowMapping.first));
+                            if (!mappingValid) continue;
+                            auto* view = views[index] != nullptr ? views[index] : current->View(page, PageBytes);
+                            if (view == nullptr) continue;
+                            Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
+                            auto retirement = written.TakeForRead(page, PageBytes, snapshot);
+                            if (!retirement) continue;
+                            const auto* mirrorPage = mirror.data() + index * PageBytes;
+                            landWholePageThrough(page, view, mirrorPage, snapshot.completed, generation);
+                            sharedPreImages.erase(page);
+                            const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+                            retirement.unlock();
+                            changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
+                            ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
                         }
-                        auto* view = views[index] != nullptr ? views[index] : current->View(page, PageBytes);
-                        if (view == nullptr) continue;
-                        Downgrades::WatchTouch("a GPU-owned page landing on a flush", page, PageBytes);
-                        auto retirement = written.TakeForRead(page, PageBytes, snapshot);
-                        if (!retirement) continue;
-                        const auto* mirrorPage = mirror.data() + index * PageBytes;
-                        landWholePageThrough(page, view, mirrorPage, snapshot.completed, generation);
-                        sharedPreImages.erase(page);
-                        const auto reclaimed = pages.Reclaim(page, PageBytes, false);
-                        retirement.unlock();
-                        changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
-                        ownedLandedBytes.fetch_add(PageBytes, std::memory_order_relaxed);
+                        tryPromoteToWatch(changes);
+                        protector.Apply(changes);
                     }
-                    tryPromoteToWatch(changes);
-                    protector.Apply(changes);
                 }
             }
         }
@@ -2276,9 +2314,10 @@ MemoryCore::AheadPages MemoryCore::TakeLandAheadPages() {
             if (pages.StateOf(entry.page) == PageState::GpuOwned && written.Any(entry.page, PageBytes) && written.Pending(entry.page, PageBytes) <= completed) due.push_back(entry.page);
         }
     }
+    const auto mapping = current->CurrentMapping();
     std::sort(due.begin(), due.end());
     due.erase(std::unique(due.begin(), due.end()), due.end());
-    return {std::move(due), written.Capture(completed)};
+    return {std::move(due), written.Capture(completed), mapping};
 }
 
 bool MemoryCore::HasHotPages() const noexcept {
@@ -2314,19 +2353,21 @@ MemoryCore::AheadPages MemoryCore::TakeHotPagesForBatch(std::uint64_t batchSeria
             }
         }
     }
+    const auto mapping = current->CurrentMapping();
     std::sort(due.begin(), due.end());
     due.erase(std::unique(due.begin(), due.end()), due.end());
-    return {std::move(due), written.Capture(limit)};
+    return {std::move(due), written.Capture(limit), mapping};
 }
 
 void MemoryCore::ApplyLandAhead(const AheadPages& due, std::span<const MirrorPiece> pieces) {
-    applyLandAhead(due.pages, pieces, due.snapshot);
+    applyLandAhead(due.pages, pieces, due.snapshot, due.mapping);
 }
 
-void MemoryCore::applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot) {
+void MemoryCore::applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot, std::pair<std::uint64_t, std::uint64_t> mapping) {
     if (due.empty() || pieces.empty()) return;
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
+    if (mapping.first == 0u && mapping.second == 0u) mapping = current->CurrentMapping();
     std::vector<std::byte*> views(due.size(), nullptr);
     for (std::size_t index = 0; index < due.size(); ++index) {
         if (pages.StateOf(due[index]) == PageState::GpuOwned) views[index] = current->PatientView(due[index], PageBytes);
@@ -2335,12 +2376,16 @@ void MemoryCore::applyLandAhead(std::span<const std::uint64_t> due, std::span<co
     std::uint64_t landedBytes = 0;
     {
         MemoryCoreHold lock(mutex);
+        if (current != host.load(std::memory_order_acquire)) return;
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        const auto nowMapping = current->CurrentMapping();
         snapshot.completed = std::min(snapshot.completed, current->Completed());
         std::vector<ProtectionChange> changes;
         for (std::size_t index = 0; index < due.size(); ++index) {
             const auto page = due[index];
             if (pages.StateOf(page) != PageState::GpuOwned) continue;
+            const bool mappingValid = nowMapping == mapping || (nowMapping.second == mapping.second && GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(page, PageBytes, mapping.first, nowMapping.first));
+            if (!mappingValid) continue;
             const MirrorPiece* found = nullptr;
             for (const auto& piece : pieces) {
                 if (piece.address <= page && piece.address + piece.bytes.size() >= page + PageBytes) {
@@ -2413,6 +2458,7 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
         else ranges.push_back({page, PageBytes});
     }
     std::vector<std::byte> mirror(due.size() * PageBytes);
+    const auto mapping = current->CurrentMapping();
     const auto readStarted = std::chrono::steady_clock::now();
     const auto snapshot = written.Capture(completed);
     const bool read = current->ReadMirrorRanges(ranges, mirror);
@@ -2426,7 +2472,9 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
         }
     }
     MemoryCoreHold lock(mutex);
+    if (current != host.load(std::memory_order_acquire)) return landing;
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto nowMapping = current->CurrentMapping();
     struct ReclaimedPage {
         std::uint64_t page = 0;
         std::vector<ProtectionChange> changes;
@@ -2437,6 +2485,8 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
     for (const auto& range : ranges) {
         for (auto page = range.address; page < range.address + range.size; page += PageBytes, offset += PageBytes, ++viewIndex) {
             if (pages.StateOf(page) != PageState::GpuOwned) continue;
+            const bool mappingValid = nowMapping == mapping || (nowMapping.second == mapping.second && GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(page, PageBytes, mapping.first, nowMapping.first));
+            if (!mappingValid) continue;
             auto* view = views[viewIndex] != nullptr ? views[viewIndex] : current->View(page, PageBytes);
             if (view == nullptr) continue;
             Downgrades::WatchTouch("a GPU-owned page landing ahead of its fence", page, PageBytes);
@@ -2493,7 +2543,7 @@ void MemoryCore::LandAhead() {
         mirror.resize(count * PageBytes);
         if (current->ReadMirror(run, mirror)) {
             const std::array piece{MirrorPiece{run, mirror}};
-            applyLandAhead(std::span<const std::uint64_t>(due.data() + first, count), piece, ahead.snapshot);
+            applyLandAhead(std::span<const std::uint64_t>(due.data() + first, count), piece, ahead.snapshot, ahead.mapping);
         }
         first = last;
     }

@@ -1543,7 +1543,7 @@ void applyLandedMirrorPieces(const std::vector<KnownWrite>& writes, const Memory
             }
         }
         if (single != nullptr) {
-            core.LandDiff(written.address, *written.before, single->bytes.subspan(static_cast<std::size_t>(written.address - single->address), static_cast<std::size_t>(written.bytes)), written.serial);
+            core.LandDiff(written.address, *written.before, single->bytes.subspan(static_cast<std::size_t>(written.address - single->address), static_cast<std::size_t>(written.bytes)), written.serial, written.pipelined);
             landings.landedBytes.fetch_add(written.bytes, std::memory_order_relaxed);
             continue;
         }
@@ -1562,7 +1562,7 @@ void applyLandedMirrorPieces(const std::vector<KnownWrite>& writes, const Memory
             landings.retried.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        core.LandDiff(written.address, *written.before, after, written.serial);
+        core.LandDiff(written.address, *written.before, after, written.serial, written.pipelined);
         landings.landedBytes.fetch_add(written.bytes, std::memory_order_relaxed);
     }
     if (!ahead.pages.empty() && !pieces.empty()) core.ApplyLandAhead(ahead, pieces);
@@ -4329,6 +4329,8 @@ public:
         depthPrimaryAddresses.clear();
         groupReads.reset();
         argumentReads.reset();
+        gpuWatchBuffer.reset();
+        hangArguments.reset();
         {
             std::lock_guard layoutLock(layoutMutex);
             if (destroyLayout != nullptr) {
@@ -4918,12 +4920,16 @@ private:
                 std::snprintf(text, sizeof(text), "pc 0x%x stage %u at 0x%llx+%u", report.instruction, report.stage, static_cast<unsigned long long>(report.address), report.bytes);
                 Downgrades::NoteHashed(0u, Downgrades::Kind::PageFault, code, text);
             }
-            if (!loop && seenFaults.insert(code).second) {
-                std::fprintf(stderr, "[recode-record] first fault: reason %u at 0x%llx, %u bytes, stage %u, pc 0x%x\n", code, static_cast<unsigned long long>(report.address), report.bytes, report.stage, report.instruction);
+            const FaultKey faultKey{code, report.stage, report.instruction, report.address};
+            if (!loop && seenFaults.size() < 32u && seenFaults.insert(faultKey).second) {
+                std::fprintf(stderr, "[recode-record] first fault: reason %u at 0x%llx, %u bytes, stage %u, pc 0x%x (batch %llu)\n", code, static_cast<unsigned long long>(report.address), report.bytes, report.stage, report.instruction, static_cast<unsigned long long>(serial));
                 if (report.reason == Abi::FaultReason::ImageTable && GuestMemory::Accessible(reinterpret_cast<const std::byte*>(report.address), 32u, false)) {
                     std::uint32_t descriptor[8];
                     std::memcpy(descriptor, reinterpret_cast<const void*>(report.address), sizeof(descriptor));
-                    std::fprintf(stderr, "[recode-record] image table fault selected the descriptor %08x %08x %08x %08x %08x %08x %08x %08x (poison record %u)\n", descriptor[0], descriptor[1], descriptor[2], descriptor[3], descriptor[4], descriptor[5], descriptor[6], descriptor[7], report.bytes);
+                    const char* detail = report.bytes == ShaderRecompiler::ImageTableAbi::OutsideSnapshotPoison ? ": outside the snapshot"
+                        : report.bytes == ShaderRecompiler::ImageTableAbi::OutsideDomainPoison ? ": outside the key domain"
+                        : "";
+                    std::fprintf(stderr, "[recode-record] image table fault selected the descriptor %08x %08x %08x %08x %08x %08x %08x %08x (poison record %u%s)\n", descriptor[0], descriptor[1], descriptor[2], descriptor[3], descriptor[4], descriptor[5], descriptor[6], descriptor[7], report.bytes, detail);
                 }
             }
             std::vector<std::uint64_t> pages;
@@ -16953,7 +16959,14 @@ private:
     std::shared_ptr<Images::DepthRecord> captureDrawDepth;
     std::shared_ptr<Images::DepthRecord> captureDepth;
     std::uint32_t captureDepthOp = 0;
-    std::set<std::uint32_t> seenFaults;
+    struct FaultKey {
+        std::uint32_t code = 0;
+        std::uint32_t stage = 0;
+        std::uint32_t instruction = 0;
+        std::uint64_t address = 0;
+        auto operator<=>(const FaultKey&) const = default;
+    };
+    std::set<FaultKey> seenFaults;
     std::unique_ptr<Images::SurfaceDetiler> surfaceDetiler;
     std::uint64_t drawingDepth = 0;
     std::set<std::pair<std::uint64_t, std::uint64_t>> writersSeen;

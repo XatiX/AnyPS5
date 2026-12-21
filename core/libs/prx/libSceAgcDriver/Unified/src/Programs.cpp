@@ -1412,7 +1412,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                         matched = false;
                         break;
                     }
-                    if (anyWritten && written.Any(*liveAddress, span.size)) {
+                    if ((anyWritten && written.Any(*liveAddress, span.size)) || !pages.NoGpuOwnedIn(*liveAddress, span.size)) {
                         failKind = 2;
                         matched = false;
                         break;
