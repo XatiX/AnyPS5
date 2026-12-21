@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <bit>
+#include <functional>
 #include <optional>
 #include <span>
 
@@ -1872,12 +1873,384 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
                 }
                 return true;
             };
-            const auto checkRegion = [&](const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge) {
+            struct BoolExpr {
+                const IrValue* lo = nullptr;
+                const IrValue* hi = nullptr;
+                bool valid() const noexcept { return lo != nullptr; }
+                bool operator==(const BoolExpr& o) const noexcept { return lo == o.lo && hi == o.hi; }
+            };
+            struct BoolExprHash {
+                std::size_t operator()(const BoolExpr& e) const noexcept {
+                    return std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(e.lo)) ^
+                           (std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(e.hi)) * 0x9e3779b97f4a7c15ull);
+                }
+            };
+            using BoolSet = std::unordered_set<BoolExpr, BoolExprHash>;
+            const auto normalizeBool = [&](BoolExpr e) -> BoolExpr {
+                for (std::uint32_t step = 0; step < 16u && e.lo != nullptr; ++step) {
+                    e.lo = e.lo->Resolve();
+                    if (e.hi != nullptr) {
+                        e.hi = e.hi->Resolve();
+                        if (const auto* ballot = ballotOfWords(e.lo, e.hi)) {
+                            e = {ballot->Argument(0)->Resolve(), nullptr};
+                            continue;
+                        }
+                        break;
+                    }
+                    if (const auto found = state.laneFoldRoots.find(e.lo); found != state.laneFoldRoots.end()) {
+                        e = {found->second.first->Resolve(), found->second.second->Resolve()};
+                        continue;
+                    }
+                    if (e.lo->Opcode() == IrOpcode::LogicalNot && e.lo->ArgumentCount() == 1u) {
+                        const IrValue* inner = e.lo->Argument(0)->Resolve();
+                        if (inner->Opcode() == IrOpcode::LogicalNot && inner->ArgumentCount() == 1u) {
+                            e = {inner->Argument(0)->Resolve(), nullptr};
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                return e;
+            };
+            enum class BoolKind { Other, Not, And, Or, Select, Phi };
+            struct BoolDecomp {
+                BoolKind kind = BoolKind::Other;
+                BoolExpr a{};
+                BoolExpr b{};
+                BoolExpr cond{};
+            };
+            const auto decomposeBool = [&](BoolExpr e) -> BoolDecomp {
+                e = normalizeBool(e);
+                if (!e.valid() || e.lo->HasImmediate()) return {};
+                if (e.hi == nullptr) {
+                    switch (e.lo->Opcode()) {
+                        case IrOpcode::LogicalNot:
+                            if (e.lo->ArgumentCount() == 1u) return {BoolKind::Not, normalizeBool({e.lo->Argument(0), nullptr}), {}, {}};
+                            return {};
+                        case IrOpcode::LogicalAnd:
+                            if (e.lo->ArgumentCount() == 2u) return {BoolKind::And, normalizeBool({e.lo->Argument(0), nullptr}), normalizeBool({e.lo->Argument(1), nullptr}), {}};
+                            return {};
+                        case IrOpcode::LogicalOr:
+                            if (e.lo->ArgumentCount() == 2u) return {BoolKind::Or, normalizeBool({e.lo->Argument(0), nullptr}), normalizeBool({e.lo->Argument(1), nullptr}), {}};
+                            return {};
+                        case IrOpcode::SelectU1:
+                            if (e.lo->ArgumentCount() == 3u) return {BoolKind::Select, normalizeBool({e.lo->Argument(1), nullptr}), normalizeBool({e.lo->Argument(2), nullptr}), normalizeBool({e.lo->Argument(0), nullptr})};
+                            return {};
+                        case IrOpcode::Phi:
+                            return {BoolKind::Phi, {}, {}, {}};
+                        default:
+                            return {};
+                    }
+                }
+                if (e.hi->HasImmediate() || e.lo->Opcode() != e.hi->Opcode() || e.lo->ArgumentCount() != e.hi->ArgumentCount()) return {};
+                switch (e.lo->Opcode()) {
+                    case IrOpcode::BitwiseNot32:
+                        if (e.lo->ArgumentCount() == 1u) return {BoolKind::Not, normalizeBool({e.lo->Argument(0), e.hi->Argument(0)}), {}, {}};
+                        return {};
+                    case IrOpcode::BitwiseAnd32:
+                        if (e.lo->ArgumentCount() == 2u) return {BoolKind::And, normalizeBool({e.lo->Argument(0), e.hi->Argument(0)}), normalizeBool({e.lo->Argument(1), e.hi->Argument(1)}), {}};
+                        return {};
+                    case IrOpcode::BitwiseOr32:
+                        if (e.lo->ArgumentCount() == 2u) return {BoolKind::Or, normalizeBool({e.lo->Argument(0), e.hi->Argument(0)}), normalizeBool({e.lo->Argument(1), e.hi->Argument(1)}), {}};
+                        return {};
+                    case IrOpcode::SelectU32:
+                        if (e.lo->ArgumentCount() == 3u && e.lo->Argument(0)->Resolve() == e.hi->Argument(0)->Resolve()) {
+                            return {BoolKind::Select, normalizeBool({e.lo->Argument(1), e.hi->Argument(1)}), normalizeBool({e.lo->Argument(2), e.hi->Argument(2)}), normalizeBool({e.lo->Argument(0), nullptr})};
+                        }
+                        return {};
+                    case IrOpcode::Phi:
+                        if (e.lo->Parent() != e.hi->Parent() || e.lo->ArgumentCount() == 0u) return {};
+                        for (std::size_t idx = 0; idx < e.lo->ArgumentCount(); ++idx) {
+                            if (e.lo->PhiBlock(idx) != e.hi->PhiBlock(idx)) return {};
+                        }
+                        return {BoolKind::Phi, {}, {}, {}};
+                    default:
+                        return {};
+                }
+            };
+            std::function<std::optional<bool>(BoolExpr, std::uint32_t)> boolConstDepth;
+            boolConstDepth = [&](BoolExpr e, std::uint32_t depth) -> std::optional<bool> {
+                e = normalizeBool(e);
+                if (!e.valid() || depth > 12u) return std::nullopt;
+                if (e.hi == nullptr) {
+                    if (e.lo->HasImmediate() && e.lo->Type() == IrType::Bool) return e.lo->ImmediateBool();
+                } else if (e.lo->HasImmediate() && e.hi->HasImmediate()) {
+                    if (foldImmediate(e.lo, 0u) && foldImmediate(e.hi, 0u)) return false;
+                    if (foldImmediate(e.lo, 0xffffffffu) && foldImmediate(e.hi, 0xffffffffu)) return true;
+                }
+                const auto d = decomposeBool(e);
+                if (d.kind == BoolKind::Not) {
+                    if (const auto ca = boolConstDepth(d.a, depth + 1u)) return !*ca;
+                    return std::nullopt;
+                }
+                if (d.kind == BoolKind::And) {
+                    const auto ca = boolConstDepth(d.a, depth + 1u);
+                    if (ca && !*ca) return false;
+                    const auto cb = boolConstDepth(d.b, depth + 1u);
+                    if (cb && !*cb) return false;
+                    if (ca && cb) return *ca && *cb;
+                    return std::nullopt;
+                }
+                if (d.kind == BoolKind::Or) {
+                    const auto ca = boolConstDepth(d.a, depth + 1u);
+                    if (ca && *ca) return true;
+                    const auto cb = boolConstDepth(d.b, depth + 1u);
+                    if (cb && *cb) return true;
+                    if (ca && cb) return *ca || *cb;
+                    return std::nullopt;
+                }
+                if (d.kind == BoolKind::Select) {
+                    if (const auto cc = boolConstDepth(d.cond, depth + 1u)) return boolConstDepth(*cc ? d.a : d.b, depth + 1u);
+                    const auto ca = boolConstDepth(d.a, depth + 1u);
+                    const auto cb = boolConstDepth(d.b, depth + 1u);
+                    if (ca && cb && *ca == *cb) return *ca;
+                    return std::nullopt;
+                }
+                return std::nullopt;
+            };
+            const auto boolConst = [&](BoolExpr e) -> std::optional<bool> { return boolConstDepth(e, 0u); };
+            const auto boolPhiArg = [&](BoolExpr phi, std::size_t idx) -> BoolExpr {
+                return phi.hi == nullptr ? normalizeBool({phi.lo->Argument(idx), nullptr}) : normalizeBool({phi.lo->Argument(idx), phi.hi->Argument(idx)});
+            };
+            std::function<bool(BoolExpr, BoolExpr, std::uint32_t)> sameBoolDepth;
+            std::function<bool(const IrValue*, const IrValue*, std::uint32_t)> sameValueDepth;
+            sameBoolDepth = [&](BoolExpr a, BoolExpr b, std::uint32_t depth) -> bool {
+                a = normalizeBool(a);
+                b = normalizeBool(b);
+                if (!a.valid() || !b.valid()) return false;
+                if (a == b) return true;
+                if (const auto ca = boolConst(a), cb = boolConst(b); ca && cb) return *ca == *cb;
+                if (depth > 6u) return false;
+                const auto da = decomposeBool(a);
+                const auto db = decomposeBool(b);
+                if (da.kind == BoolKind::Other || da.kind != db.kind) return false;
+                switch (da.kind) {
+                    case BoolKind::Not: return sameBoolDepth(da.a, db.a, depth + 1u);
+                    case BoolKind::And:
+                    case BoolKind::Or:
+                        return (sameBoolDepth(da.a, db.a, depth + 1u) && sameBoolDepth(da.b, db.b, depth + 1u)) ||
+                               (sameBoolDepth(da.a, db.b, depth + 1u) && sameBoolDepth(da.b, db.a, depth + 1u));
+                    case BoolKind::Select:
+                        return sameBoolDepth(da.cond, db.cond, depth + 1u) && sameBoolDepth(da.a, db.a, depth + 1u) && sameBoolDepth(da.b, db.b, depth + 1u);
+                    case BoolKind::Phi:
+                        if (a.lo->Parent() != b.lo->Parent() || a.lo->ArgumentCount() != b.lo->ArgumentCount() || a.lo->ArgumentCount() == 0u) return false;
+                        for (std::size_t idx = 0; idx < a.lo->ArgumentCount(); ++idx) {
+                            if (a.lo->PhiBlock(idx) != b.lo->PhiBlock(idx)) return false;
+                            if (boolPhiArg(a, idx) != boolPhiArg(b, idx)) return false;
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            };
+            sameValueDepth = [&](const IrValue* a, const IrValue* b, std::uint32_t depth) -> bool {
+                if (a == b) return true;
+                if (a == nullptr || b == nullptr || a->Type() != b->Type() || depth > 6u) return false;
+                a = a->Resolve();
+                b = b->Resolve();
+                if (a == b) return true;
+                if (a->Type() == IrType::Bool) return sameBoolDepth({a, nullptr}, {b, nullptr}, depth);
+                if (a->HasImmediate() && b->HasImmediate()) {
+                    switch (a->Type()) {
+                        case IrType::U8: return a->ImmediateU8() == b->ImmediateU8();
+                        case IrType::U16: return a->ImmediateU16() == b->ImmediateU16();
+                        case IrType::U32: return a->ImmediateU32() == b->ImmediateU32();
+                        case IrType::U64: return a->ImmediateU64() == b->ImmediateU64();
+                        case IrType::F16: return a->ImmediateF16Bits() == b->ImmediateF16Bits();
+                        case IrType::F32: return std::bit_cast<std::uint32_t>(a->ImmediateF32()) == std::bit_cast<std::uint32_t>(b->ImmediateF32());
+                        default: return false;
+                    }
+                }
+                if (a->HasImmediate() || b->HasImmediate() || a->Opcode() != b->Opcode() || a->ArgumentCount() != b->ArgumentCount()) return false;
+                if (a->Opcode() == IrOpcode::Phi) {
+                    if (a->Parent() != b->Parent() || a->ArgumentCount() == 0u) return false;
+                    for (std::size_t idx = 0; idx < a->ArgumentCount(); ++idx) {
+                        if (a->PhiBlock(idx) != b->PhiBlock(idx) || a->Argument(idx)->Resolve() != b->Argument(idx)->Resolve()) return false;
+                    }
+                    return true;
+                }
+                if (isSelectOpcode(a->Opcode())) {
+                    for (std::size_t idx = 0; idx < a->ArgumentCount(); ++idx) {
+                        if (!sameValueDepth(a->Argument(idx), b->Argument(idx), depth + 1u)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            const auto sameBool = [&](BoolExpr a, BoolExpr b) { return sameBoolDepth(a, b, 0u); };
+            const auto sameValue = [&](const IrValue* a, const IrValue* b) { return sameValueDepth(a, b, 0u); };
+            const auto enterMaskForBranch = [&](const BlockInfo& info, const IrBlock* skipTarget) -> BoolExpr {
+                if (!IsWaveMaskBranch(info.terminator.condition) || info.condition == nullptr) return {};
+                const IrBlock* trueTarget = TargetBlock(state.program, info.terminator.trueBlock);
+                const IrBlock* falseTarget = TargetBlock(state.program, info.terminator.falseBlock);
+                const BoolExpr cond = normalizeBool({info.condition, nullptr});
+                if (falseTarget == skipTarget && trueTarget != skipTarget) return cond;
+                if (trueTarget == skipTarget && falseTarget != skipTarget) {
+                    const auto dc = decomposeBool(cond);
+                    if (dc.kind == BoolKind::Not) return dc.a;
+                    return {};
+                }
+                return {};
+            };
+            std::function<bool(BoolExpr, BoolExpr, BoolSet&, std::uint32_t)> impliesBool;
+            impliesBool = [&](BoolExpr pred, BoolExpr mask, BoolSet& seen, std::uint32_t depth) -> bool {
+                pred = normalizeBool(pred);
+                mask = normalizeBool(mask);
+                if (!pred.valid() || !mask.valid() || depth > 20u) return false;
+                if (sameBool(pred, mask)) return true;
+                if (const auto cp = boolConst(pred)) return !*cp;
+                const auto dp = decomposeBool(pred);
+                if (dp.kind == BoolKind::Not) {
+                    const auto di = decomposeBool(dp.a);
+                    if (di.kind == BoolKind::Not) return impliesBool(di.a, mask, seen, depth + 1u);
+                    return false;
+                }
+                if (dp.kind == BoolKind::And) {
+                    return impliesBool(dp.a, mask, seen, depth + 1u) || impliesBool(dp.b, mask, seen, depth + 1u);
+                }
+                if (dp.kind == BoolKind::Select) {
+                    if (const auto cf = boolConst(dp.b); cf && !*cf && impliesBool(dp.cond, mask, seen, depth + 1u)) return true;
+                    return impliesBool(dp.a, mask, seen, depth + 1u) && impliesBool(dp.b, mask, seen, depth + 1u);
+                }
+                if (dp.kind == BoolKind::Phi) {
+                    if (!seen.insert(pred).second) return true;
+                    for (std::size_t a = 0; a < pred.lo->ArgumentCount(); ++a) {
+                        if (!impliesBool(boolPhiArg(pred, a), mask, seen, depth + 1u)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            std::function<bool(BoolExpr, BoolExpr, BoolSet&, std::uint32_t)> isTrueWhenInactiveBool;
+            isTrueWhenInactiveBool = [&](BoolExpr val, BoolExpr mask, BoolSet& seen, std::uint32_t depth) -> bool {
+                val = normalizeBool(val);
+                mask = normalizeBool(mask);
+                if (!val.valid() || !mask.valid() || depth > 20u) return false;
+                if (const auto cv = boolConst(val)) return *cv;
+                const auto dv = decomposeBool(val);
+                if (dv.kind == BoolKind::Not) {
+                    BoolSet mSeen;
+                    return impliesBool(dv.a, mask, mSeen, 0u);
+                }
+                if (dv.kind == BoolKind::Or) {
+                    return isTrueWhenInactiveBool(dv.a, mask, seen, depth + 1u) || isTrueWhenInactiveBool(dv.b, mask, seen, depth + 1u);
+                }
+                if (dv.kind == BoolKind::And) {
+                    return isTrueWhenInactiveBool(dv.a, mask, seen, depth + 1u) && isTrueWhenInactiveBool(dv.b, mask, seen, depth + 1u);
+                }
+                if (dv.kind == BoolKind::Select) {
+                    return isTrueWhenInactiveBool(dv.a, mask, seen, depth + 1u) && isTrueWhenInactiveBool(dv.b, mask, seen, depth + 1u);
+                }
+                if (dv.kind == BoolKind::Phi) {
+                    if (!seen.insert(val).second) return true;
+                    for (std::size_t a = 0; a < val.lo->ArgumentCount(); ++a) {
+                        if (!isTrueWhenInactiveBool(boolPhiArg(val, a), mask, seen, depth + 1u)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            const auto isSameHeaderBackSelectBool = [&](const BoolDecomp& ds, const std::unordered_set<const IrBlock*>& inside) -> bool {
+                if (ds.kind != BoolKind::Select) return false;
+                const auto dc = decomposeBool(ds.cond);
+                const auto dt = decomposeBool(ds.a);
+                const auto df = decomposeBool(ds.b);
+                if (dc.kind != BoolKind::Phi || dt.kind != BoolKind::Phi || df.kind != BoolKind::Phi) return false;
+                const IrBlock* hdr = ds.cond.lo->Parent();
+                if (hdr == nullptr || ds.a.lo->Parent() != hdr || ds.b.lo->Parent() != hdr || !inside.contains(hdr)) return false;
+                const std::size_t cnt = ds.cond.lo->ArgumentCount();
+                if (cnt == 0u || ds.a.lo->ArgumentCount() != cnt || ds.b.lo->ArgumentCount() != cnt) return false;
+                bool hasIn = false;
+                bool hasOut = false;
+                for (std::size_t a = 0; a < cnt; ++a) {
+                    const IrBlock* pred = ds.cond.lo->PhiBlock(a);
+                    if (ds.a.lo->PhiBlock(a) != pred || ds.b.lo->PhiBlock(a) != pred) return false;
+                    const auto cc = boolConst(boolPhiArg(ds.cond, a));
+                    if (!cc) return false;
+                    if (inside.contains(pred)) {
+                        if (!*cc || !sameBool(boolPhiArg(ds.a, a), boolPhiArg(ds.b, a))) return false;
+                        hasIn = true;
+                    } else {
+                        if (*cc) return false;
+                        hasOut = true;
+                    }
+                }
+                return hasIn && hasOut;
+            };
+            std::function<bool(BoolExpr, BoolExpr, BoolExpr, const std::unordered_set<const IrBlock*>&, BoolSet&, std::uint32_t)> reducesBoolToWhenInactive;
+            reducesBoolToWhenInactive = [&](BoolExpr value, BoolExpr fallback, BoolExpr mask, const std::unordered_set<const IrBlock*>& inside, BoolSet& seen, std::uint32_t depth) -> bool {
+                value = normalizeBool(value);
+                fallback = normalizeBool(fallback);
+                mask = normalizeBool(mask);
+                if (!value.valid() || !fallback.valid() || !mask.valid() || depth > 24u) return false;
+                if (sameBool(value, fallback)) return true;
+                {
+                    BoolSet sVal;
+                    BoolSet sFb;
+                    if (impliesBool(value, mask, sVal, 0u) && impliesBool(fallback, mask, sFb, 0u)) return true;
+                }
+                const auto dv = decomposeBool(value);
+                if (dv.kind == BoolKind::And) {
+                    BoolSet tSeen0;
+                    if (isTrueWhenInactiveBool(dv.b, mask, tSeen0, 0u) && reducesBoolToWhenInactive(dv.a, fallback, mask, inside, seen, depth + 1u)) return true;
+                    BoolSet tSeen1;
+                    if (isTrueWhenInactiveBool(dv.a, mask, tSeen1, 0u) && reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u)) return true;
+                }
+                if (dv.kind == BoolKind::Select) {
+                    if (isSameHeaderBackSelectBool(dv, inside)) {
+                        return reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u);
+                    }
+                    BoolSet mSeen;
+                    if (impliesBool(dv.cond, mask, mSeen, 0u)) {
+                        return reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u);
+                    }
+                    return reducesBoolToWhenInactive(dv.a, fallback, mask, inside, seen, depth + 1u) &&
+                           reducesBoolToWhenInactive(dv.b, fallback, mask, inside, seen, depth + 1u);
+                }
+                if (dv.kind == BoolKind::Phi && inside.contains(value.lo->Parent())) {
+                    if (!seen.insert(value).second) return true;
+                    for (std::size_t a = 0; a < value.lo->ArgumentCount(); ++a) {
+                        if (!reducesBoolToWhenInactive(boolPhiArg(value, a), fallback, mask, inside, seen, depth + 1u)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            std::function<bool(const IrValue*, const IrValue*, BoolExpr, const std::unordered_set<const IrBlock*>&, std::unordered_set<const IrValue*>&, std::uint32_t)> reducesToWhenInactive;
+            reducesToWhenInactive = [&](const IrValue* value, const IrValue* fallback, BoolExpr mask, const std::unordered_set<const IrBlock*>& inside, std::unordered_set<const IrValue*>& seen, std::uint32_t depth) -> bool {
+                if (value == nullptr || fallback == nullptr || !mask.valid() || depth > 24u) return false;
+                value = value->Resolve();
+                fallback = fallback->Resolve();
+                if (sameValue(value, fallback)) return true;
+                if (value->Type() == IrType::Bool && fallback->Type() == IrType::Bool) {
+                    BoolSet bSeen;
+                    if (reducesBoolToWhenInactive({value, nullptr}, {fallback, nullptr}, mask, inside, bSeen, 0u)) return true;
+                }
+                if (isSelectOpcode(value->Opcode()) && value->ArgumentCount() == 3u) {
+                    BoolSet maskSeen;
+                    if (impliesBool({value->Argument(0), nullptr}, mask, maskSeen, 0u)) {
+                        return reducesToWhenInactive(value->Argument(2), fallback, mask, inside, seen, depth + 1u);
+                    }
+                    return reducesToWhenInactive(value->Argument(1), fallback, mask, inside, seen, depth + 1u) &&
+                           reducesToWhenInactive(value->Argument(2), fallback, mask, inside, seen, depth + 1u);
+                }
+                if (value->Opcode() == IrOpcode::Phi && inside.contains(value->Parent())) {
+                    if (!seen.insert(value).second) return true;
+                    for (std::size_t a = 0; a < value->ArgumentCount(); ++a) {
+                        if (!reducesToWhenInactive(value->Argument(a), fallback, mask, inside, seen, depth + 1u)) return false;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            const auto checkSelectionRegion = [&](const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge, BoolExpr enterMask) {
                 for (const IrBlock* b : inside) {
                     for (const IrValue* inst : b->Instructions()) {
                         if (inst->Opcode() == IrOpcode::Barrier || (hasLdsWrite && SharedAccessOf(inst->Opcode()) != SharedAccess::None)) return false;
                         for (const IrValue* user : inst->Uses()) {
-                            if (!inside.contains(user->Parent()) && !isSafeLiveOut(inst, inside)) return false;
+                            if (inside.contains(user->Parent())) continue;
+                            if (user->Parent() == merge && user->Opcode() == IrOpcode::Phi && enterMask.valid()) continue;
+                            if (!isSafeLiveOut(inst, inside)) return false;
                         }
                     }
                 }
@@ -1890,44 +2263,300 @@ bool CanUseIndependentLane(SpirvEmitterState& state) {
                     for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
                         const IrValue* arg = inst->Argument(a)->Resolve();
                         if (first == nullptr) first = arg;
-                        else if (arg != first) allSame = false;
+                        else if (!sameValue(arg, first)) allSame = false;
                         if (arg->HasImmediate() || !isSelectOpcode(arg->Opcode())) allSelect = false;
                     }
-                    if (!allSame && !allSelect) return false;
+                    if (allSame || allSelect) continue;
+                    if (!enterMask.valid()) return false;
+                    const IrValue* skipVal = nullptr;
+                    bool hasSkip = false;
+                    bool sameSkip = true;
+                    for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
+                        if (inside.contains(inst->PhiBlock(a))) continue;
+                        const IrValue* arg = inst->Argument(a)->Resolve();
+                        if (!hasSkip) {
+                            skipVal = arg;
+                            hasSkip = true;
+                        } else if (!sameValue(arg, skipVal)) {
+                            sameSkip = false;
+                        }
+                    }
+                    if (!hasSkip || !sameSkip) return false;
+                    for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
+                        if (!inside.contains(inst->PhiBlock(a))) continue;
+                        std::unordered_set<const IrValue*> seen;
+                        if (!reducesToWhenInactive(inst->Argument(a), skipVal, enterMask, inside, seen, 0u)) return false;
+                    }
                 }
                 return true;
             };
-            for (std::size_t i = 0; i < blocks.size() && ok; ++i) {
-                if (blocks[i] == nullptr) continue;
-                const auto& info = blockInfo[i];
-                if (info.terminator.loopHeader) {
-                    if (info.terminator.mergeBlock == InvalidControlFlowId) {
-                        ok = false;
-                        break;
+            const auto checkLoopRegion = [&](const IrBlock* header, const std::unordered_set<const IrBlock*>& inside, const IrBlock* merge, const IrBlock* cont, std::unordered_set<const IrBlock*>& validatedBreaks) {
+                std::vector<std::pair<const IrBlock*, BoolExpr>> waveExits;
+                for (const IrBlock* b : inside) {
+                    const auto found = blockInfoMap.find(b);
+                    if (found == blockInfoMap.end()) continue;
+                    const BlockInfo& bInfo = *found->second;
+                    if (!IsWaveMaskBranch(bInfo.terminator.condition)) continue;
+                    const IrBlock* tTarget = TargetBlock(state.program, bInfo.terminator.trueBlock);
+                    const IrBlock* fTarget = TargetBlock(state.program, bInfo.terminator.falseBlock);
+                    if (tTarget == merge || fTarget == merge) {
+                        const BoolExpr stay = enterMaskForBranch(bInfo, merge);
+                        if (!stay.valid()) return false;
+                        waveExits.emplace_back(b, stay);
+                    } else if (cont != nullptr && (tTarget == cont || fTarget == cont) && bInfo.terminator.mergeBlock == InvalidControlFlowId) {
+                        return false;
                     }
-                    const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
-                    const std::array<const IrBlock*, 1> starts{blocks[i]};
-                    const auto inside = collectRegion(starts, merge);
-                    bool hasWaveMaskBranch = false;
-                    for (const IrBlock* b : inside) {
-                        const auto found = blockInfoMap.find(b);
-                        if (found != blockInfoMap.end() && IsWaveMaskBranch(found->second->terminator.condition)) {
-                            hasWaveMaskBranch = true;
+                }
+                if (waveExits.empty()) return true;
+                for (const IrBlock* b : inside) {
+                    for (const IrValue* inst : b->Instructions()) {
+                        if (inst->Opcode() == IrOpcode::Barrier || (hasLdsWrite && SharedAccessOf(inst->Opcode()) != SharedAccess::None)) return false;
+                    }
+                }
+                const IrBlock* bodyEntry = (header->Successors().size() == 1u && inside.contains(header->Successors().front())) ? header->Successors().front() : nullptr;
+                const auto singleHeaderBack = [&](const IrValue* hPhi) -> const IrValue* {
+                    const IrValue* back = nullptr;
+                    for (std::size_t a = 0; a < hPhi->ArgumentCount(); ++a) {
+                        if (!inside.contains(hPhi->PhiBlock(a))) continue;
+                        const IrValue* arg = hPhi->Argument(a)->Resolve();
+                        if (back == nullptr) back = arg;
+                        else if (back != arg) return nullptr;
+                    }
+                    return back;
+                };
+                const auto singleHeaderBackBool = [&](BoolExpr hPhi) -> BoolExpr {
+                    const IrValue* loBack = singleHeaderBack(hPhi.lo);
+                    if (loBack == nullptr) return {};
+                    if (hPhi.hi == nullptr) return normalizeBool({loBack, nullptr});
+                    const IrValue* hiBack = singleHeaderBack(hPhi.hi);
+                    if (hiBack == nullptr) return {};
+                    return normalizeBool({loBack, hiBack});
+                };
+                const auto allOutsideTrueBool = [&](BoolExpr hPhi) -> bool {
+                    bool any = false;
+                    for (std::size_t a = 0; a < hPhi.lo->ArgumentCount(); ++a) {
+                        if (inside.contains(hPhi.lo->PhiBlock(a))) continue;
+                        const auto cc = boolConst(boolPhiArg(hPhi, a));
+                        if (!cc || !*cc) return false;
+                        any = true;
+                    }
+                    return any;
+                };
+                std::function<bool(BoolExpr, BoolExpr, BoolExpr, std::uint32_t)> impliesAssuming;
+                impliesAssuming = [&](BoolExpr pred, BoolExpr target, BoolExpr assumed, std::uint32_t depth) -> bool {
+                    pred = normalizeBool(pred);
+                    target = normalizeBool(target);
+                    if (!pred.valid() || !target.valid() || depth > 12u) return false;
+                    if (assumed.valid() && sameBool(target, assumed)) return true;
+                    BoolSet s;
+                    if (impliesBool(pred, target, s, 0u)) return true;
+                    const auto dt = decomposeBool(target);
+                    if (dt.kind == BoolKind::And) {
+                        return impliesAssuming(pred, dt.a, assumed, depth + 1u) && impliesAssuming(pred, dt.b, assumed, depth + 1u);
+                    }
+                    return false;
+                };
+                std::vector<BoolExpr> headerBoolPhis;
+                for (const IrValue* inst : header->Instructions()) {
+                    if (inst->Opcode() != IrOpcode::Phi) break;
+                    if (inst->Type() == IrType::Bool) headerBoolPhis.push_back({inst, nullptr});
+                    else if (const auto pairIt = state.laneFoldPhiPair.find(inst); pairIt != state.laneFoldPhiPair.end()) headerBoolPhis.push_back({inst, pairIt->second});
+                }
+                const auto preservesWhenInactive = [&](BoolExpr loopPhi, BoolExpr backVal) -> bool {
+                    std::function<bool(const IrValue*, std::uint32_t)> checkScalar;
+                    checkScalar = [&](const IrValue* v, std::uint32_t depth) -> bool {
+                        if (v == nullptr || depth > 8u) return false;
+                        v = v->Resolve();
+                        if (v->HasImmediate() || !inside.contains(v->Parent())) return true;
+                        for (const IrValue* hPhi : header->Instructions()) {
+                            if (hPhi->Opcode() != IrOpcode::Phi) break;
+                            const IrValue* hBack = singleHeaderBack(hPhi);
+                            if (hBack == nullptr) continue;
+                            std::unordered_set<const IrValue*> s1;
+                            std::unordered_set<const IrValue*> s2;
+                            if (reducesToWhenInactive(v, hPhi, loopPhi, inside, s1, 0u) && reducesToWhenInactive(hBack, v, backVal, inside, s2, 0u)) {
+                                return true;
+                            }
+                        }
+                        if (IrOpcodeHasSideEffects(v->Opcode()) || v->Opcode() == IrOpcode::Phi || v->ArgumentCount() == 0u) return false;
+                        for (std::size_t a = 0; a < v->ArgumentCount(); ++a) {
+                            if (!checkScalar(v->Argument(a), depth + 1u)) return false;
+                        }
+                        return true;
+                    };
+                    std::function<bool(BoolExpr, std::uint32_t)> checkBool;
+                    checkBool = [&](BoolExpr v, std::uint32_t depth) -> bool {
+                        v = normalizeBool(v);
+                        if (!v.valid() || depth > 8u) return false;
+                        if (boolConst(v) || (!inside.contains(v.lo->Parent()) && (v.hi == nullptr || !inside.contains(v.hi->Parent())))) return true;
+                        for (const BoolExpr& hPhi : headerBoolPhis) {
+                            const BoolExpr hBack = singleHeaderBackBool(hPhi);
+                            if (!hBack.valid()) continue;
+                            BoolSet s1;
+                            BoolSet s2;
+                            if (reducesBoolToWhenInactive(v, hPhi, loopPhi, inside, s1, 0u) && reducesBoolToWhenInactive(hBack, v, backVal, inside, s2, 0u)) {
+                                return true;
+                            }
+                        }
+                        const auto dv = decomposeBool(v);
+                        if (dv.kind == BoolKind::Not) return checkBool(dv.a, depth + 1u);
+                        if (dv.kind == BoolKind::And || dv.kind == BoolKind::Or) return checkBool(dv.a, depth + 1u) && checkBool(dv.b, depth + 1u);
+                        if (dv.kind == BoolKind::Select) return checkBool(dv.cond, depth + 1u) && checkBool(dv.a, depth + 1u) && checkBool(dv.b, depth + 1u);
+                        if (v.hi == nullptr) return checkScalar(v.lo, depth + 1u);
+                        return false;
+                    };
+                    return checkBool(backVal, 0u);
+                };
+                BoolExpr loopMask{};
+                for (const BoolExpr& cand : headerBoolPhis) {
+                    const BoolExpr back = singleHeaderBackBool(cand);
+                    if (!back.valid()) continue;
+                    bool headerExitsOnLoopMask = false;
+                    for (const auto& [exitBlock, stay] : waveExits) {
+                        if ((exitBlock == header || exitBlock == bodyEntry) && sameBool(stay, cand)) {
+                            headerExitsOnLoopMask = true;
                             break;
                         }
                     }
-                    if (hasWaveMaskBranch && !checkRegion(inside, merge)) ok = false;
-                } else if (IsWaveMaskBranch(info.terminator.condition)) {
-                    if (info.terminator.mergeBlock == InvalidControlFlowId) {
-                        ok = false;
+                    BoolSet monoSeen;
+                    bool monotonic = impliesBool(back, cand, monoSeen, 0u);
+                    if (!monotonic && headerExitsOnLoopMask && allOutsideTrueBool(cand)) {
+                        monotonic = preservesWhenInactive(cand, back);
+                    }
+                    if (!monotonic) continue;
+                    bool coversAll = true;
+                    for (const auto& [exitBlock, stay] : waveExits) {
+                        BoolSet s2;
+                        if (!impliesAssuming(back, stay, headerExitsOnLoopMask ? cand : BoolExpr{}, 0u) || (!headerExitsOnLoopMask && !impliesBool(stay, cand, s2, 0u))) {
+                            coversAll = false;
+                            break;
+                        }
+                    }
+                    if (coversAll) {
+                        loopMask = cand;
                         break;
                     }
-                    const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
-                    const auto& succs = blocks[i]->Successors();
-                    std::vector<const IrBlock*> starts(succs.begin(), succs.end());
-                    const auto inside = collectRegion(starts, merge);
-                    if (!checkRegion(inside, merge)) ok = false;
                 }
+                if (!loopMask.valid()) return false;
+                const auto isInvariantHeaderPhi = [&](const IrValue* hPhi, const IrValue*& outBack) -> bool {
+                    if (hPhi == nullptr || hPhi->Opcode() != IrOpcode::Phi || hPhi->Parent() != header || !loopMask.valid()) return false;
+                    const IrValue* back = singleHeaderBack(hPhi);
+                    if (back == nullptr) return false;
+                    std::unordered_set<const IrValue*> seen;
+                    if (!reducesToWhenInactive(back, hPhi, loopMask, inside, seen, 0u)) return false;
+                    outBack = back;
+                    return true;
+                };
+                std::unordered_map<const IrBlock*, BoolExpr> exitStayMap;
+                for (const auto& [exitBlock, stay] : waveExits) exitStayMap.emplace(exitBlock, stay);
+                for (const IrBlock* b : inside) {
+                    for (const IrValue* inst : b->Instructions()) {
+                        for (const IrValue* user : inst->Uses()) {
+                            if (inside.contains(user->Parent())) continue;
+                            if (user->Parent() == merge && user->Opcode() == IrOpcode::Phi && loopMask.valid()) continue;
+                            if (isSafeLiveOut(inst, inside)) continue;
+                            const IrValue* hBack = nullptr;
+                            if (!isInvariantHeaderPhi(inst, hBack)) return false;
+                            for (const auto& [exitBlock, stay] : waveExits) {
+                                std::unordered_set<const IrValue*> seen;
+                                if (!reducesToWhenInactive(hBack, inst, stay, inside, seen, 0u)) return false;
+                            }
+                        }
+                    }
+                }
+                for (const IrValue* inst : merge->Instructions()) {
+                    if (inst->Opcode() != IrOpcode::Phi) break;
+                    if (state.laneFoldSkip.contains(inst) || state.laneFoldRoots.contains(inst)) continue;
+                    const IrValue* first = nullptr;
+                    bool allSame = true;
+                    bool allSelect = true;
+                    for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
+                        const IrValue* arg = inst->Argument(a)->Resolve();
+                        if (first == nullptr) first = arg;
+                        else if (!sameValue(arg, first)) allSame = false;
+                        if (arg->HasImmediate() || !isSelectOpcode(arg->Opcode())) allSelect = false;
+                    }
+                    if (allSame || allSelect) continue;
+                    if (!loopMask.valid()) return false;
+                    bool matched = false;
+                    for (const IrValue* hPhi : header->Instructions()) {
+                        if (hPhi->Opcode() != IrOpcode::Phi) break;
+                        const IrValue* hBack = nullptr;
+                        if (!isInvariantHeaderPhi(hPhi, hBack)) continue;
+                        bool edgesOk = true;
+                        for (std::size_t a = 0; a < inst->ArgumentCount(); ++a) {
+                            const IrBlock* pred = inst->PhiBlock(a);
+                            const IrValue* arg = inst->Argument(a)->Resolve();
+                            if (!inside.contains(pred)) {
+                                edgesOk = false;
+                                break;
+                            }
+                            std::unordered_set<const IrValue*> sLoop;
+                            if (!reducesToWhenInactive(arg, hPhi, loopMask, inside, sLoop, 0u)) {
+                                edgesOk = false;
+                                break;
+                            }
+                            if (const auto foundStay = exitStayMap.find(pred); foundStay != exitStayMap.end()) {
+                                std::unordered_set<const IrValue*> sExit;
+                                if (!reducesToWhenInactive(hBack, arg, foundStay->second, inside, sExit, 0u)) {
+                                    edgesOk = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (edgesOk) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) return false;
+                }
+                for (const auto& [exitBlock, stay] : waveExits) {
+                    const auto found = blockInfoMap.find(exitBlock);
+                    if (found != blockInfoMap.end() && found->second->terminator.mergeBlock == InvalidControlFlowId) {
+                        validatedBreaks.insert(exitBlock);
+                    }
+                }
+                return true;
+            };
+            std::unordered_set<const IrBlock*> validatedBreaks;
+            for (std::size_t i = 0; i < blocks.size() && ok; ++i) {
+                if (blocks[i] == nullptr) continue;
+                const auto& info = blockInfo[i];
+                if (!info.terminator.loopHeader) continue;
+                if (info.terminator.mergeBlock == InvalidControlFlowId) {
+                    ok = false;
+                    break;
+                }
+                const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
+                const IrBlock* cont = info.terminator.continueBlock != InvalidControlFlowId ? TargetBlock(state.program, info.terminator.continueBlock) : nullptr;
+                const std::array<const IrBlock*, 1> starts{blocks[i]};
+                const auto inside = collectRegion(starts, merge);
+                bool hasWaveMaskBranch = false;
+                for (const IrBlock* b : inside) {
+                    const auto found = blockInfoMap.find(b);
+                    if (found != blockInfoMap.end() && IsWaveMaskBranch(found->second->terminator.condition)) {
+                        hasWaveMaskBranch = true;
+                        break;
+                    }
+                }
+                if (hasWaveMaskBranch && !checkLoopRegion(blocks[i], inside, merge, cont, validatedBreaks)) ok = false;
+            }
+            for (std::size_t i = 0; i < blocks.size() && ok; ++i) {
+                if (blocks[i] == nullptr) continue;
+                const auto& info = blockInfo[i];
+                if (info.terminator.loopHeader || !IsWaveMaskBranch(info.terminator.condition)) continue;
+                if (validatedBreaks.contains(blocks[i])) continue;
+                if (info.terminator.mergeBlock == InvalidControlFlowId) {
+                    ok = false;
+                    break;
+                }
+                const IrBlock* merge = TargetBlock(state.program, info.terminator.mergeBlock);
+                const auto& succs = blocks[i]->Successors();
+                std::vector<const IrBlock*> starts(succs.begin(), succs.end());
+                const auto inside = collectRegion(starts, merge);
+                const BoolExpr enterMask = enterMaskForBranch(info, merge);
+                if (!checkSelectionRegion(inside, merge, enterMask)) ok = false;
             }
         }
     }
