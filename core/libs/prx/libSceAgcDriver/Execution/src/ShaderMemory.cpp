@@ -495,9 +495,16 @@ struct AllocRangeCache {
     std::array<AllocRangeEntry, 64> entries{};
 };
 
+#if ANYPS5_UNIFIED
+Unified::FastTls<AllocRangeCache> allocCacheTls;
+#else
 thread_local AllocRangeCache allocCache;
+#endif
 
 const AllocRangeEntry* lookupAllocRangeCached(std::uint64_t address, std::uint64_t gen) {
+#if ANYPS5_UNIFIED
+    auto& allocCache = allocCacheTls.Get();
+#endif
     if (allocCache.generation != gen) {
         allocCache.generation = gen;
         allocCache.count = 0;

@@ -1243,8 +1243,14 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
         return prepareWithPause(fallbackHash);
     }
     constexpr std::size_t Slots = 1024;
-    thread_local std::vector<PreparedMemoEntry> entries(Slots);
-    thread_local std::vector<std::uint64_t> key;
+    struct PreparedMemoCache {
+        std::vector<PreparedMemoEntry> entries{Slots};
+        std::vector<std::uint64_t> key;
+    };
+    static FastTls<PreparedMemoCache> memoCacheTls;
+    auto& memoCache = memoCacheTls.Get();
+    auto& entries = memoCache.entries;
+    auto& key = memoCache.key;
     ShaderRecompiler::BuildPreparedShaderKey(request, key);
     std::uint64_t hash = 0xcbf29ce484222325ull ^ reinterpret_cast<std::uintptr_t>(request.shader.code.data());
     for (const auto word : key) hash = (hash ^ word) * 0x100000001b3ull;
@@ -1300,7 +1306,8 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     std::uint64_t ordinalSlot = 0;
     const auto readMode = canMemo ? ReadLists::CurrentMode() : ReadLists::Mode::Off;
     ReadLists::StageKey readKey;
-    thread_local ReadListHit readHit;
+    static FastTls<ReadListHit> readHitTls;
+    auto& readHit = readHitTls.Get();
     readHit.list.reset();
     if (canMemo) {
         auto& table = captureMemoTable();

@@ -341,7 +341,7 @@ struct MetadataClears::PoolCache {
     VkDevice device = VK_NULL_HANDLE;
     PFN_vkDestroyDescriptorPool destroyPool = nullptr;
     PFN_vkResetDescriptorPool resetPool = nullptr;
-    std::mutex mutex;
+    SrwMutex mutex;
     std::vector<VkDescriptorPool> freePools;
     bool alive = true;
 

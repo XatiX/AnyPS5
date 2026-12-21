@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Residency.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -192,28 +193,28 @@ bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
     return it != ranges.end() && size <= it->second.end - address;
 }
 
-thread_local std::uint32_t imageBindDepth = 0;
-thread_local std::uint64_t imageBindFirst = 0;
-thread_local std::uint64_t imageBindEnd = 0;
+FastTlsScalar imageBindDepthTls;
+FastTlsScalar imageBindFirstTls;
+FastTlsScalar imageBindEndTls;
 
 Residency::ImageBinds::ImageBinds(std::uint64_t address, std::uint64_t bytes) {
-    ++imageBindDepth;
-    imageBindFirst = address;
-    imageBindEnd = address + bytes;
+    ++imageBindDepthTls.Get();
+    imageBindFirstTls.Get() = address;
+    imageBindEndTls.Get() = address + bytes;
 }
 
 Residency::ImageBinds::~ImageBinds() {
-    --imageBindDepth;
+    --imageBindDepthTls.Get();
 }
 
 bool Residency::ImageBinds::Active() {
-    return imageBindDepth != 0u;
+    return imageBindDepthTls.Get() != 0u;
 }
 
 std::optional<Chunk> Residency::take(std::uint64_t address) {
     std::optional<std::uint32_t> pick;
     std::size_t fewest = std::numeric_limits<std::size_t>::max();
-    const std::uint8_t images = imageBindDepth != 0u && address >= imageBindFirst && address + ChunkBytes <= imageBindEnd ? 1u : 0u;
+    const std::uint8_t images = imageBindDepthTls.Get() != 0u && address >= imageBindFirstTls.Get() && address + ChunkBytes <= imageBindEndTls.Get() ? 1u : 0u;
     for (std::uint32_t pool = 0; pool < poolFree.size(); ++pool) {
         const auto available = poolFree[pool].size();
         if (available != 0u && available < fewest && poolImages[pool] == images) {

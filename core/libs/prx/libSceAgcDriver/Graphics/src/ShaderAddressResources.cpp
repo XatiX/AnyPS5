@@ -9,6 +9,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#include <shared_mutex>
+#endif
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -161,12 +165,20 @@ std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32
 }
 
 bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
+#if ANYPS5_UNIFIED
+    static Unified::SrwMutex mutex;
+#else
     static std::mutex mutex;
+#endif
     static std::map<std::pair<std::uint64_t, std::uint64_t>, bool> known;
     const auto hash = spirv.ContentHash();
     const std::pair key{hash.low, hash.high};
     {
+#if ANYPS5_UNIFIED
+        std::shared_lock lock(mutex);
+#else
         std::lock_guard lock(mutex);
+#endif
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
     const bool stores = SpirvStoresThroughAddresses(spirv.Words());
@@ -176,12 +188,20 @@ bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
 }
 
 bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t set, std::uint32_t binding) {
+#if ANYPS5_UNIFIED
+    static Unified::SrwMutex mutex;
+#else
     static std::mutex mutex;
+#endif
     static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>, bool> known;
     const auto hash = spirv.ContentHash();
     const std::tuple key{hash.low, hash.high, set, binding};
     {
+#if ANYPS5_UNIFIED
+        std::shared_lock lock(mutex);
+#else
         std::lock_guard lock(mutex);
+#endif
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
     const bool reportOnly = SpirvFaultReportOnly(spirv.Words(), set, binding);
@@ -200,12 +220,20 @@ std::uint64_t hashGuestBases(std::span<const KnownBufferGuestBase> guestBases) {
 }
 
 SpirvKnownBufferAnalysis analyzeKnownBuffersCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownBufferDword, std::uint32_t knownBufferCount, std::span<const KnownBufferGuestBase> guestBases) {
+#if ANYPS5_UNIFIED
+    static Unified::SrwMutex mutex;
+#else
     static std::mutex mutex;
+#endif
     static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t>, SpirvKnownBufferAnalysis> known;
     const auto hash = spirv.ContentHash();
     const std::tuple key{hash.low, hash.high, knownBufferDword, knownBufferCount, hashGuestBases(guestBases)};
     {
+#if ANYPS5_UNIFIED
+        std::shared_lock lock(mutex);
+#else
         std::lock_guard lock(mutex);
+#endif
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
     const auto analysis = SpirvAnalyzeKnownBuffers(spirv.Words(), knownBufferDword, knownBufferCount, guestBases);

@@ -41,13 +41,33 @@ std::size_t Held(const FreeBlock* block, std::size_t sizeClass) noexcept {
     return sizeClass * Granule + (block->link & HeldBits) + 1;
 }
 
+struct MediumFreeBlock {
+    MediumFreeBlock* next;
+    std::size_t held;
+};
+
+constexpr std::size_t ThreadMediumBuckets = 5;
+constexpr std::uint32_t MediumTrimInterval = 1u << 12;
+
+constexpr std::uint8_t ThreadMediumDepth(std::size_t bucket) {
+    if (bucket < 2) return 8;
+    if (bucket < 4) return 4;
+    return 2;
+}
+
 struct Cache {
     FreeBlock* heads[Classes];
     std::uint16_t counts[Classes];
     std::uint8_t touched[Classes];
     std::size_t largeBytes;
     std::uint32_t largeOperations;
+    MediumFreeBlock* mediumHeads[ThreadMediumBuckets];
+    std::uint8_t mediumCounts[ThreadMediumBuckets];
+    std::uint8_t mediumTouched[ThreadMediumBuckets];
+    std::uint32_t mediumOperations;
 };
+
+Cache* CurrentCache() noexcept;
 
 constexpr std::size_t DepotSlots = 64;
 constexpr std::size_t DepotClassBytes = 256 * 1024;
@@ -86,11 +106,6 @@ struct alignas(64) Depot {
 
 Depot depots[SharedClasses];
 
-struct MediumFreeBlock {
-    MediumFreeBlock* next;
-    std::size_t held;
-};
-
 struct alignas(64) MediumDepot {
     SRWLOCK lock = SRWLOCK_INIT;
     MediumFreeBlock* head = nullptr;
@@ -99,8 +114,33 @@ struct alignas(64) MediumDepot {
 
 MediumDepot mediumDepots[MediumBuckets];
 
+void TrimMedium(Cache* cache) noexcept {
+    for (std::size_t bucket = 0; bucket < ThreadMediumBuckets; ++bucket) {
+        if (cache->mediumTouched[bucket] != 0) {
+            cache->mediumTouched[bucket] = 0;
+            continue;
+        }
+        while (MediumFreeBlock* block = cache->mediumHeads[bucket]) {
+            cache->mediumHeads[bucket] = block->next;
+            std::free(block);
+        }
+        cache->mediumCounts[bucket] = 0;
+    }
+}
+
 void* TakeMedium(std::size_t bytes) noexcept {
     const auto bucket = MediumBucketIndex(bytes);
+    if (bucket < ThreadMediumBuckets) {
+        if (auto* cache = CurrentCache()) {
+            while (MediumFreeBlock* block = cache->mediumHeads[bucket]) {
+                cache->mediumHeads[bucket] = block->next;
+                --cache->mediumCounts[bucket];
+                cache->mediumTouched[bucket] = 1;
+                if (block->held >= bytes || _msize(block) >= bytes) return block;
+                std::free(block);
+            }
+        }
+    }
     auto& depot = mediumDepots[bucket];
     while (depot.count.load(std::memory_order_relaxed) != 0u) {
         AcquireSRWLockExclusive(&depot.lock);
@@ -119,10 +159,22 @@ void* TakeMedium(std::size_t bytes) noexcept {
 
 bool KeepMedium(void* raw, std::size_t held) noexcept {
     const auto bucket = MediumBucketIndex(held);
+    auto* block = static_cast<MediumFreeBlock*>(raw);
+    if (bucket < ThreadMediumBuckets) {
+        if (auto* cache = CurrentCache()) {
+            if ((++cache->mediumOperations & (MediumTrimInterval - 1u)) == 0u) TrimMedium(cache);
+            if (cache->mediumCounts[bucket] < ThreadMediumDepth(bucket)) {
+                block->next = cache->mediumHeads[bucket];
+                block->held = held;
+                cache->mediumHeads[bucket] = block;
+                ++cache->mediumCounts[bucket];
+                return true;
+            }
+        }
+    }
     const auto limit = static_cast<std::uint32_t>(MediumBucketLimit(bucket));
     auto& depot = mediumDepots[bucket];
     if (depot.count.load(std::memory_order_relaxed) >= limit) return false;
-    auto* block = static_cast<MediumFreeBlock*>(raw);
     AcquireSRWLockExclusive(&depot.lock);
     const auto current = depot.count.load(std::memory_order_relaxed);
     const bool kept = current < limit;
@@ -171,6 +223,13 @@ void Drain(Cache* cache) noexcept {
             std::free(block);
         }
         cache->counts[sizeClass] = 0;
+    }
+    for (std::size_t bucket = 0; bucket < ThreadMediumBuckets; ++bucket) {
+        while (MediumFreeBlock* block = cache->mediumHeads[bucket]) {
+            cache->mediumHeads[bucket] = block->next;
+            std::free(block);
+        }
+        cache->mediumCounts[bucket] = 0;
     }
 }
 

@@ -208,12 +208,12 @@ public:
     static MemoryCore& Get();
 
     static std::uint64_t& ThreadParkedNanoseconds() {
-        thread_local std::uint64_t parked = 0;
-        return parked;
+        static FastTlsScalar parked;
+        return parked.Get();
     }
     static std::uint64_t& ThreadReadBackNanoseconds() {
-        thread_local std::uint64_t readBack = 0;
-        return readBack;
+        static FastTlsScalar readBack;
+        return readBack.Get();
     }
     struct FlushCosts {
         std::uint64_t lockWait = 0;
@@ -221,8 +221,8 @@ public:
         std::uint64_t protect = 0;
     };
     static FlushCosts& ThreadFlushCosts() {
-        thread_local FlushCosts costs;
-        return costs;
+        static FastTls<FlushCosts> costs;
+        return costs.Get();
     }
 
     class OpensOwnedReads {

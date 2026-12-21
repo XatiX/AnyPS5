@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include <algorithm>
 #include <bit>
@@ -1784,8 +1785,8 @@ std::size_t PageTable::DirtyPages() const {
 }
 
 std::uint64_t& StreamProgram() {
-    thread_local std::uint64_t program = 0;
-    return program;
+    static FastTlsScalar program;
+    return program.Get();
 }
 
 void PageTable::noteStreamWrite(Region& region, std::uint64_t page) {
@@ -2206,7 +2207,8 @@ std::vector<DirtyRange> PageTable::WatchedRuns() const {
 std::vector<DirtyRange> PageTable::WatchedRunsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) const {
     std::vector<DirtyRange> runs;
     if (spans.empty() || totalWatchedPages.load(std::memory_order_acquire) == 0u) return runs;
-    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> mergedWatchedSpans;
+    static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> mergedWatchedSpansTls;
+    auto& mergedWatchedSpans = mergedWatchedSpansTls.Get();
     mergedWatchedSpans.clear();
     for (const auto& [address, size] : spans) {
         if (size == 0u) continue;

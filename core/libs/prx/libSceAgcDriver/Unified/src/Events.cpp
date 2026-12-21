@@ -9,7 +9,7 @@ namespace AgcDriver::Unified::Events {
 
 namespace {
 
-thread_local std::uint64_t threadNotes = 0;
+FastTlsScalar threadNotesTls;
 
 bool fastChangelogEnabled() {
     static const bool on = [] {
@@ -22,7 +22,7 @@ bool fastChangelogEnabled() {
 }
 
 std::uint64_t ThreadNotes() {
-    return threadNotes;
+    return threadNotesTls.Get();
 }
 
 std::uint64_t StripedCount::Sum() const noexcept {
@@ -146,7 +146,7 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
     if (bytes == 0) return Serial();
     const auto epoch = serial.fetch_add(1, std::memory_order_acq_rel) + 1;
     notes.Add();
-    ++threadNotes;
+    ++threadNotesTls.Get();
     const auto first = address / BucketBytes;
     const auto last = (address + bytes - 1) / BucketBytes;
     const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
@@ -384,21 +384,22 @@ ChangeLogCounts ChangeLog::Counts() const {
 
 namespace {
 
-thread_local std::uintptr_t storeOwner = 0;
+FastTlsScalar storeOwnerTls;
 
 void noteStore(std::uint64_t address, std::uint64_t bytes) {
-    if (storeOwner == 0u) Downgrades::WatchTouch("a guest store", address, bytes);
-    Shared().Note(address, bytes, storeOwner, "guest store");
+    const auto owner = static_cast<std::uintptr_t>(storeOwnerTls.Get());
+    if (owner == 0u) Downgrades::WatchTouch("a guest store", address, bytes);
+    Shared().Note(address, bytes, owner, "guest store");
 }
 
 }
 
-StoreOwner::StoreOwner(std::uintptr_t owner) : previous(storeOwner) {
-    storeOwner = owner;
+StoreOwner::StoreOwner(std::uintptr_t owner) : previous(static_cast<std::uintptr_t>(storeOwnerTls.Get())) {
+    storeOwnerTls.Get() = static_cast<std::uint64_t>(owner);
 }
 
 StoreOwner::~StoreOwner() {
-    storeOwner = previous;
+    storeOwnerTls.Get() = static_cast<std::uint64_t>(previous);
 }
 
 ChangeLog& Shared() {

@@ -85,16 +85,27 @@ bool Installed() {
 
 namespace {
 
+struct RangePairHash {
+    std::size_t operator()(const std::pair<std::uint64_t, std::uint64_t>& value) const noexcept {
+        return static_cast<std::size_t>((value.first * 0x9e3779b97f4a7c15ull) ^ (value.second * 0xbf58476d1ce4e5b9ull));
+    }
+};
+
 bool registerRange(std::uint64_t begin, std::uint64_t end) {
     if (begin == 0 || end <= begin) return false;
-    static std::mutex seenMutex;
-    static std::map<std::pair<std::uint64_t, std::uint64_t>, bool>& seen = *new std::map<std::pair<std::uint64_t, std::uint64_t>, bool>();
+    static SrwMutex seenMutex;
+    static auto& seen = *new std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, bool, RangePairHash>();
     const auto first = begin & ~(PageBytes - 1);
     const auto last = (end + PageBytes - 1) & ~(PageBytes - 1);
+    const std::pair key{first, last};
+    {
+        std::shared_lock lock(seenMutex);
+        if (const auto found = seen.find(key); found != seen.end()) return found->second;
+    }
     const bool inside = GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), static_cast<std::size_t>(last - first));
     {
         std::lock_guard lock(seenMutex);
-        if (!seen.emplace(std::pair{first, last}, inside).second) return inside;
+        if (!seen.emplace(key, inside).second) return inside;
     }
     if (!inside) {
         Counts().outsideArena.fetch_add(1, std::memory_order_relaxed);
@@ -110,15 +121,15 @@ bool registerRange(std::uint64_t begin, std::uint64_t end) {
 
 std::atomic<std::uint32_t> activeConsumePublishes{0};
 std::atomic<std::uint32_t> consumePublishWaiters{0};
-thread_local std::uint32_t localConsumePublishDepth = 0;
+FastTlsScalar localConsumePublishDepthTls;
 
 struct ConsumePublishScope {
     ConsumePublishScope() noexcept {
-        ++localConsumePublishDepth;
+        ++localConsumePublishDepthTls.Get();
         activeConsumePublishes.fetch_add(1u, std::memory_order_seq_cst);
     }
     ~ConsumePublishScope() noexcept {
-        --localConsumePublishDepth;
+        --localConsumePublishDepthTls.Get();
         activeConsumePublishes.fetch_sub(1u, std::memory_order_seq_cst);
         if (consumePublishWaiters.load(std::memory_order_seq_cst) != 0u) activeConsumePublishes.notify_all();
     }
@@ -128,11 +139,13 @@ struct ConsumePublishScope {
 
 void waitForConsumePublishes() noexcept {
     auto seen = activeConsumePublishes.load(std::memory_order_acquire);
-    if (seen <= localConsumePublishDepth) return;
+    if (seen == 0u) return;
+    const auto localDepth = static_cast<std::uint32_t>(localConsumePublishDepthTls.Get());
+    if (seen <= localDepth) return;
     if ((Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex()) return;
     consumePublishWaiters.fetch_add(1u, std::memory_order_seq_cst);
     seen = activeConsumePublishes.load(std::memory_order_seq_cst);
-    while (seen > localConsumePublishDepth) {
+    while (seen > localDepth) {
         activeConsumePublishes.wait(seen, std::memory_order_acquire);
         seen = activeConsumePublishes.load(std::memory_order_acquire);
     }
@@ -248,7 +261,7 @@ bool coreCoversWrites(std::uintptr_t address, std::size_t bytes) {
 }
 
 struct WriteAudit {
-    std::mutex mutex;
+    SrwMutex mutex;
     std::unordered_map<std::uint64_t, std::uint64_t> hashes;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> reported;
     std::atomic<std::uint64_t> pages{0};
@@ -663,8 +676,23 @@ void NoteGpuWrites(GuestRanges ranges) {
         }
     }
     if (ranges.empty() || !ResidentDrawInputs() || !Installed()) return;
-    static std::mutex markedMutex;
+    static SrwMutex markedMutex;
     static auto& marked = *new std::map<std::uint64_t, std::uint64_t>();
+    {
+        std::shared_lock sharedLock(markedMutex);
+        bool allMarked = true;
+        for (auto [begin, end] : ranges) {
+            if (end <= begin) continue;
+            begin &= ~(PageBytes - 1);
+            end = (end + PageBytes - 1) & ~(PageBytes - 1);
+            auto next = marked.upper_bound(begin);
+            if (next == marked.begin() || std::prev(next)->second < end) {
+                allMarked = false;
+                break;
+            }
+        }
+        if (allMarked) return;
+    }
     std::lock_guard lock(markedMutex);
     for (auto [begin, end] : ranges) {
         if (end <= begin) continue;

@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
@@ -18,6 +19,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <shared_mutex>
 #include <unordered_map>
 
 namespace AgcDriver::Unified::Resolve::Plans {
@@ -35,7 +37,7 @@ struct Entry {
 };
 
 struct Shard {
-    std::mutex mutex;
+    SrwMutex mutex;
     std::unordered_map<std::uint64_t, Entry> entries;
 };
 
@@ -60,7 +62,7 @@ struct Counters {
     std::array<std::atomic<std::uint64_t>, Checks> checks{};
     std::array<std::atomic<std::uint64_t>, Counts> counts{};
     std::array<std::atomic<std::uint64_t>, Misses> total{};
-    std::mutex reasonMutex;
+    SrwMutex reasonMutex;
     std::map<std::string, std::uint64_t> reasons;
 };
 
@@ -336,7 +338,26 @@ void NoteFlip() {
 Found Lookup(std::uint64_t key, std::uint64_t frame) {
     Found found;
     auto& shard = shardOf(key);
+    bool needsPrune = false;
     {
+        std::shared_lock lock(shard.mutex);
+        const auto at = shard.entries.find(key);
+        if (at == shard.entries.end()) return found;
+        const auto& entry = at->second;
+        if (entry.poisonedUntil > frame) {
+            found.poisoned = true;
+            return found;
+        }
+        for (const auto& plan : entry.plans) {
+            if (plan == nullptr || (plan->refusal != nullptr && plan->until <= frame)) {
+                needsPrune = true;
+                continue;
+            }
+            if (found.count < Ways) found.plans[found.count++] = plan;
+        }
+    }
+    if (needsPrune) {
+        found = {};
         std::lock_guard lock(shard.mutex);
         const auto at = shard.entries.find(key);
         if (at == shard.entries.end()) return found;
@@ -644,7 +665,8 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
         std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
         std::vector<std::uint32_t> pattern;
     };
-    thread_local ReplayScratch scratch;
+    static FastTls<ReplayScratch> scratchTls;
+    auto& scratch = scratchTls.Get();
     auto& userData = scratch.userData;
     auto& vertices = scratch.vertices;
     auto& reads = scratch.reads;

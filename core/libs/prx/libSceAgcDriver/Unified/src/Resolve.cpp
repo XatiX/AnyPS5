@@ -336,7 +336,7 @@ struct PendingWriters {
     static constexpr std::size_t CapturedBound = 512;
     static constexpr std::uint64_t CapturedGrain = 0x10000;
     static constexpr std::uint64_t LargeBytes = std::uint64_t{16} << 20u;
-    std::mutex mutex;
+    SrwMutex mutex;
     std::deque<PendingWriter> writers;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> captured;
     std::map<std::uint32_t, QueueWrites> queues;
@@ -355,7 +355,15 @@ bool tracksWriters() {
     return tracks;
 }
 
-thread_local std::uint32_t resolvingQueue = ~0u;
+FastTlsScalar resolvingQueueTls;
+
+std::uint32_t currentResolvingQueue() noexcept {
+    return static_cast<std::uint32_t>(resolvingQueueTls.Get() ^ ~std::uint64_t{0});
+}
+
+void setResolvingQueue(std::uint32_t queue) noexcept {
+    resolvingQueueTls.Get() = static_cast<std::uint64_t>(queue) ^ ~std::uint64_t{0};
+}
 
 bool capturedOverlaps(const PendingWriters& all, std::uint64_t begin, std::uint64_t end) {
     return std::ranges::any_of(all.captured, [&](const auto& range) { return range.first < end && begin < range.second; });
@@ -394,7 +402,7 @@ struct SegmentCensus {
         std::uint32_t dispatches = 0;
     };
     static constexpr std::size_t Sizes = 5;
-    std::mutex mutex;
+    SrwMutex mutex;
     std::unordered_map<std::uint32_t, Run> open;
     std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 2> now;
     std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 2> before;
@@ -418,7 +426,7 @@ SegmentCensus& segmentCensus() {
 struct RepeatCensus {
     static constexpr std::size_t Levels = 7;
     static constexpr std::size_t Depth = 4;
-    std::mutex mutex;
+    SrwMutex mutex;
     std::size_t framesHeld = 0;
     std::array<std::unordered_map<std::uint64_t, std::uint32_t>, Levels> now;
     std::array<std::array<std::unordered_map<std::uint64_t, std::uint32_t>, Levels>, Depth> before;
@@ -917,7 +925,7 @@ bool hasPendingWriters(std::uint32_t queue) {
 }
 
 struct CatchUp {
-    std::mutex mutex;
+    SrwMutex mutex;
     std::map<std::uint32_t, std::pair<std::uint64_t, std::uint32_t>> lastPushed;
     std::atomic<std::uint64_t> waits{0}, timeouts{0};
 };
@@ -1023,8 +1031,8 @@ struct BuiltDrawJob {
     std::uint64_t readBackNanoseconds = 0;
     MemoryCore::FlushCosts flushCosts;
     std::atomic<bool> done{false};
-    std::mutex doneMutex;
-    std::condition_variable doneCv;
+    SrwMutex doneMutex;
+    SrwCondVar doneCv;
 };
 
 class ProgramBuilderPool {
@@ -1065,7 +1073,7 @@ private:
             const auto costsBefore = ShaderMemory::ThreadCostsOf();
             const auto readBackBefore = MemoryCore::ThreadReadBackNanoseconds();
             const auto flushBefore = MemoryCore::ThreadFlushCosts();
-            resolvingQueue = job->operation.queue;
+            setResolvingQueue(job->operation.queue);
             try {
                 ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
                 if (job->dispatch) {
@@ -1079,7 +1087,7 @@ private:
                 job->built = false;
                 job->reason = error.what();
             }
-            resolvingQueue = ~0u;
+            setResolvingQueue(~0u);
             job->parkedNanoseconds = MemoryCore::ThreadParkedNanoseconds() - parkedBefore;
             const auto& costsAfter = ShaderMemory::ThreadCostsOf();
             job->readBackNanoseconds = MemoryCore::ThreadReadBackNanoseconds() - readBackBefore;
@@ -1096,8 +1104,8 @@ private:
         }
     }
 
-    std::mutex mutex;
-    std::condition_variable cv;
+    SrwMutex mutex;
+    SrwCondVar cv;
     std::deque<std::shared_ptr<BuiltDrawJob>> queue;
     std::function<void(std::uint32_t)> committed;
     bool started = false;
@@ -1299,11 +1307,11 @@ public:
                 const auto loadStarted = queueLoadStart();
                 std::lock_guard lock(mutex);
                 const QueueLoadScope loadScope(operation.queue, true, loadStarted);
-                resolvingQueue = operation.queue;
+                setResolvingQueue(operation.queue);
                 const auto costStarted = Downgrades::CostStart();
                 dispatch = resolveDispatch(operation, state);
                 if (costStarted != 0 && dispatch != nullptr && !dispatch->stages.empty()) Downgrades::NoteCost(dispatch->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
-                resolvingQueue = ~0u;
+                setResolvingQueue(~0u);
                 device = attached;
                 bound = context.get();
             }
@@ -1395,11 +1403,11 @@ public:
             const auto loadStarted = queueLoadStart();
             std::lock_guard lock(mutex);
             const QueueLoadScope loadScope(operation.queue, false, loadStarted);
-            resolvingQueue = operation.queue;
+            setResolvingQueue(operation.queue);
             const auto costStarted = Downgrades::CostStart();
             draw = resolve(operation, state);
             if (costStarted != 0 && draw != nullptr && !draw->stages.empty()) Downgrades::NoteCost(draw->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
-            resolvingQueue = ~0u;
+            setResolvingQueue(~0u);
         }
         noteWriters(operation, draw.get());
         if (Loop::OwnsLoop()) {
@@ -1448,7 +1456,8 @@ public:
     };
 
     static std::optional<Heap::Span> decodedSpanCached(const std::array<std::uint32_t, 8>& words) {
-        thread_local std::array<DecodedSpanEntry, 512> cache{};
+        static FastTls<std::array<DecodedSpanEntry, 512>> cacheTls;
+        auto& cache = cacheTls.Get();
         std::uint64_t h = 0xcbf29ce484222325ull;
         for (const auto w : words) h = (h ^ w) * 0x100000001b3ull;
         auto& entry = cache[(h ^ (h >> 32u)) & (cache.size() - 1u)];
@@ -1610,10 +1619,10 @@ private:
     std::array<std::atomic<std::uint64_t>, SampledClassCount> sampledAhead{};
     std::array<std::atomic<std::uint64_t>, SampledClassCount> sampledAtRecord{};
     std::array<std::atomic<std::uint64_t>, ChoiceCount> viewChoices{};
-    std::mutex refusalMutex;
+    SrwMutex refusalMutex;
     std::string lastRefusal;
     std::set<std::string> thrown;
-    std::mutex recordMutex;
+    SrwMutex recordMutex;
     std::uint64_t storageRecords = 0;
     std::uint64_t storageRecordRefusals = 0;
     std::map<std::string, std::uint64_t> recordRefusalReasons;
@@ -2114,10 +2123,10 @@ private:
         }
     }
 
-    std::mutex& commitMutexFor(std::uint32_t queue) {
+    SrwMutex& commitMutexFor(std::uint32_t queue) {
         std::lock_guard pendingLock(pendingMutex);
         auto& slot = commitMutexes[queue];
-        if (slot == nullptr) slot = std::make_unique<std::mutex>();
+        if (slot == nullptr) slot = std::make_unique<SrwMutex>();
         return *slot;
     }
 
@@ -2203,7 +2212,7 @@ private:
         laneWaitTotals = {};
     }
 
-    std::mutex laneWaitMutex;
+    SrwMutex laneWaitMutex;
     std::unordered_map<std::uint64_t, LaneWaitTally> laneWaits;
     LaneWaitTally laneWaitTotals;
     std::int64_t laneWaitReported = 0;
@@ -2242,8 +2251,8 @@ private:
     void commitReady(std::uint32_t queue) {
         auto& commitMutex = commitMutexFor(queue);
         std::lock_guard commitLock(commitMutex);
-        const auto previous = resolvingQueue;
-        resolvingQueue = queue;
+        const auto previous = currentResolvingQueue();
+        setResolvingQueue(queue);
         for (;;) {
             std::shared_ptr<BuiltDrawJob> waitFor;
             auto job = takeReady(queue, 0u, waitFor);
@@ -2258,7 +2267,7 @@ private:
                 notePushed(job->operation);
             }
         }
-        resolvingQueue = previous;
+        setResolvingQueue(previous);
     }
 
     void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false, const char* why = nullptr) {
@@ -2990,7 +2999,8 @@ private:
             std::uint64_t mapped = 0;
             bool known = false;
         };
-        thread_local std::array<Entry, 4096> cache{};
+        static FastTls<std::array<Entry, 4096>> cacheTls;
+        auto& cache = cacheTls.Get();
         static const bool cachesMisses = std::getenv("APS5_RECODE_KNOWN_READ_RETRY_MISSES") == nullptr;
         auto& residency = ResidencyService::Get();
         const auto frame = residency.Frame();
@@ -3020,8 +3030,29 @@ private:
         const bool anyWrittenKnown = std::ranges::any_of(known, [](const ShaderRecompiler::KnownBuffer& info) { return info.written && !info.Pointer(); });
         std::uint64_t writeOnlyMask = 0ull;
         if (anyWrittenKnown && variant.info.bindings.knownBufferCount != 0u) {
-            const auto guestBases = Graphics::CollectKnownBufferGuestBases(variant.info, plan);
-            writeOnlyMask = Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, variant.info.bindings.KnownBufferDword(), variant.info.bindings.knownBufferCount, guestBases);
+            struct WriteOnlyCacheEntry {
+                std::uint64_t hashLo = 0;
+                std::uint64_t hashHi = 0;
+                const ShaderRecompiler::IrResourcePlan* plan = nullptr;
+                std::uint32_t knownDword = 0;
+                std::uint32_t knownCount = 0;
+                std::uint64_t mask = 0;
+                bool valid = false;
+            };
+            static FastTls<std::array<WriteOnlyCacheEntry, 256>> writeOnlyCacheTls;
+            auto& writeOnlyCache = writeOnlyCacheTls.Get();
+            const auto spirvHash = variant.artifact.spirv.ContentHash();
+            const auto knownDword = variant.info.bindings.KnownBufferDword();
+            const auto knownCount = variant.info.bindings.knownBufferCount;
+            const auto slot = static_cast<std::size_t>((spirvHash.low ^ (spirvHash.low >> 17u) ^ (reinterpret_cast<std::uintptr_t>(plan) >> 5u) ^ knownDword ^ (knownCount << 4u)) & 255u);
+            auto& entry = writeOnlyCache[slot];
+            if (entry.valid && entry.hashLo == spirvHash.low && entry.hashHi == spirvHash.high && entry.plan == plan && entry.knownDword == knownDword && entry.knownCount == knownCount) {
+                writeOnlyMask = entry.mask;
+            } else {
+                const auto guestBases = Graphics::CollectKnownBufferGuestBases(variant.info, plan);
+                writeOnlyMask = Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, knownDword, knownCount, guestBases);
+                entry = {spirvHash.low, spirvHash.high, plan, knownDword, knownCount, writeOnlyMask, true};
+            }
         }
         const bool memoActive = knownMemo != nullptr && knownBufferMemoEnabled();
         const std::uint64_t removals = memoActive ? ResidencyService::Get().Removals() : 0u;
@@ -3291,7 +3322,7 @@ private:
         }
     }
 
-    std::mutex mutex;
+    SrwMutex mutex;
     Mutex attachmentMutex;
     std::shared_ptr<VulkanDevice> attached;
     std::atomic<const VulkanDevice*> attachedDevice{nullptr};
@@ -3330,11 +3361,11 @@ private:
             inFlightQueueCounts[queue].fetch_add(1u, std::memory_order_release);
         }
     }
-    std::mutex pendingMutex;
+    SrwMutex pendingMutex;
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
-    std::map<std::uint32_t, std::unique_ptr<std::mutex>> commitMutexes;
-    std::mutex commitThreadMutex;
-    std::condition_variable commitThreadCv;
+    std::map<std::uint32_t, std::unique_ptr<SrwMutex>> commitMutexes;
+    SrwMutex commitThreadMutex;
+    SrwCondVar commitThreadCv;
     std::set<std::uint32_t> commitAsked;
     bool commitThreadStarted = false;
     ProgramBuilderPool builderPool;
@@ -3453,9 +3484,9 @@ void consumeInput(const Operation& operation, const ResolveInput& input) {
 
 struct ResolveJobs {
     static constexpr std::size_t Bound = 4096;
-    std::mutex mutex;
-    std::condition_variable ready;
-    std::condition_variable room;
+    SrwMutex mutex;
+    SrwCondVar ready;
+    SrwCondVar room;
     std::deque<std::pair<Operation, ResolveInput>> jobs;
     bool started = false;
     std::uint64_t done = 0;
@@ -3525,12 +3556,13 @@ void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes) {
         const auto high = end != nullptr && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : ~0ull;
         return std::pair<std::uint64_t, std::uint64_t>{low, high};
     }();
-    if (bytes == 0u || !tracksWriters() || resolvingQueue == ~0u || address >= window.second || address + bytes <= window.first) return;
+    const auto queue = currentResolvingQueue();
+    if (bytes == 0u || !tracksWriters() || queue == ~0u || address >= window.second || address + bytes <= window.first) return;
     auto& all = pendingWriters();
     const auto begin = address & ~(PendingWriters::CapturedGrain - 1u);
     const auto end = (address + bytes + PendingWriters::CapturedGrain - 1u) & ~(PendingWriters::CapturedGrain - 1u);
     std::lock_guard lock(all.mutex);
-    const auto found = all.queues.find(resolvingQueue);
+    const auto found = all.queues.find(queue);
     if (found == all.queues.end()) return;
     auto& writes = found->second;
     pruneQueueWrites(writes);
@@ -3542,7 +3574,7 @@ void NoteCaptureHazard(std::uint64_t address, std::uint64_t bytes) {
     }
     if (!pending || capturedOverlaps(all, begin, end)) return;
     all.hazards.fetch_add(1, std::memory_order_relaxed);
-    if (all.captured.size() < 40u) std::fprintf(stderr, "[recode-capture-hazard] queue 0x%x captures 0x%llx+0x%llx while an earlier resolved write to it is not recorded yet\n", resolvingQueue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
+    if (all.captured.size() < 40u) std::fprintf(stderr, "[recode-capture-hazard] queue 0x%x captures 0x%llx+0x%llx while an earlier resolved write to it is not recorded yet\n", queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
     for (auto& range : all.captured) {
         if (range.first <= end && begin <= range.second) {
             range = {std::min(range.first, begin), std::max(range.second, end)};

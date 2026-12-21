@@ -331,7 +331,8 @@ std::uint64_t ProgramHash(std::uint64_t codeAddress) {
         std::uint64_t hash = 0;
         bool valid = false;
     };
-    thread_local std::array<LocalHashEntry, 64> localCache{};
+    static FastTls<std::array<LocalHashEntry, 64>> localCacheTls;
+    auto& localCache = localCacheTls.Get();
     const auto slot = static_cast<std::size_t>((codeAddress * 11400714819323198485ull) >> 58u) & 63u;
     if (localCache[slot].valid && localCache[slot].address == codeAddress) return localCache[slot].hash;
     static SrwMutex mutex;
@@ -807,16 +808,16 @@ void RefuseExistingPath(std::uint64_t codeAddress, std::string_view work, std::s
 
 namespace {
 
-thread_local std::uint64_t currentProgram = 0;
+FastTlsScalar currentProgramTls;
 
 }
 
-ProgramScope::ProgramScope(std::uint64_t codeAddress) : previous(currentProgram) {
-    currentProgram = codeAddress;
+ProgramScope::ProgramScope(std::uint64_t codeAddress) : previous(currentProgramTls.Get()) {
+    currentProgramTls.Get() = codeAddress;
 }
 
 ProgramScope::~ProgramScope() {
-    currentProgram = previous;
+    currentProgramTls.Get() = previous;
 }
 
 void DumpModule(std::uint64_t codeAddress, std::uint64_t module, std::span<const std::uint32_t> words) {
@@ -850,8 +851,9 @@ void NotePipeline(std::uint64_t pipeline, std::uint64_t codeAddress, std::uint64
 }
 
 void NoteCurrent(Kind kind, std::uint32_t binding, std::string_view detail) {
-    if (!Active() || currentProgram == 0u) return;
-    Note(currentProgram, kind, binding, detail);
+    const auto program = currentProgramTls.Get();
+    if (!Active() || program == 0u) return;
+    Note(program, kind, binding, detail);
 }
 
 void Report() {

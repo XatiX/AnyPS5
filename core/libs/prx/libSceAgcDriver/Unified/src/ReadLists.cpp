@@ -1602,7 +1602,11 @@ std::shared_ptr<const Shape> ShapeFor(const std::shared_ptr<const ShaderRecompil
         const char* refusal = nullptr;
     };
     constexpr std::size_t Slots = 256;
-    thread_local std::vector<Slot> slots(Slots);
+    struct ShapeSlotsCache {
+        std::vector<Slot> slots{Slots};
+    };
+    static FastTls<ShapeSlotsCache> slotsTls;
+    auto& slots = slotsTls.Get().slots;
     const auto key = reinterpret_cast<std::uintptr_t>(plan.get());
     const bool allBranches = AllBranches();
     auto& slot = slots[((key >> 4u) ^ (key >> 13u) ^ userWords ^ (gpuTables ? 1u : 0u)) % Slots];

@@ -2280,7 +2280,8 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
     };
-    thread_local std::array<DrawInputCacheEntry, 4096> cache{};
+    static FastTls<std::array<DrawInputCacheEntry, 4096>> cacheTls;
+    auto& cache = cacheTls.Get();
     std::optional<DrawInput> input;
     std::uint64_t removals = 0;
     std::uint64_t frame = 0;
@@ -2390,7 +2391,8 @@ std::uint64_t unclampedInputEnd(const ShaderRecompiler::VertexAttribute& attribu
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
     };
-    thread_local std::array<UnclampedAllocCache, 256> cache{};
+    static FastTls<std::array<UnclampedAllocCache, 256>> cacheTls;
+    auto& cache = cacheTls.Get();
     const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const std::size_t slot = static_cast<std::size_t>(((address >> 20u) * 11400714819323198485ull) >> 56u) & (cache.size() - 1u);
     const auto& cached = cache[slot];
@@ -2420,11 +2422,12 @@ void mergeInputsInto(std::vector<InputRange>& ranges, std::vector<std::pair<std:
         return;
     }
     std::array<std::size_t, 32> orderStack;
-    thread_local std::vector<std::size_t> orderHeap;
     std::span<std::size_t> order;
     if (ranges.size() <= orderStack.size()) {
         order = std::span<std::size_t>(orderStack.data(), ranges.size());
     } else {
+        static FastTls<std::vector<std::size_t>> orderHeapTls;
+        auto& orderHeap = orderHeapTls.Get();
         orderHeap.resize(ranges.size());
         order = std::span<std::size_t>(orderHeap.data(), ranges.size());
     }
@@ -2725,9 +2728,9 @@ struct DrawPipelineJob {
 };
 
 struct DrawPipelineBuilds {
-    std::mutex mutex;
-    std::condition_variable wake;
-    std::condition_variable drain;
+    SrwMutex mutex;
+    SrwCondVar wake;
+    SrwCondVar drain;
     std::deque<std::unique_ptr<DrawPipelineJob>> queue;
     std::unordered_set<std::uint64_t> pending;
     std::unordered_set<std::uint64_t> built;
@@ -2785,7 +2788,8 @@ void runDrawPipelineBuilds() {
 }
 
 bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owner, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders, bool prioritize = false) {
-    thread_local std::vector<std::byte> key;
+    static FastTls<std::vector<std::byte>> keyTls;
+    auto& key = keyTls.Get();
     Graphics::BuildPipelineStoreKey(key, context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL);
     if (key.empty()) return false;
     std::uint64_t hash = 0xcbf29ce484222325ull;
@@ -2998,7 +3002,8 @@ public:
                 const void* raw = nullptr;
                 std::weak_ptr<const void> plan;
             };
-            thread_local std::array<PlanBuiltEntry, 2048> builtCache{};
+            static FastTls<std::array<PlanBuiltEntry, 2048>> builtCacheTls;
+            auto& builtCache = builtCacheTls.Get();
             const auto* raw = draw.lanePlan.get();
             const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(raw) >> 6u) ^ (reinterpret_cast<std::uintptr_t>(raw) >> 17u)) & (builtCache.size() - 1u);
             const auto& entry = builtCache[slot];
@@ -3022,7 +3027,8 @@ public:
                 std::uint64_t vertexHash = 0;
                 std::uint64_t layoutHash = 0;
             };
-            thread_local std::array<DrawBuiltEntry, 2048> drawBuiltCache{};
+            static FastTls<std::array<DrawBuiltEntry, 2048>> drawBuiltCacheTls;
+            auto& drawBuiltCache = drawBuiltCacheTls.Get();
             bool valid = true;
             std::uint64_t hash = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(draw.state.get())) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap->Layout())) << 7u);
             for (const auto& stage : draw.stages) {
@@ -7887,7 +7893,7 @@ public:
 
 private:
 
-    bool pipelineReady(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::unique_lock<std::mutex>& lock, std::string& reason) {
+    bool pipelineReady(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::unique_lock<SrwMutex>& lock, std::string& reason) {
         const auto key = pipelineKey(dispatch);
         startListReplay(context, owner);
         std::unique_lock pipelineLock(pipelineMutex);
@@ -8315,7 +8321,8 @@ private:
             return;
         }
         auto& pages = MemoryCore::Get().Pages();
-        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty;
+        static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> dirtyTls;
+        auto& dirty = dirtyTls.Get();
         dirty.clear();
         for (const auto& use : operation.uses) {
             if (use.size == 0u || use.write || pages.CleanIn(use.address, use.size)) continue;
@@ -14221,8 +14228,8 @@ private:
     }
 
     static std::string& lastRefusedImage() {
-        thread_local std::string why;
-        return why;
+        static FastTls<std::string> why;
+        return why.Get();
     }
 
     static void noteRefusedImage(std::string_view why) {
@@ -15275,7 +15282,7 @@ private:
         return false;
     }
 
-    std::mutex mutex;
+    SrwMutex mutex;
     std::atomic<std::uint64_t> drawPrebuildNanoseconds{0};
     std::atomic<std::uint64_t> drawPipelinesParked{0};
     struct LargeKnown {
@@ -16779,14 +16786,14 @@ private:
     std::atomic<bool> listReplayStops{false};
     std::atomic<std::uint64_t> pipelinesReplayed{0};
     std::uint32_t mostBuildsAtOnce = 0;
-    std::mutex pipelineMutex;
-    std::mutex layoutMutex;
+    SrwMutex pipelineMutex;
+    SrwMutex layoutMutex;
     std::atomic<VkDevice> attachedDevice{VK_NULL_HANDLE};
     std::atomic<VulkanDevice*> attachedOwner{nullptr};
     std::atomic<std::uint64_t> pipelinesQueued{0};
     std::atomic<std::uint64_t> pipelinesPrebuilt{0};
-    std::condition_variable jobsReady;
-    std::condition_variable pipelinesDone;
+    SrwCondVar jobsReady;
+    SrwCondVar pipelinesDone;
     std::vector<std::thread> builders;
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout workgroupLayout = VK_NULL_HANDLE;
@@ -16853,9 +16860,9 @@ struct HostCopyItem {
 };
 
 struct HostCopies {
-    std::mutex mutex;
-    std::condition_variable wake;
-    std::condition_variable drained;
+    SrwMutex mutex;
+    SrwCondVar wake;
+    SrwCondVar drained;
     std::deque<HostCopyItem> queue;
     bool running = false;
     bool started = false;
@@ -16870,7 +16877,7 @@ HostCopies& hostCopies() {
     return copies;
 }
 
-thread_local bool onHostCopyThread = false;
+FastTlsScalar onHostCopyThreadTls;
 
 bool usesHostCopyThread() {
     static const bool uses = [] {
@@ -16890,7 +16897,7 @@ bool inlineReadBackEnabled() {
 
 void hostCopyLoop() {
     AgcDriver::DriverDetail::NameDriverThread("rc host copy");
-    onHostCopyThread = true;
+    onHostCopyThreadTls.Get() = 1u;
     StartHostCopySampler();
     auto& copies = hostCopies();
     std::deque<HostCopyItem> batch;
@@ -17222,11 +17229,11 @@ void AfterLandings(std::function<void()> action) {
 }
 
 bool OnHostCopyThread() {
-    return onHostCopyThread;
+    return onHostCopyThreadTls.Get() != 0u;
 }
 
 void WaitForPriorHostCopies() {
-    if (!usesHostCopyThread() || onHostCopyThread || batchLandings().pending.load(std::memory_order_acquire) == 0u) return;
+    if (!usesHostCopyThread() || onHostCopyThreadTls.Get() != 0u || batchLandings().pending.load(std::memory_order_acquire) == 0u) return;
     auto marker = std::make_shared<std::promise<void>>();
     auto reached = marker->get_future();
     AfterLandings([marker] { marker->set_value(); });
@@ -17281,7 +17288,7 @@ struct SampleLandingSlots {
     static constexpr std::uint64_t Slots = 4096;
     std::shared_ptr<Graphics::Buffer> buffer;
     std::uint64_t next = 0;
-    std::mutex mutex;
+    SrwMutex mutex;
 };
 
 SampleLandingSlots& sampleLandingSlots() {
@@ -17552,7 +17559,7 @@ struct GdsLanding {
 };
 
 struct GdsLandings {
-    std::mutex mutex;
+    SrwMutex mutex;
     std::vector<GdsLanding> pending;
 };
 

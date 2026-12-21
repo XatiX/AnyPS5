@@ -257,8 +257,8 @@ struct GapStages {
 };
 
 GapStages& gapStages() {
-    thread_local GapStages held;
-    return held;
+    static FastTls<GapStages> held;
+    return held.Get();
 }
 
 std::uint64_t tracedStoreAddress() {
@@ -904,7 +904,8 @@ public:
         auto& progress = *busy;
         stage("operation");
         lastWork = TickClock::now();
-        static thread_local TickClock::time_point lastThreadEpochBump{};
+        static FastTls<TickClock::time_point> lastThreadEpochBumpTls;
+        auto& lastThreadEpochBump = lastThreadEpochBumpTls.Get();
         if (item.operation.submission != lastSubmission || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(16))) {
             lastSubmission = item.operation.submission;
             lastThreadEpochBump = lastWork;
@@ -1437,7 +1438,8 @@ private:
             traceGuard(guard, address, value, value != 0u);
             return value != 0u;
         }
-        thread_local QueueState probe;
+        static FastTls<QueueState> probeTls;
+        auto& probe = probeTls.Get();
         probe.predication = guard.predication;
         probe.sampleDumpBlocks = guard.sampleDumpBlocks;
         MemoryCore::Get().FlushGpuWrites(guard.predication.address, Pm4::PredicationBytes(guard.predication));
@@ -1504,7 +1506,8 @@ private:
     void prebuildDrawsAhead(VulkanDevice& device) {
         if (!prebuildsAhead()) return;
         constexpr std::size_t aheadLimit = 512;
-        thread_local std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>> ahead;
+        static FastTls<std::vector<std::pair<bool, std::shared_ptr<const Resolve::ResolvedDraw>>>> aheadTls;
+        auto& ahead = aheadTls.Get();
         ahead.clear();
         aheadScanned += QueueFor(queue).CollectLeadingPipelineOps(aheadScanned, aheadLimit, ahead);
         for (const auto& [isDispatch, next] : ahead) {
@@ -1597,10 +1600,12 @@ private:
                     return true;
                 };
                 if (!hasNonTargetWrite(*item.resolved)) {
-                    thread_local std::vector<Record::IndirectPrepatchItem> batch;
+                    static FastTls<std::vector<Record::IndirectPrepatchItem>> batchTls;
+                    auto& batch = batchTls.Get();
                     batch.clear();
                     if (selfNeedsPrepatch) batch.push_back({item.resolved.get(), &*item.parameters});
-                    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenTargets;
+                    static FastTls<std::vector<std::pair<std::uint64_t, std::uint64_t>>> writtenTargetsTls;
+                    auto& writtenTargets = writtenTargetsTls.Get();
                     writtenTargets.clear();
                     const auto collectTargets = [&](const Resolve::ResolvedDraw& resolved) {
                         for (std::size_t index = resolved.targetBegin; index < resolved.targetEnd && index < resolved.uses.size(); ++index) {

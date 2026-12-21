@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_PROTECTOR_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_PROTECTOR_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
 #include <atomic>
 #include <cstdint>
@@ -60,7 +61,7 @@ private:
     bool protect(std::uint64_t address, std::uint64_t size, Protection protection, bool* held);
     void reopenStacks(const ProtectionChange& change);
 
-    mutable std::mutex mutex;
+    mutable SrwMutex mutex;
     std::map<std::uint64_t, std::uint64_t> excluded;
     std::vector<ProtectionChange> pending;
     ProtectorCounts counts;

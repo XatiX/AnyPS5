@@ -3,6 +3,9 @@
 
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
+#if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -43,8 +46,13 @@ public:
         std::uint64_t mirrorNanoseconds = 0;
     };
     static ThreadCosts& ThreadCostsOf() {
+#if ANYPS5_UNIFIED
+        static Unified::FastTls<ThreadCosts> costs;
+        return costs.Get();
+#else
         thread_local ThreadCosts costs;
         return costs;
+#endif
     }
     static bool TimesThreadCosts();
     // The driver's answer for a range: nothing recorded writes it; recorded work writes it and the

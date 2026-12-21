@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -17,11 +18,11 @@ constexpr std::size_t InterpolantKinds = static_cast<std::size_t>(Interpolant::C
 
 std::atomic<std::uint64_t> epoch{1};
 std::atomic<std::uint64_t> running{0};
-thread_local std::uint64_t ownChanges = 0;
+FastTlsScalar ownChangesTls;
 std::array<std::atomic<std::uint64_t>, InterpolantKinds> interpolants{};
 
 struct Census {
-    std::mutex mutex;
+    SrwMutex mutex;
     std::array<std::uint64_t, LibcCounts> libc{};
     std::array<std::uint64_t, CoreCounts> core{};
     std::array<std::uint64_t, InterpolantKinds> interpolant{};
@@ -45,7 +46,7 @@ struct Running {
 }
 
 void NotePreparationChange() {
-    ++ownChanges;
+    ++ownChangesTls.Get();
     epoch.fetch_add(1, std::memory_order_seq_cst);
 }
 
@@ -60,7 +61,7 @@ std::function<void()> TrackPreparation(std::function<void()> task) {
 }
 
 std::uint64_t PreparationEpoch(std::uint64_t* own) {
-    if (own != nullptr) *own = ownChanges;
+    if (own != nullptr) *own = ownChangesTls.Get();
     const auto before = epoch.load(std::memory_order_seq_cst);
     if (running.load(std::memory_order_seq_cst) != 0 || FrameRecorder::Active() != nullptr) return 0;
     const auto after = epoch.load(std::memory_order_seq_cst);

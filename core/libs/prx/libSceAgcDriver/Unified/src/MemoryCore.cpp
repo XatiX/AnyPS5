@@ -40,22 +40,22 @@
 namespace AgcDriver::Unified {
 
 static std::atomic<std::uint32_t> drawReadScopeCount{0};
-static thread_local DrawReadCosts* drawReadCosts = nullptr;
-static thread_local DrawReadCosts* drawTableCosts = nullptr;
+static FastTlsScalar drawReadCostsTls;
+static FastTlsScalar drawTableCostsTls;
 
 static DrawReadCosts* currentDrawReadCosts() noexcept {
     if (drawReadScopeCount.load(std::memory_order_relaxed) == 0u) return nullptr;
-    return drawReadCosts;
+    return reinterpret_cast<DrawReadCosts*>(static_cast<std::uintptr_t>(drawReadCostsTls.Get()));
 }
 
 static DrawReadCosts* currentDrawTableCosts() noexcept {
     if (drawReadScopeCount.load(std::memory_order_relaxed) == 0u) return nullptr;
-    return drawTableCosts;
+    return reinterpret_cast<DrawReadCosts*>(static_cast<std::uintptr_t>(drawTableCostsTls.Get()));
 }
 
 struct DrawTableScope {
-    DrawReadCosts* previous = std::exchange(drawTableCosts, drawReadCosts);
-    ~DrawTableScope() { drawTableCosts = previous; }
+    DrawReadCosts* previous = reinterpret_cast<DrawReadCosts*>(static_cast<std::uintptr_t>(std::exchange(drawTableCostsTls.Get(), drawReadCostsTls.Get())));
+    ~DrawTableScope() { drawTableCostsTls.Get() = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(previous)); }
 };
 
 static std::uint64_t readCostNow() {
@@ -64,11 +64,11 @@ static std::uint64_t readCostNow() {
 
 DrawReadScope::DrawReadScope(DrawReadCosts& costs) : previous(nullptr) {
     drawReadScopeCount.fetch_add(1u, std::memory_order_relaxed);
-    previous = std::exchange(drawReadCosts, &costs);
+    previous = reinterpret_cast<DrawReadCosts*>(static_cast<std::uintptr_t>(std::exchange(drawReadCostsTls.Get(), static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&costs)))));
 }
 
 DrawReadScope::~DrawReadScope() {
-    drawReadCosts = previous;
+    drawReadCostsTls.Get() = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(previous));
     drawReadScopeCount.fetch_sub(1u, std::memory_order_relaxed);
 }
 
@@ -780,7 +780,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
             std::vector<std::uint64_t> addrs;
             std::vector<std::uint8_t> readable;
         };
-        thread_local BusyBatchScratch busyScratch;
+        static FastTls<BusyBatchScratch> busyScratchTls;
+        auto& busyScratch = busyScratchTls.Get();
         auto& busyAddrs = busyScratch.addrs;
         auto& busyReadable = busyScratch.readable;
         busyAddrs.clear();
@@ -870,7 +871,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
             std::vector<std::uint64_t> hashes;
             std::vector<std::uint8_t> readable;
         };
-        thread_local RearmedBatchScratch rearmedScratch;
+        static FastTls<RearmedBatchScratch> rearmedScratchTls;
+        auto& rearmedScratch = rearmedScratchTls.Get();
         auto& rearmedAddrs = rearmedScratch.addrs;
         auto& rearmedHashes = rearmedScratch.hashes;
         auto& rearmedReadable = rearmedScratch.readable;
@@ -954,7 +956,8 @@ void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
         std::vector<std::uint64_t> addrs;
         std::vector<std::uint8_t> readable;
     };
-    thread_local StoreHashScratch scratch;
+    static FastTls<StoreHashScratch> scratchTls;
+    auto& scratch = scratchTls.Get();
     auto& batchAddrs = scratch.addrs;
     auto& batchReadable = scratch.readable;
     batchAddrs.clear();
@@ -1081,11 +1084,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
             const auto page = dirtyPages[i];
             const auto& rEntry = self->readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift];
             if (page != 0u && rEntry.page == page && rEntry.gen == curReadableGen && rEntry.allocGen == curAllocGen && rEntry.mapGen == curMapGen) {
-                const auto state = self->pages.StateOf(page * PageBytes);
-                if (state == PageState::CpuClean || state == PageState::CpuDirty) {
-                    c->batchReadable[i] = 1u;
-                    continue;
-                }
+                c->batchReadable[i] = 1u;
+                continue;
             }
             c->batchIndices.push_back(i);
             c->batchAddrs.push_back(page * PageBytes);
@@ -1098,8 +1098,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
                 c->batchReadable[idx] = c->batchOut[k];
                 if (mapStable && c->batchOut[k] != 0u) {
                     const auto page = dirtyPages[idx];
-                    const auto state = self->pages.StateOf(page * PageBytes);
-                    if (page != 0u && (state == PageState::CpuClean || state == PageState::CpuDirty)) {
+                    if (page != 0u) {
                         self->readablePageFast[(page * 0x9e3779b97f4a7c15ull) >> FastCacheShift] = {page, curReadableGen, curAllocGen, curMapGen};
                     }
                 }
@@ -1274,7 +1273,8 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 at = stop;
                 continue;
             }
-            thread_local std::array<std::byte, PageBytes> pageCopy;
+            static FastTls<std::array<std::byte, PageBytes>> pageCopyTls;
+            auto& pageCopy = pageCopyTls.Get();
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
             const bool readable = src != nullptr && (useView || Protector::Readable(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
             if (found == sharedPreImages.end() || !readable) {
@@ -1398,7 +1398,8 @@ void MemoryCore::keepSharedPreImage(std::uint64_t page) {
 void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm) {
     if (runs.empty()) return;
 #ifdef _WIN32
-    thread_local std::vector<void*> pageBuf;
+    static FastTls<std::vector<void*>> pageBufTls;
+    auto& pageBuf = pageBufTls.Get();
     const auto frame = watchFrame.load(std::memory_order_relaxed);
     for (const auto& run : runs) {
         const auto maxPages = static_cast<std::size_t>(run.size / PageBytes);
@@ -1799,7 +1800,8 @@ void MemoryCore::CollectWrites(std::uint64_t address, std::uint64_t size, PageTa
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
             watchedRuns = pages.WatchedRunsIn(span);
         }
-        thread_local std::vector<void*> pageBuf;
+        static FastTls<std::vector<void*>> pageBufTls;
+        auto& pageBuf = pageBufTls.Get();
         for (const auto& run : watchedRuns) {
             const auto maxPages = static_cast<std::size_t>(run.size / PageBytes);
             if (maxPages == 0u) continue;

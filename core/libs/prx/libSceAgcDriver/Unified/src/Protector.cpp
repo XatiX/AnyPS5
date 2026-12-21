@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <shared_mutex>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -208,7 +209,7 @@ void Protector::AllowArm(std::uint64_t address, std::uint64_t size) {
 }
 
 bool Protector::NeverArmed(std::uint64_t address) const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     auto it = excluded.upper_bound(address);
     if (it == excluded.begin()) return false;
     --it;
@@ -256,7 +257,7 @@ void Protector::QueryReadableBatch(std::span<const std::uint64_t> addresses, std
     if (addresses.empty()) return;
 #ifdef _WIN32
     constexpr std::size_t ChunkPages = 1024u;
-    std::array<PSAPI_WORKING_SET_EX_INFORMATION, ChunkPages> info{};
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, ChunkPages> info;
     const auto process = GetCurrentProcess();
     std::uint64_t vmaBegin = 0;
     std::uint64_t vmaEnd = 0;
@@ -687,7 +688,7 @@ std::size_t Protector::Flush() {
 }
 
 ProtectorCounts Protector::Counts() const {
-    std::lock_guard lock(mutex);
+    std::shared_lock lock(mutex);
     auto total = counts;
     const auto opened = openCalls.load(std::memory_order_relaxed);
     total.calls += opened;

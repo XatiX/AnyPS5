@@ -5260,8 +5260,7 @@ namespace AgcDriver::Unified::Loop {
 namespace {
 
 const void* recordThreadToken() {
-    thread_local int token = 0;
-    return &token;
+    return CurrentThreadToken();
 }
 
 }

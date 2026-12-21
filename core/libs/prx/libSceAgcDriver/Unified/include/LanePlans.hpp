@@ -234,8 +234,8 @@ void NoteRefusal(const char* reason);
 [[nodiscard]] std::uint64_t Counted(Count count);
 [[nodiscard]] std::string CensusText();
 
-template <typename Enqueue, typename Push>
-bool PushInOrder(std::mutex& commit, bool (*pending)(void*), void* context, const Enqueue& enqueue, const Push& push) {
+template <typename LockMutex, typename Enqueue, typename Push>
+bool PushInOrder(LockMutex& commit, bool (*pending)(void*), void* context, const Enqueue& enqueue, const Push& push) {
     std::unique_lock lock(commit, std::try_to_lock);
     if (!lock.owns_lock() || pending(context)) {
         if (lock.owns_lock()) lock.unlock();

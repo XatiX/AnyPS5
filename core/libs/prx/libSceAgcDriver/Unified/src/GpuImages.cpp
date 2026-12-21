@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -597,7 +598,8 @@ void Primer::Note(const std::array<std::uint32_t, 8>& words) {
         const Primer* owner = nullptr;
         std::array<std::uint32_t, 8> words{};
     };
-    thread_local std::array<CacheSlot, 256> cache{};
+    static FastTls<std::array<CacheSlot, 256>> cacheTls;
+    auto& cache = cacheTls.Get();
     const auto slot = static_cast<std::size_t>(((words[0] ^ words[1] ^ words[2] ^ words[3] ^ words[4] ^ words[5] ^ words[6] ^ words[7]) * 0x9e3779b1u) >> 24u) & 255u;
     auto& cached = cache[slot];
     if (cached.owner == this && cached.words == words) return;
