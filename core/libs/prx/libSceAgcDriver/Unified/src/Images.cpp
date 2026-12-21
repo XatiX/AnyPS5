@@ -1177,25 +1177,57 @@ void Occupancy::Add(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
     const auto first = address / OccupancyBlockBytes;
     const auto last = (address + bytes - 1u) / OccupancyBlockBytes;
+    std::uint64_t added = 0u;
+    std::size_t pendingWord = 0u;
+    std::uint64_t pendingMask = 0u;
     for (auto block = first; block <= last; ++block) {
         if (counts[block]++ != 0u) continue;
-        set(block, true);
-        blocks.fetch_add(1, std::memory_order_relaxed);
+        ++added;
+        if (block < OccupancyFlatBlocks) {
+            const auto word = static_cast<std::size_t>(block / 64u);
+            const auto bit = std::uint64_t{1} << (block % 64u);
+            if (pendingMask != 0u && word != pendingWord) {
+                bits[pendingWord].fetch_or(pendingMask, std::memory_order_release);
+                pendingMask = 0u;
+            }
+            pendingWord = word;
+            pendingMask |= bit;
+        } else {
+            set(block, true);
+        }
     }
+    if (pendingMask != 0u) bits[pendingWord].fetch_or(pendingMask, std::memory_order_release);
+    if (added != 0u) blocks.fetch_add(added, std::memory_order_relaxed);
 }
 
 void Occupancy::Remove(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
     const auto first = address / OccupancyBlockBytes;
     const auto last = (address + bytes - 1u) / OccupancyBlockBytes;
+    std::uint64_t removed = 0u;
+    std::size_t pendingWord = 0u;
+    std::uint64_t pendingMask = 0u;
     for (auto block = first; block <= last; ++block) {
         const auto found = counts.find(block);
         if (found == counts.end()) continue;
         if (--found->second != 0u) continue;
         counts.erase(found);
-        set(block, false);
-        blocks.fetch_sub(1, std::memory_order_relaxed);
+        ++removed;
+        if (block < OccupancyFlatBlocks) {
+            const auto word = static_cast<std::size_t>(block / 64u);
+            const auto bit = std::uint64_t{1} << (block % 64u);
+            if (pendingMask != 0u && word != pendingWord) {
+                bits[pendingWord].fetch_and(~pendingMask, std::memory_order_release);
+                pendingMask = 0u;
+            }
+            pendingWord = word;
+            pendingMask |= bit;
+        } else {
+            set(block, false);
+        }
     }
+    if (pendingMask != 0u) bits[pendingWord].fetch_and(~pendingMask, std::memory_order_release);
+    if (removed != 0u) blocks.fetch_sub(removed, std::memory_order_relaxed);
 }
 
 bool Occupancy::Occupied(std::uint64_t address, std::uint64_t bytes) const {
