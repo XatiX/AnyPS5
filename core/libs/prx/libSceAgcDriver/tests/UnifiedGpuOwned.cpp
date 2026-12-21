@@ -1242,6 +1242,86 @@ void testConsumeDirtyDefersPostWork() {
     fixture.core->FinishConsume(deferred);
 }
 
+void testLargeSpanFlushEnrollsWriteBacksAndBatchesReadMirrorRanges() {
+    constexpr std::size_t SpanPages = 32;
+    constexpr std::uint64_t Base = 0x76000000;
+    struct Host final : MemoryHost {
+        std::vector<std::byte> viewBytes = std::vector<std::byte>(SpanPages * PageBytes, std::byte{0x10});
+        std::vector<std::byte> mirrorBytes = std::vector<std::byte>(SpanPages * PageBytes, std::byte{0x10});
+        std::atomic<std::uint64_t> completed{0};
+        std::atomic<std::uint32_t> readMirrorCalls{0};
+        std::atomic<std::uint32_t> readMirrorRangeCalls{0};
+        std::uint64_t Completed() override { return completed.load(); }
+        bool WaitFor(std::uint64_t) override { return true; }
+        bool ReadMirror(std::uint64_t at, std::span<std::byte> out) override {
+            readMirrorCalls.fetch_add(1);
+            if (at < Base || at + out.size() > Base + mirrorBytes.size()) return false;
+            std::memcpy(out.data(), mirrorBytes.data() + (at - Base), out.size());
+            return true;
+        }
+        bool ReadMirrorRanges(std::span<const DirtyRange> ranges, std::span<std::byte> out) override {
+            readMirrorRangeCalls.fetch_add(1);
+            std::size_t offset = 0;
+            for (const auto& range : ranges) {
+                if (range.address < Base || range.address + range.size > Base + mirrorBytes.size() || offset + range.size > out.size()) return false;
+                std::memcpy(out.data() + offset, mirrorBytes.data() + (range.address - Base), static_cast<std::size_t>(range.size));
+                offset += static_cast<std::size_t>(range.size);
+            }
+            return true;
+        }
+        std::byte* View(std::uint64_t at, std::size_t bytes) override {
+            if (at < Base || at + bytes > Base + viewBytes.size()) return nullptr;
+            return viewBytes.data() + (at - Base);
+        }
+        void Upload(std::uint64_t, std::uint64_t) override {}
+        bool Bypass() override { return false; }
+    } host;
+    MemoryCore core;
+    core.SetHost(&host);
+    std::vector<std::byte> staging(static_cast<std::size_t>(MemoryCore::WriteBackSlots) * PageBytes, std::byte{0});
+    core.SetWriteBackStaging(staging.data(), {});
+    core.Register(Base, SpanPages * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+
+    const auto p0 = Base + 1u * PageBytes;
+    const auto p1 = Base + 10u * PageBytes;
+    const auto p2 = Base + 24u * PageBytes;
+    host.mirrorBytes[1u * PageBytes] = std::byte{0x41};
+    host.mirrorBytes[10u * PageBytes] = std::byte{0x42};
+    host.mirrorBytes[24u * PageBytes] = std::byte{0x43};
+    static_cast<void>(core.NoteGpuWrite(p0, PageBytes, 1u));
+    static_cast<void>(core.NoteGpuWrite(p1, PageBytes, 1u));
+    static_cast<void>(core.NoteGpuWrite(p2, PageBytes, 1u));
+    host.completed.store(1u);
+    core.FlushGpuWrites(Base, SpanPages * PageBytes);
+    Expect(host.readMirrorRangeCalls.load() == 1u && host.readMirrorCalls.load() == 0u,
+           "large-span FlushGpuWrites batches non-contiguous GpuOwned pages into one ReadMirrorRanges call");
+    Expect(host.viewBytes[1u * PageBytes] == std::byte{0x41} && host.viewBytes[10u * PageBytes] == std::byte{0x42} && host.viewBytes[24u * PageBytes] == std::byte{0x43},
+           "batched ReadMirrorRanges lands every non-contiguous GpuOwned page");
+
+    host.mirrorBytes[1u * PageBytes] = std::byte{0x51};
+    host.mirrorBytes[10u * PageBytes] = std::byte{0x52};
+    host.mirrorBytes[24u * PageBytes] = std::byte{0x53};
+    static_cast<void>(core.NoteGpuWrite(p0, PageBytes, 2u));
+    static_cast<void>(core.NoteGpuWrite(p1, PageBytes, 2u));
+    static_cast<void>(core.NoteGpuWrite(p2, PageBytes, 2u));
+    const auto copies = core.TakeWriteBacks(2u);
+    Expect(copies.size() == 3u, "large-span FlushGpuWrites (> 64 KiB) enrolled touched pages into write-back staging");
+    for (const auto& copy : copies) {
+        std::memcpy(staging.data() + static_cast<std::size_t>(copy.slot) * PageBytes, host.mirrorBytes.data() + (copy.page - Base), PageBytes);
+    }
+    host.completed.store(2u);
+    const auto beforeRangeReads = host.readMirrorRangeCalls.load();
+    const auto beforeSingleReads = host.readMirrorCalls.load();
+    core.FlushGpuWrites(Base, SpanPages * PageBytes);
+    Expect(host.readMirrorRangeCalls.load() == beforeRangeReads && host.readMirrorCalls.load() == beforeSingleReads,
+           "subsequent large-span FlushGpuWrites lands enrolled pages from write-back staging with zero mirror reads");
+    Expect(host.viewBytes[1u * PageBytes] == std::byte{0x51} && host.viewBytes[10u * PageBytes] == std::byte{0x52} && host.viewBytes[24u * PageBytes] == std::byte{0x53},
+           "write-back staging lands updated bytes on subsequent large-span flush");
+
+    core.SetHost(nullptr);
+}
+
 }
 
 int main() {
@@ -1263,6 +1343,7 @@ int main() {
     testOutOfOrderLandGpuWriteDoesNotClobberNewerBatch();
     testPipelinedLandDiffPreservesCpuWriteAndUploads();
     testConsumeDirtyDefersPostWork();
+    testLargeSpanFlushEnrollsWriteBacksAndBatchesReadMirrorRanges();
     testUnwrittenOwnedReadAndSubpageOffset();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();

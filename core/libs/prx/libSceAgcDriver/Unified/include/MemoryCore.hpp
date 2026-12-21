@@ -345,6 +345,7 @@ public:
     static constexpr std::uint32_t WriteBackSlots = 1024;
     static constexpr std::uint32_t WriteBackLifetime = 4096;
     static constexpr std::uint64_t WriteBackNoteBytes = 16u * PageBytes;
+    static constexpr std::size_t WriteBackNotePages = 128u;
     void SetWriteBackStaging(const std::byte* bytes, std::function<void()> invalidate);
     [[nodiscard]] std::vector<WriteBackCopy> TakeWriteBacks(std::uint64_t serial);
     void DropWriteBack(std::uint64_t page, std::uint64_t serial);
@@ -414,11 +415,19 @@ private:
         const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
         return (sharedFilter[bit / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (bit % 64u))) != 0u;
     }
+    struct OpenCandidate {
+        std::uint64_t page = 0;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+    std::uint64_t applyLandOpenPieces(MemoryHost& current, std::uint64_t page, std::uint64_t begin, std::uint64_t end, std::span<const std::byte> mirror, GpuWritten::Snapshot snapshot, MemoryHost::Mapping mapping, bool staged, std::uint64_t landedSerial);
+    std::uint64_t landOpenBatch(MemoryHost& current, std::span<const OpenCandidate> candidates, std::uint64_t completed, bool notesWriteBack, std::uint64_t& pendingBytes);
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
     void noteHot(std::uint64_t page);
     void noteWriteBack(std::uint64_t page);
     const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
-    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr);
+    void applyStagedReclaimChanges(std::vector<ProtectionChange>& changes);
+    bool landStaged(std::uint64_t page, std::uint64_t completed, MemoryHost& current, bool write = false, bool fromFault = false, std::span<const std::uint16_t> faultOffsets = {}, std::byte* preResolvedView = nullptr, std::vector<ProtectionChange>* deferredChanges = nullptr);
     void resolverLoop();
 
     SrwMutex hashMutex;
@@ -466,6 +475,7 @@ private:
     GpuWritten written;
     std::atomic<MemoryHost*> host{nullptr};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> preImages;
+    std::atomic<std::size_t> activePreImages{0};
     struct LandedSerialSpan {
         std::uint16_t begin = 0;
         std::uint16_t end = 0;
