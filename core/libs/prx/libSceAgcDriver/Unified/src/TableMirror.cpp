@@ -203,11 +203,11 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
     const bool sharedMoved = sharedStamp != shared.Serial();
     const bool imagesMoved = imagesStamp != images.Serial();
     if (!sharedMoved && !imagesMoved) return;
-    std::array<std::pair<std::uint64_t, std::uint64_t>, 64> recentRanges;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 256> recentRanges;
     std::size_t recentCount = 0;
     bool recentOk = true;
-    if (sharedMoved) recentOk = shared.RecentRangesSince(sharedStamp, recentRanges, recentCount, 32u);
-    if (recentOk && imagesMoved) recentOk = images.RecentRangesSince(imagesStamp, recentRanges, recentCount, 32u);
+    if (sharedMoved) recentOk = shared.RecentRangesSince(sharedStamp, recentRanges, recentCount, 128u);
+    if (recentOk && imagesMoved) recentOk = images.RecentRangesSince(imagesStamp, recentRanges, recentCount, 128u);
     if (recentOk) {
         if (recentCount == 0u) return;
         const auto startSize = elements.size();

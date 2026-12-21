@@ -455,6 +455,12 @@ void testElementIndexRecentRangesFastpath() {
     static_cast<void>(shared.Note(0x400000000ull, 0x100u));
     hit.clear();
     index.Changed(shared, s2, imageLog, i2, hit);
+    Expect(hit == std::vector<std::uint32_t>({0u}), "ElementIndex stays exact across 40 recent writes");
+    const auto s3 = shared.Serial();
+    for (std::uint64_t k = 0; k < 140u; ++k) static_cast<void>(shared.Note(0x500000000ull + k * 0x10000ull, 0x100u));
+    static_cast<void>(shared.Note(0x400000000ull, 0x100u));
+    hit.clear();
+    index.Changed(shared, s3, imageLog, i2, hit);
     Expect(hit == std::vector<std::uint32_t>({0u, 1u}), "ElementIndex falls back cleanly when delta exceeds recent window");
 }
 

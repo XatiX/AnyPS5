@@ -8791,33 +8791,59 @@ private:
                 }
             }
         }
+        constexpr std::size_t MaxTablesPerLineage = 32u;
         const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
         const TableImages* seedSource = nullptr;
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
         if (entryPtr == nullptr) {
             auto found = tableImages.find(tableKey);
             if (found == tableImages.end() && base->lineage != 0u) {
+                const auto stealEntry = [&](std::unordered_map<std::uint64_t, TableImages>::iterator victimIt, std::uint64_t victimKey) {
+                    if (victimKey == lastTableLineage) {
+                        lastTableLineage = 0;
+                        lastTableEntry = nullptr;
+                    }
+                    TableImages stolen = std::move(victimIt->second);
+                    if (stolen.bound != nullptr) {
+                        retireMapId(stolen.bound->id);
+                        retiredBatch.bounds.push_back(std::move(stolen.bound));
+                    }
+                    removeLineageTable(tableGroupKey(stolen.lineage, victimKey), victimKey);
+                    if (!stolen.overwritten.empty()) {
+                        stolen.overwritten.clear();
+                        stolen.retiredScanAll = true;
+                        stolen.retiredPositions.clear();
+                    }
+                    tableImages.erase(victimIt);
+                    return tableImages.emplace(tableKey, std::move(stolen)).first;
+                };
                 if (const auto linIt = lineageLastId.find(base->lineage); linIt != lineageLastId.end() && linIt->second != tableKey) {
                     const auto predKey = linIt->second;
                     if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
                         if (tableBaseUnreferenced(predIt->second)) {
-                            TableImages stolen = std::move(predIt->second);
-                            if (stolen.bound != nullptr) {
-                                retireMapId(stolen.bound->id);
-                                retiredBatch.bounds.push_back(std::move(stolen.bound));
-                            }
-                            removeLineageTable(tableGroupKey(stolen.lineage, predKey), predKey);
-                            if (!stolen.overwritten.empty()) {
-                                stolen.overwritten.clear();
-                                stolen.retiredScanAll = true;
-                                stolen.retiredPositions.clear();
-                            }
-                            tableImages.erase(predIt);
-                            found = tableImages.emplace(tableKey, std::move(stolen)).first;
+                            found = stealEntry(predIt, predKey);
                         } else {
-                            auto& pred = predIt->second;
-                            if (pred.retirements != retirements) releaseRetired(pred);
-                            seedSource = &pred;
+                            auto victimIt = tableImages.end();
+                            std::uint64_t victimKey = 0u;
+                            std::uint64_t victimUse = ~std::uint64_t{0};
+                            if (const auto lt = lineageTables.find(base->lineage); lt != lineageTables.end() && lt->second.size() >= MaxTablesPerLineage) {
+                                for (const auto key : lt->second) {
+                                    if (key == predKey) continue;
+                                    const auto cand = tableImages.find(key);
+                                    if (cand != tableImages.end() && !cand->second.elements.empty() && cand->second.lastUse < victimUse) {
+                                        victimUse = cand->second.lastUse;
+                                        victimIt = cand;
+                                        victimKey = key;
+                                    }
+                                }
+                            }
+                            if (victimIt != tableImages.end()) {
+                                found = stealEntry(victimIt, victimKey);
+                            } else {
+                                auto& pred = predIt->second;
+                                if (pred.retirements != retirements) releaseRetired(pred);
+                                seedSource = &pred;
+                            }
                         }
                     }
                 }
