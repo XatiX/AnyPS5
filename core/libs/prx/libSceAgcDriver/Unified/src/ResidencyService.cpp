@@ -1223,6 +1223,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
         chunkStart = chunkEnd;
     }
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT, ResidentAccess);
+    if (context->recorder != nullptr && context->recorder->RecordingInto(commands)) context->recorder->MarkCovered(ResidentAccess);
     recordedUploads += taken.size();
     recordedBytes += uploadBytes;
     return taken.size();

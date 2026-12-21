@@ -10670,7 +10670,10 @@ private:
             if (needUpload) {
                 const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
                 std::vector<std::shared_ptr<void>> kept;
-                if (RouteMemory::RecordUploads(recorder->Commands(), kept) != 0u) totals.residencyLands++;
+                VkAccessFlags priorCovered = 0u;
+                const auto uploadCommands = recorder->Commands(&priorCovered);
+                if (RouteMemory::RecordUploads(uploadCommands, kept) != 0u) totals.residencyLands++;
+                else if (priorCovered != 0u) recorder->MarkCovered(priorCovered);
                 for (auto& object : kept) recorder->Keep(std::move(object));
                 if (splitTimers) totals.hotSplit[3] += elapsed(hMark);
             }
@@ -10754,8 +10757,11 @@ private:
         } else {
             if (runs) totals.dispatchesAfterOther++;
             const bool indirectStage = indirect || runs;
-            const VkPipelineStageFlags computeSrcStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
-            Graphics::RecordMemoryBarrier(context, commands, computeSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u));
+            const VkAccessFlags needed = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | (indirectStage ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
+            if (!Graphics::Recorder::MergeBarriers() || (covered & needed) != needed) {
+                const VkPipelineStageFlags computeSrcStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : 0u);
+                Graphics::RecordMemoryBarrier(context, commands, computeSrcStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirectStage ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, needed);
+            }
         }
         if (indirect && !argumentCpuChecked) static_cast<void>(checkDispatchArguments(*recorder, commands, serial, completed, argumentDevice, argumentBuffer, argumentOffset, dispatchMaxTotal, false));
         markHang(context, *recorder, commands, Downgrades::ProgramHash(stage.program.codeAddress), groups[0] * groups[1] * groups[2], dispatch);
@@ -12890,9 +12896,17 @@ private:
         if (flushUploads) {
             phase = TickClock::now();
             std::vector<std::shared_ptr<void>> kept;
-            const auto uploadCommands = recorder->Commands();
+            VkAccessFlags priorCovered = 0u;
+            const auto uploadCommands = recorder->Commands(&priorCovered);
             const auto uploadTiming = recorder->BeginGpuTiming(UploadTimingKey);
-            if (RouteMemory::RecordUploads(uploadCommands, kept) != 0u) totals.residencyLands++;
+            if (RouteMemory::RecordUploads(uploadCommands, kept) != 0u) {
+                totals.residencyLands++;
+                constexpr VkAccessFlags colorDepth = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                constexpr VkAccessFlags residentAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                recorder->MarkCovered(residentAccess | (priorCovered & colorDepth));
+            } else if (priorCovered != 0u) {
+                recorder->MarkCovered(priorCovered);
+            }
             recorder->EndGpuTiming(uploadTiming);
             for (auto& object : kept) recorder->Keep(std::move(object));
             const auto uploadSpent = elapsed(phase);
