@@ -1,5 +1,7 @@
+#include <optional>
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -6002,7 +6004,9 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     wait.pSemaphores = &timeline;
     wait.pValues = &serial;
     auto result = waitSemaphores(device, &wait, 5'000'000'000ull);
+    std::optional<HostStall::Scope> waitStall;
     for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
+        if (!waitStall.has_value()) waitStall.emplace();
         // As for the fence wait in finish(): a hung batch is reported every 5 s.
         std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), waited);
         result = waitSemaphores(device, &wait, 5'000'000'000ull);

@@ -853,12 +853,14 @@ public:
 #endif
     ~Runner() {
         setDispatchPipelineWait(false);
+        setPipelineHostStall(false);
         setPipelineClockPause(false);
     }
     Runner(const Runner&) = delete;
     Runner& operator=(const Runner&) = delete;
 
     void Run() {
+        HostStall::MarkGuestBlockingThread();
         char name[16];
         std::snprintf(name, sizeof(name), "rc runner %x", static_cast<unsigned>(queue));
         AgcDriver::DriverDetail::NameDriverThread(name);
@@ -944,7 +946,10 @@ public:
                     parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
                 }
                 parked = std::move(item);
-                if (parkedForPipeline) setPipelineClockPause(true);
+                if (parkedForPipeline) {
+                    setPipelineHostStall(true);
+                    setPipelineClockPause(true);
+                }
                 parkedSince = lastWork;
                 parkedWarned = lastWork;
                 progress.busySince.store(0, std::memory_order_release);
@@ -955,6 +960,7 @@ public:
         } catch (const std::exception& error) {
             parkNext = false;
             parkedForPipeline = false;
+            setPipelineHostStall(false);
             setDispatchPipelineWait(false);
             setPipelineClockPause(false);
             requireResidency(item.operation.submission);
@@ -1018,6 +1024,7 @@ public:
                 }
             }
             parkedForPipeline = false;
+            setPipelineHostStall(false);
             setDispatchPipelineWait(false);
             setPipelineClockPause(false);
             StoryQueueParked_nid_no_patch(queue, false);
@@ -1571,6 +1578,7 @@ private:
             if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
                 parkNext = true;
                 parkedForPipeline = true;
+                setPipelineHostStall(true);
                 StoryQueueParked_nid_no_patch(queue, true);
                 startAhead(device);
                 return;
@@ -1712,6 +1720,7 @@ private:
             setDispatchPipelineWait(true);
             parkNext = true;
             parkedForPipeline = true;
+            setPipelineHostStall(true);
             StoryQueueParked_nid_no_patch(queue, true);
             startAhead(device);
             return;
@@ -2294,6 +2303,16 @@ private:
         else KernelResumeGuestClock_nid_no_patch();
     }
 
+    void setPipelineHostStall(bool active) {
+        if (active) {
+            if (pipelineHostStall == 0) pipelineHostStall = KernelBeginHostStall_nid_no_patch();
+        } else if (pipelineHostStall != 0) {
+            KernelEndHostStall_nid_no_patch(pipelineHostStall);
+            pipelineHostStall = 0;
+        }
+    }
+
+    std::uint64_t pipelineHostStall = 0;
     bool parkedForPipeline = false;
     bool dispatchPipelineWaitNoted = false;
     bool pipelineClockPaused = false;
