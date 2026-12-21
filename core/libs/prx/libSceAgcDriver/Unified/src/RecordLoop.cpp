@@ -904,14 +904,21 @@ public:
         auto& progress = *busy;
         stage("operation");
         lastWork = TickClock::now();
+        static FastTlsScalar lastThreadQueueTls;
+        auto& lastThreadQueue = lastThreadQueueTls.Get();
         static FastTls<TickClock::time_point> lastThreadEpochBumpTls;
         auto& lastThreadEpochBump = lastThreadEpochBumpTls.Get();
-        if (item.operation.submission != lastSubmission || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(16))) {
+        const auto queueKey = static_cast<std::uint64_t>(queue) + 1u;
+        if (item.operation.submission != lastSubmission || (parkable && lastThreadQueue != 0u && queueKey != lastThreadQueue) || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(1))) {
             lastSubmission = item.operation.submission;
+            lastThreadQueue = queueKey;
             lastThreadEpochBump = lastWork;
             MemoryCore::Get().BumpConsumeEpoch();
         } else if (lastThreadEpochBump == TickClock::time_point{}) {
+            lastThreadQueue = queueKey;
             lastThreadEpochBump = lastWork;
+        } else if (parkable) {
+            lastThreadQueue = queueKey;
         }
         noteSharedWork(lastWork);
         progress.busySubmission.store(item.operation.submission, std::memory_order_relaxed);
@@ -2107,6 +2114,7 @@ private:
         if (guestOnly) return false;
         if (const auto latest = Labels::Table().Latest(operation.address, static_cast<std::size_t>(operation.size)); latest && compares(latest->value)) {
             totals().waitsFromTable.fetch_add(1, std::memory_order_relaxed);
+            MemoryCore::Get().BumpConsumeEpoch();
             noteWait(operation, 't', readable() ? Pm4::LoadLabel(operation.address, static_cast<std::size_t>(operation.size)) : 0u, started);
             return true;
         }
