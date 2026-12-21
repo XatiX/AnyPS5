@@ -161,6 +161,7 @@ struct SpirvEmitterState {
     std::uint32_t spannedExchangeParityVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
+    std::unordered_set<std::uint32_t> independentSelectionBlocks;
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
     bool depthRangeRemap = false;
