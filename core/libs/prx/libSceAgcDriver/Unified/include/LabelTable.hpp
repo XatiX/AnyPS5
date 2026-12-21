@@ -21,6 +21,7 @@ struct Entry {
     std::uint64_t stamp = 0;
     std::uint32_t value = 0;
     std::uint32_t queue = ~0u;
+    bool pending = false;
 };
 
 struct Issued {
@@ -32,6 +33,8 @@ struct Issued {
 class LabelTable {
 public:
     std::uint64_t Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t queue);
+    std::uint64_t ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint32_t queue);
+    void FinishTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t stamp, std::optional<std::uint64_t> value);
     [[nodiscard]] std::optional<Issued> IssuedAfter(std::uint64_t address, std::size_t bytes, std::uint64_t after, const std::function<bool(std::uint64_t value)>& compares) const;
     [[nodiscard]] std::optional<Issued> Latest(std::uint64_t address, std::size_t bytes) const;
     [[nodiscard]] std::uint64_t Serial() const { return serial.load(std::memory_order_acquire); }

@@ -435,8 +435,12 @@ private:
     }
 
     void labelStore(std::span<const std::uint32_t> packet, bool carriesFlip = false) {
-        const auto label = Pm4::DecodeLabelWrite(packet);
         const std::uint8_t flipCarrier = carriesFlip ? 1u : 0u;
+        if (const auto stamp = Pm4::DecodeTimestampWrite(packet)) {
+            emit(OpKind::Copy, stamp->address, stamp->bytes, 0, {}, ~std::uint64_t{0}, flipCarrier);
+            return;
+        }
+        const auto label = Pm4::DecodeLabelWrite(packet);
         if (!label.has_value()) {
             const bool interrupts = !carriesFlip && ((packet[0] >> 8u) & 0xffu) == 0x49u && packet.size() >= 8u && ((packet[2] >> 24u) & 7u) != 0u && ((packet[2] >> 24u) & 7u) != 3u;
             if (interrupts) emit(OpKind::LabelStore, 0, 0, 0);
@@ -476,7 +480,7 @@ private:
         }
         std::uint64_t source = 0;
         if (const auto copy = Pm4::DecodeMemoryCopy(packet)) source = copy->source;
-        else if (opcode == 0x40 && packet.size() >= 4) source = join(packet[2], packet[3]);
+        else if (opcode == 0x40 && packet.size() >= 4 && Pm4::CopyDataSource(packet) != Pm4::CopyDataGpuClockSource) source = join(packet[2], packet[3]);
         emit(OpKind::Copy, first.address, first.bytes, source);
     }
 

@@ -1938,6 +1938,45 @@ private:
         Record::RefuseUnrecorded("loop store", 0, "a store computed at run time has no CPU form (opcode 0x" + std::to_string((words[0] >> 8u) & 0xffu) + ")");
     }
 
+    void timestamp(VulkanDevice& device, const Pm4::TimestampWrite& write) {
+        struct Pending {
+            std::uint64_t address;
+            std::size_t bytes;
+            std::uint64_t stamp;
+            Pending(const Pm4::TimestampWrite& write, std::uint32_t queue)
+                : address(write.address), bytes(write.bytes), stamp(Labels::Table().ReserveTimestamp(address, bytes, queue)) {
+                notePendingLabel(address, bytes);
+            }
+            void finish(std::optional<std::uint64_t> value) {
+                Labels::Table().FinishTimestamp(address, bytes, stamp, value);
+                dropPendingLabel(address, bytes);
+                stamp = 0;
+            }
+            ~Pending() {
+                if (stamp != 0) finish(std::nullopt);
+            }
+        };
+        const auto mapping = device.GuestClock(write.systemCounter);
+        const auto stage = write.stage == Pm4::TimestampStage::ComputeShaders ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
+                           write.stage == Pm4::TimestampStage::PixelShaders ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        auto& recorder = *device.graphicsContextRef().recorder;
+        openLabelBatch.reset();
+        const auto stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
+        recorder.RecordTimestamp(stage, [pending = std::make_shared<Pending>(write, queue), mapping, opcode = storeOpcode, stored](std::uint64_t ticks) mutable {
+            Record::AfterLandings([pending = std::move(pending), value = Graphics::GpuClock::ToGuest(mapping, ticks), opcode, stored] {
+                const auto bytes = std::as_bytes(std::span(&value, 1)).first(pending->bytes);
+                const auto fence = labelFence(pending->address, bytes, opcode);
+                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+                GuestMemory::Write(pending->address, bytes, 1);
+                pending->finish(value);
+                noteLabelLanded(pending->address, bytes, stored);
+                ReadbackAhead::Released(fence);
+            });
+        });
+        totals().labels.fetch_add(1, std::memory_order_relaxed);
+        submitSoon(recorder);
+    }
+
     void store(VulkanDevice& device, const Item& item) {
         if (notesParkSites() && item.operation.address != 0u) noteStoreSubmission(item.operation.address, item.operation.submission);
         if (item.words.empty()) return;
@@ -1945,8 +1984,13 @@ private:
         storeOpcode = opcode;
         std::unique_lock lock(RecordMutex());
         const auto& context = device.graphicsContextRef();
+        const auto stamp = Pm4::DecodeTimestampWrite(item.words);
+        if (stamp) {
+            timestamp(device, *stamp);
+            if (opcode == 0x40u) return;
+        }
         if (opcode == 0x37u || opcode == 0x49u) {
-            if (const auto label = Pm4::DecodeLabelWrite(item.words)) {
+            if (const auto label = stamp ? std::nullopt : Pm4::DecodeLabelWrite(item.words)) {
                 if (Record::CapturesLoopEvents()) {
                     std::uint64_t value = 0;
                     const auto bytes = label->Bytes();
