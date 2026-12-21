@@ -179,8 +179,9 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             return;
         }
         const auto consumeStarted = FrameTimeline::Now();
-        RouteMemory::ConsumeNow();
         MemoryCore::Get().BumpConsumeEpoch();
+        RouteMemory::ConsumeNow();
+        MemoryCore::Get().BumpStateEpoch();
         FrameTimeline::NoteConsume(consumeStarted);
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
     }

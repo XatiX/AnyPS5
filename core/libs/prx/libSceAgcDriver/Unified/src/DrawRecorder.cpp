@@ -5691,12 +5691,22 @@ private:
             }
             const bool preferOwned = preferOwnedReads && !isPointer;
             static const bool dirtyCopies = std::getenv("APS5_RECODE_NO_DIRTY_KNOWN_COPY") == nullptr;
+            static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
             auto& pageState = MemoryCore::Get().Pages();
             const bool checkQuiet = preferOwned && dirtyCopies && bytes <= KnownCopyLimitBytes;
             const auto quietMark = serveTimers ? TickClock::now() : TickClock::time_point{};
             const bool quiet = checkQuiet ? pageState.QuietIn(address, bytes) : false;
+            bool alreadyChecked = false;
+            if (checkQuiet && !quiet && !rehashEveryDraw) {
+                auto& core = MemoryCore::Get();
+                const auto busyEpoch = core.BusyCheckEpoch();
+                const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
+                if (busyEpoch != 0u && pageState.AlreadyCheckedIn(checkSpan, busyEpoch, 262144u) && core.BusyCheckEpoch() == busyEpoch) {
+                    alreadyChecked = true;
+                }
+            }
             if (serveTimers && checkQuiet) totals.serveSub[1] += elapsed(quietMark);
-            const bool cpuDirty = checkQuiet && !quiet;
+            const bool cpuDirty = checkQuiet && !quiet && !alreadyChecked;
             if (cpuDirty) totals.knownDirtyCopies++;
             const int quietHint = checkQuiet ? (quiet ? 1 : 0) : -1;
             const bool checkedPending = knownPendingFromGuest() && bytes <= KnownCopyLimitBytes;
@@ -5815,7 +5825,7 @@ private:
             }
             if (serveTimers) totals.serveSub[3] += elapsed(mappedMark);
             if (mapped != 0u) {
-                const bool needsMirrorMerge = cpuDirty || (gpuWritten && !pageState.QuietIn(address, bytes));
+                const bool needsMirrorMerge = cpuDirty || (gpuWritten && !quiet && !alreadyChecked && (checkQuiet || !pageState.QuietIn(address, bytes)));
                 if (needsMirrorMerge && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
                     if (!pageState.NoDirtyIn(dirtySpan, 32768u) && RouteMemory::ConsumeIn(dirtySpan, true) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
@@ -7056,7 +7066,13 @@ private:
                 if (gpuPending(span.address, span.bytes) || (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(span.address, static_cast<std::size_t>(span.bytes)))) return KnownEmit::Derive;
                 auto& ownedEntry = ownedKnownCache[static_cast<std::size_t>(((span.address * 11400714819323198485ull) ^ (span.bytes * 14029467366897019727ull)) >> 51u) & (ownedKnownCache.size() - 1u)];
                 if (ownedEntry.mapped == 0u || ownedEntry.address != span.address || ownedEntry.bytes != span.bytes || ownedEntry.removals != currentRemovals || ownedEntry.frame != currentFrame) return KnownEmit::Derive;
-                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) return KnownEmit::Derive;
+                if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
+                    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+                    auto& core = MemoryCore::Get();
+                    const auto busyEpoch = rehashEveryDraw ? std::uint64_t{0} : core.BusyCheckEpoch();
+                    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{span.address, span.bytes}}};
+                    if (busyEpoch == 0u || !pages.AlreadyCheckedIn(checkSpan, busyEpoch, 262144u) || core.BusyCheckEpoch() != busyEpoch) return KnownEmit::Derive;
+                }
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
                     if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
                     ownedEntry.gpuWrittenEpoch = currentGpuWrittenEpoch;
