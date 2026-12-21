@@ -72,10 +72,12 @@ private:
         std::uint64_t checkedEarlySerial = 0;
     };
 
-    static constexpr std::size_t SpanBloomWords = 64u;
+    static constexpr std::size_t SpanBloomWords = 256u;
     static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
-    static std::uint32_t spanBloomBit(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 52u); }
-    static std::uint32_t regionBloomBit(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 52u); }
+    static std::uint32_t spanBloomBit1(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 50u); }
+    static std::uint32_t spanBloomBit2(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0xbf58476d1ce4e5b9ull) >> 50u); }
+    static std::uint32_t regionBloomBit1(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 50u); }
+    static std::uint32_t regionBloomBit2(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0xbf58476d1ce4e5b9ull) >> 50u); }
     void publishLastEarlyLocked(std::uint64_t begin, std::uint64_t end) noexcept;
     [[nodiscard]] bool matchesLastEarlyFast(std::uint64_t begin, std::uint64_t end) const noexcept;
     [[nodiscard]] bool mayOverlapSpans(std::uint64_t address, std::uint64_t size) const noexcept;
@@ -105,8 +107,12 @@ private:
     const Graphics::Context context;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     mutable SrwMutex mutex;
+    struct SpanEntry {
+        std::uint64_t end = 0;
+        Target* target = nullptr;
+    };
     std::map<std::uint64_t, Target> targets;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> spans;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, SpanEntry> spans;
     struct FlatSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;

@@ -526,7 +526,7 @@ bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
     std::vector<std::pair<std::uint64_t, std::uint64_t>> stale;
     const auto from = begin > longestSpan ? begin - longestSpan : 0u;
     for (auto span = spans.lower_bound({from, 0u}); span != spans.end() && span->first.first < begin + bytes; ++span) {
-        if (span->second > begin && span->first.second / 2u != owner) stale.push_back(span->first);
+        if (span->second.end > begin && span->first.second / 2u != owner) stale.push_back(span->first);
     }
     for (const auto& key : stale) {
         spans.erase(key);
@@ -620,12 +620,12 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
     target.clearWords = color.clearWords;
     consumeEarly(target);
     if (target.dcc != 0u) {
-        spans[{target.dcc, color.address * 2u}] = target.dcc + target.dccKeys;
+        spans[{target.dcc, color.address * 2u}] = {target.dcc + target.dccKeys, &target};
         longestSpan = std::max(longestSpan, target.dccKeys);
         flatSpansDirty = true;
     }
     if (target.cmask != 0u) {
-        spans[{target.cmask, color.address * 2u + 1u}] = target.cmask + target.cmaskBytes;
+        spans[{target.cmask, color.address * 2u + 1u}] = {target.cmask + target.cmaskBytes, &target};
         longestSpan = std::max(longestSpan, target.cmaskBytes);
         flatSpansDirty = true;
     }
@@ -659,24 +659,30 @@ void MetadataClears::addSpanToFilterLocked(std::uint64_t begin, std::uint64_t en
     if (end <= begin) return;
     const auto firstPage = begin >> 16u;
     const auto lastPage = (end - 1u) >> 16u;
-    if (lastPage - firstPage >= 2048u) {
+    if (lastPage - firstPage >= 4096u) {
         for (auto& word : spanBloom) word.store(~std::uint64_t{0}, std::memory_order_release);
     } else {
         for (auto p = firstPage; p <= lastPage; ++p) {
-            const auto bit = spanBloomBit(p);
-            auto& word = spanBloom[bit >> 6u];
-            word.store(word.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit & 63u)), std::memory_order_release);
+            const auto bit1 = spanBloomBit1(p);
+            auto& word1 = spanBloom[bit1 >> 6u];
+            word1.store(word1.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit1 & 63u)), std::memory_order_release);
+            const auto bit2 = spanBloomBit2(p);
+            auto& word2 = spanBloom[bit2 >> 6u];
+            word2.store(word2.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit2 & 63u)), std::memory_order_release);
         }
     }
     const auto firstRegion = begin >> 21u;
     const auto lastRegion = (end - 1u) >> 21u;
-    if (lastRegion - firstRegion >= 2048u) {
+    if (lastRegion - firstRegion >= 4096u) {
         for (auto& word : regionBloom) word.store(~std::uint64_t{0}, std::memory_order_release);
     } else {
         for (auto r = firstRegion; r <= lastRegion; ++r) {
-            const auto bit = regionBloomBit(r);
-            auto& word = regionBloom[bit >> 6u];
-            word.store(word.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit & 63u)), std::memory_order_release);
+            const auto bit1 = regionBloomBit1(r);
+            auto& word1 = regionBloom[bit1 >> 6u];
+            word1.store(word1.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit1 & 63u)), std::memory_order_release);
+            const auto bit2 = regionBloomBit2(r);
+            auto& word2 = regionBloom[bit2 >> 6u];
+            word2.store(word2.load(std::memory_order_relaxed) | (std::uint64_t{1} << (bit2 & 63u)), std::memory_order_release);
         }
     }
     const auto curLo = spanMin.load(std::memory_order_relaxed);
@@ -703,27 +709,32 @@ void MetadataClears::rebuildSpanFilterLocked() {
     std::uint64_t hi = 0u;
     std::array<std::uint64_t, SpanBloomWords> bloom{};
     std::array<std::uint64_t, SpanBloomWords> regBloom{};
-    for (const auto& [key, spanEnd] : spans) {
+    for (const auto& [key, entry] : spans) {
+        const auto spanEnd = entry.end;
         lo = std::min(lo, key.first);
         hi = std::max(hi, spanEnd);
         const auto firstPage = key.first >> 16u;
         const auto lastPage = (spanEnd - 1u) >> 16u;
-        if (lastPage - firstPage >= 2048u) {
+        if (lastPage - firstPage >= 4096u) {
             bloom.fill(~std::uint64_t{0});
         } else {
             for (auto p = firstPage; p <= lastPage; ++p) {
-                const auto bit = spanBloomBit(p);
-                bloom[bit >> 6u] |= std::uint64_t{1} << (bit & 63u);
+                const auto bit1 = spanBloomBit1(p);
+                bloom[bit1 >> 6u] |= std::uint64_t{1} << (bit1 & 63u);
+                const auto bit2 = spanBloomBit2(p);
+                bloom[bit2 >> 6u] |= std::uint64_t{1} << (bit2 & 63u);
             }
         }
         const auto firstRegion = key.first >> 21u;
         const auto lastRegion = (spanEnd - 1u) >> 21u;
-        if (lastRegion - firstRegion >= 2048u) {
+        if (lastRegion - firstRegion >= 4096u) {
             regBloom.fill(~std::uint64_t{0});
         } else {
             for (auto r = firstRegion; r <= lastRegion; ++r) {
-                const auto bit = regionBloomBit(r);
-                regBloom[bit >> 6u] |= std::uint64_t{1} << (bit & 63u);
+                const auto bit1 = regionBloomBit1(r);
+                regBloom[bit1 >> 6u] |= std::uint64_t{1} << (bit1 & 63u);
+                const auto bit2 = regionBloomBit2(r);
+                regBloom[bit2 >> 6u] |= std::uint64_t{1} << (bit2 & 63u);
             }
         }
     }
@@ -746,14 +757,18 @@ bool MetadataClears::mayOverlapSpans(std::uint64_t address, std::uint64_t size) 
         const auto lastRegion = (end - 1u) >> 21u;
         if (lastRegion - firstRegion >= 256u) return true;
         for (auto r = firstRegion; r <= lastRegion; ++r) {
-            const auto bit = regionBloomBit(r);
-            if ((regionBloom[bit >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit & 63u))) != 0u) return true;
+            const auto bit1 = regionBloomBit1(r);
+            if ((regionBloom[bit1 >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit1 & 63u))) == 0u) continue;
+            const auto bit2 = regionBloomBit2(r);
+            if ((regionBloom[bit2 >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit2 & 63u))) != 0u) return true;
         }
         return false;
     }
     for (auto p = firstPage; p <= lastPage; ++p) {
-        const auto bit = spanBloomBit(p);
-        if ((spanBloom[bit >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit & 63u))) != 0u) return true;
+        const auto bit1 = spanBloomBit1(p);
+        if ((spanBloom[bit1 >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit1 & 63u))) == 0u) continue;
+        const auto bit2 = spanBloomBit2(p);
+        if ((spanBloom[bit2 >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit2 & 63u))) != 0u) return true;
     }
     return false;
 }
@@ -824,11 +839,10 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
             flatSpans.clear();
             flatSpans.reserve(spans.size());
             std::uint64_t maxEnd = 0u;
-            for (const auto& [key, spanEnd] : spans) {
-                const auto found = targets.find(key.second / 2u);
-                if (found == targets.end()) continue;
-                maxEnd = std::max(maxEnd, spanEnd);
-                flatSpans.push_back({key.first, spanEnd, maxEnd, found->first, &found->second, (key.second & 1u) != 0u});
+            for (const auto& [key, entry] : spans) {
+                if (entry.target == nullptr) continue;
+                maxEnd = std::max(maxEnd, entry.end);
+                flatSpans.push_back({key.first, entry.end, maxEnd, key.second / 2u, entry.target, (key.second & 1u) != 0u});
             }
             flatSpansDirty = false;
         }

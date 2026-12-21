@@ -22,6 +22,17 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 - **Linux equivalent needed:**
   - Soft-dirty PTEs (`/proc/self/pagemap` + `/proc/self/clear_refs`) or `uffd-wp` (`userfaultfd` write-protect / `PAGEMAP_SCAN` ioctl on Linux 6.7+) if `mprotect` fault overhead becomes a bottleneck on Linux.
 
+### 1.2 Direct SEH/VEH Guarded Page Hashing (`probesBeforeGuardedHash` / `APS5_RECODE_PROBE_BEFORE_HASH`)
+
+- **Files:**
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`probesBeforeGuardedHash`, `readableHash`, `changedSinceHashed`, `ConsumeDirty`, `storeHashes`, `ConsumeDirtyIn`)
+- **What Windows does:**
+  - Because Windows `hashBytes()` runs `GuestArenaPageHashGuarded_nid_no_patch` under `ProbeReadGuard` (with `GuestArenaRecoverRead_nid_no_patch` catching `EXCEPTION_ACCESS_VIOLATION` / `EXCEPTION_IN_PAGE_ERROR` directly), `probesBeforeGuardedHash()` defaults to `false` on `_WIN32`, skipping `Protector::Readable` / `Protector::QueryReadableBatch` (`K32QueryWorkingSetEx` + `VirtualQuery`) kernel syscalls on non-`GpuOwned` pages. Set `APS5_RECODE_PROBE_BEFORE_HASH=1` to restore pre-hash readability probes.
+- **What Linux does today:**
+  - `probesBeforeGuardedHash()` returns `true` on non-Windows so Linux keeps `Protector::QueryReadableBatch` (`/proc/self/maps` VMA stepping) and `Protector::probe` (`process_vm_readv`) before `hashBytes()`.
+- **Linux equivalent needed:**
+  - Add a `SIGSEGV` recovery PC range around Linux SSE4.2 `pageHashCrc32` (similar to `GuestArenaRecoverRead_nid_no_patch` / `GuestFaultCopy`) if `process_vm_readv` / VMA probing becomes hot on Linux.
+
 ---
 
 ## 2. Diagnostics, Profiling & Telemetry Gaps (Windows-only today)

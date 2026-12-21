@@ -1322,6 +1322,75 @@ void testLargeSpanFlushEnrollsWriteBacksAndBatchesReadMirrorRanges() {
     core.SetHost(nullptr);
 }
 
+void testWriteBackSlotsEvictCompletedLruAndProtectInFlight() {
+    constexpr std::uint64_t Base = 0x3b20000000ull;
+    constexpr std::size_t TotalPages = static_cast<std::size_t>(MemoryCore::WriteBackSlots) + 2u;
+    struct LruHost : MemoryHost {
+        std::atomic<std::uint64_t> completed{0};
+        std::vector<std::byte> viewBytes = std::vector<std::byte>(TotalPages * PageBytes, std::byte{0});
+        std::vector<std::byte> mirrorBytes = std::vector<std::byte>(TotalPages * PageBytes, std::byte{0x22});
+        std::uint64_t Completed() override { return completed.load(); }
+        bool WaitFor(std::uint64_t serial) override {
+            completed.store(std::max(completed.load(), serial));
+            return true;
+        }
+        bool ReadMirror(std::uint64_t at, std::span<std::byte> out) override {
+            if (at < Base || at + out.size() > Base + mirrorBytes.size()) return false;
+            std::memcpy(out.data(), mirrorBytes.data() + (at - Base), out.size());
+            return true;
+        }
+        std::byte* View(std::uint64_t at, std::size_t bytes) override {
+            if (at < Base || at + bytes > Base + viewBytes.size()) return nullptr;
+            return viewBytes.data() + (at - Base);
+        }
+        void Upload(std::uint64_t, std::uint64_t) override {}
+        bool Bypass() override { return false; }
+    } host;
+    MemoryCore core;
+    core.SetHost(&host);
+    std::vector<std::byte> staging(static_cast<std::size_t>(MemoryCore::WriteBackSlots) * PageBytes, std::byte{0});
+    core.SetWriteBackStaging(staging.data(), {});
+    core.Register(Base, TotalPages * PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+
+    host.completed.store(1u);
+    for (std::size_t i = 0; i < MemoryCore::WriteBackSlots; ++i) {
+        const auto page = Base + i * PageBytes;
+        static_cast<void>(core.NoteGpuWrite(page, PageBytes, 1u));
+        core.FlushGpuWrites(page, PageBytes);
+    }
+    Expect(core.WriteBackCounts().slotsUsed == MemoryCore::WriteBackSlots, "write-back table fills to WriteBackSlots");
+
+    const auto oldestPage = Base;
+    const auto secondOldestPage = Base + PageBytes;
+    static_cast<void>(core.NoteGpuWrite(oldestPage, PageBytes, 2u));
+    const auto inFlight = core.TakeWriteBacks(2u);
+    Expect(inFlight.size() == 1u && inFlight.front().page == oldestPage, "oldest page has an in-flight write-back");
+
+    const auto freshPage = Base + static_cast<std::size_t>(MemoryCore::WriteBackSlots) * PageBytes;
+    static_cast<void>(core.NoteGpuWrite(freshPage, PageBytes, 1u));
+    core.FlushGpuWrites(freshPage, PageBytes);
+
+    static_cast<void>(core.NoteGpuWrite(oldestPage, PageBytes, 3u));
+    static_cast<void>(core.NoteGpuWrite(secondOldestPage, PageBytes, 3u));
+    static_cast<void>(core.NoteGpuWrite(freshPage, PageBytes, 3u));
+    const auto afterEvict = core.TakeWriteBacks(3u);
+    bool sawOldest = false;
+    bool sawSecondOldest = false;
+    bool sawFresh = false;
+    for (const auto& copy : afterEvict) {
+        if (copy.page == oldestPage) sawOldest = true;
+        if (copy.page == secondOldestPage) sawSecondOldest = true;
+        if (copy.page == freshPage) sawFresh = true;
+    }
+    Expect(sawOldest, "in-flight write-back slot is protected from LRU eviction");
+    Expect(!sawSecondOldest, "oldest completed write-back slot is evicted when full");
+    Expect(sawFresh, "new hot page receives the evicted write-back slot immediately");
+
+    core.SetWriteBackStaging(nullptr, {});
+    core.SetHost(nullptr);
+}
+
 }
 
 int main() {
@@ -1344,6 +1413,7 @@ int main() {
     testPipelinedLandDiffPreservesCpuWriteAndUploads();
     testConsumeDirtyDefersPostWork();
     testLargeSpanFlushEnrollsWriteBacksAndBatchesReadMirrorRanges();
+    testWriteBackSlotsEvictCompletedLruAndProtectInFlight();
     testUnwrittenOwnedReadAndSubpageOffset();
 #ifdef _WIN32
     testOwnedPagesLandOnFault();

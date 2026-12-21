@@ -1416,9 +1416,16 @@ void WriteNvCheckpointToken(const Context& context, VkCommandBuffer commands, st
     if (commands == VK_NULL_HANDLE || token == 0) return;
     try {
         if (context.device == VK_NULL_HANDLE || context.deviceProc == nullptr) return;
-        auto setCheckpoint = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(context.deviceProc(context.device, "vkCmdSetCheckpointNV"));
-        if (setCheckpoint == nullptr) return;
-        EmitNvCheckpointToken(commands, static_cast<AgcDriver::FaultToken>(token), setCheckpoint);
+        thread_local VkDevice cachedDevice = VK_NULL_HANDLE;
+        thread_local PFN_vkGetDeviceProcAddr cachedProc = nullptr;
+        thread_local PFN_vkCmdSetCheckpointNV cachedSetCheckpoint = nullptr;
+        if (cachedDevice != context.device || cachedProc != context.deviceProc) {
+            cachedDevice = context.device;
+            cachedProc = context.deviceProc;
+            cachedSetCheckpoint = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(context.deviceProc(context.device, "vkCmdSetCheckpointNV"));
+        }
+        if (cachedSetCheckpoint == nullptr) return;
+        EmitNvCheckpointToken(commands, static_cast<AgcDriver::FaultToken>(token), cachedSetCheckpoint);
         NoteRecordedCheckpoint(commands, static_cast<AgcDriver::FaultToken>(token));
     } catch (...) {
     }

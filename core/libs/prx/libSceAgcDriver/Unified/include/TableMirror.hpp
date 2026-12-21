@@ -59,6 +59,10 @@ public:
     void AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const;
 
 private:
+    struct AddressBucket {
+        std::uint64_t address = 0;
+        std::uint32_t head = NoSpan;
+    };
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     std::vector<std::uint32_t> spanStarts;
     std::vector<std::uint32_t> spanElements;
@@ -68,6 +72,10 @@ private:
     std::vector<Heap::Span> memory;
     std::vector<std::uint32_t> moved;
     std::vector<std::uint8_t> isMoved;
+    std::vector<AddressBucket> addrBuckets;
+    std::vector<std::uint32_t> addrNext;
+    std::uint32_t addrMask = 0;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> movedAddresses;
 };
 
 class TableMirror {

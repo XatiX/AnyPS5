@@ -1514,13 +1514,45 @@ std::string MemoryCoreHold::Report() {
     return text;
 }
 
+void MemoryCore::unlinkWriteBackLru(std::uint32_t slot) noexcept {
+    auto& node = writeBackLru[slot];
+    if (node.prev != NoWriteBackSlot) writeBackLru[node.prev].next = node.next;
+    else if (writeBackHead == slot) writeBackHead = node.next;
+    if (node.next != NoWriteBackSlot) writeBackLru[node.next].prev = node.prev;
+    else if (writeBackTail == slot) writeBackTail = node.prev;
+    node.prev = NoWriteBackSlot;
+    node.next = NoWriteBackSlot;
+    node.page = 0u;
+}
+
+void MemoryCore::pushFrontWriteBackLru(std::uint32_t slot, std::uint64_t page) noexcept {
+    auto& node = writeBackLru[slot];
+    node.page = page;
+    node.prev = NoWriteBackSlot;
+    node.next = writeBackHead;
+    if (writeBackHead != NoWriteBackSlot) writeBackLru[writeBackHead].prev = slot;
+    else writeBackTail = slot;
+    writeBackHead = slot;
+}
+
+void MemoryCore::touchWriteBackLru(std::uint32_t slot) noexcept {
+    if (writeBackHead == slot) return;
+    const auto page = writeBackLru[slot].page;
+    unlinkWriteBackLru(slot);
+    pushFrontWriteBackLru(slot, page);
+}
+
 void MemoryCore::SetWriteBackStaging(const std::byte* bytes, std::function<void()> invalidate) {
     MemoryCoreHold lock(mutex);
     writeBackBytes = bytes;
     writeBackInvalidate = std::move(invalidate);
     writeBacks.clear();
+    writeBackLru.fill({});
+    writeBackHead = NoWriteBackSlot;
+    writeBackTail = NoWriteBackSlot;
     writeBackCount.store(0u, std::memory_order_release);
     freeWriteBackSlots.clear();
+    freeWriteBackSlots.reserve(WriteBackSlots);
     for (std::uint32_t slot = WriteBackSlots; slot != 0; --slot) freeWriteBackSlots.push_back(slot - 1);
 }
 
@@ -1528,11 +1560,33 @@ void MemoryCore::noteWriteBack(std::uint64_t page) {
     if (writeBackBytes == nullptr) return;
     if (const auto found = writeBacks.find(page); found != writeBacks.end()) {
         found->second.life = WriteBackLifetime;
+        touchWriteBackLru(found->second.slot);
         return;
     }
-    if (freeWriteBackSlots.empty()) return;
-    writeBacks.emplace(page, WriteBack{freeWriteBackSlots.back(), WriteBackLifetime, 0});
-    freeWriteBackSlots.pop_back();
+    std::uint32_t slot = NoWriteBackSlot;
+    if (!freeWriteBackSlots.empty()) {
+        slot = freeWriteBackSlots.back();
+        freeWriteBackSlots.pop_back();
+    } else {
+        auto* currentHost = host.load(std::memory_order_acquire);
+        const auto completedSerial = currentHost != nullptr ? currentHost->Completed() : ~std::uint64_t{0};
+        std::uint32_t cursor = writeBackTail;
+        for (std::uint32_t steps = 0; cursor != NoWriteBackSlot && steps < 64u; ++steps) {
+            const auto prevSlot = writeBackLru[cursor].prev;
+            const auto victimPage = writeBackLru[cursor].page;
+            const auto victim = writeBacks.find(victimPage);
+            if (victim != writeBacks.end() && (victim->second.serial == 0u || victim->second.serial <= completedSerial)) {
+                slot = cursor;
+                unlinkWriteBackLru(cursor);
+                writeBacks.erase(victim);
+                break;
+            }
+            cursor = prevSlot;
+        }
+        if (slot == NoWriteBackSlot) return;
+    }
+    writeBacks.emplace(page, WriteBack{slot, WriteBackLifetime, 0});
+    pushFrontWriteBackLru(slot, page);
     writeBackCount.store(writeBacks.size(), std::memory_order_release);
 }
 
@@ -1542,6 +1596,7 @@ std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t 
     MemoryCoreHold lock(mutex);
     auto* currentHost = host.load(std::memory_order_acquire);
     const auto completedSerial = currentHost != nullptr ? currentHost->Completed() : ~std::uint64_t{0};
+    const auto currentMapping = currentHost != nullptr ? currentHost->CurrentMapping() : MemoryHost::Mapping{};
     for (auto entry = writeBacks.begin(); entry != writeBacks.end();) {
         auto& back = entry->second;
         if (back.life == 0) {
@@ -1549,27 +1604,31 @@ std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t 
                 ++entry;
                 continue;
             }
+            unlinkWriteBackLru(back.slot);
             freeWriteBackSlots.push_back(back.slot);
             entry = writeBacks.erase(entry);
             continue;
         }
         --back.life;
         if (written.Any(entry->first, PageBytes) && written.Pending(entry->first, PageBytes) == serial) {
-            back.serial = serial;
-            back.snapshot = written.Capture(serial);
-            back.source = host.load(std::memory_order_acquire);
-            if (back.source == nullptr) {
+            if (currentHost == nullptr) {
                 back.serial = 0;
                 ++entry;
                 continue;
             }
-            back.mapping = back.source->CurrentMapping();
-            back.view = back.source->View(entry->first, PageBytes);
+            const bool sameMapping = back.source == currentHost && back.mapping == currentMapping && back.view != nullptr;
+            if (!sameMapping) {
+                back.source = currentHost;
+                back.mapping = currentMapping;
+                back.view = currentHost->View(entry->first, PageBytes);
+            }
             if (back.view == nullptr) {
                 back.serial = 0;
                 ++entry;
                 continue;
             }
+            back.serial = serial;
+            back.snapshot = written.Capture(serial);
             copies.push_back({entry->first, back.slot});
         }
         ++entry;
@@ -1633,6 +1692,7 @@ const std::byte* MemoryCore::stagedPage(std::uint64_t page, std::uint64_t comple
         return nullptr;
     }
     back.life = WriteBackLifetime;
+    touchWriteBackLru(back.slot);
     if (writeBackInvalidate) writeBackInvalidate();
     if (back.source != host.load(std::memory_order_acquire) || back.source->View(page, PageBytes) != back.view || back.source->CurrentMapping() != back.mapping) {
         back.serial = 0;

@@ -107,6 +107,19 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Outside(std::pair<std::uint
     return pieces;
 }
 
+namespace {
+
+std::uint32_t addressHashSlot(std::uint64_t address, std::uint32_t mask) noexcept {
+    std::uint64_t x = address ^ (address >> 30u);
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27u;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31u;
+    return static_cast<std::uint32_t>(x) & mask;
+}
+
+}
+
 void ElementIndex::Update(std::span<const Heap::Span> elementMemory, std::span<const std::size_t> positions) {
     static const bool rebuilds = std::getenv("APS5_RECODE_TABLE_INDEX_REBUILD") != nullptr;
     if (rebuilds || elementMemory.size() != memory.size()) {
@@ -116,11 +129,24 @@ void ElementIndex::Update(std::span<const Heap::Span> elementMemory, std::span<c
     for (const auto position : positions) {
         if (position >= memory.size()) continue;
         const auto& next = elementMemory[position];
-        if (next.address == memory[position].address && next.bytes == memory[position].bytes) continue;
+        const auto prev = memory[position];
+        if (next.address == prev.address && next.bytes == prev.bytes) continue;
         memory[position] = next;
-        if (isMoved[position] != 0u) continue;
-        isMoved[position] = 1u;
-        moved.push_back(static_cast<std::uint32_t>(position));
+        const auto elem = static_cast<std::uint32_t>(position);
+        const bool wasMoved = isMoved[position] != 0u;
+        if (!wasMoved) {
+            isMoved[position] = 1u;
+            moved.push_back(elem);
+        } else if (prev.bytes != 0u && prev.address != 0u) {
+            const auto oldPair = std::pair<std::uint64_t, std::uint32_t>{prev.address, elem};
+            const auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), oldPair);
+            if (it != movedAddresses.end() && *it == oldPair) movedAddresses.erase(it);
+        }
+        if (next.bytes != 0u && next.address != 0u) {
+            const auto newPair = std::pair<std::uint64_t, std::uint32_t>{next.address, elem};
+            const auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), newPair);
+            if (it == movedAddresses.end() || *it != newPair) movedAddresses.insert(it, newPair);
+        }
     }
     if (moved.size() * 8u > memory.size() + 8u) Build(elementMemory);
 }
@@ -128,7 +154,37 @@ void ElementIndex::Update(std::span<const Heap::Span> elementMemory, std::span<c
 void ElementIndex::Build(std::span<const Heap::Span> elementMemory) {
     memory.assign(elementMemory.begin(), elementMemory.end());
     moved.clear();
+    movedAddresses.clear();
     isMoved.assign(memory.size(), 0u);
+    std::size_t nonZeroCount = 0;
+    for (const auto& span : memory) {
+        if (span.bytes != 0u && span.address != 0u) ++nonZeroCount;
+    }
+    addrBuckets.clear();
+    addrNext.assign(memory.size(), NoSpan);
+    addrMask = 0u;
+    if (nonZeroCount != 0u) {
+        std::size_t cap = 16u;
+        while (cap < nonZeroCount * 2u) cap <<= 1u;
+        addrBuckets.assign(cap, AddressBucket{});
+        addrMask = static_cast<std::uint32_t>(cap - 1u);
+        for (std::size_t idx = memory.size(); idx != 0u; --idx) {
+            const auto element = idx - 1u;
+            const auto& span = memory[element];
+            if (span.bytes == 0u || span.address == 0u) continue;
+            auto slot = addressHashSlot(span.address, addrMask);
+            while (addrBuckets[slot].address != 0u && addrBuckets[slot].address != span.address) {
+                slot = (slot + 1u) & addrMask;
+            }
+            if (addrBuckets[slot].address == 0u) {
+                addrBuckets[slot].address = span.address;
+                addrBuckets[slot].head = static_cast<std::uint32_t>(element);
+            } else {
+                addrNext[element] = addrBuckets[slot].head;
+                addrBuckets[slot].head = static_cast<std::uint32_t>(element);
+            }
+        }
+    }
     spans.clear();
     spans.reserve(memory.size());
     for (const auto& span : memory) {
@@ -268,18 +324,24 @@ void ElementIndex::Changed(const Events::ChangeLog& shared, std::uint64_t shared
 
 void ElementIndex::AtAddress(std::uint64_t address, std::vector<std::uint32_t>& elements) const {
     if (address == 0u) return;
-    for (const auto element : moved) {
-        if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
+    if (!movedAddresses.empty()) {
+        auto it = std::lower_bound(movedAddresses.begin(), movedAddresses.end(), address, [](const auto& entry, std::uint64_t addr) { return entry.first < addr; });
+        for (; it != movedAddresses.end() && it->first == address; ++it) {
+            const auto element = it->second;
+            if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
+        }
     }
-    if (spans.empty()) return;
-    const auto next = std::upper_bound(spans.begin(), spans.end(), address, [](std::uint64_t addr, const auto& span) { return addr < span.first; });
-    if (next == spans.begin()) return;
-    const auto span = static_cast<std::size_t>(std::prev(next) - spans.begin());
-    if (address >= spans[span].second) return;
-    for (auto at = spanStarts[span]; at < spanStarts[span + 1u]; ++at) {
-        const auto element = spanElements[at];
-        if (isMoved[element] != 0u) continue;
-        if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
+    if (addrBuckets.empty()) return;
+    auto slot = addressHashSlot(address, addrMask);
+    while (addrBuckets[slot].address != 0u) {
+        if (addrBuckets[slot].address == address) {
+            for (auto element = addrBuckets[slot].head; element != NoSpan; element = addrNext[element]) {
+                if (isMoved[element] != 0u) continue;
+                if (memory[element].bytes != 0u && memory[element].address == address) elements.push_back(element);
+            }
+            return;
+        }
+        slot = (slot + 1u) & addrMask;
     }
 }
 

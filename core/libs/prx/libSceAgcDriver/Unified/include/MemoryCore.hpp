@@ -359,8 +359,9 @@ public:
         std::uint64_t page = 0;
         std::uint32_t slot = 0;
     };
-    static constexpr std::uint32_t WriteBackSlots = 1024;
-    static constexpr std::uint32_t WriteBackLifetime = 4096;
+    static constexpr std::uint32_t WriteBackSlots = 4096;
+    static constexpr std::uint32_t WriteBackLifetime = 1024;
+    static constexpr std::uint32_t NoWriteBackSlot = ~std::uint32_t{0};
     static constexpr std::uint64_t WriteBackNoteBytes = 16u * PageBytes;
     static constexpr std::size_t WriteBackNotePages = 128u;
     void SetWriteBackStaging(const std::byte* bytes, std::function<void()> invalidate);
@@ -441,6 +442,9 @@ private:
     std::uint64_t landOpenBatch(MemoryHost& current, std::span<const OpenCandidate> candidates, std::uint64_t completed, bool notesWriteBack, std::uint64_t& pendingBytes);
     std::uint64_t landOpenPieces(std::uint64_t page, std::uint64_t completed, std::uint64_t begin, std::uint64_t end, bool notesWriteBack = false);
     void noteHot(std::uint64_t page);
+    void unlinkWriteBackLru(std::uint32_t slot) noexcept;
+    void pushFrontWriteBackLru(std::uint32_t slot, std::uint64_t page) noexcept;
+    void touchWriteBackLru(std::uint32_t slot) noexcept;
     void noteWriteBack(std::uint64_t page);
     const std::byte* stagedPage(std::uint64_t page, std::uint64_t completed);
     void applyStagedReclaimChanges(std::vector<ProtectionChange>& changes);
@@ -539,7 +543,15 @@ private:
         MemoryHost* source = nullptr;
         std::byte* view = nullptr;
     };
+    struct WriteBackLruNode {
+        std::uint64_t page = 0;
+        std::uint32_t prev = NoWriteBackSlot;
+        std::uint32_t next = NoWriteBackSlot;
+    };
     std::unordered_map<std::uint64_t, WriteBack> writeBacks;
+    std::array<WriteBackLruNode, WriteBackSlots> writeBackLru{};
+    std::uint32_t writeBackHead = NoWriteBackSlot;
+    std::uint32_t writeBackTail = NoWriteBackSlot;
     std::atomic<std::size_t> writeBackCount{0};
     std::atomic<std::uint64_t> lastGpuWriteSerial{0};
     std::vector<std::uint32_t> freeWriteBackSlots;

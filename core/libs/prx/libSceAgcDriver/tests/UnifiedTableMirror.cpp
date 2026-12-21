@@ -341,6 +341,16 @@ void testElementIndexUpdateFollowsMovedElements() {
     found.clear();
     index.AtAddress(0x100050000ull, found);
     Expect(found.empty(), "AtAddress no longer finds a moved element at its old address");
+    memory[5] = {0x190000000ull, 0x2000u};
+    index.Update(memory, positions);
+    found.clear();
+    index.AtAddress(0x180000000ull, found);
+    Expect(found.empty(), "AtAddress removes an element's prior moved address after a second move");
+    found.clear();
+    index.AtAddress(0x190000000ull, found);
+    Expect(found.size() == 1u && found[0] == 5u, "AtAddress tracks an element across repeated moves");
+    memory[5] = {0x180000000ull, 0x2000u};
+    index.Update(memory, positions);
     const auto sharedStamp = shared.Serial();
     const auto imagesStamp = images.Serial();
     static_cast<void>(shared.Note(0x180001000ull, 0x10u));
