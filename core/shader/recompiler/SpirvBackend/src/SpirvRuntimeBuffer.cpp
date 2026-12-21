@@ -457,13 +457,19 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     if (!exact && boundedEnable != 0u) enable = boundedEnable;
     const auto bounds = exact ? 0u : EmitMemoryElementInBounds(state, access, last);
     const auto inBounds = exact ? 0u : (enable != 0u ? both(state, enable, bounds) : bounds);
+    const auto& buffers = state.program.Info().buffers;
+    const auto& memory = context.Memory(instruction);
+    const bool stableScalarRead = access.kind == ResourceKind::ScalarBuffer && access.memoryAccess == 0u && memory.resource < buffers.size() && !buffers[memory.resource].written && !buffers[memory.resource].atomic;
     const auto load = [&](std::uint32_t word) {
         const auto value = state.module.AllocateId();
         const auto pointer = EmitMemoryElementPointer(state, access, word);
         static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
         if (access.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
         else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access.memoryAccess);
-        else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+        else {
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+            if (stableScalarRead) state.stableLoads.push_back(value);
+        }
         return value;
     };
     const auto shift = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), misalignment, ConstantU32(state, 3u));

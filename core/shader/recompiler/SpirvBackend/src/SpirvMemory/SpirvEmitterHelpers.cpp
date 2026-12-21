@@ -599,7 +599,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
             break;
         case DescriptorBindingKind::ShaderData:
             state.shaderDataStorageVariable = Define(StorageBufferBlockType(state), "shader_data");
-            if (state.program.Metadata().directResources) state.module.AddAnnotation(spv::OpDecorate, state.shaderDataStorageVariable, spv::DecorationNonWritable);
+            state.module.AddAnnotation(spv::OpDecorate, state.shaderDataStorageVariable, spv::DecorationNonWritable);
             break;
         case DescriptorBindingKind::FlattenedSrt:
             state.flattenedSrtVariable = Define(StorageBufferBlockType(state), "flattened_srt");
@@ -709,6 +709,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
         }
         if (sampled) state.bindlessSamplerVariable = define(state.module.Type(spv::OpTypeRuntimeArray, state.module.Type(spv::OpTypeSampler)), "bindless_samplers", spv::StorageClassUniformConstant, direct ? RuntimeAbi::DirectHeapBindingBase + static_cast<std::uint32_t>(DescriptorBindingKind::Samplers) : BindlessImageAbi::SamplerBinding);
         state.bindlessHeaderVariable = define(StorageBufferBlockType(state), "bindless_header", spv::StorageClassStorageBuffer, direct ? RuntimeAbi::DirectHeapImageTableBinding : BindlessImageAbi::HeaderBinding);
+        state.module.AddAnnotation(spv::OpDecorate, state.bindlessHeaderVariable, spv::DecorationNonWritable);
     }
     if (LdsInDeviceMemory(state)) {
         state.ldsBufferVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassStorageBuffer, StorageBufferBlockType(state)), spv::StorageClassStorageBuffer);

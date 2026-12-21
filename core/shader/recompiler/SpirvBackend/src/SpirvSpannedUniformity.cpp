@@ -772,6 +772,13 @@ std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::ui
 }
 
 std::optional<std::string> SpannedUnreachableOutsideSpecializedSwitch(std::span<const std::uint32_t> words) {
+    bool hasUnreachable = false;
+    for (std::size_t cursor = 5u; !hasUnreachable && cursor < words.size();) {
+        const auto count = InstructionWordCount(words, cursor);
+        hasUnreachable = (words[cursor] & 0xffffu) == spv::OpUnreachable;
+        cursor += count;
+    }
+    if (!hasUnreachable) return std::nullopt;
     const auto module = Parse(words);
     for (const auto& function : module.functions) {
         std::unordered_set<std::uint32_t> defaults;

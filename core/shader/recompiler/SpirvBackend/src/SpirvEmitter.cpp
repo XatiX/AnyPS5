@@ -421,13 +421,15 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
         static const bool stableKnown = std::getenv("APS5_NO_SPANNED_STABLE_KNOWN") == nullptr;
-        const bool direct = stableKnown && state.program.Metadata().directResources;
-        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable, direct ? state.shaderDataStorageVariable : 0u, direct ? state.bdaPagetableVariable : 0u};
+        static const bool specUnreachableStays = std::getenv("APS5_NO_SPANNED_UNREACHABLE_STAYS") == nullptr;
+        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable, stableKnown ? state.shaderDataStorageVariable : 0u, stableKnown ? state.bdaPagetableVariable : 0u, stableKnown ? state.tableMapVariable : 0u, stableKnown ? state.bindlessHeaderVariable : 0u};
         const auto snapshots = snapshotLoads ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
         const std::uint32_t privateVariables[] = {state.faultBufferVariable};
-        const auto privates = state.program.Metadata().directResources && state.faultBufferVariable != 0u ? std::span<const std::uint32_t>(privateVariables) : std::span<const std::uint32_t>();
+        const auto privates = state.faultBufferVariable != 0u ? std::span<const std::uint32_t>(privateVariables) : std::span<const std::uint32_t>();
         const auto stable = stableKnown ? std::span<const std::uint32_t>(state.stableLoads) : std::span<const std::uint32_t>();
-        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays, privates, stable, outlined)) throw SpannedWaveUnsupported(*reason);
+        const bool verifiedSpecUnreachable = !target.spannedUnreachableStays && specUnreachableStays && !SpannedUnreachableOutsideSpecializedSwitch(words).has_value();
+        const bool allowUnreachable = target.spannedUnreachableStays || verifiedSpecUnreachable;
+        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !allowUnreachable, privates, stable, outlined)) throw SpannedWaveUnsupported(*reason);
         if (target.spannedUnreachableStays) {
             if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots, true, privates, stable, outlined)) {
                 if (target.spannedUnreachableVerify) {
