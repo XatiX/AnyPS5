@@ -157,6 +157,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
     FrameTimeline::NoteSubmitted(submission.serial);
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
+        MemoryCore::Get().BumpConsumeEpoch();
     } else if (RouteMemory::Active()) {
         static const bool explicitOnLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
         const bool onLane = explicitOnLane || (StreamMemory::Enabled() && (!streamConsumeOnDemand() || MemoryCore::Get().Pages().AnyStream()));
@@ -164,7 +165,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             static const bool hooked = [] {
                 Lanes().SetPrepare([](bool frameEnd) {
                     RouteMemory::ConsumeNow();
-                    MemoryCore::Get().BumpConsumeEpoch();
+                    MemoryCore::Get().BumpStateEpoch();
                     if (frameEnd) RouteMemory::AdvanceFrame();
                     StreamMemory::NoteSubmission();
                 });

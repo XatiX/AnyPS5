@@ -2331,6 +2331,16 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
         source = InputSource::Mirrored;
         return input;
     }
+    static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
+    if (!quiet && quietFirst && !copiesSmall && !rehashEveryDraw && (!copiesInputs() || bytes > InputCopyLimitBytes)) {
+        auto& core = MemoryCore::Get();
+        const auto busyEpoch = core.BusyCheckEpoch();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
+        if (busyEpoch != 0u && pages.AlreadyCheckedIn(checkSpan, busyEpoch, 262144u) && core.BusyCheckEpoch() == busyEpoch) {
+            source = InputSource::Mirrored;
+            return input;
+        }
+    }
     const bool liveGpu = (!quiet && !pages.NoGpuOwnedIn(address, bytes)) || gpuPending(address, bytes) ||
         (context.recorder != nullptr && context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)));
     const bool gpu = liveGpu || pages.GpuWrittenIn(address, bytes);

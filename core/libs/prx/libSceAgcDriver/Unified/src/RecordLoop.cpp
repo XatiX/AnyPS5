@@ -906,10 +906,16 @@ public:
         lastWork = TickClock::now();
         static FastTls<TickClock::time_point> lastThreadEpochBumpTls;
         auto& lastThreadEpochBump = lastThreadEpochBumpTls.Get();
-        if (item.operation.submission != lastSubmission || (lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(8))) {
+        const bool newSubmission = item.operation.submission != lastSubmission;
+        const bool safetyDue = lastThreadEpochBump != TickClock::time_point{} && lastWork - lastThreadEpochBump >= std::chrono::milliseconds(8);
+        if (safetyDue) {
             lastSubmission = item.operation.submission;
             lastThreadEpochBump = lastWork;
             MemoryCore::Get().BumpConsumeEpoch();
+        } else if (newSubmission) {
+            lastSubmission = item.operation.submission;
+            if (lastThreadEpochBump == TickClock::time_point{}) lastThreadEpochBump = lastWork;
+            MemoryCore::Get().BumpStateEpoch();
         } else if (lastThreadEpochBump == TickClock::time_point{}) {
             lastThreadEpochBump = lastWork;
         }
