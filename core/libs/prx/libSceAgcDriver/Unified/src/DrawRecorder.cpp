@@ -15410,7 +15410,8 @@ private:
     };
     bool shaderHasBdaPagetable(const ShaderRecompiler::RecompileResult* result) {
         if (result == nullptr) return false;
-        auto& entry = hasBdaPagetableCache[(reinterpret_cast<std::uintptr_t>(result) >> 4u) & (hasBdaPagetableCache.size() - 1u)];
+        const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(result) * 0x9e3779b97f4a7c15ull) >> 53u) & (hasBdaPagetableCache.size() - 1u);
+        auto& entry = hasBdaPagetableCache[slot];
         if (entry.result == result) return entry.stores;
         const bool has = std::ranges::any_of(result->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
         entry = {result, has};
@@ -15418,7 +15419,8 @@ private:
     }
     bool shaderStoresThroughAddresses(const ShaderRecompiler::RecompileResult* result) {
         if (result == nullptr) return false;
-        auto& entry = storesThroughAddrCache[(reinterpret_cast<std::uintptr_t>(result) >> 4u) & (storesThroughAddrCache.size() - 1u)];
+        const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(result) * 0x9e3779b97f4a7c15ull) >> 53u) & (storesThroughAddrCache.size() - 1u);
+        auto& entry = storesThroughAddrCache[slot];
         if (entry.result == result) return entry.stores;
         const bool stores = Graphics::ShaderStoresThroughAddresses(result->spirv);
         entry = {result, stores};
@@ -15428,15 +15430,15 @@ private:
         const auto* result = stage.program.result.get();
         if (result == nullptr) return {};
         const auto* variant = stage.program.variant.get();
-        const auto planShared = stage.program.capture != nullptr ? stage.program.capture->plan : std::shared_ptr<const ShaderRecompiler::IrResourcePlan>{};
-        const auto* plan = planShared.get();
+        const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
         bool unattributedRead = false;
         bool unattributedStore = false;
         bool bindlessDescriptorRead = false;
         std::uint64_t readMask = 0;
         std::uint64_t storedMask = 0;
         bool hasPhysicalPointers = false;
-        auto& entry = unattributedBdaCache[((reinterpret_cast<std::uintptr_t>(result) ^ reinterpret_cast<std::uintptr_t>(variant) ^ reinterpret_cast<std::uintptr_t>(plan)) >> 4u) & (unattributedBdaCache.size() - 1u)];
+        const auto key = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(result)) * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(variant)) * 0xbf58476d1ce4e5b9ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plan)) * 0x94d049bb133111ebull);
+        auto& entry = unattributedBdaCache[static_cast<std::size_t>(key >> 52u) & (unattributedBdaCache.size() - 1u)];
         if (entry.result == result && entry.variant == variant && entry.plan == plan && (plan == nullptr || !entry.planWeak.expired())) {
             unattributedRead = entry.unattributedRead;
             unattributedStore = entry.unattributedStore;
@@ -15449,7 +15451,9 @@ private:
             const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
             const auto guestBases = variant != nullptr ? Graphics::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Graphics::KnownBufferGuestBase>{};
             const auto analysis = Graphics::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
-            entry = {result, variant, plan, planShared, analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers, analysis.bindlessDescriptorRead};
+            std::weak_ptr<const ShaderRecompiler::IrResourcePlan> planWeak;
+            if (stage.program.capture != nullptr) planWeak = stage.program.capture->plan;
+            entry = {result, variant, plan, std::move(planWeak), analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers, analysis.bindlessDescriptorRead};
             unattributedRead = analysis.unattributedRead;
             unattributedStore = analysis.unattributedStore;
             readMask = analysis.readMask;
@@ -15583,9 +15587,9 @@ private:
             if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
         }
     }
-    std::array<StoresThroughAddrEntry, 256> storesThroughAddrCache{};
-    std::array<StoresThroughAddrEntry, 256> hasBdaPagetableCache{};
-    std::array<UnattributedBdaEntry, 256> unattributedBdaCache{};
+    std::array<StoresThroughAddrEntry, 2048> storesThroughAddrCache{};
+    std::array<StoresThroughAddrEntry, 2048> hasBdaPagetableCache{};
+    std::array<UnattributedBdaEntry, 4096> unattributedBdaCache{};
     std::unordered_map<std::uint64_t, LineageMap> lineageMaps;
     std::vector<VkBufferCopy> deltaRunsScratch;
     std::vector<std::uint32_t> deltaWordsScratch;

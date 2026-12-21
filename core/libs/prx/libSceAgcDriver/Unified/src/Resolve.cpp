@@ -3044,12 +3044,13 @@ private:
                 std::uint64_t mask = 0;
                 bool valid = false;
             };
-            static FastTls<std::array<WriteOnlyCacheEntry, 256>> writeOnlyCacheTls;
+            static FastTls<std::array<WriteOnlyCacheEntry, 1024>> writeOnlyCacheTls;
             auto& writeOnlyCache = writeOnlyCacheTls.Get();
             const auto spirvHash = variant.artifact.spirv.ContentHash();
             const auto knownDword = variant.info.bindings.KnownBufferDword();
             const auto knownCount = variant.info.bindings.knownBufferCount;
-            const auto slot = static_cast<std::size_t>((spirvHash.low ^ (spirvHash.low >> 17u) ^ (reinterpret_cast<std::uintptr_t>(plan) >> 5u) ^ knownDword ^ (knownCount << 4u)) & 255u);
+            const auto slotKey = ((spirvHash.low * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plan)) * 0xbf58476d1ce4e5b9ull) ^ (static_cast<std::uint64_t>(knownDword) << 16u) ^ knownCount) * 0x94d049bb133111ebull;
+            const auto slot = static_cast<std::size_t>((slotKey >> 54u) & 1023u);
             auto& entry = writeOnlyCache[slot];
             if (entry.valid && entry.variant == variantShared.get() && !entry.variantWeak.expired() && entry.plan == plan && (plan == nullptr || !entry.planWeak.expired()) && entry.hashLo == spirvHash.low && entry.hashHi == spirvHash.high && entry.knownDword == knownDword && entry.knownCount == knownCount) {
                 writeOnlyMask = entry.mask;
