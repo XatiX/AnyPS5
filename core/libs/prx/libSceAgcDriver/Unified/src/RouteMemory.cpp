@@ -647,7 +647,7 @@ void LandGpuWrites(GuestRanges ranges, std::span<const std::uint64_t> serials) {
 
 void NoteDriverStore(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
-    MemoryCore::Get().BumpConsumeEpoch();
+    MemoryCore::Get().InvalidateBusyCheckedIn(address, bytes);
     if (ResidentDrawInputs()) {
         const std::array written{std::pair{address, address + bytes}};
         NoteGpuWrites(written);

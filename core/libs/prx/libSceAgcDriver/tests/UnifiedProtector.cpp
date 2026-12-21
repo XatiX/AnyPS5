@@ -739,6 +739,57 @@ void testListedDirtyTransitionsBumpDirtyEpoch() {
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
 
+void testHostWriteScopedBusyInvalidation() {
+    const auto base = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, 3u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Expect(base != 0u, "VirtualAlloc for testHostWriteScopedBusyInvalidation");
+    if (base == 0u) return;
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(true);
+    core.Register(base, 3u * PageBytes);
+    const auto pageA = base;
+    const auto pageB = base + PageBytes;
+    const auto pageC = base + 2u * PageBytes;
+    auto* bytesA = reinterpret_cast<volatile std::uint8_t*>(pageA);
+    auto* bytesB = reinterpret_cast<volatile std::uint8_t*>(pageB);
+    auto* bytesC = reinterpret_cast<volatile std::uint8_t*>(pageC);
+    static_cast<void>(core.ConsumeDirty());
+    for (std::uint8_t round = 1; round <= PageTable::BusyAfterWrites; ++round) {
+        core.AdvanceFrame();
+        Expect(core.TryPrepareHostWrite(pageA, PageBytes) && core.TryPrepareHostWrite(pageB, PageBytes), "prepare pages A and B for busy promotion");
+        *bytesA = round;
+        *bytesB = static_cast<std::uint8_t>(round + 10u);
+        static_cast<void>(core.ConsumeDirty());
+    }
+    Expect(core.Pages().HasBusyIn(pageA, PageBytes) && core.Pages().HasBusyIn(pageB, PageBytes), "pages A and B are promoted to busy");
+    std::vector<std::byte> stagedA(PageBytes);
+    std::vector<std::byte> stagedB(PageBytes);
+    std::memcpy(stagedA.data(), reinterpret_cast<const void*>(pageA), PageBytes);
+    std::memcpy(stagedB.data(), reinterpret_cast<const void*>(pageB), PageBytes);
+    core.StageBusy(pageA, stagedA);
+    core.StageBusy(pageB, stagedB);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanA{{{pageA, PageBytes}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanB{{{pageB, PageBytes}}};
+    core.BumpConsumeEpoch();
+    Expect(core.ConsumeDirtyIn(spanA, true).empty(), "initial busy check on page A is unchanged");
+    Expect(core.ConsumeDirtyIn(spanB, true).empty(), "initial busy check on page B is unchanged");
+    const auto epochBefore = core.BusyCheckEpoch();
+    Expect(core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u) && core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "both busy pages are marked checked");
+    Expect(core.TryPrepareHostWrite(pageC, 64u), "TryPrepareHostWrite on unrelated page C succeeds");
+    *bytesC = 0x42u;
+    Expect(core.BusyCheckEpoch() == epochBefore, "TryPrepareHostWrite on unrelated page preserves BusyCheckEpoch");
+    Expect(core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u) && core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "unrelated host write keeps pages A and B checked");
+    Expect(core.TryPrepareHostWrite(pageA, 64u), "TryPrepareHostWrite on busy page A succeeds");
+    *bytesA = 0x77u;
+    Expect(core.BusyCheckEpoch() == epochBefore, "TryPrepareHostWrite on busy page A avoids global BusyCheckEpoch bump");
+    Expect(!core.Pages().AlreadyCheckedIn(spanA, epochBefore, 262144u), "busy page A is cleared from busyChecked");
+    Expect(core.Pages().AlreadyCheckedIn(spanB, epochBefore, 262144u), "unrelated busy page B stays checked");
+    const auto dirtyA = core.ConsumeDirtyIn(spanA, true);
+    Expect(dirtyA.size() == 1u && dirtyA[0].address == pageA && dirtyA[0].size == PageBytes, "ConsumeDirtyIn detects host write to busy page A");
+    core.SetStagedHashes(false);
+    core.Unregister(base, 3u * PageBytes);
+    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+}
+
 void testPageHashGuarded() {
     const auto base = reinterpret_cast<std::uint64_t>(VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Expect(base != 0u, "VirtualAlloc for testPageHashGuarded");
@@ -1279,6 +1330,7 @@ int main() {
     testPageHashGuarded();
     testTryCopyGuestAndStageBusyFilter();
     testConsumeDirtyDoesNotPoisonConsumeDirtyIn();
+    testHostWriteScopedBusyInvalidation();
 #endif
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

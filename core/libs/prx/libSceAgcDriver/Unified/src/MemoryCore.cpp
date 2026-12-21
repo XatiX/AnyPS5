@@ -1599,7 +1599,7 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
         const bool applied = protector.Apply(std::span(&reopen, 1), &held) == 1;
         if (pages.HasBusyIn(reopen.address, reopen.size)) {
             pages.ClearBusyChecked(reopen.address, reopen.size);
-            BumpConsumeEpoch();
+            BumpStateEpoch();
         }
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         return (applied && !held) || declined(address, write, state, applied ? "reopened, but a mapped view holds the page read-only" : "the protection call to reopen the page failed");
@@ -1647,7 +1647,7 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         if (current == nullptr || current->Bypass() || CoreMutex::HeldByThisThread() ||
             std::this_thread::get_id() == resolverThread || !SettleGpuWrites(firstPage, span)) return false;
     }
-    BumpConsumeEpoch();
+    InvalidateBusyCheckedIn(firstPage, span);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
@@ -1685,7 +1685,7 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         }
     }
     protector.Apply(changes);
-    BumpConsumeEpoch();
+    InvalidateBusyCheckedIn(firstPage, span);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     return true;
 }
@@ -1725,7 +1725,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         opens = true;
     }
     if (opens || anyTracked) {
-        BumpConsumeEpoch();
+        InvalidateBusyCheckedIn(address, size);
     }
     if (anyTracked) {
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
@@ -1762,7 +1762,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
             break;
         }
     }
-    BumpConsumeEpoch();
+    InvalidateBusyCheckedIn(address, size);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     note(FastHostWrite::Opened);
     return true;
