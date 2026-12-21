@@ -777,6 +777,22 @@ void testAlreadyCheckedInAndLoopHooks() {
     Expect(table.AlreadyCheckedIn(span0, 13u), "AlreadyCheckedIn succeeds in next epoch");
     table.ClearAllBusyChecked();
     Expect(!table.AlreadyCheckedIn(span0, 13u), "ClearAllBusyChecked invalidates AlreadyCheckedIn");
+    cb.skipBusyEpoch = 14u;
+    changes.clear();
+    static_cast<void>(table.ConsumeDirtyIn(span0, changes, cb));
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> dirtyOut;
+    std::uint64_t quietCount = 0;
+    std::uint64_t lockedCount = 0;
+    bool skippedBusy = false;
+    table.DirtyRangesIn(span0, true, dirtyOut, quietCount, lockedCount, 14u, &skippedBusy);
+    Expect(dirtyOut.empty() && quietCount == 1u && lockedCount == 0u && skippedBusy, "DirtyRangesIn skips busy-checked page in matching epoch");
+    table.DirtyRangesIn(span0, true, dirtyOut, quietCount, lockedCount, 15u, &skippedBusy);
+    Expect(dirtyOut.size() == 1u && lockedCount == 1u && !skippedBusy, "DirtyRangesIn reports busy page dirty in newer epoch");
+    changes.clear();
+    Expect(table.HandleWrite(Base + PageBytes, changes), "HandleWrite marks sibling page dirty in same region");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> bothSpan{{{Base, 2 * PageBytes}}};
+    table.DirtyRangesIn(bothSpan, true, dirtyOut, quietCount, lockedCount, 14u, &skippedBusy);
+    Expect(dirtyOut.size() == 1u && !skippedBusy, "DirtyRangesIn reports newly written non-busy sibling page in same region");
 }
 
 int main() {

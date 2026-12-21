@@ -333,7 +333,7 @@ bool MemoryCore::Install() {
     if (std::getenv("APS5_RECODE_NO_PROTECT_OWNER") == nullptr) {
         protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
         protector.KeepStacksDirty(pages, GuestArena::GuestArenaStackIn_nid_postfix, [this] {
-            consumeEpoch.fetch_add(1, std::memory_order_release);
+            BumpConsumeEpoch();
             writeFaultEpoch.fetch_add(1, std::memory_order_release);
         });
         if (GuestArena::GuestArenaFastHostWrites_nid_no_patch()) GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite);
@@ -346,7 +346,7 @@ bool MemoryCore::Install() {
 void MemoryCore::AdvanceFrame() {
     const auto frame = watchFrame.fetch_add(1, std::memory_order_relaxed) + 1u;
     readableGen.fetch_add(1, std::memory_order_release);
-    consumeEpoch.fetch_add(1, std::memory_order_release);
+    BumpConsumeEpoch();
     pages.AdvanceFrame();
     if ((frame & 7u) == 0u && pages.AnyWatched()) {
         MemoryCoreHold lock(mutex);
@@ -624,7 +624,7 @@ void MemoryCore::SetStagedHashes(bool enabled) {
         busyHashGen.fetch_add(1u, std::memory_order_release);
     }
     pages.ClearAllBusyChecked();
-    consumeEpoch.fetch_add(1, std::memory_order_release);
+    BumpConsumeEpoch();
 }
 
 void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
@@ -652,7 +652,7 @@ void MemoryCore::ForgetBusy(std::uint64_t address, std::uint64_t size) {
         if (erased) busyHashGen.fetch_add(1u, std::memory_order_release);
     }
     pages.ClearBusyChecked(address, size);
-    if (erased) consumeEpoch.fetch_add(1, std::memory_order_release);
+    if (erased) BumpConsumeEpoch();
 }
 
 void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -699,7 +699,7 @@ void MemoryCore::StageBusy(std::uint64_t address, std::span<const std::byte> byt
     }
     if (cleared) {
         pages.ClearBusyChecked(startAddress, totalSize);
-        consumeEpoch.fetch_add(1, std::memory_order_release);
+        BumpConsumeEpoch();
     }
 }
 
@@ -1019,7 +1019,7 @@ void MemoryCore::reopenRacedDirty(std::span<const ProtectionChange> changes) {
         }
     }
     if (reopened) {
-        consumeEpoch.fetch_add(1, std::memory_order_release);
+        BumpConsumeEpoch();
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
     }
 }
@@ -1045,8 +1045,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!alwaysLocked && !rehashEveryDraw) {
-        const auto fastEpoch = consumeEpoch.load(std::memory_order_acquire);
-        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastEpoch, 262144u) && consumeEpoch.load(std::memory_order_acquire) == fastEpoch) {
+        const auto fastEpoch = busyCheckEpoch.load(std::memory_order_acquire);
+        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastEpoch, 262144u) && busyCheckEpoch.load(std::memory_order_acquire) == fastEpoch) {
             quietConsumes.fetch_add(1, std::memory_order_relaxed);
             return {};
         }
@@ -1152,7 +1152,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     watchedRanges.clear();
     fallbackRearm.clear();
     if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
-    const auto skipBusyEpoch = rehashEveryDraw ? 0u : consumeEpoch.load(std::memory_order_acquire);
+    const auto skipBusyEpoch = rehashEveryDraw ? 0u : busyCheckEpoch.load(std::memory_order_acquire);
     std::vector<std::uint64_t> unchanged;
     const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn, skipBusyEpoch, &ctx.lastUnreadable, &unchanged, loopBeginFn, loopEndFn};
     const auto tableStart = costs ? readCostNow() : 0;
@@ -1559,7 +1559,10 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
         const ProtectionChange reopen{address & ~(PageBytes - 1), PageBytes, Protection::ReadWrite};
         bool held = false;
         const bool applied = protector.Apply(std::span(&reopen, 1), &held) == 1;
-        if (pages.HasBusyIn(reopen.address, reopen.size)) consumeEpoch.fetch_add(1, std::memory_order_release);
+        if (pages.HasBusyIn(reopen.address, reopen.size)) {
+            pages.ClearBusyChecked(reopen.address, reopen.size);
+            BumpConsumeEpoch();
+        }
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
         return (applied && !held) || declined(address, write, state, applied ? "reopened, but a mapped view holds the page read-only" : "the protection call to reopen the page failed");
     }
@@ -1606,7 +1609,7 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         if (current == nullptr || current->Bypass() || CoreMutex::HeldByThisThread() ||
             std::this_thread::get_id() == resolverThread || !SettleGpuWrites(firstPage, span)) return false;
     }
-    consumeEpoch.fetch_add(1, std::memory_order_release);
+    BumpConsumeEpoch();
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     Downgrades::WatchTouch("a host write", address, size);
     Events::Shared().NoteCpu(address, size, "host writes");
@@ -1644,7 +1647,7 @@ bool MemoryCore::PrepareHostWrite(std::uint64_t address, std::uint64_t size) {
         }
     }
     protector.Apply(changes);
-    consumeEpoch.fetch_add(1, std::memory_order_release);
+    BumpConsumeEpoch();
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     return true;
 }
@@ -1684,7 +1687,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
         opens = true;
     }
     if (opens || anyTracked) {
-        consumeEpoch.fetch_add(1, std::memory_order_release);
+        BumpConsumeEpoch();
     }
     if (anyTracked) {
         writeFaultEpoch.fetch_add(1, std::memory_order_release);
@@ -1721,7 +1724,7 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
             break;
         }
     }
-    consumeEpoch.fetch_add(1, std::memory_order_release);
+    BumpConsumeEpoch();
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     note(FastHostWrite::Opened);
     return true;

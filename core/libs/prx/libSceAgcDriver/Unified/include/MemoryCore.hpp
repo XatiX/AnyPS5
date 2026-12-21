@@ -264,8 +264,13 @@ public:
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr);
     void FinishConsume(const DeferredConsumeWork& deferred);
-    void BumpConsumeEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
+    void BumpConsumeEpoch() {
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+        busyCheckEpoch.fetch_add(1, std::memory_order_release);
+    }
+    void BumpStateEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t BusyCheckEpoch() const { return busyCheckEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t WriteFaultEpoch() const noexcept { return writeFaultEpoch.load(std::memory_order_acquire); }
     void AdvanceFrame();
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
@@ -442,6 +447,7 @@ private:
     };
     std::array<ReadablePageEntry, FastCacheSlots> readablePageFast{};
     std::atomic<std::uint64_t> consumeEpoch{1};
+    std::atomic<std::uint64_t> busyCheckEpoch{1};
     std::atomic<std::uint64_t> writeFaultEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;
     std::atomic<std::uint64_t> readableGen{0};

@@ -310,7 +310,7 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
     }
     if (pages.StreamIn(address, size)) {
         pages.DemoteStream(address, size, StreamReason::GpuWrite);
-        consumeEpoch.fetch_add(1, std::memory_order_release);
+        BumpConsumeEpoch();
     }
     auto* current = host.load(std::memory_order_acquire);
     const bool hasPatientView = current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr;

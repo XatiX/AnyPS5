@@ -15366,22 +15366,23 @@ private:
     static constexpr std::uint64_t CleanConsumePageLimit = 262144u;
     std::size_t consumeDirtyReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t submission = 0u, bool alreadyFiltered = false) {
         static_cast<void>(submission);
-        static_cast<void>(alreadyFiltered);
         static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
-        auto& core = MemoryCore::Get();
-        const auto& pages = core.Pages();
-        const auto epoch = !rehashEveryDraw ? core.ConsumeEpoch() : std::uint64_t{0};
-        if (!rehashEveryDraw && epoch != 0u) {
-            std::size_t kept = 0;
-            for (const auto& range : ranges) {
-                if (range.second == 0u) continue;
-                if (pages.AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), epoch, CleanConsumePageLimit) && core.ConsumeEpoch() == epoch) {
-                    continue;
+        if (!alreadyFiltered && !rehashEveryDraw) {
+            auto& core = MemoryCore::Get();
+            const auto& pages = core.Pages();
+            const auto epoch = core.BusyCheckEpoch();
+            if (epoch != 0u) {
+                std::size_t kept = 0;
+                for (const auto& range : ranges) {
+                    if (range.second == 0u) continue;
+                    if (pages.AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), epoch, CleanConsumePageLimit) && core.BusyCheckEpoch() == epoch) {
+                        continue;
+                    }
+                    ranges[kept++] = range;
                 }
-                ranges[kept++] = range;
+                ranges.resize(kept);
+                if (ranges.empty()) return 0;
             }
-            ranges.resize(kept);
-            if (ranges.empty()) return 0;
         }
         return RouteMemory::ConsumeIn(ranges, true);
     }
@@ -15549,7 +15550,18 @@ private:
             costs->collectNs += elapsed(collectStart);
         }
         const auto filterStart = costs ? TickClock::now() : TickClock::time_point{};
-        pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads);
+        const auto quietBefore = totals.quietDecodeReads;
+        const auto lockedBefore = totals.lockedDecodeReads;
+        const auto busyEpoch = !rehashEveryDraw && quietFirst ? core.BusyCheckEpoch() : std::uint64_t{0};
+        bool skippedBusy = false;
+        pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, busyEpoch, &skippedBusy);
+        bool filteredInScan = busyEpoch != 0u;
+        if (skippedBusy && core.BusyCheckEpoch() != busyEpoch) {
+            totals.quietDecodeReads = quietBefore;
+            totals.lockedDecodeReads = lockedBefore;
+            pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, 0u, nullptr);
+            filteredInScan = false;
+        }
         if (costs) {
             costs->filterNs += elapsed(filterStart);
             const auto start = TickClock::now();
@@ -15563,10 +15575,10 @@ private:
                 DrawReadScope scope(*costs);
                 ++costs->consumes;
                 const auto start = TickClock::now();
-                costs->changedRanges += consumeDirtyReads(dirtyDecodeReadsScratch, submission, !rehashEveryDraw && quietFirst);
+                costs->changedRanges += consumeDirtyReads(dirtyDecodeReadsScratch, submission, filteredInScan);
                 costs->consumeNs += elapsed(start);
             } else {
-                consumeDirtyReads(dirtyDecodeReadsScratch, submission, !rehashEveryDraw && quietFirst);
+                consumeDirtyReads(dirtyDecodeReadsScratch, submission, filteredInScan);
             }
             if (splitTimers) totals.hotSplit[2] += elapsed(hMark);
         }

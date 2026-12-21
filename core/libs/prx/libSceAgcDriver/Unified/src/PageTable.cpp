@@ -137,6 +137,7 @@ void PageTable::list(std::uint64_t page) {
     const auto bit = std::uint64_t{1} << (slot % 64);
     const auto prev = word.load(std::memory_order_relaxed);
     if ((prev & bit) != 0) return;
+    clearBusyChecked(*region, slot);
     region->dirtyPages.fetch_add(1, std::memory_order_acq_rel);
     markRegionDirty(region->regionIndex);
     word.store(prev | bit, std::memory_order_release);
@@ -1549,8 +1550,9 @@ bool PageTable::needsConsumeLocked(std::uint64_t address, std::uint64_t size) co
     return false;
 }
 
-void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount) const {
+void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount, std::uint64_t skipBusyEpoch, bool* skippedBusy) const {
     dirty.clear();
+    if (skippedBusy != nullptr) *skippedBusy = false;
     if (ranges.empty()) return;
     if (quietFirst) {
         for (const auto& range : ranges) {
@@ -1570,7 +1572,51 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                 const auto pageEnd = std::min(end, regionStart + RegionPages);
                 const auto slot = static_cast<std::size_t>(page - regionStart);
                 const auto stop = static_cast<std::size_t>(pageEnd - regionStart);
-                if (DirtyScan(region, DirtyScan::Mode::All).any(slot, stop)) {
+                bool regionDirty = false;
+                if (skipBusyEpoch == 0u) {
+                    regionDirty = DirtyScan(region, DirtyScan::Mode::All).any(slot, stop);
+                } else if (slot < stop) {
+                    const bool opening = region.openingPages.load(std::memory_order_acquire) != 0u;
+                    const bool faulted = opening || region.faultedPages.load(std::memory_order_acquire) != 0u;
+                    const bool listed = faulted || region.dirtyPages.load(std::memory_order_acquire) != 0u;
+                    const bool watched = faulted || listed || region.watchedPages.load(std::memory_order_acquire) != 0u;
+                    if (faulted || listed || watched) {
+                        const bool hasSkip = listed && region.busyCheckedEpoch.load(std::memory_order_acquire) == skipBusyEpoch;
+                        const auto firstWord = slot / 64u;
+                        const auto lastWord = (stop - 1u) / 64u;
+                        bool maskedAny = false;
+                        for (auto word = firstWord; word <= lastWord; ++word) {
+                            std::uint64_t bits = 0u;
+                            if (opening) bits |= region.opening[word].load(std::memory_order_acquire);
+                            if (faulted) bits |= region.faulted[word].load(std::memory_order_acquire);
+                            if (listed) {
+                                auto dirtyBits = region.listed[word].load(std::memory_order_acquire);
+                                if (hasSkip) {
+                                    const auto checkedBits = region.busyChecked[word].load(std::memory_order_acquire);
+                                    if ((dirtyBits & checkedBits) != 0u) maskedAny = true;
+                                    dirtyBits &= ~checkedBits;
+                                }
+                                bits |= dirtyBits;
+                            }
+                            if (watched) bits |= region.watched[word].load(std::memory_order_acquire);
+                            if (word == firstWord) bits &= ~std::uint64_t{0} << (slot % 64u);
+                            if (word == lastWord) bits &= ~std::uint64_t{0} >> (63u - (stop - 1u) % 64u);
+                            if (bits != 0u) {
+                                regionDirty = true;
+                                break;
+                            }
+                        }
+                        if (!regionDirty && hasSkip) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != skipBusyEpoch) {
+                                regionDirty = true;
+                            } else if (maskedAny && skippedBusy != nullptr) {
+                                *skippedBusy = true;
+                            }
+                        }
+                    }
+                }
+                if (regionDirty) {
                     const auto subBegin = std::max(range.first, page * PageBytes);
                     const auto subEnd = std::min(rangeEnd, pageEnd * PageBytes);
                     if (subEnd > subBegin) {
