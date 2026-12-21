@@ -105,12 +105,14 @@ public:
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     [[nodiscard]] bool PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr) const;
     std::vector<GuestSpan> Evict(std::uint64_t frame);
+    void PromoteDeferred();
     std::vector<GuestSpan> Release(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] UploadCounts Counts() const;
 
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
     void retryDue();
+    void promoteDeferredLocked();
     void trim(const std::vector<GuestSpan>& released);
     void invalidateIntervalsLocked() const;
     void ensureIntervalsLocked() const;

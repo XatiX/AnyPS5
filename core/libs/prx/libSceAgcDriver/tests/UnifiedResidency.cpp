@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Unified/include/ResidentUploads.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include <array>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -803,7 +805,64 @@ void testGuardedDirtyUploadSkipsNewerGpuWrite() {
            "already-queued guarded CPU upload is preserved when a later dispatch notes a GPU write before RecordUploads");
 }
 
+void testUnrelatedAllocationDoesNotDeferUpload() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency);
+    GuestBlock guest;
+    const auto base = guest.base;
+    struct UnrelatedBump {
+        static const std::byte* Resolve(std::uint64_t address, std::size_t) {
+            static bool bump = false;
+            bump = !bump;
+            if (bump) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(0x10000000ull, PageBytes);
+            return reinterpret_cast<const std::byte*>(address);
+        }
+    };
+    uploads.SetView(UnrelatedBump::Resolve);
+    std::memset(guest.At(0), 0x6a, PageBytes);
+    residency.Add(base, ChunkBytes);
+    Expect(uploads.PrepareFilled(base, ChunkBytes, 1), "unrelated bump chunk bound");
+    uploads.NoteDirty(std::array{DirtyRange{base, PageBytes}});
+    std::vector<FlatUpload> flat;
+    UploadByteSlab bytes;
+    uploads.TakeFlat(flat, bytes);
+    Expect(flat.size() == 1u && flat[0].guest == base && flat[0].dataSize == PageBytes &&
+               bytes.Data()[flat[0].dataOffset] == std::byte{0x6a},
+           "unrelated allocation or mapping bump does not defer a dirty page upload");
+}
+
+void testPromoteDeferredWithoutEvict() {
+    FakeDevice device;
+    Residency residency(device, 0);
+    ResidentUploads uploads(residency, UploadViews::Committed);
+    UploadViews views;
+    UploadViews::current = &views;
+    uploads.SetView(UploadViews::Resolve);
+    const auto base = views.original.base;
+    const auto missing = base + PageBytes;
+    std::memset(views.original.At(0), 0x21, ChunkBytes);
+    std::memset(views.replacement.At(0), 0x73, ChunkBytes);
+    residency.Add(base, ChunkBytes);
+    Expect(uploads.PrepareFilled(base, ChunkBytes, 1), "deferred promote chunk bound");
+    uploads.NoteDirty(std::array{DirtyRange{missing, PageBytes}});
+    Expect(uploads.Take().empty() && !uploads.Pending(), "failed read defers without spinning in frame");
+    views.moving = false;
+    std::memset(views.replacement.At(PageBytes), 0x74, PageBytes);
+    uploads.PromoteDeferred();
+    Expect(uploads.Pending(), "PromoteDeferred makes deferred pages due without Evict");
+    std::vector<FlatUpload> flat;
+    UploadByteSlab bytes;
+    uploads.TakeFlat(flat, bytes);
+    Expect(flat.size() == 1u && flat[0].guest == missing && flat[0].dataSize == PageBytes &&
+               bytes.Data()[flat[0].dataOffset] == std::byte{0x74},
+           "PromoteDeferred uploads the deferred page on the next TakeFlat");
+    UploadViews::current = nullptr;
+}
+
 int main() {
+    testUnrelatedAllocationDoesNotDeferUpload();
+    testPromoteDeferredWithoutEvict();
     testRejectedEvictionKeepsBytesAndSlot();
     testRejectedRemovePreservesSharedHolder();
     testReleaseKeepsPendingSlices();

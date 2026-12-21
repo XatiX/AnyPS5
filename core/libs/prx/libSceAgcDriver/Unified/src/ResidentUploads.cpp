@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <thread>
 #include <utility>
 
 namespace AgcDriver::Unified {
@@ -87,16 +88,39 @@ bool readBytes(std::byte* destination, const std::byte* source, std::size_t byte
 #endif
 }
 
+bool allocationsUnchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t genAfter, std::uint64_t mapping, std::uint64_t mapAfter) {
+    if (mapping != mapAfter && !GuestAllocations::GuestAllocationsMappingUnchanged_nid_no_patch(address, bytes, mapping, mapAfter)) return false;
+    if (generation == genAfter) return true;
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    spans.clear();
+    std::uint64_t observed = genAfter;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(generation, spans, observed)) return false;
+    const auto end = address + bytes;
+    for (const auto& [begin, stop] : spans) {
+        if (begin < end && stop > address) return false;
+    }
+    return true;
+}
+
 }
 
 bool ResidentUploads::copy(std::byte* destination, std::uint64_t address, std::size_t bytes) const {
     GuestMemory::GuardRead(address, bytes);
-    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    const auto mapping = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
     const auto resolve = [&] { return view ? view(address, bytes) : reinterpret_cast<const std::byte*>(address); };
-    const auto* source = resolve();
-    return source && readBytes(destination, source, bytes) && source == resolve() &&
-           generation == GuestAllocations::GuestAllocationsGeneration_nid_postfix() && mapping == GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    constexpr int MaxAttempts = 4;
+    for (int attempt = 0; attempt < MaxAttempts; ++attempt) {
+        const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        const auto mapping = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+        const auto* source = resolve();
+        if (source == nullptr || !readBytes(destination, source, bytes)) return false;
+        const auto* sourceAfter = resolve();
+        if (source != sourceAfter) return false;
+        const auto genAfter = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        const auto mapAfter = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+        if (allocationsUnchanged(address, bytes, generation, genAfter, mapping, mapAfter)) return true;
+        if (attempt + 1 < MaxAttempts) std::this_thread::yield();
+    }
+    return false;
 }
 
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry) {
@@ -399,20 +423,28 @@ void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
     if (pending.empty()) pendingBytes.Clear();
 }
 
+void ResidentUploads::promoteDeferredLocked() {
+    if (deferred.empty()) return;
+    if (due.empty()) {
+        due.swap(deferred);
+    } else {
+        for (const auto& [first, last] : deferred) includeRange(due, first, last);
+        deferred.clear();
+    }
+    invalidateIntervalsLocked();
+}
+
+void ResidentUploads::PromoteDeferred() {
+    std::lock_guard lock(mutex);
+    promoteDeferredLocked();
+}
+
 std::vector<GuestSpan> ResidentUploads::Evict(std::uint64_t frame) {
     std::lock_guard lock(mutex);
     auto evicted = residency.Evict(frame);
     counts.evictedRanges += evicted.size();
     trim(evicted);
-    if (!deferred.empty()) {
-        if (due.empty()) {
-            due.swap(deferred);
-        } else {
-            for (const auto& [first, last] : deferred) includeRange(due, first, last);
-            deferred.clear();
-        }
-        invalidateIntervalsLocked();
-    }
+    promoteDeferredLocked();
     return evicted;
 }
 

@@ -1237,6 +1237,7 @@ void ResidencyService::AdvanceFrame() {
     if (bindBlocked.load(std::memory_order_acquire)) return;
     ledger->SetBudget(device->BudgetBytes());
     if (!MirrorAddressing() || evictsMirrorOnBudget()) uploads->Evict(now);
+    else uploads->PromoteDeferred();
     refreshPendingLocked();
 }
 

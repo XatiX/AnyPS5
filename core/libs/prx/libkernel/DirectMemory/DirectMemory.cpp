@@ -20,10 +20,12 @@
 #include <memory>
 #include <new>
 #include <limits>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 #if defined(__linux__)
@@ -735,6 +737,7 @@ struct DirectMemoryState {
 #endif
     std::map<std::uint64_t, PhysicalSpan> physicalSpans;
     std::mutex directLock;
+    std::shared_mutex directViewMapLock;
     std::map<std::uint64_t, PhysicalBlock> physBlocks;
     std::map<std::uint64_t, PhysicalPage> physPages;
     std::map<std::uintptr_t, DirectMapping> directMappings;
@@ -759,10 +762,24 @@ std::vector<bool>& PhysicalUsed() { return MemoryState().physicalUsed; }
 #endif
 
 auto& g_directLock = MemoryState().directLock;
+auto& g_directViewMapLock = MemoryState().directViewMapLock;
 auto& g_physBlocks = MemoryState().physBlocks;
 auto& g_physPages = MemoryState().physPages;
 auto& g_directMappings = MemoryState().directMappings;
 std::atomic<std::uint64_t> g_directMappingsGeneration{1};
+thread_local bool t_mutatingDirectMappings = false;
+struct DirectMapMutateGuard {
+    bool prev;
+    std::unique_lock<std::shared_mutex> lock;
+    DirectMapMutateGuard() : prev(t_mutatingDirectMappings) {
+        t_mutatingDirectMappings = true;
+        lock = std::unique_lock<std::shared_mutex>(g_directViewMapLock);
+    }
+    ~DirectMapMutateGuard() {
+        lock.unlock();
+        t_mutatingDirectMappings = prev;
+    }
+};
 #if defined(_WIN32) || defined(__linux__)
 struct DirectViewCacheSlot {
     std::atomic<std::uint64_t> seq{0};
@@ -772,7 +789,8 @@ struct DirectViewCacheSlot {
     std::atomic<std::uint64_t> mappingsGen{0};
     std::atomic<std::uint64_t> viewGen{0};
 };
-std::array<DirectViewCacheSlot, 256> g_directViewCache{};
+constexpr std::size_t DirectViewCacheSlots = 4096u;
+std::array<DirectViewCacheSlot, DirectViewCacheSlots> g_directViewCache{};
 #endif
 auto& g_releaseClaims = MemoryState().releaseClaims;
 auto& g_mapHolds = MemoryState().mapHolds;
@@ -792,7 +810,12 @@ void SplitPhysicalSpan(std::uint64_t at) {
 }
 
 std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t base, DirectMapping mapping) {
-    const auto [inserted, added] = g_directMappings.emplace(base, std::move(mapping));
+    std::map<std::uintptr_t, DirectMapping>::iterator inserted;
+    bool added = false;
+    {
+        const DirectMapMutateGuard mutateGuard;
+        std::tie(inserted, added) = g_directMappings.emplace(base, std::move(mapping));
+    }
     if (!added) throw std::runtime_error("direct mapping inserted over a live one");
     const auto first = inserted->second.phys;
     const auto last = first + (inserted->second.end - base);
@@ -830,6 +853,7 @@ std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::ui
         ++span;
     }
     g_directMappingsGeneration.fetch_add(1, std::memory_order_release);
+    const DirectMapMutateGuard mutateGuard;
     return g_directMappings.erase(mapping);
 }
 
@@ -1846,10 +1870,10 @@ int DoMapZero(void** addr, size_t len, int prot, int flags) {
 std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
 #ifdef _WIN32
     auto* view = SharedView();
-    if (view == nullptr || bytes == 0) return nullptr;
+    if (view == nullptr || bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
     const auto mapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
     const auto viewGen = view->Generation();
-    auto& slot = g_directViewCache[(address >> 20u) & 255u];
+    auto& slot = g_directViewCache[(address >> 20u) & (DirectViewCacheSlots - 1u)];
     const auto s1 = slot.seq.load(std::memory_order_acquire);
     if ((s1 & 1u) == 0u && s1 != 0u) {
         const auto sStart = slot.start.load(std::memory_order_relaxed);
@@ -1863,42 +1887,58 @@ std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t 
         }
     }
     if (view->Mapped(address, bytes)) return view->Address(address);
-    std::unique_lock lock(g_directLock, std::try_to_lock);
-    if (!lock.owns_lock()) return nullptr;
-    const auto next = g_directMappings.upper_bound(address);
-    if (next == g_directMappings.begin()) return nullptr;
-    const auto mapping = std::prev(next);
-    if (address + bytes > mapping->second.end) return nullptr;
-    const auto physical = mapping->second.phys + (address - mapping->first);
-    if (!view->DirectMapped(physical, bytes)) return nullptr;
-    auto* result = view->DirectAddress(physical);
-    auto cacheStart = address;
-    auto cacheEnd = address + bytes;
-    auto* cacheView = result;
-    const auto mappingBytes = mapping->second.end - mapping->first;
-    if (view->DirectMapped(mapping->second.phys, mappingBytes)) {
-        cacheStart = mapping->first;
-        cacheEnd = mapping->second.end;
-        cacheView = view->DirectAddress(mapping->second.phys);
+    if (t_mutatingDirectMappings) return nullptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto genBefore = g_directMappingsGeneration.load(std::memory_order_acquire);
+        std::uintptr_t mapStart = 0;
+        std::uintptr_t mapEnd = 0;
+        std::uint64_t mapPhys = 0;
+        {
+            std::shared_lock viewLock(g_directViewMapLock);
+            const auto next = g_directMappings.upper_bound(address);
+            if (next == g_directMappings.begin()) return nullptr;
+            const auto mapping = std::prev(next);
+            if (address < mapping->first || address >= mapping->second.end || bytes > mapping->second.end - address) return nullptr;
+            mapStart = mapping->first;
+            mapEnd = mapping->second.end;
+            mapPhys = mapping->second.phys;
+        }
+        const auto physical = mapPhys + (address - mapStart);
+        if (!view->DirectMapped(physical, bytes)) {
+            if (g_directMappingsGeneration.load(std::memory_order_acquire) != genBefore) continue;
+            return nullptr;
+        }
+        auto* result = view->DirectAddress(physical);
+        auto cacheStart = address;
+        auto cacheEnd = address + bytes;
+        auto* cacheView = result;
+        const auto mappingBytes = mapEnd - mapStart;
+        if (view->DirectMapped(mapPhys, mappingBytes)) {
+            cacheStart = mapStart;
+            cacheEnd = mapEnd;
+            cacheView = view->DirectAddress(mapPhys);
+        }
+        const auto curMapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
+        if (curMapGen != genBefore) continue;
+        const auto curViewGen = view->Generation();
+        auto curSeq = slot.seq.load(std::memory_order_relaxed);
+        if ((curSeq & 1u) == 0u && slot.seq.compare_exchange_strong(curSeq, curSeq + 1u, std::memory_order_acq_rel)) {
+            std::atomic_thread_fence(std::memory_order_release);
+            slot.start.store(cacheStart, std::memory_order_relaxed);
+            slot.end.store(cacheEnd, std::memory_order_relaxed);
+            slot.viewBase.store(cacheView, std::memory_order_relaxed);
+            slot.mappingsGen.store(curMapGen, std::memory_order_relaxed);
+            slot.viewGen.store(curViewGen, std::memory_order_relaxed);
+            slot.seq.store(curSeq + 2u, std::memory_order_release);
+        }
+        return result;
     }
-    const auto curMapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
-    const auto curViewGen = view->Generation();
-    auto curSeq = slot.seq.load(std::memory_order_relaxed);
-    if ((curSeq & 1u) == 0u && slot.seq.compare_exchange_strong(curSeq, curSeq + 1u, std::memory_order_acq_rel)) {
-        std::atomic_thread_fence(std::memory_order_release);
-        slot.start.store(cacheStart, std::memory_order_relaxed);
-        slot.end.store(cacheEnd, std::memory_order_relaxed);
-        slot.viewBase.store(cacheView, std::memory_order_relaxed);
-        slot.mappingsGen.store(curMapGen, std::memory_order_relaxed);
-        slot.viewGen.store(curViewGen, std::memory_order_relaxed);
-        slot.seq.store(curSeq + 2u, std::memory_order_release);
-    }
-    return result;
+    return nullptr;
 #elif defined(__linux__)
     if (!LinuxGuestViewWanted() || bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
     const auto mapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
     const auto viewGen = g_flexibleFilesGeneration.load(std::memory_order_acquire);
-    auto& slot = g_directViewCache[(address >> 20u) & 255u];
+    auto& slot = g_directViewCache[(address >> 20u) & (DirectViewCacheSlots - 1u)];
     const auto s1 = slot.seq.load(std::memory_order_acquire);
     if ((s1 & 1u) == 0u && s1 != 0u) {
         const auto sStart = slot.start.load(std::memory_order_relaxed);
@@ -1937,19 +1977,28 @@ std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t 
             }
         }
     }
-    std::unique_lock lock(g_directLock, std::try_to_lock);
-    if (!lock.owns_lock()) return nullptr;
+    if (t_mutatingDirectMappings) return nullptr;
     auto* directView = LinuxDirectView();
     if (directView == nullptr) return nullptr;
-    const auto next = g_directMappings.upper_bound(address);
-    if (next == g_directMappings.begin()) return nullptr;
-    const auto mapping = std::prev(next);
-    if (address < mapping->first || address >= mapping->second.end || bytes > mapping->second.end - address) return nullptr;
-    const auto physical = mapping->second.phys + (address - mapping->first);
+    std::uintptr_t mapStart = 0;
+    std::uintptr_t mapEnd = 0;
+    std::uint64_t mapPhys = 0;
+    const auto genBefore = g_directMappingsGeneration.load(std::memory_order_acquire);
+    {
+        std::shared_lock viewLock(g_directViewMapLock);
+        const auto next = g_directMappings.upper_bound(address);
+        if (next == g_directMappings.begin()) return nullptr;
+        const auto mapping = std::prev(next);
+        if (address < mapping->first || address >= mapping->second.end || bytes > mapping->second.end - address) return nullptr;
+        mapStart = mapping->first;
+        mapEnd = mapping->second.end;
+        mapPhys = mapping->second.phys;
+    }
+    const auto physical = mapPhys + (address - mapStart);
     if (physical >= DIRECT_MEMORY_SIZE || bytes > DIRECT_MEMORY_SIZE - physical) return nullptr;
-    auto* cacheView = directView + mapping->second.phys;
+    auto* cacheView = directView + mapPhys;
     auto* result = directView + physical;
-    storeCache(mapping->first, mapping->second.end, cacheView);
+    if (g_directMappingsGeneration.load(std::memory_order_acquire) == genBefore) storeCache(mapStart, mapEnd, cacheView);
     return result;
 #else
     static_cast<void>(address);
