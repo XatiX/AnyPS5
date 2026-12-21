@@ -37,20 +37,27 @@ private:
 
 class StripedCount {
 public:
-    static constexpr std::size_t Stripes = 32;
+    static constexpr std::size_t Stripes = 64;
 
-    void Add() noexcept { slots[Stripe()].value.fetch_add(1, std::memory_order_relaxed); }
-    void Add(std::size_t stripe) noexcept { slots[stripe].value.fetch_add(1, std::memory_order_relaxed); }
+    void Add() noexcept { Add(Stripe()); }
+    void Add(std::size_t stripe) noexcept {
+        if (stripe < Stripes) {
+            auto& value = slots[stripe].value;
+            value.store(value.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        } else {
+            slots[0].value.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
     [[nodiscard]] std::uint64_t Sum() const noexcept;
     static inline std::size_t Stripe() noexcept {
-#ifdef _WIN32
-        const auto tid = CurrentThreadIdFast();
-        return static_cast<std::size_t>(((tid >> 2u) * 0x9e3779b1u) >> 27u) & (Stripes - 1u);
-#else
-        static std::atomic<std::size_t> next{0};
-        static thread_local const std::size_t cached = next.fetch_add(1, std::memory_order_relaxed) & (Stripes - 1u);
-        return cached;
-#endif
+        static std::atomic<std::uint64_t> next{1};
+        static FastTlsScalar cached;
+        auto& slot = cached.Get();
+        if (slot == 0u) {
+            const auto assigned = next.fetch_add(1u, std::memory_order_relaxed);
+            slot = assigned < Stripes ? assigned : Stripes;
+        }
+        return static_cast<std::size_t>(slot);
     }
 
 private:
@@ -107,7 +114,8 @@ private:
     static std::size_t bucketOf(std::uint64_t address) { return static_cast<std::size_t>(address / BucketBytes) & (BucketCount - 1); }
     static std::size_t blockOf(std::uint64_t bucket) { return static_cast<std::size_t>(bucket / BucketsPerBlock) & (BlockCount - 1); }
     static std::size_t regionOf(std::uint64_t address) { return static_cast<std::size_t>(address / RegionBytes) & (RegionCount - 1); }
-    static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner);
+    static void noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu = false);
+    std::uint64_t noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu);
     static bool moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owner, bool& exempted);
     Seen read(const Bucket& bucket) const;
 

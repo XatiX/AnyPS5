@@ -107,7 +107,7 @@ const char* ChangeLog::SourceWithoutOwner(std::uint64_t address, std::uint64_t b
     return nullptr;
 }
 
-void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner) {
+void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t owner, bool isCpu) {
     if (fastChangelogEnabled()) {
         const auto version = bucket.version.load(std::memory_order_relaxed);
         bucket.version.store(version + 1u, std::memory_order_relaxed);
@@ -119,6 +119,7 @@ void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t o
         }
         bucket.epoch.store(epoch, std::memory_order_relaxed);
         if (owner == 0) bucket.epochWithoutOwner.store(epoch, std::memory_order_relaxed);
+        if (isCpu) bucket.epochCpu.store(epoch, std::memory_order_release);
         bucket.version.store(version + 2u, std::memory_order_release);
         return;
     }
@@ -130,6 +131,7 @@ void ChangeLog::noteBucket(Bucket& bucket, std::uint64_t epoch, std::uintptr_t o
     }
     bucket.epoch.store(epoch, std::memory_order_relaxed);
     if (owner == 0) bucket.epochWithoutOwner.store(epoch, std::memory_order_relaxed);
+    if (isCpu) bucket.epochCpu.store(epoch, std::memory_order_release);
     bucket.version.fetch_add(1, std::memory_order_release);
 }
 
@@ -143,6 +145,10 @@ bool ChangeLog::moved(const Seen& seen, std::uint64_t stamp, std::uintptr_t owne
 }
 
 std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source) {
+    return noteImpl(address, bytes, owner, source, false);
+}
+
+std::uint64_t ChangeLog::noteImpl(std::uint64_t address, std::uint64_t bytes, std::uintptr_t owner, const char* source, bool isCpu) {
     if (bytes == 0) return Serial();
     const auto epoch = serial.fetch_add(1, std::memory_order_acq_rel) + 1;
     notes.Add();
@@ -168,13 +174,13 @@ std::uint64_t ChangeLog::Note(std::uint64_t address, std::uint64_t bytes, std::u
         if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
             const auto block = blockOf(index);
             std::lock_guard lock(blockStripes[block % WriterStripes]);
-            noteBucket(blocks[block], epoch, owner);
+            noteBucket(blocks[block], epoch, owner, isCpu);
             index += BucketsPerBlock;
             continue;
         }
         const auto bucket = bucketOf(index * BucketBytes);
         std::lock_guard lock(stripes[bucket % WriterStripes]);
-        noteBucket(buckets[bucket], epoch, owner);
+        noteBucket(buckets[bucket], epoch, owner, isCpu);
         ++index;
     }
     const auto firstRegion = address / RegionBytes;
@@ -298,21 +304,7 @@ bool ChangeLog::ChangedWithoutOwnerSince(std::uint64_t address, std::uint64_t by
 }
 
 std::uint64_t ChangeLog::NoteCpu(std::uint64_t address, std::uint64_t bytes, const char* source) {
-    const auto epoch = Note(address, bytes, 0, source);
-    if (bytes == 0) return epoch;
-    const auto first = address / BucketBytes;
-    const auto last = (address + bytes - 1) / BucketBytes;
-    const auto end = first + std::min<std::uint64_t>(last - first + 1, BucketCount);
-    for (auto index = first; index < end;) {
-        if (index % BucketsPerBlock == 0 && end - index >= BucketsPerBlock) {
-            blocks[blockOf(index)].epochCpu.store(epoch, std::memory_order_release);
-            index += BucketsPerBlock;
-            continue;
-        }
-        buckets[bucketOf(index * BucketBytes)].epochCpu.store(epoch, std::memory_order_release);
-        ++index;
-    }
-    return epoch;
+    return noteImpl(address, bytes, 0, source, true);
 }
 
 bool ChangeLog::ChangedByCpuSince(std::uint64_t address, std::uint64_t bytes, std::uint64_t stamp) const {
