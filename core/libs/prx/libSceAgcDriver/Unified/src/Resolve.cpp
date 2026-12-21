@@ -2554,7 +2554,7 @@ private:
             const auto beforeStorageVer = storageWrittenVersion.load(std::memory_order_relaxed);
             auto partStarted = std::chrono::steady_clock::now();
             std::vector<KnownBufferMemo> knownMemo;
-            bufferUses(*stage.variant, stage.capture->plan.get(), stage.capture->snapshot, draw.uses, &knownMemo);
+            bufferUses(stage.variant, stage.capture->plan, stage.capture->snapshot, draw.uses, &knownMemo);
             counts.bufferNanoseconds += elapsed(partStarted);
             partStarted = std::chrono::steady_clock::now();
             auto& requests = requestsScratch;
@@ -3013,7 +3013,9 @@ private:
         return mapped;
     }
 
-    static void bufferUses(const ShaderRecompiler::CompiledVariant& variant, const ShaderRecompiler::IrResourcePlan* plan, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo = nullptr) {
+    static void bufferUses(const std::shared_ptr<const ShaderRecompiler::CompiledVariant>& variantShared, const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& planShared, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<GuestUse>& uses, std::vector<KnownBufferMemo>* knownMemo = nullptr) {
+        const auto& variant = *variantShared;
+        const auto* plan = planShared.get();
         const auto& buffers = variant.info.info.buffers;
         for (std::size_t index = 0; index < buffers.size() && index < snapshot.buffers.size(); ++index) {
             const auto& value = snapshot.buffers[index];
@@ -3031,9 +3033,12 @@ private:
         std::uint64_t writeOnlyMask = 0ull;
         if (anyWrittenKnown && variant.info.bindings.knownBufferCount != 0u) {
             struct WriteOnlyCacheEntry {
+                const ShaderRecompiler::CompiledVariant* variant = nullptr;
+                std::weak_ptr<const ShaderRecompiler::CompiledVariant> variantWeak;
+                const ShaderRecompiler::IrResourcePlan* plan = nullptr;
+                std::weak_ptr<const ShaderRecompiler::IrResourcePlan> planWeak;
                 std::uint64_t hashLo = 0;
                 std::uint64_t hashHi = 0;
-                const ShaderRecompiler::IrResourcePlan* plan = nullptr;
                 std::uint32_t knownDword = 0;
                 std::uint32_t knownCount = 0;
                 std::uint64_t mask = 0;
@@ -3046,12 +3051,12 @@ private:
             const auto knownCount = variant.info.bindings.knownBufferCount;
             const auto slot = static_cast<std::size_t>((spirvHash.low ^ (spirvHash.low >> 17u) ^ (reinterpret_cast<std::uintptr_t>(plan) >> 5u) ^ knownDword ^ (knownCount << 4u)) & 255u);
             auto& entry = writeOnlyCache[slot];
-            if (entry.valid && entry.hashLo == spirvHash.low && entry.hashHi == spirvHash.high && entry.plan == plan && entry.knownDword == knownDword && entry.knownCount == knownCount) {
+            if (entry.valid && entry.variant == variantShared.get() && !entry.variantWeak.expired() && entry.plan == plan && (plan == nullptr || !entry.planWeak.expired()) && entry.hashLo == spirvHash.low && entry.hashHi == spirvHash.high && entry.knownDword == knownDword && entry.knownCount == knownCount) {
                 writeOnlyMask = entry.mask;
             } else {
                 const auto guestBases = Graphics::CollectKnownBufferGuestBases(variant.info, plan);
                 writeOnlyMask = Graphics::ShaderKnownBufferWriteOnlyMask(variant.artifact.spirv, knownDword, knownCount, guestBases);
-                entry = {spirvHash.low, spirvHash.high, plan, knownDword, knownCount, writeOnlyMask, true};
+                entry = {variantShared.get(), variantShared, plan, planShared, spirvHash.low, spirvHash.high, knownDword, knownCount, writeOnlyMask, true};
             }
         }
         const bool memoActive = knownMemo != nullptr && knownBufferMemoEnabled();
