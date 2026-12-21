@@ -406,6 +406,7 @@ std::vector<std::uint64_t> ResidencyService::UnmappedPages(std::uint64_t address
     std::vector<std::uint64_t> missing;
     if (!Attached() || size == 0) return missing;
     std::shared_lock lock(mutex);
+    if (ledger == nullptr) return missing;
     for (auto page = address & ~(ChunkBytes - 1); page < address + size; page += ChunkBytes) {
         if (bindBlocked.load(std::memory_order_acquire) || !ledger->Translate(page, ChunkBytes)) missing.push_back(page);
     }
@@ -996,7 +997,7 @@ std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std
     if (!Attached()) return std::nullopt;
     NoteUse(address, size);
     std::shared_lock lock(mutex);
-    if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
+    if (ledger == nullptr || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
     return ledger->Translate(address, size);
 }
 
@@ -1318,13 +1319,13 @@ std::uint64_t ResidencyService::ReadBackBytes() const {
 std::uint64_t ResidencyService::BoundBytes() const {
     if (!Attached()) return 0;
     std::shared_lock lock(mutex);
-    return ledger->Counts().boundBytes;
+    return ledger != nullptr ? ledger->Counts().boundBytes : 0u;
 }
 
 std::uint64_t ResidencyService::IdleBytes(std::uint64_t since) const {
     if (!Attached()) return 0;
     std::shared_lock lock(mutex);
-    return ledger->IdleBytes(since);
+    return ledger != nullptr ? ledger->IdleBytes(since) : 0u;
 }
 
 std::uint64_t ResidencyService::ReleaseUnderImages(std::vector<GuestSpan> quiet, std::vector<GuestSpan> excluded) {
