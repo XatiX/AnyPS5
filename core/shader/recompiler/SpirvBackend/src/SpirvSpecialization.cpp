@@ -435,6 +435,7 @@ public:
         removeUnreachableBlocks();
         removeUnusedConstants();
         orderPhis();
+        allowInliningSmallHelpers();
         std::vector<std::uint32_t> words = header;
         bool inserted = false;
         for (const auto& instruction : instructions) {
@@ -897,6 +898,60 @@ private:
         }
         if (!copies.empty()) throw std::runtime_error("unterminated prepared phi block");
         instructions = std::move(ordered);
+    }
+
+    void allowInliningSmallHelpers() {
+        constexpr std::size_t MaxModuleInstructions = 65536u;
+        constexpr std::size_t MaxHelperInstructions = 48u;
+        constexpr std::size_t MaxHelperExpansion = 6144u;
+        constexpr std::size_t MaxTotalExpansion = 16384u;
+        if (instructions.size() > MaxModuleInstructions) return;
+        IdSet entryPoints;
+        IdSet named;
+        entryPoints.Reset(bound);
+        named.Reset(bound);
+        std::vector<std::uint32_t> callCounts(bound, 0u);
+        for (const auto& instruction : instructions) {
+            if (instruction.empty()) continue;
+            const auto op = Opcode(instruction);
+            if (op == spv::OpEntryPoint && instruction.size() >= 3u) entryPoints.insert(instruction[2]);
+            else if (op == spv::OpName && instruction.size() >= 2u) named.insert(instruction[1]);
+            else if (op == spv::OpFunctionCall && instruction.size() >= 4u && instruction[3] < callCounts.size()) ++callCounts[instruction[3]];
+        }
+        const auto isAtomic = [](spv::Op op) {
+            const auto raw = static_cast<std::uint32_t>(op);
+            return (raw >= spv::OpAtomicLoad && raw <= spv::OpAtomicXor) ||
+                op == spv::OpAtomicFlagTestAndSet || op == spv::OpAtomicFlagClear ||
+                op == spv::OpAtomicFMinEXT || op == spv::OpAtomicFMaxEXT || op == spv::OpAtomicFAddEXT;
+        };
+        std::size_t totalExpansion = 0u;
+        for (std::size_t index = 0; index < instructions.size(); ++index) {
+            if (instructions[index].empty() || Opcode(instructions[index]) != spv::OpFunction) continue;
+            auto& funcInst = instructions[index];
+            if (funcInst.size() < 5u) continue;
+            const auto funcId = funcInst[2];
+            const std::size_t calls = funcId < callCounts.size() ? callCounts[funcId] : 0u;
+            std::size_t end = index + 1u;
+            std::size_t bodyCount = 0u;
+            bool allow = calls > 0u && !entryPoints.contains(funcId) && !named.contains(funcId) && (funcInst[3] & spv::FunctionControlDontInlineMask) != 0u;
+            for (; end < instructions.size(); ++end) {
+                const auto& inst = instructions[end];
+                if (inst.empty()) continue;
+                const auto op = Opcode(inst);
+                if (op == spv::OpFunctionEnd) break;
+                if (op == spv::OpFunctionParameter || op == spv::OpLabel || op == spv::OpLine || op == spv::OpNoLine) continue;
+                ++bodyCount;
+                if (bodyCount > MaxHelperInstructions || op == spv::OpLoopMerge || op == spv::OpFunctionCall || op == spv::OpControlBarrier || op == spv::OpMemoryBarrier || isAtomic(op) || (op == spv::OpSwitch && inst.size() > 3u)) {
+                    allow = false;
+                }
+            }
+            const std::size_t expansion = bodyCount * calls;
+            if (allow && expansion <= MaxHelperExpansion && totalExpansion + expansion <= MaxTotalExpansion) {
+                funcInst[3] &= ~static_cast<std::uint32_t>(spv::FunctionControlDontInlineMask);
+                totalExpansion += expansion;
+            }
+            index = end;
+        }
     }
 
     void shareConstants() {
