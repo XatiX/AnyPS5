@@ -522,6 +522,56 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
         bool unattributedStore = false;
     };
     std::unordered_map<std::uint32_t, HelperSummary> helpers;
+    const auto buildKnownAnchorMask = [&](const std::vector<std::span<const std::uint32_t>>& insts) {
+        std::unordered_map<std::uint32_t, std::uint64_t> mask;
+        if (knownDwordLoad.empty()) return mask;
+        const auto maskOf = [&](std::uint32_t id) {
+            const auto it = mask.find(id);
+            return it != mask.end() ? it->second : 0ull;
+        };
+        for (int pass = 0; pass < 4; ++pass) {
+            bool changed = false;
+            for (const auto inst : insts) {
+                if (inst.size() < 4u) continue;
+                const auto opcode = inst[0] & 0xffffu;
+                const auto res = inst[2];
+                std::uint64_t nextMask = 0ull;
+                switch (static_cast<spv::Op>(opcode)) {
+                    case spv::OpUConvert:
+                        if (const auto kb = knownDwordLoad.find(inst[3]); kb != knownDwordLoad.end()) nextMask |= std::uint64_t{1} << kb->second;
+                        nextMask |= maskOf(inst[3]);
+                        break;
+                    case spv::OpShiftLeftLogical:
+                        nextMask = maskOf(inst[3]);
+                        break;
+                    case spv::OpBitwiseOr:
+                        if (inst.size() >= 5u) nextMask = maskOf(inst[3]) | maskOf(inst[4]);
+                        break;
+                    case spv::OpCopyObject:
+                    case spv::OpBitcast:
+                        nextMask = maskOf(inst[3]);
+                        break;
+                    case spv::OpSelect:
+                        if (inst.size() >= 6u) nextMask = maskOf(inst[4]) | maskOf(inst[5]);
+                        break;
+                    case spv::OpPhi:
+                        for (std::size_t k = 3u; k + 1u < inst.size(); k += 2u) nextMask |= maskOf(inst[k]);
+                        break;
+                    default:
+                        break;
+                }
+                if (nextMask != 0ull) {
+                    auto& dst = mask[res];
+                    if ((dst | nextMask) != dst) {
+                        dst |= nextMask;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        return mask;
+    };
     const auto propagateMask = [&](const std::vector<std::span<const std::uint32_t>>& insts, std::unordered_map<std::uint32_t, std::uint64_t>& maskMap, std::unordered_set<std::uint32_t>& intern, bool useKnownLoads, bool useHelpers) {
         const auto maskOf = [&](std::uint32_t id) {
             const auto it = maskMap.find(id);
@@ -755,15 +805,16 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
             if (!knownDwordLoad.empty() || !guestLoLoadMask.empty() || !guestHiLoadMask.empty() || round > 0) {
                 propagateMask(fn.insts, kMask, localIntern, true, round > 0);
             }
+            const auto helperAnchorOriginMask = buildKnownAnchorMask(fn.insts);
             std::unordered_map<std::uint32_t, std::uint64_t> helperAnchorNeZero;
             std::unordered_map<std::uint32_t, std::uint64_t> helperAnchorEqZero;
-            if (!kMask.empty()) {
+            if (!helperAnchorOriginMask.empty()) {
                 for (const auto inst : fn.insts) {
                     if (inst.size() < 4u) continue;
                     const auto opcode = inst[0] & 0xffffu;
                     if ((opcode == spv::OpINotEqual || opcode == spv::OpIEqual) && inst.size() >= 5u) {
-                        const auto m3 = kMask.contains(inst[3]) ? kMask[inst[3]] : 0ull;
-                        const auto m4 = kMask.contains(inst[4]) ? kMask[inst[4]] : 0ull;
+                        const auto m3 = helperAnchorOriginMask.contains(inst[3]) ? helperAnchorOriginMask.at(inst[3]) : 0ull;
+                        const auto m4 = helperAnchorOriginMask.contains(inst[4]) ? helperAnchorOriginMask.at(inst[4]) : 0ull;
                         std::uint64_t anchorMask = 0ull;
                         if (m3 != 0ull && zeroIds.contains(inst[4])) anchorMask = m3;
                         else if (m4 != 0ull && zeroIds.contains(inst[3])) anchorMask = m4;
@@ -853,6 +904,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                         break;
                     case spv::OpStore:
                     case spv::OpAtomicStore:
+                    case spv::OpAtomicFlagClear:
                         if (inst.size() > 1u) noteHelperStore(inst[1]);
                         break;
                     case spv::OpCopyMemory:
@@ -991,24 +1043,27 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
     for (const auto& fn : functions) {
         if (!entryFuncs.contains(fn.id)) continue;
         propagateMask(fn.insts, originMask, internalIds, true, interprocWriteOnly);
+        const auto knownAnchorOriginMask = buildKnownAnchorMask(fn.insts);
         std::unordered_map<std::uint32_t, std::uint64_t> anchorNeZero;
         std::unordered_map<std::uint32_t, std::uint64_t> anchorEqZero;
-        for (const auto inst : fn.insts) {
-            if (inst.size() < 4u) continue;
-            const auto opcode = inst[0] & 0xffffu;
-            if ((opcode == spv::OpINotEqual || opcode == spv::OpIEqual) && inst.size() >= 5u) {
-                const auto m3 = originMask.contains(inst[3]) ? originMask[inst[3]] : 0ull;
-                const auto m4 = originMask.contains(inst[4]) ? originMask[inst[4]] : 0ull;
-                std::uint64_t anchorMask = 0ull;
-                if (m3 != 0ull && zeroIds.contains(inst[4])) anchorMask = m3;
-                else if (m4 != 0ull && zeroIds.contains(inst[3])) anchorMask = m4;
-                if (anchorMask != 0ull) {
-                    if (opcode == spv::OpINotEqual) anchorNeZero[inst[2]] = anchorMask;
-                    else anchorEqZero[inst[2]] = anchorMask;
+        if (!knownAnchorOriginMask.empty()) {
+            for (const auto inst : fn.insts) {
+                if (inst.size() < 4u) continue;
+                const auto opcode = inst[0] & 0xffffu;
+                if ((opcode == spv::OpINotEqual || opcode == spv::OpIEqual) && inst.size() >= 5u) {
+                    const auto m3 = knownAnchorOriginMask.contains(inst[3]) ? knownAnchorOriginMask.at(inst[3]) : 0ull;
+                    const auto m4 = knownAnchorOriginMask.contains(inst[4]) ? knownAnchorOriginMask.at(inst[4]) : 0ull;
+                    std::uint64_t anchorMask = 0ull;
+                    if (m3 != 0ull && zeroIds.contains(inst[4])) anchorMask = m3;
+                    else if (m4 != 0ull && zeroIds.contains(inst[3])) anchorMask = m4;
+                    if (anchorMask != 0ull) {
+                        if (opcode == spv::OpINotEqual) anchorNeZero[inst[2]] = anchorMask;
+                        else anchorEqZero[inst[2]] = anchorMask;
+                    }
+                } else if (opcode == spv::OpLogicalNot) {
+                    if (const auto it = anchorNeZero.find(inst[3]); it != anchorNeZero.end()) anchorEqZero[inst[2]] = it->second;
+                    else if (const auto it2 = anchorEqZero.find(inst[3]); it2 != anchorEqZero.end()) anchorNeZero[inst[2]] = it2->second;
                 }
-            } else if (opcode == spv::OpLogicalNot) {
-                if (const auto it = anchorNeZero.find(inst[3]); it != anchorNeZero.end()) anchorEqZero[inst[2]] = it->second;
-                else if (const auto it2 = anchorEqZero.find(inst[3]); it2 != anchorEqZero.end()) anchorNeZero[inst[2]] = it2->second;
             }
         }
         std::vector<std::pair<std::uint32_t, std::uint64_t>> fallbackStack;
@@ -1053,6 +1108,7 @@ SpirvKnownBufferAnalysis SpirvAnalyzeKnownBuffers(std::span<const std::uint32_t>
                     break;
                 case spv::OpStore:
                 case spv::OpAtomicStore:
+                case spv::OpAtomicFlagClear:
                     if (inst.size() > 1u) noteStore(inst[1]);
                     break;
                 case spv::OpCopyMemory:
