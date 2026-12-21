@@ -392,8 +392,25 @@ public:
             if (spanEnd <= cursor) return false;
             cursor = std::min(end, spanEnd);
         }
-        bool held = false;
-        if (!trackProtectLocked(address, bytes, CapNone, &held) || held) return false;
+        for (auto cursor = start; cursor < end;) {
+            const auto base = cursor & ~(pageBytes - 1);
+            const auto found = views.find(base);
+            if (found == views.end()) {
+                const auto next = views.lower_bound(base + pageBytes);
+                cursor = next == views.end() ? end : std::min(end, next->first);
+                continue;
+            }
+            const auto& view = found->second;
+            const auto stop = std::min(end, base + pageBytes);
+            for (auto from = cursor; from < stop; from += subpageBytes) {
+                if (!writable(intended(base, view, from))) return false;
+            }
+            cursor = stop;
+        }
+        if (anyZero(start, end) && coreCapAnyIn(start, end)) {
+            bool held = false;
+            if (!trackProtectLocked(address, bytes, CapReadOnly, &held)) return false;
+        }
         for (auto cursor = start; cursor < end;) {
             const auto spanEnd = coreWatchSpanEnd(cursor);
             if (spanEnd <= cursor) return false;
@@ -401,7 +418,8 @@ public:
             if (!resetWrites(cursor, stop)) return false;
             cursor = stop;
         }
-        return true;
+        bool held = false;
+        return trackProtectLocked(address, bytes, CapNone, &held) && !held;
     }
 
     bool CoreWatchPoll(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {

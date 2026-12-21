@@ -427,8 +427,53 @@ void MemoryCore::takeViewed(GpuWriteMark& mark, std::uint64_t address, std::uint
     if (!watchedRuns.empty()) {
         std::vector<ProtectionChange> fallbackRearm;
         pollWatchedRuns(watchedRuns, watchedRanges, fallbackRearm);
+        if (!fallbackRearm.empty()) {
+            std::vector<ProtectionChange> rearm;
+            for (const auto& change : fallbackRearm) {
+                const auto stop = change.address + change.size;
+                for (auto page = change.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                    if (pages.StateOf(page) == PageState::CpuClean) rearm.push_back({page, PageBytes, change.protection});
+                }
+            }
+            if (!rearm.empty()) protector.Apply(rearm);
+        }
         if (takeDirty) {
             for (const auto& range : watchedRanges) Events::Shared().NoteCpu(range.address, range.size, "CPU dirty ranges");
+        } else if (!watchedRanges.empty()) {
+            std::vector<ProtectionChange> dirtyChanges;
+            std::vector<std::uint64_t> releasedPages;
+            for (const auto& range : watchedRanges) {
+                const auto stop = range.address + range.size;
+                for (auto page = range.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                    const auto state = pages.StateOf(page);
+                    if (state == PageState::GpuOwned) {
+                        const auto reclaimed = pages.Reclaim(page, PageBytes, true);
+                        dirtyChanges.insert(dirtyChanges.end(), reclaimed.begin(), reclaimed.end());
+                        releasedPages.push_back(page);
+                    } else if (state == PageState::CpuClean) {
+                        static_cast<void>(pages.HandleWrite(page, dirtyChanges));
+                    }
+                }
+            }
+            if (!dirtyChanges.empty()) protector.Apply(dirtyChanges);
+            if (!releasedPages.empty()) {
+                std::ranges::sort(releasedPages);
+                releasedPages.erase(std::unique(releasedPages.begin(), releasedPages.end()), releasedPages.end());
+                std::vector<DirtyRange> keptOwned;
+                for (const auto& ownedRange : take.owned) {
+                    auto cursor = ownedRange.address;
+                    const auto ownedEnd = ownedRange.address + ownedRange.size;
+                    for (const auto page : releasedPages) {
+                        if (page + PageBytes <= cursor) continue;
+                        if (page >= ownedEnd) break;
+                        if (page > cursor) keptOwned.push_back({cursor, page - cursor});
+                        take.open.push_back({page, PageBytes});
+                        cursor = std::min(ownedEnd, page + PageBytes);
+                    }
+                    if (cursor < ownedEnd) keptOwned.push_back({cursor, ownedEnd - cursor});
+                }
+                take.owned = std::move(keptOwned);
+            }
         }
     }
     if (!take.dirty.empty() && (!sharedPages.empty() || !sharedPreImages.empty())) take.dirty = narrowShared(std::move(take.dirty), true);
@@ -2382,8 +2427,11 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
     }
     MemoryCoreHold lock(mutex);
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    std::vector<ProtectionChange> changes;
-    std::vector<std::uint64_t> landed;
+    struct ReclaimedPage {
+        std::uint64_t page = 0;
+        std::vector<ProtectionChange> changes;
+    };
+    std::vector<ReclaimedPage> landed;
     std::size_t offset = 0;
     viewIndex = 0;
     for (const auto& range : ranges) {
@@ -2397,31 +2445,31 @@ MemoryCore::BlockLanding MemoryCore::LandAheadBlocks(std::span<const std::uint64
             const auto* mirrorPage = mirror.data() + offset;
             landWholePageThrough(page, view, mirrorPage, snapshot.completed, generation);
             sharedPreImages.erase(page);
-            const auto reclaimed = pages.Reclaim(page, PageBytes, false);
+            auto reclaimed = pages.Reclaim(page, PageBytes, false);
             retirement.unlock();
-            changes.insert(changes.end(), reclaimed.begin(), reclaimed.end());
-            landed.push_back(page);
+            landed.push_back({page, std::move(reclaimed)});
         }
     }
-    tryPromoteToWatch(changes);
-    protector.Apply(changes);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    std::vector<ProtectionChange> closed;
-    for (const auto page : landed) {
-        if (written.Pending(page, PageBytes) <= completed) {
-            const auto block = page & ~(blockBytes - 1u);
+    std::vector<ProtectionChange> changes;
+    for (auto& entry : landed) {
+        if (written.Pending(entry.page, PageBytes) <= completed) {
+            const auto block = entry.page & ~(blockBytes - 1u);
             if (landing.blocks.empty() || landing.blocks.back() != block) landing.blocks.push_back(block);
             landing.bytes += PageBytes;
+            changes.insert(changes.end(), entry.changes.begin(), entry.changes.end());
             continue;
         }
-        if (pages.UnchangedOpenIn(page, PageBytes)) continue;
-        const auto owned = pages.MarkGpuOwned(page, PageBytes);
-        closed.insert(closed.end(), owned.begin(), owned.end());
+        if (pages.UnchangedOpenIn(entry.page, PageBytes)) {
+            changes.insert(changes.end(), entry.changes.begin(), entry.changes.end());
+            continue;
+        }
+        static_cast<void>(pages.MarkGpuOwned(entry.page, PageBytes));
         ++landing.reowned;
     }
-    if (!closed.empty()) {
-        readableGen.fetch_add(1, std::memory_order_release);
-        protector.Apply(closed);
+    if (!changes.empty()) {
+        tryPromoteToWatch(changes);
+        protector.Apply(changes);
     }
     ownedLandedBytes.fetch_add(landing.bytes, std::memory_order_relaxed);
     aheadLandedPages.fetch_add(landing.bytes / PageBytes, std::memory_order_relaxed);

@@ -350,7 +350,26 @@ void MemoryCore::AdvanceFrame() {
     pages.AdvanceFrame();
     if ((frame & 7u) == 0u && pages.AnyWatched()) {
         MemoryCoreHold lock(mutex);
-        protector.Apply(pages.DemoteIdleWatched(frame, 3600u));
+        const auto demoted = pages.DemoteIdleWatched(frame, 3600u);
+        if (!demoted.empty()) {
+            protector.Apply(demoted);
+            std::vector<DirtyRange> runs;
+            runs.reserve(demoted.size());
+            for (const auto& change : demoted) runs.push_back({change.address, change.size});
+            std::vector<DirtyRange> watchedRanges;
+            std::vector<ProtectionChange> fallbackRearm;
+            pollWatchedRuns(runs, watchedRanges, fallbackRearm);
+            if (!watchedRanges.empty()) {
+                std::vector<ProtectionChange> dirtyChanges;
+                for (const auto& range : watchedRanges) {
+                    const auto stop = range.address + range.size;
+                    for (auto page = range.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                        static_cast<void>(pages.HandleWrite(page, dirtyChanges));
+                    }
+                }
+                if (!dirtyChanges.empty()) protector.Apply(dirtyChanges);
+            }
+        }
     }
     if (!pages.AnyStreamOrCandidate()) return;
     {
@@ -1480,14 +1499,28 @@ void MemoryCore::tryPromoteToWatch(std::vector<ProtectionChange>& changes) {
 
 void MemoryCore::MarkGpuOwned(std::uint64_t address, std::uint64_t size) {
     MemoryCoreHold lock(mutex);
+    std::vector<DirtyRange> watchedRuns;
     if (pages.HasWatchedIn(address, size)) {
-        std::vector<DirtyRange> watchedRanges;
-        std::vector<ProtectionChange> fallbackRearm;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
-        pollWatchedRuns(pages.WatchedRunsIn(span), watchedRanges, fallbackRearm);
+        watchedRuns = pages.WatchedRunsIn(span);
     }
     readableGen.fetch_add(1, std::memory_order_release);
     protector.Apply(pages.MarkGpuOwned(address, size));
+    if (!watchedRuns.empty()) {
+        std::vector<DirtyRange> watchedRanges;
+        std::vector<ProtectionChange> fallbackRearm;
+        pollWatchedRuns(watchedRuns, watchedRanges, fallbackRearm);
+        if (!fallbackRearm.empty()) {
+            std::vector<ProtectionChange> rearm;
+            for (const auto& change : fallbackRearm) {
+                const auto stop = change.address + change.size;
+                for (auto page = change.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                    if (pages.StateOf(page) == PageState::CpuClean) rearm.push_back({page, PageBytes, change.protection});
+                }
+            }
+            if (!rearm.empty()) protector.Apply(rearm);
+        }
+    }
 }
 
 bool MemoryCore::HandleFault(std::uint64_t address, bool write) {
@@ -1865,9 +1898,9 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
     std::vector<std::pair<std::uint64_t, std::uint64_t>> notCpu;
     if (storedSize != 0) notCpu.emplace_back(storedAddress, storedAddress + storedSize);
     MemoryCoreHold lock(mutex);
+    std::vector<DirtyRange> watchedRanges;
+    std::vector<ProtectionChange> fallbackRearm;
     if (pages.HasWatchedIn(address, size)) {
-        std::vector<DirtyRange> watchedRanges;
-        std::vector<ProtectionChange> fallbackRearm;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, size}}};
         pollWatchedRuns(pages.WatchedRunsIn(span), watchedRanges, fallbackRearm);
     }
@@ -1882,8 +1915,26 @@ std::vector<DirtyRange> MemoryCore::NoteDriverWrite(std::uint64_t address, std::
     }
     auto deviceChanges = pages.MarkDeviceWritten(address, size, &settledDirty);
     tryPromoteToWatch(deviceChanges);
+    if (!fallbackRearm.empty()) {
+        for (const auto& change : fallbackRearm) {
+            const auto stop = change.address + change.size;
+            for (auto page = change.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                if (pages.StateOf(page) == PageState::CpuClean) deviceChanges.push_back({page, PageBytes, change.protection});
+            }
+        }
+    }
     protector.Apply(deviceChanges);
     driverPagesSettled.fetch_add((size + PageBytes - 1) / PageBytes, std::memory_order_relaxed);
+    if (!watchedRanges.empty()) {
+        for (const auto& range : watchedRanges) {
+            const auto stop = range.address + range.size;
+            for (auto page = range.address & ~(PageBytes - 1u); page < stop; page += PageBytes) {
+                settledDirty.push_back(page / PageBytes);
+            }
+        }
+        std::ranges::sort(settledDirty);
+        settledDirty.erase(std::unique(settledDirty.begin(), settledDirty.end()), settledDirty.end());
+    }
     if (settledDirty.empty()) return cpuBytes;
     std::ranges::sort(notCpu);
     for (const auto page : settledDirty) {

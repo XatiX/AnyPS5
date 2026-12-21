@@ -236,7 +236,13 @@ bool PageTable::beginOpening(Region& region, std::size_t slot, bool requireHash)
     markRegionDirty(region.regionIndex);
     auto expected = PageState::CpuClean;
     if ((!requireHash || (region.hashed[slot / 64].load(std::memory_order_acquire) & bit) != 0u) &&
-        region.states[slot].compare_exchange_strong(expected, PageState::CpuDirty, std::memory_order_acq_rel)) return true;
+        region.states[slot].compare_exchange_strong(expected, PageState::CpuDirty, std::memory_order_acq_rel)) {
+        if ((region.watched[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+            region.watchedPages.fetch_sub(1, std::memory_order_acq_rel);
+            totalWatchedPages.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        return true;
+    }
     region.opening[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
     region.openingPages.fetch_sub(1, std::memory_order_acq_rel);
     openingFaults.fetch_sub(1, std::memory_order_acq_rel);
@@ -2016,9 +2022,15 @@ std::vector<ProtectionChange> PageTable::PromoteStream() {
         streamGeneration.fetch_add(1, std::memory_order_acq_rel);
         for (std::size_t at = slot; at < slot + StreamPages; ++at) {
             const auto page = first + (at - slot);
+            const auto pageBit = std::uint64_t{1} << (at % 64);
+            if ((region->watched[at / 64].fetch_and(~pageBit, std::memory_order_acq_rel) & pageBit) != 0u) {
+                const auto prevWatched = region->watchedPages.fetch_sub(1, std::memory_order_acq_rel);
+                totalWatchedPages.fetch_sub(1, std::memory_order_acq_rel);
+                if (prevWatched == 1u) maybeClearRegionDirtyLocked(*region);
+            }
             unlist(page);
             setBusy(*region, at, 0u);
-            region->unproven[at / 64].fetch_and(~(std::uint64_t{1} << (at % 64)), std::memory_order_acq_rel);
+            region->unproven[at / 64].fetch_and(~pageBit, std::memory_order_acq_rel);
             if (region->states[at].load(std::memory_order_acquire) != PageState::CpuClean) continue;
             setState(page, PageState::CpuDirty);
             appendChange(changes, page, Protection::ReadWrite);

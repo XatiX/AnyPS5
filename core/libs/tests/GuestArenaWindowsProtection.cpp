@@ -95,6 +95,49 @@ void LeavesMemoryOutsideTheArenaAlone() {
     Require(VirtualFree(host, 0, MEM_RELEASE));
 }
 
+void CoreWatchResetFromCappedPages() {
+    if (!GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
+    constexpr std::size_t bytes = 2 * Page;
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Page));
+    Require(base != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(base, bytes, ReadWrite, Page);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    bool held = false;
+    Require(GuestArena::GuestArenaTrackProtect_nid_no_patch(address, Small, 2u, &held));
+    Require(HostProtection(base) == PAGE_NOACCESS);
+    Require(GuestArena::GuestArenaCoreWatchReset_nid_no_patch(address, Small));
+    Require(HostProtection(base) == PAGE_READWRITE);
+    void* dirty[4]{};
+    std::size_t count = 4;
+    Require(GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(address, Small, dirty, &count, true));
+    Require(count == 0);
+    base[0] = 7;
+    count = 4;
+    Require(GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(address, Small, dirty, &count, true));
+    Require(count == 1 && dirty[0] == base);
+    Require(GuestArena::GuestArenaTrackProtect_nid_no_patch(address, Small, 2u, &held));
+    Require(HostProtection(base) == PAGE_NOACCESS);
+    Require(GuestArena::GuestArenaCoreWatchReset_nid_no_patch(address, Small));
+    Require(HostProtection(base) == PAGE_READWRITE);
+    count = 4;
+    Require(GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(address, Small, dirty, &count, true));
+    Require(count == 0);
+    base[1] = 9;
+    count = 4;
+    Require(GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(address, Small, dirty, &count, true));
+    Require(count == 1 && dirty[0] == base);
+    Require(GuestArena::GuestArenaTrackProtect_nid_no_patch(address + Small, Small, 1u, &held));
+    Require(HostProtection(base + Small) == PAGE_READONLY);
+    Require(GuestArena::GuestArenaCoreWatchReset_nid_no_patch(address + Small, Small));
+    Require(HostProtection(base + Small) == PAGE_READWRITE);
+    base[Small] = 11;
+    count = 4;
+    Require(GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(address + Small, Small, dirty, &count, true));
+    Require(count == 1 && dirty[0] == base + Small);
+    GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+    GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+}
+
 }
 
 int main() {
@@ -106,6 +149,7 @@ int main() {
         ProtectsCommittedPrivateMemory();
         LeavesReservedMemoryAlone();
         LeavesMemoryOutsideTheArenaAlone();
+        CoreWatchResetFromCappedPages();
         std::puts("guest arena Windows protection tests passed");
         return 0;
     } catch (const std::exception& error) {
