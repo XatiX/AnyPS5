@@ -18,6 +18,16 @@ IrU32 TranslationContext::hostExecWord(std::uint32_t half) {
     return IrU32(ir.BitwiseAnd(word.Value(), ballotMask(IrU1(ir.ConstantBool(true)))[half].Value()));
 }
 
+std::array<IrU32, 2> TranslationContext::hostExecPair() {
+    const IrU32 low(ir.GetExecLo());
+    const IrU32 high(ir.GetExecHi());
+    const auto active = ballotMask(IrU1(ir.ConstantBool(true)));
+    return {
+        IrU32(ir.BitwiseAnd(low.Value(), active[0].Value())),
+        program.WaveSize() == 64u ? IrU32(ir.BitwiseAnd(high.Value(), active[1].Value())) : high,
+    };
+}
+
 IrU1 TranslationContext::threadBit(const std::array<IrU32, 2>& mask) {
     const bool wide = program.WaveSize() == 64u;
     if (mask[0].Value().HasImmediate() && (!wide || mask[1].Value().HasImmediate())) {

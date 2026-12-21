@@ -610,9 +610,17 @@ IrU32 TranslationContext::readRawU32(const RdnaOperand& operand) {
         case RdnaOperandKind::VccZ:
         case RdnaOperandKind::ExecZ: {
             const bool vcc = operand.kind == RdnaOperandKind::VccZ;
-            IrU32 mask(vcc ? IrU32(ir.GetVccLo()) : hostExecWord(0u));
-            if (program.WaveSize() == 64u) {
-                mask = IrU32(ir.BitwiseOr(mask.Value(), vcc ? ir.GetVccHi() : hostExecWord(1u).Value()));
+            IrU32 mask;
+            if (vcc) {
+                mask = IrU32(ir.GetVccLo());
+                if (program.WaveSize() == 64u) {
+                    mask = IrU32(ir.BitwiseOr(mask.Value(), ir.GetVccHi()));
+                }
+            } else if (program.WaveSize() == 64u) {
+                const auto exec = hostExecPair();
+                mask = IrU32(ir.BitwiseOr(exec[0].Value(), exec[1].Value()));
+            } else {
+                mask = hostExecWord(0u);
             }
             const IrU32 zero(ir.Constant(0u));
             return IrU32(ir.Select(ir.IEqual(mask.Value(), zero.Value()), ir.Constant(1u), zero.Value()));

@@ -65,7 +65,7 @@ void TranslationContext::sSaveexec(const RdnaInstruction& inst, IrOpcode operati
     if (write64) {
         const std::array<IrU32, 2> oldExec{IrU32(ir.GetExecLo()), IrU32(ir.GetExecHi())};
         const IrU1 oldLane(ir.GetExec());
-        const std::array<IrU32, 2> savedExec{hostExecWord(0u), hostExecWord(1u)};
+        const std::array<IrU32, 2> savedExec = hostExecPair();
         const auto writeSaved = [&](const std::array<IrU32, 2>& words, IrU1 lane) {
             writeU32Pair(inst.destination, words);
             if (pixel) writeMaskLanes(inst.destination, lane, IrU1(ir.ConstantBool(true)));
@@ -84,7 +84,7 @@ void TranslationContext::sSaveexec(const RdnaInstruction& inst, IrOpcode operati
         ir.SetExecLo(newExecLo.Value());
         ir.SetExecHi(newExecHi.Value());
         const IrU1 newLane = threadBit({newExecLo, newExecHi});
-        if (writeResult) writeSaved({hostExecWord(0u), hostExecWord(1u)}, newLane);
+        if (writeResult) writeSaved(hostExecPair(), newLane);
         const IrU1 nonZero(ir.LogicalOr(ir.INotEqual(newExecLo.Value(), ir.Constant(0u)), ir.INotEqual(newExecHi.Value(), ir.Constant(0u))));
         ir.SetScc(nonZero.Value());
         ir.SetExec(newLane.Value());
