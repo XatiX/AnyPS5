@@ -818,10 +818,10 @@ void testAViewLookupWaitsOutABusyResolver() {
     const auto unmapped = reserve();
     resolverView.store(nullptr);
     resolverCalls.store(0);
-    Expect(Mirror::PatientView(unmapped, 64) == nullptr && resolverCalls.load() == 2 && Mirror::ViewWaits().waited == waited.waited, "memory that is not a mapped section is not waited for");
+    Expect(Mirror::PatientView(unmapped, 64) == nullptr && resolverCalls.load() == 1 && Mirror::ViewWaits().waited == waited.waited, "memory that is not a mapped section is not waited for");
     Expect(Mirror::PatientView(reinterpret_cast<std::uint64_t>(guest), 64) == nullptr && Mirror::ViewWaits().waited == waited.waited + 1 && Mirror::ViewWaits().found == waited.found, "a mapped section that never gets a view is waited for once");
     resolverCalls.store(0);
-    Expect(Mirror::PatientView(reinterpret_cast<std::uint64_t>(guest), 64) == nullptr && resolverCalls.load() == 2 && Mirror::ViewWaits().waited == waited.waited + 1, "and is remembered, so the next lookup there returns at once");
+    Expect(Mirror::PatientView(reinterpret_cast<std::uint64_t>(guest), 64) == nullptr && resolverCalls.load() == 1 && Mirror::ViewWaits().waited == waited.waited + 1, "and is remembered, so the next lookup there returns at once");
     GuestArena::GuestArenaSetViewResolver_nid_no_patch(nullptr);
     VirtualFree(reinterpret_cast<void*>(unmapped), 0, MEM_RELEASE);
     UnmapViewOfFile(alias);

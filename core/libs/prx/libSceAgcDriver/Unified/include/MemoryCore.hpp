@@ -119,6 +119,7 @@ struct GpuWriteMark {
     std::vector<DirtyRange> open;
     std::vector<DirtyRange> upload;
     std::uint64_t sequence = 0;
+    bool hadEarlierWrite = false;
 };
 
 class CoreMutex {
@@ -187,6 +188,18 @@ public:
     virtual std::byte* PatientView(std::uint64_t address, std::size_t bytes) { return View(address, bytes); }
     virtual std::byte* FaultView(std::uint64_t address, std::size_t bytes) { return PatientView(address, bytes); }
     virtual std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) { return View(address, static_cast<std::size_t>(size)) != nullptr ? std::vector<DirtyRange>{{address, size}} : std::vector<DirtyRange>{}; }
+    virtual bool FullyViewed(std::uint64_t address, std::uint64_t size) {
+        if (size == 0) return false;
+        const auto pieces = ViewedPieces(address, size);
+        if (pieces.empty()) return false;
+        auto cursor = address;
+        for (const auto& piece : pieces) {
+            if (piece.size == 0 || piece.address != cursor) return false;
+            if (cursor != address && (cursor & (PageBytes - 1)) != 0) return false;
+            cursor += piece.size;
+        }
+        return cursor == address + size;
+    }
     virtual void Upload(std::uint64_t address, std::uint64_t size) = 0;
     virtual bool Bypass() = 0;
     virtual bool ImagePage(std::uint64_t) { return false; }

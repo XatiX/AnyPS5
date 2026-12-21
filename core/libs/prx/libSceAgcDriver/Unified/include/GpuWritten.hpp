@@ -39,7 +39,7 @@ public:
     };
     [[nodiscard]] Snapshot Capture(std::uint64_t completed) const;
     [[nodiscard]] std::unique_lock<SrwMutex> TakeForRead(std::uint64_t address, std::uint64_t size, Snapshot snapshot);
-    std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy = WritePolicy::Normal);
+    std::uint64_t Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy = WritePolicy::Normal, bool* hadEarlierWrite = nullptr);
     [[nodiscard]] bool MayNeedHostSettle(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool NeedsHostSettle(std::uint64_t address, std::uint64_t size) const;
     std::uint64_t TakeNoted(std::uint64_t address, std::uint64_t size, std::uint64_t sequence);

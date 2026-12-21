@@ -373,6 +373,84 @@ void testDiscardDropsBytesTheCpuOverwrote() {
     Expect(written.Discard(0x2000, 0x100) == 0 && written.Counts().discardedBytes == 0x20, "a discard outside the set changes nothing");
 }
 
+void testNoteReportsEarlierWrite() {
+    GpuWritten written;
+    bool earlier = true;
+    written.Note(0x1000, 0x100, 1, WritePolicy::Normal, &earlier);
+    Expect(!earlier, "first write reports no earlier write");
+    earlier = false;
+    written.Note(0x1000, 0x100, 2, WritePolicy::Normal, &earlier);
+    Expect(earlier, "exact repeat reports earlier write");
+    earlier = false;
+    written.Note(0x1080, 0x200, 3, WritePolicy::Normal, &earlier);
+    Expect(earlier, "partial overlap reports earlier write");
+    earlier = true;
+    written.Note(0x2000, 0x100, 4, WritePolicy::Normal, &earlier);
+    Expect(!earlier, "disjoint write reports no earlier write");
+    written.Take(0x1000, 0x300, 3);
+    earlier = true;
+    written.Note(0x1000, 0x100, 5, WritePolicy::Normal, &earlier);
+    Expect(!earlier, "write after take reports no earlier write");
+}
+
+void testLockFreePieceWriteFastPath() {
+    struct SplitHost final : MemoryHost {
+        alignas(PageBytes) std::array<std::byte, PageBytes * 3> guest{};
+        const std::uint64_t base = reinterpret_cast<std::uintptr_t>(guest.data());
+        std::uint64_t viewedPiecesCalls = 0;
+
+        std::uint64_t Completed() override { return 0; }
+        bool WaitFor(std::uint64_t) override { return true; }
+        bool ReadMirror(std::uint64_t, std::span<std::byte>) override { return true; }
+        std::byte* View(std::uint64_t address, std::size_t bytes) override {
+            if (address < base || address + bytes > base + guest.size()) return nullptr;
+            if (address < base + PageBytes && address + bytes > base + PageBytes) return nullptr;
+            return guest.data() + (address - base);
+        }
+        std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) override {
+            ++viewedPiecesCalls;
+            std::vector<DirtyRange> out;
+            const auto split = base + PageBytes;
+            const auto end = address + size;
+            if (address < split) out.push_back({address, std::min(end, split) - address});
+            if (end > split) out.push_back({std::max(address, split), end - std::max(address, split)});
+            return out;
+        }
+        bool FullyViewed(std::uint64_t address, std::uint64_t size) override {
+            return address >= base && address + size <= base + guest.size();
+        }
+        void Upload(std::uint64_t, std::uint64_t) override {}
+        bool Bypass() override { return false; }
+    };
+
+    SplitHost host;
+    auto core = std::make_unique<MemoryCore>();
+    core->Protection().Track([](std::uintptr_t, std::size_t, std::uint32_t, bool* held) {
+        *held = false;
+        return true;
+    });
+    core->SetHost(&host);
+    core->Register(host.base, PageBytes * 3);
+    static_cast<void>(core->ConsumeDirty());
+    core->MarkGpuOwned(host.base, PageBytes * 3);
+
+    const auto start = host.base + 0x200u;
+    const auto span = PageBytes * 2u;
+    const auto first = core->NoteGpuWrite(start, span, 1);
+    Expect(!first.hadEarlierWrite, "first multi-view quiet write has no earlier write");
+    Expect(host.viewedPiecesCalls == 0u, "lock-free quiet piece write skips ViewedPieces allocation");
+    Expect(first.open.size() == 2u && first.open[0] == DirtyRange{start, PageBytes - 0x200u} && first.open[1] == DirtyRange{host.base + PageBytes * 2u, 0x200u}, "multi-view quiet write splits edge open ranges accurately");
+    Expect(first.owned.size() == 1u && first.owned[0] == DirtyRange{host.base + PageBytes, PageBytes}, "multi-view quiet write owns middle whole page");
+
+    const auto second = core->NoteGpuWrite(start, span, 2);
+    Expect(second.hadEarlierWrite, "second multi-view quiet write reports earlier write");
+    Expect(host.viewedPiecesCalls == 0u, "repeat multi-view quiet write still avoids ViewedPieces");
+    Expect(core->Counts().pieceWrites >= 2u && core->Counts().quietOwnedTakes >= 2u, "piece write fast path tallies pieceWrites and quietOwnedTakes");
+
+    core->Unregister(host.base, PageBytes * 3);
+    core->SetHost(nullptr);
+}
+
 }
 
 int main() {
@@ -387,6 +465,8 @@ int main() {
     testLaterWriteSupersedesEarlier();
     testAdjacentNotesOfOneBatchMerge();
     testDiscardDropsBytesTheCpuOverwrote();
+    testNoteReportsEarlierWrite();
+    testLockFreePieceWriteFastPath();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

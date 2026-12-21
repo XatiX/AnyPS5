@@ -98,13 +98,17 @@ std::uint64_t GpuWritten::carve(std::uint64_t begin, std::uint64_t end, std::uin
     return bytes;
 }
 
-std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy) {
-    if (size == 0) return 0;
+std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::uint64_t serial, WritePolicy policy, bool* hadEarlierWrite) {
+    if (size == 0) {
+        if (hadEarlierWrite != nullptr) *hadEarlierWrite = false;
+        return 0;
+    }
     const auto end = endOf(address, size);
     std::lock_guard lock(mutex);
     if (policy == WritePolicy::SettleBeforeHostWrite) tracksHostWrites.store(true, std::memory_order_release);
     auto sequence = ++nextSequence;
     if (const auto exact = pieces.find(address); exact != pieces.end() && exact->second.end == end) {
+        if (hadEarlierWrite != nullptr) *hadEarlierWrite = true;
         exact->second.serial = serial;
         exact->second.sequence = sequence;
         exact->second.lastNote = sequence;
@@ -114,7 +118,8 @@ std::uint64_t GpuWritten::Note(std::uint64_t address, std::uint64_t size, std::u
         return sequence;
     }
     markRange(address, end, 1);
-    carve(address, end, Never, nullptr);
+    const auto carved = carve(address, end, Never, nullptr);
+    if (hadEarlierWrite != nullptr) *hadEarlierWrite = carved != 0u;
     auto begin = address;
     auto last = end;
     bool hasPrev = false;

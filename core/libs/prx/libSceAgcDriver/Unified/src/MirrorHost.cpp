@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 
 namespace AgcDriver::Unified::Mirror {
@@ -235,6 +237,10 @@ public:
 
     std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) override {
         return Mirror::ViewedPieces(address, size);
+    }
+
+    bool FullyViewed(std::uint64_t address, std::uint64_t size) override {
+        return Mirror::FullyViewed(address, size);
     }
 
     void Upload(std::uint64_t address, std::uint64_t size) override {
@@ -450,7 +456,7 @@ std::byte* PatientView(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return nullptr;
     if (auto* view = lookUpView(address, bytes); view != nullptr) return view;
     const auto first = firstPageBytes(address, bytes);
-    if (lookUpView(address, first) != nullptr) return lookUpView(address, bytes);
+    if (first < bytes && lookUpView(address, first) != nullptr) return nullptr;
     if (!Protector::SectionBacked(address) || knownUnviewed(address)) return nullptr;
     viewWaited.fetch_add(1, std::memory_order_relaxed);
     const auto began = std::chrono::steady_clock::now();
@@ -470,23 +476,33 @@ std::byte* PatientView(std::uint64_t address, std::size_t bytes) {
     return lookUpView(address, bytes);
 }
 
-std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) {
-    struct ViewedPiecesEntry {
-        std::uint64_t address = 0;
-        std::uint64_t size = 0;
-        std::uint64_t generation = 0;
-        std::vector<DirtyRange> pieces;
-        bool valid = false;
-    };
-    static auto& cache = *new std::array<ViewedPiecesEntry, 1024>{};
-    static auto& cacheMutex = *new std::mutex();
-    const auto cacheSlot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (size * 14029467366897019727ull)) >> 54u) & 1023u;
-    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    if (size != 0) {
-        std::lock_guard lock(cacheMutex);
-        const auto& entry = cache[cacheSlot];
-        if (entry.address == address && entry.size == size && entry.generation == generation && entry.valid) return entry.pieces;
-    }
+namespace {
+
+struct ViewedPiecesEntry {
+    std::uint64_t address = 0;
+    std::uint64_t size = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t mapGeneration = 0;
+    std::vector<DirtyRange> pieces;
+    bool fullyViewed = false;
+    bool valid = false;
+};
+
+struct ViewedPiecesCache {
+    SrwMutex mutex;
+    std::array<ViewedPiecesEntry, 1024> entries{};
+};
+
+ViewedPiecesCache& viewedPiecesCache() {
+    static auto& shared = *new ViewedPiecesCache();
+    return shared;
+}
+
+std::size_t viewedPiecesSlot(std::uint64_t address, std::uint64_t size, std::size_t mask) {
+    return static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (size * 14029467366897019727ull)) >> 54u) & mask;
+}
+
+std::vector<DirtyRange> computeViewedPieces(std::uint64_t address, std::uint64_t size, bool& fullyViewed) {
     std::vector<DirtyRange> pieces;
     const auto end = address + size;
     std::uint64_t holes = 0;
@@ -513,11 +529,69 @@ std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) 
         covered += viewed - cursor;
         cursor = viewed;
     }
-    if (size != 0 && GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation) {
-        std::lock_guard lock(cacheMutex);
-        cache[cacheSlot] = {address, size, generation, pieces, true};
+    fullyViewed = covered == size && !pieces.empty();
+    return pieces;
+}
+
+}
+
+std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size) {
+    auto& shared = viewedPiecesCache();
+    const auto cacheSlot = viewedPiecesSlot(address, size, shared.entries.size() - 1u);
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto mapGeneration = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    if (size != 0) {
+        std::shared_lock lock(shared.mutex);
+        const auto& entry = shared.entries[cacheSlot];
+        if (entry.valid && entry.address == address && entry.size == size && entry.generation == generation && entry.mapGeneration == mapGeneration) return entry.pieces;
+    }
+    bool fullyViewed = false;
+    auto pieces = computeViewedPieces(address, size, fullyViewed);
+    if (size != 0 && GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation && GuestAllocations::GuestAllocationsMapGeneration_nid_postfix() == mapGeneration) {
+        std::unique_lock lock(shared.mutex);
+        shared.entries[cacheSlot] = {address, size, generation, mapGeneration, pieces, fullyViewed, true};
     }
     return pieces;
+}
+
+bool FullyViewed(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return false;
+    struct TlsEntry {
+        std::uint64_t address = 0;
+        std::uint64_t size = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t mapGeneration = 0;
+        bool fullyViewed = false;
+        bool valid = false;
+    };
+    static FastTls<std::array<TlsEntry, 256>> tlsCache;
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto mapGeneration = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
+    auto& tlsEntries = tlsCache.Get();
+    auto& tlsSlot = tlsEntries[viewedPiecesSlot(address, size, tlsEntries.size() - 1u)];
+    if (tlsSlot.valid && tlsSlot.address == address && tlsSlot.size == size && tlsSlot.generation == generation && tlsSlot.mapGeneration == mapGeneration) {
+        return tlsSlot.fullyViewed;
+    }
+    auto& shared = viewedPiecesCache();
+    const auto cacheSlot = viewedPiecesSlot(address, size, shared.entries.size() - 1u);
+    {
+        std::shared_lock lock(shared.mutex);
+        const auto& entry = shared.entries[cacheSlot];
+        if (entry.valid && entry.address == address && entry.size == size && entry.generation == generation && entry.mapGeneration == mapGeneration) {
+            tlsSlot = {address, size, generation, mapGeneration, entry.fullyViewed, true};
+            return entry.fullyViewed;
+        }
+    }
+    bool fullyViewed = false;
+    auto pieces = computeViewedPieces(address, size, fullyViewed);
+    if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation && GuestAllocations::GuestAllocationsMapGeneration_nid_postfix() == mapGeneration) {
+        {
+            std::unique_lock lock(shared.mutex);
+            shared.entries[cacheSlot] = {address, size, generation, mapGeneration, std::move(pieces), fullyViewed, true};
+        }
+        tlsSlot = {address, size, generation, mapGeneration, fullyViewed, true};
+    }
+    return fullyViewed;
 }
 
 ViewWaitCounts ViewWaits() {

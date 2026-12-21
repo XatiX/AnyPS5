@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -274,7 +275,7 @@ public:
         htileSpans.clear();
         minHtile = ~std::uint64_t{0};
         maxHtile = 0;
-        extentsCurrent = false;
+        invalidateExtentsLocked();
         generation.fetch_add(1, std::memory_order_release);
     }
     [[nodiscard]] std::uint64_t Generation() const { return generation.load(std::memory_order_acquire); }
@@ -307,6 +308,171 @@ private:
 
     static constexpr std::size_t EarlyGpuHtileWrites = 256;
 
+    struct SpanBloomFilter {
+        static constexpr std::size_t InlineCap = 64u;
+        static constexpr std::uint32_t RegionShift = 21u;
+        static constexpr std::size_t Buckets = 4096u;
+        static constexpr std::size_t Words = Buckets / 64u;
+        struct InlineSpan {
+            std::atomic<std::uint64_t> begin{0};
+            std::atomic<std::uint64_t> end{0};
+            std::atomic<std::uint64_t> prefixMaxEnd{0};
+        };
+        std::atomic<std::uint64_t> seq{0};
+        std::uint64_t version = 0;
+        std::atomic<std::uint32_t> inlineCount{0};
+        std::atomic<std::uint64_t> minAddr{~std::uint64_t{0}};
+        std::atomic<std::uint64_t> maxEnd{0};
+        std::atomic<bool> wide{false};
+        std::array<InlineSpan, InlineCap> inlineSpans{};
+        std::array<std::atomic<std::uint64_t>, Words> bits{};
+
+        void InvalidateLocked() {
+            version += 2u;
+            seq.store(version - 1u, std::memory_order_release);
+        }
+
+        template<typename TSpan>
+        void PublishLocked(std::span<const TSpan> spans) {
+            version += 2u;
+            seq.store(version - 1u, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_release);
+            if (spans.size() <= InlineCap) {
+                std::array<std::pair<std::uint64_t, std::uint64_t>, InlineCap> sorted{};
+                std::uint32_t count = 0u;
+                for (const auto& span : spans) {
+                    if (span.begin >= span.end) continue;
+                    sorted[count++] = {span.begin, span.end};
+                }
+                std::sort(sorted.begin(), sorted.begin() + count, [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::uint64_t lo = count != 0u ? sorted[0].first : ~std::uint64_t{0};
+                std::uint64_t hi = 0u;
+                for (std::uint32_t i = 0u; i < count; ++i) {
+                    hi = std::max(hi, sorted[i].second);
+                    inlineSpans[i].begin.store(sorted[i].first, std::memory_order_relaxed);
+                    inlineSpans[i].end.store(sorted[i].second, std::memory_order_relaxed);
+                    inlineSpans[i].prefixMaxEnd.store(hi, std::memory_order_relaxed);
+                }
+                minAddr.store(lo, std::memory_order_relaxed);
+                maxEnd.store(hi, std::memory_order_relaxed);
+                wide.store(false, std::memory_order_relaxed);
+                inlineCount.store(count, std::memory_order_relaxed);
+                seq.store(version, std::memory_order_release);
+                return;
+            }
+            std::uint64_t lo = ~std::uint64_t{0};
+            std::uint64_t hi = 0u;
+            bool isWide = false;
+            std::array<std::uint64_t, Words> localBits{};
+            for (const auto& span : spans) {
+                if (span.begin >= span.end) continue;
+                lo = std::min(lo, span.begin);
+                hi = std::max(hi, span.end);
+                if (isWide) continue;
+                const auto first = span.begin >> RegionShift;
+                const auto last = (span.end - 1u) >> RegionShift;
+                if (last - first >= Buckets) {
+                    isWide = true;
+                    continue;
+                }
+                auto b = first;
+                while (b <= last) {
+                    const auto bucket = static_cast<std::size_t>(b & (Buckets - 1u));
+                    const auto bitInWord = bucket & 63u;
+                    const auto count = std::min<std::uint64_t>(64u - bitInWord, last - b + 1u);
+                    const auto mask = (count == 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << count) - 1u)) << bitInWord;
+                    localBits[bucket >> 6u] |= mask;
+                    b += count;
+                }
+            }
+            minAddr.store(lo, std::memory_order_relaxed);
+            maxEnd.store(hi, std::memory_order_relaxed);
+            wide.store(isWide, std::memory_order_relaxed);
+            for (std::size_t w = 0; w < Words; ++w) bits[w].store(localBits[w], std::memory_order_relaxed);
+            inlineCount.store(static_cast<std::uint32_t>(InlineCap + 1u), std::memory_order_relaxed);
+            seq.store(version, std::memory_order_release);
+        }
+
+        [[nodiscard]] bool DefinitivelyEmptyFor(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+            const auto seq1 = seq.load(std::memory_order_acquire);
+            if (seq1 == 0u || (seq1 & 1u) != 0u) return false;
+            const auto count = inlineCount.load(std::memory_order_relaxed);
+            const auto lo = minAddr.load(std::memory_order_relaxed);
+            const auto hi = maxEnd.load(std::memory_order_relaxed);
+            bool mayHit = false;
+            if (count <= InlineCap) {
+                if (count != 0u && lo < hi) {
+                    for (const auto& [address, bytes] : ranges) {
+                        if (bytes == 0u) continue;
+                        const auto end = address <= ~std::uint64_t{0} - bytes ? address + bytes : ~std::uint64_t{0};
+                        if (end <= lo || address >= hi) continue;
+                        std::uint32_t idx = 0u;
+                        if (count > 16u) {
+                            std::uint32_t left = 0u;
+                            std::uint32_t right = count;
+                            while (left < right) {
+                                const auto mid = left + (right - left) / 2u;
+                                if (inlineSpans[mid].prefixMaxEnd.load(std::memory_order_relaxed) <= address) left = mid + 1u;
+                                else right = mid;
+                            }
+                            idx = left;
+                        }
+                        for (; idx < count; ++idx) {
+                            const auto sBegin = inlineSpans[idx].begin.load(std::memory_order_relaxed);
+                            if (sBegin >= end) break;
+                            if (inlineSpans[idx].end.load(std::memory_order_relaxed) > address) {
+                                mayHit = true;
+                                break;
+                            }
+                        }
+                        if (mayHit) break;
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                return !mayHit && seq.load(std::memory_order_relaxed) == seq1;
+            }
+            const bool isWide = wide.load(std::memory_order_relaxed);
+            if (lo < hi) {
+                for (const auto& [address, bytes] : ranges) {
+                    if (bytes == 0u) continue;
+                    const auto end = address <= ~std::uint64_t{0} - bytes ? address + bytes : ~std::uint64_t{0};
+                    if (end <= lo || address >= hi) continue;
+                    if (isWide) {
+                        mayHit = true;
+                        break;
+                    }
+                    const auto first = address >> RegionShift;
+                    const auto last = (end - 1u) >> RegionShift;
+                    if (last - first >= Buckets) {
+                        mayHit = true;
+                        break;
+                    }
+                    auto b = first;
+                    while (b <= last) {
+                        const auto bucket = static_cast<std::size_t>(b & (Buckets - 1u));
+                        const auto bitInWord = bucket & 63u;
+                        const auto spanCount = std::min<std::uint64_t>(64u - bitInWord, last - b + 1u);
+                        const auto mask = (spanCount == 64u ? ~std::uint64_t{0} : ((std::uint64_t{1} << spanCount) - 1u)) << bitInWord;
+                        if ((bits[bucket >> 6u].load(std::memory_order_relaxed) & mask) != 0u) {
+                            mayHit = true;
+                            break;
+                        }
+                        b += spanCount;
+                    }
+                    if (mayHit) break;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return !mayHit && seq.load(std::memory_order_relaxed) == seq1;
+        }
+    };
+
+    void invalidateExtentsLocked() const {
+        extentsCurrent = false;
+        extentBoundsValid.store(false, std::memory_order_release);
+        extentFilter.InvalidateLocked();
+    }
+
     void indexExtents() const;
     void overlapping(std::uint64_t address, std::uint64_t bytes, std::vector<std::size_t>& orders) const;
     void recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes);
@@ -325,6 +491,7 @@ private:
     mutable std::atomic<bool> extentBoundsValid{false};
     mutable std::atomic<std::uint64_t> extentMin{~std::uint64_t{0}};
     mutable std::atomic<std::uint64_t> extentMax{0};
+    mutable SpanBloomFilter extentFilter;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> earlyGpuHtileWrites;
     std::size_t earlyGpuHtileNext = 0;
     std::array<EarlyHtileQuick, 512> earlyGpuHtileQuick{};

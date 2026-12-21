@@ -785,6 +785,46 @@ void testStorageSlotOwnerIndependentOfSampled() {
     Expect(first->PeekStorageSlotOwner() == nullptr, "RestoreStorageSlotOwner refuses retired surface");
 }
 
+void testStaleAndNewerBloomFilterInvalidation() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    const auto first = table.Create(Key(0x600000000ull), words, reason);
+    const auto second = table.Create(Key(0x610000000ull), words, reason);
+    Expect(first != nullptr && second != nullptr, "created two surfaces for bloom filter test");
+    if (first == nullptr || second == nullptr) return;
+    static_cast<void>(table.Seed(first));
+    static_cast<void>(table.Seed(second));
+
+    const std::array probeFirst{std::pair{0x600000000ull, 0x1000ull}};
+    const std::array probeSecond{std::pair{0x610000000ull, 0x1000ull}};
+    const std::array probeDisjoint{std::pair{0x605000000ull, 0x1000ull}};
+
+    Expect(!table.HasStaleOverlapping(probeFirst) && !table.HasGpuNewerOverlapping(probeFirst), "clean surfaces do not trigger stale or newer filters");
+    table.MarkGpuWritten(*first);
+    Expect(table.HasStaleOverlapping(probeFirst) && table.StaleOverlappingIn(probeFirst).size() == 1u, "first surface hits stale filter");
+    Expect(table.HasGpuNewerOverlapping(probeFirst) && table.GpuNewerOverlappingIn(probeFirst).size() == 1u, "first surface hits newer filter");
+    Expect(!table.HasStaleOverlapping(probeDisjoint) && table.StaleOverlappingIn(probeDisjoint).empty(), "disjoint probe misses stale filter");
+    Expect(!table.HasGpuNewerOverlapping(probeDisjoint) && table.GpuNewerOverlappingIn(probeDisjoint).empty(), "disjoint probe misses newer filter");
+    Expect(!table.HasStaleOverlapping(probeSecond) && !table.HasGpuNewerOverlapping(probeSecond), "unwritten second surface misses both filters");
+
+    table.MarkGpuWritten(*second);
+    Expect(table.HasStaleOverlapping(probeSecond) && table.HasGpuNewerOverlapping(probeSecond), "adding second surface invalidates published bloom filters");
+
+    table.MarkWrittenBack(*first);
+    Expect(!table.HasStaleOverlapping(probeFirst) && table.StaleOverlappingIn(probeFirst).empty(), "MarkWrittenBack clears first surface from stale filter");
+    Expect(table.HasGpuNewerOverlapping(probeFirst), "MarkWrittenBack leaves first surface in newer filter");
+
+    table.ClearGpuNewer(*first);
+    Expect(!table.HasGpuNewerOverlapping(probeFirst) && table.GpuNewerOverlappingIn(probeFirst).empty(), "ClearGpuNewer clears first surface from newer filter");
+    Expect(table.HasStaleOverlapping(probeSecond) && table.HasGpuNewerOverlapping(probeSecond), "second surface remains visible after clearing first");
+
+    table.Retire(second, "bloom retire");
+    Expect(!table.HasStaleOverlapping(probeSecond) && !table.HasGpuNewerOverlapping(probeSecond), "Retire clears second surface from stale and newer filters");
+}
+
 int main() {
     testMultisampleKeys();
     testBudgetDropsLeastRecentlyUsed();
@@ -808,6 +848,7 @@ int main() {
     testParkedShapeIndexUsageAndFindRevival();
     testRetiredParkedSurfaceRecyclesHeapSlot();
     testStorageSlotOwnerIndependentOfSampled();
+    testStaleAndNewerBloomFilterInvalidation();
     if (failures != 0) return 1;
     std::printf("unified images tests passed\n");
     return 0;

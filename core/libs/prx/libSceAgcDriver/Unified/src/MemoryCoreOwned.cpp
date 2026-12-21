@@ -323,44 +323,42 @@ GpuWriteMark MemoryCore::NoteGpuWrite(std::uint64_t address, std::uint64_t size,
     auto* current = host.load(std::memory_order_acquire);
     const bool hasPatientView = current != nullptr && current->PatientView(address, static_cast<std::size_t>(size)) != nullptr;
     static const bool alwaysLocked = std::getenv("APS5_RECODE_OWNED_TAKE_LOCKED") != nullptr;
-    if (hasPatientView && !alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
-        mark.sequence = written.Note(address, size, serial);
-        if (ReadbackAhead::Enabled()) std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (!pages.GpuOwnedQuiet(address, size)) {
-            quietRetakes.fetch_add(1, std::memory_order_relaxed);
-            takeViewed(mark, address, size, takeDirty);
-            return mark;
-        }
-        const auto end = address + size;
-        const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
-        const auto lastWhole = end & ~(PageBytes - 1);
-        if (firstWhole >= lastWhole) {
-            mark.open.push_back({address, size});
-            openBytes.fetch_add(size, std::memory_order_relaxed);
-        } else {
-            if (address < firstWhole) mark.open.push_back({address, firstWhole - address});
-            mark.owned.push_back({firstWhole, lastWhole - firstWhole});
-            if (lastWhole < end) mark.open.push_back({lastWhole, end - lastWhole});
-            openBytes.fetch_add((firstWhole - address) + (end - lastWhole), std::memory_order_relaxed);
-            ownedPages.fetch_add((lastWhole - firstWhole) / PageBytes, std::memory_order_relaxed);
-        }
-        quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
-        return mark;
-    }
-    if (!hasPatientView && current != nullptr && !alwaysLocked && pages.GpuOwnedQuiet(address, size)) {
-        const auto viewed = current->ViewedPieces(address, size);
-        std::uint64_t covered = 0;
-        for (const auto& piece : viewed) covered += piece.size;
-        if (covered == size && !viewed.empty()) {
-            mark.sequence = written.Note(address, size, serial);
-            for (const auto& piece : viewed) takeViewed(mark, piece.address, piece.size, takeDirty);
-            pieceWrites.fetch_add(1, std::memory_order_relaxed);
+    if (!alwaysLocked && current != nullptr && pages.GpuOwnedQuiet(address, size)) {
+        const bool fullyViewed = hasPatientView || current->FullyViewed(address, size);
+        if (fullyViewed) {
+            mark.sequence = written.Note(address, size, serial, WritePolicy::Normal, &mark.hadEarlierWrite);
+            if (ReadbackAhead::Enabled()) std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!pages.GpuOwnedQuiet(address, size)) {
+                quietRetakes.fetch_add(1, std::memory_order_relaxed);
+                if (hasPatientView) {
+                    takeViewed(mark, address, size, takeDirty);
+                } else {
+                    for (const auto& piece : current->ViewedPieces(address, size)) takeViewed(mark, piece.address, piece.size, takeDirty);
+                    pieceWrites.fetch_add(1, std::memory_order_relaxed);
+                }
+                return mark;
+            }
+            const auto end = address + size;
+            const auto firstWhole = (address + PageBytes - 1) & ~(PageBytes - 1);
+            const auto lastWhole = end & ~(PageBytes - 1);
+            if (firstWhole >= lastWhole) {
+                mark.open.push_back({address, size});
+                openBytes.fetch_add(size, std::memory_order_relaxed);
+            } else {
+                if (address < firstWhole) mark.open.push_back({address, firstWhole - address});
+                mark.owned.push_back({firstWhole, lastWhole - firstWhole});
+                if (lastWhole < end) mark.open.push_back({lastWhole, end - lastWhole});
+                openBytes.fetch_add((firstWhole - address) + (end - lastWhole), std::memory_order_relaxed);
+                ownedPages.fetch_add((lastWhole - firstWhole) / PageBytes, std::memory_order_relaxed);
+            }
+            quietOwnedTakes.fetch_add(1, std::memory_order_relaxed);
+            if (!hasPatientView) pieceWrites.fetch_add(1, std::memory_order_relaxed);
             return mark;
         }
     }
     static const bool keepsEarlierWrites = std::getenv("APS5_RECODE_UPLOAD_OVER_GPU_WRITES") == nullptr;
     const auto earlier = keepsEarlierWrites ? written.In(address, size) : std::vector<WrittenRange>{};
-    mark.sequence = written.Note(address, size, serial);
+    mark.sequence = written.Note(address, size, serial, WritePolicy::Normal, &mark.hadEarlierWrite);
     if (hasPatientView) {
         takeViewed(mark, address, size, takeDirty);
         dropEarlierWrites(mark, earlier);

@@ -24,6 +24,7 @@ void Attach(const std::shared_ptr<VulkanDevice>& device);
 [[nodiscard]] std::uint64_t SkippedUploadBytes();
 [[nodiscard]] std::byte* PatientView(std::uint64_t address, std::size_t bytes);
 [[nodiscard]] std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size);
+[[nodiscard]] bool FullyViewed(std::uint64_t address, std::uint64_t size);
 [[nodiscard]] ViewWaitCounts ViewWaits();
 
 }

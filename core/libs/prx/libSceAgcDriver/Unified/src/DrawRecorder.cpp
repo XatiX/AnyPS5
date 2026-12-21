@@ -4800,8 +4800,8 @@ private:
             }
         }
         UploadClash::NoteTracked(noteAddress, noteBytes);
-        const bool hadEarlierWrite = MemoryCore::Get().Written().Any(noteAddress, noteBytes);
         const auto mark = MemoryCore::Get().NoteGpuWrite(noteAddress, noteBytes, serial);
+        const bool hadEarlierWrite = mark.hadEarlierWrite;
         if (!notesEvery) {
             if (mark.upload.empty() && mark.open.empty() && mark.owned.empty()) {
                 entry = {noteAddress, noteBytes, serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true};
@@ -5581,20 +5581,25 @@ private:
     template<typename TPut>
     void serveKnownBuffers(const Context& context, const Resolve::ResolvedStage& stage, std::uint64_t serial, std::uint64_t completed, TPut&& put, std::uint64_t skipMask = 0u) {
         if (stage.program.variant == nullptr) return;
-        const auto serveStart = TickClock::now();
+        const auto& layout = stage.program.variant->info.bindings;
+        if (layout.knownBufferCount == 0u) return;
+        const bool splitTimers = splitTimersEnabled();
+        const auto serveStart = splitTimers ? TickClock::now() : TickClock::time_point{};
         struct ServeTimer {
             std::uint64_t& out;
             TickClock::time_point start;
-            ~ServeTimer() { out += elapsed(start); }
-        } serveTimer{totals.knownSplit[1], serveStart};
+            bool active;
+            ~ServeTimer() {
+                if (active) out += elapsed(start);
+            }
+        } serveTimer{totals.knownSplit[1], serveStart, splitTimers};
         static const std::vector<ShaderRecompiler::DescriptorValue> none;
-        const auto& layout = stage.program.variant->info.bindings;
         const auto& known = stage.program.capture != nullptr ? stage.program.capture->snapshot.knownBuffers : none;
         const auto& infos = stage.program.variant->info.info.knownBuffers;
         static const bool ownedGraphicsReads = std::getenv("APS5_RECODE_NO_OWNED_GRAPHICS_KNOWN") == nullptr;
         const bool preferOwnedReads = (ownedGraphicsReads || stage.program.stage == ShaderRecompiler::ShaderStage::Compute || stage.program.stage == ShaderRecompiler::ShaderStage::Mesh) &&
             RouteMemory::ServesOwned() && shaderHasBdaPagetable(stage.program.result.get());
-        landKnownWrites(completed);
+        if (!knownWrites.empty() && knownWrites.front().serial <= completed) landKnownWrites(completed);
         const char* const traced = tracedDrawState();
         if (traced != nullptr) {
             tracedKnownProgram = Downgrades::ListedHash(traced, Downgrades::ProgramHash(stage.program.codeAddress)) ? Downgrades::ProgramHash(stage.program.codeAddress) : 0u;
@@ -7045,6 +7050,7 @@ private:
                 put(dword, static_cast<std::uint32_t>(spanEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(spanEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Mapped) {
@@ -7064,6 +7070,7 @@ private:
                 put(dword, static_cast<std::uint32_t>(mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                markReplayed(index);
                 continue;
             }
             if (path == RecordPlans::KnownPath::Owned) {
@@ -7086,6 +7093,7 @@ private:
                 put(dword, static_cast<std::uint32_t>(ownedEntry.mapped));
                 put(dword + 1u, static_cast<std::uint32_t>(ownedEntry.mapped >> 32u));
                 put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(span.bytes, 0xffffffffu)));
+                markReplayed(index);
                 continue;
             }
             RecordPlans::KnownNow now;
@@ -7120,9 +7128,9 @@ private:
             put(dword, static_cast<std::uint32_t>(device));
             put(dword + 1u, static_cast<std::uint32_t>(device >> 32u));
             put(dword + 2u, static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, 0xffffffffu)));
+            markReplayed(index);
         }
         static_cast<void>(anyDerived);
-        static_cast<void>(markReplayed);
         return KnownEmit::Replayed;
     }
 
@@ -7135,7 +7143,7 @@ private:
             if (replayed == KnownEmit::Derive) emitDerived(RecordPlans::Piece::Known);
             else emitFallback(RecordPlans::EmitMiss::KnownPath);
         }
-        serveKnownBuffers(context, stage, serial, completed, put, 0u);
+        serveKnownBuffers(context, stage, serial, completed, put, (planned.listing || planned.tapping) ? 0u : replayedMask);
     }
 
     static std::optional<std::uint64_t> learnedDecision(const RecordPlans::Plan& plan, RecordPlans::Field field, std::uint32_t index) {
@@ -8419,7 +8427,8 @@ private:
         }
         if (planned.tape && tapePreClear(context, dispatch)) {
             noteClashWrites(dispatch);
-            noteMetadataWrites(dispatch);
+            if (RecordPlans::PreciseTapeChecksEnabled()) noteMetadataWritesRanges(dispatch, tapeWritersScratch);
+            else noteMetadataWrites(dispatch);
             if (splitTimers) totals.dispatchPreSplit[1] += elapsed(preSubMark);
         } else {
             if (planned.tape) {
@@ -8432,13 +8441,13 @@ private:
                 totals.dispatchPreSplit[1] += elapsed(preSubMark);
                 preSubMark = TickClock::now();
             }
-            writeBackForReaders(context, dispatch);
+            const bool collectedWriters = writeBackForReaders(context, dispatch, true);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
             if (splitTimers) {
                 totals.dispatchPreSplit[2] += elapsed(preSubMark);
                 preSubMark = TickClock::now();
             }
-            handOverForWriters(context, dispatch);
+            handOverForWriters(context, dispatch, collectedWriters);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
             if (splitTimers) totals.dispatchPreSplit[3] += elapsed(preSubMark);
         }
@@ -11324,6 +11333,18 @@ private:
         }
     }
 
+    void noteMetadataWritesRanges(const Resolve::ResolvedDraw& work, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
+        if (writes.empty()) return;
+        const bool depth = Images::DepthRecordsOn() && Images::HtileClearsOn();
+        if (metadataClears == nullptr && !depth) return;
+        if (metadataClears != nullptr) metadataClears->NoteWrites(writes);
+        if (depth && Images::Depths().NoteGpuHtileWritesIn(writes) != 0u) {
+            static const bool traced = std::getenv("APS5_RECODE_TRACE_HTILE_CHECKS") != nullptr;
+            static std::atomic<std::uint32_t> lines{0};
+            if (traced && !work.stages.empty() && lines.fetch_add(1, std::memory_order_relaxed) < 60u) std::fprintf(stderr, "[recode-htile-write] program %016llx writes 0x%llx+0x%llx over a depth record's HTILE\n", static_cast<unsigned long long>(Downgrades::ProgramHash(work.stages.back().program.codeAddress)), static_cast<unsigned long long>(writes.front().first), static_cast<unsigned long long>(writes.front().second));
+        }
+    }
+
     void noteMetadataWrites(const Resolve::ResolvedDraw& work) {
         const bool depth = Images::DepthRecordsOn() && Images::HtileClearsOn();
         if (metadataClears == nullptr && !depth) return;
@@ -11334,13 +11355,7 @@ private:
             if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd) || wideWrite(use.size)) continue;
             writes.emplace_back(use.address, use.size);
         }
-        if (writes.empty()) return;
-        if (metadataClears != nullptr) metadataClears->NoteWrites(writes);
-        if (depth && Images::Depths().NoteGpuHtileWritesIn(writes) != 0u) {
-            static const bool traced = std::getenv("APS5_RECODE_TRACE_HTILE_CHECKS") != nullptr;
-            static std::atomic<std::uint32_t> lines{0};
-            if (traced && !work.stages.empty() && lines.fetch_add(1, std::memory_order_relaxed) < 60u) std::fprintf(stderr, "[recode-htile-write] program %016llx writes 0x%llx+0x%llx over a depth record's HTILE\n", static_cast<unsigned long long>(Downgrades::ProgramHash(work.stages.back().program.codeAddress)), static_cast<unsigned long long>(writes.front().first), static_cast<unsigned long long>(writes.front().second));
-        }
+        noteMetadataWritesRanges(work, writes);
     }
 
     void applyMetadataClear(const Context& context, const std::shared_ptr<Images::Surface>& record, std::uint64_t program) {
@@ -11381,19 +11396,38 @@ private:
         }
     }
 
-    void writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work) {
+    bool writeBackForReaders(const Context& context, const Resolve::ResolvedDraw& work, bool collectWriters = false) {
         noteClashWrites(work);
-        noteMetadataWrites(work);
         auto* table = Resolve::Surfaces();
-        if (table == nullptr || context.recorder == nullptr || !ownsImages()) return;
+        const bool active = table != nullptr && context.recorder != nullptr && ownsImages();
+        if (!active) {
+            noteMetadataWrites(work);
+            return false;
+        }
         auto& readerRanges = readerRangesScratch;
         readerRanges.clear();
-        readerRanges.reserve(std::min(work.uses.size(), static_cast<std::size_t>(work.imageBegin)));
-        for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
+        const auto limit = std::min(work.uses.size(), static_cast<std::size_t>(work.imageBegin));
+        readerRanges.reserve(limit);
+        const bool wantWriters = collectWriters && handsOverForWriters();
+        const bool wantMetadata = metadataClears != nullptr || (Images::DepthRecordsOn() && Images::HtileClearsOn());
+        auto& writerRanges = writerRangesScratch;
+        if (wantWriters || wantMetadata) writerRanges.clear();
+        for (std::size_t index = 0; index < limit; ++index) {
             const auto& use = work.uses[index];
-            if (use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
-            readerRanges.emplace_back(use.address, use.size);
+            if (use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
+            if (use.write) {
+                if (wantWriters || wantMetadata) {
+                    if (wideWrite(use.size)) {
+                        if (wantWriters) totals.wideWritesKept++;
+                    } else {
+                        writerRanges.emplace_back(use.address, use.size);
+                    }
+                }
+            } else {
+                readerRanges.emplace_back(use.address, use.size);
+            }
         }
+        if (wantMetadata && !writerRanges.empty()) noteMetadataWritesRanges(work, writerRanges);
         if (Images::DepthRecordsOn() && !readerRanges.empty()) {
             const auto depthRecords = Images::Depths().OverlappingIn(readerRanges);
             if (!depthRecords.empty()) writeBackDepthRecords(context, depthRecords, depthRecords.front()->Key().address, 0u);
@@ -11438,7 +11472,7 @@ private:
                 }
             }
         }
-        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return;
+        if (readerRanges.empty() || !table->OccupiedIn(readerRanges)) return wantWriters;
         for (const auto& record : table->StaleOverlappingIn(readerRanges)) {
             if (record->retired) continue;
             if (table->ChangedSinceWrite(*record)) {
@@ -11462,6 +11496,7 @@ private:
             totals.readerWriteBacks++;
             totals.readerWriteBackBytes += record->key.bytes;
         }
+        return wantWriters;
     }
 
     static bool wideWrite(std::uint64_t bytes) {
@@ -11476,19 +11511,21 @@ private:
         std::erase_if(ranges, [](const auto& range) { return wideWrite(range.second - range.first); });
     }
 
-    void handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work) {
+    void handOverForWriters(const Context& context, const Resolve::ResolvedDraw& work, bool writersReady = false) {
         auto* table = Resolve::Surfaces();
         if (table == nullptr || context.recorder == nullptr || !ownsImages() || !handsOverForWriters()) return;
         auto& writerRanges = writerRangesScratch;
-        writerRanges.clear();
-        for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
-            const auto& use = work.uses[index];
-            if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
-            if (wideWrite(use.size)) {
-                totals.wideWritesKept++;
-                continue;
+        if (!writersReady) {
+            writerRanges.clear();
+            for (std::size_t index = 0; index < work.uses.size() && index < work.imageBegin; ++index) {
+                const auto& use = work.uses[index];
+                if (!use.write || use.size == 0u || (index >= work.targetBegin && index < work.targetEnd)) continue;
+                if (wideWrite(use.size)) {
+                    totals.wideWritesKept++;
+                    continue;
+                }
+                writerRanges.emplace_back(use.address, use.size);
             }
-            writerRanges.emplace_back(use.address, use.size);
         }
         if (writerRanges.empty()) return;
         clobberShadows(writerRanges);
@@ -11680,7 +11717,8 @@ private:
         auto preMark = TickClock::now();
         if (planned.tape && tapePreClear(context, draw) && tapeTargetsClear(context, draw)) {
             noteClashWrites(draw);
-            noteMetadataWrites(draw);
+            if (RecordPlans::PreciseTapeChecksEnabled()) noteMetadataWritesRanges(draw, tapeWritersScratch);
+            else noteMetadataWrites(draw);
             totals.preSplit[0] += elapsed(preMark);
         } else {
             if (planned.tape) {
@@ -11689,11 +11727,11 @@ private:
                 flushRunNotes(RecordPlans::Flush::Partial);
             }
             if (planned.tapping) tapPre(context, draw);
-            writeBackForReaders(context, draw);
+            const bool collectedWriters = writeBackForReaders(context, draw, true);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 5u);
             totals.preSplit[0] += elapsed(preMark);
             preMark = TickClock::now();
-            handOverForWriters(context, draw);
+            handOverForWriters(context, draw, collectedWriters);
             if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 6u);
             totals.preSplit[1] += elapsed(preMark);
         }
