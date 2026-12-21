@@ -30,6 +30,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "prx/libSceAgcDriver/Unified/include/SlotPatch.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableMirror.hpp"
+#include "prx/libSceAgcDriver/Unified/include/BuildBudget.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Targets.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
@@ -3376,7 +3377,18 @@ private:
     bool commitThreadStarted = false;
     ProgramBuilderPool builderPool;
     std::unique_ptr<Tables::TableMirror> mirror;
-    Tables::TableResolutions resolutions{Tables::ResolutionBytes, std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr, std::getenv("APS5_RECODE_TABLE_MEMO_IDLE") != nullptr ? std::strtoull(std::getenv("APS5_RECODE_TABLE_MEMO_IDLE"), nullptr, 10) : Tables::ResolutionIdleFinds};
+    static std::size_t tableMemoBudgetBytes() {
+        static const std::size_t bytes = []() -> std::size_t {
+            if (const char* value = std::getenv("APS5_RECODE_TABLE_MEMO_MB"); value != nullptr && *value != '\0') {
+                return static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) << 20u;
+            }
+            const auto total = BuildBudget::TotalMemoryBytes();
+            if (total == 0u) return std::size_t{512} << 20u;
+            return static_cast<std::size_t>(std::clamp<std::uint64_t>(total / 32u, Tables::ResolutionBytes, std::uint64_t{1024} << 20u));
+        }();
+        return bytes;
+    }
+    Tables::TableResolutions resolutions{tableMemoBudgetBytes(), std::getenv("APS5_RECODE_TABLE_MEMO_BY_STORAGE") == nullptr, std::getenv("APS5_RECODE_TABLE_MEMO_IDLE") != nullptr ? std::strtoull(std::getenv("APS5_RECODE_TABLE_MEMO_IDLE"), nullptr, 10) : Tables::ResolutionIdleFinds};
     struct FastTableEntry {
         std::weak_ptr<const ShaderRecompiler::ResourceCapture> capture;
         const ShaderRecompiler::ResourceCapture* capturePtr = nullptr;

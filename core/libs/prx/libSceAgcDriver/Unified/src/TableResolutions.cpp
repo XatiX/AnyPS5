@@ -302,8 +302,12 @@ std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::F
 
 void TableResolutions::insert(Entry entry) {
     auto& keyed = byKey[entry.memoKey];
-    if (keyed.size() >= ResolutionKeyEntries) {
+    std::size_t keyedBytes = 0u;
+    for (const auto it : keyed) keyedBytes += it->bytes;
+    const auto keyBudget = budget / 4u;
+    while (!keyed.empty() && (keyed.size() >= ResolutionKeyEntries || (keyed.size() >= 4u && keyBudget != 0u && keyedBytes + entry.bytes > keyBudget))) {
         const auto oldest = std::min_element(keyed.begin(), keyed.end(), [](Order::iterator left, Order::iterator right) { return left->used < right->used; });
+        keyedBytes -= (*oldest)->bytes;
         bytes -= (*oldest)->bytes;
         order.erase(*oldest);
         keyed.erase(oldest);
@@ -315,26 +319,32 @@ void TableResolutions::insert(Entry entry) {
     while (bytes > budget && order.size() > 1u) evictOldest();
 }
 
-void TableResolutions::evictOldest() {
-    const auto last = std::prev(order.end());
-    auto& keyed = byKey[last->memoKey];
-    std::erase(keyed, last);
-    if (keyed.empty()) byKey.erase(last->memoKey);
-    bytes -= last->bytes;
-    order.erase(last);
+void TableResolutions::evictEntry(Order::iterator target) {
+    auto& keyed = byKey[target->memoKey];
+    std::erase(keyed, target);
+    if (keyed.empty()) byKey.erase(target->memoKey);
+    bytes -= target->bytes;
+    order.erase(target);
     counts.evicted++;
+}
+
+void TableResolutions::evictOldest() {
+    evictEntry(std::prev(order.end()));
 }
 
 void TableResolutions::evictIdle() {
     idleCheck = finds + std::max<std::uint64_t>(idleFinds / ResolutionIdleChecks, 1u);
-    while (order.size() > 1u && finds - std::prev(order.end())->found > idleFinds) {
-        const auto last = std::prev(order.end());
-        if (last->resolved.use_count() > 1) {
-            last->found = finds;
-            order.splice(order.begin(), order, last);
+    auto it = order.end();
+    while (it != order.begin() && order.size() > 1u) {
+        --it;
+        if (finds - it->found <= idleFinds) break;
+        if (it->resolved.use_count() > 1) {
+            it->found = finds;
             continue;
         }
-        evictOldest();
+        const auto victim = it;
+        ++it;
+        evictEntry(victim);
     }
 }
 

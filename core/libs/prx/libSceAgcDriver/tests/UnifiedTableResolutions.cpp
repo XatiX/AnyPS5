@@ -130,10 +130,21 @@ void testIdleResolutionsAreDropped() {
     Expect(memo.Find(info, Snapshot(1u), 3u, counter.Resolve()) == held && counter.calls == afterHeld, "a resolution held elsewhere survives the idle span");
 }
 
+void testKeyBudgetProtectsOtherKeys() {
+    Tables::TableResolutions memo(8192u);
+    Counter counter;
+    const ShaderInfo info;
+    const auto keptOther = memo.Find(info, Snapshot(1u), 99u, counter.Resolve());
+    for (std::uint32_t word = 0; word < 16u; ++word) static_cast<void>(memo.Find(info, Snapshot(word), 7u, counter.Resolve()));
+    const auto callsBefore = counter.calls;
+    Expect(memo.Find(info, Snapshot(1u), 99u, counter.Resolve()) == keptOther && counter.calls == callsBefore, "one mutating variant does not evict other active variants");
+}
+
 }
 
 int main() {
     testIdleResolutionsAreDropped();
+    testKeyBudgetProtectsOtherKeys();
     testSameColumnsHit();
     testContentMatchesNewStorage();
     testChangedWordsResolveAgain();

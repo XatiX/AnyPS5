@@ -74,6 +74,7 @@ private:
     using Order = std::list<Entry>;
 
     void insert(Entry entry);
+    void evictEntry(Order::iterator target);
     void evictOldest();
     void evictIdle();
 
