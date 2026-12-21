@@ -33,12 +33,21 @@ namespace ShaderRecompiler
 
         std::uint32_t SpannedSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedExchangeVariable == 0u) {
-                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u), spv::StorageClassWorkgroup);
+                const std::uint32_t slots = state.spannedAnySubgroup ? 64u : 128u;
+                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, slots), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedExchangeVariable, "wave_exchange");
             }
             const auto pointer = state.module.AllocateId();
             state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, index);
             return pointer;
+        }
+
+        std::uint32_t SpannedExchangeParity(SpirvEmitterState& state) {
+            if (state.spannedExchangeParityVariable == 0u) {
+                state.spannedExchangeParityVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate, ConstantU32(state, 0u));
+                state.module.AddName(state.spannedExchangeParityVariable, "wave_exchange_parity");
+            }
+            return state.spannedExchangeParityVariable;
         }
 
         void SpannedBarrier(SpirvEmitterState& state) {
@@ -110,10 +119,22 @@ namespace ShaderRecompiler
             std::uint32_t word = value;
             if (boolean) word = Select(state, TypeU32(state), value, ConstantU32(state, 1u), ConstantU32(state, 0u));
             else if (type != TypeU32(state)) word = Unary(state, spv::OpBitcast, TypeU32(state), value);
-            SpannedBarrier(state);
-            state.module.AddFunction(spv::OpStore, SpannedSlot(state, SpannedLane(state)), word);
-            SpannedBarrier(state);
-            const auto read = SpannedLoad(state, EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 63u)));
+            std::uint32_t read = 0u;
+            if (!state.spannedAnySubgroup) {
+                const auto parityVariable = SpannedExchangeParity(state);
+                const auto parity = state.module.AllocateId();
+                state.module.AddFunction(spv::OpLoad, TypeU32(state), parity, parityVariable);
+                const auto base = EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitBinaryU32(state, spv::OpBitwiseAnd, parity, ConstantU32(state, 1u)), ConstantU32(state, 6u));
+                state.module.AddFunction(spv::OpStore, SpannedSlot(state, EmitAddU32(state, base, SpannedLane(state))), word);
+                SpannedBarrier(state);
+                read = SpannedLoad(state, EmitAddU32(state, base, EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 63u))));
+                state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, parity, ConstantU32(state, 1u)));
+            } else {
+                SpannedBarrier(state);
+                state.module.AddFunction(spv::OpStore, SpannedSlot(state, SpannedLane(state)), word);
+                SpannedBarrier(state);
+                read = SpannedLoad(state, EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 63u)));
+            }
             if (boolean) state.module.AddFunction(spv::OpINotEqual, type, result, read, ConstantU32(state, 0u));
             else if (type != TypeU32(state)) state.module.AddFunction(spv::OpBitcast, type, result, read);
             else state.module.AddFunction(spv::OpCopyObject, type, result, read);

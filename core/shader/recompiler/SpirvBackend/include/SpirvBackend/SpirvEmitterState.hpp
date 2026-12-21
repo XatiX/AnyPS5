@@ -158,6 +158,7 @@ struct SpirvEmitterState {
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     std::uint32_t spannedExchangeVariable = 0;
+    std::uint32_t spannedExchangeParityVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
     bool narrowSubgroupClock = false;
