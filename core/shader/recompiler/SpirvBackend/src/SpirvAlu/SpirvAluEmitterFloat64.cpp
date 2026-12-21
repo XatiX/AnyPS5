@@ -2078,11 +2078,33 @@ std::uint32_t CallInterpolate(SpirvEmitterState& state, std::uint32_t delta, std
 }
 
 std::uint32_t EmitFPInterpolateF32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, const IrValue* mode) {
-    return CallInterpolate(state, arg0, arg1, arg2, false, mode->ImmediateU32());
+    const auto modeBits = mode->ImmediateU32();
+    if (state.fastMath && (modeBits & ~InterpolationQuiet) == 0u) {
+        const auto fused = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, TypeF32(state), fused, GlslStd450(state), GLSLstd450Fma, arg0, arg1, arg2});
+        return fused;
+    }
+    return CallInterpolate(state, arg0, arg1, arg2, false, modeBits);
 }
 
 std::uint32_t EmitFPInterpolateF16(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, const IrValue* mode) {
-    return CallInterpolate(state, arg0, arg1, arg2, true, mode->ImmediateU32());
+    const auto modeBits = mode->ImmediateU32();
+    if (state.fastMath && (modeBits & ~InterpolationQuiet) == 0u) {
+        const auto f32 = TypeF32(state);
+        const auto f32x2 = TypeF32Vector(state, 2u);
+        const auto fused = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32, fused, GlslStd450(state), GLSLstd450Fma, arg0, arg1, arg2});
+        const auto pair = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, f32x2, pair, fused, ConstantF32(state, 0u));
+        const auto packed = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, TypeU32(state), packed, GlslStd450(state), GLSLstd450PackHalf2x16, pair});
+        const auto unpacked = state.module.AllocateId();
+        state.module.AddFunction(std::vector<std::uint32_t>{spv::OpExtInst, f32x2, unpacked, GlslStd450(state), GLSLstd450UnpackHalf2x16, packed});
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, f32, result, unpacked, 0u);
+        return result;
+    }
+    return CallInterpolate(state, arg0, arg1, arg2, true, modeBits);
 }
 
 std::uint32_t EmitConvertF32F64(SpirvEmitterState& state, std::uint32_t arg0) {

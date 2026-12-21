@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvAnalysis.hpp"
+#include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstruction.hpp"
 #include <algorithm>
 #include <optional>
@@ -445,6 +446,11 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             }
             if (inst->Opcode() == IrOpcode::FPInterpolateF32 || inst->Opcode() == IrOpcode::FPInterpolateF16) {
                 requirements.float64Interpolation = true;
+                const IrValue* modeArg = inst->ArgumentCount() > 3u ? inst->Argument(3u)->Resolve() : nullptr;
+                const std::uint32_t modeBits = (modeArg != nullptr && modeArg->HasImmediate()) ? modeArg->ImmediateU32() : ~std::uint32_t{0u};
+                if ((modeBits & ~InterpolationQuiet) != 0u) {
+                    requirements.float64InterpolationSlow = true;
+                }
             } else if (IsFloat64Opcode(inst->Opcode())) {
                 requirements.float64 = true;
                 requirements.float64NeedsDevice = requirements.float64NeedsDevice || !IsIntegerFloat64Opcode(inst->Opcode());

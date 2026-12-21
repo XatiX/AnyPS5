@@ -43,6 +43,7 @@ struct SpirvRequirements {
     bool float64NeedsDevice = false;
     bool float64Rounded = false;
     bool float64Interpolation = false;
+    bool float64InterpolationSlow = false;
     bool coherentBuffers = false;
     bool coherentBufferAlias = false;
     bool readOnlyStorage = false;
