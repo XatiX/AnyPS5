@@ -1398,6 +1398,8 @@ public:
         }
         drainQueue(operation.queue, 0u, false, "awaiting builds: before a serial draw");
         std::shared_ptr<const ResolvedDraw> draw;
+        std::shared_ptr<VulkanDevice> device;
+        const Graphics::Context* bound = nullptr;
         if (operation.resolved) {
             awaitOwnRecord(operation.queue);
             waitCapturedWriters(operation.queue);
@@ -1409,8 +1411,11 @@ public:
             draw = resolve(operation, state);
             if (costStarted != 0 && draw != nullptr && !draw->stages.empty()) Downgrades::NoteCost(draw->stages.back().program.codeAddress, Downgrades::Cost::Resolve, costStarted);
             setResolvingQueue(~0u);
+            device = attached;
+            bound = context.get();
         }
         noteWriters(operation, draw.get());
+        if (draw != nullptr && device != nullptr && bound != nullptr) static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
         if (Loop::OwnsLoop()) {
             Loop::QueueFor(operation.queue).Push(loopItem(operation, std::move(draw), state));
             notePushed(operation);
@@ -1892,10 +1897,11 @@ private:
     void finishReplayed(const Operation& operation, const ResolvedDraw& draw, bool dispatch) {
         if (!dispatch) noteTargetWrites(std::span<const GuestUse>(draw.uses).subspan(draw.targetBegin, draw.targetEnd - draw.targetBegin));
         noteWriters(operation, &draw);
-        if (!dispatch) return;
         const auto device = attachedShared.load(std::memory_order_acquire);
         const auto* bound = context.get();
-        if (device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, draw);
+        if (device == nullptr || bound == nullptr) return;
+        if (dispatch) Record::PrebuildDispatch(*bound, *device, draw);
+        else static_cast<void>(Record::RecordDrawPipelinePending(*bound, draw, false));
     }
 
     void pushReplayed(const Operation& operation, const ResolveInput& state, std::shared_ptr<const ResolvedDraw> resolved, bool dispatch) {
@@ -2242,7 +2248,10 @@ private:
         if (job.learn && draw != nullptr) learnPlan(job, *draw);
         noteWriters(job.operation, draw.get());
         if (tracesLaneWaits()) noteLaneWait(job, draw != nullptr && !draw->stages.empty() ? draw->stages.back().program.codeAddress : 0u);
-        if (job.dispatch && draw != nullptr && device != nullptr && bound != nullptr) Record::PrebuildDispatch(*bound, *device, *draw);
+        if (draw != nullptr && device != nullptr && bound != nullptr) {
+            if (job.dispatch) Record::PrebuildDispatch(*bound, *device, *draw);
+            else static_cast<void>(Record::RecordDrawPipelinePending(*bound, *draw, false));
+        }
         if (!job.dispatch && draw != nullptr && job.item.parameters) job.item.offsetRefusal = ApplyDrawOffsets(*draw, *job.item.parameters);
         job.item.resolved = std::move(draw);
         Loop::QueueFor(queue).Push(std::move(job.item));

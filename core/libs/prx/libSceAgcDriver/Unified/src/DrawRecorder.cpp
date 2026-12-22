@@ -3130,7 +3130,7 @@ public:
         if (deferred) {
             const bool pending = queueDrawPipelineBuild(context, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders, prioritize);
             drawPrebuildNanoseconds.fetch_add(elapsed(started), std::memory_order_relaxed);
-            if (pending) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
+            if (pending && prioritize) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
             return pending;
         }
         static_cast<void>(Graphics::CachedPipeline(context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL));
