@@ -24,6 +24,7 @@
 #include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16ConversionProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
@@ -815,6 +816,10 @@ struct VulkanDevice::State {
     bool individuallyFreeDescriptorSets = false;
     bool tessellationPipelineCache = true;
     bool orderedInterlockEpilogs = false;
+    std::uint32_t timestampBits = 0;
+    std::once_flag clockOnce;
+    Graphics::GpuClock::Mapping gpuClock;
+    Graphics::GpuClock::Mapping systemCounter;
     PFN_vkGetCalibratedTimestampsKHR calibratedTimestamps = nullptr;
     PFN_vkCmdSetCheckpointNV checkpointMarker = nullptr;
     PFN_vkCmdWriteBufferMarkerAMD bufferMarker = nullptr;
@@ -2616,6 +2621,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     // Guest shaders routinely read past descriptor ranges; robust access turns that into zeros
     // instead of a GPU fault that loses the device.
     enabled.robustBufferAccess = available.robustBufferAccess;
+    state->timestampBits = queues[family].timestampValidBits;
     const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr);
     const bool settleQueue = plan.settle;
     const auto settleFamily = plan.settleFamily;
@@ -2754,7 +2760,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     state->samplerAnisotropy = true;
     state->textureCompressionBC = true;
     deviceInfo.pEnabledFeatures = &enabled;
-    const char* calibratedTimestamps = !PerformanceTrace::Configured() ? nullptr : hasExtension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : hasExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : nullptr;
+    bool calibrate = PerformanceTrace::Configured();
+#if ANYPS5_UNIFIED
+    calibrate = calibrate || Pm4::ExactGpuTimestamps();
+#endif
+    const char* calibratedTimestamps = !calibrate ? nullptr : hasExtension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : hasExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : nullptr;
     if (calibratedTimestamps != nullptr) deviceExtensions.push_back(calibratedTimestamps);
     deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
     deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
@@ -3422,7 +3432,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
-    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+    Graphics::PipelineJournalHooks hooks;
+    hooks.compute = [this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); };
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    hooks.validate = [target = Target()](const ShaderRecompiler::RecompileResult& shader) {
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(shader.spirv.Words(), target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false));
+    };
+#endif
+    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), std::move(hooks));
 }
 
 VulkanDevice::~VulkanDevice() = default;
@@ -5796,6 +5813,23 @@ bool VulkanDevice::BdaAtomicsUsable() const {
 
 bool VulkanDevice::RasterOrderGroupUsable() const {
     return AgcDriver::RasterOrderGroupUsable(state->driverId);
+}
+
+Graphics::GpuClock::Mapping VulkanDevice::GuestClock(bool systemCounter) const {
+    require(state->timestampBits == 64, "GPU timestamps need a 64-bit queue counter (APS5_DECODE_TIME_GPU_TIMESTAMPS=1 uses the host clock)");
+    std::call_once(state->clockOnce, [this] {
+        const double period = state->properties.limits.timestampPeriod;
+        double gpuNs = 0;
+        std::chrono::steady_clock::time_point cpu;
+        const bool calibrated = CalibrateClock(gpuNs, cpu);
+        const auto origin = calibrated ? static_cast<std::uint64_t>(gpuNs / period + 0.5) : 0;
+        const auto ns = calibrated ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(cpu.time_since_epoch()).count()) : 0;
+        state->gpuClock = Graphics::GpuClock::MakeMapping(period, origin, ns);
+        std::fprintf(stderr, "[recode-timestamps] GPU queue clock, %.6f ns/tick, %s origin\n", period, calibrated ? "calibrated" : "device");
+        const auto start = Pm4::SystemCounterStartNs();
+        state->systemCounter = Graphics::GpuClock::MakeMapping(period * 8, origin, ns > start ? (ns - start) * 8 : 0);
+    });
+    return systemCounter ? state->systemCounter : state->gpuClock;
 }
 
 bool VulkanDevice::CalibrateClock(double& gpuNs, std::chrono::steady_clock::time_point& cpu) const {

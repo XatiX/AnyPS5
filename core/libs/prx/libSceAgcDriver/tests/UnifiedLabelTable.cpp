@@ -21,6 +21,23 @@ std::array<std::byte, 8> bytesOf(std::uint64_t value) {
     return bytes;
 }
 
+void testTimestampOrder() {
+    LabelTable table;
+    const auto first = table.Note(0x1000, bytesOf(1), 0);
+    const auto pending = table.ReserveTimestamp(0x1000, 8, 0);
+    Expect(!table.Latest(0x1000, 4) && !table.Latest(0x1004, 4), "a pending timestamp exposed stale words");
+    Expect(!table.IssuedAfter(0x1000, 8, first, [](auto) { return true; }), "a pending timestamp exposed a guessed value");
+    const auto later = table.Note(0x1000, bytesOf(2), 0);
+    table.FinishTimestamp(0x1000, 8, pending, 0x123456789abcdef0ull);
+    const auto latest = table.Latest(0x1000, 8);
+    Expect(latest && latest->stamp == later && latest->value == 2, "a late timestamp overtook a later write");
+    const auto found = table.IssuedAfter(0x1000, 8, first, [](auto value) { return value == 0x123456789abcdef0ull; });
+    Expect(found && found->stamp == pending, "a completed timestamp lost its place in history");
+    const auto discarded = table.ReserveTimestamp(0x1000, 4, 0);
+    table.FinishTimestamp(0x1000, 4, discarded, std::nullopt);
+    Expect(table.Latest(0x1000, 8).value_or(Issued{}).stamp == later, "a discarded query masked the earlier write");
+}
+
 void testIssuedAfterFindsALaterStore() {
     LabelTable table;
     const auto value = bytesOf(5u);
@@ -111,6 +128,7 @@ void testLargeStoresAreFoundByWord() {
 }
 
 int main() {
+    testTimestampOrder();
     testLargeStoresAreFoundByWord();
     testIssuedAfterFindsALaterStore();
     testCompareSelectsTheMatchingStore();

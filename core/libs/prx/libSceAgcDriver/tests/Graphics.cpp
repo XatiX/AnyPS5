@@ -860,6 +860,14 @@ void depthCopyFormatTests() {
     }
 }
 
+void setMultisampleColorLayout(AgcDriver::QueueState& queue, std::uint32_t slot = 0) {
+    static std::array<std::byte, 2u * 65536u + 65535u> memory{};
+    const auto address = (reinterpret_cast<std::uintptr_t>(memory.data()) + 65535u) & ~std::uintptr_t{65535u};
+    queue.context[0x318 + 0xfu * slot] = static_cast<std::uint32_t>(address >> 8u);
+    queue.context[0x390 + slot] = static_cast<std::uint32_t>(address >> 40u);
+    queue.context[0x3b8 + slot] = 0x0dc6c000u;
+}
+
 void UnwrittenSampleLocationTests() {
     using AgcDriver::Graphics::DecodeState;
     using AgcDriver::Graphics::DrawRejection;
@@ -868,7 +876,7 @@ void UnwrittenSampleLocationTests() {
         auto written = makeState();
         written.context[0x2f8] = config;
         written.context[0x292] = scanMode;
-        written.context[0x3b8] = 0x0dc00000u;
+        setMultisampleColorLayout(written);
         written.context[0x31d] = attributes;
         written.context[0x1b3] = 2;
         written.context[0x1b4] = 2;
@@ -984,6 +992,8 @@ void msaaEnableClearOneSampleTargetTests() {
         for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) pair.context[offset + 1u] = pair.context.at(offset);
         pair.context[0x31d] = first;
         pair.context[0x32c] = second;
+        if (first != 0) setMultisampleColorLayout(pair);
+        if (second != 0) setMultisampleColorLayout(pair, 1);
         pair.context[0x1c5] = 0x99u;
         pair.context[0x8e] = pair.context[0x8f] = 0xffu;
         pair.context[0x1e1] = 0;
@@ -1062,6 +1072,7 @@ void msaaEnableClearOneSampleTargetTests() {
         }
     }
     queue = depthTarget(true);
+    setMultisampleColorLayout(queue);
     queue.context[0x31d] = 0x12000;
     expectFailure([&] { DecodeState(queue); }, "a color target's sample count differs from the rasterizer's");
 }
@@ -4601,7 +4612,7 @@ void msaaEnableClearDepthTests() {
         for (std::uint32_t offset = 0x2fe; offset <= 0x30d; ++offset) queue.context[offset] = (offset - 0x2feu) % 4u == 0 ? 0x622ae6aeu : 0u;
         queue.context[0x31c] = 0x8028;
         queue.context[0x31d] = 0x12000;
-        queue.context[0x3b8] = 0x0dc00000u;
+        setMultisampleColorLayout(queue);
         queue.context[0x1b3] = 2;
         queue.context[0x1b4] = 2;
         queue.context[0x000] = 0;
@@ -4710,7 +4721,7 @@ void multisampleTests() {
         auto queue = makeState();
         queue.context[0x2f8] = 0x00100001;
         queue.context[0x292] = 3;
-        queue.context[0x3b8] = 0x0dc00000u;
+        setMultisampleColorLayout(queue);
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = 0xcc44;
         queue.context[0x31d] = 0x9000;
         queue.context[0x1b3] = 2;
@@ -4726,6 +4737,11 @@ void multisampleTests() {
     auto queue = multisampled();
     auto state = DecodeState(queue);
     Require(state.samples == 2 && state.colors.size() == 1 && state.colors[0].samples == 2 && state.colors[0].cmaskAddress == 0, "2x multisampling did not decode");
+#if ANYPS5_UNIFIED
+    auto linearTarget = queue;
+    linearTarget.context[0x3b8] = 0x0dc00000u;
+    expectFailure([&] { DecodeColorBuffer(linearTarget.context, 0); }, "unsupported multisampled color layout");
+#endif
     const auto rejection = AgcDriver::Graphics::DrawRejection(queue, false);
     Require(rejection.empty(), "the precheck refused 2x multisampling: " + rejection);
     Require(!state.perSampleShading, "2x multisampling requested sample shading without PS_ITER_SAMPLE");
@@ -4935,6 +4951,9 @@ void multisampleTests() {
     }
     state = DecodeState(queue);
     Require(state.samples == 8 && state.colors.size() == 1 && state.colors[0].samples == 8, "the standard 8x pattern (sample 7 at (7, -7), PPSA99902's registers) did not decode as standard");
+#if ANYPS5_UNIFIED
+    Require(state.colors[0].bytes == 2u * 65536u, "the 64x4 8x color target did not span two 32x64 tiles");
+#endif
     queue.context[0x2f8] = 0x00200002;
     queue.context[0x31d] = 0x12000;
     for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = 0x22eea66a;
@@ -5123,7 +5142,7 @@ void multisampleTests() {
     for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x390u}) queue.context[offset + (offset >= 0x390u ? 1u : 0xfu)] = queue.context[offset];
     queue.context[0x32c] = 0;
     queue.context[0x3b1] = queue.context[0x3b0];
-    queue.context[0x3b9] = queue.context[0x3b8];
+    queue.context[0x3b9] = 0x0dc00000u;
     setCmaskAddress(queue);
     setCmaskAddress(queue, 1);
     auto pass = DecodeColorMetadataPass(queue);
@@ -5181,7 +5200,7 @@ void multisampleTests() {
     for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x390u}) queue.context[offset + (offset >= 0x390u ? 1u : 0xfu)] = queue.context[offset];
     queue.context[0x32c] = 0;
     queue.context[0x3b1] = queue.context[0x3b0];
-    queue.context[0x3b9] = queue.context[0x3b8];
+    queue.context[0x3b9] = 0x0dc00000u;
     queue.context[0x32b] = queue.context[0x31c] | 0x2000u;
     setCmaskAddress(queue, 1);
     expectFailure([&] { DecodeColorMetadataPass(queue); }, "fast-clear color target");
@@ -5449,7 +5468,7 @@ void eqaaColorTargetTests() {
         auto queue = makeState();
         queue.context[0x2f8] = 0x0020c002u;
         queue.context[0x292] = 3;
-        queue.context[0x3b8] = 0x0dc00000u;
+        setMultisampleColorLayout(queue);
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = 0x622ae6aeu;
         queue.context[0x31c] = 0x0000e028u;
         queue.context[0x31d] = 0x0000a000u;
@@ -5497,7 +5516,7 @@ void eqaaColorTargetTests() {
     queue.context[0x32b] = 0x00008028u;
     queue.context[0x32c] = 0;
     queue.context[0x3b1] = queue.context[0x3b0];
-    queue.context[0x3b9] = queue.context[0x3b8];
+    queue.context[0x3b9] = 0x0dc00000u;
     const auto pass = DecodeColorMetadataPass(queue);
     Require(pass.has_value() && pass->mode == ColorMetadataPass::Mode::Resolve && pass->source.has_value() && pass->source->samples == 4 && pass->source->eqaaFragments == 2 && pass->targets.size() == 1 && pass->targets[0].samples == 1 && pass->targets[0].eqaaFragments == 0, "a CB resolve of an EQAA target did not decode with the target's coverage samples");
 
@@ -5518,17 +5537,14 @@ void eqaaColorTargetTests() {
 }
 
 void multisampleDccStateTests() {
-    static std::array<std::byte, 131072> color{};
-    const auto address = (reinterpret_cast<std::uintptr_t>(color.data()) + 65535u) & ~std::uintptr_t{65535u};
     for (const auto log2 : {1u, 2u, 3u}) {
         auto queue = makeState();
-        queue.context[0x318] = static_cast<std::uint32_t>(address >> 8u);
-        queue.context[0x390] = static_cast<std::uint32_t>(address >> 40u);
         queue.context[0x31c] |= 0x10000000u;
         queue.context[0x31d] = (log2 << 12u) | (log2 << 15u);
         queue.context[0x31e] = 0x00100038u;
         queue.context[0x325] = 0x1234u;
-        queue.context[0x3b8] = 0x4dc6c000u;
+        setMultisampleColorLayout(queue);
+        queue.context[0x3b8] |= 0x40000000u;
         queue.context[0x2f8] = (log2 << 20u) | log2;
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
             queue.context[0x2fe + pixel * 4u] = 0;
@@ -5606,6 +5622,7 @@ void multisampledDepthTests() {
         auto queue = makeState();
         queue.context[0x2f8] = 0;
         queue.context[0x292] = 2;
+        setMultisampleColorLayout(queue);
         queue.context[0x31d] = 0x12000;
         queue.context[0x1b3] = 2;
         queue.context[0x1b4] = 2;
@@ -5879,7 +5896,7 @@ void quadPixelMaskTests() {
         if (log2 != 0u) {
             queue.context[0x2f8] = (log2 << 20u) | log2;
             queue.context[0x292] = 3;
-            queue.context[0x3b8] = 0x0dc00000u;
+            setMultisampleColorLayout(queue);
             queue.context[0x31d] = (log2 << 12u) | (log2 << 15u);
             for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = log2 == 1u ? 0xcc44u : 0x622ae6aeu;
         }
@@ -5954,6 +5971,7 @@ void quadPixelMaskTests() {
         Require(QuadPixelMask(accepted(queue, "centroid interpolation under a whole-pixel mask")) == 0x1u, "centroid interpolation refused a mask that covers whole pixels");
     }
     queue = masked(0x0000ffffu, 0u);
+    setMultisampleColorLayout(queue);
     queue.context[0x31d] = 0x12000;
     state = accepted(queue, "a single-sample mask into a 4x target");
     Require(state.samples == 4 && state.quadSampleMask == Masks{0xf, 0, 0, 0} && QuadPixelMask(state) == 0x1u, "single-sample rasterization into a 4x target did not apply each pixel's sample 0 bit to all of its samples");
@@ -6361,6 +6379,7 @@ void UnditheredAlphaToCoverageTests() {
             queue.context[0x201] = 0x00133303;
             queue.context[0x2f8] = 0x0030e003;
             queue.context[0x292] = 3;
+            setMultisampleColorLayout(queue);
             queue.context[0x31d] = 0x1b000;
             for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
                 queue.context[0x2fe + pixel * 4u] = 0xbd153fd1u;
@@ -6383,6 +6402,7 @@ void TwoSampleDitheredAlphaToCoverageTests() {
     dithered.context[0x2dc] = 0xe701;
     dithered.context[0x2f8] = 0x00108001;
     dithered.context[0x292] = 3;
+    setMultisampleColorLayout(dithered);
     dithered.context[0x31d] = 0x9000;
     dithered.context[0x1c5] = 4;
     dithered.context[0x1b3] = 2;
@@ -6514,6 +6534,7 @@ void AlphaToCoverageTests() {
     dithered.context[0x2dc] = 0x18701;
     dithered.context[0x2f8] = 0x0030e003;
     dithered.context[0x292] = 3;
+    setMultisampleColorLayout(dithered);
     dithered.context[0x31d] = 0x1b000;
     dithered.context[0x1b3] = 2;
     dithered.context[0x1b4] = 2;
@@ -10191,7 +10212,7 @@ void sampleLocationGridFallbackTests() {
     auto queue = makeState();
     queue.context[0x2f8] = 0x00100001;
     queue.context[0x292] = 3;
-    queue.context[0x3b8] = 0x0dc00000u;
+    setMultisampleColorLayout(queue);
     queue.context[0x31d] = 0x9000;
     queue.context[0x1b3] = 2;
     queue.context[0x1b4] = 2;
@@ -10420,7 +10441,7 @@ void sampleOrderTests() {
     auto queue = makeState();
     queue.context[0x2f8] = 0x00100001;
     queue.context[0x292] = 3;
-    queue.context[0x3b8] = 0x0dc00000u;
+    setMultisampleColorLayout(queue);
     queue.context[0x31d] = 0x9000;
     queue.context[0x1b3] = 2;
     queue.context[0x1b4] = 2;
@@ -13586,9 +13607,11 @@ void ConservativeRasterizationTests() {
         Require(AgcDriver::Graphics::DecodeState(queue).conservativeRasterization == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, "OVER_RAST_ENABLE rejected centroid inputs " + std::to_string(inputs) + " of a single rasterized sample");
         auto multisampled = queue;
         multisampled.context[0x2f8] = 0x00200002;
+        setMultisampleColorLayout(multisampled);
         multisampled.context[0x31d] = (1u << 12u) | (1u << 15u);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(multisampled); }, "conservative rasterization with centroid interpolation of more than one rasterized sample is unsupported");
         auto raised = queue;
+        setMultisampleColorLayout(raised);
         raised.context[0x31d] = (1u << 12u) | (1u << 15u);
         raised.context[0x292] = 2;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(raised); }, "conservative rasterization with centroid interpolation of a draw raised to a multisampled target is unsupported");
@@ -14094,6 +14117,7 @@ void unorm4_4_4_4TargetTests() {
     }
     changed = queue;
     changed.context[0x8e] = 1u;
+    setMultisampleColorLayout(changed);
     changed.context[0x31d] = (changed.context.at(0x31d) & ~0x3f000u) | (1u << 12u) | (1u << 15u);
     {
         const auto staged = AgcDriver::Graphics::DecodeState(changed);
@@ -14115,7 +14139,6 @@ void unorm4_4_4_4TargetTests() {
         auto rasterized = changed;
         rasterized.context[0x2f8] = 0x00100001u;
         rasterized.context[0x292] = 3;
-        rasterized.context[0x3b8] = 0x0dc00000u;
         for (std::uint32_t pixel = 0; pixel < 4; ++pixel) rasterized.context[0x2fe + pixel * 4u] = 0xcc44;
         const auto inputState = [](AgcDriver::QueueState queue, std::uint32_t inputs, std::uint32_t position) {
             queue.context[0x1b3] = inputs;
@@ -16519,7 +16542,11 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         compute.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 2, std::vector<std::uint32_t>(8)));
         compute.pushConstants.resize(16);
         compute.hostSubgroupSize = 32;
-        constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0001ull;
+        VkPhysicalDeviceProperties journalDevice{};
+        journalDevice.vendorID = 13;
+        journalDevice.deviceID = 42;
+        journalDevice.driverVersion = 1;
+        const auto fingerprint = PipelineJournalDeviceFingerprint(journalDevice);
         {
             auto bound = StartPipelineJournalReplay(context, fingerprint, {});
             Require(bound != nullptr, "the first replay did not start");
@@ -16551,11 +16578,15 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             receivedPush = pushConstants;
             return true;
         }};
-        auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
+        std::atomic<unsigned> validated{0};
+        hooks.validate = [&](const ShaderRecompiler::RecompileResult&) { ++validated; };
+        ++journalDevice.driverVersion;
+        auto replay = StartPipelineJournalReplay(context, PipelineJournalDeviceFingerprint(journalDevice), hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
         const auto totals = PipelineJournalTotals();
+        Require(validated == 3, "the journal did not validate both graphics stages and the compute module");
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
@@ -16642,6 +16673,17 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             cancelled->Wait();
             const auto after = PipelineJournalTotals();
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
+        }
+        {
+            const auto before = PipelineJournalTotals();
+            const auto calls = computeCalls;
+            auto reject = hooks;
+            reject.validate = [](const ShaderRecompiler::RecompileResult&) { throw std::runtime_error("injected validation failure"); };
+            auto invalid = StartPipelineJournalReplay(context, fingerprint, reject);
+            Require(invalid != nullptr, "the validation failure replay did not start");
+            invalid->Wait();
+            const auto after = PipelineJournalTotals();
+            Require(after.replayFailed > before.replayFailed && computeCalls == calls && after.replayedGraphics == before.replayedGraphics && after.replayPresent == before.replayPresent, "a failed validation reached pipeline creation");
         }
         {
             std::vector<std::byte> currentJournal;

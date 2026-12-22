@@ -117,6 +117,18 @@ void testDispatchGroupsEnterTheShaderSnapshot() {
     Expect(shader != nullptr && shader->at(0x212) == 0x55 && shader->at(0x201) == 4, "the shader snapshot holds user data and the last group counts");
 }
 
+void testTimestampStores() {
+    Stream stream;
+    stream.Add({type3(0x49, 8), 0x528, 3u << 29u, 0x2000, 0x3, 0, 0, 0});
+    stream.Add({type3(0x40, 6), 0x06006209, 0, 0, 0x3000, 0x4});
+    DecodeState state(0);
+    const auto operations = decode(stream, state);
+    Expect(operations.size() == 2, "a timestamp and clock copy give two stores");
+    if (operations.size() != 2) return;
+    Expect(operations[0].kind == OpKind::Copy && operations[0].address == 0x300002000ull && operations[0].size == 8, "a timestamp must not satisfy a label wait at decode");
+    Expect(operations[1].kind == OpKind::Copy && operations[1].address == 0x400003000ull && operations[1].size == 4, "a clock copy lost its destination");
+}
+
 void testWaitsLabelsAndStores() {
     Stream stream;
     stream.Add({type3(0x3c, 7), 0x3, 0x1000, 0x2, 0x7, 0xffffffffu, 0x10});
@@ -525,6 +537,7 @@ void testFullRingAsksForRoom() {
 int main() {
     testDrawsShareSnapshotsUntilWrite();
     testDispatchGroupsEnterTheShaderSnapshot();
+    testTimestampStores();
     testWaitsLabelsAndStores();
     testConditionalRangesArePredicated();
     testFlipsAndIndirectRegisters();

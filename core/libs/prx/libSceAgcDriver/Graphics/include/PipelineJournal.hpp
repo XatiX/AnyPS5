@@ -106,6 +106,7 @@ public:
 
 struct PipelineJournalHooks {
     std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<void(const ShaderRecompiler::RecompileResult&)> validate{};
 };
 
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);

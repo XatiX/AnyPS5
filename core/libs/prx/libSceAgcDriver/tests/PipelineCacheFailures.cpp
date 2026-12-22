@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "driver-update" || mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -557,6 +557,29 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties properties{};
     properties.vendorID = 13;
     properties.deviceID = 42;
+    if (mode == "driver-update") {
+        properties.driverVersion = 1;
+        {
+            PipelineCache original(context, properties);
+            Grow(original.Handle(), 128);
+        }
+        const auto loaded = PipelineCache::LoadedBytes();
+        {
+            PipelineCache previous(context, properties);
+            Check(PipelineCache::LoadedBytes() == loaded + 128, "the first driver did not reload its cache");
+        }
+        ++properties.driverVersion;
+        {
+            PipelineCache updated(context, properties);
+            Check(PipelineCache::LoadedBytes() == loaded + 128, "a new driver loaded the old binary");
+            Grow(updated.Handle(), 192);
+        }
+        {
+            PipelineCache rebuilt(context, properties);
+            Check(PipelineCache::LoadedBytes() == loaded + 320, "the new driver did not reload its rebuilt binary");
+        }
+        return 0;
+    }
     if (mode == "startup") {
         failStartup = true;
         bool failed = false;

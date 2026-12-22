@@ -8416,6 +8416,120 @@ void verifyBindlessHeapLowering() {
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
 }
 
+void verifySamplerLaneCoverage(std::span<const std::uint32_t> words) {
+    using Id = std::uint32_t;
+    using Instruction = std::span<const Id>;
+    struct Component {
+        Id sampler;
+        Id lane;
+        Id channel;
+    };
+    std::map<Id, std::vector<Instruction>> functions;
+    std::map<Id, Id> constants;
+    Id trueId = 0, falseId = 0;
+    Id entry = 0, function = 0, width = 0, localId = 0, localIndex = 0;
+    for (std::size_t at = 5; at < words.size();) {
+        const auto length = words[at] >> 16u;
+        require(length && length <= words.size() - at, "descriptor Phi: truncated wave64 instruction");
+        const auto inst = words.subspan(at, length);
+        const auto op = inst[0] & 0xffffu;
+        if (op == spv::OpEntryPoint && length >= 3) entry = inst[2];
+        if (op == spv::OpExecutionMode && length >= 3 && inst[1] == entry && inst[2] == spv::ExecutionModeLocalSize) {
+            require(length == 6 && inst[4] == 1 && inst[5] == 1, "descriptor Phi: expected a one-dimensional workgroup");
+            width = inst[3];
+        }
+        if (op == spv::OpDecorate && length == 4 && inst[2] == spv::DecorationBuiltIn) {
+            if (inst[3] == spv::BuiltInLocalInvocationId) localId = inst[1];
+            if (inst[3] == spv::BuiltInLocalInvocationIndex) localIndex = inst[1];
+        }
+        if (op == spv::OpConstantTrue) trueId = inst[2];
+        if (op == spv::OpConstantFalse) falseId = inst[2];
+        if (op == spv::OpConstant && length == 4) constants[inst[2]] = inst[3];
+        if (op == spv::OpFunction) function = inst[2];
+        if (op == spv::OpFunctionEnd) function = 0;
+        if (function) functions[function].push_back(inst);
+        at += length;
+    }
+    require(width == 32 || width == 64, "descriptor Phi: unexpected wave64 local size");
+    std::array<std::array<bool, 64>, 2> sampled{};
+    std::array<std::array<bool, 4>, 64> selected{};
+    for (Id invocation = 0; invocation < width; ++invocation) {
+        const auto visit = [&](auto&& self, Id fn, Id argument) -> std::vector<Component> {
+            auto scalar = constants;
+            std::map<Id, Id> pointers, samplers, coordinates;
+            std::map<Id, std::vector<Component>> texels;
+            std::map<Id, Component> choices;
+            Id condition = 0, outputLane = 0, outputChannel = 0;
+            const auto recordChoice = [&](Component part) {
+                if (outputChannel == 0) outputLane = part.lane;
+                require(part.lane == outputLane && part.channel == outputChannel && !selected[part.lane][part.channel],
+                        "descriptor Phi: mixed or repeated lane components");
+                selected[part.lane][part.channel] = true;
+                outputChannel = (outputChannel + 1) % 4;
+            };
+            for (const auto& inst : functions.at(fn)) {
+                const auto op = inst[0] & 0xffffu;
+                if (op == spv::OpReturnValue && inst.size() == 2) return texels.at(inst[1]);
+                if (op == spv::OpStore && inst.size() >= 3 && choices.contains(inst[2])) recordChoice(choices.at(inst[2]));
+                if (inst.size() < 4 && !(op == spv::OpFunctionParameter && inst.size() == 3)) continue;
+                const Id id = inst[2];
+                if (op == spv::OpFunctionCall) {
+                    require(fn == entry && inst.size() == 5 && inst[3] != entry, "descriptor Phi: unexpected sampler helper signature");
+                    texels[id] = self(self, inst[3], scalar.at(inst[4]));
+                } else if (op == spv::OpFunctionParameter) {
+                    scalar[id] = argument;
+                } else if (op == spv::OpAccessChain && inst.size() == 5 && constants.contains(inst[4])) {
+                    const auto index = constants.at(inst[4]);
+                    pointers[id] = inst[3] == localId ? (index == 0 ? invocation : 0u) : index;
+                } else if (op == spv::OpLoad) {
+                    if (inst[3] == localIndex) scalar[id] = invocation;
+                    else if (pointers.contains(inst[3])) scalar[id] = pointers.at(inst[3]);
+                } else if (op == spv::OpBitcast) {
+                    if (scalar.contains(inst[3])) scalar[id] = scalar.at(inst[3]);
+                    if (texels.contains(inst[3])) texels[id] = texels.at(inst[3]);
+                } else if (op == spv::OpCompositeConstruct && inst.size() >= 4) {
+                    if (inst.size() == 5 && scalar.contains(inst[3]) && scalar.contains(inst[4]) && scalar.at(inst[4]) == 0) coordinates[id] = scalar.at(inst[3]);
+                    if (inst.size() == 7 && choices.contains(inst[3])) {
+                        for (Id channel = 0; channel < 4; ++channel) recordChoice(choices.at(inst[3 + channel]));
+                    }
+                    if (texels.contains(inst[3])) {
+                        for (std::size_t i = 3; i < inst.size(); ++i) texels[id].push_back(texels.at(inst[i]).at(0));
+                    }
+                } else if (op == spv::OpCompositeExtract && inst.size() == 5 && texels.contains(inst[3])) {
+                    texels[id] = {texels.at(inst[3]).at(inst[4])};
+                } else if (op == spv::OpSampledImage && inst.size() == 5) {
+                    samplers[id] = scalar.at(inst[4]);
+                } else if (op == spv::OpImageSampleExplicitLod && inst.size() >= 5) {
+                    const auto sampler = samplers.at(inst[3]);
+                    const auto lane = coordinates.at(inst[4]);
+                    require(sampler < 2 && lane < 64 && !sampled[sampler][lane], "descriptor Phi: duplicate or invalid sampler lane");
+                    sampled[sampler][lane] = true;
+                    for (Id channel = 0; channel < 4; ++channel) texels[id].push_back({sampler, lane, channel});
+                } else if (op == spv::OpPhi && inst.size() == 7 && inst[3] == trueId && inst[5] == falseId) {
+                    condition = id;
+                } else if (op == spv::OpSelect && inst.size() == 6 && (texels.contains(inst[4]) || texels.contains(inst[5]))) {
+                    require(texels.contains(inst[4]) && texels.contains(inst[5]), "descriptor Phi: one sampler arm is missing");
+                    const auto a = texels.at(inst[4]).at(0);
+                    const auto b = texels.at(inst[5]).at(0);
+                    require(inst[3] == condition && a.sampler == 0 && b.sampler == 1 && a.lane == b.lane && a.channel == b.channel,
+                            "descriptor Phi: mismatched sampler choice for a lane component");
+                    choices[id] = a;
+                } else if (inst.size() == 5 && scalar.contains(inst[3]) && scalar.contains(inst[4])) {
+                    const auto a = scalar.at(inst[3]), b = scalar.at(inst[4]);
+                    if (op == spv::OpIAdd) scalar[id] = a + b;
+                    if (op == spv::OpBitwiseAnd) scalar[id] = a & b;
+                    if (op == spv::OpUDiv && b) scalar[id] = a / b;
+                    if (op == spv::OpUMod && b) scalar[id] = a % b;
+                }
+            }
+            return {};
+        };
+        visit(visit, entry, 0);
+    }
+    for (const auto& sampler : sampled) require(std::ranges::find(sampler, false) == sampler.end(), "descriptor Phi: missing sampler lane");
+    for (const auto& lane : selected) require(std::ranges::find(lane, false) == lane.end(), "descriptor Phi: missing lane component choice");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -8505,7 +8619,7 @@ void verifyDescriptorPhis() {
     };
     constexpr std::uint32_t OpImageSampleExplicitLod = 88;
 
-    const std::vector<std::uint32_t> samplerCode{0xf40c0200u, 0xfa000000u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf4080500u, 0xfa000020u, 0xbf820002u, 0xf4080500u, 0xfa000030u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    const std::vector<std::uint32_t> samplerCode{0xf40c0200u, 0xfa000000u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf4080500u, 0xfa000020u, 0xbf820002u, 0xf4080500u, 0xfa000030u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0780000u, 0x80060000u, 0xbf810000u};
     const std::vector<std::uint32_t> imageCode{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf40c0200u, 0xfa000000u, 0xbf820002u, 0xf40c0200u, 0xfa000060u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
     const std::vector<std::uint32_t> dynamicCode{0xf40c0200u, 0xfa000000u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850003u, 0xf4080500u, 0xfa000020u, 0xbf820002u, 0xf4080500u, 0x20000000u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
 
@@ -8544,12 +8658,12 @@ void verifyDescriptorPhis() {
     };
     require(holdsImage(first) && holdsImage(second), "descriptor Phi: the snapshot T#s are not the two edges' T#s");
 
-    auto twoLane = makeRequest(samplerCode, 64u);
-    AgcDriver::ShaderMemory twoLaneMemory({});
-    const auto twoLaneCapture = twoLaneMemory.Capture(twoLane);
-    const auto twoLaneRegions = twoLaneMemory.Regions();
-    twoLane.context.memory = twoLaneRegions;
-    require(countOps(Recompile(twoLane, *twoLaneCapture)->spirv, OpImageSampleExplicitLod) == 4u, "descriptor Phi: the specialized two-lane SPIR-V does not sample once per edge and half");
+    auto wave64 = makeRequest(samplerCode, 64u);
+    AgcDriver::ShaderMemory wave64Memory({});
+    const auto wave64Capture = wave64Memory.Capture(wave64);
+    const auto wave64Regions = wave64Memory.Regions();
+    wave64.context.memory = wave64Regions;
+    verifySamplerLaneCoverage(Recompile(wave64, *wave64Capture)->spirv);
 
     auto dynamic = makeRequest(dynamicCode);
     const auto dynamicPlan = GetResourcePlan(dynamic);
@@ -13597,6 +13711,87 @@ void verifyGuardedDirectRoot() {
 #endif
 }
 
+void verifySrtGuardSites(std::span<const std::uint32_t> words, std::size_t flagOffset, std::size_t guardCount) {
+    using Id = std::uint32_t;
+    using Instruction = std::span<const Id>;
+    struct Arm {
+        Id condition;
+        Id merge;
+        Id flag;
+    };
+    std::map<Id, std::string> names;
+    std::map<Id, Id> constants, flags, loads, poisoned;
+    std::map<Id, Arm> arms;
+    std::set<Id> guardWords, reported;
+    std::map<Id, std::vector<Instruction>> blocks;
+    Id block = 0;
+    bool inMain = false;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        require(count != 0 && count <= words.size() - cursor, "guarded pointer: truncated SPIR-V instruction");
+        const auto inst = words.subspan(cursor, count);
+        cursor += count;
+        const auto op = inst[0] & 0xffffu;
+        if (op == spv::OpName) names[inst[1]] = reinterpret_cast<const char*>(&inst[2]);
+        if (op == spv::OpConstant && count == 4) constants[inst[2]] = inst[3];
+        if (op == spv::OpFunction) {
+            inMain = names[inst[2]] == "main";
+            block = 0;
+        }
+        if (op == spv::OpFunctionEnd) inMain = false;
+        if (!inMain) continue;
+        if (op == spv::OpLabel) {
+            block = inst[1];
+            continue;
+        }
+        if (block) blocks[block].push_back(inst);
+        if (op == spv::OpFunctionCall) require(names[inst[3]] != "record_bda_fault", "guarded pointer: unexpected record_bda_fault call");
+        if (op == spv::OpAccessChain && count == 6 && constants.contains(inst[5])) {
+            const auto index = constants.at(inst[5]);
+            if (names[inst[3]] == "fault_buffer" && index == ShaderRecompiler::BdaAbi::SrtGuardWord) guardWords.insert(inst[2]);
+            if (names[inst[3]] == "flattened_srt" && index >= flagOffset && index - flagOffset < guardCount) flags[inst[2]] = index;
+        }
+        if (op == spv::OpLoad && flags.contains(inst[3])) loads[inst[2]] = flags.at(inst[3]);
+        if (op == spv::OpINotEqual && loads.contains(inst[3]) && constants.contains(inst[4]) && constants.at(inst[4]) == 0) poisoned[inst[2]] = loads.at(inst[3]);
+        if (op == spv::OpBranchConditional && poisoned.contains(inst[1])) {
+            require(inst[2] != inst[3], "guarded pointer: poison must have a distinct branch");
+            arms[inst[2]] = {inst[1], inst[3], poisoned.at(inst[1])};
+        }
+    }
+    const auto opcode = [](Instruction inst) { return inst[0] & 0xffffu; };
+    std::size_t stores = 0;
+    for (const auto& [label, body] : blocks) {
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            const auto inst = body[i];
+            const bool latch = opcode(inst) == spv::OpAtomicCompareExchange && guardWords.contains(inst[3]);
+            const bool store = opcode(inst) == spv::OpAtomicStore && guardWords.contains(inst[1]);
+            if (!latch && !store) continue;
+            require(arms.contains(label), "guarded pointer: fault write is not guarded by a poison flag");
+            const auto arm = arms.at(label);
+            require(reported.insert(arm.flag).second, "guarded pointer: repeated fault write for one guard");
+            if (latch) {
+                require(inst.size() == 9 && constants.contains(inst[8]) && constants.at(inst[8]) == 0, "guarded pointer: the first-fault latch does not compare against zero");
+                continue;
+            }
+            ++stores;
+            for (const auto& before : std::span(body).first(i)) {
+                const auto op = opcode(before);
+                require(op == spv::OpAccessChain || op == spv::OpISub || op == spv::OpIMul || op == spv::OpIAdd || op == spv::OpBitwiseOr,
+                        "guarded pointer: poison arm must only compute the fault record before storing it");
+            }
+            require(i + 2 == body.size() && opcode(body.back()) == spv::OpBranch && body.back()[1] == arm.merge,
+                    "guarded pointer: guard store must go straight to the stop check");
+            const auto& check = blocks.at(arm.merge);
+            require(check.size() == 2 && opcode(check[0]) == spv::OpSelectionMerge && opcode(check[1]) == spv::OpBranchConditional &&
+                        check[1][1] == arm.condition && check[1][2] != check[1][3],
+                    "guarded pointer: guard store and stop must use the same poison predicate");
+            const auto& stop = blocks.at(check[1][2]);
+            require(stop.size() == 1 && opcode(stop.front()) == spv::OpReturn, "guarded pointer: poison must return before reading the payload or writing guest memory");
+        }
+    }
+    require(reported.size() == guardCount && (stores == 0 || stores == guardCount), "guarded pointer: expected one latch per continuing guard or one terminating store per guard");
+}
+
 void verifyGuardedNullPointers() {
     using namespace ShaderRecompiler;
     constexpr std::size_t Reserved = 0x10000;
@@ -13637,34 +13832,6 @@ void verifyGuardedNullPointers() {
     const auto samePipeline = [](const RecompileResult& left, const RecompileResult& right) {
         return left.variantId == right.variantId && left.specializationId == right.specializationId && left.PipelineVariantId() == right.PipelineVariantId() && left.spirv == right.spirv;
     };
-    const auto guardSites = [](const RecompileResult& result) {
-        const auto words = result.spirv.Words();
-        std::map<std::uint32_t, std::string> names;
-        std::map<std::uint32_t, std::uint32_t> constants;
-        std::vector<std::uint32_t> guardWords;
-        std::string function;
-        std::size_t calls = 0;
-        std::size_t stores = 0;
-        std::size_t latches = 0;
-        for (std::size_t cursor = 5; cursor < words.size();) {
-            const auto count = words[cursor] >> 16u;
-            const auto opcode = words[cursor] & 0xffffu;
-            require(count != 0 && count <= words.size() - cursor, "guarded pointer: truncated SPIR-V instruction");
-            if (opcode == spv::OpName) names[words[cursor + 1]] = reinterpret_cast<const char*>(&words[cursor + 2]);
-            if (opcode == spv::OpConstant && count == 4u) constants[words[cursor + 2]] = words[cursor + 3];
-            if (opcode == spv::OpFunction) function = names[words[cursor + 2]];
-            if (opcode == spv::OpAccessChain && count == 6u && names[words[cursor + 3]] == "fault_buffer" && constants.contains(words[cursor + 5]) && constants[words[cursor + 5]] == BdaAbi::SrtGuardWord) guardWords.push_back(words[cursor + 2]);
-            if (function == "main" && opcode == spv::OpFunctionCall && names[words[cursor + 3]] == "record_bda_fault") ++calls;
-            if (function == "main" && opcode == spv::OpAtomicStore && std::find(guardWords.begin(), guardWords.end(), words[cursor + 1]) != guardWords.end()) ++stores;
-            if (function == "main" && opcode == spv::OpAtomicCompareExchange && std::find(guardWords.begin(), guardWords.end(), words[cursor + 3]) != guardWords.end()) {
-                require(count == 9u && constants.contains(words[cursor + 8]) && constants[words[cursor + 8]] == 0u, "guarded pointer: the first-fault latch does not compare against zero");
-                ++latches;
-            }
-            cursor += count;
-        }
-        return std::array{calls, stores, latches};
-    };
-
     NestedRequest branch(branchCode, root.data());
     point(payloadAddress);
     AgcDriver::ShaderMemory validMemory({});
@@ -13675,8 +13842,7 @@ void verifyGuardedNullPointers() {
     branch.request.context.memory = validRegions;
     const auto validResult = Recompile(branch.request, *valid);
     require(validResult->poisonedSrtReads == 0u && faultBinding(*validResult) && validResult->bdaAbiVersion == BdaAbi::Version, "guarded pointer: a guarded program has no fault buffer");
-    const auto [branchCalls, branchStores, branchLatches] = guardSites(*validResult);
-    require(branchCalls == 0u && branchStores == 0u && branchLatches == 1u, "guarded pointer: a continuing guarded read must latch its first fault without overwriting the guard word or calling record_bda_fault");
+    verifySrtGuardSites(validResult->spirv, valid->plan->srtReads.size(), valid->plan->guardedSrtSlots.size());
 
     for (const auto pointer : {std::uint64_t{0}, unmapped}) {
         for (const auto condition : {1u, 0u}) {
@@ -13762,8 +13928,7 @@ void verifyGuardedNullPointers() {
     chain.request.context.memory = mappedChainRegions;
     const auto mappedChainResult = Recompile(chain.request, *mappedChain);
     require(chainResult->poisonedSrtReads == 3u && nullChainResult->poisonedSrtReads == 1u && mappedChainResult->poisonedSrtReads == 0u, "guarded pointer: a chain result does not count its poisoned reads");
-    const auto [chainCalls, chainStores, chainLatches] = guardSites(*mappedChainResult);
-    require(chainCalls == 0u && chainStores == 0u && chainLatches == mappedChain->plan->guardedSrtSlots.size(), "guarded pointer: a continuing chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
+    verifySrtGuardSites(mappedChainResult->spirv, mappedChain->plan->srtReads.size(), mappedChain->plan->guardedSrtSlots.size());
     require(samePipeline(*chainResult, *mappedChainResult) && samePipeline(*nullChainResult, *mappedChainResult), "guarded pointer: a chain's poison changed the variant, the specialization or the module");
 
     const auto poisonedWords = [](const ResourceCapture& capture, std::uint32_t pc, std::uint64_t base) {

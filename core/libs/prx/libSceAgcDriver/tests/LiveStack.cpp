@@ -49,7 +49,9 @@ void RunLiveStackAccessTests() {
 #endif
 #if defined(__linux__)
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    const std::size_t stackBytes = 256 * 1024;
+    pthread_attr_t attributes;
+    std::size_t stackBytes = 0;
+    Require(pthread_attr_init(&attributes) == 0 && pthread_attr_getstacksize(&attributes, &stackBytes) == 0, "cannot get the default test stack size");
     auto* block = static_cast<std::byte*>(mmap(nullptr, stackBytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Require(block != MAP_FAILED, "cannot map a test stack");
     Require(mprotect(block + stackBytes, page, PROT_NONE) == 0 && mprotect(block, page, PROT_NONE) == 0, "cannot protect the test stack's guard pages");
@@ -60,8 +62,7 @@ void RunLiveStackAccessTests() {
         std::uintptr_t guardEnd;
         std::string failure;
     } arguments{reinterpret_cast<std::uintptr_t>(block), top, top + page, {}};
-    pthread_attr_t attributes;
-    Require(pthread_attr_init(&attributes) == 0 && pthread_attr_setstack(&attributes, block, stackBytes) == 0, "cannot set the test stack");
+    Require(pthread_attr_setstack(&attributes, block, stackBytes) == 0, "cannot set the test stack");
     pthread_t thread;
     Require(pthread_create(&thread, &attributes, [](void* raw) -> void* {
         auto& arguments = *static_cast<Arguments*>(raw);

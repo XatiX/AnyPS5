@@ -2306,6 +2306,44 @@ void completionWaitTests(const Device& device, Recorder& recorder) {
     Require(memory[1] == 9u && Recorder::PendingCompletionLabels() == 0, "completion wait: a reader of a label stored behind a completion did not wait for that store");
 }
 
+int guestTimestampTests(const Device& device) {
+    if (!device.Timestamps()) return 77;
+    std::unique_lock gpu(GpuMutex());
+    std::vector<std::uint64_t> stamps;
+    std::vector<unsigned> order;
+    Recorder recorder(device.GetContext());
+    recorder.Activate();
+    const auto record = [&](unsigned index) {
+        recorder.RecordTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, [&, index](std::uint64_t ticks) {
+            stamps.push_back(ticks);
+            order.push_back(index);
+        });
+    };
+    record(99);
+    Recorder::FailNextSubmitsForTest(1);
+    bool failed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::runtime_error& error) {
+        failed = std::string_view(error.what()) == "vkQueueSubmit recorder: injected failure";
+    }
+    Recorder::FailNextSubmitsForTest(0);
+    Require(failed && stamps.empty(), "a discarded timestamp was delivered");
+    for (unsigned round = 0; round < 3; ++round) {
+        stamps.clear();
+        order.clear();
+        record(0);
+        recorder.OnComplete([&] { order.push_back(1); });
+        record(2);
+        record(3);
+        Require(stamps.empty() && order.empty(), "a timestamp completed before submission");
+        recorder.Sync();
+        Require(order == std::vector<unsigned>{0, 1, 2, 3}, "timestamps and completions changed order");
+        Require(stamps.size() == 3 && stamps[0] != 0 && stamps[0] <= stamps[1] && stamps[1] <= stamps[2], "GPU timestamps went backwards or were missing");
+    }
+    return 0;
+}
+
 int gpuTimingCompletionTests(const Device& device, bool incomplete) {
     const auto& context = device.GetContext();
     if (!device.Timestamps()) {
@@ -21664,6 +21702,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-timestamps-only") return guestTimestampTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {

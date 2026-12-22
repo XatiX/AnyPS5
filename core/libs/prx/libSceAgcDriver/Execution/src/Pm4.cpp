@@ -803,6 +803,46 @@ std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packe
     return label;
 }
 
+bool ExactGpuTimestamps() {
+    static const bool exact = std::getenv("APS5_DECODE_TIME_GPU_TIMESTAMPS") == nullptr;
+    return exact;
+}
+
+TimestampStage DecodeTimestampStage(std::uint32_t eventWord) {
+    const auto type = eventWord & 0x3fu;
+    switch ((eventWord >> 8u) & 0xfu) {
+        case 5: return TimestampStage::EndOfPipe;
+        case 6:
+            if (type == 0x2f) return TimestampStage::ComputeShaders;
+            if (type == 0x30) return TimestampStage::PixelShaders;
+            break;
+        default: break;
+    }
+    char message[96];
+    std::snprintf(message, sizeof(message), "RELEASE_MEM GPU timestamp for event 0x%x index %u is not implemented", type, (eventWord >> 8u) & 0xfu);
+    throw std::runtime_error(message);
+}
+
+std::uint64_t SystemCounterStartNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(GcnSystemCounterStart.time_since_epoch()).count();
+}
+
+std::optional<TimestampWrite> DecodeTimestampWrite(std::span<const std::uint32_t> packet) {
+    if (packet.empty() || !ExactGpuTimestamps()) return std::nullopt;
+    const auto opcode = (packet[0] >> 8u) & 0xffu;
+    if (opcode == 0x49 && packet.size() >= 7) {
+        const auto select = packet[2] >> 29u;
+        const auto destination = address(packet[3], packet[4]);
+        if ((select == 3 || select == 4) && destination != 0) return TimestampWrite{destination, 8, DecodeTimestampStage(packet[1]), select == 4};
+    }
+    if (opcode == 0x40 && packet.size() == 6 && CopyDataSource(packet) == CopyDataGpuClockSource) {
+        const auto target = (packet[1] >> 8u) & 0xfu;
+        const auto destination = address(packet[4], packet[5]);
+        if ((target == 1 || target == 2 || target == 5) && destination != 0) return TimestampWrite{destination, CopyDataBytes(packet), TimestampStage::EndOfPipe};
+    }
+    return std::nullopt;
+}
+
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet) {
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     if (opcode == 0x49 && packet.size() >= 7) {
@@ -905,9 +945,13 @@ std::vector<PacketStore> DecodeStores(std::span<const std::uint32_t> packet) {
     if (FillerPacket(packet[0])) return {};
     switch ((packet[0] >> 8u) & 0xffu) {
         case 0x49: {
+            if (packet.size() >= 7 && ((packet[2] >> 29u) == 3 || (packet[2] >> 29u) == 4)) {
+                const auto destination = address(packet[3], packet[4]);
+                if (destination == 0) return {};
+                return {runTime(destination, 8)};
+            }
             const auto label = DecodeLabelWrite(packet);
             if (!label.has_value()) return {};
-            if ((packet[2] >> 29u) >= 3) return {runTime(label->address, label->Bytes().size())};
             return {known(label->address, label->Bytes())};
         }
         case 0x37: {

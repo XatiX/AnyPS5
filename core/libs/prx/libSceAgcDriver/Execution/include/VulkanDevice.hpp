@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputePipelineCapture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GpuClock.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
 #include <chrono>
@@ -125,6 +126,7 @@ public:
     bool SupportsVertexBufferFormat(VkFormat format) const;
     bool BdaAtomicsUsable() const;
     bool RasterOrderGroupUsable() const;
+    Graphics::GpuClock::Mapping GuestClock(bool systemCounter) const;
     bool CalibrateClock(double& gpuNs, std::chrono::steady_clock::time_point& cpu) const;
     ShaderRecompiler::SpirvTarget Target() const;
     Graphics::SampleOrder HostSampleOrder(const Graphics::State& graphics) const;

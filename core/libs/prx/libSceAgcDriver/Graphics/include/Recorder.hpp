@@ -307,6 +307,7 @@ public:
     void OnBeforeSubmit(std::function<void(const Context&, VkCommandBuffer)> action);
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
+    void RecordTimestamp(VkPipelineStageFlagBits stage, std::function<void(std::uint64_t)> complete);
     void OnDiscard(std::function<void()> action);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
@@ -954,6 +955,8 @@ private:
         std::chrono::steady_clock::time_point submittedAt{};
         VkQueryPool queries = VK_NULL_HANDLE;
         std::vector<VkQueryPool> morePools;
+        std::vector<VkQueryPool> timestampPools;
+        std::uint32_t timestamps = 0;
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;
         std::vector<VkQueryPool> endedSamples;

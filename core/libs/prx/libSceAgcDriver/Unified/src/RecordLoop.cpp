@@ -853,6 +853,7 @@ public:
 #endif
     ~Runner() {
         setDispatchPipelineWait(false);
+        setPipelineHostStall(false);
         setPipelineClockPause(false);
     }
     Runner(const Runner&) = delete;
@@ -943,7 +944,10 @@ public:
                     parkedMissed = waited.kind == OpKind::Wait && Labels::Table().IssuedAfter(waited.address, static_cast<std::size_t>(waited.size), 0u, [&](std::uint64_t value) { return Pm4::WaitCompares(waited.function, waited.value, waited.mask, value); }).has_value();
                 }
                 parked = std::move(item);
-                if (parkedForPipeline) setPipelineClockPause(true);
+                if (parkedForPipeline) {
+                    setPipelineHostStall(true);
+                    setPipelineClockPause(true);
+                }
                 parkedSince = lastWork;
                 parkedWarned = lastWork;
                 progress.busySince.store(0, std::memory_order_release);
@@ -954,6 +958,7 @@ public:
         } catch (const std::exception& error) {
             parkNext = false;
             parkedForPipeline = false;
+            setPipelineHostStall(false);
             setDispatchPipelineWait(false);
             setPipelineClockPause(false);
             requireResidency(item.operation.submission);
@@ -1017,6 +1022,7 @@ public:
                 }
             }
             parkedForPipeline = false;
+            setPipelineHostStall(false);
             setDispatchPipelineWait(false);
             setPipelineClockPause(false);
             StoryQueueParked_nid_no_patch(queue, false);
@@ -1570,6 +1576,7 @@ private:
             if (Record::RecordDrawPipelinePending(device.graphicsContextRef(), *item.resolved, true)) {
                 parkNext = true;
                 parkedForPipeline = true;
+                setPipelineHostStall(true);
                 StoryQueueParked_nid_no_patch(queue, true);
                 startAhead(device);
                 return;
@@ -1711,6 +1718,7 @@ private:
             setDispatchPipelineWait(true);
             parkNext = true;
             parkedForPipeline = true;
+            setPipelineHostStall(true);
             StoryQueueParked_nid_no_patch(queue, true);
             startAhead(device);
             return;
@@ -1937,6 +1945,45 @@ private:
         Record::RefuseUnrecorded("loop store", 0, "a store computed at run time has no CPU form (opcode 0x" + std::to_string((words[0] >> 8u) & 0xffu) + ")");
     }
 
+    void timestamp(VulkanDevice& device, const Pm4::TimestampWrite& write) {
+        struct Pending {
+            std::uint64_t address;
+            std::size_t bytes;
+            std::uint64_t stamp;
+            Pending(const Pm4::TimestampWrite& write, std::uint32_t queue)
+                : address(write.address), bytes(write.bytes), stamp(Labels::Table().ReserveTimestamp(address, bytes, queue)) {
+                notePendingLabel(address, bytes);
+            }
+            void finish(std::optional<std::uint64_t> value) {
+                Labels::Table().FinishTimestamp(address, bytes, stamp, value);
+                dropPendingLabel(address, bytes);
+                stamp = 0;
+            }
+            ~Pending() {
+                if (stamp != 0) finish(std::nullopt);
+            }
+        };
+        const auto mapping = device.GuestClock(write.systemCounter);
+        const auto stage = write.stage == Pm4::TimestampStage::ComputeShaders ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
+                           write.stage == Pm4::TimestampStage::PixelShaders ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        auto& recorder = *device.graphicsContextRef().recorder;
+        openLabelBatch.reset();
+        const auto stored = tracksLabelLatency() ? TickClock::now() : TickClock::time_point{};
+        recorder.RecordTimestamp(stage, [pending = std::make_shared<Pending>(write, queue), mapping, opcode = storeOpcode, stored](std::uint64_t ticks) mutable {
+            Record::AfterLandings([pending = std::move(pending), value = Graphics::GpuClock::ToGuest(mapping, ticks), opcode, stored] {
+                const auto bytes = std::as_bytes(std::span(&value, 1)).first(pending->bytes);
+                const auto fence = labelFence(pending->address, bytes, opcode);
+                if (syncReadbackAhead()) ReadbackAhead::BeforeRelease(std::span(&fence, 1));
+                GuestMemory::Write(pending->address, bytes, 1);
+                pending->finish(value);
+                noteLabelLanded(pending->address, bytes, stored);
+                ReadbackAhead::Released(fence);
+            });
+        });
+        totals().labels.fetch_add(1, std::memory_order_relaxed);
+        submitSoon(recorder);
+    }
+
     void store(VulkanDevice& device, const Item& item) {
         if (notesParkSites() && item.operation.address != 0u) noteStoreSubmission(item.operation.address, item.operation.submission);
         if (item.words.empty()) return;
@@ -1944,8 +1991,13 @@ private:
         storeOpcode = opcode;
         std::unique_lock lock(RecordMutex());
         const auto& context = device.graphicsContextRef();
+        const auto stamp = Pm4::DecodeTimestampWrite(item.words);
+        if (stamp) {
+            timestamp(device, *stamp);
+            if (opcode == 0x40u) return;
+        }
         if (opcode == 0x37u || opcode == 0x49u) {
-            if (const auto label = Pm4::DecodeLabelWrite(item.words)) {
+            if (const auto label = stamp ? std::nullopt : Pm4::DecodeLabelWrite(item.words)) {
                 if (Record::CapturesLoopEvents()) {
                     std::uint64_t value = 0;
                     const auto bytes = label->Bytes();
@@ -1975,8 +2027,10 @@ private:
                                 ReadbackAhead::Released(fence);
                             });
                         }, true)) {
-                        deliverInterrupt(target, interrupt);
-                        ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
+                        Record::AfterLandings([target, interrupt] {
+                            deliverInterrupt(target, interrupt);
+                            ReadbackAhead::Released({ReadbackAhead::FenceKind::Interrupt, interrupt, target, 0});
+                        });
                     }
                     submitSoon(*context.recorder);
                 }
@@ -2247,6 +2301,16 @@ private:
         else KernelResumeGuestClock_nid_no_patch();
     }
 
+    void setPipelineHostStall(bool active) {
+        if (active) {
+            if (pipelineHostStall == 0) pipelineHostStall = KernelBeginHostStall_nid_no_patch();
+        } else if (pipelineHostStall != 0) {
+            KernelEndHostStall_nid_no_patch(pipelineHostStall);
+            pipelineHostStall = 0;
+        }
+    }
+
+    std::uint64_t pipelineHostStall = 0;
     bool parkedForPipeline = false;
     bool dispatchPipelineWaitNoted = false;
     bool pipelineClockPaused = false;
