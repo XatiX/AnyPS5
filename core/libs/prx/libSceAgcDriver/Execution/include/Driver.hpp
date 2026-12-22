@@ -62,6 +62,7 @@ extern "C" void AgcDriverOmitGpuOwnersForTest_nid_no_patch(bool omit);
 extern "C" void AgcDriverGuestMemoryTransaction_nid_no_patch(void (*body)(void* context), void* context, std::exception_ptr* failure);
 extern "C" void AgcDriverSetGuestMemoryTransactionHookForTest_nid_no_patch(void (*hook)());
 extern "C" void AgcDriverWaitIdle_nid_postfix();
+extern "C" void AgcDriverWaitForVideoOutReopen_nid_no_patch(std::uint32_t handle, std::uint64_t address, std::size_t bytes);
 extern "C" void AgcDriverResetReplayQueueState_nid_no_patch();
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords);

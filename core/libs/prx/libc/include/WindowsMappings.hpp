@@ -488,6 +488,13 @@ public:
         return blank;
     }
 
+    std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
+
+    bool ReplacedSince(std::uint64_t replacements) {
+        std::lock_guard lock(mutex);
+        return mutex.Replacements() != replacements;
+    }
+
     bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
         std::lock_guard lock(mutex);
         const auto first = views.lower_bound(address & ~(pageBytes - 1));
@@ -818,10 +825,10 @@ public:
         if (reportEnd > reportStart) zero(context, reportStart, reportEnd);
     }
 
-    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All) {
+    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool skipRefused = false) {
         std::lock_guard lock(mutex);
         const auto capacity = *count;
-        if (!collect(address, bytes, pages, count, clear, collection)) return false;
+        if (!collect(address, bytes, pages, count, clear, collection, skipRefused)) return false;
         addHostWrites(address, address + bytes, pages, count, capacity);
         return true;
     }
@@ -890,7 +897,7 @@ private:
         for (std::size_t index = 0; index < *count; ++index) pages[index] = reinterpret_cast<void*>(merged[index]);
     }
 
-    bool collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection) {
+    bool collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection, bool skipRefused = false) {
         const auto capacity = *count;
         *count = 0;
         const auto end = address + bytes;
@@ -922,7 +929,7 @@ private:
                 }
                 checkAt = stopAt;
             }
-        } else if (clear && !collectable(address, end)) return false;
+        } else if (clear && !skipRefused && !collectable(address, end)) return false;
         bool viewsReady = false;
         Views::iterator position = views.end();
         std::uintptr_t cleanStart = 0;
@@ -947,7 +954,11 @@ private:
             while (resIt != residentRuns.end() && resIt->second.end <= cursor) ++resIt;
             if (resIt != residentRuns.end() && resIt->first <= cursor) {
                 flushClean();
-                if (!watchResident) return false;
+                if (!watchResident) {
+                    if (!skipRefused) return false;
+                    cursor = std::min(end, resIt->second.end);
+                    continue;
+                }
                 const auto available = capacity - *count;
                 if (available == 0) return true;
                 const auto stop = std::min({cleanLimit, resIt->second.end, (cursor & ~std::uintptr_t{4095}) + available * 4096});
@@ -979,7 +990,12 @@ private:
                         }
                     }
                 }
-                if (view.protection == PAGE_NOACCESS) {
+                if (skipRefused && view.page->comparedWhenShared) {
+                    flushClean();
+                    cursor = stop;
+                    continue;
+                }
+                if (view.protection == PAGE_NOACCESS && !skipRefused) {
                     flushClean();
                     return false;
                 }
@@ -1054,7 +1070,13 @@ private:
                     continue;
                 }
                 const auto allocationEnd = privateAllocationEnd(cursor);
-                if (allocationEnd == 0) return false;
+                if (allocationEnd == 0) {
+                    if (!skipRefused) return false;
+                    const auto nextView = views.lower_bound(cursor);
+                    const auto nextPrivate = privateAllocations.upper_bound(cursor);
+                    cursor = std::min({end, nextView == views.end() ? end : nextView->first, nextPrivate == privateAllocations.end() ? end : nextPrivate->first});
+                    continue;
+                }
                 if (capacity == *count) return true;
                 const auto stop = ownedPending.empty() ? std::min(end, allocationEnd) : std::min({end, allocationEnd, (cursor & ~std::uintptr_t{4095}) + (capacity - *count) * 4096});
                 const auto touched = (((stop + 4095) & ~static_cast<std::uintptr_t>(4095)) - (cursor & ~static_cast<std::uintptr_t>(4095))) / 4096;
@@ -1101,9 +1123,15 @@ private:
         }
         void unlock() {
             --held();
+            if (replaced) {
+                replaced = false;
+                replacements.fetch_add(1, std::memory_order_release);
+            }
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void Replace() noexcept { replaced = true; }
+        std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
         static int& held() {
             thread_local int depth = 0;
             return depth;
@@ -1112,6 +1140,8 @@ private:
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
+        std::atomic<std::uint64_t> replacements{0};
+        bool replaced = false;
         bool pthread;
     };
 
@@ -1872,6 +1902,7 @@ private:
     }
 
     void demote(std::uintptr_t address, bool alias = false) {
+        mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
@@ -2190,6 +2221,7 @@ private:
     }
 
     void reset(std::uintptr_t address, std::size_t bytes) {
+        mutex.Replace();
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
