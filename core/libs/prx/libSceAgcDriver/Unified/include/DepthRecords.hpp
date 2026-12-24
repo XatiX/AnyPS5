@@ -41,6 +41,16 @@ struct DepthKey {
 
 [[nodiscard]] bool DepthOptimalLayoutEnabled();
 
+class DrawnPlanes {
+public:
+    void Mark(VkImageAspectFlags planes) { held.fetch_or(planes, std::memory_order_relaxed); }
+    [[nodiscard]] VkImageAspectFlags Held(VkImageAspectFlags planes) const { return held.load(std::memory_order_relaxed) & planes; }
+    [[nodiscard]] VkImageAspectFlags Take(VkImageAspectFlags planes) { return held.fetch_and(~planes, std::memory_order_relaxed) & planes; }
+
+private:
+    std::atomic<VkImageAspectFlags> held{0};
+};
+
 class DepthRecord {
 public:
     DepthRecord(const Graphics::Context& context, const DepthKey& key);
@@ -85,12 +95,15 @@ public:
     }
     [[nodiscard]] std::uint32_t Swizzle() const { return swizzle; }
     [[nodiscard]] std::uint32_t PipeBankXor() const { return pipeBankXor; }
-    void MarkDrawn() {
-        drawn.store(true, std::memory_order_relaxed);
+    void MarkDrawn() { MarkDrawn(aspects); }
+    void MarkDrawn(VkImageAspectFlags planes) {
+        drawn.Mark(planes & aspects);
         drawSerial.fetch_add(1u, std::memory_order_acq_rel);
     }
-    [[nodiscard]] bool Drawn() const { return drawn.load(std::memory_order_relaxed); }
-    [[nodiscard]] bool TakeDrawn() { return drawn.exchange(false, std::memory_order_relaxed); }
+    [[nodiscard]] bool Drawn() const { return drawn.Held(aspects) != 0u; }
+    [[nodiscard]] VkImageAspectFlags DrawnIn(VkImageAspectFlags planes) const { return drawn.Held(planes & aspects); }
+    [[nodiscard]] VkImageAspectFlags TakeDrawn() { return drawn.Take(aspects); }
+    [[nodiscard]] VkImageAspectFlags TakeDrawnIn(VkImageAspectFlags planes) { return drawn.Take(planes & aspects); }
     [[nodiscard]] bool ReusedImage() const { return reusedImage; }
     [[nodiscard]] bool TakeReusedImage() { return std::exchange(reusedImage, false); }
     void SetInitialized() { initialized = true; }
@@ -158,7 +171,7 @@ private:
     std::atomic<std::uint64_t> drawSerial{0};
     std::uint32_t swizzle = 0;
     std::uint32_t pipeBankXor = 0;
-    std::atomic<bool> drawn{false};
+    DrawnPlanes drawn;
     std::atomic<bool> htileWritten{false};
     std::atomic<bool> htileGpuWritten{false};
     std::atomic<VkImageAspectFlags> writtenAspects{0};

@@ -4261,10 +4261,11 @@ public:
         }
         if (Images::DepthRecordsOn()) {
             for (const auto& record : Images::Depths().Overlapping(MirrorGuestBase(), MirrorWindow())) {
-                if (!record->Initialized() || !record->TakeDrawn()) continue;
+                const auto unsaved = record->Initialized() ? record->TakeDrawn() : VkImageAspectFlags{0};
+                if (unsaved == 0u) continue;
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> planes;
                 std::string reason;
-                if (!surfaceDetiler->WriteBackDepth(recorder, record, planes, reason)) continue;
+                if (!surfaceDetiler->WriteBackDepth(recorder, record, planes, reason, unsaved)) continue;
                 for (const auto& [begin, size] : planes) noteWrittenBack(recorder, begin, size, false, "depth flush write-backs");
                 ++written;
             }
@@ -11130,8 +11131,10 @@ private:
         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
         std::string reason;
         for (const auto& previous : predecessors) {
+            const auto unsaved = previous->TakeDrawn();
+            if (unsaved == 0u) continue;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
-            if (!surfaceDetiler->WriteBackDepth(recorder, previous, written, reason)) {
+            if (!surfaceDetiler->WriteBackDepth(recorder, previous, written, reason, unsaved)) {
                 reason = "writing back the superseded record: " + reason;
                 break;
             }
@@ -11300,12 +11303,13 @@ private:
         if (seen.insert("depth buffer read").second) std::fprintf(stderr, "[recode-depth] first buffer read of depth record memory: 0x%llx+0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         if (!writesBackDepth()) return;
         for (const auto& record : records) {
-            if (!record->Initialized() || !record->TakeDrawn()) continue;
+            const auto unsaved = record->Initialized() ? record->TakeDrawn() : VkImageAspectFlags{0};
+            if (unsaved == 0u) continue;
             if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
             std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
             std::string reason;
-            if (!surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason)) {
-                record->MarkDrawn();
+            if (!surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason, unsaved)) {
+                record->MarkDrawn(unsaved);
                 totals.depthWriteBackRefusals++;
                 if (seen.insert("depth write-back: " + reason).second) std::fprintf(stderr, "[recode-depth] first refused depth write-back: %s (record 0x%llx %ux%u format %d swizzle %u)\n", reason.c_str(), static_cast<unsigned long long>(record->Key().address), record->Key().width, record->Key().height, static_cast<int>(record->Key().format), record->Swizzle());
                 continue;
@@ -11555,12 +11559,13 @@ private:
             const auto depthRecords = Images::Depths().OverlappingAspectsIn(writerRanges);
             if (!depthRecords.empty()) {
                 for (const auto& [record, aspectMask] : depthRecords) {
-                    if (writesBackDepth() && record->Initialized() && record->Drawn()) {
+                    const auto unsaved = writesBackDepth() && record->Initialized() ? record->DrawnIn(aspectMask) : VkImageAspectFlags{0};
+                    if (unsaved != 0u) {
                         if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
                         std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
                         std::string reason;
-                        if (surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason, aspectMask)) {
-                            if ((aspectMask & record->Aspects()) == record->Aspects()) static_cast<void>(record->TakeDrawn());
+                        if (surfaceDetiler->WriteBackDepth(*context.recorder, record, written, reason, unsaved)) {
+                            static_cast<void>(record->TakeDrawnIn(unsaved));
                             totals.depthWriteBacks++;
                             totals.depthWriterHandOvers++;
                             for (const auto& [begin, size] : written) {

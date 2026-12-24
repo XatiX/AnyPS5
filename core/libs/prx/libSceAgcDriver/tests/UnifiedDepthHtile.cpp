@@ -68,9 +68,24 @@ void testExpandedWordsNeverProveAClear() {
     }
 }
 
+void testEachDrawnPlaneIsSavedOnce() {
+    constexpr VkImageAspectFlags depth = VK_IMAGE_ASPECT_DEPTH_BIT;
+    constexpr VkImageAspectFlags stencil = VK_IMAGE_ASPECT_STENCIL_BIT;
+    DrawnPlanes planes;
+    Expect(planes.Take(depth | stencil) == 0u, "a record nothing drew into has no plane to save");
+    planes.Mark(depth | stencil);
+    Expect(planes.Take(depth) == depth, "the first writer over the depth plane saves it");
+    Expect(planes.Take(depth) == 0u, "a second writer over the depth plane finds it saved");
+    Expect(planes.Held(depth | stencil) == stencil, "the stencil plane is still unsaved");
+    planes.Mark(depth);
+    Expect(planes.Take(depth | stencil) == (depth | stencil), "drawing again makes the depth plane unsaved again");
+    Expect(planes.Held(depth | stencil) == 0u, "both planes are saved");
+}
+
 }
 
 int main() {
+    testEachDrawnPlaneIsSavedOnce();
     testMetadataSizeFollowsBlocks();
     testExpandedWordsNeverProveAClear();
     testZeroWordsProveAClearToZero();
