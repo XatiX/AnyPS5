@@ -329,6 +329,11 @@ bool keepsEarlyWrites() {
 }
 
 constexpr std::size_t EarlyWrites = 256;
+constexpr std::size_t PendingWrites = 32;
+
+bool couldClearMetadata(std::uint64_t address, std::uint64_t size) {
+    return (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u);
+}
 
 bool sliceClears() {
     static const bool on = std::getenv("APS5_RECODE_NO_SLICE_CLEARS") == nullptr;
@@ -506,6 +511,7 @@ void MetadataClears::forgetLocked(std::uint64_t address) {
     const auto found = targets.find(address);
     if (found == targets.end()) return;
     auto& target = found->second;
+    carryPendingLocked(target);
     bool erased = false;
     if (target.dcc != 0u) {
         if (spans.erase({target.dcc, address * 2u}) != 0u) erased = true;
@@ -534,6 +540,7 @@ bool MetadataClears::detachOthersLocked(std::uint64_t owner, std::uint64_t begin
         const auto found = targets.find(key.second / 2u);
         if (found == targets.end()) continue;
         auto& other = found->second;
+        carryPendingLocked(other);
         if ((key.second & 1u) != 0u) {
             other.cmask = 0u;
             other.cmaskBytes = 0u;
@@ -599,6 +606,7 @@ void MetadataClears::NoteTarget(const Graphics::ColorTarget& color) {
         if (color.cmaskFastClear && detachOthersLocked(color.address, color.cmaskAddress, cmaskBytes)) erasedSpan = true;
     }
     auto& target = targets[color.address];
+    carryPendingLocked(target);
     if (target.dcc != 0u) {
         if (spans.erase({target.dcc, color.address * 2u}) != 0u) erasedSpan = true;
         flatSpansDirty = true;
@@ -776,23 +784,12 @@ bool MetadataClears::mayOverlapSpans(std::uint64_t address, std::uint64_t size) 
 void MetadataClears::NoteWrite(std::uint64_t address, std::uint64_t size) {
     if (size == 0u) return;
     const bool mayOverlap = mayOverlapSpans(address, size);
-    const bool plausibleEarly = keepsEarlyWrites() && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u);
+    const bool plausibleEarly = keepsEarlyWrites() && couldClearMetadata(address, size);
     if (!plausibleEarly && !mayOverlap) return;
     if (!mayOverlap && matchesLastEarlyFast(address, address + size)) return;
     std::lock_guard lock(mutex);
     if (!mayOverlap && !mayOverlapSpans(address, size)) {
-        const auto end = address + size;
-        if (!earlyWrites.empty()) {
-            const auto lastIdx = earlyWrites.size() < EarlyWrites ? earlyWrites.size() - 1u : (earlyNext + EarlyWrites - 1u) % EarlyWrites;
-            if (earlyWrites[lastIdx].first == address && earlyWrites[lastIdx].second == end) return;
-        }
-        if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, end);
-        else {
-            earlyWrites[earlyNext % EarlyWrites] = {address, end};
-            earlyNext = (earlyNext + 1u) % EarlyWrites;
-        }
-        publishLastEarlyLocked(address, end);
-        ++earlyWriteSerial;
+        addEarlyLocked(address, address + size);
         return;
     }
     noteWriteLocked(address, size);
@@ -804,7 +801,7 @@ void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::ui
     bool anyWork = false;
     for (const auto& [address, size] : ranges) {
         if (size == 0u) continue;
-        if (mayOverlapSpans(address, size) || (trackEarly && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u))) {
+        if (mayOverlapSpans(address, size) || (trackEarly && couldClearMetadata(address, size))) {
             anyWork = true;
             break;
         }
@@ -815,21 +812,41 @@ void MetadataClears::NoteWrites(std::span<const std::pair<std::uint64_t, std::ui
         if (size == 0u) continue;
         if (mayOverlapSpans(address, size)) {
             noteWriteLocked(address, size);
-        } else if (trackEarly && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u)) {
-            const auto end = address + size;
-            if (!earlyWrites.empty()) {
-                const auto lastIdx = earlyWrites.size() < EarlyWrites ? earlyWrites.size() - 1u : (earlyNext + EarlyWrites - 1u) % EarlyWrites;
-                if (earlyWrites[lastIdx].first == address && earlyWrites[lastIdx].second == end) continue;
-            }
-            if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, end);
-            else {
-                earlyWrites[earlyNext % EarlyWrites] = {address, end};
-                earlyNext = (earlyNext + 1u) % EarlyWrites;
-            }
-            publishLastEarlyLocked(address, end);
-            ++earlyWriteSerial;
+        } else if (trackEarly && couldClearMetadata(address, size)) {
+            addEarlyLocked(address, address + size);
         }
     }
+}
+
+void MetadataClears::addEarlyLocked(std::uint64_t begin, std::uint64_t end) {
+    if (!earlyWrites.empty()) {
+        const auto last = earlyWrites.size() < EarlyWrites ? earlyWrites.size() - 1u : (earlyNext + EarlyWrites - 1u) % EarlyWrites;
+        if (earlyWrites[last] == std::pair{begin, end}) return;
+    }
+    if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(begin, end);
+    else {
+        earlyWrites[earlyNext % EarlyWrites] = {begin, end};
+        earlyNext = (earlyNext + 1u) % EarlyWrites;
+    }
+    publishLastEarlyLocked(begin, end);
+    ++earlyWriteSerial;
+}
+
+void MetadataClears::carryPendingLocked(const Target& target) {
+    if (!keepsEarlyWrites()) return;
+    for (const auto& [begin, end] : target.pendingWrites) addEarlyLocked(begin, end);
+}
+
+void MetadataClears::addPendingWrite(Target& target, std::uint64_t begin, std::uint64_t end) {
+    if (!couldClearMetadata(begin, end - begin)) return;
+    std::erase_if(target.pendingWrites, [&](const auto& write) {
+        if (write.second <= begin || end <= write.first) return false;
+        begin = std::min(begin, write.first);
+        end = std::max(end, write.second);
+        return true;
+    });
+    if (target.pendingWrites.size() >= PendingWrites) target.pendingWrites.erase(target.pendingWrites.begin());
+    target.pendingWrites.emplace_back(begin, end);
 }
 
 void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) {
@@ -856,6 +873,7 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
                 if (it->end <= address) continue;
                 matched = true;
                 auto& target = *it->target;
+                addPendingWrite(target, address, end);
                 if (it->isCmask) {
                     if (!target.cmaskPending) {
                         counts.pendingCmask++;
@@ -869,25 +887,20 @@ void MetadataClears::noteWriteLocked(std::uint64_t address, std::uint64_t size) 
                 }
             }
         }
-        if (!matched && keepsEarlyWrites() && (address & 255u) == 0u && size >= 256u && size <= (8ull << 20u)) {
-            const auto writeEnd = address + size;
-            if (earlyWrites.size() < EarlyWrites) earlyWrites.emplace_back(address, writeEnd);
-            else {
-                earlyWrites[earlyNext % EarlyWrites] = {address, writeEnd};
-                earlyNext = (earlyNext + 1u) % EarlyWrites;
-            }
-            publishLastEarlyLocked(address, writeEnd);
-            ++earlyWriteSerial;
+        if (!matched && keepsEarlyWrites() && couldClearMetadata(address, size)) {
+            addEarlyLocked(address, address + size);
         }
         return;
     }
     for (auto& [at, target] : targets) {
         if (target.dcc != 0u && address < target.dcc + target.dccKeys && target.dcc < address + size) {
             if (!target.dccPending) counts.pendingDcc++;
+            addPendingWrite(target, address, address + size);
             setPending(at, target, true, target.cmaskPending);
         }
         if (target.cmask != 0u && address < target.cmask + target.cmaskBytes && target.cmask < address + size) {
             if (!target.cmaskPending) counts.pendingCmask++;
+            addPendingWrite(target, address, address + size);
             setPending(at, target, target.dccPending, true);
         }
     }
@@ -899,6 +912,7 @@ void MetadataClears::setPending(std::uint64_t address, Target& target, bool dcc,
     target.dccPending = dcc;
     target.cmaskPending = cmask;
     const bool after = dcc || cmask;
+    if (!after) target.pendingWrites.clear();
     if (!before && after) {
         pendingTargets.push_back(address);
         const auto bit = pendingBit(address);

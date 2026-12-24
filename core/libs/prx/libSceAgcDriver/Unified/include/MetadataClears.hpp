@@ -70,6 +70,7 @@ private:
         bool dccPending = false;
         bool cmaskPending = false;
         std::uint64_t checkedEarlySerial = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingWrites;
     };
 
     static constexpr std::size_t SpanBloomWords = 256u;
@@ -87,6 +88,9 @@ private:
     void setPending(std::uint64_t address, Target& target, bool dcc, bool cmask);
     void forgetLocked(std::uint64_t address);
     bool detachOthersLocked(std::uint64_t owner, std::uint64_t begin, std::uint64_t bytes);
+    void addEarlyLocked(std::uint64_t begin, std::uint64_t end);
+    void carryPendingLocked(const Target& target);
+    static void addPendingWrite(Target& target, std::uint64_t begin, std::uint64_t end);
     void noteWriteLocked(std::uint64_t address, std::uint64_t size);
     bool applyDcc(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
     bool applyDccOptimal(Graphics::Recorder& recorder, const Target& target, VulkanSurface& surface, std::string& reason);
