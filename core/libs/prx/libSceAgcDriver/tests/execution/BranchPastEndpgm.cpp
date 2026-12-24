@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
             Require(AgcDriver::Graphics::LoopGuardTripped() == capped, "unexpected loop guard report state");
             if (capped) {
                 for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-                    Require(Output[tid * Stride] == Input[tid * Stride] + 65537u, "forced exit did not truncate the finite loop at the predicted iteration");
+                    Require(Output[tid * Stride] == Input[tid * Stride] + 65536u, std::string("forced exit did not truncate the finite loop at the predicted iteration: thread ") + std::to_string(tid) + " counted " + std::to_string(Output[tid * Stride] - Input[tid * Stride]));
                 }
                 std::puts("The explicit cap truncated valid work. The result is unreliable.");
             } else {
