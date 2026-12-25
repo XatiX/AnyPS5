@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Unified/include/ConsumeTickets.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
@@ -56,6 +57,11 @@ void consumeDecoded(const Operation& operation, const DecodeState& state) {
 
 bool recording() {
     return Record::VerifyActive() || Record::DrawActive() || Resolve::Active();
+}
+
+ConsumeTickets& consumeTickets() {
+    static ConsumeTickets tickets;
+    return tickets;
 }
 
 bool recordsDeviceWork(const DriverDetail::Submission& submission) {
@@ -153,11 +159,14 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
         MemoryCore::Get().BumpStateEpoch();
     } else if (RouteMemory::Active()) {
-        static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
+        static const bool onLane = [] {
+            const char* value = RouteValue("APS5_RECODE_CONSUME_ON_LANE");
+            return value == nullptr || value[0] != '0';
+        }();
         if (decoding && onLane) {
             static const bool hooked = [] {
-                Lanes().SetPrepare([](bool frameEnd) {
-                    RouteMemory::ConsumeNow();
+                Lanes().SetPrepare([](std::uint64_t ticket, bool frameEnd) {
+                    if (!consumeTickets().Cover(ticket, [] { RouteMemory::ConsumeNow(); })) RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
                     MemoryCore::Get().BumpStateEpoch();
                     if (frameEnd) RouteMemory::AdvanceFrame();
                     StreamMemory::NoteSubmission();
@@ -170,7 +179,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             if (Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
             auto taken = take();
             TableUpdates::NotePushed(taken);
-            Lanes().Push(std::move(taken), true, hasFlips);
+            Lanes().Push(std::move(taken), consumeTickets().Take(), hasFlips);
             Reports::Report();
             return;
         }

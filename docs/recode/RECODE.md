@@ -374,6 +374,16 @@ Optimisations have broken these before, so:
   not by compiler flags, and has to pass the same test. Test: the 4,000 fills in `testPageHashGuarded`
   (`UnifiedProtector.cpp`).
 
+- **I18. A consume announces pages before it marks them clean, and its upload is queued before the
+  announcement ends.** Between the two, a page looks clean while its new bytes are not queued yet, so a
+  draw that skips it reads old bytes. An operation asks for its uploads only after its own consume, and
+  waits for every announced page it touches (`ConsumePublishes::AwaitOver`); one whose addresses are not
+  all known waits for every consume (`Await`). Every path that takes a page (hashed, watched, rearmed)
+  has to announce it first. A lane may skip its consume only when one that **started** after the
+  submission took its number has **finished** (`ConsumeTickets`): one that was already running may have
+  passed the page before the game wrote it. Tests: `agc_unified_consume_publishes`,
+  `testConsumeAnnouncesWhatItReturns` (`UnifiedProtector.cpp`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
@@ -647,9 +657,10 @@ are revision 4.
 13. **Every timing carries the render size.**
 14. **Ray tracing is kept as an addition after the base games (user, 2026-11-21).**
 15. **Uploads are captured on the lane, not in the guest's submit call (user, 2026-11-29).** Built
-    as W1 (30 Nov) behind a switch and not adopted (LEGO worse); the consume still runs in the
-    submit call (3.9 ms a frame at the beach). Revision 4 keeps the decision for tracked memory
-    (4.3, F1).
+    as W1 (30 Nov) behind a switch and not adopted then (LEGO worse). On by default since 25 Dec:
+    submissions take a number when pushed, and a lane skips its consume when one that started after
+    that number was taken has finished, so a third of the consumes are left and write faults do not
+    rise (`APS5_RECODE_CONSUME_ON_LANE=0` returns it to the submit call).
 16. **64 KiB tracking units; guest threads may spend 2 ms a frame on write tracking (user,
     2026-11-29).** Its streaming chunks (W3) are replaced by stream memory (decision 20). Today
     20.9 ms a frame at the beach, mostly off the frame's path.

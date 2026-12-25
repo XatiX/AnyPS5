@@ -114,6 +114,11 @@ struct GpuTake {
     std::vector<DirtyRange> open;
 };
 
+struct TakeNotice {
+    void* context = nullptr;
+    void (*takes)(void* context, std::span<const std::uint64_t> pages) = nullptr;
+};
+
 class PageTable {
 public:
     static constexpr std::uint32_t MaxGapPages = 3;
@@ -144,7 +149,7 @@ public:
         void (*onLoopBegin)(void* context) = nullptr;
         void (*onLoopEnd)(void* context) = nullptr;
     };
-    std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {});
+    std::vector<DirtyRange> ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const TakeNotice& notice = {});
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const WriteCheck& written = {}, const std::function<void(std::span<const std::uint64_t>, std::span<const std::uint8_t>)>& prepare = {}, std::size_t* pageCursor = nullptr);
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::vector<ProtectionChange>& changes, const ConsumeCallbacks& callbacks);
     void AdvanceFrame();

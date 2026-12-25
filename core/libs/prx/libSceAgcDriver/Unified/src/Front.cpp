@@ -131,7 +131,7 @@ Front::Lane& Front::laneFor(std::uint32_t queue) {
     return *lane;
 }
 
-void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, bool prepared, bool frameEnd) {
+void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket, bool frameEnd) {
     Lane& lane = laneFor(submission->queue);
     const bool reset = submission->queue == 0 && graphicsReset.exchange(false, std::memory_order_relaxed);
     if (const auto limit = laneMaxPending(); limit != 0u) {
@@ -143,7 +143,7 @@ void Front::Push(std::shared_ptr<const DriverDetail::Submission> submission, boo
         });
         if (waited) lane.throttledShared.fetch_add(1, std::memory_order_relaxed);
     }
-    Input item{std::move(submission), reset, prepared, frameEnd, std::chrono::steady_clock::now()};
+    Input item{std::move(submission), reset, ticket, frameEnd, std::chrono::steady_clock::now()};
     if (lane.blocks) {
         while (!lane.input.TryPush(item)) {
             if (Waits::Spin(Waits::Kind::LaneRoom, [&] { return lane.input.TryPush(item); })) break;
@@ -218,13 +218,13 @@ void Front::run(Lane& lane) {
             }
         }
         if (next->reset) lane.state.ResetQueueState();
-        if (next->prepared) {
+        if (next->ticket != 0u) {
             Prepare callback;
             {
                 std::lock_guard lock(prepareMutex);
                 callback = prepare;
             }
-            if (callback) callback(next->frameEnd);
+            if (callback) callback(next->ticket, next->frameEnd);
         }
         lane.state.Hold(next->submission);
         const auto decodeStart = lane.timesDecode ? std::chrono::steady_clock::now() : start;

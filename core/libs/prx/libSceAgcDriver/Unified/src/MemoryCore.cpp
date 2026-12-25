@@ -842,7 +842,7 @@ std::string MemoryCore::ConsumeReport() {
     return text + dirtyRegionReport();
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, void (*onPublishBegin)(void*), void* onPublishContext) {
+std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, const ConsumeHooks& hooks) {
     static const bool hashBusy = std::getenv("APS5_RECODE_NO_BUSY_HASH") == nullptr;
     static const bool unlockedHash = std::getenv("APS5_RECODE_LOCKED_HASH") == nullptr;
     static const bool hashesOutsideLocks = std::getenv("APS5_RECODE_HASH_UNDER_HASH_LOCK") == nullptr;
@@ -884,9 +884,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     }
     bool publishEntered = false;
     const auto enterPublish = [&] {
-        if (!publishEntered && onPublishBegin != nullptr) {
+        if (!publishEntered && hooks.begin != nullptr) {
             publishEntered = true;
-            onPublishBegin(onPublishContext);
+            hooks.begin(hooks.context);
         }
     };
     std::unique_lock hashLock(hashMutex);
@@ -931,7 +931,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     };
     std::vector<DirtyRange> watchedRanges;
     std::vector<ProtectionChange> fallbackRearm;
-    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRuns(), watchedRanges, fallbackRearm);
+    if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRuns(), watchedRanges, fallbackRearm, hooks);
     std::vector<ProtectionChange> changes;
     std::vector<std::uint64_t> unchanged;
     std::size_t hashedCursor = 0;
@@ -957,7 +957,8 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     };
     auto ranges = [&] {
         const ProbeReadGuard probeGuard;
-        return hashBusy ? pages.ConsumeDirty(changes, written) : pages.ConsumeDirty(changes);
+        static const PageTable::WriteCheck unchecked;
+        return pages.ConsumeDirty(changes, hashBusy ? written : unchecked, TakeNotice{hooks.context, hooks.takesPages});
     }();
     stage(1);
     tryPromoteToWatch(changes);
@@ -1014,6 +1015,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     }
     stage(4);
     tallyDirtyRegions(ranges, false);
+    if (!ranges.empty() && hooks.takesRanges != nullptr) hooks.takesRanges(hooks.context, ranges);
     std::vector<DirtyRange> notifyRanges;
     if (!ranges.empty()) notifyRanges = ranges;
     auto narrowed = withoutUnlandedWrites(narrowShared(std::move(ranges)));
@@ -1540,7 +1542,7 @@ void MemoryCore::keepSharedPreImage(std::uint64_t page) {
     sharedPreImages.emplace(page, std::move(image));
 }
 
-void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm) {
+void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm, const ConsumeHooks& hooks) {
     if (runs.empty()) return;
 #ifdef _WIN32
     static FastTls<std::vector<void*>> pageBufTls;
@@ -1553,6 +1555,7 @@ void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<D
         std::size_t count = maxPages;
         if (!GuestArena::GuestArenaCoreWatchPoll_nid_no_patch(run.address, run.size, pageBuf.data(), &count, true)) {
             dirtyRanges.push_back(run);
+            if (hooks.takesRanges != nullptr) hooks.takesRanges(hooks.context, std::span<const DirtyRange>(&run, 1u));
             pages.ClearWatched(run.address, run.size);
             fallbackRearm.push_back({run.address, run.size, Protection::ReadOnly});
             continue;
@@ -1581,6 +1584,7 @@ void MemoryCore::pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<D
     static_cast<void>(runs);
     static_cast<void>(dirtyRanges);
     static_cast<void>(fallbackRearm);
+    static_cast<void>(hooks);
 #endif
 }
 

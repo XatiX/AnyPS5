@@ -205,6 +205,13 @@ public:
     virtual bool ImagePage(std::uint64_t) { return false; }
 };
 
+struct ConsumeHooks {
+    void* context = nullptr;
+    void (*begin)(void* context) = nullptr;
+    void (*takesPages)(void* context, std::span<const std::uint64_t> pages) = nullptr;
+    void (*takesRanges)(void* context, std::span<const DirtyRange> ranges) = nullptr;
+};
+
 class MemoryCore {
 public:
     static constexpr std::uint64_t ReadAheadPages = 16;
@@ -272,7 +279,7 @@ public:
         std::vector<DirtyRange> notifyRanges;
         const char* watchLabel = nullptr;
     };
-    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, void (*onPublishBegin)(void*) = nullptr, void* onPublishContext = nullptr);
+    std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, const ConsumeHooks& hooks = {});
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
     std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u);
@@ -432,7 +439,7 @@ private:
     [[nodiscard]] bool copiesWithoutProbe(std::uint64_t page) const;
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges, bool useView = false);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
-    void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);
+    void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm, const ConsumeHooks& hooks = {});
     void applyLandAhead(std::span<const std::uint64_t> due, std::span<const MirrorPiece> pieces, GpuWritten::Snapshot snapshot, std::pair<std::uint64_t, std::uint64_t> mapping = {});
     void tryPromoteToWatch(std::vector<ProtectionChange>& changes);
     bool handleFault(std::uint64_t address, bool write, bool trackSubpage);

@@ -10682,38 +10682,52 @@ private:
         if (pageTableHandle != VK_NULL_HANDLE || !stage.knownBuffers.empty() || stage.program.capture != nullptr) {
             consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(dispatch.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, std::span<const Resolve::ResolvedStage>(&stage, 1u), dispatch.operation.submission, splitTimers);
         }
-        if (RouteMemory::UploadsPending()) {
+        bool touchesCollected = false;
+        const auto collectTouches = [&] {
+            if (touchesCollected) return;
+            touchesCollected = true;
+            touchRangesScratch.clear();
+            if (dispatchUsesGds) {
+                const auto gds = Pm4::GdsAddress();
+                touchRangesScratch.emplace_back(gds, gds + Pm4::GdsBytes);
+            }
+            for (const auto& use : dispatch.uses) {
+                if (use.size != 0u) touchRangesScratch.emplace_back(use.address, use.address + use.size);
+            }
+            forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool) {
+                if (address != 0u && bytes != 0u) touchRangesScratch.emplace_back(address, address + bytes);
+            });
+            for (const auto& [rBegin, rBytes] : dispatch.decodeReads) {
+                if (rBytes != 0u) touchRangesScratch.emplace_back(rBegin, rBegin + rBytes);
+            }
+            if (indirect) {
+                const auto argAddr = dispatch.operation.dispatch.indirectAddress;
+                touchRangesScratch.emplace_back(argAddr, argAddr + 3u * sizeof(std::uint32_t));
+            }
+        };
+        if (RouteMemory::PublishesInFlight()) {
+            if (dispatchUsesGpuImages || computeNeedsFullFlush()) {
+                RouteMemory::AwaitPublishes();
+            } else {
+                collectTouches();
+                RouteMemory::AwaitPublishesOver(touchRangesScratch);
+            }
+        }
+        if (RouteMemory::UploadsPendingNow()) {
             const bool needUpload = !recorder->RunOpen() || computeNeedsFullFlush() || (dispatchUsesGpuImages && dispatchGpuTable == nullptr) || [&] {
-                touchRangesScratch.clear();
-                if (dispatchUsesGds) {
-                    const auto gds = Pm4::GdsAddress();
-                    touchRangesScratch.emplace_back(gds, gds + Pm4::GdsBytes);
-                }
-                for (const auto& use : dispatch.uses) {
-                    if (use.size != 0u) touchRangesScratch.emplace_back(use.address, use.address + use.size);
-                }
-                forEachStageKnownBuffer(stage, [&](std::uint64_t address, std::uint64_t bytes, bool) {
-                    if (address != 0u && bytes != 0u) touchRangesScratch.emplace_back(address, address + bytes);
-                });
-                for (const auto& [rBegin, rBytes] : dispatch.decodeReads) {
-                    if (rBytes != 0u) touchRangesScratch.emplace_back(rBegin, rBegin + rBytes);
-                }
-                if (indirect) {
-                    const auto argAddr = dispatch.operation.dispatch.indirectAddress;
-                    touchRangesScratch.emplace_back(argAddr, argAddr + 3u * sizeof(std::uint32_t));
-                }
+                collectTouches();
                 std::function<bool(std::uint64_t, std::uint64_t)> gpuExtra;
                 if (dispatchUsesGpuImages && dispatchGpuTable != nullptr) {
                     gpuExtra = [dispatchGpuTable](std::uint64_t begin, std::uint64_t end) { return dispatchGpuTable->OverlapsLive(begin, end); };
                 }
-                return RouteMemory::UploadsPendingOverlappingRanges(touchRangesScratch, gpuExtra);
+                return RouteMemory::UploadsPendingNowOverlappingRanges(touchRangesScratch, gpuExtra);
             }();
             if (needUpload) {
                 const auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
                 std::vector<std::shared_ptr<void>> kept;
                 VkAccessFlags priorCovered = 0u;
                 const auto uploadCommands = recorder->Commands(&priorCovered);
-                if (RouteMemory::RecordUploads(uploadCommands, kept) != 0u) totals.residencyLands++;
+                if (RouteMemory::RecordPendingUploads(uploadCommands, kept) != 0u) totals.residencyLands++;
                 else if (priorCovered != 0u) recorder->MarkCovered(priorCovered);
                 for (auto& object : kept) recorder->Keep(std::move(object));
                 if (splitTimers) totals.hotSplit[3] += elapsed(hMark);
@@ -12958,8 +12972,10 @@ private:
         const auto readsStarted = TickClock::now();
         consumeCombinedReads(pageTableHandle != VK_NULL_HANDLE ? std::span<const std::pair<std::uint64_t, std::uint64_t>>(draw.decodeReads) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, stages, draw.operation.submission, splitTimers, readCosts);
         const auto pendingStart = readCosts ? TickClock::now() : TickClock::time_point{};
-        const auto pendingOverlap = [&] {
-            if (drawUsesGpuImages && drawGpuTable == nullptr) return true;
+        bool touchesCollected = false;
+        const auto collectTouches = [&] {
+            if (touchesCollected) return;
+            touchesCollected = true;
             touchRangesScratch.clear();
             if (drawUsesGds) {
                 const auto gds = Pm4::GdsAddress();
@@ -12997,19 +13013,31 @@ private:
             if (depthRecord != nullptr && state.depth.has_value() && state.depth->htileAddress != 0u && depthRecord->HtileBytes() != 0u) {
                 touchRangesScratch.emplace_back(state.depth->htileAddress, state.depth->htileAddress + depthRecord->HtileBytes());
             }
+        };
+        const auto pendingOverlap = [&] {
+            if (drawUsesGpuImages && drawGpuTable == nullptr) return true;
+            collectTouches();
             std::function<bool(std::uint64_t, std::uint64_t)> gpuExtra;
             if (drawUsesGpuImages && drawGpuTable != nullptr) {
                 gpuExtra = [drawGpuTable](std::uint64_t begin, std::uint64_t end) { return drawGpuTable->OverlapsLive(begin, end); };
             }
-            if (!readCosts) return RouteMemory::UploadsPendingOverlappingRanges(touchRangesScratch, gpuExtra);
+            if (!readCosts) return RouteMemory::UploadsPendingNowOverlappingRanges(touchRangesScratch, gpuExtra);
             ++readCosts->overlaps;
             const auto start = TickClock::now();
-            const bool hit = RouteMemory::UploadsPendingOverlappingRanges(touchRangesScratch, gpuExtra, &readCosts->probes);
+            const bool hit = RouteMemory::UploadsPendingNowOverlappingRanges(touchRangesScratch, gpuExtra, &readCosts->probes);
             readCosts->overlapNs += elapsed(start);
             readCosts->hits += hit;
             return hit;
         };
-        const bool pendingUploads = RouteMemory::UploadsPending();
+        if (RouteMemory::PublishesInFlight()) {
+            if (drawUsesGpuImages || drawNeedsFullFlush()) {
+                RouteMemory::AwaitPublishes();
+            } else {
+                collectTouches();
+                RouteMemory::AwaitPublishesOver(touchRangesScratch);
+            }
+        }
+        const bool pendingUploads = RouteMemory::UploadsPendingNow();
         const bool flushUploads = pendingUploads && (!recorder->RenderPassOpen() || drawNeedsFullFlush() || pendingOverlap());
         if (readCosts) {
             readCosts->pendingNs += elapsed(pendingStart);
@@ -13022,7 +13050,7 @@ private:
             VkAccessFlags priorCovered = 0u;
             const auto uploadCommands = recorder->Commands(&priorCovered);
             const auto uploadTiming = recorder->BeginGpuTiming(UploadTimingKey);
-            if (RouteMemory::RecordUploads(uploadCommands, kept) != 0u) {
+            if (RouteMemory::RecordPendingUploads(uploadCommands, kept) != 0u) {
                 totals.residencyLands++;
                 constexpr VkAccessFlags colorDepth = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                 constexpr VkAccessFlags residentAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;

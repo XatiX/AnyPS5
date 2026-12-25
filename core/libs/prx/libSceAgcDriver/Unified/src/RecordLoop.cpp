@@ -2,6 +2,7 @@
 #include "prx/libc/include/StoryFrame.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ConsumePublishes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
@@ -2616,7 +2617,7 @@ void runSharedThread() {
             for (auto* runner : held) runner->Report();
             std::fprintf(stderr, "[recode-record-thread] stalls with every queue parked that released a held flip: %llu\n", static_cast<unsigned long long>(shared.stallReleases.load()));
             std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu, holds for earlier work %llu (%llu given up)\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()), static_cast<unsigned long long>(earlier.Holding()), static_cast<unsigned long long>(earlier.GivenUp()));
-            if (blocks) std::fprintf(stderr, "%s\n", Waits::CensusLine().c_str());
+            if (blocks) std::fprintf(stderr, "%s\n%s\n", Waits::CensusLine().c_str(), ConsumePublishes::CensusLine().c_str());
         }
         if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
             if (ran || !allParked || anyAwaitsOwn || chosen != nullptr) {

@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageHash.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -937,6 +938,45 @@ void testTryCopyGuestAndStageBusyFilter() {
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 }
 
+void testConsumeAnnouncesWhatItReturns() {
+    auto* block = VirtualAlloc(nullptr, 4u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Expect(block != nullptr, "VirtualAlloc for the consume announcement test");
+    if (block == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(block, 0x33, 4u * PageBytes);
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(false);
+    core.Register(base, 4u * PageBytes);
+    struct Taken {
+        std::unordered_set<std::uint64_t> pages;
+        std::vector<DirtyRange> ranges;
+        unsigned begun = 0;
+        bool afterBegin = true;
+    } taken;
+    const ConsumeHooks hooks{
+        &taken,
+        [](void* context) { ++static_cast<Taken*>(context)->begun; },
+        [](void* context, std::span<const std::uint64_t> pages) {
+            auto& seen = *static_cast<Taken*>(context);
+            seen.afterBegin = seen.afterBegin && seen.begun == 1u;
+            seen.pages.insert(pages.begin(), pages.end());
+        },
+        [](void* context, std::span<const DirtyRange> ranges) { static_cast<Taken*>(context)->ranges.assign(ranges.begin(), ranges.end()); },
+    };
+    const auto covers = [&](const DirtyRange& range) {
+        for (auto page = range.address / PageBytes; page < (range.address + range.size) / PageBytes; ++page) {
+            if (!taken.pages.contains(page)) return false;
+        }
+        return true;
+    };
+    const auto returned = core.ConsumeDirty(nullptr, hooks);
+    Expect(!returned.empty() && std::ranges::all_of(returned, covers), "every range a consume returns was announced page by page");
+    Expect(taken.begun == 1u && taken.afterBegin, "the publish begins before its first announcement");
+    Expect(!taken.ranges.empty(), "the ranges a consume returns are announced before its lock is released");
+    core.Unregister(base, 4u * PageBytes);
+    VirtualFree(block, 0, MEM_RELEASE);
+}
+
 void testConsumeDirtyDoesNotPoisonConsumeDirtyIn() {
     auto* block = VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Expect(block != nullptr, "VirtualAlloc for ConsumeDirty isolation test");
@@ -1395,6 +1435,7 @@ int main() {
     testListedDirtyTransitionsBumpDirtyEpoch();
     testPageHashGuarded();
     testTryCopyGuestAndStageBusyFilter();
+    testConsumeAnnouncesWhatItReturns();
     testConsumeDirtyDoesNotPoisonConsumeDirtyIn();
     testHostWriteScopedBusyInvalidation();
 #endif

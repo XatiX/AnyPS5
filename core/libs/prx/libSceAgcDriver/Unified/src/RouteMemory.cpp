@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/ConsumePublishes.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
@@ -126,43 +127,8 @@ bool registerRange(std::uint64_t begin, std::uint64_t end) {
     return true;
 }
 
-std::atomic<std::uint32_t> activeConsumePublishes{0};
-std::atomic<std::uint32_t> consumePublishWaiters{0};
-FastTlsScalar localConsumePublishDepthTls;
-
-struct ConsumePublishScope {
-    ConsumePublishScope() noexcept {
-        ++localConsumePublishDepthTls.Get();
-        activeConsumePublishes.fetch_add(1u, std::memory_order_seq_cst);
-    }
-    ~ConsumePublishScope() noexcept {
-        --localConsumePublishDepthTls.Get();
-        activeConsumePublishes.fetch_sub(1u, std::memory_order_seq_cst);
-        if (consumePublishWaiters.load(std::memory_order_seq_cst) != 0u) {
-            Waits::NoteWake(Waits::Kind::Publish);
-            activeConsumePublishes.notify_all();
-        }
-    }
-    ConsumePublishScope(const ConsumePublishScope&) = delete;
-    ConsumePublishScope& operator=(const ConsumePublishScope&) = delete;
-};
-
-void waitForConsumePublishes() noexcept {
-    auto seen = activeConsumePublishes.load(std::memory_order_acquire);
-    if (seen == 0u) return;
-    const auto localDepth = static_cast<std::uint32_t>(localConsumePublishDepthTls.Get());
-    if (seen <= localDepth) return;
-    if ((Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex()) return;
-    if (Waits::Spin(Waits::Kind::Publish, [&] { return activeConsumePublishes.load(std::memory_order_acquire) <= localDepth; })) return;
-    const auto sleptAt = Waits::Now();
-    consumePublishWaiters.fetch_add(1u, std::memory_order_seq_cst);
-    seen = activeConsumePublishes.load(std::memory_order_seq_cst);
-    while (seen > localDepth) {
-        activeConsumePublishes.wait(seen, std::memory_order_acquire);
-        seen = activeConsumePublishes.load(std::memory_order_acquire);
-    }
-    consumePublishWaiters.fetch_sub(1u, std::memory_order_release);
-    Waits::NoteSleep(Waits::Kind::Publish, sleptAt);
+bool publishesHeldBack() {
+    return (Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex();
 }
 
 void consumeMemory() {
@@ -171,20 +137,21 @@ void consumeMemory() {
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
-        std::optional<ConsumePublishScope> publishScope;
-        std::uint64_t writtenSeq = 0;
-        struct PublishStart {
-            std::optional<ConsumePublishScope>* scope;
-            std::uint64_t* writtenSeq;
-        } publishStart{&publishScope, &writtenSeq};
-        ranges = MemoryCore::Get().ConsumeDirty(
-            &deferred,
+        struct Publish {
+            std::optional<ConsumePublishes::Scope> scope;
+            std::uint64_t writtenSeq = 0;
+        } publish;
+        const ConsumeHooks hooks{
+            &publish,
             [](void* context) {
-                auto* publish = static_cast<PublishStart*>(context);
-                publish->scope->emplace();
-                *publish->writtenSeq = MemoryCore::Get().Written().Capture(0u).sequence;
+                auto& started = *static_cast<Publish*>(context);
+                started.scope.emplace();
+                started.writtenSeq = MemoryCore::Get().Written().Capture(0u).sequence;
             },
-            &publishStart);
+            [](void* context, std::span<const std::uint64_t> pages) { static_cast<Publish*>(context)->scope->AnnouncePages(pages); },
+            [](void* context, std::span<const DirtyRange> taken) { static_cast<Publish*>(context)->scope->Announce(taken); },
+        };
+        ranges = MemoryCore::Get().ConsumeDirty(&deferred, hooks);
         if (Downgrades::Watching()) {
             for (const auto& range : ranges) Downgrades::WatchTouch("a CPU-dirty range", range.address, range.size);
             Downgrades::WatchPoll();
@@ -198,7 +165,7 @@ void consumeMemory() {
             if (Downgrades::Watching()) {
                 for (const auto& range : upload) Downgrades::WatchTouch("a CPU-dirty range queued for upload by the consume", range.address, range.size);
             }
-            ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, writtenSeq);
+            ResidencyService::Get().NoteDirtyUnlessWrittenAfter(upload, publish.writtenSeq);
         } else {
             ResidencyService::Get().NoteDirty(ranges);
         }
@@ -740,7 +707,8 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
-        const ConsumePublishScope publishScope;
+        ConsumePublishes::Scope publish;
+        publish.AnnounceEverything();
         ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred, busyFloor);
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
@@ -758,27 +726,51 @@ std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> s
     return ranges.size();
 }
 
+bool PublishesInFlight() {
+    return ServesOwned() && ConsumePublishes::InFlight() && !publishesHeldBack();
+}
+
+void AwaitPublishes() {
+    if (PublishesInFlight()) ConsumePublishes::Await();
+}
+
+void AwaitPublishesOver(GuestRanges ranges) {
+    if (PublishesInFlight()) ConsumePublishes::AwaitOver(ranges);
+}
+
+bool UploadsPendingNow() {
+    return ServesOwned() && ResidencyService::Get().Pending();
+}
+
 bool UploadsPending() {
     if (!ServesOwned()) return false;
-    waitForConsumePublishes();
+    AwaitPublishes();
     return ResidencyService::Get().Pending();
 }
 
 bool UploadsPendingOverlapping(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) {
     if (!ServesOwned()) return false;
-    waitForConsumePublishes();
+    AwaitPublishes();
     return ResidencyService::Get().PendingOverlaps(overlaps);
 }
 
 bool UploadsPendingOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) {
     if (!ServesOwned()) return false;
-    waitForConsumePublishes();
+    AwaitPublishes();
     return ResidencyService::Get().PendingOverlapsRanges(ranges, extra, probes);
 }
 
+bool UploadsPendingNowOverlappingRanges(GuestRanges ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra, std::uint64_t* probes) {
+    return ServesOwned() && ResidencyService::Get().PendingOverlapsRanges(ranges, extra, probes);
+}
+
 std::size_t RecordUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
+    AwaitPublishes();
+    return RecordPendingUploads(commands, kept);
+}
+
+std::size_t RecordPendingUploads(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
     if (!ServesOwned()) return 0;
-    waitForConsumePublishes();
     const auto start = std::chrono::steady_clock::now();
     auto& service = ResidencyService::Get();
     const auto result = service.Record(commands, kept, true);

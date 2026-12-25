@@ -34,9 +34,9 @@ public:
     Front(const Front&) = delete;
     Front& operator=(const Front&) = delete;
 
-    using Prepare = std::function<void(bool frameEnd)>;
+    using Prepare = std::function<void(std::uint64_t ticket, bool frameEnd)>;
 
-    void Push(std::shared_ptr<const DriverDetail::Submission> submission, bool prepared = false, bool frameEnd = false);
+    void Push(std::shared_ptr<const DriverDetail::Submission> submission, std::uint64_t ticket = 0u, bool frameEnd = false);
     void SetPrepare(Prepare next) {
         std::lock_guard lock(prepareMutex);
         prepare = std::move(next);
@@ -56,7 +56,7 @@ private:
     struct Input {
         std::shared_ptr<const DriverDetail::Submission> submission;
         bool reset = false;
-        bool prepared = false;
+        std::uint64_t ticket = 0;
         bool frameEnd = false;
         std::chrono::steady_clock::time_point pushedAt{};
     };

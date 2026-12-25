@@ -601,7 +601,7 @@ void PageTable::AdvanceFrame() {
     ++frameEpoch;
 }
 
-std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written) {
+std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& changes, const WriteCheck& written, const TakeNotice& notice) {
     std::lock_guard lock(mutex);
     drainFaults();
     ++consumeEpoch;
@@ -632,7 +632,25 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
     }
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-    for (const auto page : pages) {
+    const auto staysBusy = [&](const Region& region, std::size_t slot, std::uint64_t bit) {
+        return leavesBusy && region.busyUntil[slot] > frameEpoch && (region.gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) == 0u && (region.unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0u;
+    };
+    std::vector<std::uint8_t> left;
+    if (notice.takes != nullptr && !pages.empty()) {
+        left.assign(pages.size(), 0u);
+        std::vector<std::uint64_t> taken;
+        taken.reserve(pages.size());
+        for (std::size_t index = 0; index < pages.size(); ++index) {
+            const auto* region = regionOf(pages[index], false);
+            if (region == nullptr) continue;
+            const auto slot = slotOf(pages[index]);
+            if (staysBusy(*region, slot, std::uint64_t{1} << (slot % 64))) left[index] = 1u;
+            else taken.push_back(pages[index]);
+        }
+        if (!taken.empty()) notice.takes(notice.context, taken);
+    }
+    for (std::size_t index = 0; index < pages.size(); ++index) {
+        const auto page = pages[index];
         auto* region = regionOf(page, false);
         if (region == nullptr) continue;
         const auto slot = slotOf(page);
@@ -643,7 +661,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             continue;
         }
         const bool pageGpuWritten = (region->gpuWritten[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
-        if (!pageGpuWritten && leavesBusy && region->busyUntil[slot] > frameEpoch && (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) == 0) {
+        if (left.empty() ? staysBusy(*region, slot, bit) : left[index] != 0u) {
             ++counts.busyLeftForFrame;
             if (parksBusy()) parkedBusy.push_back(page);
             else dirty.push_back(page);
