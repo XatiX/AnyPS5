@@ -41,6 +41,11 @@ DecodeOrder& order() {
     return held;
 }
 
+AppliedPoints& appliedPoints() {
+    static auto& held = *new AppliedPoints();
+    return held;
+}
+
 FastTlsScalar pointTls;
 
 const Point* currentPoint() {
@@ -109,10 +114,15 @@ void Apply(const Scatter& scatter, const Point& at) {
     totals().refused.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Drop(std::uint64_t address, std::uint64_t bytes) {
+void Drop(std::uint64_t address, std::uint64_t bytes, std::uint64_t program) {
+    constexpr std::uint64_t Reported = 16;
     if (!history().Overlaps(address, bytes)) return;
     history().Drop(address, bytes);
-    totals().dropped.fetch_add(1, std::memory_order_relaxed);
+    if (totals().dropped.fetch_add(1, std::memory_order_relaxed) < Reported) std::fprintf(stderr, "[recode-table-updates] dropped 0x%llx+0x%llx, written by program 0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(program));
+}
+
+void NoteWrite(const Point& at, std::uint64_t address, std::uint64_t bytes, std::uint64_t program) {
+    if (history().Overlaps(address, bytes) && !appliedPoints().Contains(at)) Drop(address, bytes, program);
 }
 
 std::uint32_t ScatterEntryBytes(const DriverDetail::ShaderRegistry& shaders, std::uint64_t program) {
@@ -140,6 +150,7 @@ void NotePushed(const std::shared_ptr<const DriverDetail::Submission>& submissio
 }
 
 void NoteApplied(const Point& at) {
+    appliedPoints().Note(at);
     order().NoteApplied(at);
 }
 

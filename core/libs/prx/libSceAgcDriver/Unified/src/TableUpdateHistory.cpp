@@ -293,6 +293,17 @@ Cover History::Read(std::uint64_t address, std::uint64_t bytes, const Point& at,
     return covered == bytes ? Cover::All : covered != 0u ? Cover::Some : Cover::None;
 }
 
+void AppliedPoints::Note(const Point& at) {
+    std::lock_guard lock(mutex);
+    points[next] = at;
+    next = (next + 1u) % Kept;
+}
+
+bool AppliedPoints::Contains(const Point& at) const {
+    std::shared_lock lock(mutex);
+    return at.Present() && std::ranges::find(points, at) != points.end();
+}
+
 void DecodeOrder::NotePushed(std::uint32_t queue, std::uint64_t submission, LastWrite lastWrite) {
     if (queue >= Queues) return;
     auto item = std::make_shared<Item>();

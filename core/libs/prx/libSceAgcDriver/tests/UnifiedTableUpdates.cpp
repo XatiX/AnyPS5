@@ -206,6 +206,19 @@ void testAwaitedWrite() {
     Expect(!unknown.Pending(), "its end clears it");
 }
 
+void testAppliedPoints() {
+    AppliedPoints applied;
+    const Point first{0, 40, 12};
+    Expect(!applied.Contains(first) && !applied.Contains({}), "nothing is applied at first");
+    applied.Note(first);
+    Expect(applied.Contains(first), "an applied update is known by its place in the stream");
+    Expect(!applied.Contains({0, 40, 13}) && !applied.Contains({0, 41, 12}) && !applied.Contains({32, 40, 12}), "another packet, submission or queue is another write");
+    for (std::uint32_t index = 0; index < AppliedPoints::Kept - 1u; ++index) applied.Note({0, 50, index});
+    Expect(applied.Contains(first), "a full ring still holds the oldest update");
+    applied.Note({0, 51, 0});
+    Expect(!applied.Contains(first), "the oldest update makes room");
+}
+
 void testLastTableWrite() {
     constexpr std::uint64_t Table = 0x3000ba4800ull;
     constexpr std::uint64_t Other = 0x3000fe6f00ull;
@@ -249,6 +262,7 @@ int main() {
     testReadsDuringUpdates();
     testDecodeOrder();
     testAwaitedWrite();
+    testAppliedPoints();
     testLastTableWrite();
     if (failures == 0) std::puts("table updates: all passed");
     return failures == 0 ? 0 : 1;

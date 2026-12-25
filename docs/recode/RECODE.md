@@ -320,7 +320,12 @@ Optimisations have broken these before, so:
   (`DecodeOrder::EarlierWrite`), and does not wait for submissions without one. Do not shorten the
   40 ms limit to save time: a reader that gives up uses old descriptors, which with the former 4 ms
   happened about 300 times a run. A long wait means one slow draw build on the graphics lane.
-  Guard: `UnifiedTableUpdates.cpp` (`testAwaitedWrite`, `testLastTableWrite`); cutscene run with no
+  The table's own writes are told apart from others by their place in the stream (`AppliedPoints`),
+  never by program address: 007 keeps two copies of the scatter shader and alternates them every
+  frame. Comparing with the last address seen could drop the whole table; its contents then stayed
+  unknown, builders waited for the GPU and the lanes for the builders, and the game sat in the menu
+  at a third of its speed. Every drop prints its cause.
+  Guard: `UnifiedTableUpdates.cpp` (`testAwaitedWrite`, `testLastTableWrite`, `testAppliedPoints`); cutscene run with no
   magenta frame and few time-outs in `[recode-table-updates]`.
 - **I13. A capture does not wait for the GPU to decide a branch.** Symptom: frame time spikes of 27
   to 41 ms once I12 was in place. Cause: some shaders branch on a light index the GPU writes, and the

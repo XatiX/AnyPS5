@@ -672,18 +672,16 @@ void noteRepeat(const Operation& operation, const ResolvedDraw* resolved) {
     census.sizes = 0;
 }
 
-std::array<std::atomic<std::uint64_t>, 2> scatterPrograms{};
-
-void dropTableUpdates(const ResolvedDraw& resolved) {
-    if (!resolved.stages.empty() && std::ranges::any_of(scatterPrograms, [&](const auto& program) { return program.load(std::memory_order_relaxed) == resolved.stages.back().program.codeAddress; })) return;
+void dropTableUpdates(const Operation& operation, const ResolvedDraw& resolved) {
+    const auto program = resolved.stages.empty() ? 0u : resolved.stages.back().program.codeAddress;
     for (const auto& use : resolved.uses) {
-        if (use.write) TableUpdates::Drop(use.address, use.size);
+        if (use.write) TableUpdates::NoteWrite({operation.queue, operation.submission, operation.packetOffset}, use.address, use.size, program);
     }
 }
 
 void noteWriters(const Operation& operation, const ResolvedDraw* resolved) {
     noteRepeat(operation, resolved);
-    if (resolved != nullptr) dropTableUpdates(*resolved);
+    if (resolved != nullptr) dropTableUpdates(operation, *resolved);
     if (resolved == nullptr || !tracksWriters()) return;
     auto& all = pendingWriters();
     std::lock_guard lock(all.mutex);
@@ -1283,10 +1281,8 @@ public:
         std::array<std::uint32_t, 12> userData{};
         for (std::uint32_t index = 0; index < userData.size(); ++index) userData[index] = written(0x240u + index);
         const auto scatter = plain ? TableUpdates::DecodeScatter(userData, facts.groupsX, entryBytes) : std::nullopt;
-        if (scatter) {
-            scatterPrograms[entryBytes == 32u ? 0u : 1u].store(address, std::memory_order_relaxed);
-            TableUpdates::Apply(*scatter, at);
-        } else TableUpdates::Drop(0, ~std::uint64_t{0});
+        if (scatter) TableUpdates::Apply(*scatter, at);
+        else TableUpdates::Drop(0, ~std::uint64_t{0}, address);
         TableUpdates::NoteApplied(at);
     }
 

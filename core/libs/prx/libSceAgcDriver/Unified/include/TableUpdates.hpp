@@ -27,6 +27,7 @@ struct Point {
     std::uint32_t offset = 0;
 
     [[nodiscard]] bool Present() const { return queue != ~0u; }
+    bool operator==(const Point&) const = default;
 };
 
 struct Scatter {
@@ -121,6 +122,19 @@ private:
     std::atomic<std::uint64_t> writers{0};
 };
 
+class AppliedPoints {
+public:
+    static constexpr std::size_t Kept = 256;
+
+    void Note(const Point& at);
+    [[nodiscard]] bool Contains(const Point& at) const;
+
+private:
+    mutable SrwMutex mutex;
+    std::array<Point, Kept> points{};
+    std::size_t next = 0;
+};
+
 class DecodeOrder {
 public:
     using LastWrite = std::function<std::optional<std::uint32_t>()>;
@@ -164,7 +178,8 @@ private:
 [[nodiscard]] std::uint64_t Stamp(std::uint64_t address, std::uint64_t bytes);
 [[nodiscard]] std::uint64_t Changes();
 void Apply(const Scatter& scatter, const Point& at);
-void Drop(std::uint64_t address, std::uint64_t bytes);
+void Drop(std::uint64_t address, std::uint64_t bytes, std::uint64_t program = 0);
+void NoteWrite(const Point& at, std::uint64_t address, std::uint64_t bytes, std::uint64_t program);
 void NotePushed(const std::shared_ptr<const DriverDetail::Submission>& submission);
 void NoteApplied(const Point& at);
 void NoteDecoded(std::uint32_t queue, std::uint64_t submission);
