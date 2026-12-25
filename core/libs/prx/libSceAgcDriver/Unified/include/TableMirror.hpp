@@ -16,7 +16,7 @@ namespace AgcDriver::Unified::Tables {
 
 inline constexpr std::size_t MirrorCacheBound = 4096;
 inline constexpr std::size_t ShapePredecessorsPerKey = 4;
-inline constexpr std::size_t MirrorPruneFloor = 64;
+inline constexpr std::size_t MirrorPruneFloor = 16;
 inline constexpr std::size_t TableUseSpans = 64;
 inline constexpr std::uint32_t NoSpan = ~0u;
 

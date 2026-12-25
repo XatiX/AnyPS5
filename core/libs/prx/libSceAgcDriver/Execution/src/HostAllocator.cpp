@@ -75,7 +75,7 @@ constexpr std::size_t MediumMin = LargestCached + Granule;
 constexpr std::size_t MediumFirstBucketBytes = 8192;
 constexpr std::size_t MediumBuckets = 8;
 constexpr std::size_t MediumMax = MediumFirstBucketBytes << (MediumBuckets - 1);
-constexpr std::size_t MediumBucketBytes = 4 * 1024 * 1024;
+constexpr std::size_t MediumBucketBytes = 16 * 1024 * 1024;
 constexpr std::size_t LargeClasses = Classes - SharedClasses;
 constexpr std::size_t LargeDepotClassBytes = 64 * 1024;
 
