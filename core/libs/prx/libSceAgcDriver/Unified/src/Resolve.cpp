@@ -37,6 +37,7 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanHeap.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "ImageTableAbi.hpp"
 #include "Recompiler.hpp"
@@ -2381,6 +2382,24 @@ private:
         setResolvingQueue(previous);
     }
 
+    bool lockForCommit(std::unique_lock<SrwMutex>& commitLock, std::uint32_t queue, std::size_t keepLimit) {
+        if (keepLimit != 0u && queue < FastQueueCounts) {
+            constexpr auto SpinLimit = std::chrono::microseconds(100);
+            const auto started = std::chrono::steady_clock::now();
+            while (!commitLock.try_lock()) {
+                if (pendingQueueCounts[queue].load(std::memory_order_acquire) <= keepLimit) return false;
+                if (std::chrono::steady_clock::now() - started >= SpinLimit) {
+                    commitLock.lock();
+                    return true;
+                }
+                Waits::Pause();
+            }
+            return true;
+        }
+        commitLock.lock();
+        return true;
+    }
+
     void drainQueue(std::uint32_t queue, std::size_t keepLimit = 0u, bool onlyReady = false, const char* why = nullptr) {
         if (queue < FastQueueCounts) {
             if (onlyReady) {
@@ -2398,8 +2417,8 @@ private:
                 std::unique_lock commitLock(commitMutex, std::defer_lock);
                 if (onlyReady) {
                     if (!commitLock.try_lock()) return;
-                } else {
-                    commitLock.lock();
+                } else if (!lockForCommit(commitLock, queue, keepLimit)) {
+                    return;
                 }
                 for (;;) {
                     auto job = takeReady(queue, keepLimit, waitFor);
