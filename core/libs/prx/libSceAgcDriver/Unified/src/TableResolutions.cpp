@@ -231,13 +231,14 @@ std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecomp
 TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve, const Prepare& prepare) {
     std::vector<ShaderRecompiler::DescriptorValue> samplers;
     fillDirectSamplers(info, snapshot, samplers);
+    Dropped dropped;
     std::lock_guard keyLock(keyLocks[static_cast<std::size_t>((memoKey * 0x9e3779b97f4a7c15ull) >> 58u) % KeyLocks]);
     std::vector<std::shared_ptr<Entry>> candidates;
     std::shared_ptr<Entry> latest;
     {
         std::lock_guard lock(mutex);
         ++finds;
-        if (idleFinds != 0u && finds >= idleCheck) evictIdle();
+        if (idleFinds != 0u && order.size() > 1u) evictIdle(dropped);
         if (const auto found = byKey.find(memoKey); found != byKey.end()) candidates = found->second;
         for (const auto& entry : candidates) {
             if (entry->samplers == samplers && (latest == nullptr || entry->used > latest->used)) latest = entry;
@@ -322,11 +323,11 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     (samplersOnly ? counts.samplersChanged : known ? counts.changed : counts.fresh)++;
     entry->used = ++clock;
     entry->found = finds;
-    if (entry->bytes <= budget) insert(entry);
+    if (entry->bytes <= budget) insert(entry, dropped);
     return {resolved, entry->prepared};
 }
 
-void TableResolutions::insert(const std::shared_ptr<Entry>& entry) {
+void TableResolutions::insert(const std::shared_ptr<Entry>& entry, Dropped& dropped) {
     auto& keyed = byKey[entry->memoKey];
     std::size_t keyedBytes = 0u;
     for (const auto& held : keyed) keyedBytes += held->bytes;
@@ -337,6 +338,7 @@ void TableResolutions::insert(const std::shared_ptr<Entry>& entry) {
         bytes -= (*oldest)->bytes;
         (*oldest)->held = false;
         order.erase((*oldest)->at);
+        dropped.push_back(std::move(*oldest));
         keyed.erase(oldest);
         counts.evicted++;
     }
@@ -345,10 +347,10 @@ void TableResolutions::insert(const std::shared_ptr<Entry>& entry) {
     entry->at = order.begin();
     entry->held = true;
     keyed.push_back(entry);
-    while (bytes > budget && order.size() > 1u) evictOldest();
+    while (bytes > budget && order.size() > 1u) evictEntry(order.back(), dropped);
 }
 
-void TableResolutions::evictEntry(const std::shared_ptr<Entry>& target) {
+void TableResolutions::evictEntry(const std::shared_ptr<Entry>& target, Dropped& dropped) {
     const auto entry = target;
     auto& keyed = byKey[entry->memoKey];
     std::erase(keyed, entry);
@@ -356,27 +358,16 @@ void TableResolutions::evictEntry(const std::shared_ptr<Entry>& target) {
     bytes -= entry->bytes;
     entry->held = false;
     order.erase(entry->at);
+    dropped.push_back(entry);
     counts.evicted++;
 }
 
-void TableResolutions::evictOldest() {
-    evictEntry(order.back());
-}
-
-void TableResolutions::evictIdle() {
-    idleCheck = finds + std::max<std::uint64_t>(idleFinds / ResolutionIdleChecks, 1u);
-    auto it = order.end();
-    while (it != order.begin() && order.size() > 1u) {
-        --it;
-        const auto entry = *it;
-        if (finds - entry->found <= idleFinds) break;
-        if (entry->resolved.use_count() > 1) {
-            entry->found = finds;
-            continue;
-        }
-        ++it;
-        evictEntry(entry);
-    }
+void TableResolutions::evictIdle(Dropped& dropped) {
+    const auto& entry = order.back();
+    if (finds - entry->found <= idleFinds) return;
+    if (entry->resolved.use_count() == 1) return evictEntry(entry, dropped);
+    entry->found = finds;
+    order.splice(order.begin(), order, entry->at);
 }
 
 ResolutionCounts TableResolutions::Counts() const {

@@ -18,7 +18,6 @@ namespace AgcDriver::Unified::Tables {
 inline constexpr std::size_t ResolutionKeyEntries = 64;
 inline constexpr std::size_t ResolutionBytes = std::size_t{256} << 20u;
 inline constexpr std::uint64_t ResolutionIdleFinds = 16384;
-inline constexpr std::uint64_t ResolutionIdleChecks = 4;
 
 struct ResolutionCounts {
     std::uint64_t hits = 0;
@@ -88,10 +87,11 @@ private:
         typename Order::iterator at;
     };
 
-    void insert(const std::shared_ptr<Entry>& entry);
-    void evictEntry(const std::shared_ptr<Entry>& target);
-    void evictOldest();
-    void evictIdle();
+    using Dropped = std::vector<std::shared_ptr<Entry>>;
+
+    void insert(const std::shared_ptr<Entry>& entry, Dropped& dropped);
+    void evictEntry(const std::shared_ptr<Entry>& target, Dropped& dropped);
+    void evictIdle(Dropped& dropped);
 
     static constexpr std::size_t KeyLocks = 64;
 
@@ -101,7 +101,6 @@ private:
     bool comparesContent;
     std::uint64_t idleFinds;
     std::uint64_t finds = 0;
-    std::uint64_t idleCheck = 0;
     Order order;
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<Entry>>> byKey;
     std::size_t bytes = 0;

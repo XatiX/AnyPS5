@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -132,6 +133,30 @@ void testIdleResolutionsAreDropped() {
     Expect(memo.Find(info, Snapshot(1u), 3u, counter.Resolve()) == held && counter.calls == afterHeld, "a resolution held elsewhere survives the idle span");
 }
 
+void testIdleResolutionsAreDroppedOneAtATime() {
+    Tables::TableResolutions memo(Tables::ResolutionBytes, true, 32u);
+    Counter counter;
+    const ShaderInfo info;
+    std::uint64_t heldWhileFreed = 0;
+    int freed = 0;
+    const auto resolve = [&] {
+        const auto made = counter.Resolve()();
+        return std::shared_ptr<const ResolvedImageTables>(made.get(), [&, made](const ResolvedImageTables*) {
+            heldWhileFreed = memo.Counts().held;
+            ++freed;
+        });
+    };
+    for (std::uint64_t key = 1; key <= 8u; ++key) static_cast<void>(memo.Find(info, Snapshot(1u), key, resolve));
+    int most = 0;
+    for (int round = 0; round < 64; ++round) {
+        const auto before = freed;
+        static_cast<void>(memo.Find(info, Snapshot(1u), 9u, counter.Resolve()));
+        most = std::max(most, freed - before);
+    }
+    Expect(freed == 8 && most == 1, "a find drops at most one idle resolution");
+    Expect(heldWhileFreed == 1u, "a dropped resolution is freed without the memo's lock");
+}
+
 void testKeyBudgetProtectsOtherKeys() {
     Tables::TableResolutions memo(8192u);
     Counter counter;
@@ -185,6 +210,7 @@ int main() {
     testConcurrentFindsResolveOnce();
     testConcurrentFindsSurviveEviction();
     testIdleResolutionsAreDropped();
+    testIdleResolutionsAreDroppedOneAtATime();
     testKeyBudgetProtectsOtherKeys();
     testSameColumnsHit();
     testContentMatchesNewStorage();
