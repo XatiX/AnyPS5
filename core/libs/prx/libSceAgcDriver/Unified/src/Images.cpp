@@ -550,6 +550,7 @@ void SurfaceTable::MarkReady(Surface& surface, std::uint64_t stamp, std::uint64_
     surface.stamp = stamp;
     surface.imageStamp = imageStamp;
     surface.lastWriter = 0;
+    surface.rawWritten = false;
     watchLife("filled from memory", surface);
     counts.detiled++;
 }

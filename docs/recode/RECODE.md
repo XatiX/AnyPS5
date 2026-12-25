@@ -323,6 +323,15 @@ Optimisations have broken these before, so:
   and both sides are captured (`ShaderMemory::skipsPendingBranch`), on the block paths as well as the
   word path; only a capture that then fails is repeated with waiting.
   Guard: `[recode-owned]` faults a frame stay near zero in the cutscene.
+- **I14. A metadata clear does not touch results a shader wrote without compression.** Symptom: the
+  whole picture dims for one frame, subtitles stay bright. Cause: transient memory is reused, so a
+  write over the CMASK or DCC of an earlier target left a clear pending at the address of an image
+  that compute had since written; the upscaler's read applied it and zeroed the image.
+  Rule: a record written through a descriptor with compression off is `rawWritten` until it is drawn
+  as a target or refilled from memory. A clear found on such a record by a raw read, a write-back or
+  a hand-over is not applied: `Forget` returns its ranges to the early list for the next target (I8).
+  Guard: `testAClearSkipsRawComputeResults`, `testASkippedClearReachesTheNextTarget`
+  (`UnifiedMetadataClears.cpp`); cutscene run with no full-frame dip in brightness.
 
 **Checking a change against these rules**
 

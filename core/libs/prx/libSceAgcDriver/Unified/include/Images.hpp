@@ -111,6 +111,7 @@ struct Surface {
     bool seeded = false;
     bool mirrorStale = false;
     bool speculative = false;
+    bool rawWritten = false;
     bool handedToWrite = false;
     std::uint64_t handedToWriteSerial = 0;
     std::uint64_t mirrorUse = 0;

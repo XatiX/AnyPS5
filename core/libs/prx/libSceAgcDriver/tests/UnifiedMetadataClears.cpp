@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataClears.hpp"
+#include <array>
 #include <cstdint>
 #include <cstdio>
 
@@ -99,9 +100,35 @@ void testUnclearedMemoryIsNotPending() {
     Expect(clears.Pending(0x4270520000u, TargetBytes), "a clear stays with its own target while that target holds the memory");
 }
 
+void testAClearSkipsRawComputeResults() {
+    using Unified::Images::ClearIsStale;
+    using Unified::Images::MetadataAccess;
+    using Unified::Images::MetadataAccessOf;
+    std::array<std::uint32_t, 8> descriptor{};
+    Expect(MetadataAccessOf(descriptor) == MetadataAccess::Raw, "a descriptor without compression ignores the metadata");
+    descriptor[6] = 1u << 21u;
+    Expect(MetadataAccessOf(descriptor) == MetadataAccess::Compressed, "a descriptor with compression reads the metadata");
+    Expect(ClearIsStale(true, MetadataAccess::Raw), "a clear does not cover results written without compression");
+    Expect(!ClearIsStale(false, MetadataAccess::Raw), "a clear covers a surface last drawn as a target");
+    Expect(!ClearIsStale(true, MetadataAccess::Target), "a clear applies when the surface is a target again");
+    Expect(!ClearIsStale(true, MetadataAccess::Compressed), "a clear applies to a read through the metadata");
+}
+
+void testASkippedClearReachesTheNextTarget() {
+    Unified::Images::MetadataClears clears(fakeContext());
+    clears.NoteTarget(cmaskTarget(0x4270580000u, 0x4270940000u));
+    clears.NoteWrite(0x4270940000u, CmaskBytes);
+    clears.Forget(0x4270580000u);
+    Expect(!clears.Pending(0x4270580000u, TargetBytes), "a skipped clear is not pending on the rewritten surface");
+    clears.NoteTarget(cmaskTarget(0x4270580000u, 0x4270940000u));
+    Expect(clears.Pending(0x4270580000u, TargetBytes), "a skipped clear is pending again when the surface becomes a target");
+}
+
 }
 
 int main() {
+    testAClearSkipsRawComputeResults();
+    testASkippedClearReachesTheNextTarget();
     testClearBeforeTheTargetIsKnown();
     testClearOverAnAbandonedTarget();
     testClearsUnderOneAbandonedDccSpan();

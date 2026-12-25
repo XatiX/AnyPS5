@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +37,16 @@ struct MetadataCounts {
     std::uint64_t refused = 0;
     std::uint64_t earlyWrites = 0;
 };
+
+enum class MetadataAccess : std::uint8_t { Target, Compressed, Raw };
+
+[[nodiscard]] constexpr MetadataAccess MetadataAccessOf(std::span<const std::uint32_t, 8> descriptor) noexcept {
+    return ((descriptor[6] >> 21u) & 1u) != 0u ? MetadataAccess::Compressed : MetadataAccess::Raw;
+}
+
+[[nodiscard]] constexpr bool ClearIsStale(bool rawWritten, MetadataAccess access) noexcept {
+    return rawWritten && access == MetadataAccess::Raw;
+}
 
 class MetadataClears {
 public:
