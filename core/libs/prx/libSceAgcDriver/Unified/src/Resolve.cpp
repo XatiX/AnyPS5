@@ -1046,6 +1046,57 @@ struct BuiltDrawJob {
     SrwCondVar doneCv;
 };
 
+class KnownBufferAnalyzer {
+public:
+    static KnownBufferAnalyzer& Get() {
+        static auto* analyzer = new KnownBufferAnalyzer;
+        return *analyzer;
+    }
+
+    void Submit(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t knownDword, std::uint32_t knownCount, std::vector<Graphics::KnownBufferGuestBase> guestBases) {
+        std::lock_guard lock(mutex);
+        if (!started) {
+            std::thread([this] {
+                AgcDriver::DriverDetail::NameDriverThread("rc analysis");
+                run();
+            }).detach();
+            started = true;
+        }
+        queue.push_back({spirv, knownDword, knownCount, std::move(guestBases)});
+        cv.notify_one();
+    }
+
+private:
+    struct Job {
+        ShaderRecompiler::SharedSpirv spirv;
+        std::uint32_t knownDword = 0;
+        std::uint32_t knownCount = 0;
+        std::vector<Graphics::KnownBufferGuestBase> guestBases;
+    };
+
+    void run() {
+        for (;;) {
+            std::optional<Job> job;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return !queue.empty(); });
+                job.emplace(std::move(queue.front()));
+                queue.pop_front();
+            }
+            try {
+                static_cast<void>(Graphics::ShaderAnalyzeKnownBuffers(job->spirv, job->knownDword, job->knownCount, job->guestBases));
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[recode-resolve] shader analysis ahead failed: %s\n", error.what());
+            }
+        }
+    }
+
+    SrwMutex mutex;
+    SrwCondVar cv;
+    std::deque<Job> queue;
+    bool started = false;
+};
+
 class ProgramBuilderPool {
 public:
 
@@ -2493,7 +2544,25 @@ private:
         return resolved;
     }
 
+    static void prepareAnalysis(const StageProgram& stage) {
+        if (stage.result == nullptr || stage.variant == nullptr) return;
+        struct Prepared {
+            const void* result = nullptr;
+            const void* variant = nullptr;
+            const void* plan = nullptr;
+        };
+        static FastTls<std::array<Prepared, 1024>> preparedTls;
+        const auto* plan = stage.capture != nullptr ? stage.capture->plan.get() : nullptr;
+        const auto mixed = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stage.result.get())) * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stage.variant.get())) * 0xbf58476d1ce4e5b9ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plan)) * 0x94d049bb133111ebull);
+        auto& entry = preparedTls.Get()[static_cast<std::size_t>(mixed >> 54u)];
+        if (entry.result == stage.result.get() && entry.variant == stage.variant.get() && entry.plan == plan) return;
+        const auto& bindings = stage.variant->info.bindings;
+        KnownBufferAnalyzer::Get().Submit(stage.result->spirv, bindings.KnownBufferDword(), bindings.knownBufferCount, Graphics::CollectKnownBufferGuestBases(stage.variant->info, plan));
+        entry = {stage.result.get(), stage.variant.get(), plan};
+    }
+
     void prepareTables(ProgramSet& programs) {
+        for (const auto& stage : programs.stages) prepareAnalysis(stage);
         if (!memoizesTables()) return;
         for (auto& stage : programs.stages) {
             if (stage.capture == nullptr || stage.variant == nullptr || stage.result == nullptr || !stage.result->directHeap) continue;

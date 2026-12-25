@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include <shared_mutex>
@@ -227,21 +229,31 @@ SpirvKnownBufferAnalysis analyzeKnownBuffersCached(const ShaderRecompiler::Share
 #else
     static std::mutex mutex;
 #endif
-    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t>, SpirvKnownBufferAnalysis> known;
+    struct Slot {
+        std::mutex mutex;
+        std::optional<SpirvKnownBufferAnalysis> analysis;
+    };
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t>, std::shared_ptr<Slot>> known;
     const auto hash = spirv.ContentHash();
     const std::tuple key{hash.low, hash.high, knownBufferDword, knownBufferCount, hashGuestBases(guestBases)};
+    std::shared_ptr<Slot> slot;
     {
 #if ANYPS5_UNIFIED
         std::shared_lock lock(mutex);
 #else
         std::lock_guard lock(mutex);
 #endif
-        if (const auto found = known.find(key); found != known.end()) return found->second;
+        if (const auto found = known.find(key); found != known.end()) slot = found->second;
     }
-    const auto analysis = SpirvAnalyzeKnownBuffers(spirv.Words(), knownBufferDword, knownBufferCount, guestBases);
-    std::lock_guard lock(mutex);
-    known.emplace(key, analysis);
-    return analysis;
+    if (slot == nullptr) {
+        std::lock_guard lock(mutex);
+        auto& held = known[key];
+        if (held == nullptr) held = std::make_shared<Slot>();
+        slot = held;
+    }
+    std::lock_guard lock(slot->mutex);
+    if (!slot->analysis.has_value()) slot->analysis = SpirvAnalyzeKnownBuffers(spirv.Words(), knownBufferDword, knownBufferCount, guestBases);
+    return *slot->analysis;
 }
 
 }
