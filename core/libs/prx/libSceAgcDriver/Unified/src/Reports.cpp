@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/InterfaceHistory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/HeapSampler.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -209,7 +210,7 @@ std::string memoryLine() {
         owned += gpuOwnedLine;
         owned += "[recode-gpu-owned] landing uploads skipped over later GPU writes: " + std::to_string(Mirror::SkippedUploadBytes() >> 10) + " KiB; CPU faults on records not yet written back: " + std::to_string(core.imageFaults) + " reads, " + std::to_string(core.imageWriteFaults) + " writes; view lookups that waited: " + std::to_string(Mirror::ViewWaits().waited) + " (" + std::to_string(Mirror::ViewWaits().found) + " found, " + std::to_string(Mirror::ViewWaits().microseconds / 1000u) + " ms); writes taken in pieces: " + std::to_string(core.pieceWrites) + ", writes over pages already GPU-owned taken without the lock: " + std::to_string(core.quietOwnedTakes) + ", consumes with no dirty page answered without the lock: " + std::to_string(core.quietConsumes) + ", outside the second view on pages already GPU-owned: " + std::to_string(core.ownedUnviewedBytes >> 10) + " KiB; parked faults waited " + std::to_string(core.parkNanoseconds / 1000000u) + " ms, their landings waited for the GPU " + std::to_string(core.resolveWaits) + " times (" + std::to_string(core.resolveWaitNanoseconds / 1000000u) + " ms) and read " + std::to_string(core.resolveReadPages) + " mirror pages (" + std::to_string(core.resolveReadNanoseconds / 1000000u) + " ms); diff landings: " + std::to_string(core.diffChainedBytes) + " bytes behind an older landing, " + std::to_string(core.diffForeignBytes) + " bytes left unlike the mirror; unchanged faults: " + std::to_string(core.unchangedFaults) + " (" + std::to_string(core.unchangedOpenPromotions) + " opened, " + std::to_string(core.unchangedOpenRevocations) + " revoked); unwritten owned reads: " + std::to_string(core.unwrittenOwnedReads) + "\n";
     }
-    return std::string(line) + eventLine + ResidencyService::Get().Line() + owned + UploadClash::Line() + MetadataWatch::Line() + frameLine() + footprintLine() + HeapSampler::Report() + FaultSites::Line();
+    return std::string(line) + eventLine + ResidencyService::Get().Line() + owned + UploadClash::Line() + MetadataWatch::Line() + frameLine() + footprintLine() + HeapSampler::Report() + FaultSites::Line() + InterfaceHistory::Line();
 }
 
 }

@@ -67,6 +67,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/include/HostWrites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/InterfaceHistory.hpp"
 #endif
 
 namespace AgcDriver::DriverDetail {
@@ -2902,6 +2903,10 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
     }
 }
 
+void SubmitBackgroundPreparation(std::function<void()> task) {
+    RegistrationPreparePool::Instance().SubmitBackground(std::move(task));
+}
+
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program);
 }
@@ -3696,6 +3701,9 @@ void Driver::RegisterShader(const Shader* shader) {
     }
     transaction.Commit();
     if (preparation != nullptr) PrepareRegisteredInBackground(published, std::move(preparation));
+#if ANYPS5_UNIFIED
+    Unified::InterfaceHistory::Registered(published, localDevice);
+#endif
 }
 
 }

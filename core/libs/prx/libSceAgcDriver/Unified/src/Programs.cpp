@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/InterfaceHistory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
@@ -1238,6 +1239,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
         const HostStall::ClockPauseScope clockPause;
         auto handle = prepare();
         if (handle != nullptr) noteShaderPrepared(keyHash);
+        if (handle != nullptr && !probed) InterfaceHistory::NoteUse(snapshot, codeOffset, request);
         return handle;
     };
     static const bool enabled = std::getenv("APS5_RECODE_NO_PREPARE_MEMO") == nullptr;
