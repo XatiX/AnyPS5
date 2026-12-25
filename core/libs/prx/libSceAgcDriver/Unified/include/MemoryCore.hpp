@@ -275,12 +275,22 @@ public:
     std::vector<DirtyRange> ConsumeDirty(DeferredConsumeWork* deferred = nullptr, void (*onPublishBegin)(void*) = nullptr, void* onPublishContext = nullptr);
     static std::string ConsumeReport();
     std::vector<DirtyRange> ConsumeDirtyQuick();
-    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr);
+    std::vector<DirtyRange> ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck = false, VertexPageHashes* vertex = nullptr, DeferredConsumeWork* deferred = nullptr, std::uint64_t busyFloor = 0u);
     void FinishConsume(const DeferredConsumeWork& deferred);
     void BumpConsumeEpoch() {
         consumeEpoch.fetch_add(1, std::memory_order_release);
-        busyCheckEpoch.fetch_add(1, std::memory_order_release);
+        const auto epoch = busyCheckEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+        for (auto prev = busyFloorEpoch.load(std::memory_order_relaxed); prev < epoch && !busyFloorEpoch.compare_exchange_weak(prev, epoch, std::memory_order_release, std::memory_order_relaxed);) {
+        }
     }
+    void NoteSubmissionEpoch(std::uint64_t submission);
+    class RecordingSubmission {
+    public:
+        explicit RecordingSubmission(std::uint64_t submission);
+        ~RecordingSubmission() { recordingEpoch().Get() = 0u; }
+        RecordingSubmission(const RecordingSubmission&) = delete;
+        RecordingSubmission& operator=(const RecordingSubmission&) = delete;
+    };
     void BumpStateEpoch() { consumeEpoch.fetch_add(1, std::memory_order_release); }
     void InvalidateBusyCheckedIn(std::uint64_t address, std::uint64_t size) {
         if (size != 0u && pages.HasBusyCheckedIn(address, size)) pages.ClearBusyChecked(address, size);
@@ -288,6 +298,10 @@ public:
     }
     [[nodiscard]] std::uint64_t ConsumeEpoch() const { return consumeEpoch.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t BusyCheckEpoch() const { return busyCheckEpoch.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t BusyCheckFloor() const {
+        const auto recording = recordingEpoch().Get();
+        return recording == 0u ? BusyCheckEpoch() : std::max(recording, busyFloorEpoch.load(std::memory_order_acquire));
+    }
     [[nodiscard]] std::uint64_t WriteFaultEpoch() const noexcept { return writeFaultEpoch.load(std::memory_order_acquire); }
     void AdvanceFrame();
     void MarkGpuOwned(std::uint64_t address, std::uint64_t size);
@@ -491,7 +505,15 @@ private:
     };
     std::array<ReadablePageEntry, FastCacheSlots> readablePageFast{};
     std::atomic<std::uint64_t> consumeEpoch{1};
+    struct SubmissionEpoch {
+        std::atomic<std::uint64_t> submission{0};
+        std::atomic<std::uint64_t> epoch{0};
+    };
+    static constexpr std::size_t SubmissionEpochSlots = 4096u;
     std::atomic<std::uint64_t> busyCheckEpoch{1};
+    std::atomic<std::uint64_t> busyFloorEpoch{1};
+    static FastTlsScalar& recordingEpoch();
+    std::array<SubmissionEpoch, SubmissionEpochSlots> submissionEpochs{};
     std::atomic<std::uint64_t> writeFaultEpoch{1};
     std::unordered_map<std::uint64_t, std::uint64_t> collectHashes;
     std::atomic<std::uint64_t> readableGen{0};

@@ -789,6 +789,27 @@ void testHostWriteScopedBusyInvalidation() {
     Expect(dirtyA.size() == 1u && dirtyA[0].address == pageA && dirtyA[0].size == PageBytes, "ConsumeDirtyIn detects host write to busy page A");
     std::memcpy(stagedA.data(), reinterpret_cast<const void*>(pageA), PageBytes);
     core.StageBusy(pageA, stagedA);
+    core.NoteSubmissionEpoch(71u);
+    Expect(core.ConsumeDirtyIn(spanB, true).empty(), "page B is unchanged after submission 71");
+    core.NoteSubmissionEpoch(72u);
+    {
+        const MemoryCore::RecordingSubmission recording(71u);
+        Expect(core.Pages().AlreadyCheckedIn(spanB, core.BusyCheckFloor()), "a later submission leaves the check good for submission 71");
+    }
+    Expect(core.BusyCheckFloor() == core.BusyCheckEpoch(), "outside a recorded operation the floor is the current epoch");
+    {
+        const MemoryCore::RecordingSubmission recording(72u);
+        Expect(!core.Pages().AlreadyCheckedIn(spanB, core.BusyCheckFloor()), "submission 72 checks page B again");
+    }
+    {
+        const MemoryCore::RecordingSubmission recording(73u);
+        Expect(core.BusyCheckFloor() == core.BusyCheckEpoch(), "an unknown submission uses the current epoch");
+    }
+    {
+        const MemoryCore::RecordingSubmission recording(71u);
+        core.BumpConsumeEpoch();
+        Expect(!core.Pages().AlreadyCheckedIn(spanB, core.BusyCheckFloor()), "a finished wait makes submission 71 check page B again");
+    }
     core.BumpConsumeEpoch();
     Expect(core.ConsumeDirtyIn(spanA, true).empty() && core.ConsumeDirtyIn(spanB, true).empty(), "re-mark pages A and B checked before StageBusy and ForgetBusy");
     const auto epochMid = core.BusyCheckEpoch();

@@ -356,6 +356,15 @@ Optimisations have broken these before, so:
   Guard: `testHtileFillsAreFoundByAddress`, `testOneNonZeroClearEndsReadsAsZero`
   (`UnifiedDepthHtile.cpp`), the cleared-depth case in `testLifecycle` (`UnifiedGpuImages.cpp`).
 
+- **I16. A busy page counts as checked only for submissions made before the check.** A draw may skip a
+  busy page if the page was checked after the draw's own submission entered `Submit`; it need not be the
+  newest check. A finished wait on a label the game wrote, a pipeline park, a frame end and the 8 ms
+  safety step raise the floor for every submission (`BumpConsumeEpoch`); a new submission raises it only
+  for itself (`NoteSubmissionEpoch`). Any new place where the game can hand data to work already
+  submitted must call `BumpConsumeEpoch`, or draws read old bytes. Only code that records an operation
+  may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. Tests:
+  `testBusyCheckServesEarlierFloors`, and the submission cases in `UnifiedProtector.cpp`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

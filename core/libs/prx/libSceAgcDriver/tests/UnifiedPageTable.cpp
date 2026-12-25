@@ -795,6 +795,47 @@ void testAlreadyCheckedInAndLoopHooks() {
     Expect(dirtyOut.size() == 1u && !skippedBusy, "DirtyRangesIn reports newly written non-busy sibling page in same region");
 }
 
+void testBusyCheckServesEarlierFloors() {
+    PageTable table;
+    armed(table, 16);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> first{{{Base, PageBytes}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> second{{{Base + PageBytes, PageBytes}}};
+    std::vector<ProtectionChange> changes;
+    for (int frame = 0; frame < 4; ++frame) {
+        table.AdvanceFrame();
+        static_cast<void>(table.HandleWrite(Base, changes));
+        static_cast<void>(table.HandleWrite(Base + PageBytes, changes));
+        static_cast<void>(table.ConsumeDirty(changes));
+    }
+    Expect(table.HasBusyIn(Base, PageBytes) && table.HasBusyIn(Base + PageBytes, PageBytes), "floor setup promotes both pages to busy");
+    static int checks = 0;
+    checks = 0;
+    PageTable::ConsumeCallbacks cb{};
+    cb.written = [](void*, std::uint64_t, bool, std::size_t) -> bool { ++checks; return false; };
+    cb.skipBusyEpoch = 30u;
+    cb.busyFloor = 22u;
+    static_cast<void>(table.ConsumeDirtyIn(first, changes, cb));
+    Expect(checks == 1 && table.AlreadyCheckedIn(first, 22u) && table.AlreadyCheckedIn(first, 30u), "a check serves every submission made before it");
+    Expect(!table.AlreadyCheckedIn(first, 31u), "a check does not serve a later submission");
+    cb.skipBusyEpoch = 33u;
+    cb.busyFloor = 25u;
+    static_cast<void>(table.ConsumeDirtyIn(first, changes, cb));
+    static_cast<void>(table.ConsumeDirtyIn(second, changes, cb));
+    Expect(checks == 2 && table.AlreadyCheckedIn(first, 25u) && table.AlreadyCheckedIn(second, 25u), "a later check of a neighbour keeps the page checked before it");
+    Expect(!table.AlreadyCheckedIn(second, 31u), "a neighbour added to an older check is not newer than it");
+    cb.busyFloor = 31u;
+    static_cast<void>(table.ConsumeDirtyIn(first, changes, cb));
+    Expect(checks == 3 && table.AlreadyCheckedIn(first, 33u) && !table.AlreadyCheckedIn(second, 25u), "a newer floor checks again and starts the region over");
+    cb.written = [](void*, std::uint64_t, bool, std::size_t) -> bool { ++checks; return true; };
+    cb.skipBusyEpoch = 40u;
+    cb.busyFloor = 38u;
+    Expect(table.ConsumeDirtyIn(first, changes, cb).size() == 1u && table.AlreadyCheckedIn(first, 38u), "a changed page is uploaded once for the submissions made before the check");
+    Expect(table.ConsumeDirtyIn(first, changes, cb).empty() && checks == 4, "the same submissions do not check a changed page twice");
+    cb.busyFloor = 41u;
+    cb.skipBusyEpoch = 41u;
+    Expect(table.ConsumeDirtyIn(first, changes, cb).size() == 1u && checks == 5, "the next submission finds the page's next change");
+}
+
 void testUnprovenPageMarkedBusyCheckedInSameEpoch() {
     PageTable table;
     static std::uint64_t hashCalls = 0;
@@ -832,6 +873,7 @@ void testUnprovenPageMarkedBusyCheckedInSameEpoch() {
 }
 
 int main() {
+    testBusyCheckServesEarlierFloors();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();
     testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();

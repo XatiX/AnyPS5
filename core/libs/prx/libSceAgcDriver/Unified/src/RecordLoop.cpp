@@ -910,6 +910,7 @@ public:
     void Step(Item item) {
         if (renderingStopped) return;
         requireResidency(item.operation.submission);
+        const MemoryCore::RecordingSubmission recordingSubmission(item.operation.submission);
         auto& progress = *busy;
         stage("operation");
         lastWork = TickClock::now();

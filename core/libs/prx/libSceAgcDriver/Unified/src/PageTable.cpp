@@ -779,6 +779,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
     regionsScratch.clear();
     slotsScratch.clear();
     const auto skipEpoch = callbacks.skipBusyEpoch;
+    const auto busyFloor = callbacks.busyFloor != 0u ? std::min(callbacks.busyFloor, skipEpoch) : skipEpoch;
     for (const auto& [first, end] : mergedSpans) {
         for (auto page = first; page < end;) {
             auto* region = regionOf(page, false);
@@ -797,7 +798,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
             }
             if (region != nullptr && region->dirtyPages.load(std::memory_order_relaxed) != 0) {
                 const auto regionBase = (page / RegionPages) * RegionPages;
-                const bool hasSkip = skipEpoch != 0u && region->busyCheckedEpoch.load(std::memory_order_relaxed) == skipEpoch;
+                const bool hasSkip = skipEpoch != 0u && region->busyCheckedEpoch.load(std::memory_order_relaxed) >= busyFloor;
                 for (auto at = slot; at < stop;) {
                     const auto word = at / 64u;
                     const auto bitOffset = at % 64u;
@@ -857,7 +858,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
         if (wasUnproven) {
             std::uint64_t now = 0;
             if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) {
-                if (skipEpoch != 0u) markBusyChecked(*region, slot, skipEpoch);
+                if (skipEpoch != 0u) markBusyChecked(*region, slot, skipEpoch, busyFloor);
                 continue;
             }
         }
@@ -875,7 +876,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
                     if (callbacks.unchanged != nullptr) callbacks.unchanged->push_back(page);
                     continue;
                 }
-                if (skipEpoch != 0u && !wasUnproven && !unreadable) markBusyChecked(*region, slot, skipEpoch);
+                if (skipEpoch != 0u && !wasUnproven && !unreadable) markBusyChecked(*region, slot, skipEpoch, busyFloor);
                 continue;
             }
             if (pageGpuWritten) {
@@ -886,7 +887,10 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
                 setState(page, PageState::CpuClean);
                 appendChange(changes, page, Protection::ReadOnly);
             } else {
-                if (skipEpoch != 0u) markBusyChanged(*region, slot, skipEpoch);
+                if (skipEpoch != 0u) {
+                    if (callbacks.busyFloor != 0u) markBusyChecked(*region, slot, skipEpoch, busyFloor);
+                    else markBusyChanged(*region, slot, skipEpoch, busyFloor);
+                }
                 region->lastConsume[slot] = epoch;
                 if (streams) noteStreamWrite(*region, page);
             }
@@ -1559,7 +1563,7 @@ bool PageTable::needsConsumeLocked(std::uint64_t address, std::uint64_t size) co
     return false;
 }
 
-void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount, std::uint64_t skipBusyEpoch, bool* skippedBusy) const {
+void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount, std::uint64_t busyFloor, bool* skippedBusy) const {
     dirty.clear();
     if (skippedBusy != nullptr) *skippedBusy = false;
     if (ranges.empty()) return;
@@ -1582,7 +1586,7 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                 const auto slot = static_cast<std::size_t>(page - regionStart);
                 const auto stop = static_cast<std::size_t>(pageEnd - regionStart);
                 bool regionDirty = false;
-                if (skipBusyEpoch == 0u) {
+                if (busyFloor == 0u) {
                     regionDirty = DirtyScan(region, DirtyScan::Mode::All).any(slot, stop);
                 } else if (slot < stop) {
                     const bool opening = region.openingPages.load(std::memory_order_acquire) != 0u;
@@ -1590,7 +1594,8 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                     const bool listed = faulted || region.dirtyPages.load(std::memory_order_acquire) != 0u;
                     const bool watched = faulted || listed || region.watchedPages.load(std::memory_order_acquire) != 0u;
                     if (faulted || listed || watched) {
-                        const bool hasSkip = listed && region.busyCheckedEpoch.load(std::memory_order_acquire) == skipBusyEpoch;
+                        const auto checkedEpoch = listed ? region.busyCheckedEpoch.load(std::memory_order_acquire) : std::uint64_t{0};
+                        const bool hasSkip = checkedEpoch >= busyFloor;
                         const auto firstWord = slot / 64u;
                         const auto lastWord = (stop - 1u) / 64u;
                         bool maskedAny = false;
@@ -1617,7 +1622,7 @@ void PageTable::DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint
                         }
                         if (!regionDirty && hasSkip) {
                             std::atomic_thread_fence(std::memory_order_acquire);
-                            if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != skipBusyEpoch) {
+                            if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != checkedEpoch) {
                                 regionDirty = true;
                             } else if (maskedAny && skippedBusy != nullptr) {
                                 *skippedBusy = true;
@@ -1673,7 +1678,7 @@ bool PageTable::NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t
     return true;
 }
 
-bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t skipBusyEpoch, std::uint64_t pageLimit) const {
+bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit) const {
     std::uint64_t total = 0;
     for (const auto& [address, size] : spans) {
         if (size == 0u) continue;
@@ -1695,7 +1700,8 @@ bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::u
                 const bool listed = faulted || region.dirtyPages.load(std::memory_order_acquire) != 0u;
                 const bool watched = faulted || listed || region.watchedPages.load(std::memory_order_acquire) != 0u;
                 if (!faulted && !listed && !watched) return false;
-                const bool hasSkip = skipBusyEpoch != 0u && listed && region.busyCheckedEpoch.load(std::memory_order_acquire) == skipBusyEpoch;
+                const auto checkedEpoch = busyFloor != 0u && listed ? region.busyCheckedEpoch.load(std::memory_order_acquire) : std::uint64_t{0};
+                const bool hasSkip = checkedEpoch != 0u && checkedEpoch >= busyFloor;
                 const auto firstWord = slot / 64u;
                 const auto lastWord = (stop - 1u) / 64u;
                 for (auto word = firstWord; word <= lastWord; ++word) {
@@ -1714,7 +1720,7 @@ bool PageTable::AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::u
                 }
                 if (hasSkip) {
                     std::atomic_thread_fence(std::memory_order_acquire);
-                    if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != skipBusyEpoch) return true;
+                    if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != checkedEpoch) return true;
                 }
                 return false;
             })) return false;

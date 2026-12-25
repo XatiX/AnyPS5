@@ -1139,12 +1139,34 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     return narrowed;
 }
 
-std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, DeferredConsumeWork* deferred) {
+void MemoryCore::NoteSubmissionEpoch(std::uint64_t submission) {
+    const auto epoch = busyCheckEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    auto& slot = submissionEpochs[submission % SubmissionEpochSlots];
+    slot.submission.store(0u, std::memory_order_release);
+    slot.epoch.store(epoch, std::memory_order_release);
+    slot.submission.store(submission, std::memory_order_release);
+}
+
+MemoryCore::RecordingSubmission::RecordingSubmission(std::uint64_t submission) {
+    auto& core = Get();
+    const auto& slot = core.submissionEpochs[submission % SubmissionEpochSlots];
+    if (submission == 0u || slot.submission.load(std::memory_order_acquire) != submission) return;
+    const auto epoch = slot.epoch.load(std::memory_order_acquire);
+    if (slot.submission.load(std::memory_order_acquire) == submission) recordingEpoch().Get() = epoch;
+}
+
+FastTlsScalar& MemoryCore::recordingEpoch() {
+    static FastTlsScalar epoch;
+    return epoch;
+}
+
+std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, DeferredConsumeWork* deferred, std::uint64_t busyFloor) {
     static const bool alwaysLocked = std::getenv("APS5_RECODE_LOCKED_CONSUMES") != nullptr;
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!alwaysLocked && !rehashEveryDraw) {
         const auto fastEpoch = busyCheckEpoch.load(std::memory_order_acquire);
-        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastEpoch, 262144u) && busyCheckEpoch.load(std::memory_order_acquire) == fastEpoch) {
+        const auto fastFloor = busyFloor != 0u ? busyFloor : fastEpoch;
+        if (fastEpoch != 0u && pages.AlreadyCheckedIn(spans, fastFloor, 262144u) && (busyFloor != 0u || busyCheckEpoch.load(std::memory_order_acquire) == fastEpoch)) {
             quietConsumes.fetch_add(1, std::memory_order_relaxed);
             return {};
         }
@@ -1256,7 +1278,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     if (pages.AnyWatched()) pollWatchedRuns(pages.WatchedRunsIn(spans), watchedRanges, fallbackRearm);
     const auto skipBusyEpoch = rehashEveryDraw ? 0u : busyCheckEpoch.load(std::memory_order_acquire);
     std::vector<std::uint64_t> unchanged;
-    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn, skipBusyEpoch, &ctx.lastUnreadable, &unchanged, loopBeginFn, loopEndFn};
+    const PageTable::ConsumeCallbacks callbacks{&ctx, writtenFn, prepareFn, skipBusyEpoch, busyFloor, &ctx.lastUnreadable, &unchanged, loopBeginFn, loopEndFn};
     const auto tableStart = costs ? readCostNow() : 0;
     auto ranges = [&] {
         const ProbeReadGuard probeGuard;

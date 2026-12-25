@@ -2335,9 +2335,9 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
     if (!quiet && quietFirst && !copiesSmall && !rehashEveryDraw && (!copiesInputs() || bytes > InputCopyLimitBytes)) {
         auto& core = MemoryCore::Get();
-        const auto busyEpoch = core.BusyCheckEpoch();
+        const auto busyFloor = core.BusyCheckFloor();
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
-        if (busyEpoch != 0u && pages.AlreadyCheckedIn(checkSpan, busyEpoch, 262144u) && core.BusyCheckEpoch() == busyEpoch) {
+        if (busyFloor != 0u && pages.AlreadyCheckedIn(checkSpan, busyFloor, 262144u) && core.BusyCheckFloor() == busyFloor) {
             source = InputSource::Mirrored;
             return input;
         }
@@ -2348,7 +2348,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
     if (consumes && gpu && !liveGpu && !quiet) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
         if (!pages.NoDirtyIn(dirtySpan, 32768u)) {
-            static_cast<void>(RouteMemory::ConsumeIn(dirtySpan, true));
+            static_cast<void>(RouteMemory::ConsumeIn(dirtySpan, true, nullptr, MemoryCore::Get().BusyCheckFloor()));
         }
     }
     const bool dirty = consumes && !gpu && !quiet && (quietFirst || !pages.CleanIn(address, bytes));
@@ -2377,7 +2377,7 @@ std::optional<DrawInput> drawInput(const Context& context, std::uint64_t address
 #else
             static_cast<void>(vertex);
 #endif
-            static_cast<void>(RouteMemory::ConsumeIn(range, true, hashes));
+            static_cast<void>(RouteMemory::ConsumeIn(range, true, hashes, MemoryCore::Get().BusyCheckFloor()));
             inputConsumes().fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -5694,9 +5694,9 @@ private:
             bool alreadyChecked = false;
             if (checkQuiet && !quiet && !rehashEveryDraw) {
                 auto& core = MemoryCore::Get();
-                const auto busyEpoch = core.BusyCheckEpoch();
+                const auto busyFloor = core.BusyCheckFloor();
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{address, bytes}}};
-                if (busyEpoch != 0u && pageState.AlreadyCheckedIn(checkSpan, busyEpoch, 262144u) && core.BusyCheckEpoch() == busyEpoch) {
+                if (busyFloor != 0u && pageState.AlreadyCheckedIn(checkSpan, busyFloor, 262144u) && core.BusyCheckFloor() == busyFloor) {
                     alreadyChecked = true;
                 }
             }
@@ -5823,7 +5823,7 @@ private:
                 const bool needsMirrorMerge = cpuDirty || (gpuWritten && !quiet && !alreadyChecked && (checkQuiet || !pageState.QuietIn(address, bytes)));
                 if (needsMirrorMerge && pageState.NoGpuOwnedIn(address, bytes) && !gpuPending(address, bytes) && (context.recorder == nullptr || !context.recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes)))) {
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> dirtySpan{{{address, bytes}}};
-                    if (!pageState.NoDirtyIn(dirtySpan, 32768u) && RouteMemory::ConsumeIn(dirtySpan, true) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
+                    if (!pageState.NoDirtyIn(dirtySpan, 32768u) && RouteMemory::ConsumeIn(dirtySpan, true, nullptr, MemoryCore::Get().BusyCheckFloor()) != 0u && context.recorder != nullptr && !context.recorder->RenderPassOpen()) {
                         std::vector<std::shared_ptr<void>> kept;
                         static_cast<void>(RouteMemory::RecordUploads(context.recorder->Commands(), kept));
                         for (auto& object : kept) context.recorder->Keep(std::move(object));
@@ -7066,9 +7066,9 @@ private:
                 if (span.bytes <= KnownCopyLimitBytes && !pages.QuietIn(span.address, span.bytes)) {
                     static const bool rehashEveryDraw = std::getenv("APS5_RECODE_REHASH_EVERY_DRAW") != nullptr;
                     auto& core = MemoryCore::Get();
-                    const auto busyEpoch = rehashEveryDraw ? std::uint64_t{0} : core.BusyCheckEpoch();
+                    const auto busyFloor = rehashEveryDraw ? std::uint64_t{0} : core.BusyCheckFloor();
                     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> checkSpan{{{span.address, span.bytes}}};
-                    if (busyEpoch == 0u || !pages.AlreadyCheckedIn(checkSpan, busyEpoch, 262144u) || core.BusyCheckEpoch() != busyEpoch) return KnownEmit::Derive;
+                    if (busyFloor == 0u || !pages.AlreadyCheckedIn(checkSpan, busyFloor, 262144u) || core.BusyCheckFloor() != busyFloor) return KnownEmit::Derive;
                 }
                 if (ownedEntry.gpuWrittenEpoch != currentGpuWrittenEpoch) {
                     if (pages.GpuWrittenIn(span.address, std::max(span.bytes, KnownReadableBytes))) return KnownEmit::Derive;
@@ -15594,12 +15594,12 @@ private:
         if (!alreadyFiltered && !rehashEveryDraw) {
             auto& core = MemoryCore::Get();
             const auto& pages = core.Pages();
-            const auto epoch = core.BusyCheckEpoch();
-            if (epoch != 0u) {
+            const auto floor = core.BusyCheckFloor();
+            if (floor != 0u) {
                 std::size_t kept = 0;
                 for (const auto& range : ranges) {
                     if (range.second == 0u) continue;
-                    if (pages.AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), epoch, CleanConsumePageLimit) && core.BusyCheckEpoch() == epoch) {
+                    if (pages.AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&range, 1u), floor, CleanConsumePageLimit) && core.BusyCheckFloor() == floor) {
                         continue;
                     }
                     ranges[kept++] = range;
@@ -15608,7 +15608,7 @@ private:
                 if (ranges.empty()) return 0;
             }
         }
-        return RouteMemory::ConsumeIn(ranges, true);
+        return RouteMemory::ConsumeIn(ranges, true, nullptr, rehashEveryDraw ? std::uint64_t{0} : MemoryCore::Get().BusyCheckFloor());
     }
 
     struct StoresThroughAddrEntry {
@@ -15782,11 +15782,11 @@ private:
         const auto filterStart = costs ? TickClock::now() : TickClock::time_point{};
         const auto quietBefore = totals.quietDecodeReads;
         const auto lockedBefore = totals.lockedDecodeReads;
-        const auto busyEpoch = !rehashEveryDraw && quietFirst ? core.BusyCheckEpoch() : std::uint64_t{0};
+        const auto busyFloor = !rehashEveryDraw && quietFirst ? core.BusyCheckFloor() : std::uint64_t{0};
         bool skippedBusy = false;
-        pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, busyEpoch, &skippedBusy);
-        bool filteredInScan = busyEpoch != 0u;
-        if (skippedBusy && core.BusyCheckEpoch() != busyEpoch) {
+        pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, busyFloor, &skippedBusy);
+        bool filteredInScan = busyFloor != 0u;
+        if (skippedBusy && core.BusyCheckFloor() != busyFloor) {
             totals.quietDecodeReads = quietBefore;
             totals.lockedDecodeReads = lockedBefore;
             pages.DirtyRangesIn(largeKnownReadsScratch, quietFirst, dirtyDecodeReadsScratch, totals.quietDecodeReads, totals.lockedDecodeReads, 0u, nullptr);

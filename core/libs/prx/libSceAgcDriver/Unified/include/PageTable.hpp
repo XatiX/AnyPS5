@@ -138,6 +138,7 @@ public:
         bool (*written)(void* context, std::uint64_t page, bool proven, std::size_t pageIndex) = nullptr;
         void (*prepare)(void* context, std::span<const std::uint64_t> pages, std::span<const std::uint8_t> checkMask) = nullptr;
         std::uint64_t skipBusyEpoch = 0u;
+        std::uint64_t busyFloor = 0u;
         bool* lastUnreadable = nullptr;
         std::vector<std::uint64_t>* unchanged = nullptr;
         void (*onLoopBegin)(void* context) = nullptr;
@@ -168,10 +169,10 @@ public:
     void Collect(std::uint64_t address, std::uint64_t size, WrittenRun written, void* context, const WriteCheck& changed = {});
     [[nodiscard]] bool RegionDirty(std::uint64_t address) const;
     [[nodiscard]] bool QuietIn(std::uint64_t address, std::uint64_t bytes) const;
-    void DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount, std::uint64_t skipBusyEpoch = 0u, bool* skippedBusy = nullptr) const;
+    void DirtyRangesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool quietFirst, std::vector<std::pair<std::uint64_t, std::uint64_t>>& dirty, std::uint64_t& quietCount, std::uint64_t& lockedCount, std::uint64_t busyFloor = 0u, bool* skippedBusy = nullptr) const;
     [[nodiscard]] bool GpuOwnedQuiet(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool NoDirtyIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t pageLimit) const;
-    [[nodiscard]] bool AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t skipBusyEpoch, std::uint64_t pageLimit = 262144u) const;
+    [[nodiscard]] bool AlreadyCheckedIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, std::uint64_t busyFloor, std::uint64_t pageLimit = 262144u) const;
     [[nodiscard]] bool NoFaultsIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 32768u) const;
     [[nodiscard]] bool NoFreshDirtyIn(std::uint64_t address, std::uint64_t size, std::uint64_t pageLimit = 262144u, bool includeWatched = true) const;
     [[nodiscard]] bool HasBusyIn(std::uint64_t address, std::uint64_t size) const;
@@ -370,15 +371,15 @@ private:
         region.busyChangedInEpoch.fill(0u);
         region.busyCheckedEpoch.store(epoch, std::memory_order_release);
     }
-    static void markBusyChecked(Region& region, std::size_t slot, std::uint64_t epoch) {
-        if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != epoch) {
+    static void markBusyChecked(Region& region, std::size_t slot, std::uint64_t epoch, std::uint64_t floor) {
+        if (region.busyCheckedEpoch.load(std::memory_order_relaxed) < floor) {
             resetBusyChecked(region, epoch);
         }
         const auto bit = std::uint64_t{1} << (slot % 64u);
         if ((region.busyChangedInEpoch[slot / 64u] & bit) == 0u) region.busyChecked[slot / 64u].fetch_or(bit, std::memory_order_release);
     }
-    static void markBusyChanged(Region& region, std::size_t slot, std::uint64_t epoch) {
-        if (region.busyCheckedEpoch.load(std::memory_order_relaxed) != epoch) {
+    static void markBusyChanged(Region& region, std::size_t slot, std::uint64_t epoch, std::uint64_t floor) {
+        if (region.busyCheckedEpoch.load(std::memory_order_relaxed) < floor) {
             resetBusyChecked(region, epoch);
         }
         const auto bit = std::uint64_t{1} << (slot % 64u);

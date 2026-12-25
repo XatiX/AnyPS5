@@ -728,13 +728,13 @@ void ConsumeNow() {
     if (Active()) consumeMemory();
 }
 
-std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex) {
+std::size_t ConsumeIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans, bool skipQuietCheck, VertexPageHashes* vertex, std::uint64_t busyFloor) {
     if (!Active() || !Installed() || !Mirror::WritesEnabled()) return 0;
     MemoryCore::DeferredConsumeWork deferred;
     std::vector<DirtyRange> ranges;
     {
         const ConsumePublishScope publishScope;
-        ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred);
+        ranges = spans.empty() ? MemoryCore::Get().ConsumeDirtyQuick() : MemoryCore::Get().ConsumeDirtyIn(spans, skipQuietCheck, vertex, &deferred, busyFloor);
         if (!ranges.empty()) {
             const auto upload = MemoryCore::Get().WithoutGpuWritten(ranges);
             UploadClash::CheckUploads(upload);

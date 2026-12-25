@@ -148,9 +148,10 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
     if (submission.suspend || submission.commands.empty()) return;
     FrameTimeline::NoteSubmission(!submission.flips.empty());
     FrameTimeline::NoteSubmitted(submission.serial);
+    if (RouteMemory::Active()) MemoryCore::Get().NoteSubmissionEpoch(submission.serial);
     if (RouteMemory::Active() && !recordsDeviceWork(submission)) {
         RouteMemory::Counts().consumesSkipped.fetch_add(1, std::memory_order_relaxed);
-        MemoryCore::Get().BumpConsumeEpoch();
+        MemoryCore::Get().BumpStateEpoch();
     } else if (RouteMemory::Active()) {
         static const bool onLane = std::getenv("APS5_RECODE_CONSUME_ON_LANE") != nullptr;
         if (decoding && onLane) {
@@ -164,7 +165,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
                 return true;
             }();
             static_cast<void>(hooked);
-            MemoryCore::Get().BumpConsumeEpoch();
+            MemoryCore::Get().BumpStateEpoch();
             const bool hasFlips = !submission.flips.empty();
             if (Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
             auto taken = take();
@@ -174,7 +175,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             return;
         }
         const auto consumeStarted = FrameTimeline::Now();
-        MemoryCore::Get().BumpConsumeEpoch();
+        MemoryCore::Get().BumpStateEpoch();
         RouteMemory::ConsumeNow();
         MemoryCore::Get().BumpStateEpoch();
         FrameTimeline::NoteConsume(consumeStarted);
