@@ -563,27 +563,49 @@ struct WatchedSpan {
     SpanDigest digest{};
     std::int8_t baseWord = -1;
     std::uint32_t baseValue = 0;
-    mutable std::uint64_t tableStamp = 0;
-    mutable std::uint64_t tableAddress = 0;
 };
 
-struct CaptureMemoEntry {
-    bool occupied = false;
-    std::uint32_t hitCount = 0;
-    std::uint64_t used = 0;
+struct SpanMark {
+    std::atomic<std::uint64_t> mark{0};
+    std::atomic<std::uint64_t> link{0};
+
+    [[nodiscard]] static std::uint64_t Of(std::uint64_t stamp, std::uint64_t address) {
+        const auto mixed = (stamp ^ (address * 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
+        return mixed != 0u ? mixed : 1u;
+    }
+
+    void Set(std::uint64_t stamp, std::uint64_t address) {
+        const auto made = stamp != 0u ? Of(stamp, address) : 0u;
+        link.store(address ^ made, std::memory_order_relaxed);
+        mark.store(made, std::memory_order_relaxed);
+    }
+};
+
+struct CaptureMemoBody {
     std::uint64_t allocationsGeneration = 0;
-    std::uint64_t verifiedSerial = 0;
     std::uint64_t relocatableMask = 0;
     std::uint64_t patchWords = 0;
     std::uint64_t templateKey = 0;
-    std::size_t watchedBytes = 0;
-    CaptureMemoKey key;
     std::vector<WatchedSpan> watched;
+    std::unique_ptr<SpanMark[]> marks;
+    mutable std::atomic<std::uint64_t> verifiedSerial{0};
+    mutable std::atomic<std::uint64_t> used{0};
+    mutable std::atomic<std::uint32_t> hitCount{0};
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::shared_ptr<const ShaderRecompiler::ResultTemplate> shape;
     ShaderRecompiler::TemplateWords words;
     std::vector<std::array<std::uint32_t, 8>> targetMerges;
+};
+
+struct CaptureMemoEntry {
+    CaptureMemoKey key;
+    std::size_t watchedBytes = 0;
+    std::shared_ptr<const CaptureMemoBody> body;
+
+    [[nodiscard]] bool Occupied() const { return body != nullptr; }
+    [[nodiscard]] std::uint32_t Hits() const { return body->hitCount.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t Used() const { return body->used.load(std::memory_order_relaxed); }
 };
 
 struct CaptureMemoTable {
@@ -596,8 +618,8 @@ struct CaptureMemoTable {
         const void* artifact = nullptr;
         std::uint64_t mask = 0;
     };
-    std::array<std::mutex, Stripes> stripes;
-    std::array<std::mutex, Stripes> maskStripes;
+    std::array<SrwMutex, Stripes> stripes;
+    std::array<SrwMutex, Stripes> maskStripes;
     std::array<std::array<CaptureMemoEntry, Ways>, Sets> sets{};
     std::array<ArtifactMask, MaskSlots> artifactMasks{};
     std::array<CaptureMemoKey, MaskSlots> lastArtifactKey{};
@@ -672,39 +694,34 @@ void evictCaptureMemo(CaptureMemoTable& table, std::size_t targetBytes) {
             const auto stripe = table.evictCursor.fetch_add(1u, std::memory_order_relaxed) & (CaptureMemoTable::Stripes - 1u);
             std::size_t freedBytes = 0;
             std::uint64_t freedEntries = 0;
+            std::vector<std::shared_ptr<const CaptureMemoBody>> freed;
+            const auto release = [&](CaptureMemoEntry& way) {
+                freedBytes += way.watchedBytes;
+                ++freedEntries;
+                freed.push_back(std::move(way.body));
+                way = CaptureMemoEntry{};
+            };
             {
                 std::lock_guard lock(table.stripes[stripe]);
                 for (std::size_t slot = stripe; slot < CaptureMemoTable::Sets; slot += CaptureMemoTable::Stripes) {
                     auto& ways = table.sets[slot];
                     if (pass == 0) {
                         for (auto& way : ways) {
-                            if (way.occupied && way.hitCount == 0u && way.used + 8192u < nowClock) {
-                                freedBytes += way.watchedBytes;
-                                ++freedEntries;
-                                way = CaptureMemoEntry{};
-                            }
+                            if (way.Occupied() && way.Hits() == 0u && way.Used() + 8192u < nowClock) release(way);
                         }
                     } else if (pass == 1) {
                         for (auto& way : ways) {
-                            if (way.occupied && way.used + 65536u < nowClock) {
-                                freedBytes += way.watchedBytes;
-                                ++freedEntries;
-                                way = CaptureMemoEntry{};
-                            }
+                            if (way.Occupied() && way.Used() + 65536u < nowClock) release(way);
                         }
                     } else {
                         CaptureMemoEntry* victim = nullptr;
                         for (auto& way : ways) {
-                            if (!way.occupied) continue;
-                            if (victim == nullptr || ((way.hitCount == 0u) != (victim->hitCount == 0u) ? (way.hitCount == 0u) : (way.used < victim->used))) {
+                            if (!way.Occupied()) continue;
+                            if (victim == nullptr || ((way.Hits() == 0u) != (victim->Hits() == 0u) ? (way.Hits() == 0u) : (way.Used() < victim->Used()))) {
                                 victim = &way;
                             }
                         }
-                        if (victim != nullptr) {
-                            freedBytes += victim->watchedBytes;
-                            ++freedEntries;
-                            *victim = CaptureMemoEntry{};
-                        }
+                        if (victim != nullptr) release(*victim);
                     }
                 }
             }
@@ -1353,8 +1370,14 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
         memoSlot = static_cast<std::size_t>(hashCaptureMemoKey(memoKey) & (CaptureMemoTable::Sets - 1u));
         if (readMode != ReadLists::Mode::Verify) {
         if (ordinalWhyOn()) ordinalSlot = takeOrdinal(memoKey.artifact, memoKey.codeAddress, memoKey.stage);
-        std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
-        auto& ways = table.sets[memoSlot];
+        std::array<std::shared_ptr<const CaptureMemoBody>, CaptureMemoTable::Ways> bodies;
+        {
+            std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
+            const auto& ways = table.sets[memoSlot];
+            for (std::size_t way = 0; way < ways.size(); ++way) {
+                if (ways[way].Occupied() && ways[way].key == memoKey) bodies[way] = ways[way].body;
+            }
+        }
         bool foundKey = false;
         bool lastAllocMatched = true;
         std::uint32_t failKind = 0;
@@ -1372,10 +1395,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             relocated = true;
             return span.address - static_cast<std::uint64_t>(span.baseValue & ~std::uint32_t{3}) + static_cast<std::uint64_t>(newVal & ~std::uint32_t{3});
         };
-        for (auto& entry : ways) {
-            if (!entry.occupied || !(entry.key == memoKey)) continue;
+        for (const auto& body : bodies) {
+            if (body == nullptr) continue;
+            const auto& entry = *body;
             foundKey = true;
-            entry.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
+            entry.used.store(table.clock.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             const bool allocMatched = entry.capture->snapshot.registeredImages.empty() ||
                                       entry.allocationsGeneration == GuestAllocations::GuestAllocationsGeneration_nid_postfix();
             bool matched = allocMatched;
@@ -1389,8 +1413,11 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 const auto& events = Events::Shared();
                 currentShared = events.Serial();
                 const bool noPendingFaults = currentShared != 0u && !pages.HasPendingFaults();
-                const bool sameSerial = noPendingFaults && entry.verifiedSerial == currentShared;
-                for (const auto& span : entry.watched) {
+                const auto verifiedSerial = entry.verifiedSerial.load(std::memory_order_relaxed);
+                const bool sameSerial = noPendingFaults && verifiedSerial == currentShared;
+                for (std::size_t index = 0; index < entry.watched.size(); ++index) {
+                    const auto& span = entry.watched[index];
+                    auto& seen = entry.marks[index];
                     const auto liveAddress = relocatedAddress(span, anyRelocated);
                     failAddress = liveAddress.value_or(span.address);
                     failSize = span.size;
@@ -1402,13 +1429,13 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     }
                     if (TableUpdates::Tracks(*liveAddress, span.size)) {
                         const auto stamp = TableUpdates::Stamp(*liveAddress, span.size);
-                        const bool stamped = stamp != 0u && span.tableStamp != 0u && span.tableAddress == *liveAddress;
-                        if (stamped && span.tableStamp == stamp) continue;
+                        const auto mark = seen.mark.load(std::memory_order_relaxed);
+                        if (stamp != 0u && mark == SpanMark::Of(stamp, *liveAddress)) continue;
+                        const bool stamped = stamp != 0u && mark != 0u && (seen.link.load(std::memory_order_relaxed) ^ mark) == *liveAddress;
                         const bool exact = stamped && (*liveAddress | span.size) % TableUpdates::History::BlockBytes == 0u;
                         const auto seenDigest = exact ? std::nullopt : trackedDigest(*liveAddress, span.size);
                         if (seenDigest == span.digest) {
-                            span.tableStamp = stamp;
-                            span.tableAddress = *liveAddress;
+                            seen.Set(stamp, *liveAddress);
                             continue;
                         }
                         failKind = 3;
@@ -1420,7 +1447,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                         matched = false;
                         break;
                     }
-                    if (*liveAddress == span.address && noPendingFaults && (sameSerial || (entry.verifiedSerial != 0u && !events.ChangedSince(*liveAddress, span.size, entry.verifiedSerial))) && pages.QuietIn(*liveAddress, span.size)) continue;
+                    if (*liveAddress == span.address && noPendingFaults && (sameSerial || (verifiedSerial != 0u && !events.ChangedSince(*liveAddress, span.size, verifiedSerial))) && pages.QuietIn(*liveAddress, span.size)) continue;
                     const void* live = GuestMemory::OwnStoreTarget(*liveAddress, span.size);
                     if (live == nullptr || digestBytes(live, span.size) != span.digest) {
                         failKind = live == nullptr ? 4 : 3;
@@ -1465,8 +1492,8 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                 }
             }
             if (matched) {
-                ++entry.hitCount;
-                if (!anyRelocated) entry.verifiedSerial = currentShared;
+                entry.hitCount.fetch_add(1u, std::memory_order_relaxed);
+                if (!anyRelocated) entry.verifiedSerial.store(currentShared, std::memory_order_relaxed);
                 table.hits.fetch_add(1, std::memory_order_relaxed);
                 if (anyRelocated) table.relocatedHits.fetch_add(1, std::memory_order_relaxed);
                 if (patched != nullptr) table.patchedHits.fetch_add(1, std::memory_order_relaxed);
@@ -1708,11 +1735,12 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     watched.push_back(WatchedSpan{region.guestAddress + byteOffset, byteSize, digestBytes(region.bytes.data() + byteOffset, byteSize), origin, baseVal});
                 });
             }
-            for (const auto& span : watched) {
+            auto marks = std::make_unique<SpanMark[]>(watched.size());
+            for (std::size_t index = 0; index < watched.size(); ++index) {
+                const auto& span = watched[index];
                 if (!TableUpdates::Tracks(span.address, span.size) || TableUpdates::Changes() != capturedChanges) continue;
-                span.tableStamp = TableUpdates::Stamp(span.address, span.size);
-                span.tableAddress = span.address;
-                if (TableUpdates::Changes() != capturedChanges) span.tableStamp = 0;
+                const auto stamp = TableUpdates::Stamp(span.address, span.size);
+                marks[index].Set(TableUpdates::Changes() == capturedChanges ? stamp : 0u, span.address);
             }
             const std::size_t storedBytes = watched.size() * sizeof(WatchedSpan);
             auto& table = captureMemoTable();
@@ -1742,53 +1770,52 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
             if (table.totalWatchedBytes.load(std::memory_order_relaxed) + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
                 evictCaptureMemo(table, (CaptureMemoTable::MaxTotalWatchedBytes * 3u) / 4u);
             }
-            std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
-            auto& ways = table.sets[memoSlot];
-            const auto sameWatchedStructure = [&](const CaptureMemoEntry& way) {
-                if (way.watched.size() != watched.size()) return false;
-                for (std::size_t i = 0; i < watched.size(); ++i) {
-                    if (way.watched[i].size != watched[i].size || way.watched[i].baseWord != watched[i].baseWord || way.watched[i].digest != watched[i].digest) return false;
+            auto body = std::make_shared<CaptureMemoBody>();
+            body->used.store(table.clock.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            body->allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+            body->verifiedSerial.store(capturedSerial, std::memory_order_relaxed);
+            body->relocatableMask = relocatable;
+            body->patchWords = relocatable & plain;
+            body->templateKey = templateKey;
+            body->watched = std::move(watched);
+            body->marks = std::move(marks);
+            body->capture = stage.capture;
+            body->result = stage.result;
+            body->shape = stage.shape;
+            body->words = stage.words;
+            body->targetMerges = stage.targetMerges;
+            std::shared_ptr<const CaptureMemoBody> replaced;
+            {
+                std::lock_guard lock(table.stripes[memoSlot & (CaptureMemoTable::Stripes - 1u)]);
+                auto& ways = table.sets[memoSlot];
+                const auto sameWatchedStructure = [&](const CaptureMemoBody& other) {
+                    return std::ranges::equal(other.watched, body->watched, [](const WatchedSpan& left, const WatchedSpan& right) { return left.size == right.size && left.baseWord == right.baseWord && left.digest == right.digest; });
+                };
+                CaptureMemoEntry* target = nullptr;
+                for (auto& way : ways) {
+                    if (way.Occupied() && way.key == memoKey && (relocatable == 0u || (way.body->relocatableMask == relocatable && sameWatchedStructure(*way.body)))) {
+                        target = &way;
+                        break;
+                    }
+                    if (!way.Occupied() && target == nullptr) target = &way;
                 }
-                return true;
-            };
-            CaptureMemoEntry* target = nullptr;
-            for (auto& way : ways) {
-                if (way.occupied && way.key == memoKey && (relocatable == 0u || (way.relocatableMask == relocatable && sameWatchedStructure(way)))) {
-                    target = &way;
-                    break;
+                if (target == nullptr) {
+                    target = &ways[0];
+                    for (std::size_t i = 1; i < CaptureMemoTable::Ways; ++i) {
+                        if ((ways[i].Hits() == 0u) != (target->Hits() == 0u) ? (ways[i].Hits() == 0u) : (ways[i].Used() < target->Used())) target = &ways[i];
+                    }
                 }
-                if (!way.occupied && target == nullptr) target = &way;
-            }
-            if (target == nullptr) {
-                target = &ways[0];
-                for (std::size_t i = 1; i < CaptureMemoTable::Ways; ++i) {
-                    if ((ways[i].hitCount == 0u) != (target->hitCount == 0u) ? (ways[i].hitCount == 0u) : (ways[i].used < target->used)) target = &ways[i];
+                const std::size_t oldBytes = target->Occupied() ? target->watchedBytes : 0u;
+                const std::size_t currentTotal = table.totalWatchedBytes.load(std::memory_order_relaxed);
+                if (currentTotal - oldBytes + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
+                    table.skipCap.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    if (storedBytes >= oldBytes) table.totalWatchedBytes.fetch_add(storedBytes - oldBytes, std::memory_order_relaxed);
+                    else table.totalWatchedBytes.fetch_sub(oldBytes - storedBytes, std::memory_order_relaxed);
+                    replaced = std::exchange(target->body, std::move(body));
+                    target->watchedBytes = storedBytes;
+                    target->key = memoKey;
                 }
-            }
-            const std::size_t oldBytes = target->occupied ? target->watchedBytes : 0u;
-            const std::size_t currentTotal = table.totalWatchedBytes.load(std::memory_order_relaxed);
-            if (currentTotal - oldBytes + storedBytes > CaptureMemoTable::MaxTotalWatchedBytes) {
-                table.skipCap.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                if (storedBytes >= oldBytes) table.totalWatchedBytes.fetch_add(storedBytes - oldBytes, std::memory_order_relaxed);
-                else table.totalWatchedBytes.fetch_sub(oldBytes - storedBytes, std::memory_order_relaxed);
-                auto& slot = *target;
-                slot.occupied = true;
-                slot.hitCount = 0u;
-                slot.used = table.clock.fetch_add(1, std::memory_order_relaxed) + 1;
-                slot.allocationsGeneration = capture->snapshot.registeredImages.empty() ? std::uint64_t{0} : GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-                slot.verifiedSerial = capturedSerial;
-                slot.relocatableMask = relocatable;
-                slot.patchWords = relocatable & plain;
-                slot.templateKey = templateKey;
-                slot.watchedBytes = storedBytes;
-                slot.key = memoKey;
-                slot.watched = std::move(watched);
-                slot.capture = stage.capture;
-                slot.result = stage.result;
-                slot.shape = stage.shape;
-                slot.words = stage.words;
-                slot.targetMerges = stage.targetMerges;
             }
             {
                 const auto whySlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(memoKey.artifact) * 11400714819323198485ull) >> 51u) & (CaptureMemoTable::MaskSlots - 1u);
