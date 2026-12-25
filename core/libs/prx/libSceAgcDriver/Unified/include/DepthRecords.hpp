@@ -270,6 +270,9 @@ public:
     std::size_t NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     std::size_t NoteCpuWrites(std::uint64_t address, std::uint64_t bytes);
+    [[nodiscard]] bool HtileFilled(std::uint64_t htileAddress, std::uint64_t bytes) const;
+    [[nodiscard]] bool ClearsToZero() const { return !clearsNonZero.load(std::memory_order_relaxed); }
+    void NoteClearDepth(float depth) { if (depth != 0.0f) clearsNonZero.store(true, std::memory_order_relaxed); }
     void NoteCleared() {
         std::lock_guard lock(mutex);
         counts.cleared++;
@@ -513,6 +516,17 @@ private:
     std::size_t earlyGpuHtileNext = 0;
     std::array<EarlyHtileQuick, 512> earlyGpuHtileQuick{};
     std::uint64_t earlyGpuHtileGen = 1;
+    struct HtileFill {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+    };
+    static constexpr std::size_t HtileFills = 1024u;
+    static std::size_t htileFillSlot(std::uint64_t address) { return static_cast<std::size_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
+    void forgetHtileFill(std::uint64_t address) {
+        if (auto& fill = htileFills[htileFillSlot(address)]; fill.begin == address) fill = {};
+    }
+    std::array<HtileFill, HtileFills> htileFills{};
+    std::atomic<bool> clearsNonZero{false};
     DepthCounts counts;
     std::atomic<std::uint64_t> generation{0};
 };

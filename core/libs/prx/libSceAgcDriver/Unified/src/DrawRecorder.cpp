@@ -14776,6 +14776,19 @@ private:
         return nullptr;
     }
 
+    static bool readsClearedDepth(const std::array<std::uint32_t, 8>& words) {
+        if (!Images::DepthRecordsOn() || Images::MetadataAccessOf(words) != Images::MetadataAccess::Compressed || !Images::Depths().ClearsToZero()) return false;
+        std::string why;
+        const auto key = Images::KeyOf(words, why);
+        if (!key.has_value()) return false;
+        const auto& surface = key->surface;
+        if (surface.tileMode != static_cast<std::uint32_t>(Graphics::TextureTileMode::kZ64KBX) || surface.samples > 1u || key->view.lastArray != 0u) return false;
+        const auto format = Graphics::ResolveTextureFormat(surface.format);
+        if (format != VK_FORMAT_R16_UNORM && format != VK_FORMAT_R32_SFLOAT) return false;
+        const auto tiles = (static_cast<std::uint64_t>(words[7]) << 16u) | (static_cast<std::uint64_t>(words[6] >> 24u) << 8u);
+        return Images::Depths().HtileFilled(tiles, Images::HtileBlockBytes(surface.width, surface.height));
+    }
+
     bool bindGpuImage(const Context& context, const Resolve::StageProgram& program, const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal, const SampledHoist* hoist = nullptr) {
         if ((requests.image.flags & Heap::RequestFlag::Inactive) == 0u) {
             std::shared_ptr<const void> owner;
@@ -14784,8 +14797,9 @@ private:
             bool depthStencil = false;
             const Heap::DeferredImage deferred{0u, requests.image};
             if (ownsImages()) {
-                if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, hoist, requests.creates, true, nullptr, &depthRecord, 0, 0, &depthStencil)) {
-                    refusal = "no record";
+                const bool cleared = requests.creates && readsClearedDepth(requests.image.words);
+                if (!ownedSampledSlot(context, program, deferred, out.slot, &owner, &record, hoist, requests.creates && !cleared, true, nullptr, &depthRecord, 0, 0, &depthStencil)) {
+                    refusal = cleared ? GpuImages::ClearedDepth : "no record";
                     return false;
                 }
                 out.owner = std::move(owner);

@@ -333,6 +333,17 @@ Optimisations have broken these before, so:
   Guard: `testAClearSkipsRawComputeResults`, `testASkippedClearReachesTheNextTarget`
   (`UnifiedMetadataClears.cpp`); cutscene run with no full-frame dip in brightness.
 
+- **I15. Depth that was cleared and never drawn reads as the clear value.** Symptom: about three
+  image-table misses a frame, each followed by a depth record built from leftover memory. Cause: the
+  game clears a shadow map by filling its HTILE with zeros and reads it without drawing; the pixels
+  under it belong to whatever used that transient memory before.
+  Rule: a compressed depth T# with no live record whose whole HTILE the GPU has filled is not bound
+  (`ClearedDepth`): the shader's miss already reads 0, this engine's clear depth. One clear to another
+  depth turns the rule off. Creating or superseding a depth record forgets the fill, so depth that was
+  drawn never reads as cleared.
+  Guard: `testHtileFillsAreFoundByAddress`, `testOneNonZeroClearEndsReadsAsZero`
+  (`UnifiedDepthHtile.cpp`), the cleared-depth case in `testLifecycle` (`UnifiedGpuImages.cpp`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

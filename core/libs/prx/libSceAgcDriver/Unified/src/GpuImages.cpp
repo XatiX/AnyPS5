@@ -809,7 +809,10 @@ bool Directory::bindKey(const Key& key, Wanting wanting, const Binder& binder, s
         const bool ready = requests.settled || binder(requests, result, refusal);
         requests.creates = false;
         if (!ready) {
-            if (missed) {
+            if (refusal == ClearedDepth) {
+                ++counts.clearedDepths;
+                clearSeen = true;
+            } else if (missed) {
                 ++counts.unbound;
                 later.push_back(key);
             } else {
@@ -1226,8 +1229,13 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
             const bool ready = requests.settled || binder(requests, result, refusal);
             requests.creates = false;
             if (!ready) {
-                ++counts.keysUnbound;
-                ++counts.unbound;
+                if (refusal == ClearedDepth) {
+                    ++counts.clearedDepths;
+                    clearSeen = true;
+                } else {
+                    ++counts.keysUnbound;
+                    ++counts.unbound;
+                }
                 settled = false;
                 continue;
             }
@@ -2033,8 +2041,8 @@ std::string CensusLine(std::uint64_t frame) {
     const auto frames = frame > lastFrame ? frame - lastFrame : 1u;
     const auto delta = [](std::uint64_t value, std::uint64_t before) { return static_cast<unsigned long long>(value >= before ? value - before : value); };
     char text[1536];
-    std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu refreshed in place, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu without a record, %llu full, %llu evicted (unused %llu, pressure %llu), %llu dead in place (%llu revived, %llu compactions), %llu rechecked after record changes, used stamps read %llu (%llu readbacks, %llu stale), %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped; %llu bound by then, %llu after record changes, %llu new or evicted), %llu ring drains, %llu primed of %llu T#s (%llu skipped above half the cap), %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
-        static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.refreshes, last.refreshes), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.unheld, last.unheld), delta(now.full, last.full), delta(now.evictedUnused + now.evictedPressure, last.evictedUnused + last.evictedPressure), delta(now.evictedUnused, last.evictedUnused), delta(now.evictedPressure, last.evictedPressure), static_cast<unsigned long long>(now.dead), delta(now.revived, last.revived), delta(now.compactions, last.compactions), delta(now.rechecked, last.rechecked), delta(now.stampsRead, last.stampsRead), delta(now.usedReads, last.usedReads), delta(now.staleReads, last.staleReads), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.missesLive, last.missesLive), delta(now.missesChanged, last.missesChanged), delta(now.missesOther, last.missesOther), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.primeSkips, last.primeSkips), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
+    std::snprintf(text, sizeof(text), "[recode-gpu-images] frame %llu: %llu stages served, %llu inserts, %llu updates, %llu refreshed in place, %llu retires (%llu re-inserted), %llu refused, %llu unbound, %llu without a record, %llu full, %llu evicted (unused %llu, pressure %llu), %llu dead in place (%llu revived, %llu compactions), %llu rechecked after record changes, used stamps read %llu (%llu readbacks, %llu stale), %llu slots live, %llu held to completion, %.1f misses a frame (%llu dropped; %llu bound by then, %llu after record changes, %llu new or evicted), %llu reads of cleared depth left at zero, %llu ring drains, %llu primed of %llu T#s (%llu skipped above half the cap), %llu publications (%llu uploads, %llu buckets, %llu seen clears, %llu pass breaks), eligible for read lists %llu, plans %llu",
+        static_cast<unsigned long long>(frame), delta(now.served, last.served), delta(now.inserts, last.inserts), delta(now.updates, last.updates), delta(now.refreshes, last.refreshes), delta(now.retires, last.retires), delta(now.reinserts, last.reinserts), delta(now.refusals, last.refusals), delta(now.unbound, last.unbound), delta(now.unheld, last.unheld), delta(now.full, last.full), delta(now.evictedUnused + now.evictedPressure, last.evictedUnused + last.evictedPressure), delta(now.evictedUnused, last.evictedUnused), delta(now.evictedPressure, last.evictedPressure), static_cast<unsigned long long>(now.dead), delta(now.revived, last.revived), delta(now.compactions, last.compactions), delta(now.rechecked, last.rechecked), delta(now.stampsRead, last.stampsRead), delta(now.usedReads, last.usedReads), delta(now.staleReads, last.staleReads), static_cast<unsigned long long>(now.live), static_cast<unsigned long long>(now.pending), static_cast<double>(delta(now.misses, last.misses)) / static_cast<double>(frames), delta(now.dropped, last.dropped), delta(now.missesLive, last.missesLive), delta(now.missesChanged, last.missesChanged), delta(now.missesOther, last.missesOther), delta(now.clearedDepths, last.clearedDepths), delta(now.drains, last.drains), delta(now.primed, last.primed), static_cast<unsigned long long>(now.primerWords), delta(now.primeSkips, last.primeSkips), delta(now.publications, last.publications), delta(now.uploads, last.uploads), delta(now.bucketUpdates, last.bucketUpdates), delta(now.seenClears, last.seenClears), delta(now.passBreaks, last.passBreaks), delta(now.readLists, last.readLists), delta(now.plans, last.plans));
     std::string line = text;
     const auto cause = [&](PassCause which) { return delta(now.passBreakCauses[static_cast<std::size_t>(which)], last.passBreakCauses[static_cast<std::size_t>(which)]); };
     const auto skipped = [&](TableSkip which) { return delta(now.forming.skipped[static_cast<std::size_t>(which)], last.forming.skipped[static_cast<std::size_t>(which)]); };

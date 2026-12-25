@@ -134,6 +134,8 @@ struct FormTotals {
 
 enum class ImageKind : std::uint8_t { Other, Depth, Color };
 
+inline constexpr const char* ClearedDepth = "cleared depth";
+
 struct Bound {
     std::uint32_t slot = 0;
     std::uint32_t samplerSlot = 0;
@@ -172,6 +174,7 @@ struct Counts {
     std::uint64_t refusals = 0;
     std::uint64_t unbound = 0;
     std::uint64_t unheld = 0;
+    std::uint64_t clearedDepths = 0;
     std::uint64_t full = 0;
     std::uint64_t evictedUnused = 0;
     std::uint64_t evictedPressure = 0;

@@ -182,13 +182,14 @@ struct Slots {
     std::uint32_t generation = 0;
     std::uint64_t calls = 0;
     bool refuse = false;
+    const char* reason = "deferred";
     std::vector<std::weak_ptr<const void>> owners;
 
     GpuImages::Directory::Binder Binder() {
         return [this](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) {
             ++calls;
             if (refuse) {
-                refusal = "deferred";
+                refusal = reason;
                 return false;
             }
             out.slot = next++;
@@ -475,6 +476,10 @@ void testLifecycle(const Fixture& served) {
     directory.NoteMisses(misses);
     Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 0u && directory.Totals().unbound == 1u && directory.TakeClearSeen(), "unbound: a missed key the binder deferred was inserted or the seen table was kept");
     Expect(directory.Totals().inserts == inserts, "unbound: a deferred key was inserted without a slot");
+    slots.reason = GpuImages::ClearedDepth;
+    directory.NoteMisses(misses);
+    Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 0u && !directory.Present(key) && directory.Totals().clearedDepths == 1u && directory.Totals().unbound == 1u && directory.TakeClearSeen(), "cleared depth: a missed key of cleared depth was bound, counted as unbound, or the seen table was kept");
+    slots.reason = "deferred";
     slots.refuse = false;
     directory.NoteMisses(misses);
     Expect(directory.Bind(slots.Binder(), GpuImages::BindBudget) == 1u && directory.Present(key), "unbound: the key reported again by the shader was not bound");

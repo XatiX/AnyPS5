@@ -702,6 +702,7 @@ std::size_t DepthRecords::NoteHtileWrites(std::uint64_t address, std::uint64_t b
 void DepthRecords::recordEarlyGpuHtileWrite(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
     const auto end = address + bytes;
+    if ((address & 0xfffu) == 0u && bytes >= 0x1000u) htileFills[htileFillSlot(address)] = {address, end};
     const auto slot = static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (end * 14029467366897019727ull)) >> 55u) & 511u;
     auto& quick = earlyGpuHtileQuick[slot];
     if (quick.gen == earlyGpuHtileGen && quick.begin == address && quick.end == end) return;
@@ -763,6 +764,12 @@ std::size_t DepthRecords::NoteGpuHtileWritesIn(std::span<const std::pair<std::ui
         }
     }
     return notedTotal;
+}
+
+bool DepthRecords::HtileFilled(std::uint64_t htileAddress, std::uint64_t bytes) const {
+    std::lock_guard lock(mutex);
+    const auto& fill = htileFills[htileFillSlot(htileAddress)];
+    return bytes != 0u && fill.begin == htileAddress && fill.end >= htileAddress + bytes;
 }
 
 std::size_t DepthRecords::NoteCpuWrites(std::uint64_t address, std::uint64_t bytes) {
@@ -899,6 +906,7 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
                 }
             }
             record->MarkRetired();
+            forgetHtileFill(key.htileAddress);
             at = records.erase(at);
             invalidateExtentsLocked();
             removed++;
@@ -1108,6 +1116,7 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
                 }
             }
             at->second->MarkRetired();
+            forgetHtileFill(held.htileAddress);
             at = records.erase(at);
             invalidateExtentsLocked();
             erased = true;
@@ -1125,6 +1134,8 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
         }
         hasArrays.store(!arrays.empty(), std::memory_order_release);
     }
+    NoteClearDepth(target.clearDepth);
+    forgetHtileFill(key.htileAddress);
     auto created = std::make_shared<DepthRecord>(context, key);
     created->SetPredecessors(std::move(superseded));
     created->SetTiling(target.depthSwizzle, target.pipeBankXor);

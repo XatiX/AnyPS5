@@ -68,6 +68,31 @@ void testExpandedWordsNeverProveAClear() {
     }
 }
 
+void testHtileFillsAreFoundByAddress() {
+    DepthRecords depths;
+    constexpr std::uint64_t Htile = 0x4250200000ull;
+    Expect(!depths.HtileFilled(Htile, 0x10000u), "HTILE nothing has filled does not count as filled");
+    static_cast<void>(depths.NoteGpuHtileWrites(Htile, 0x10000u));
+    Expect(depths.HtileFilled(Htile, 0x10000u), "a GPU fill of the whole HTILE is found");
+    Expect(!depths.HtileFilled(Htile, 0x20000u), "a fill smaller than the HTILE does not prove a clear");
+    Expect(!depths.HtileFilled(Htile + 0x1000u, 0x1000u), "a fill counts only for HTILE that starts where it does");
+    static_cast<void>(depths.NoteGpuHtileWrites(Htile, 0x800u));
+    Expect(depths.HtileFilled(Htile, 0x10000u), "a small write inside filled HTILE keeps the fill");
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges{{Htile + 0x400000u, 0x8000u}};
+    static_cast<void>(depths.NoteGpuHtileWritesIn(ranges));
+    Expect(depths.HtileFilled(Htile + 0x400000u, 0x8000u), "fills noted in one batch are found");
+}
+
+void testOneNonZeroClearEndsReadsAsZero() {
+    DepthRecords depths;
+    Expect(depths.ClearsToZero(), "without any target the clear depth is taken as 0");
+    depths.NoteClearDepth(0.0f);
+    Expect(depths.ClearsToZero(), "a clear to 0 keeps reads as zero");
+    depths.NoteClearDepth(1.0f);
+    depths.NoteClearDepth(0.0f);
+    Expect(!depths.ClearsToZero(), "one clear to another depth ends reads as zero for good");
+}
+
 void testEachDrawnPlaneIsSavedOnce() {
     constexpr VkImageAspectFlags depth = VK_IMAGE_ASPECT_DEPTH_BIT;
     constexpr VkImageAspectFlags stencil = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -85,6 +110,8 @@ void testEachDrawnPlaneIsSavedOnce() {
 }
 
 int main() {
+    testHtileFillsAreFoundByAddress();
+    testOneNonZeroClearEndsReadsAsZero();
     testEachDrawnPlaneIsSavedOnce();
     testMetadataSizeFollowsBlocks();
     testExpandedWordsNeverProveAClear();
