@@ -111,6 +111,7 @@ public:
 
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
+    [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
     void retryDue();
     void promoteDeferredLocked();
     void trim(const std::vector<GuestSpan>& released);

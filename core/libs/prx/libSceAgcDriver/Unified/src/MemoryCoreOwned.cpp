@@ -2923,7 +2923,26 @@ void MemoryCore::LandOpened() {
 
 std::vector<DirtyRange> MemoryCore::WithoutGpuWritten(std::span<const DirtyRange> ranges) const {
     std::vector<DirtyRange> kept;
-    for (const auto& range : ranges) {
+    kept.reserve(ranges.size());
+    std::size_t single = 0;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        if (index >= single) {
+            const auto runs = ranges.subspan(index, SamePageRuns(ranges.subspan(index)));
+            const auto first = runs.front().address;
+            const auto last = runs.back().address + runs.back().size;
+            const auto anyStored = [&] {
+                std::shared_lock lock(storedMutex);
+                const auto it = storedBefore.lower_bound(first >= 64u ? first - 64u : 0u);
+                return it != storedBefore.end() && it->first < last;
+            };
+            if (runs.size() > 1u && written.In(first, last - first).empty() && !anyStored()) {
+                kept.insert(kept.end(), runs.begin(), runs.end());
+                index += runs.size() - 1u;
+                continue;
+            }
+            single = index + runs.size();
+        }
+        const auto& range = ranges[index];
         auto cursor = range.address;
         const auto end = range.address + range.size;
         for (const auto& piece : written.In(range.address, range.size)) {

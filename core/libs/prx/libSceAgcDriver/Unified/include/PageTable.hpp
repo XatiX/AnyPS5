@@ -40,6 +40,20 @@ struct DirtyRange {
     bool operator==(const DirtyRange&) const = default;
 };
 
+[[nodiscard]] inline std::size_t SamePageRuns(std::span<const DirtyRange> ranges) {
+    if (ranges.empty() || ranges[0].size == 0u) return ranges.empty() ? 0u : 1u;
+    const auto page = ranges[0].address / PageBytes;
+    auto end = ranges[0].address + ranges[0].size;
+    if ((end - 1u) / PageBytes != page) return 1u;
+    std::size_t count = 1;
+    for (; count < ranges.size(); ++count) {
+        const auto& next = ranges[count];
+        if (next.size == 0u || next.address < end || (next.address + next.size - 1u) / PageBytes != page) break;
+        end = next.address + next.size;
+    }
+    return count;
+}
+
 struct PageTableCounts {
     std::uint64_t writeFaults = 0;
     std::uint64_t gpuFaults = 0;

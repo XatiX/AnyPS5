@@ -249,6 +249,24 @@ void ResidencyService::Add(std::uint64_t address, std::uint64_t size) {
     else if (!refused.load(std::memory_order_relaxed)) queued.emplace_back(address, size);
 }
 
+void ResidencyService::prepareServedLocked(std::span<const DirtyRange> ranges, std::uint64_t now) {
+    std::uint64_t preparedPage = ~std::uint64_t{0};
+    std::uint64_t preparedEnd = 0;
+    for (const auto& range : ranges) {
+        if (range.address / PageBytes == preparedPage && range.address + range.size <= preparedEnd) continue;
+        auto it = served.upper_bound(range.address);
+        if (it == served.begin()) continue;
+        --it;
+        if (range.address >= it->second) continue;
+        const auto bytes = std::min(range.size, it->second - range.address);
+        if (!uploads->Prepare(range.address, bytes, now)) continue;
+        const auto resident = ledger->Translate(range.address, std::min(PageBytes - range.address % PageBytes, it->second - range.address));
+        if (!resident) continue;
+        preparedPage = range.address / PageBytes;
+        preparedEnd = range.address + resident->bytes;
+    }
+}
+
 void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
     if (!Attached() || ranges.empty()) return;
     if (Downgrades::Watching()) {
@@ -263,12 +281,7 @@ void ResidencyService::NoteDirty(std::span<const DirtyRange> ranges) {
         return;
     }
     const auto now = frame.load(std::memory_order_relaxed);
-    for (const auto& range : ranges) {
-        auto it = served.upper_bound(range.address);
-        if (it == served.begin()) continue;
-        --it;
-        if (range.address < it->second) uploads->Prepare(range.address, std::min(range.size, it->second - range.address), now);
-    }
+    prepareServedLocked(ranges, now);
     refreshPendingLocked();
 }
 
@@ -286,12 +299,7 @@ void ResidencyService::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> r
         return;
     }
     const auto now = frame.load(std::memory_order_relaxed);
-    for (const auto& range : ranges) {
-        auto it = served.upper_bound(range.address);
-        if (it == served.begin()) continue;
-        --it;
-        if (range.address < it->second) uploads->Prepare(range.address, std::min(range.size, it->second - range.address), now);
-    }
+    prepareServedLocked(ranges, now);
     refreshPendingLocked();
 }
 

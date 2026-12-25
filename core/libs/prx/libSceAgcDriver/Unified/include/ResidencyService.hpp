@@ -107,6 +107,7 @@ private:
 
     void serveSpaces(std::span<const SpaceCommit> commits);
     void refreshPendingLocked();
+    void prepareServedLocked(std::span<const DirtyRange> ranges, std::uint64_t now);
     bool claim(std::uint64_t address, std::uint64_t size, const char* user);
     void noteRefusal(const char* why, std::uint64_t address, std::uint64_t size);
     bool readOnSettleQueue(std::span<const PendingUpload> pieces, VkBuffer staging);

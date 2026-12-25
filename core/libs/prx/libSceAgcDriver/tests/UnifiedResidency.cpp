@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuWritten.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include <algorithm>
 #include <array>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -805,6 +806,71 @@ void testGuardedDirtyUploadSkipsNewerGpuWrite() {
            "already-queued guarded CPU upload is preserved when a later dispatch notes a GPU write before RecordUploads");
 }
 
+void testRunsOfOnePageUploadLikeSingleRanges() {
+    auto& core = MemoryCore::Get();
+    GuestBlock guest;
+    const auto base = guest.base;
+    for (std::size_t i = 0; i < 2 * ChunkBytes; ++i) *guest.At(i) = static_cast<std::byte>((i * 37u) ^ (i >> 8u));
+    std::vector<DirtyRange> runs;
+    for (std::uint64_t page = 0; page < 6; ++page) {
+        for (std::uint64_t at = page; at + 5 < PageBytes; at += 61 + page) runs.push_back({base + page * PageBytes + at, 1 + at % 5});
+    }
+    runs.push_back({base + 7 * PageBytes - 8, 16});
+    runs.push_back({base + 7 * PageBytes + 32, 4});
+    runs.push_back({base + 8 * PageBytes, 2 * PageBytes});
+    runs.push_back({base + ChunkBytes + 16, 4});
+    runs.push_back({base + ChunkBytes + 64, 4});
+    Expect(SamePageRuns(runs) > 1u && SamePageRuns(std::span(runs).last(3)) == 1u && SamePageRuns(std::span(runs).last(2)) == 2u, "runs of one page are counted");
+    Expect(SamePageRuns(std::array{DirtyRange{base + 64, 8}, DirtyRange{base + 32, 8}}) == 1u, "runs out of order are not grouped");
+    core.Written().Discard(base, 2 * ChunkBytes);
+    const auto before = core.Written().Capture(0u).sequence;
+    static_cast<void>(core.Written().Note(base + 2 * PageBytes + 0x100, 0x80, 10));
+    struct Result {
+        std::vector<FlatUpload> flat;
+        UploadByteSlab bytes;
+        UploadCounts counts;
+    };
+    const auto take = [&](bool together, bool guarded) {
+        FakeDevice device;
+        Residency residency(device, 0);
+        ResidentUploads uploads(residency, nullptr, &core.Written());
+        residency.Add(base, 2 * ChunkBytes);
+        Expect(uploads.PrepareFilled(base, ChunkBytes, 1), "run test chunk is resident");
+        const auto note = [&](std::span<const DirtyRange> part) {
+            if (guarded) uploads.NoteDirtyUnlessWrittenAfter(part, before);
+            else uploads.NoteDirty(part);
+        };
+        if (together) note(runs);
+        else for (const auto& run : runs) note({&run, 1u});
+        Result result;
+        result.counts = uploads.Counts();
+        uploads.TakeFlat(result.flat, result.bytes);
+        return result;
+    };
+    for (const bool guarded : {false, true}) {
+        const auto single = take(false, guarded);
+        const auto grouped = take(true, guarded);
+        bool same = single.flat.size() == grouped.flat.size() && !single.flat.empty() && single.counts.dirtyUploads == grouped.counts.dirtyUploads &&
+                    single.counts.dirtyBytes == grouped.counts.dirtyBytes && single.counts.skippedBytes == grouped.counts.skippedBytes;
+        for (std::size_t i = 0; same && i < single.flat.size(); ++i) {
+            const auto& left = single.flat[i];
+            const auto& right = grouped.flat[i];
+            same = left.guest == right.guest && left.offset == right.offset && left.dataSize == right.dataSize &&
+                   std::memcmp(single.bytes.Data() + left.dataOffset, grouped.bytes.Data() + right.dataOffset, left.dataSize) == 0 &&
+                   std::memcmp(guest.At(left.guest - base), grouped.bytes.Data() + right.dataOffset, left.dataSize) == 0;
+        }
+        Expect(same, "runs of one page queue the same uploads together as one at a time");
+    }
+    std::vector<DirtyRange> single;
+    for (const auto& run : runs) {
+        for (const auto& kept : core.WithoutGpuWritten({&run, 1u})) single.push_back(kept);
+    }
+    const auto grouped = core.WithoutGpuWritten(runs);
+    core.Written().Discard(base, 2 * ChunkBytes);
+    Expect(std::ranges::equal(single, grouped, [](const DirtyRange& left, const DirtyRange& right) { return left.address == right.address && left.size == right.size; }),
+           "runs of one page lose the same GPU-written bytes together as one at a time");
+}
+
 void testUnrelatedAllocationDoesNotDeferUpload() {
     FakeDevice device;
     Residency residency(device, 0);
@@ -868,6 +934,7 @@ int main() {
     testReleaseKeepsPendingSlices();
     testBusyUploadReceipts();
     testGuardedDirtyUploadSkipsNewerGpuWrite();
+    testRunsOfOnePageUploadLikeSingleRanges();
     testSupersededUpload(false);
     testSupersededUpload(true);
     testChangingUploadView(true);

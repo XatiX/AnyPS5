@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iterator>
 #include <thread>
@@ -51,6 +52,13 @@ void includeRange(Intervals& ranges, std::uint64_t begin, std::uint64_t end) {
         it = ranges.erase(it);
     }
     ranges.emplace_hint(it, begin, end);
+}
+
+bool overlapsAny(const Intervals& ranges, std::uint64_t begin, std::uint64_t end) {
+    if (ranges.empty()) return false;
+    const auto it = ranges.lower_bound(begin);
+    if (it != ranges.end() && it->first < end) return true;
+    return it != ranges.begin() && std::prev(it)->second > begin;
 }
 
 void removeDeferred(std::vector<FlatUpload>& pending, const Intervals& deferred) {
@@ -219,6 +227,33 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
     else pendingBytes.Truncate(pending.back().dataOffset + pending.back().dataSize);
 }
 
+bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
+    const auto begin = runs.front().address;
+    const auto end = runs.back().address + runs.back().size;
+    const auto bytes = static_cast<std::size_t>(end - begin);
+    if (overlapsAny(due, begin, end) || overlapsAny(deferred, begin, end)) return false;
+    const auto pieces = residency.ResidentPieces(begin, bytes);
+    if (pieces.empty()) {
+        for (const auto& run : runs) counts.skippedBytes += run.size;
+        return true;
+    }
+    if (pieces.size() != 1u || pieces[0].guest != begin || pieces[0].device.bytes != bytes) return false;
+    if (committed && !(accessible && accessible(reinterpret_cast<const void*>(begin), bytes, false))) return false;
+    alignas(64) std::array<std::byte, PageBytes> page;
+    if (!copy(page.data(), begin, bytes)) return false;
+    for (const auto& run : runs) {
+        const auto offset = run.address - begin;
+        const auto size = static_cast<std::size_t>(run.size);
+        const auto dataOffset = pendingBytes.Size();
+        std::memcpy(pendingBytes.Allocate(size), page.data() + offset, size);
+        pending.push_back({pieces[0].device.handle, pieces[0].device.offset + offset, run.address, dataOffset, size});
+        counts.dirtyBytes += size;
+    }
+    counts.dirtyUploads += runs.size();
+    if (busy) busy->StageBusy(begin, {page.data(), static_cast<std::size_t>(runs.front().size)});
+    return true;
+}
+
 void ResidentUploads::retryDue() {
     if (due.empty()) return;
     Intervals ranges;
@@ -238,14 +273,31 @@ void ResidentUploads::retryDue() {
 
 void ResidentUploads::NoteDirty(std::span<const DirtyRange> ranges) {
     std::lock_guard lock(mutex);
-    for (const auto& range : ranges) {
-        if (range.size != 0) snapshot(range.address, range.size, false);
+    for (std::size_t at = 0; at < ranges.size();) {
+        const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
+        at += runs.size();
+        if (runs.size() > 1u && snapshotRuns(runs)) continue;
+        for (const auto& range : runs) {
+            if (range.size != 0) snapshot(range.address, range.size, false);
+        }
     }
 }
 
 void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq) {
     std::lock_guard lock(mutex);
-    for (const auto& range : ranges) {
+    std::size_t single = 0;
+    for (std::size_t at = 0; at < ranges.size(); ++at) {
+        if (at >= single) {
+            const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
+            const auto begin = runs.front().address;
+            const auto bytes = runs.back().address + runs.back().size - begin;
+            if (runs.size() > 1u && (written == nullptr || written->InAfter(begin, bytes, writtenSeq).empty()) && snapshotRuns(runs)) {
+                at += runs.size() - 1u;
+                continue;
+            }
+            single = at + runs.size();
+        }
+        const auto& range = ranges[at];
         if (range.size == 0) continue;
         if (written == nullptr) {
             snapshot(range.address, range.size, false);
