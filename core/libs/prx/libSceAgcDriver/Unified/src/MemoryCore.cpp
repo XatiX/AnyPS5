@@ -305,6 +305,7 @@ bool handleGuestFault(std::uintptr_t address, bool write) {
 }
 
 bool prepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
+    MemoryCore::Get().NoteHostWriteBegin(address, bytes);
     return MemoryCore::Get().PrepareHostWrite(address, bytes);
 }
 
@@ -315,7 +316,29 @@ void notifyGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
 #endif
 
 [[maybe_unused]] bool tryPrepareGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
+    MemoryCore::Get().NoteHostWriteBegin(address, bytes);
     return MemoryCore::Get().TryPrepareHostWrite(address, bytes);
+}
+
+[[maybe_unused]] void finishGuestHostWrite(std::uintptr_t address, std::size_t bytes) {
+    MemoryCore::Get().FinishHostWrite(address, bytes);
+}
+
+struct OpenHostWrites {
+    static constexpr std::size_t Entries = 32;
+    static constexpr std::uint64_t Overlapped = ~std::uint64_t{0};
+    struct Entry {
+        std::uint64_t address = 0;
+        std::uint64_t size = 0;
+        std::uint64_t cleanings = 0;
+    };
+    std::array<Entry, Entries> entries{};
+    std::size_t next = 0;
+};
+
+OpenHostWrites& openHostWrites() {
+    static FastTls<OpenHostWrites> tls;
+    return tls.Get();
 }
 
 }
@@ -338,6 +361,7 @@ bool MemoryCore::Install() {
     if (!GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(handleGuestFault)) return false;
     GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(prepareGuestHostWrite);
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(tryPrepareGuestHostWrite);
+    GuestArena::GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(finishGuestHostWrite);
     if (std::getenv("APS5_RECODE_NO_PROTECT_OWNER") == nullptr) protector.Track(GuestArena::GuestArenaTrackProtect_nid_no_patch);
     return true;
 #else
@@ -395,6 +419,7 @@ void MemoryCore::AdvanceFrame() {
 }
 
 void MemoryCore::Uninstall() {
+    GuestArena::GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteFastHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteGate_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetGpuHostWriteHook_nid_no_patch(nullptr);
@@ -406,6 +431,7 @@ void MemoryCore::Uninstall() {
 
 void MemoryCore::Register(std::uint64_t address, std::uint64_t size) {
     MemoryCoreHold lock(mutex);
+    const CleaningScope cleaning(*this);
     auto changes = pages.Register(address, size);
     tryPromoteToWatch(changes);
     protector.Apply(changes);
@@ -454,6 +480,7 @@ void MemoryCore::Unregister(std::uint64_t address, std::uint64_t size) {
         eraseIn(preImages);
         activePreImages.store(preImages.size(), std::memory_order_release);
         eraseIn(sharedPreImages);
+        eraseIn(landedInShared);
     }
     ForgetBusy(address, size);
 }
@@ -878,6 +905,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     const auto lockStarted = consumeClock();
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
+    const CleaningScope cleaning(*this);
     enterPublish();
     if (!precomputed.empty() && stagedHashesActive.load(std::memory_order_acquire) &&
         busyHashGen.load(std::memory_order_acquire) == busyGenBefore &&
@@ -1098,6 +1126,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyQuick() {
     std::vector<DirtyRange> narrowed;
     {
         MemoryCoreHold lock(mutex);
+        const CleaningScope cleaning(*this);
         std::vector<ProtectionChange> changes;
         auto ranges = pages.ConsumeDirty(changes);
         tryPromoteToWatch(changes);
@@ -1128,6 +1157,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
     std::unique_lock hashLock(hashMutex);
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
+    const CleaningScope cleaning(*this);
     auto& changes = consumeChangesScratch;
     changes.clear();
     if (costs) costs->lockNs += readCostNow() - lockStart;
@@ -1358,8 +1388,10 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             auto& pageCopy = pageCopyTls.Get();
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
             const bool readable = src != nullptr && (useView || Protector::Readable(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
+            const auto landed = landedInShared.find(page);
             if (found == sharedPreImages.end() || !readable) {
                 emit(at, stop - at);
+                if (landed != landedInShared.end()) landedInShared.erase(landed);
                 if (found == sharedPreImages.end() && readable && pages.StateOf(page) == PageState::CpuDirty) {
                     sharedPreImages[page].assign(pageCopy.data(), pageCopy.data() + PageBytes);
                 }
@@ -1367,6 +1399,12 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 continue;
             }
             const auto* now = pageCopy.data();
+            if (landed != landedInShared.end()) {
+                for (const auto& [first, last] : landed->second) {
+                    for (auto offset = first; offset < last; ++offset) found->second[offset] = ~now[offset];
+                }
+                landedInShared.erase(landed);
+            }
             const auto& before = found->second;
             const auto beginOff = static_cast<std::size_t>(at - page);
             const auto endOff = static_cast<std::size_t>(stop - page);
@@ -1814,6 +1852,63 @@ bool MemoryCore::TryPrepareHostWrite(std::uint64_t address, std::uint64_t size) 
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     note(FastHostWrite::Opened);
     return true;
+}
+
+void MemoryCore::NoteHostWriteBegin(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return;
+    const auto finished = cleaningsFinished.load(std::memory_order_seq_cst);
+    const auto started = cleaningsStarted.load(std::memory_order_seq_cst);
+    auto& open = openHostWrites();
+    open.entries[open.next++ % OpenHostWrites::Entries] = {address, size, started == finished ? started : OpenHostWrites::Overlapped};
+}
+
+void MemoryCore::FinishHostWrite(std::uint64_t address, std::uint64_t size) {
+    if (size == 0 || address + size < address || CoreMutex::HeldByThisThread()) return;
+    auto& open = openHostWrites();
+    auto began = OpenHostWrites::Overlapped;
+    for (std::size_t back = 1; back <= OpenHostWrites::Entries; ++back) {
+        auto& entry = open.entries[(open.next - back) % OpenHostWrites::Entries];
+        if (entry.size != size || entry.address != address) continue;
+        began = entry.cleanings;
+        entry = {};
+        break;
+    }
+    if (began != OpenHostWrites::Overlapped && cleaningsStarted.load(std::memory_order_seq_cst) == began) return;
+    const auto firstPage = address & ~(PageBytes - 1);
+    const auto end = address + size;
+    bool tracked = false;
+    bool reopens = false;
+    for (auto page = firstPage; page < end && !reopens; page += PageBytes) {
+        const auto state = pages.StateOf(page);
+        tracked = tracked || state == PageState::CpuClean || state == PageState::CpuDirty;
+        reopens = state == PageState::CpuClean || (state == PageState::CpuDirty && isSharedPageFast(page));
+    }
+    if (!tracked) return;
+    if (reopens) {
+        MemoryCoreHold lock(mutex);
+        std::vector<ProtectionChange> changes;
+        for (auto page = firstPage; page < end; page += PageBytes) {
+            const auto state = pages.StateOf(page);
+            if (state != PageState::CpuClean && state != PageState::CpuDirty) continue;
+            const auto first = std::max(page, address) - page;
+            const auto last = std::min(page + PageBytes, end) - page;
+            if (first == 0u && last == PageBytes) {
+                sharedPreImages.erase(page);
+                landedInShared.erase(page);
+            } else if (sharedPages.contains(page)) {
+                keepSharedPreImage(page);
+                landedInShared[page].emplace_back(first, last);
+            }
+            if (state == PageState::CpuClean) static_cast<void>(pages.HandleWrite(page, changes));
+        }
+        protector.Apply(changes);
+        consumeEpoch.fetch_add(1, std::memory_order_release);
+    }
+    InvalidateBusyCheckedIn(firstPage, end - firstPage);
+    writeFaultEpoch.fetch_add(1, std::memory_order_release);
+    if (reopens) hostWritesReopened.fetch_add(1, std::memory_order_relaxed);
+    Downgrades::WatchTouch("a host write finished after a consume", address, size);
+    Events::Shared().NoteCpu(address, size, "host writes");
 }
 
 std::array<std::uint64_t, static_cast<std::size_t>(MemoryCore::FastHostWrite::Count)> MemoryCore::FastHostWriteCounts() const {

@@ -294,6 +294,19 @@ Optimisations have broken these before, so:
   Rule: `APS5_RECODE_MIRROR_EVICT` stays opt-in and `APS5_RECODE_MIRROR_IDLE_FRAMES` stays 0 under
   mirror addressing. Guard: none; beach run (`r1866`).
 
+- **I11. The end of a host write reopens what a consume closed while it was running (Windows).**
+  Symptom: mottled green and blue textures on sleeves, legs and furniture that stay wrong for
+  seconds. Cause: 007 loads textures with overlapped reads straight into guest memory. Windows locks
+  the pages when the read starts, so its bytes land without a fault even after a consume has made the
+  page read-only again. The bytes never reached the mirror, and on a GPU-shared page the saved copy
+  then hid them from later uploads.
+  Rule: every host write reports its end (`gpuHostWriteDoneHook` in `GuestArena.cpp`), and
+  `MemoryCore::FinishHostWrite` reopens the range if a consume started since the write began. On a
+  shared page only the bytes the write covers are sent, because the rest may belong to the GPU.
+  Do not skip the end report on a fast path, and do not clean pages outside a `CleaningScope`.
+  Guard: `testHostWriteLandingAfterAConsume`, `testPartialLandingInASharedPage`
+  (`UnifiedHostWrites.cpp`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

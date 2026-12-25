@@ -106,8 +106,8 @@ std::string CensusLine() {
     using Core = MemoryCore::FastHostWrite;
     char line[768];
     std::snprintf(line, sizeof(line),
-                  "[recode-host-writes] calls %llu: own stack %llu, plain %llu, slow %llu (core declined %llu, mappings declined %llu, stack list full %llu); core fast: ready %llu, opened %llu, gpu-owned %llu, shared %llu, locked %llu, raced %llu; begin %.3f us, end %.3f us a call; interpolant mappings: hits %llu, misses %llu, uncached %llu, stored %llu\n",
-                  at(Count::Calls), at(Count::Stack), at(Count::Plain), at(Count::Slow), at(Count::SlowCore), at(Count::SlowMappings), at(Count::SlowStackDepth), coreAt(Core::Ready), coreAt(Core::Opened), coreAt(Core::GpuOwned), coreAt(Core::Shared), coreAt(Core::Locked), coreAt(Core::Raced), micro(Count::BeginNanoseconds, Count::SampledBegins), micro(Count::EndNanoseconds, Count::SampledEnds), mappedAt(Interpolant::Hit), mappedAt(Interpolant::Miss), mappedAt(Interpolant::Uncached), mappedAt(Interpolant::Stored));
+                  "[recode-host-writes] calls %llu: own stack %llu, plain %llu, slow %llu (core declined %llu, mappings declined %llu, stack list full %llu); core fast: ready %llu, opened %llu, gpu-owned %llu, shared %llu, locked %llu, raced %llu; finished after a consume %llu in total; begin %.3f us, end %.3f us a call; interpolant mappings: hits %llu, misses %llu, uncached %llu, stored %llu\n",
+                  at(Count::Calls), at(Count::Stack), at(Count::Plain), at(Count::Slow), at(Count::SlowCore), at(Count::SlowMappings), at(Count::SlowStackDepth), coreAt(Core::Ready), coreAt(Core::Opened), coreAt(Core::GpuOwned), coreAt(Core::Shared), coreAt(Core::Locked), coreAt(Core::Raced), static_cast<unsigned long long>(MemoryCore::Get().HostWritesReopened()), micro(Count::BeginNanoseconds, Count::SampledBegins), micro(Count::EndNanoseconds, Count::SampledEnds), mappedAt(Interpolant::Hit), mappedAt(Interpolant::Miss), mappedAt(Interpolant::Uncached), mappedAt(Interpolant::Stored));
     return line;
 }
 

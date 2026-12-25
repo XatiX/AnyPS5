@@ -172,6 +172,7 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetGpuHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetGpuHostWriteGate_nid_no_patch(bool (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetGpuHostWriteFastHook_nid_no_patch(bool (*hook)(std::uintptr_t address, std::size_t bytes));
+void GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 bool GuestArenaFastHostWrites_nid_no_patch();
 void GuestArenaHostWriteCounts_nid_no_patch(std::uint64_t* values, std::size_t count);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));

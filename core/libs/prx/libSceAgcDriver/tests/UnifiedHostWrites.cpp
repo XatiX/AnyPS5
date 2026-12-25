@@ -395,6 +395,80 @@ void testGpuOwnedAndSharedPagesTakeTheSlowPath() {
     release(base);
 }
 
+void landWithoutAFault(std::uintptr_t page, std::uint8_t value) {
+    DWORD previous = 0;
+    Expect(VirtualProtect(reinterpret_cast<void*>(page), PageBytes, PAGE_READWRITE, &previous) != 0, "open the page as the kernel's locked pages are");
+    std::memset(reinterpret_cast<void*>(page), value, PageBytes);
+    Expect(VirtualProtect(reinterpret_cast<void*>(page), PageBytes, previous, &previous) != 0, "restore the page's protection");
+}
+
+struct LandingRange {
+    std::uintptr_t base = reserve(4);
+    explicit LandingRange(bool shared) {
+        auto& core = MemoryCore::Get();
+        core.Register(base, 2 * PageBytes);
+        static_cast<void>(core.ConsumeDirty());
+        if (shared) core.TrackGpuShared(base, 2 * PageBytes);
+        begin();
+    }
+    ~LandingRange() { MemoryCore::Get().Unregister(base, 2 * PageBytes); }
+    LandingRange(const LandingRange&) = delete;
+    LandingRange& operator=(const LandingRange&) = delete;
+    void begin() const {
+        auto& core = MemoryCore::Get();
+        core.NoteHostWriteBegin(base, 2 * PageBytes);
+        if (!core.TryPrepareHostWrite(base, 2 * PageBytes)) core.PrepareHostWrite(base, 2 * PageBytes);
+    }
+    void land() const {
+        landWithoutAFault(base, 2);
+        landWithoutAFault(base + PageBytes, 2);
+        MemoryCore::Get().FinishHostWrite(base, 2 * PageBytes);
+    }
+};
+
+void testHostWriteLandingAfterAConsume(bool shared) {
+    auto& core = MemoryCore::Get();
+    const auto reopened = core.HostWritesReopened();
+    {
+        const LandingRange quiet(shared);
+        quiet.land();
+        Expect(core.HostWritesReopened() == reopened, "a host write no consume overlapped ends without reopening");
+        Expect(!core.ConsumeDirty().empty(), "its bytes reach the next consume");
+    }
+    {
+        const LandingRange overlapped(shared);
+        static_cast<void>(core.ConsumeDirty());
+        Expect(core.Pages().StateOf(overlapped.base) == PageState::CpuClean, "a consume inside the host write closes its page");
+        overlapped.land();
+        Expect(core.HostWritesReopened() == reopened + 1u, "the overlapped host write reopens its pages");
+        Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{overlapped.base, 2 * PageBytes}}, "bytes that landed after the consume reach the next one whole");
+    }
+    {
+        const LandingRange rewritten(shared);
+        static_cast<void>(core.ConsumeDirty());
+        landWithoutAFault(rewritten.base, 1);
+        if (!core.TryPrepareHostWrite(rewritten.base + 8, 8)) core.PrepareHostWrite(rewritten.base + 8, 8);
+        rewritten.land();
+        Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{rewritten.base, 2 * PageBytes}}, "a page another write reopened meanwhile is sent whole too");
+    }
+}
+
+void testPartialLandingInASharedPage() {
+    auto& core = MemoryCore::Get();
+    const auto base = reserve(4);
+    core.Register(base, PageBytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.TrackGpuShared(base, PageBytes);
+    constexpr std::uint64_t Offset = 512;
+    constexpr std::uint64_t Bytes = 256;
+    core.NoteHostWriteBegin(base + Offset, Bytes);
+    if (!core.TryPrepareHostWrite(base + Offset, Bytes)) core.PrepareHostWrite(base + Offset, Bytes);
+    static_cast<void>(core.ConsumeDirty());
+    core.FinishHostWrite(base + Offset, Bytes);
+    Expect(core.ConsumeDirty() == std::vector<DirtyRange>{{base + Offset, Bytes}}, "a load into part of a GPU-shared page sends exactly the bytes it covers");
+    core.Unregister(base, PageBytes);
+}
+
 void testFastWritesRaceFaultsAndConsumes() {
     auto& core = MemoryCore::Get();
     constexpr std::uint64_t pages = 256;
@@ -627,6 +701,9 @@ int main() {
     testDeviceWritesKeepOtherCpuBytes();
     testStoreHashesCap();
     testGuestCopyOutWatchedPages();
+    testHostWriteLandingAfterAConsume(false);
+    testHostWriteLandingAfterAConsume(true);
+    testPartialLandingInASharedPage();
     benchmarkHostWrites();
     core.Uninstall();
 #elif defined(__linux__)

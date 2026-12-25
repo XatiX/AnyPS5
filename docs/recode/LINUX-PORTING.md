@@ -33,6 +33,18 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 - **Linux equivalent needed:**
   - Add a `SIGSEGV` recovery PC range around Linux SSE4.2 `pageHashCrc32` (similar to `GuestArenaRecoverRead_nid_no_patch` / `GuestFaultCopy`) if `process_vm_readv` / VMA probing becomes hot on Linux.
 
+### 1.3 End of a host write (`GuestArenaSetGpuHostWriteDoneHook`)
+
+- **Files:**
+  - `core/libs/prx/libc/src/GuestArena.cpp` (`notifyHostWriteDone`, `GuestArenaEndHostWrite_nid_postfix`)
+  - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`NoteHostWriteBegin`, `FinishHostWrite`)
+- **What Windows does:**
+  - An overlapped read lands without a fault even after a consume has re-protected its pages, so the end of the write reopens the range when a consume ran during it. On pages the GPU shares, exactly the covered bytes are sent.
+- **What Linux does today:**
+  - `Unpin` calls the older host write hook at the end, which runs `PrepareHostWrite`. That sends private pages again, but on a GPU-shared page it can save the landed bytes as the "before" copy, so the upload finds no difference and skips them.
+- **Linux equivalent needed:**
+  - Call `NoteHostWriteBegin` when the pages are pinned and `FinishHostWrite` in `Unpin`. Not built or tested on Linux.
+
 ---
 
 ## 2. Diagnostics, Profiling & Telemetry Gaps (Windows-only today)

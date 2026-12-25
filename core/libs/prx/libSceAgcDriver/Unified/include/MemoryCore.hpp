@@ -307,6 +307,11 @@ public:
     }
     enum class FastHostWrite : std::size_t { Ready, Opened, GpuOwned, Shared, Locked, Raced, Count };
     bool TryPrepareHostWrite(std::uint64_t address, std::uint64_t size);
+    void NoteHostWriteBegin(std::uint64_t address, std::uint64_t size);
+    // A host write the kernel carries out lands without a fault even in a page a consume closed meanwhile,
+    // so its end reopens what a consume could have read too early.
+    void FinishHostWrite(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] std::uint64_t HostWritesReopened() const { return hostWritesReopened.load(std::memory_order_relaxed); }
     [[nodiscard]] std::array<std::uint64_t, static_cast<std::size_t>(FastHostWrite::Count)> FastHostWriteCounts() const;
     bool OpenCleanForImport(std::uint64_t address, std::uint64_t size);
     void LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view = nullptr, std::uint64_t serial = 0u);
@@ -429,6 +434,13 @@ private:
     void evictLandedPagesIfNeeded();
     void openWithPreImage(std::uint64_t page, std::byte* preResolvedView = nullptr);
     void keepSharedPreImage(std::uint64_t page);
+    struct CleaningScope {
+        explicit CleaningScope(MemoryCore& owner) : core(owner) { core.cleaningsStarted.fetch_add(1, std::memory_order_seq_cst); }
+        ~CleaningScope() { core.cleaningsFinished.fetch_add(1, std::memory_order_seq_cst); }
+        CleaningScope(const CleaningScope&) = delete;
+        CleaningScope& operator=(const CleaningScope&) = delete;
+        MemoryCore& core;
+    };
     [[nodiscard]] bool isSharedPageFast(std::uint64_t page) const noexcept {
         const auto bit = (page / PageBytes) % (SharedFilterWords * 64u);
         return (sharedFilter[bit / 64u].load(std::memory_order_seq_cst) & (std::uint64_t{1} << (bit % 64u))) != 0u;
@@ -526,7 +538,11 @@ private:
     std::array<std::atomic<std::uint64_t>, SharedFilterWords> sharedFilter{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastHostWrite::Count)> fastHostWrites{};
     std::unordered_map<std::uint64_t, std::vector<std::byte>> sharedPreImages;
+    std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, std::size_t>>> landedInShared;
     std::atomic<std::uint64_t> sharedNarrowedBytes{0};
+    std::atomic<std::uint64_t> cleaningsStarted{0};
+    std::atomic<std::uint64_t> cleaningsFinished{0};
+    std::atomic<std::uint64_t> hostWritesReopened{0};
     mutable SrwMutex storedMutex;
     std::map<std::uint64_t, StoredBefore> storedBefore;
     std::vector<Hot> hot;

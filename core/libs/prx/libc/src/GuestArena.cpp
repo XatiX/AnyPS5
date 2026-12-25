@@ -50,6 +50,7 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteHook{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteGate{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> gpuHostWriteFastHook{nullptr};
+std::atomic<void (*)(std::uintptr_t, std::size_t)> gpuHostWriteDoneHook{nullptr};
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HostWriteCount::Count)> hostWriteCounts{};
 
 bool fastHostWrites() {
@@ -1011,6 +1012,10 @@ std::uint64_t hostWriteClock() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+void notifyHostWriteDone(std::uintptr_t address, std::size_t bytes) {
+    if (const auto done = gpuHostWriteDoneHook.load(std::memory_order_acquire); done != nullptr) done(address, bytes);
+}
+
 bool beginFastHostWrite(void* pointer, std::size_t bytes) {
     const bool sampled = (++hostWriteTick & 7u) == 0u;
     const auto started = sampled ? hostWriteClock() : 0u;
@@ -1070,6 +1075,7 @@ bool endFastHostWrite(void* pointer, std::size_t bytes) {
     }
     if (!ended && WindowsMappings::Get().EndPlainHostWrite(address, bytes)) {
         GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        notifyHostWriteDone(address, bytes);
         ended = true;
     }
     if (ended && sampled) {
@@ -1628,6 +1634,10 @@ void GuestArenaSetGpuHostWriteFastHook_nid_no_patch(bool (*hook)(std::uintptr_t 
     gpuHostWriteFastHook.store(hook, std::memory_order_release);
 }
 
+void GuestArenaSetGpuHostWriteDoneHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes)) {
+    gpuHostWriteDoneHook.store(hook, std::memory_order_release);
+}
+
 bool GuestArenaFastHostWrites_nid_no_patch() {
     return fastHostWrites();
 }
@@ -1889,6 +1899,7 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     if (bytes != 0 && fastHostWrites() && endFastHostWrite(pointer, bytes)) return;
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (bytes != 0) notifyHostWriteDone(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #endif
 #ifdef __linux__
     if (bytes != 0 && protectionOwner().Unpin(reinterpret_cast<std::uintptr_t>(pointer), bytes)) {
