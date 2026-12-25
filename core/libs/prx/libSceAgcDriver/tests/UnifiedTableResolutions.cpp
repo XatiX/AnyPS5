@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <thread>
@@ -189,6 +190,28 @@ void testConcurrentFindsResolveOnce() {
     Expect(memo.Counts().fresh == 8u && memo.Counts().held == 8u, "every resolution is held once");
 }
 
+void testDifferentTablesResolveTogether() {
+    Tables::TableResolutions memo;
+    const ShaderInfo info;
+    std::atomic<int> resolving{0};
+    std::atomic<int> together{0};
+    const auto run = [&](std::uint32_t word) {
+        static_cast<void>(memo.Find(info, Snapshot(word), 7u, [&] {
+            ++resolving;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (resolving.load() < 2 && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            if (resolving.load() == 2) ++together;
+            return std::make_shared<const ResolvedImageTables>();
+        }));
+    };
+    std::thread first(run, 1u);
+    std::thread second(run, 2u);
+    first.join();
+    second.join();
+    Expect(together == 2, "one variant's different tables resolve at the same time");
+    Expect(memo.Counts().held == 2u, "both resolutions are held");
+}
+
 void testConcurrentFindsSurviveEviction() {
     Tables::TableResolutions memo(1u << 12u);
     const ShaderInfo info;
@@ -208,6 +231,7 @@ void testConcurrentFindsSurviveEviction() {
 
 int main() {
     testConcurrentFindsResolveOnce();
+    testDifferentTablesResolveTogether();
     testConcurrentFindsSurviveEviction();
     testIdleResolutionsAreDropped();
     testIdleResolutionsAreDroppedOneAtATime();

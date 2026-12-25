@@ -73,10 +73,14 @@ public:
 private:
     struct Entry;
     using Order = std::list<std::shared_ptr<Entry>>;
-    struct Entry {
-        std::uint64_t memoKey = 0;
+    struct Columns {
         std::vector<ShaderRecompiler::ImageTableColumnSnapshot> tables;
         std::vector<ShaderRecompiler::ImageTableColumnSnapshot> nested;
+    };
+    struct Entry {
+        std::uint64_t memoKey = 0;
+        std::uint64_t content = 0;
+        std::shared_ptr<const Columns> columns;
         std::vector<ShaderRecompiler::DescriptorValue> samplers;
         std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
         std::shared_ptr<PreparedTables> prepared;
@@ -93,9 +97,9 @@ private:
     void evictEntry(const std::shared_ptr<Entry>& target, Dropped& dropped);
     void evictIdle(Dropped& dropped);
 
-    static constexpr std::size_t KeyLocks = 64;
+    static constexpr std::size_t ContentLocks = 256;
 
-    std::array<SrwMutex, KeyLocks> keyLocks;
+    std::array<SrwMutex, ContentLocks> contentLocks;
     mutable SrwMutex mutex;
     std::size_t budget;
     bool comparesContent;

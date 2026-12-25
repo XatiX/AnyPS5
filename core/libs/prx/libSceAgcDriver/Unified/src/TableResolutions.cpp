@@ -53,6 +53,26 @@ bool sameColumnsOnePass(const std::vector<ShaderRecompiler::ImageTableColumnSnap
     return true;
 }
 
+std::uint64_t contentOf(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& tables, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& nested) {
+    std::uint64_t hash = tables.size();
+    const auto mix = [&](std::uint64_t value) {
+        hash = (hash ^ value) * 0x9e3779b97f4a7c15ull;
+        hash ^= hash >> 32u;
+    };
+    for (const auto* columns : {&tables, &nested}) {
+        for (const auto& column : *columns) {
+            mix(column.base);
+            mix(column.size);
+            mix((static_cast<std::uint64_t>(column.records) << 32u) | column.keys);
+            mix(column.pointers.Hash());
+            mix(column.codes.Hash());
+            mix(column.words.Hash());
+            for (const auto& view : column.resourceViews) mix(view.words.Hash());
+        }
+    }
+    return hash;
+}
+
 void fillDirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::vector<ShaderRecompiler::DescriptorValue>& out) {
     out.clear();
     for (const auto& pair : info.sampledPairs) {
@@ -231,63 +251,61 @@ std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecomp
 TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve, const Prepare& prepare) {
     std::vector<ShaderRecompiler::DescriptorValue> samplers;
     fillDirectSamplers(info, snapshot, samplers);
+    const auto content = contentOf(snapshot.tables.tables, snapshot.tables.nested);
     Dropped dropped;
-    std::lock_guard keyLock(keyLocks[static_cast<std::size_t>((memoKey * 0x9e3779b97f4a7c15ull) >> 58u) % KeyLocks]);
-    std::vector<std::shared_ptr<Entry>> candidates;
+    std::lock_guard contentLock(contentLocks[static_cast<std::size_t>(((memoKey ^ content) * 0x9e3779b97f4a7c15ull) >> 56u) % ContentLocks]);
+    std::vector<std::pair<std::shared_ptr<Entry>, std::shared_ptr<const Columns>>> matches;
+    std::shared_ptr<const Columns> otherSamplers;
     std::shared_ptr<Entry> latest;
+    std::shared_ptr<const Columns> latestColumns;
+    bool known = false;
     {
         std::lock_guard lock(mutex);
         ++finds;
         if (idleFinds != 0u && order.size() > 1u) evictIdle(dropped);
-        if (const auto found = byKey.find(memoKey); found != byKey.end()) candidates = found->second;
-        for (const auto& entry : candidates) {
-            if (entry->samplers == samplers && (latest == nullptr || entry->used > latest->used)) latest = entry;
-        }
-    }
-    const bool known = !candidates.empty();
-    for (std::size_t i = candidates.size(); i-- > 0;) {
-        const auto& entry = candidates[i];
-        if (entry->samplers != samplers) continue;
-        bool usedContent = false;
-        if (!sameColumnsOnePass(entry->tables, snapshot.tables.tables, comparesContent, usedContent) || !sameColumnsOnePass(entry->nested, snapshot.tables.nested, comparesContent, usedContent)) continue;
-        if (usedContent) {
-            entry->tables = snapshot.tables.tables;
-            entry->nested = snapshot.tables.nested;
-        }
-        std::lock_guard lock(mutex);
-        if (entry->held) {
-            if (i + 1u < candidates.size()) {
-                auto& keyed = byKey[memoKey];
-                std::erase(keyed, entry);
-                keyed.push_back(entry);
+        if (const auto found = byKey.find(memoKey); found != byKey.end()) {
+            known = !found->second.empty();
+            for (const auto& entry : found->second) {
+                if (entry->samplers != samplers) {
+                    if (entry->content == content) otherSamplers = entry->columns;
+                    continue;
+                }
+                if (entry->content == content) matches.emplace_back(entry, entry->columns);
+                if (latest == nullptr || entry->used > latest->used) latest = entry;
             }
-            if (entry->at != order.begin()) order.splice(order.begin(), order, entry->at);
         }
+        if (latest != nullptr) latestColumns = latest->columns;
+    }
+    for (const auto& [entry, columns] : matches) {
+        bool usedContent = false;
+        if (!sameColumnsOnePass(columns->tables, snapshot.tables.tables, comparesContent, usedContent) || !sameColumnsOnePass(columns->nested, snapshot.tables.nested, comparesContent, usedContent)) continue;
+        auto renewed = usedContent ? std::make_shared<const Columns>(snapshot.tables.tables, snapshot.tables.nested) : nullptr;
+        std::lock_guard lock(mutex);
+        if (renewed != nullptr) entry->columns.swap(renewed);
+        if (entry->held && entry->at != order.begin()) order.splice(order.begin(), order, entry->at);
         entry->used = ++clock;
         entry->found = finds;
         (usedContent ? counts.contentHits : counts.hits)++;
         return {entry->resolved, entry->prepared};
     }
-    const bool samplersOnly = std::ranges::any_of(candidates, [&](const auto& entry) {
-        return entry->samplers != samplers && SameColumns(entry->tables, snapshot.tables.tables, comparesContent) && SameColumns(entry->nested, snapshot.tables.nested, comparesContent);
-    });
+    const bool samplersOnly = otherSamplers != nullptr && SameColumns(otherSamplers->tables, snapshot.tables.tables, comparesContent) && SameColumns(otherSamplers->nested, snapshot.tables.nested, comparesContent);
     ResolutionCounts noted;
     std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> patched;
     const char* refusal = "";
     if (!samplersOnly && latest != nullptr) {
         bool moved = false;
-        const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latest->tables, snapshot.tables.tables, moved), classifyColumns(latest->nested, snapshot.tables.nested, moved));
+        const auto change = latestColumns->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latestColumns->tables, snapshot.tables.tables, moved), classifyColumns(latestColumns->nested, snapshot.tables.nested, moved));
         if (moved) (change == Change::Identities ? noted.movedOnly : change == Change::Words ? noted.movedWords : noted.movedMore)++;
         noteChange(noted, change);
         if (change == Change::Words) {
-            const auto [differing, total] = differingWords(latest->tables, snapshot.tables.tables);
+            const auto [differing, total] = differingWords(latestColumns->tables, snapshot.tables.tables);
             noted.wordsDiffering += differing;
             noted.wordsCompared += total;
         }
         static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
         static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH_OFF") == nullptr;
         if (patchesWords && (change == Change::Words || change == Change::Identities || change == Change::Codes)) {
-            patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latest->tables, *latest->resolved, refusal);
+            patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latestColumns->tables, *latest->resolved, refusal);
             if (patched == nullptr) noted.patchRefused++;
         } else if (patchesMoves && moved && change == Change::Identities) {
             patched = movedResolution(*latest->resolved, snapshot);
@@ -310,12 +328,12 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
     if (resolved == nullptr) return {};
     auto entry = std::make_shared<Entry>();
     entry->memoKey = memoKey;
-    entry->tables = snapshot.tables.tables;
-    entry->nested = snapshot.tables.nested;
+    entry->content = content;
+    entry->columns = std::make_shared<const Columns>(snapshot.tables.tables, snapshot.tables.nested);
     entry->samplers = std::move(samplers);
     entry->resolved = resolved;
     if (prepare) entry->prepared = prepare(*resolved);
-    entry->bytes = sizeof(Entry) + columnBytes(entry->tables) + columnBytes(entry->nested) + resolvedBytes(*resolved);
+    entry->bytes = sizeof(Entry) + columnBytes(entry->columns->tables) + columnBytes(entry->columns->nested) + resolvedBytes(*resolved);
     std::lock_guard lock(mutex);
     reportPoison(*resolved, memoKey);
     addCounts(counts, noted);
