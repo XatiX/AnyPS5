@@ -45,6 +45,7 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ImageDetile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/IndirectArguments.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
@@ -518,7 +519,7 @@ void noteFaultToken(const Context& context, Graphics::Recorder& recorder, VkComm
         entry->argOffset = 0;
         entry->argStride = 0;
         entry->argCount = 0;
-        std::snprintf(entry->desc, sizeof(entry->desc), "recode %s %08x/%08x c=%u i=%u", kind, static_cast<std::uint32_t>(hashes[0]), static_cast<std::uint32_t>(hashes[1]), count, instances);
+        FaultSites::WriteLabel(entry->desc, kind, static_cast<std::uint32_t>(hashes[0]), static_cast<std::uint32_t>(hashes[1]), count, instances);
         recorder.NoteFaultToken(token);
         std::atomic_ref<FaultToken>(entry->token).store(token, std::memory_order_release);
         if (!recorder.RenderPassOpen()) Graphics::WriteCheckpointMarker(context, commands, token, queue);

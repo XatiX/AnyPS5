@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Front.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordQueue.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
@@ -510,6 +511,21 @@ void testEncoderDestroysPrivatePoolOnDeviceDestroy() {
     Expect(state.destroyDeviceCalls == 3u, "a second vkDestroyDevice still forwards to the underlying destroy");
 }
 
+void testFaultLabels() {
+    const std::uint32_t values[] = {0u, 9u, 10u, 0xdeadbeefu, 0xffffffffu};
+    for (const char* kind : {"draw", "dispatch indirect", "a kind that is far too long for the label of a token"}) {
+        for (const auto first : values) {
+            for (const auto second : values) {
+                char expected[48];
+                char written[48];
+                std::snprintf(expected, sizeof(expected), "recode %s %08x/%08x c=%u i=%u", kind, first, second, second, first);
+                FaultSites::WriteLabel(written, kind, first, second, second, first);
+                Expect(std::strcmp(expected, written) == 0, "a fault label reads as its printf format does, cut at the same length");
+            }
+        }
+    }
+}
+
 }
 
 int main() {
@@ -524,6 +540,7 @@ int main() {
         std::fprintf(stderr, "[waits-test] %s\n", name);
         std::fflush(stderr);
     };
+    testFaultLabels();
     step("encoder order");
     startEncoder();
     testEncoderDeliversEveryCommandInOrder();
