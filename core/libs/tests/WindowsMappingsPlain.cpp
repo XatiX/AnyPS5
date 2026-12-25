@@ -242,7 +242,7 @@ static void CheckStress() {
             for (int round = 0; round < rounds; ++round) {
                 state = state * 1664525u + 1013904223u;
                 const auto granule = region.start + (state >> 8) % granules * Granule;
-                const auto address = granule + ((state >> 4) % (privateBytes / 64)) * 64;
+                const auto address = granule + ((state >> 4) % (privateBytes / 64)) * 64 + static_cast<std::size_t>(worker) * 8;
                 const bool plain = mappings.TryBeginPlainHostWrite(address, 8);
                 if (!plain && !mappings.BeginHostWrite(address, 8)) {
                     ++failures;
