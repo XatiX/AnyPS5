@@ -599,6 +599,11 @@ void testPoisonAndDifference() {
     auto reads = full;
     reads.decodeReads.emplace_back(0x1000u, 4u);
     Expect(Plans::Difference(replayed, reads) == "decode reads", "verify: a decode read difference is named");
+    using Reads = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Expect(Plans::CoversReads(Reads{{0x2000u, 0x10u}, {0x1000u, 0x20u}, {0x1020u, 0x20u}}, Reads{{0x1000u, 0x40u}, {0x2000u, 0x10u}}), "verify: joined and reordered reads cover the same memory");
+    Expect(Plans::CoversReads(Reads{{0x1000u, 0x40u}}, Reads{{0x1010u, 0x10u}, {0x3000u, 0u}}), "verify: a wider read covers a narrow one and an empty read needs nothing");
+    Expect(!Plans::CoversReads(Reads{{0x1000u, 0x40u}, {0x1048u, 0x10u}}, Reads{{0x1030u, 0x20u}}), "verify: a read across a gap is not covered");
+    Expect(!Plans::CoversReads(Reads{}, Reads{{0x1000u, 4u}}), "verify: no reads cover nothing");
     Plans::Clear();
     const auto poisonedBefore = Plans::Counted(Plans::Count::Poisoned);
     Plans::Store(s.plan, 100u);

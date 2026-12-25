@@ -886,12 +886,32 @@ Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check,
     return Miss::Check;
 }
 
+bool CoversReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> held, std::span<const std::pair<std::uint64_t, std::uint64_t>> wanted) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    spans.reserve(held.size());
+    for (const auto& [address, bytes] : held) {
+        if (bytes != 0u) spans.emplace_back(address, address + bytes);
+    }
+    std::ranges::sort(spans);
+    std::size_t kept = 0;
+    for (const auto& span : spans) {
+        if (kept != 0u && span.first <= spans[kept - 1u].second) spans[kept - 1u].second = std::max(spans[kept - 1u].second, span.second);
+        else spans[kept++] = span;
+    }
+    spans.resize(kept);
+    return std::ranges::all_of(wanted, [&](const auto& read) {
+        if (read.second == 0u) return true;
+        const auto after = std::ranges::upper_bound(spans, read.first, {}, &std::pair<std::uint64_t, std::uint64_t>::first);
+        return after != spans.begin() && read.first + read.second <= std::prev(after)->second;
+    });
+}
+
 std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full) {
     if (replayed.stages.size() != full.stages.size()) return "stage count";
     for (std::size_t index = 0; index < replayed.stages.size(); ++index) {
         if (const auto* what = stageDifference(replayed.stages[index], full.stages[index]); what != nullptr) return "stage " + std::to_string(index) + " " + what;
     }
-    if (replayed.decodeReads != full.decodeReads) return "decode reads";
+    if (!CoversReads(replayed.decodeReads, full.decodeReads)) return "decode reads";
     if (replayed.targetBegin != full.targetBegin || replayed.targetEnd != full.targetEnd) return "target range";
     if (replayed.imageBegin != full.imageBegin) return "image range";
     if (replayed.uses.size() != full.uses.size()) return "use count";

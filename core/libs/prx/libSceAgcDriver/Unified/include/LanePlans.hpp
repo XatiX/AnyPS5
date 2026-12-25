@@ -224,6 +224,7 @@ void OverlapPattern(const ResolvedDraw& draw, std::vector<std::uint32_t>& patter
 [[nodiscard]] Miss Gate(const Operation& operation, std::size_t patchWords, bool indirectPlans = IndirectEnabled());
 [[nodiscard]] Miss Replay(const Plan& plan, const Live& live, ResolvedDraw& out, Check& check, bool* targetsMoved = nullptr);
 [[nodiscard]] Miss MissOf(ReadLists::Outcome outcome);
+[[nodiscard]] bool CoversReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> held, std::span<const std::pair<std::uint64_t, std::uint64_t>> wanted);
 [[nodiscard]] std::string Difference(const ResolvedDraw& replayed, const ResolvedDraw& full);
 
 void Note(Miss miss);
