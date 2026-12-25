@@ -4,7 +4,10 @@
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <atomic>
+#include <cstring>
 #include <set>
+#include <thread>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -516,6 +519,162 @@ void testMapDeltaMatchesAFullCompare() {
     Expect(result == wanted && reported == expected && ordered, "a map delta reports exactly the changed words in order");
 }
 
+Tables::UploadBlock FakeBlock(std::size_t bytes) {
+    auto memory = std::make_shared<std::vector<std::byte>>(bytes);
+    const std::span<std::byte> view(*memory);
+    return {std::move(memory), view};
+}
+
+std::vector<std::uint32_t> WordsOf(const Tables::UploadBlock& block, std::size_t count) {
+    std::vector<std::uint32_t> words(count);
+    std::memcpy(words.data(), block.bytes.data(), count * sizeof(std::uint32_t));
+    return words;
+}
+
+void testUploadsKeepTheirBudgetAndAreTakenOnce() {
+    Tables::Uploads uploads(8192u, 8192u);
+    const std::vector<std::uint32_t> words(600u, 5u);
+    Expect(uploads.Prepare(words, 10u, 1u, 9u) == nullptr, "nothing is written ahead before a device attaches");
+    std::size_t made = 0;
+    uploads.Attach([&](std::size_t bytes) {
+        ++made;
+        return FakeBlock(bytes);
+    });
+    auto first = uploads.Prepare(words, 10u, 1u, 9u);
+    auto second = uploads.Prepare(words, 10u, 1u, 9u);
+    Expect(first != nullptr && second != nullptr && first->Words() == 610u, "maps are written ahead while the budget lasts");
+    Expect(uploads.Prepare(words, 10u, 1u, 9u) == nullptr && uploads.Counts().refused == 1u, "a map over the budget is left to the record thread");
+    if (first == nullptr || second == nullptr) return;
+    auto block = uploads.Take(*first);
+    auto expected = words;
+    expected[1] = 9u;
+    Expect(block && block.bytes.size() == Tables::Uploads::BlockBytes(610u) && WordsOf(block, 600u) == expected, "a block holds the map with its patched word");
+    Expect(!uploads.Take(*first), "a block is taken once");
+    first.reset();
+    second.reset();
+    Expect(uploads.Counts().dropped == 1u && uploads.Counts().preparedBytes == 0u && uploads.Counts().spareBytes == 4096u, "a map nobody took goes back to the spares");
+    Expect(uploads.Recycle(std::move(block)) && uploads.Counts().spareBytes == 8192u, "a finished map is used again");
+    Expect(!uploads.Recycle(FakeBlock(4096u)), "spares over the budget are released");
+    const auto third = uploads.Prepare(words, 10u, 1u, 9u);
+    Expect(third != nullptr && made == 2u, "a new map takes a spare block first");
+    uploads.Detach();
+    Expect(third != nullptr && !uploads.Take(*third) && !uploads.Spare(4096u) && uploads.Prepare(words, 10u, 1u, 9u) == nullptr, "a detached device leaves no blocks behind");
+}
+
+void testUploadsSurviveADetachWhileWriting() {
+    Tables::Uploads uploads;
+    std::atomic<std::uint32_t> live{0};
+    std::atomic<bool> attached{true};
+    std::atomic<std::uint32_t> late{0};
+    const auto attach = [&] {
+        uploads.Attach([&](std::size_t bytes) {
+            if (!attached.load()) late.fetch_add(1u);
+            live.fetch_add(1u);
+            auto* memory = new std::vector<std::byte>(bytes);
+            const std::span<std::byte> view(*memory);
+            return Tables::UploadBlock{std::shared_ptr<void>(memory, [&live](void* held) {
+                                           delete static_cast<std::vector<std::byte>*>(held);
+                                           live.fetch_sub(1u);
+                                       }),
+                                       view};
+        });
+    };
+    attach();
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint32_t> wrong{0};
+    std::vector<std::thread> threads;
+    for (std::uint32_t worker = 0; worker < 4u; ++worker) {
+        threads.emplace_back([&, worker] {
+            const std::vector<std::uint32_t> words(3000u, worker + 1u);
+            while (!stop.load()) {
+                const auto upload = uploads.Prepare(words, 4u, 0u, 77u);
+                if (upload == nullptr) continue;
+                auto block = uploads.Take(*upload);
+                if (!block) continue;
+                auto expected = words;
+                expected[0] = 77u;
+                if (WordsOf(block, words.size()) != expected) wrong.fetch_add(1u);
+                static_cast<void>(uploads.Recycle(std::move(block)));
+            }
+        });
+    }
+    for (std::uint32_t round = 0; round < 50u; ++round) {
+        std::this_thread::yield();
+        uploads.Detach();
+        attached.store(false);
+        std::this_thread::yield();
+        attached.store(true);
+        attach();
+    }
+    stop.store(true);
+    for (auto& thread : threads) thread.join();
+    uploads.Detach();
+    Expect(wrong.load() == 0u, "concurrent maps keep their own words");
+    Expect(late.load() == 0u, "no block is made for a detached device");
+    Expect(live.load() == 0u, "a detach releases every block");
+}
+
+std::shared_ptr<ShaderRecompiler::ResolvedImageTables> LargeTables(std::vector<std::uint32_t> words) {
+    auto tables = Tables(std::move(words));
+    tables->map.resize(Tables::PreparedUploadWords + 100u, 7u);
+    return tables;
+}
+
+void testWrittenMapsMatchTheirMirror() {
+    auto base = std::make_shared<Tables::Mirror>();
+    base->slotBase = 40u;
+    for (std::uint32_t word = 0; word < 60u; ++word) base->map.push_back(1000u + word);
+    std::vector<std::uint32_t> scratch;
+    for (std::uint32_t round = 0; round < 8u; ++round) {
+        Tables::Mirror bound;
+        bound.source = base;
+        bound.slotBase = base->slotBase;
+        auto expected = base->map;
+        if ((round & 1u) != 0u) {
+            for (std::uint32_t slot = 0; slot < 20u; ++slot) bound.tail.push_back(slot + 7u);
+            std::ranges::copy(bound.tail, expected.begin() + 40);
+        }
+        if ((round & 2u) != 0u) bound.overrides.insert(bound.overrides.end(), {{3u, 9u}, {900u, 1u}});
+        if ((round & 4u) != 0u) bound.overrides.insert(bound.overrides.end(), {{45u, 8u}, {59u, 6u}, {45u, 5u}});
+        for (const auto& [position, slot] : bound.overrides) {
+            if (position < expected.size()) expected[position] = slot;
+        }
+        auto whole = FakeBlock(256u);
+        Tables::WriteMap(bound, whole.bytes, false, scratch);
+        auto ahead = FakeBlock(256u);
+        std::memcpy(ahead.bytes.data(), base->map.data(), 40u * sizeof(std::uint32_t));
+        Tables::WriteMap(bound, ahead.bytes, true, scratch);
+        Expect(WordsOf(whole, 60u) == expected, "a written map holds the mirror's words, slots and changes");
+        Expect(WordsOf(ahead, 60u) == expected, "a map written ahead only needs its slots and changes");
+    }
+    auto plain = FakeBlock(256u);
+    Tables::WriteMap(*base, plain.bytes, false, scratch);
+    Expect(WordsOf(plain, 60u) == base->map, "a mirror without changes is written as it is");
+}
+
+void testMirrorsCarryTheMapWrittenAhead() {
+    Tables::Uploads::Get().Attach(FakeBlock);
+    Fixture fixture;
+    std::string reason;
+    Expect(Tables::PrepareTables(*Tables({1u, 2u, 3u}))->upload == nullptr, "a small map is left to the record thread");
+    const auto tables = LargeTables({1u, 2u, 3u});
+    const auto prepared = Tables::PrepareTables(*tables);
+    Expect(prepared != nullptr && prepared->upload != nullptr, "preparing a table writes its map ahead");
+    const auto mirror = fixture.mirror.Build(tables, reason, nullptr, prepared.get());
+    Expect(mirror != nullptr && mirror->upload != nullptr && prepared->upload == nullptr, "the mirror takes over the map");
+    if (mirror != nullptr && mirror->upload != nullptr) {
+        auto block = Tables::Uploads::Get().Take(*mirror->upload);
+        const std::vector<std::uint32_t> head(mirror->map.begin(), mirror->map.begin() + mirror->slotBase);
+        Expect(mirror->upload->Words() == mirror->map.size() && block && WordsOf(block, mirror->slotBase) == head, "the map written ahead matches the mirror up to its slots");
+    }
+    const auto again = LargeTables({1u, 2u, 3u});
+    const auto unused = Tables::PrepareTables(*again);
+    const auto kept = fixture.mirror.Build(again, reason, nullptr, unused.get());
+    Expect(kept == mirror && unused != nullptr && unused->upload == nullptr, "a kept mirror gives the unused map back");
+    Expect(Tables::Uploads::Get().Counts().preparedBytes == 0u, "no map stays written ahead without an owner");
+    Tables::Uploads::Get().Detach();
+}
+
 void testPreparedTablesAreTakenOnce() {
     Fixture first;
     Fixture second;
@@ -532,6 +691,10 @@ void testPreparedTablesAreTakenOnce() {
 int main() {
     testPreparedTablesBuildTheSameMirror();
     testPreparedTablesAreTakenOnce();
+    testUploadsKeepTheirBudgetAndAreTakenOnce();
+    testUploadsSurviveADetachWhileWriting();
+    testWrittenMapsMatchTheirMirror();
+    testMirrorsCarryTheMapWrittenAhead();
     testMapDeltaMatchesAFullCompare();
     testElementIndexRecentRangesFastpath();
     testElementIndexAtAddressAndChanged();

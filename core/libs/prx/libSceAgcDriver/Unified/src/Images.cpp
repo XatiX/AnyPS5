@@ -786,8 +786,7 @@ std::shared_ptr<Surface> SurfaceTable::createWith(const SurfaceKey& key, TCreate
     heldBytes += key.bytes;
     watchLife("created", *surface);
     counts.created++;
-    createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, key.address);
-    if (createdLog.size() > RetiredLogEntries) createdLog.pop_front();
+    noteCreatedLocked(key.address);
     if (budget != 0u && heldBytes > budget && heldBytes >= evictRetryBytes) evict();
     if (const auto relief = TakePressureReliefBytes(); relief != 0u) reclaimLocked(relief);
     return surface;
@@ -1450,6 +1449,11 @@ bool SurfaceTable::RetiredSince(std::uint64_t& cursor, std::vector<const Surface
     return true;
 }
 
+void SurfaceTable::noteCreatedLocked(std::uint64_t address) {
+    createdLog.emplace_back(creations.fetch_add(1, std::memory_order_release) + 1u, address);
+    if (createdLog.size() > RetiredLogEntries) createdLog.pop_front();
+}
+
 bool SurfaceTable::CreatedSince(std::uint64_t& cursor, std::vector<std::uint64_t>& addresses) const {
     std::lock_guard lock(mutex);
     const auto latest = creations.load(std::memory_order_acquire);
@@ -1510,6 +1514,7 @@ std::shared_ptr<Surface> SurfaceTable::Seed(const std::shared_ptr<Surface>& surf
     std::lock_guard lock(mutex);
     if (surface == nullptr || surface->seeded) return surface;
     surface->seeded = true;
+    noteCreatedLocked(surface->key.address);
     if (surface->gpuNewer) {
         newerFlatDirty = true;
         newerFilter.InvalidateLocked();

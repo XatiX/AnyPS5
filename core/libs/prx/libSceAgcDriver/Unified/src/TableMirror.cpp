@@ -410,6 +410,11 @@ bool refillsWholeSpans() {
     return whole;
 }
 
+bool preparesUploads() {
+    static const bool prepares = std::getenv("APS5_RECODE_TABLE_UPLOAD_AT_RECORD") == nullptr;
+    return prepares;
+}
+
 bool boundsUses() {
     static const bool bounds = std::getenv("APS5_RECODE_EXACT_TABLE_USES") == nullptr;
     return bounds;
@@ -436,6 +441,25 @@ bool overlapsAny(const Heap::Span& memory, std::span<const std::pair<std::uint64
     return next != spans.end() && next->first < end;
 }
 
+}
+
+void WriteMap(const Mirror& mirror, std::span<std::byte> out, bool headWritten, std::vector<std::uint32_t>& scratch) {
+    const auto& held = mirror.source != nullptr ? *mirror.source : mirror;
+    const std::span<const std::uint32_t> words(held.map);
+    const auto split = std::min<std::size_t>(held.slotBase, words.size());
+    if (!headWritten && split != 0u) std::memcpy(out.data(), words.data(), split * sizeof(std::uint32_t));
+    auto slots = mirror.tail.size() == words.size() - split ? std::span<const std::uint32_t>(mirror.tail) : words.subspan(split);
+    if (std::ranges::any_of(mirror.overrides, [&](const auto& change) { return change.first >= split; })) {
+        scratch.assign(slots.begin(), slots.end());
+        for (const auto& [position, slot] : mirror.overrides) {
+            if (position >= split && position < words.size()) scratch[position - split] = slot;
+        }
+        slots = scratch;
+    }
+    for (const auto& [position, slot] : mirror.overrides) {
+        if (position < split) std::memcpy(out.data() + position * sizeof(std::uint32_t), &slot, sizeof(slot));
+    }
+    if (!slots.empty()) std::memcpy(out.data() + split * sizeof(std::uint32_t), slots.data(), slots.size_bytes());
 }
 
 void MapDelta(std::span<const std::uint32_t> words, std::span<const std::pair<std::uint32_t, std::uint32_t>> overrides, std::size_t slotBase, std::span<const std::uint32_t> held, MapTail& scratch, const MapChange& changed) {
@@ -488,6 +512,9 @@ std::shared_ptr<PreparedTables> PrepareTables(const ShaderRecompiler::ResolvedIm
     prepared->shape = shapeKey(tables.map);
     prepared->map.reserve(tables.map.size() + prepared->requests.size());
     prepared->map.assign(tables.map.begin(), tables.map.end());
+    if (preparesUploads() && tables.map.size() >= PreparedUploadWords) {
+        prepared->upload = Uploads::Get().Prepare(tables.map, prepared->requests.size(), ShaderRecompiler::ImageTableAbi::HeaderElementBase, static_cast<std::uint32_t>(tables.map.size()));
+    }
     return prepared;
 }
 
@@ -710,6 +737,12 @@ std::shared_ptr<const Mirror> TableMirror::Build(const std::shared_ptr<const Sha
         return found->second.mirror;
     }
     if (prepared != nullptr && prepared->taken.exchange(true, std::memory_order_acq_rel)) prepared = nullptr;
+    const struct Release {
+        PreparedTables* prepared;
+        ~Release() {
+            if (prepared != nullptr) prepared->upload.reset();
+        }
+    } release{prepared};
     const auto key = prepared != nullptr ? prepared->key : mapKey(tables->map);
     const auto shape = prepared != nullptr ? prepared->shape : shapeKey(tables->map);
     if (!same && refillsInPlace()) {
@@ -762,6 +795,7 @@ std::shared_ptr<Mirror> TableMirror::makeMirror(const Cached& entry, std::span<c
         mirror->map = std::move(prepared->map);
         mirror->map[ShaderRecompiler::ImageTableAbi::HeaderElementBase] = static_cast<std::uint32_t>(map.size());
         mirror->map.insert(mirror->map.end(), entry.slots.begin(), entry.slots.end());
+        if (prepared->upload != nullptr && prepared->upload->Words() == mirror->map.size()) mirror->upload = std::move(prepared->upload);
     } else {
         mirror->map = MirrorMap(map, entry.slots);
     }

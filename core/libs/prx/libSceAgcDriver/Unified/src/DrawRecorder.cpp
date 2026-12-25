@@ -538,7 +538,6 @@ constexpr std::uint32_t PoolBuffers = 16384;
 constexpr std::uint32_t StaticPoolSets = 4096;
 constexpr std::uint32_t StaticPoolBuffers = 16384;
 constexpr std::uint64_t MapBudgetBytes = 256ull << 20u;
-constexpr std::uint64_t SpareMapBudgetBytes = 64ull << 20u;
 constexpr std::size_t TableImagesBound = 4096;
 constexpr std::size_t TableImagesExpiredSweepMin = 256;
 constexpr std::uint64_t TableImagesIdleUses = 16384;
@@ -554,6 +553,14 @@ std::uint64_t tableImagesBudgetBytes() {
         return std::clamp<std::uint64_t>(total / 8u, std::uint64_t{512} << 20u, std::uint64_t{6144} << 20u);
     }();
     return bytes;
+}
+
+bool takesTablesOver() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_TABLE_TAKEOVER");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return on;
 }
 
 bool tableMapDeltaEnabled() {
@@ -583,6 +590,8 @@ struct LineageMap {
 struct TableImages {
     static constexpr std::size_t OwnerBlockSize = 64u;
     std::uint64_t lineage = 0;
+    std::uint64_t holder = 0;
+    bool taken = false;
     std::weak_ptr<const Tables::Mirror> base;
     const Tables::Mirror* basePtr = nullptr;
     std::shared_ptr<const Tables::Mirror> bound;
@@ -840,6 +849,10 @@ struct Totals {
     std::uint64_t mapHits = 0;
     std::uint64_t mapUploads = 0;
     std::uint64_t mapUploadBytes = 0;
+    std::uint64_t mapsPrepared = 0;
+    std::uint64_t mapsCopiedLarge = 0;
+    std::uint64_t tablesTakenOver = 0;
+    std::uint64_t tablesReturned = 0;
     std::uint64_t mapRetired = 0;
     std::uint64_t tableImageHits = 0;
     std::uint64_t tableImageBuilds = 0;
@@ -4142,6 +4155,7 @@ public:
         line += "; pipeline builders " + std::to_string(pipelineCounts.builders) + " threads, at most " + std::to_string(pipelineCounts.mostAtOnce) + " builds at once, " + std::to_string(pipelinesReplayed.load(std::memory_order_relaxed)) + " built from the list";
         std::snprintf(text, sizeof(text), "; table maps %llu hits, %llu uploads (%.1f MiB), %llu retired, %zu held (%.1f MiB); table images %llu reused, %llu bound (%llu whole), %llu elements bound, %llu checked for a refresh, %llu depth kept, %llu retired, %zu held, %llu rebased (%llu elements kept, %llu changed), elements stale %llu touched and %llu unbound; compressed records beside another format %llu; consumes for CPU-written mirror inputs %llu",static_cast<unsigned long long>(totals.mapHits), static_cast<unsigned long long>(totals.mapUploads), static_cast<double>(totals.mapUploadBytes) / 1048576.0, static_cast<unsigned long long>(totals.mapRetired), maps.size(), static_cast<double>(mapBytes) / 1048576.0, static_cast<unsigned long long>(totals.tableImageHits), static_cast<unsigned long long>(totals.tableImageBuilds), static_cast<unsigned long long>(totals.tableImageWhole), static_cast<unsigned long long>(totals.tableImageBinds), static_cast<unsigned long long>(totals.tableImageRefreshes), static_cast<unsigned long long>(totals.tableImageDepthKept), static_cast<unsigned long long>(totals.tableImageRetired), tableImages.size(), static_cast<unsigned long long>(totals.tableImageRebased), static_cast<unsigned long long>(totals.tableImageRebasedKept), static_cast<unsigned long long>(totals.tableImageRebasedChanged), static_cast<unsigned long long>(totals.tableImageStaleTouched), static_cast<unsigned long long>(totals.tableImageStaleUnbound), static_cast<unsigned long long>(totals.compressedAliases), static_cast<unsigned long long>(inputConsumes().load(std::memory_order_relaxed)));
         line += text;
+        line += "; table maps written ahead " + std::to_string(totals.mapsPrepared) + " (large ones copied when recorded " + std::to_string(totals.mapsCopiedLarge) + "), tables taken over while still referenced " + std::to_string(totals.tablesTakenOver) + ", changed back to an older version " + std::to_string(totals.tablesReturned);
         line += "; table retirement full sweeps " + std::to_string(totals.tableRetirementFullSweeps) + ", records indexed to tables " + std::to_string(recordTables.size()) + "; tessellated draws " + std::to_string(totals.tessellationDraws) + "; whole table builds new " + std::to_string(totals.tableWholeNew) + ", for a depth change " + std::to_string(totals.tableWholeDepth) + "; depth-only refreshes " + std::to_string(totals.tableDepthRefreshes) + " rebinding " + std::to_string(totals.tableDepthRebinds) + " positions";
         line += "; table image entries dropped for retired records " + std::to_string(totals.tableImageEntriesDropped);
         line += "; record ranges noted GPU-written for the memory core " + std::to_string(totals.recordRangesNoted) + "; surfaces promoted to storage/mutable " + std::to_string(totals.surfacesPromoted) + " (metadata " + std::to_string(totals.surfacesPromotedBy[0]) + ", feedback " + std::to_string(totals.surfacesPromotedBy[1]) + ", target format " + std::to_string(totals.surfacesPromotedBy[2]) + ", storage " + std::to_string(totals.surfacesPromotedBy[3]) + ", sampled format " + std::to_string(totals.surfacesPromotedBy[4]) + ", display " + std::to_string(totals.surfacesPromotedBy[5]) + "); records made for a sampled shape after a hand-over " + std::to_string(totals.sampledRecordsCreated) + " (table images kept as placeholders after a write of another shape " + std::to_string(totals.tableOverwrittenKept) + ", bound again to a record of their shape " + std::to_string(totals.tableOverwrittenRevived) + ", memory changes skipped for them " + std::to_string(totals.tableOverwrittenSkipped) + ", woken by a record made at their address " + std::to_string(totals.tableOverwrittenWoken) + ", kept across tables " + std::to_string(totals.overwrittenShapesKept) + ", dropped from that memory " + std::to_string(totals.overwrittenShapesDropped) + ")" + " (direct " + std::to_string(totals.sampledCreatedBy[0]) + ", direct over GPU-written memory " + std::to_string(totals.sampledCreatedBy[1]) + ", table " + std::to_string(totals.sampledCreatedBy[2]) + ", table over GPU-written memory " + std::to_string(totals.sampledCreatedBy[3]) + ")" + ", new storage records started from their memory " + std::to_string(totals.storageRecordsSeeded) + "; new chains zeroed " + std::to_string(totals.zeroedChains) + ", new records poisoned " + std::to_string(totals.poisonedRecords);
@@ -4388,7 +4402,7 @@ public:
         maps.clear();
         lineageMaps.clear();
         retiredMaps.clear();
-        spareMaps.clear();
+        Tables::Uploads::Get().Detach();
         mapUploadScratch.clear();
         deltaRunsScratch.clear();
         deltaWordsScratch.clear();
@@ -4403,7 +4417,6 @@ public:
         lastMapEntry = nullptr;
         mapUseClock = 0;
         mapBytes = 0;
-        spareMapBytes = 0;
         copiedKnownCache.fill({});
         readableRangeCache.fill({});
         mappedKnownCache.fill({});
@@ -4418,6 +4431,7 @@ public:
         lineageLastId.clear();
         recordTables.clear();
         lineageTables.clear();
+        lineageKeeps.clear();
         tableImagesSweepAt = TableImagesExpiredSweepMin;
         lastTableLineage = 0;
         lastTableEntry = nullptr;
@@ -4488,6 +4502,11 @@ private:
         std::memset(ring->Bytes().data() + RingBytes, 0, RingZeroBytes);
         ringAddress = addressable != 0u ? ring->DeviceAddress() : 0u;
         space.emplace(RingBytes, alignment);
+        Tables::Uploads::Get().Attach([context](std::size_t bytes) -> Tables::UploadBlock {
+            auto buffer = makeMap(context, bytes);
+            const auto view = buffer->Bytes();
+            return {std::move(buffer), view};
+        });
         attachedDevice.store(device, std::memory_order_release);
         std::fprintf(stderr, "[recode-record] ring %llu MiB, alignment %llu, %s memory\n", static_cast<unsigned long long>(RingBytes >> 20u), static_cast<unsigned long long>(alignment), (ringMemory & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? "device" : "host");
         return true;
@@ -5032,6 +5051,29 @@ private:
         totals.mapRetired++;
     }
 
+    static bool recycleMap(std::shared_ptr<Graphics::Buffer> buffer) {
+        const auto bytes = buffer->Bytes();
+        return Tables::Uploads::Get().Recycle({std::move(buffer), bytes});
+    }
+
+    static std::shared_ptr<Graphics::Buffer> makeMap(const Context& context, std::size_t bytes) {
+        return std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, ResidencyService::ShaderReadMemory(context, bytes));
+    }
+
+    static std::shared_ptr<Graphics::Buffer> takeMap(const Context& context, std::size_t bytes) {
+        if (auto spare = Tables::Uploads::Get().Spare(bytes)) return std::static_pointer_cast<Graphics::Buffer>(std::move(spare.owner));
+        return makeMap(context, bytes);
+    }
+
+    std::shared_ptr<Graphics::Buffer> preparedMap(const Tables::Mirror& mirror) {
+        const auto& held = mirror.source != nullptr ? *mirror.source : mirror;
+        if (held.upload == nullptr || held.upload->Words() != held.map.size()) return nullptr;
+        auto block = Tables::Uploads::Get().Take(*held.upload);
+        if (!block) return nullptr;
+        totals.mapsPrepared++;
+        return std::static_pointer_cast<Graphics::Buffer>(std::move(block.owner));
+    }
+
     bool drainRetiredMaps(std::uint64_t completed) {
         bool destroyedAny = false;
         for (std::size_t index = 0; index < retiredMaps.size();) {
@@ -5042,13 +5084,7 @@ private:
             auto retired = std::move(retiredMaps[index]);
             retiredMaps[index] = std::move(retiredMaps.back());
             retiredMaps.pop_back();
-            const auto retiredBytes = retired.buffer->Bytes().size();
-            if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
-                spareMaps[retiredBytes].push_back(std::move(retired.buffer));
-                spareMapBytes += retiredBytes;
-            } else {
-                destroyedAny = true;
-            }
+            if (!recycleMap(std::move(retired.buffer))) destroyedAny = true;
         }
         return destroyedAny;
     }
@@ -5215,14 +5251,7 @@ private:
                     mapRetireEpoch++;
                 }
                 if (!retiredMaps.empty() && drainRetiredMaps(completed)) mapRetireEpoch++;
-                std::shared_ptr<Graphics::Buffer> buffer;
-                if (const auto bucket = spareMaps.find(allocBytes); bucket != spareMaps.end() && !bucket->second.empty()) {
-                    buffer = std::move(bucket->second.back());
-                    bucket->second.pop_back();
-                    spareMapBytes -= allocBytes;
-                } else {
-                    buffer = std::make_shared<Graphics::Buffer>(context, allocBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, ResidencyService::ShaderReadMemory(context, allocBytes));
-                }
+                auto buffer = takeMap(context, allocBytes);
                 if (!mapUploadScratch.empty()) std::memcpy(buffer->Bytes().data(), mapUploadScratch.data(), mapUploadScratch.size() * sizeof(std::uint32_t));
                 const auto handle = buffer->Handle();
                 lin.buffer = std::move(buffer);
@@ -5274,12 +5303,7 @@ private:
                 }
                 const auto retiredBytes = at->second.buffer->Bytes().size();
                 mapBytes -= retiredBytes;
-                if (spareMapBytes + retiredBytes <= SpareMapBudgetBytes) {
-                    spareMaps[retiredBytes].push_back(std::move(at->second.buffer));
-                    spareMapBytes += retiredBytes;
-                } else {
-                    destroyedAny = true;
-                }
+                if (!recycleMap(std::move(at->second.buffer))) destroyedAny = true;
                 maps.erase(at);
                 totals.mapRetired++;
             }
@@ -5288,23 +5312,11 @@ private:
         const auto& words = mirror.source != nullptr ? mirror.source->map : mirror.map;
         const auto bytes = std::max<std::size_t>(words.size() * sizeof(std::uint32_t), 16u);
         const auto allocBytes = std::bit_ceil(std::max<std::size_t>(bytes, std::size_t{4096}));
-        std::shared_ptr<Graphics::Buffer> buffer;
-        if (const auto bucket = spareMaps.find(allocBytes); bucket != spareMaps.end() && !bucket->second.empty()) {
-            buffer = std::move(bucket->second.back());
-            bucket->second.pop_back();
-            spareMapBytes -= allocBytes;
-        } else {
-            buffer = std::make_shared<Graphics::Buffer>(context, allocBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, ResidencyService::ShaderReadMemory(context, allocBytes));
-        }
-        if (mirror.overrides.empty()) {
-            std::memcpy(buffer->Bytes().data(), words.data(), words.size() * sizeof(std::uint32_t));
-        } else {
-            mapUploadScratch.assign(words.begin(), words.end());
-            for (const auto& [position, slot] : mirror.overrides) {
-                if (position < mapUploadScratch.size()) mapUploadScratch[position] = slot;
-            }
-            std::memcpy(buffer->Bytes().data(), mapUploadScratch.data(), mapUploadScratch.size() * sizeof(std::uint32_t));
-        }
+        auto buffer = preparedMap(mirror);
+        const bool written = buffer != nullptr;
+        if (!written && words.size() >= Tables::PreparedUploadWords) totals.mapsCopiedLarge++;
+        if (!written) buffer = takeMap(context, allocBytes);
+        Tables::WriteMap(mirror, buffer->Bytes(), written, mapUploadScratch);
         const auto handle = buffer->Handle();
         mapBytes += buffer->Bytes().size();
         auto& stored = maps[mirror.id];
@@ -5313,7 +5325,7 @@ private:
         lastMapHandle = handle;
         lastMapEntry = &stored;
         totals.mapUploads++;
-        totals.mapUploadBytes += bytes;
+        totals.mapUploadBytes += written ? (words.size() - std::min<std::size_t>(mirror.slotBase, words.size())) * sizeof(std::uint32_t) : bytes;
         return handle;
     }
 
@@ -8581,6 +8593,19 @@ private:
         return stage.tableMap != nullptr && !stage.tableMap->deferred.empty();
     }
 
+    void forgetWaitingElements() {
+        overwrittenWaiting.clear();
+        for (auto& [key, held] : tableImages) {
+            if (held.overwritten.empty()) continue;
+            held.retiredScanAll = true;
+            held.retiredPositions.clear();
+        }
+    }
+
+    bool boundByThisOperation(const TableImages& entry) const noexcept {
+        return entry.bound != nullptr && std::ranges::any_of(stageOverridesScratch, [&](const StageOverride& held) { return held.tableMap == entry.bound; });
+    }
+
     static bool tableBaseUnreferenced(const TableImages& entry) noexcept {
         const long selfRefs = (entry.bound != nullptr && entry.bound->source.get() == entry.basePtr) ? 1l : 0l;
         return entry.base.use_count() <= selfRefs;
@@ -8759,7 +8784,7 @@ private:
         if (keepsOverwrittenTableImages() && surfaces != nullptr && !overwrittenWaiting.empty() && surfaces->Creations() != createdCursor) {
             createdScratch.clear();
             const auto wake = [&](TableImages& held) {
-                if (held.bound != nullptr) {
+                if (!takesTablesOver() && held.bound != nullptr) {
                     retireMapId(held.bound->id);
                     retiredBatch.bounds.push_back(std::move(held.bound));
                 }
@@ -8776,12 +8801,19 @@ private:
                 for (const auto address : createdScratch) {
                     const auto found = overwrittenWaiting.find(address);
                     if (found == overwrittenWaiting.end()) continue;
-                    for (const auto& [lineage, position] : found->second) {
-                        const auto held = tableImages.find(lineage);
-                        if (held == tableImages.end() || position >= held->second.overwritten.size() || held->second.overwritten[position] == 0u) continue;
-                        if (!held->second.retiredScanAll) held->second.retiredPositions.push_back(position);
-                        wake(held->second);
-                        totals.tableOverwrittenWoken++;
+                    for (const auto& waiting : found->second) {
+                        const auto group = lineageTables.find(waiting.group);
+                        if (group == lineageTables.end()) continue;
+                        for (const auto key : group->second) {
+                            const auto held = tableImages.find(key);
+                            if (held == tableImages.end() || held->second.holder != waiting.holder) continue;
+                            if (waiting.position < held->second.overwritten.size() && held->second.overwritten[waiting.position] != 0u) {
+                                if (!held->second.retiredScanAll) held->second.retiredPositions.push_back(waiting.position);
+                                if (takesTablesOver() && keepsOverwrittenAcrossTables()) held->second.overwritten[waiting.position] = 0u;
+                                wake(held->second);
+                                totals.tableOverwrittenWoken++;
+                            }
+                        }
                     }
                     overwrittenWaiting.erase(found);
                 }
@@ -8793,6 +8825,9 @@ private:
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
         if (entryPtr == nullptr) {
             auto found = tableImages.find(tableKey);
+            if (found != tableImages.end() && base->lineage != 0u && takesTablesOver()) {
+                if (const auto lin = lineageLastId.find(base->lineage); lin != lineageLastId.end() && lin->second != tableKey) lineageKeeps[base->lineage] = TableVersionKeeps;
+            }
             if (found == tableImages.end() && base->lineage != 0u) {
                 const auto stealEntry = [&](std::unordered_map<std::uint64_t, TableImages>::iterator victimIt, std::uint64_t victimKey) {
                     if (victimKey == lastTableLineage) {
@@ -8805,7 +8840,9 @@ private:
                         retiredBatch.bounds.push_back(std::move(stolen.bound));
                     }
                     removeLineageTable(tableGroupKey(stolen.lineage, victimKey), victimKey);
-                    if (!stolen.overwritten.empty()) {
+                    if (takesTablesOver()) {
+                        stolen.taken = true;
+                    } else if (!stolen.overwritten.empty()) {
                         stolen.overwritten.clear();
                         stolen.retiredScanAll = true;
                         stolen.retiredPositions.clear();
@@ -8816,7 +8853,20 @@ private:
                 if (const auto linIt = lineageLastId.find(base->lineage); linIt != lineageLastId.end() && linIt->second != tableKey) {
                     const auto predKey = linIt->second;
                     if (const auto predIt = tableImages.find(predKey); predIt != tableImages.end() && !predIt->second.elements.empty()) {
-                        if (tableBaseUnreferenced(predIt->second)) {
+                        const bool unreferenced = tableBaseUnreferenced(predIt->second);
+                        bool keepsVersions = !takesTablesOver();
+                        if (!keepsVersions) {
+                            if (tableKey < predKey) {
+                                totals.tablesReturned++;
+                                lineageKeeps[base->lineage] = TableVersionKeeps;
+                            }
+                            if (const auto keeps = lineageKeeps.find(base->lineage); keeps != lineageKeeps.end()) {
+                                keepsVersions = true;
+                                if (--keeps->second == 0u) lineageKeeps.erase(keeps);
+                            }
+                        }
+                        if (unreferenced || (!keepsVersions && !boundByThisOperation(predIt->second))) {
+                            if (!unreferenced) totals.tablesTakenOver++;
                             found = stealEntry(predIt, predKey);
                         } else {
                             auto victimIt = tableImages.end();
@@ -8838,6 +8888,10 @@ private:
                             if (victimIt != tableImages.end()) {
                                 followTable(victimIt->second, pred, retiredBatch);
                                 found = stealEntry(victimIt, victimKey);
+                            } else if (takesTablesOver()) {
+                                found = tableImages.emplace(tableKey, TableImages{}).first;
+                                followTable(found->second, pred, retiredBatch);
+                                found->second.taken = true;
                             } else {
                                 seedSource = &pred;
                             }
@@ -8845,7 +8899,10 @@ private:
                     }
                 }
             }
-            if (found == tableImages.end()) found = tableImages.emplace(tableKey, TableImages{}).first;
+            if (found == tableImages.end()) {
+                found = tableImages.emplace(tableKey, TableImages{}).first;
+                found->second.holder = ++nextTableHolder;
+            }
             entryPtr = &found->second;
             if (seedSource != nullptr) {
                 entryPtr->depths = seedSource->depths;
@@ -8941,26 +8998,31 @@ private:
                 entry.feedbackStencil = feedbackStencilAddress;
             }
         }
-        if (!fresh && entry.bound == nullptr) {
+        if (!fresh && (entry.bound == nullptr || entry.retiredScanAll || !entry.retiredPositions.empty())) {
             const auto count = std::min({prev.elements.size(), prev.records.size(), prev.owners.size()});
-            if (seedSource == nullptr && !entry.retiredScanAll && !entry.retiredPositions.empty()) {
-                for (const auto position : entry.retiredPositions) {
-                    if (position >= count || prev.records[position] != nullptr || prev.owners[position] != nullptr) continue;
-                    markStale(position);
-                    totals.tableImageStaleUnbound++;
-                }
+            const bool taken = seedSource == nullptr && entry.taken && !entry.retiredScanAll;
+            const auto markUnbound = [&](std::size_t position) {
+                if (position >= count || prev.records[position] != nullptr || prev.owners[position] != nullptr) return;
+                markStale(position);
+                totals.tableImageStaleUnbound++;
+            };
+            if (seedSource == nullptr && !entry.retiredScanAll && !entry.taken && !entry.retiredPositions.empty()) {
+                for (const auto position : entry.retiredPositions) markUnbound(position);
             } else {
                 for (std::size_t position = 0; position < count; ++position) {
-                    if (prev.records[position] != nullptr || prev.owners[position] != nullptr) continue;
-                    markStale(position);
-                    totals.tableImageStaleUnbound++;
+                    if (taken && position < entry.overwritten.size() && entry.overwritten[position] != 0u) continue;
+                    markUnbound(position);
+                }
+                if (taken) {
+                    for (const auto position : entry.retiredPositions) markUnbound(position);
                 }
             }
             if (seedSource == nullptr) {
                 entry.retiredPositions.clear();
                 entry.retiredScanAll = false;
+                entry.taken = false;
             }
-            anyStale = true;
+            if (entry.bound == nullptr) anyStale = true;
         }
         auto& touched = touchedScratch;
         touched.clear();
@@ -9036,15 +9098,15 @@ private:
         if (rebased && seedSource == nullptr) {
             const auto common = std::min(entry.elements.size(), base->deferred.size());
             inPlaceRebase = true;
-            std::size_t mismatches = 0;
+            changedElementsScratch.clear();
             for (std::size_t position = 0; position < common; ++position) {
                 if (entry.elements[position].index != base->deferred[position].index) {
                     inPlaceRebase = false;
                     break;
                 }
                 if (!sameRequest(entry.elements[position].request, base->deferred[position].request)) {
-                    mismatches++;
-                    if (mismatches > 64u && mismatches * 4u > common) {
+                    changedElementsScratch.push_back(position);
+                    if (changedElementsScratch.size() > 64u && changedElementsScratch.size() * 4u > common) {
                         inPlaceRebase = false;
                         break;
                     }
@@ -9077,13 +9139,19 @@ private:
                 entry.records.resize(count);
                 entry.indexedRecords.resize(count, nullptr);
             }
-            entry.storagePositions.clear();
-            for (std::size_t position = 0; position < count; ++position) {
-                if ((base->deferred[position].request.flags & Heap::RequestFlag::Storage) != 0u) entry.storagePositions.push_back(position);
+            const auto isStorage = [](const Heap::DeferredImage& element) { return (element.request.flags & Heap::RequestFlag::Storage) != 0u; };
+            const bool storageMoved = count != oldCount || std::ranges::any_of(changedElementsScratch, [&](std::size_t position) { return isStorage(entry.elements[position]) || isStorage(base->deferred[position]); });
+            if (storageMoved) {
+                entry.storagePositions.clear();
+                for (std::size_t position = 0; position < count; ++position) {
+                    if (isStorage(base->deferred[position])) entry.storagePositions.push_back(position);
+                }
             }
+            std::size_t nextChanged = 0;
             for (std::size_t position = 0; position < common; ++position) {
-                const auto& element = base->deferred[position];
-                if ((!staleInit || !stale[position]) && sameRequest(entry.elements[position].request, element.request)) {
+                const bool changed = nextChanged < changedElementsScratch.size() && changedElementsScratch[nextChanged] == position;
+                if (changed) ++nextChanged;
+                if (!changed && (!staleInit || !stale[position])) {
                     totals.tableImageRebasedKept++;
                     continue;
                 }
@@ -9099,7 +9167,11 @@ private:
                 totals.tableImageRebasedChanged++;
                 rebind.push_back(position);
             }
-            entry.elements = base->deferred;
+            if (count != oldCount) {
+                entry.elements = base->deferred;
+            } else {
+                for (const auto position : changedElementsScratch) entry.elements[position] = base->deferred[position];
+            }
             entry.base = base;
             entry.basePtr = base.get();
             entry.retiredPositions.clear();
@@ -9177,6 +9249,7 @@ private:
                 }
                 return ~std::size_t{0};
             };
+            const auto placeholderAt = [&](std::size_t position) { return seedSource == nullptr && position < entry.overwritten.size() && entry.overwritten[position] != 0u; };
             const auto count = base->deferred.size();
             const auto newBlockCount = (count + TableImages::OwnerBlockSize - 1u) / TableImages::OwnerBlockSize;
             if (seedSource != nullptr) blockDirtyScratch.assign(newBlockCount, 0u);
@@ -9199,13 +9272,13 @@ private:
                     } else {
                         prevPos = findPrevious(element.index);
                     }
-                    if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && sameRequest(prev.elements[prevPos].request, element.request)) {
+                    if (prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && !placeholderAt(prevPos) && sameRequest(prev.elements[prevPos].request, element.request)) {
                         matchedPrev = true;
                     } else {
                         positionalMisses++;
                         if (positionalMisses > 64u) {
                             prevPos = findPreviousByRequest(element.request);
-                            matchedPrev = prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]);
+                            matchedPrev = prevPos != ~std::size_t{0} && (!staleInit || !stale[prevPos]) && !placeholderAt(prevPos);
                         }
                     }
                 }
@@ -9405,8 +9478,8 @@ private:
                     }
                 }
                 if (kept) {
-                    if (overwrittenWaiting.size() >= 262144u) overwrittenWaiting.clear();
-                    overwrittenWaiting[keptAddress].emplace_back(tableKey, static_cast<std::uint32_t>(position));
+                    if (overwrittenWaiting.size() >= 262144u) forgetWaitingElements();
+                    overwrittenWaiting[keptAddress].push_back({groupKey, entry.holder, static_cast<std::uint32_t>(position)});
                     entry.slots[position] = 0u;
                     if (entry.owners[position] != nullptr) ownerBlockRetired.owners.push_back(std::move(entry.owners[position]));
                     if (entry.records[position] != nullptr) ownerBlockRetired.records.push_back(std::move(entry.records[position]));
@@ -9525,8 +9598,18 @@ private:
                 bound->overrides = base->overrides;
                 bound->owners = base->owners;
             }
-            bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
-            for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.slots[position]);
+            const auto& words = bound->source->map;
+            if (base->source != nullptr || tableMapDeltaEnabled() || base->slotBase > words.size()) {
+                bound->overrides.reserve(bound->overrides.size() + entry.elements.size());
+                for (std::size_t position = 0; position < entry.elements.size(); ++position) bound->overrides.emplace_back(base->slotBase + entry.elements[position].index, entry.slots[position]);
+            } else if (entry.elements.size() == words.size() - base->slotBase) {
+                bound->tail = entry.slots;
+            } else {
+                bound->tail.assign(words.begin() + base->slotBase, words.end());
+                for (std::size_t position = 0; position < entry.elements.size(); ++position) {
+                    if (entry.elements[position].index < bound->tail.size()) bound->tail[entry.elements[position].index] = entry.slots[position];
+                }
+            }
             for (const auto position : entry.storagePositions) {
                 if (position < entry.records.size() && entry.records[position] == nullptr) bound->overrides.emplace_back(bound->source->map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults] + entry.elements[position].index, rejectedStorageElement());
             }
@@ -13983,6 +14066,13 @@ private:
         held.feedbackDepth = from.feedbackDepth;
         held.feedbackStencil = from.feedbackStencil;
         held.hasUnowned = from.hasUnowned;
+        if (takesTablesOver()) {
+            held.holder = from.holder;
+            held.overwritten = from.overwritten;
+            held.retiredPositions = from.retiredPositions;
+            held.retiredScanAll = from.retiredScanAll;
+            return;
+        }
         held.overwritten.clear();
         held.retiredPositions.clear();
         held.retiredScanAll = true;
@@ -16945,13 +17035,11 @@ private:
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> outputs;
     std::unordered_map<std::uint64_t, MapBuffer> maps;
     std::vector<MapBuffer> retiredMaps;
-    std::unordered_map<std::size_t, std::vector<std::shared_ptr<Graphics::Buffer>>> spareMaps;
     std::vector<std::uint32_t> mapUploadScratch;
     Tables::MapTail mapTailScratch;
     MapBuffer* lastMapEntry = nullptr;
     std::uint64_t mapUseClock = 0;
     std::uint64_t mapBytes = 0;
-    std::uint64_t spareMapBytes = 0;
     struct DrawPipelineFastEntry {
         VkDevice device = VK_NULL_HANDLE;
         VkDescriptorSetLayout heap = VK_NULL_HANDLE;
@@ -17016,7 +17104,14 @@ private:
     std::vector<CheckedDispatchArg> runCheckedDispatchArgs;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> touchRangesScratch;
     std::vector<std::uint64_t> createdScratch;
-    std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint32_t>>> overwrittenWaiting;
+    struct WaitingElement {
+        std::uint64_t group = 0;
+        std::uint64_t holder = 0;
+        std::uint32_t position = 0;
+    };
+    std::unordered_map<std::uint64_t, std::vector<WaitingElement>> overwrittenWaiting;
+    std::uint64_t nextTableHolder = 0;
+    std::vector<std::size_t> changedElementsScratch;
     std::unordered_map<std::uint64_t, std::uint64_t> overwrittenShapes;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;
@@ -17070,10 +17165,15 @@ private:
         const auto it = lineageTables.find(groupKey);
         if (it == lineageTables.end()) return;
         std::erase(it->second, key);
-        if (it->second.empty()) lineageTables.erase(it);
+        if (it->second.empty()) {
+            lineageTables.erase(it);
+            lineageKeeps.erase(groupKey);
+        }
     }
     std::unordered_map<const Images::Surface*, std::vector<std::uint64_t>> recordTables;
     std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> lineageTables;
+    static constexpr std::uint32_t TableVersionKeeps = 32u;
+    std::unordered_map<std::uint64_t, std::uint32_t> lineageKeeps;
     TickClock::time_point tableRetirementSweep{};
     std::shared_ptr<Graphics::Buffer> gpuWatchBuffer;
     std::uint32_t nextGpuWatch = 0;

@@ -418,6 +418,7 @@ private:
     std::unordered_map<SurfaceKey, std::weak_ptr<DeviceSurface>, KeyHash> recentlyRetired;
     std::unordered_map<SurfaceKey, std::string, KeyHash> recentlyRetiredWhy;
     static bool talliesRecreations();
+    void noteCreatedLocked(std::uint64_t address);
     std::unordered_map<std::string, std::uint64_t> recreatedWhy;
     std::chrono::steady_clock::time_point recreatedReported = std::chrono::steady_clock::now();
     static constexpr std::uint64_t AddressBucketShift = 18u;

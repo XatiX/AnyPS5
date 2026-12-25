@@ -391,6 +391,16 @@ Optimisations have broken these before, so:
   came from more than one history version keeps no `known` stamp, so it is compared word by word.
   `APS5_RECODE_DEFER_KNOWN_FLUSH=0` turns it off. Tests: `agc_unified_known_pages`.
 
+- **I20. An image-table element that keeps the placeholder is woken by every event that could give it an
+  image.** Tables pass from version to version without looking these elements up again
+  (`TableImages::taken`), so a missed event leaves the image black for good. The events are: a record made
+  at its address, a record there that gets its content (`SurfaceTable::Seed`), and a CPU write to its
+  memory. A woken element gets the full lookup, and dropping the waiting list
+  (`forgetWaitingElements`) makes every table look all of them up again. A new way for a record to start
+  backing an address calls `noteCreatedLocked`. A map written ahead (`Tables::Uploads`) is taken once and
+  only while its device is attached. `APS5_RECODE_TABLE_TAKEOVER=0` and `APS5_RECODE_TABLE_UPLOAD_AT_RECORD=1`
+  turn these off. Tests: `testWaitersHearOfNewAndSeededRecords`, `testUploadsSurviveADetachWhileWriting`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

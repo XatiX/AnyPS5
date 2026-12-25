@@ -397,6 +397,25 @@ void testRecordsHoldTheirRangesAndRefusalsAreCounted() {
     Expect(line.find("refused 3") != std::string::npos && line.find("[storage: another shape 2]") != std::string::npos && line.find("[sampled: multisampled image 1]") != std::string::npos, "the owners line counts refusals by reason");
 }
 
+void testWaitersHearOfNewAndSeededRecords() {
+    FakeDevice device;
+    Events::ChangeLog shared;
+    Events::ChangeLog gpuWrites;
+    SurfaceTable table(device, shared, gpuWrites);
+    std::string reason;
+    std::uint64_t cursor = table.Creations();
+    std::vector<std::uint64_t> addresses;
+    const auto record = table.Create(Key(0xc00080000ull), words, reason);
+    Expect(record != nullptr && table.CreatedSince(cursor, addresses) && addresses == std::vector<std::uint64_t>{0xc00080000ull}, "a new record is told to waiting table elements");
+    addresses.clear();
+    Expect(!table.HoldsSeededBacking(Key(0xc00080000ull)), "a record without content does not back an element yet");
+    static_cast<void>(table.Seed(record));
+    Expect(table.HoldsSeededBacking(Key(0xc00080000ull)) && table.CreatedSince(cursor, addresses) && addresses == std::vector<std::uint64_t>{0xc00080000ull}, "a record that starts to back an element is told again");
+    addresses.clear();
+    static_cast<void>(table.Seed(record));
+    Expect(table.CreatedSince(cursor, addresses) && addresses.empty(), "seeding it again tells nobody");
+}
+
 void testCpuWrittenRecordIsDetiledAgain() {
     FakeDevice device;
     Events::ChangeLog shared;
@@ -829,6 +848,7 @@ int main() {
     testMultisampleKeys();
     testBudgetDropsLeastRecentlyUsed();
     testCpuWrittenRecordIsDetiledAgain();
+    testWaitersHearOfNewAndSeededRecords();
     testReclaimEvictsIdleReadySurfaces();
     testGpuWrittenSurfacesAreLeftToTheExistingCache();
     testImageSetNotesAreNotGpuWrites();

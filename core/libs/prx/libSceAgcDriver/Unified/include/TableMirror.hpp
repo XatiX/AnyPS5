@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableUploads.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include <atomic>
 #include <cstdint>
@@ -31,6 +32,8 @@ struct Mirror {
     std::vector<Heap::DeferredImage> deferred;
     std::shared_ptr<const Mirror> source;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> overrides;
+    std::vector<std::uint32_t> tail;
+    std::shared_ptr<const Upload> upload;
 };
 
 struct PreparedTables {
@@ -38,6 +41,7 @@ struct PreparedTables {
     std::uint64_t shape = 0;
     std::vector<std::uint32_t> map;
     std::vector<Heap::SlotRequest> requests;
+    std::shared_ptr<const Upload> upload;
     std::atomic<bool> taken{false};
 };
 
@@ -59,6 +63,8 @@ struct MapTail {
     std::vector<std::uint32_t> words;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> early;
 };
+
+void WriteMap(const Mirror& mirror, std::span<std::byte> out, bool headWritten, std::vector<std::uint32_t>& scratch);
 
 using MapChange = std::function<void(std::size_t position, std::span<const std::uint32_t> words)>;
 
