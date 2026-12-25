@@ -1049,11 +1049,12 @@ struct BuiltDrawJob {
 class ProgramBuilderPool {
 public:
 
-    void Submit(std::shared_ptr<BuiltDrawJob> job, const std::function<void(std::uint32_t)>& onDone) {
+    void Submit(std::shared_ptr<BuiltDrawJob> job, const std::function<void(std::uint32_t)>& onDone, const std::function<void(ProgramSet&)>& onBuilt) {
         job->submittedAt = watchNow();
         std::lock_guard lock(mutex);
         if (!started) {
             committed = onDone;
+            prepare = onBuilt;
             started = true;
             for (std::size_t i = 0; i < poolWorkers(); ++i) std::thread([this, i] {
                 char name[16];
@@ -1095,6 +1096,7 @@ private:
                 } else {
                     job->built = BuildPrograms(inputs, job->operation.draw, job->programs, job->reason);
                 }
+                if (job->built && prepare) prepare(job->programs);
             } catch (const std::exception& error) {
                 job->built = false;
                 job->reason = error.what();
@@ -1120,6 +1122,7 @@ private:
     SrwCondVar cv;
     std::deque<std::shared_ptr<BuiltDrawJob>> queue;
     std::function<void(std::uint32_t)> committed;
+    std::function<void(ProgramSet&)> prepare;
     bool started = false;
 };
 
@@ -1338,7 +1341,7 @@ public:
                     std::lock_guard pendingLock(pendingMutex);
                     pushPendingLocked(operation.queue, job);
                 }
-                builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); });
+                builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
                 drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a dispatch");
                 drainQueue(operation.queue, 0u, true);
                 return;
@@ -1436,7 +1439,7 @@ public:
                 std::lock_guard pendingLock(pendingMutex);
                 pushPendingLocked(operation.queue, job);
             }
-            builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); });
+            builderPool.Submit(job, [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });
             drainQueue(operation.queue, pendingLimit(), false, "awaiting builds: pending limit at a draw");
             drainQueue(operation.queue, 0u, true);
             return;
@@ -2490,6 +2493,26 @@ private:
         return resolved;
     }
 
+    void prepareTables(ProgramSet& programs) {
+        if (!memoizesTables()) return;
+        for (auto& stage : programs.stages) {
+            if (stage.capture == nullptr || stage.variant == nullptr || stage.result == nullptr || !stage.result->directHeap) continue;
+            const auto memoKey = stage.variant->artifact.variantId;
+            const auto& snapshot = stage.capture->snapshot;
+            if (memoKey == 0u || snapshot.tables.tables.empty()) continue;
+            if (std::ranges::none_of(stage.result->bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; })) continue;
+            try {
+                const auto& info = stage.variant->info.info;
+                auto found = resolutions.FindPrepared(info, snapshot, memoKey, [&] { return ShaderRecompiler::ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey); }, Tables::PrepareTables);
+                stage.tables = std::move(found.tables);
+                stage.preparedTables = std::move(found.prepared);
+            } catch (const std::exception&) {
+                stage.tables = nullptr;
+                stage.preparedTables = nullptr;
+            }
+        }
+    }
+
     std::shared_ptr<const ResolvedDraw> resolveStages(Totals& counts, ResolvedDraw draw, ProgramSet& programs, const QueueState& queue, std::size_t beforeTargets, std::chrono::steady_clock::time_point slotsStarted, std::vector<Plans::StageLearn>* learned = nullptr) {
         if (learned != nullptr) learned->clear();
         std::string reason;
@@ -2502,6 +2525,8 @@ private:
         std::uint64_t tablePlaceholdersHere = 0;
         for (auto& stage : programs.stages) {
             const Downgrades::ProgramScope programScope(stage.codeAddress);
+            const auto builtTables = std::exchange(stage.tables, nullptr);
+            const auto preparedTables = std::exchange(stage.preparedTables, nullptr);
             const bool allowStorage = storageDispatches() && (&counts == &dispatchTotals || storageDraws());
             const bool canFastStage = programs.borderColors.empty() && fastStagesEnabled() && stage.targetMerges.empty() && stage.capture != nullptr && stage.variant != nullptr && stage.result != nullptr;
             const auto* capturePtr = stage.capture.get();
@@ -2730,6 +2755,9 @@ private:
                 auto& fastTable = fastTables[fastTableSlot];
                 if (useFastTable && fastTable.tables != nullptr && fastTable.capturePtr == stageCapturePtr && fastTable.variantPtr == stageVariantPtr && fastTable.memoKey == memoKey && !fastTable.capture.expired()) {
                     tables = fastTable.tables;
+                } else if (useFastTable && builtTables != nullptr) {
+                    tables = builtTables;
+                    fastTable = {resolved.program.capture, stageCapturePtr, stageVariantPtr, memoKey, tables};
                 } else {
                     if (++fastMisses % FastSweepMisses == 0u) {
                         for (auto& entry : fastTables) {
@@ -2758,7 +2786,7 @@ private:
                 partStarted = std::chrono::steady_clock::now();
                 const auto tablePlaceholders = refill->Counts().placeholders;
                 const auto mirrorsBefore = mirror->Counts();
-                if (tables != nullptr) resolved.tableMap = mirror->Build(tables, reason, &tableUses);
+                if (tables != nullptr) resolved.tableMap = mirror->Build(tables, reason, &tableUses, tables == builtTables ? preparedTables.get() : nullptr);
                 const auto mirrorSpent = elapsed(partStarted);
                 counts.mirrorNanoseconds += mirrorSpent;
                 const auto mirrorsAfter = mirror->Counts();

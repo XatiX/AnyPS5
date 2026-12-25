@@ -173,6 +173,42 @@ Change classifyColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnaps
     return worst;
 }
 
+void noteChange(ResolutionCounts& counts, Change change) {
+    switch (change) {
+    case Change::Tables: counts.changedTables++; break;
+    case Change::Base: counts.changedBase++; break;
+    case Change::Size: counts.changedSize++; break;
+    case Change::Keys: counts.changedKeys++; break;
+    case Change::Flags: counts.changedFlags++; break;
+    case Change::Pointers: counts.changedPointers++; break;
+    case Change::Codes: counts.changedCodes++; break;
+    case Change::Views: counts.changedViews++; break;
+    case Change::Words: counts.changedWords++; break;
+    case Change::Identities: counts.changedIdentities++; break;
+    }
+}
+
+void addCounts(ResolutionCounts& counts, const ResolutionCounts& added) {
+    counts.changedTables += added.changedTables;
+    counts.changedBase += added.changedBase;
+    counts.changedSize += added.changedSize;
+    counts.changedKeys += added.changedKeys;
+    counts.changedFlags += added.changedFlags;
+    counts.changedPointers += added.changedPointers;
+    counts.changedCodes += added.changedCodes;
+    counts.changedViews += added.changedViews;
+    counts.changedWords += added.changedWords;
+    counts.changedIdentities += added.changedIdentities;
+    counts.movedOnly += added.movedOnly;
+    counts.movedWords += added.movedWords;
+    counts.movedMore += added.movedMore;
+    counts.movePatched += added.movePatched;
+    counts.moveMismatches += added.moveMismatches;
+    counts.wordsDiffering += added.wordsDiffering;
+    counts.wordsCompared += added.wordsCompared;
+    counts.patchRefused += added.patchRefused;
+}
+
 }
 
 bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right, bool byContent) {
@@ -192,144 +228,139 @@ std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecomp
     return samplers;
 }
 
-std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> TableResolutions::Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve) {
-    if (idleFinds != 0u && ++finds >= idleCheck) evictIdle();
-    fillDirectSamplers(info, snapshot, samplersScratch);
-    bool known = false;
-    bool samplersOnly = false;
-    const Entry* latest = nullptr;
-    if (const auto found = byKey.find(memoKey); found != byKey.end()) {
-        known = !found->second.empty();
-        for (std::size_t i = found->second.size(); i-- > 0;) {
-            const auto entry = found->second[i];
-            if (entry->samplers != samplersScratch) continue;
-            bool usedContent = false;
-            const bool columns = sameColumnsOnePass(entry->tables, snapshot.tables.tables, comparesContent, usedContent) && sameColumnsOnePass(entry->nested, snapshot.tables.nested, comparesContent, usedContent);
-            if (columns) {
-                if (i + 1u < found->second.size()) {
-                    found->second.erase(found->second.begin() + static_cast<std::ptrdiff_t>(i));
-                    found->second.push_back(entry);
-                }
-                if (entry != order.begin()) order.splice(order.begin(), order, entry);
-                entry->used = ++clock;
-                entry->found = finds;
-                if (usedContent) {
-                    entry->tables = snapshot.tables.tables;
-                    entry->nested = snapshot.tables.nested;
-                    counts.contentHits++;
-                } else {
-                    counts.hits++;
-                }
-                return entry->resolved;
-            }
-        }
-        for (const auto entry : found->second) {
-            if (entry->samplers == samplersScratch) {
-                if (latest == nullptr || entry->used > latest->used) latest = &*entry;
-            } else if (!samplersOnly) {
-                if (SameColumns(entry->tables, snapshot.tables.tables, false) && SameColumns(entry->nested, snapshot.tables.nested, false)) {
-                    samplersOnly = true;
-                } else if (comparesContent && SameColumns(entry->tables, snapshot.tables.tables, true) && SameColumns(entry->nested, snapshot.tables.nested, true)) {
-                    samplersOnly = true;
-                }
-            }
+TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve, const Prepare& prepare) {
+    std::vector<ShaderRecompiler::DescriptorValue> samplers;
+    fillDirectSamplers(info, snapshot, samplers);
+    std::lock_guard keyLock(keyLocks[static_cast<std::size_t>((memoKey * 0x9e3779b97f4a7c15ull) >> 58u) % KeyLocks]);
+    std::vector<std::shared_ptr<Entry>> candidates;
+    std::shared_ptr<Entry> latest;
+    {
+        std::lock_guard lock(mutex);
+        ++finds;
+        if (idleFinds != 0u && finds >= idleCheck) evictIdle();
+        if (const auto found = byKey.find(memoKey); found != byKey.end()) candidates = found->second;
+        for (const auto& entry : candidates) {
+            if (entry->samplers == samplers && (latest == nullptr || entry->used > latest->used)) latest = entry;
         }
     }
+    const bool known = !candidates.empty();
+    for (std::size_t i = candidates.size(); i-- > 0;) {
+        const auto& entry = candidates[i];
+        if (entry->samplers != samplers) continue;
+        bool usedContent = false;
+        if (!sameColumnsOnePass(entry->tables, snapshot.tables.tables, comparesContent, usedContent) || !sameColumnsOnePass(entry->nested, snapshot.tables.nested, comparesContent, usedContent)) continue;
+        if (usedContent) {
+            entry->tables = snapshot.tables.tables;
+            entry->nested = snapshot.tables.nested;
+        }
+        std::lock_guard lock(mutex);
+        if (entry->held) {
+            if (i + 1u < candidates.size()) {
+                auto& keyed = byKey[memoKey];
+                std::erase(keyed, entry);
+                keyed.push_back(entry);
+            }
+            if (entry->at != order.begin()) order.splice(order.begin(), order, entry->at);
+        }
+        entry->used = ++clock;
+        entry->found = finds;
+        (usedContent ? counts.contentHits : counts.hits)++;
+        return {entry->resolved, entry->prepared};
+    }
+    const bool samplersOnly = std::ranges::any_of(candidates, [&](const auto& entry) {
+        return entry->samplers != samplers && SameColumns(entry->tables, snapshot.tables.tables, comparesContent) && SameColumns(entry->nested, snapshot.tables.nested, comparesContent);
+    });
+    ResolutionCounts noted;
     std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> patched;
-    if (known && !samplersOnly && latest != nullptr) {
+    const char* refusal = "";
+    if (!samplersOnly && latest != nullptr) {
         bool moved = false;
         const auto change = latest->nested.size() != snapshot.tables.nested.size() ? Change::Tables : std::min(classifyColumns(latest->tables, snapshot.tables.tables, moved), classifyColumns(latest->nested, snapshot.tables.nested, moved));
-        if (moved) {
-            if (change == Change::Identities) counts.movedOnly++;
-            else if (change == Change::Words) counts.movedWords++;
-            else counts.movedMore++;
-        }
-        switch (change) {
-        case Change::Tables: counts.changedTables++; break;
-        case Change::Base: counts.changedBase++; break;
-        case Change::Size: counts.changedSize++; break;
-        case Change::Keys: counts.changedKeys++; break;
-        case Change::Flags: counts.changedFlags++; break;
-        case Change::Pointers: counts.changedPointers++; break;
-        case Change::Codes: counts.changedCodes++; break;
-        case Change::Views: counts.changedViews++; break;
-        case Change::Words: counts.changedWords++; break;
-        case Change::Identities: counts.changedIdentities++; break;
-        }
+        if (moved) (change == Change::Identities ? noted.movedOnly : change == Change::Words ? noted.movedWords : noted.movedMore)++;
+        noteChange(noted, change);
         if (change == Change::Words) {
             const auto [differing, total] = differingWords(latest->tables, snapshot.tables.tables);
-            counts.wordsDiffering += differing;
-            counts.wordsCompared += total;
+            noted.wordsDiffering += differing;
+            noted.wordsCompared += total;
         }
         static const bool patchesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_PATCH") != nullptr;
         static const bool patchesWords = std::getenv("APS5_RECODE_TABLE_PATCH_OFF") == nullptr;
         if (patchesWords && (change == Change::Words || change == Change::Identities || change == Change::Codes)) {
-            const char* refusal = "";
             patched = ShaderRecompiler::ResourceMaterializer::PatchImageTables(info, snapshot, memoKey, latest->tables, *latest->resolved, refusal);
-            if (patched == nullptr) {
-                counts.patchRefused++;
-                counts.refusals[refusal]++;
-            }
+            if (patched == nullptr) noted.patchRefused++;
         } else if (patchesMoves && moved && change == Change::Identities) {
             patched = movedResolution(*latest->resolved, snapshot);
         }
     }
-    std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
+    auto resolved = patched;
     if (patched != nullptr) {
         static const bool verifiesMoves = std::getenv("APS5_RECODE_TABLE_MOVE_VERIFY") != nullptr || std::getenv("APS5_RECODE_TABLE_PATCH_VERIFY") != nullptr;
-        resolved = patched;
-        counts.movePatched++;
+        noted.movePatched++;
         if (verifiesMoves) {
             const auto full = resolve();
             if (full != nullptr && !sameResolution(*full, *patched)) {
-                counts.moveMismatches++;
+                noted.moveMismatches++;
                 resolved = full;
             }
         }
     } else {
         resolved = resolve();
     }
-    if (resolved == nullptr) return resolved;
+    if (resolved == nullptr) return {};
+    auto entry = std::make_shared<Entry>();
+    entry->memoKey = memoKey;
+    entry->tables = snapshot.tables.tables;
+    entry->nested = snapshot.tables.nested;
+    entry->samplers = std::move(samplers);
+    entry->resolved = resolved;
+    if (prepare) entry->prepared = prepare(*resolved);
+    entry->bytes = sizeof(Entry) + columnBytes(entry->tables) + columnBytes(entry->nested) + resolvedBytes(*resolved);
+    std::lock_guard lock(mutex);
     reportPoison(*resolved, memoKey);
-    if (samplersOnly) counts.samplersChanged++;
-    else if (known) counts.changed++;
-    else counts.fresh++;
-    Entry entry{memoKey, snapshot.tables.tables, snapshot.tables.nested, samplersScratch, resolved, 0u, ++clock, finds};
-    entry.bytes = sizeof(Entry) + columnBytes(entry.tables) + columnBytes(entry.nested) + resolvedBytes(*resolved);
-    if (entry.bytes <= budget) insert(std::move(entry));
-    return resolved;
+    addCounts(counts, noted);
+    if (noted.patchRefused != 0u) counts.refusals[refusal]++;
+    (samplersOnly ? counts.samplersChanged : known ? counts.changed : counts.fresh)++;
+    entry->used = ++clock;
+    entry->found = finds;
+    if (entry->bytes <= budget) insert(entry);
+    return {resolved, entry->prepared};
 }
 
-void TableResolutions::insert(Entry entry) {
-    auto& keyed = byKey[entry.memoKey];
+void TableResolutions::insert(const std::shared_ptr<Entry>& entry) {
+    auto& keyed = byKey[entry->memoKey];
     std::size_t keyedBytes = 0u;
-    for (const auto it : keyed) keyedBytes += it->bytes;
+    for (const auto& held : keyed) keyedBytes += held->bytes;
     const auto keyBudget = budget / 4u;
-    while (!keyed.empty() && (keyed.size() >= ResolutionKeyEntries || (keyed.size() >= 4u && keyBudget != 0u && keyedBytes + entry.bytes > keyBudget))) {
-        const auto oldest = std::min_element(keyed.begin(), keyed.end(), [](Order::iterator left, Order::iterator right) { return left->used < right->used; });
+    while (!keyed.empty() && (keyed.size() >= ResolutionKeyEntries || (keyed.size() >= 4u && keyBudget != 0u && keyedBytes + entry->bytes > keyBudget))) {
+        const auto oldest = std::ranges::min_element(keyed, {}, [](const auto& held) { return held->used; });
         keyedBytes -= (*oldest)->bytes;
         bytes -= (*oldest)->bytes;
-        order.erase(*oldest);
+        (*oldest)->held = false;
+        order.erase((*oldest)->at);
         keyed.erase(oldest);
         counts.evicted++;
     }
-    bytes += entry.bytes;
-    order.push_front(std::move(entry));
-    keyed.push_back(order.begin());
+    bytes += entry->bytes;
+    order.push_front(entry);
+    entry->at = order.begin();
+    entry->held = true;
+    keyed.push_back(entry);
     while (bytes > budget && order.size() > 1u) evictOldest();
 }
 
-void TableResolutions::evictEntry(Order::iterator target) {
-    auto& keyed = byKey[target->memoKey];
-    std::erase(keyed, target);
-    if (keyed.empty()) byKey.erase(target->memoKey);
-    bytes -= target->bytes;
-    order.erase(target);
+void TableResolutions::evictEntry(const std::shared_ptr<Entry>& target) {
+    const auto entry = target;
+    auto& keyed = byKey[entry->memoKey];
+    std::erase(keyed, entry);
+    if (keyed.empty()) byKey.erase(entry->memoKey);
+    bytes -= entry->bytes;
+    entry->held = false;
+    order.erase(entry->at);
     counts.evicted++;
 }
 
 void TableResolutions::evictOldest() {
-    evictEntry(std::prev(order.end()));
+    evictEntry(order.back());
 }
 
 void TableResolutions::evictIdle() {
@@ -337,18 +368,19 @@ void TableResolutions::evictIdle() {
     auto it = order.end();
     while (it != order.begin() && order.size() > 1u) {
         --it;
-        if (finds - it->found <= idleFinds) break;
-        if (it->resolved.use_count() > 1) {
-            it->found = finds;
+        const auto entry = *it;
+        if (finds - entry->found <= idleFinds) break;
+        if (entry->resolved.use_count() > 1) {
+            entry->found = finds;
             continue;
         }
-        const auto victim = it;
         ++it;
-        evictEntry(victim);
+        evictEntry(entry);
     }
 }
 
 ResolutionCounts TableResolutions::Counts() const {
+    std::lock_guard lock(mutex);
     auto out = counts;
     out.held = order.size();
     out.bytes = bytes;

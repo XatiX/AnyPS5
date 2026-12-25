@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Refill.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -31,6 +32,14 @@ struct Mirror {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> overrides;
 };
 
+struct PreparedTables {
+    std::uint64_t key = 0;
+    std::uint64_t shape = 0;
+    std::vector<std::uint32_t> map;
+    std::vector<Heap::SlotRequest> requests;
+    std::atomic<bool> taken{false};
+};
+
 struct MirrorCounts {
     std::uint64_t built = 0;
     std::uint64_t reused = 0;
@@ -44,6 +53,7 @@ struct MirrorCounts {
 };
 
 [[nodiscard]] bool ElementRequests(const ShaderRecompiler::ResolvedImageTables& tables, std::vector<Heap::SlotRequest>& requests, std::string& reason);
+[[nodiscard]] std::shared_ptr<PreparedTables> PrepareTables(const ShaderRecompiler::ResolvedImageTables& tables);
 [[nodiscard]] std::vector<std::uint32_t> MirrorMap(std::span<const std::uint32_t> map, std::span<const std::uint32_t> slots);
 
 [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> CoalescedSpans(std::span<const Heap::ImageUse> uses);
@@ -83,7 +93,7 @@ public:
     TableMirror(Heap::Refill& refill, const Events::ChangeLog& shared, const Events::ChangeLog& images) : refill(refill), shared(shared), images(images) {}
     void SetDeferredStable(bool stable) { deferredStable = stable; }
 
-    [[nodiscard]] std::shared_ptr<const Mirror> Build(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::string& reason, std::vector<Heap::ImageUse>* uses = nullptr);
+    [[nodiscard]] std::shared_ptr<const Mirror> Build(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::string& reason, std::vector<Heap::ImageUse>* uses = nullptr, PreparedTables* prepared = nullptr);
     [[nodiscard]] MirrorCounts Counts() const { return counts; }
     [[nodiscard]] std::size_t Size() const { return cache.size(); }
     [[nodiscard]] std::size_t Expired() const;
@@ -96,7 +106,6 @@ public:
 private:
     struct Cached {
         std::weak_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
-        std::vector<std::uint32_t> map;
         std::vector<Heap::SlotRequest> requests;
         std::vector<std::uint32_t> slots;
         std::vector<Heap::Span> memory;
@@ -130,9 +139,9 @@ private:
     [[nodiscard]] bool fill(const Cached* base, Cached& out, std::string& reason);
     void index(Cached& out);
     [[nodiscard]] bool refillInPlace(Cached& entry, const SpanScan& scan, std::string& reason, bool& slotsChanged, std::span<const std::uint32_t> differing = {});
-    [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous);
-    [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses);
-    [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses);
+    [[nodiscard]] std::shared_ptr<Mirror> makeMirror(const Cached& entry, std::span<const std::uint32_t> map, const Mirror* previous, PreparedTables* prepared);
+    [[nodiscard]] std::shared_ptr<const Mirror> publish(Cached& entry, const ShaderRecompiler::ResolvedImageTables& tables, bool slotsChanged, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared = nullptr);
+    [[nodiscard]] bool inherit(const std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>& tables, std::uint64_t key, std::uint64_t shape, std::string& reason, std::shared_ptr<const Mirror>& out, std::vector<Heap::ImageUse>* uses, PreparedTables* prepared);
     void recordShapePredecessor(std::uint64_t shape, const void* tables, const void* replaced = nullptr);
     void prune();
 

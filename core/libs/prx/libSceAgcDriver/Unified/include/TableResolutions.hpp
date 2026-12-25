@@ -1,7 +1,9 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_TABLERESOLUTIONS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_TABLERESOLUTIONS_HPP
 
+#include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -48,47 +50,63 @@ struct ResolutionCounts {
     std::uint64_t bytes = 0;
 };
 
+struct PreparedTables;
+
 [[nodiscard]] bool SameColumns(const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& left, const std::vector<ShaderRecompiler::ImageTableColumnSnapshot>& right, bool byContent);
 [[nodiscard]] std::vector<ShaderRecompiler::DescriptorValue> DirectSamplers(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot);
 
 class TableResolutions {
 public:
     using Resolve = std::function<std::shared_ptr<const ShaderRecompiler::ResolvedImageTables>()>;
+    using Prepare = std::function<std::shared_ptr<PreparedTables>(const ShaderRecompiler::ResolvedImageTables&)>;
+
+    struct Found {
+        std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
+        std::shared_ptr<PreparedTables> prepared;
+    };
 
     explicit TableResolutions(std::size_t budget = ResolutionBytes, bool comparesContent = true, std::uint64_t idleFinds = 0) : budget(budget), comparesContent(comparesContent), idleFinds(idleFinds) {}
 
-    [[nodiscard]] std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve);
+    [[nodiscard]] std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> Find(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve) { return FindPrepared(info, snapshot, memoKey, resolve, {}).tables; }
+    [[nodiscard]] Found FindPrepared(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot, std::uint64_t memoKey, const Resolve& resolve, const Prepare& prepare);
     [[nodiscard]] ResolutionCounts Counts() const;
 
 private:
+    struct Entry;
+    using Order = std::list<std::shared_ptr<Entry>>;
     struct Entry {
         std::uint64_t memoKey = 0;
         std::vector<ShaderRecompiler::ImageTableColumnSnapshot> tables;
         std::vector<ShaderRecompiler::ImageTableColumnSnapshot> nested;
         std::vector<ShaderRecompiler::DescriptorValue> samplers;
         std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> resolved;
+        std::shared_ptr<PreparedTables> prepared;
         std::size_t bytes = 0;
         std::uint64_t used = 0;
         std::uint64_t found = 0;
+        bool held = false;
+        typename Order::iterator at;
     };
-    using Order = std::list<Entry>;
 
-    void insert(Entry entry);
-    void evictEntry(Order::iterator target);
+    void insert(const std::shared_ptr<Entry>& entry);
+    void evictEntry(const std::shared_ptr<Entry>& target);
     void evictOldest();
     void evictIdle();
 
+    static constexpr std::size_t KeyLocks = 64;
+
+    std::array<SrwMutex, KeyLocks> keyLocks;
+    mutable SrwMutex mutex;
     std::size_t budget;
     bool comparesContent;
     std::uint64_t idleFinds;
     std::uint64_t finds = 0;
     std::uint64_t idleCheck = 0;
     Order order;
-    std::unordered_map<std::uint64_t, std::vector<Order::iterator>> byKey;
+    std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<Entry>>> byKey;
     std::size_t bytes = 0;
     std::uint64_t clock = 0;
     ResolutionCounts counts;
-    std::vector<ShaderRecompiler::DescriptorValue> samplersScratch;
 };
 
 }

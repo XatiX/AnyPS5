@@ -20,6 +20,10 @@ namespace AgcDriver::Unified::GpuImages {
 struct KeySet;
 }
 
+namespace AgcDriver::Unified::Tables {
+struct PreparedTables;
+}
+
 namespace AgcDriver::Unified::Resolve {
 
 struct ProgramInputs {
@@ -48,6 +52,8 @@ struct StageProgram {
     std::shared_ptr<const ReadLists::ReadList> readList;
     std::uint64_t vertexKey = 0;
     std::shared_ptr<const GpuImages::KeySet> gpuKeys;
+    std::shared_ptr<const ShaderRecompiler::ResolvedImageTables> tables;
+    std::shared_ptr<Tables::PreparedTables> preparedTables;
 };
 
 enum ProgramPhase : std::size_t {

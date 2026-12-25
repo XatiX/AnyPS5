@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Unified/include/TableResolutions.hpp"
+#include <atomic>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using namespace AgcDriver::Unified;
@@ -140,9 +142,48 @@ void testKeyBudgetProtectsOtherKeys() {
     Expect(memo.Find(info, Snapshot(1u), 99u, counter.Resolve()) == keptOther && counter.calls == callsBefore, "one mutating variant does not evict other active variants");
 }
 
+void testConcurrentFindsResolveOnce() {
+    Tables::TableResolutions memo;
+    const ShaderInfo info;
+    std::atomic<int> calls{0};
+    std::atomic<int> wrong{0};
+    const auto run = [&] {
+        for (std::uint32_t round = 0; round < 400u; ++round) {
+            const std::uint64_t key = 1u + round % 8u;
+            const auto found = memo.Find(info, Snapshot(round % 4u), key, [&] {
+                ++calls;
+                return std::make_shared<const ResolvedImageTables>();
+            });
+            if (found == nullptr) ++wrong;
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 6; ++i) threads.emplace_back(run);
+    for (auto& thread : threads) thread.join();
+    Expect(wrong == 0 && calls == 8, "threads asking for the same tables share one resolution");
+    Expect(memo.Counts().fresh == 8u && memo.Counts().held == 8u, "every resolution is held once");
+}
+
+void testConcurrentFindsSurviveEviction() {
+    Tables::TableResolutions memo(1u << 12u);
+    const ShaderInfo info;
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> threads;
+    for (std::uint32_t i = 0; i < 6u; ++i) threads.emplace_back([&, i] {
+        for (std::uint32_t round = 0; round < 400u; ++round) {
+            const auto found = memo.Find(info, Snapshot(round), 1u + (round + i) % 32u, [] { return std::make_shared<const ResolvedImageTables>(); });
+            if (found == nullptr) ++wrong;
+        }
+    });
+    for (auto& thread : threads) thread.join();
+    Expect(wrong == 0 && memo.Counts().bytes <= (1u << 12u) && memo.Counts().evicted != 0u, "threads keep their resolutions while others evict");
+}
+
 }
 
 int main() {
+    testConcurrentFindsResolveOnce();
+    testConcurrentFindsSurviveEviction();
     testIdleResolutionsAreDropped();
     testKeyBudgetProtectsOtherKeys();
     testSameColumnsHit();

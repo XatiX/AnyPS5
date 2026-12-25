@@ -474,9 +474,38 @@ void testElementIndexRecentRangesFastpath() {
     Expect(hit == std::vector<std::uint32_t>({0u, 1u}), "ElementIndex falls back cleanly when delta exceeds recent window");
 }
 
+void testPreparedTablesBuildTheSameMirror() {
+    Fixture plain;
+    Fixture ahead;
+    std::string reason;
+    const std::vector<std::vector<std::uint32_t>> rounds{{1u, 2u, 3u}, {1u, 4u, 3u}, {1u, 4u}, {1u, 4u, 5u, 6u}, {1u, 4u, 5u, 6u}};
+    for (const auto& words : rounds) {
+        const auto first = Tables(words);
+        const auto second = Tables(words);
+        const auto prepared = Tables::PrepareTables(*second);
+        const auto expected = plain.mirror.Build(first, reason);
+        const auto mirror = ahead.mirror.Build(second, reason, nullptr, prepared.get());
+        Expect(expected != nullptr && mirror != nullptr && mirror->map == expected->map && mirror->slotBase == expected->slotBase && mirror->id == expected->id && mirror->lineage == expected->lineage, "prepared tables build the same mirror");
+        Expect(prepared != nullptr && prepared->taken, "a build takes the prepared tables");
+    }
+}
+
+void testPreparedTablesAreTakenOnce() {
+    Fixture first;
+    Fixture second;
+    std::string reason;
+    const auto tables = Tables({1u, 2u});
+    const auto prepared = Tables::PrepareTables(*tables);
+    const auto one = first.mirror.Build(tables, reason, nullptr, prepared.get());
+    const auto two = second.mirror.Build(tables, reason, nullptr, prepared.get());
+    Expect(one != nullptr && two != nullptr && one->map == two->map, "a second build of taken tables computes its own");
+}
+
 }
 
 int main() {
+    testPreparedTablesBuildTheSameMirror();
+    testPreparedTablesAreTakenOnce();
     testElementIndexRecentRangesFastpath();
     testElementIndexAtAddressAndChanged();
     testElementIndexUpdateFollowsMovedElements();
