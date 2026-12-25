@@ -500,6 +500,7 @@ struct Plan {
 
 [[nodiscard]] bool Live(const Plan& plan);
 [[nodiscard]] Miss Check(const Plan& plan, const Generations& now);
+[[nodiscard]] Miss Admit(const Plan* plan, bool dispatch, bool runMatches, bool byContent, const Generations& now);
 [[nodiscard]] const char* Difference(std::span<const Command> learned, std::span<const Command> emitted);
 void Emit(const Plan& plan, Sink& sink);
 

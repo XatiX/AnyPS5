@@ -1685,6 +1685,28 @@ void testContentChangeAtK() {
     Expect(store.Find({reinterpret_cast<std::uintptr_t>(l2.get()), 0u, p2.prefix, 2u}, 2u) == nullptr, "change at k: position 2 misses its plan");
 }
 
+void testContentAlternatingRuns() {
+    Runs runs(true);
+    Store store;
+    const auto lane = std::make_shared<const Lane>(Lane{20});
+    const Generations generations{1u, 1u};
+    const auto odd = runs.Note(0u, 1u, 0u, 0u, 0x71u);
+    auto plan = makePlan(lane, 0u, generations);
+    plan.key.prefix = odd.prefix;
+    const bool dispatch = plan.dispatch;
+    store.Learn(std::move(plan), 1u);
+    static_cast<void>(runs.Note(0u, 2u, 0u, 0u, 0x72u));
+    const auto again = runs.Note(0u, 3u, 0u, 0u, 0x71u);
+    Expect(!again.matches && again.prefix == odd.prefix, "alternate: a run of two frames before is not in the frame before");
+    const auto* held = store.Find({reinterpret_cast<std::uintptr_t>(lane.get()), 0u, again.prefix, 0u}, 3u);
+    Expect(held != nullptr, "alternate: the plan of two frames before is held");
+    Expect(Admit(held, dispatch, again.matches, true, generations) == Miss::None, "alternate: a plan keyed by content replays without the frame before");
+    Expect(Admit(held, dispatch, again.matches, false, generations) == Miss::RunChanged, "alternate: a plan keyed by ordinal needs the frame before");
+    Expect(Admit(held, !dispatch, again.matches, true, generations) == Miss::Ineligible, "alternate: a plan of the other kind is refused");
+    Expect(Admit(held, dispatch, again.matches, true, Generations{2u, 1u}) == Miss::Generation, "alternate: another device generation is refused");
+    Expect(Admit(nullptr, dispatch, true, true, generations) == Miss::NoRecordPlan, "alternate: no plan is a miss");
+}
+
 void testContentSharedPlans() {
     Runs runs(true);
     Store store;
@@ -1775,6 +1797,7 @@ int main() {
     testEmitOff();
     testContentShiftReplays();
     testContentChangeAtK();
+    testContentAlternatingRuns();
     testContentSharedPlans();
     testOrdinalOffSwitch();
     microBenchmark();

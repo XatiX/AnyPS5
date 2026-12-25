@@ -6825,11 +6825,7 @@ private:
         }
         planned.generations = plannedGenerations();
         auto* plan = store.Find(planned.key, frame);
-        auto miss = RecordPlans::Miss::None;
-        if (plan == nullptr) miss = RecordPlans::Miss::NoRecordPlan;
-        else if (!place.matches) miss = RecordPlans::Miss::RunChanged;
-        else if (plan->dispatch != dispatch) miss = RecordPlans::Miss::Ineligible;
-        else miss = RecordPlans::Check(*plan, planned.generations);
+        const auto miss = RecordPlans::Admit(plan, dispatch, place.matches, RecordPlans::PlansByContentEnabled(), planned.generations);
         if (miss != RecordPlans::Miss::None) {
             planned.miss = miss;
             planned.learn = true;

@@ -292,6 +292,13 @@ Miss Check(const Plan& plan, const Generations& now) {
     return Miss::None;
 }
 
+Miss Admit(const Plan* plan, bool dispatch, bool runMatches, bool byContent, const Generations& now) {
+    if (plan == nullptr) return Miss::NoRecordPlan;
+    if (!runMatches && !byContent) return Miss::RunChanged;
+    if (plan->dispatch != dispatch) return Miss::Ineligible;
+    return Check(*plan, now);
+}
+
 const char* Difference(std::span<const Command> learned, std::span<const Command> emitted) {
     const auto count = std::min(learned.size(), emitted.size());
     for (std::size_t index = 0; index < count; ++index) {
@@ -677,7 +684,7 @@ std::uint64_t DispatchValue(bool indirect, const std::array<std::uint32_t, 3>& g
 
 void PredictDispatch(const Decisions& learned, const DispatchPatch& patch, Decisions& out) {
     out.Clear();
-    constexpr std::array learnedFields{Field::Layout, Field::Pipeline, Field::Sets, Field::Push, Field::Barrier, Field::Slots};
+    constexpr std::array learnedFields{Field::Layout, Field::Pipeline, Field::Sets, Field::Push, Field::Barrier};
     for (const auto field : learnedFields) {
         if (!learned.Covers(field)) continue;
         out.Cover(field);
@@ -1082,7 +1089,7 @@ std::uint64_t DrawValue(bool indexed, bool indirect, std::uint32_t indexSize, st
 
 void PredictDraw(const Decisions& learned, const DrawPatch& patch, Decisions& out) {
     out.Clear();
-    constexpr std::array learnedFields{Field::Layout, Field::Pipeline, Field::Sets, Field::Push, Field::Barrier, Field::Slots, Field::Targets, Field::Pass, Field::Vertex, Field::Index};
+    constexpr std::array learnedFields{Field::Layout, Field::Pipeline, Field::Sets, Field::Push, Field::Barrier, Field::Targets, Field::Pass, Field::Vertex, Field::Index};
     for (const auto field : learnedFields) {
         if (!learned.Covers(field)) continue;
         out.Cover(field);
