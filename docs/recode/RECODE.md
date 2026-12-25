@@ -384,6 +384,13 @@ Optimisations have broken these before, so:
   passed the page before the game wrote it. Tests: `agc_unified_consume_publishes`,
   `testConsumeAnnouncesWhatItReturns` (`UnifiedProtector.cpp`).
 
+- **I19. A page the table history covers is flushed before any word of it comes from guest memory.** The
+  history (`TableUpdates`) serves a table page without waiting for the GPU's own copy, so the flush is
+  skipped (`Page::unflushed`). Any other source needs it first, or the draw reads bytes from before the
+  GPU's update: every new way to fill a `ShaderMemory` page calls `flushDeferred`, and a page whose words
+  came from more than one history version keeps no `known` stamp, so it is compared word by word.
+  `APS5_RECODE_DEFER_KNOWN_FLUSH=0` turns it off. Tests: `agc_unified_known_pages`.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.
