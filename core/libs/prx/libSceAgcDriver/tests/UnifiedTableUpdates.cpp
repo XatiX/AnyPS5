@@ -173,6 +173,71 @@ void testDecodeOrder() {
     Expect(!order.EarlierPending(0, ~0ull), "a submission that never ended is cleared by the next");
 }
 
+void testAwaitedWrite() {
+    DecodeOrder order;
+    int searches = 0;
+    const auto writesAt = [&](std::optional<std::uint32_t> offset) {
+        return [&searches, offset] {
+            ++searches;
+            return offset;
+        };
+    };
+    order.NotePushed(0, 10, writesAt(40));
+    order.NotePushed(0, 12, writesAt(std::nullopt));
+    order.NotePushed(0, 20, writesAt(7));
+    Expect(searches == 0, "nothing is searched until a reader asks");
+    const auto write = order.EarlierWrite(0, 15);
+    Expect(write.Pending() && write.offset == 40u && searches == 2, "a reader waits for the last write before it, past a submission without one");
+    order.NoteApplied({0, 10, 8});
+    Expect(write.Pending(), "an earlier write of the same submission does not end the wait");
+    order.NoteApplied({0, 10, 40});
+    Expect(!write.Pending() && !order.EarlierWrite(0, 15).Pending(), "the last write ends the wait before the submission does");
+    Expect(searches == 2, "each submission is searched once");
+    Expect(!order.EarlierWrite(0, 10).Pending(), "a submission does not wait for itself");
+    const auto skipped = order.EarlierWrite(0, 30);
+    Expect(skipped.Pending() && skipped.offset == 7u, "a later reader waits for the later write");
+    order.NoteDecoded(0, 20);
+    Expect(!skipped.Pending() && !order.EarlierWrite(0, 30).Pending(), "a write that was skipped is given up at the end of its submission");
+    order.NotePushed(0, 40);
+    const auto unknown = order.EarlierWrite(0, 41);
+    order.NoteApplied({0, 40, 5});
+    Expect(unknown.Pending(), "a submission nobody can search is awaited to its end");
+    order.NoteDecoded(0, 40);
+    Expect(!unknown.Pending(), "its end clears it");
+}
+
+void testLastTableWrite() {
+    constexpr std::uint64_t Table = 0x3000ba4800ull;
+    constexpr std::uint64_t Other = 0x3000fe6f00ull;
+    const auto packet = [](std::uint32_t opcode, std::initializer_list<std::uint32_t> body, bool predicated = false) {
+        std::vector<std::uint32_t> words{0xc0000002u | (static_cast<std::uint32_t>(body.size() - 1u) << 16u) | (opcode << 8u) | (predicated ? 1u : 0u)};
+        words.insert(words.end(), body);
+        return words;
+    };
+    const auto program = [&](std::uint64_t address, bool predicated = false) { return packet(0x76u, {0x20cu, static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u)}, predicated); };
+    const auto dispatch = packet(0x15u, {4u, 1u, 1u, 0x41u});
+    const std::vector<std::uint32_t> list{0x20cu, static_cast<std::uint32_t>(Table >> 8u), 0x20du, static_cast<std::uint32_t>(Table >> 40u)};
+    bool listed = true;
+    std::size_t guarded = 0;
+    const auto last = [&](std::initializer_list<std::vector<std::uint32_t>> packets) {
+        std::vector<std::uint32_t> commands;
+        for (const auto& words : packets) commands.insert(commands.end(), words.begin(), words.end());
+        return LastTableWrite({commands, [&](std::size_t) { return listed ? &list : nullptr; }, [&](std::size_t) { return guarded; }}, [&](std::uint64_t address) { return address == Table; });
+    };
+    Expect(!last({program(Other), dispatch, dispatch}).has_value(), "other programs write no table");
+    Expect(last({program(Table), dispatch, program(Other), dispatch}) == 4u, "the last dispatch of a table program is found");
+    Expect(last({program(Table), dispatch, dispatch, program(Other)}) == 9u, "the later of two is taken");
+    Expect(!last({program(Table), program(Other), dispatch}).has_value(), "a program that is bound but never dispatched does not count");
+    Expect(last({dispatch, program(Other), dispatch}) == 0u, "a program left bound by an earlier submission counts as a write");
+    const auto indirect = packet(0x63u, {0u, 0u, 0u, 2u});
+    Expect(last({program(Other), indirect, dispatch}) == 9u, "a register list binds a program");
+    listed = false;
+    Expect(last({program(Other), indirect, dispatch}) == 9u, "a register list that was not read counts as a write");
+    Expect(last({program(Other), program(Other, true), dispatch}) == 8u, "a program bound under a condition counts as a write");
+    guarded = 64u;
+    Expect(last({packet(0x22u, {0u, 0u, 0u, 0u}), program(Other), dispatch}) == 9u, "a guarded range is conditional");
+}
+
 }
 
 int main() {
@@ -183,6 +248,8 @@ int main() {
     testStamps();
     testReadsDuringUpdates();
     testDecodeOrder();
+    testAwaitedWrite();
+    testLastTableWrite();
     if (failures == 0) std::puts("table updates: all passed");
     return failures == 0 ? 0 : 1;
 }

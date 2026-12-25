@@ -316,7 +316,12 @@ Optimisations have broken these before, so:
   Every resolve path that reads guest memory asks it first (`ShaderMemory`, `ReadLists`, `GpuImages`,
   the capture memo), and any other write to the table drops the tracked copy. A new path that reads
   descriptors must do the same and must run inside a `PointScope`.
-  Guard: `UnifiedTableUpdates.cpp`; cutscene run with no magenta frame.
+  A lane that needs an earlier submission's table writes waits until the last of them is applied
+  (`DecodeOrder::EarlierWrite`), and does not wait for submissions without one. Do not shorten the
+  40 ms limit to save time: a reader that gives up uses old descriptors, which with the former 4 ms
+  happened about 300 times a run. A long wait means one slow draw build on the graphics lane.
+  Guard: `UnifiedTableUpdates.cpp` (`testAwaitedWrite`, `testLastTableWrite`); cutscene run with no
+  magenta frame and few time-outs in `[recode-table-updates]`.
 - **I13. A capture does not wait for the GPU to decide a branch.** Symptom: frame time spikes of 27
   to 41 ms once I12 was in place. Cause: some shaders branch on a light index the GPU writes, and the
   capture read it back. Rule: a condition over a word with a pending GPU write counts as undecided

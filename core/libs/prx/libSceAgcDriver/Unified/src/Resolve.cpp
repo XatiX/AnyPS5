@@ -1276,19 +1276,18 @@ public:
             return found == shader.end() ? 0u : static_cast<std::uint32_t>(found->second);
         };
         const auto address = (static_cast<std::uint64_t>(written(0x20c)) << 8u) | (static_cast<std::uint64_t>(written(0x20d) & 0xffu) << 40u);
-        const auto snapshot = lookupProgram(submission->shaders.get(), address, 0);
-        if (snapshot == nullptr || address < snapshot->codeAddress) return;
-        const std::span code(snapshot->code);
-        const auto offset = static_cast<std::size_t>((address - snapshot->codeAddress) / sizeof(std::uint32_t));
-        const auto entryBytes = offset < code.size() ? TableUpdates::ScatterEntryBytes(code.subspan(offset)) : 0u;
+        const auto entryBytes = TableUpdates::ScatterEntryBytes(*submission->shaders, address);
         if (entryBytes == 0u) return;
+        const TableUpdates::Point at{operation.queue, operation.submission, operation.packetOffset};
         const bool plain = !facts.indirect && facts.groupsY == 1u && facts.groupsZ == 1u && ((written(0x213) >> 1u) & 0x1fu) == 12u && (written(0x207) & 0xffffu) == TableUpdates::Scatter::ThreadsPerGroup && written(0x204) == 0u;
         std::array<std::uint32_t, 12> userData{};
         for (std::uint32_t index = 0; index < userData.size(); ++index) userData[index] = written(0x240u + index);
         const auto scatter = plain ? TableUpdates::DecodeScatter(userData, facts.groupsX, entryBytes) : std::nullopt;
-        if (!scatter) return TableUpdates::Drop(0, ~std::uint64_t{0});
-        scatterPrograms[entryBytes == 32u ? 0u : 1u].store(address, std::memory_order_relaxed);
-        TableUpdates::Apply(*scatter, {operation.queue, operation.submission, operation.packetOffset});
+        if (scatter) {
+            scatterPrograms[entryBytes == 32u ? 0u : 1u].store(address, std::memory_order_relaxed);
+            TableUpdates::Apply(*scatter, at);
+        } else TableUpdates::Drop(0, ~std::uint64_t{0});
+        TableUpdates::NoteApplied(at);
     }
 
     void Consume(const Operation& operation, const ResolveInput& state) {

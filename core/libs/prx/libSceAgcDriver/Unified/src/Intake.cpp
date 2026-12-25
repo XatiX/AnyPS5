@@ -167,8 +167,9 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             MemoryCore::Get().BumpConsumeEpoch();
             const bool hasFlips = !submission.flips.empty();
             if (Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
-            TableUpdates::NotePushed(submission.queue, submission.serial);
-            Lanes().Push(take(), true, hasFlips);
+            auto taken = take();
+            TableUpdates::NotePushed(taken);
+            Lanes().Push(std::move(taken), true, hasFlips);
             Reports::Report();
             return;
         }
@@ -182,8 +183,9 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
     }
     if (decoding && Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
     if (decoding) {
-        TableUpdates::NotePushed(submission.queue, submission.serial);
-        Lanes().Push(take());
+        auto taken = take();
+        TableUpdates::NotePushed(taken);
+        Lanes().Push(std::move(taken));
     }
     Reports::Report();
 }

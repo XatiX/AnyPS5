@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include <chrono>
 #include <cstdio>
@@ -11,7 +13,7 @@ namespace AgcDriver::Unified::TableUpdates {
 
 namespace {
 
-constexpr auto WaitLimit = std::chrono::milliseconds(4);
+constexpr auto WaitLimit = std::chrono::milliseconds(40);
 constexpr std::uint32_t MaxEntries = 1u << 14u;
 
 struct Totals {
@@ -113,8 +115,32 @@ void Drop(std::uint64_t address, std::uint64_t bytes) {
     totals().dropped.fetch_add(1, std::memory_order_relaxed);
 }
 
-void NotePushed(std::uint32_t queue, std::uint64_t submission) {
-    if (Enabled()) order().NotePushed(queue, submission);
+std::uint32_t ScatterEntryBytes(const DriverDetail::ShaderRegistry& shaders, std::uint64_t program) {
+    const auto snapshot = DriverDetail::ProgramSnapshot(shaders, program, {0});
+    if (snapshot == nullptr || program < snapshot->codeAddress) return 0;
+    const std::span<const std::uint32_t> code(snapshot->code);
+    const auto offset = static_cast<std::size_t>((program - snapshot->codeAddress) / sizeof(std::uint32_t));
+    return offset < code.size() ? ScatterEntryBytes(code.subspan(offset)) : 0u;
+}
+
+void NotePushed(const std::shared_ptr<const DriverDetail::Submission>& submission) {
+    if (!Enabled()) return;
+    order().NotePushed(submission->queue, submission->serial, [submission]() -> std::optional<std::uint32_t> {
+        if (submission->shaders == nullptr) return std::nullopt;
+        const CommandView view{
+            submission->commands,
+            [&](std::size_t cursor) { return submission->registerLists.find(cursor); },
+            [&](std::size_t cursor) {
+                const auto end = submission->conditionalEnds.find(cursor);
+                return end == submission->conditionalEnds.end() ? std::size_t{0} : end->second;
+            },
+        };
+        return LastTableWrite(view, [&](std::uint64_t program) { return ScatterEntryBytes(*submission->shaders, program) != 0u; });
+    });
+}
+
+void NoteApplied(const Point& at) {
+    order().NoteApplied(at);
 }
 
 void NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
@@ -122,22 +148,25 @@ void NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
 }
 
 void AwaitEarlier(const Point& at) {
-    const auto pending = [&] {
-        for (std::uint32_t queue = 0; queue < 64u; ++queue) {
-            if (queue != at.queue && history().WrittenByOther(queue) && order().EarlierPending(queue, at.submission)) return true;
+    std::optional<std::chrono::steady_clock::time_point> began;
+    for (std::uint32_t queue = 0; queue < 64u; ++queue) {
+        if (queue == at.queue || !history().WrittenByOther(queue)) continue;
+        const auto write = order().EarlierWrite(queue, at.submission);
+        if (!write.Pending()) continue;
+        if (!began.has_value()) {
+            began = std::chrono::steady_clock::now();
+            totals().waits.fetch_add(1, std::memory_order_relaxed);
         }
-        return false;
-    };
-    if (!pending()) return;
-    const auto started = std::chrono::steady_clock::now();
-    totals().waits.fetch_add(1, std::memory_order_relaxed);
-    while (pending()) {
-        if (std::chrono::steady_clock::now() - started >= WaitLimit) {
-            totals().timeouts.fetch_add(1, std::memory_order_relaxed);
-            break;
+        while (write.Pending()) {
+            if (std::chrono::steady_clock::now() - *began >= WaitLimit) {
+                totals().timeouts.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            std::this_thread::yield();
         }
-        std::this_thread::yield();
     }
+    if (!began.has_value()) return;
+    const auto started = *began;
     totals().waitNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
 }
 

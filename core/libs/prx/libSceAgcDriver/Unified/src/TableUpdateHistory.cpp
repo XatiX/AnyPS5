@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -41,6 +42,59 @@ bool startsWith(std::span<const std::uint32_t> code, const std::array<std::uint3
 
 std::uint32_t ScatterEntryBytes(std::span<const std::uint32_t> code) {
     return startsWith(code, ScatterCode) ? 32u : startsWith(code, HalfScatterCode) ? 16u : 0u;
+}
+
+std::optional<std::uint32_t> LastTableWrite(const CommandView& view, const std::function<bool(std::uint64_t program)>& writesTable) {
+    constexpr std::uint32_t ProgramLow = 0x20c;
+    constexpr std::uint32_t ProgramHigh = 0x20d;
+    std::optional<std::uint32_t> last;
+    std::optional<std::uint32_t> low;
+    std::optional<std::uint32_t> high;
+    std::size_t conditionalUntil = 0;
+    std::uint64_t judged = 0;
+    bool writes = true;
+    const auto note = [&](std::uint32_t offset, std::uint32_t value, bool conditional) {
+        if (offset == ProgramLow) low = conditional ? std::nullopt : std::optional(value);
+        else if (offset == ProgramHigh) high = conditional ? std::nullopt : std::optional(value & 0xffu);
+    };
+    const auto forget = [&] {
+        low.reset();
+        high.reset();
+    };
+    for (std::size_t cursor = 0; cursor < view.commands.size();) {
+        const auto header = view.commands[cursor];
+        const auto words = Pm4::PacketWords(header);
+        if (Pm4::FillerPacket(header) || (header >> 30u) != 3u) {
+            cursor += words;
+            continue;
+        }
+        if (words > view.commands.size() - cursor) break;
+        const auto packet = view.commands.subspan(cursor, words);
+        const auto opcode = (header >> 8u) & 0xffu;
+        const bool conditional = Pm4::Predicated(header) || cursor < conditionalUntil;
+        if (opcode == 0x22u || opcode == 0x3fu) conditionalUntil = std::max(conditionalUntil, view.conditionalEnd(cursor));
+        else if (opcode == 0x10u) {
+            if (((header >> 2u) & 0x3fu) == 0x09u) forget();
+        } else if (opcode == 0x76u) {
+            const auto offset = packet[1] & ~0x70000000u;
+            for (std::size_t index = 2; index < words; ++index) note(offset + static_cast<std::uint32_t>(index - 2u), packet[index], conditional);
+        } else if (opcode == 0x63u) {
+            if (const auto* list = view.registerList(cursor); list == nullptr) forget();
+            else for (std::size_t index = 0; index + 1u < list->size(); index += 2u) note((*list)[index] & ~0x70000000u, (*list)[index + 1u], conditional);
+        } else if (opcode == 0x15u) {
+            if (!low.has_value() || !high.has_value()) last = static_cast<std::uint32_t>(cursor);
+            else {
+                const auto program = (static_cast<std::uint64_t>(*low) << 8u) | (static_cast<std::uint64_t>(*high) << 40u);
+                if (program != judged) {
+                    judged = program;
+                    writes = writesTable(program);
+                }
+                if (writes) last = static_cast<std::uint32_t>(cursor);
+            }
+        }
+        cursor += words;
+    }
+    return last;
 }
 
 std::optional<Scatter> DecodeScatter(std::span<const std::uint32_t> userData, std::uint32_t groups, std::uint32_t entryBytes) {
@@ -239,24 +293,71 @@ Cover History::Read(std::uint64_t address, std::uint64_t bytes, const Point& at,
     return covered == bytes ? Cover::All : covered != 0u ? Cover::Some : Cover::None;
 }
 
-void DecodeOrder::NotePushed(std::uint32_t queue, std::uint64_t submission) {
+void DecodeOrder::NotePushed(std::uint32_t queue, std::uint64_t submission, LastWrite lastWrite) {
     if (queue >= Queues) return;
+    auto item = std::make_shared<Item>();
+    item->submission = submission;
+    item->find = std::move(lastWrite);
     auto& lane = lanes[queue];
     std::lock_guard lock(lane.mutex);
-    lane.pending.push_back(submission);
-    lane.oldest.store(lane.pending.front(), std::memory_order_release);
+    lane.pending.push_back(std::move(item));
+    lane.oldest.store(lane.pending.front()->submission, std::memory_order_release);
+}
+
+void DecodeOrder::NoteApplied(const Point& at) {
+    if (at.queue >= Queues) return;
+    auto& lane = lanes[at.queue];
+    std::lock_guard lock(lane.mutex);
+    for (const auto& item : lane.pending) {
+        if (item->submission != at.submission) continue;
+        item->applied.store(std::uint64_t{at.offset} + 1u, std::memory_order_release);
+        return;
+    }
 }
 
 void DecodeOrder::NoteDecoded(std::uint32_t queue, std::uint64_t submission) {
     if (queue >= Queues) return;
     auto& lane = lanes[queue];
+    std::vector<std::shared_ptr<Item>> finished;
     std::lock_guard lock(lane.mutex);
-    while (!lane.pending.empty() && lane.pending.front() <= submission) lane.pending.pop_front();
-    lane.oldest.store(lane.pending.empty() ? ~std::uint64_t{0} : lane.pending.front(), std::memory_order_release);
+    while (!lane.pending.empty() && lane.pending.front()->submission <= submission) {
+        lane.pending.front()->decoded.store(true, std::memory_order_release);
+        finished.push_back(std::move(lane.pending.front()));
+        lane.pending.pop_front();
+    }
+    lane.oldest.store(lane.pending.empty() ? ~std::uint64_t{0} : lane.pending.front()->submission, std::memory_order_release);
 }
 
 bool DecodeOrder::EarlierPending(std::uint32_t queue, std::uint64_t submission) const {
     return queue < Queues && lanes[queue].oldest.load(std::memory_order_acquire) < submission;
+}
+
+DecodeOrder::Write DecodeOrder::EarlierWrite(std::uint32_t queue, std::uint64_t submission) const {
+    if (!EarlierPending(queue, submission)) return {};
+    std::vector<std::shared_ptr<Item>> earlier;
+    {
+        std::lock_guard lock(lanes[queue].mutex);
+        for (const auto& item : lanes[queue].pending) {
+            if (item->submission < submission) earlier.push_back(item);
+        }
+    }
+    for (auto item = earlier.rbegin(); item != earlier.rend(); ++item) {
+        auto& held = **item;
+        if (held.decoded.load(std::memory_order_acquire)) return {};
+        std::optional<std::uint32_t> last;
+        {
+            std::lock_guard lock(held.mutex);
+            if (held.find) {
+                held.last = held.find();
+                held.find = {};
+            }
+            last = held.last;
+        }
+        if (!last.has_value()) continue;
+        const Write write{*item, *last};
+        return write.Pending() ? write : Write{};
+    }
+    return {};
 }
 
 }

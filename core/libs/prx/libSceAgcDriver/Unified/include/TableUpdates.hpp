@@ -7,11 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+struct Submission;
+class ShaderRegistry;
+}
 
 namespace AgcDriver::Unified::TableUpdates {
 
@@ -41,6 +47,15 @@ struct Scatter {
 enum class Cover : std::uint8_t { None, Some, All };
 
 [[nodiscard]] std::uint32_t ScatterEntryBytes(std::span<const std::uint32_t> code);
+[[nodiscard]] std::uint32_t ScatterEntryBytes(const DriverDetail::ShaderRegistry& shaders, std::uint64_t program);
+
+struct CommandView {
+    std::span<const std::uint32_t> commands;
+    std::function<const std::vector<std::uint32_t>*(std::size_t cursor)> registerList;
+    std::function<std::size_t(std::size_t cursor)> conditionalEnd;
+};
+
+[[nodiscard]] std::optional<std::uint32_t> LastTableWrite(const CommandView& view, const std::function<bool(std::uint64_t program)>& writesTable);
 [[nodiscard]] std::optional<Scatter> DecodeScatter(std::span<const std::uint32_t> userData, std::uint32_t groups, std::uint32_t entryBytes);
 
 class History {
@@ -108,15 +123,36 @@ private:
 
 class DecodeOrder {
 public:
-    void NotePushed(std::uint32_t queue, std::uint64_t submission);
+    using LastWrite = std::function<std::optional<std::uint32_t>()>;
+
+    struct Item {
+        std::uint64_t submission = 0;
+        SrwMutex mutex;
+        LastWrite find;
+        std::optional<std::uint32_t> last{UntilDecoded};
+        std::atomic<std::uint64_t> applied{0};
+        std::atomic<bool> decoded{false};
+    };
+
+    struct Write {
+        std::shared_ptr<const Item> item;
+        std::uint32_t offset = 0;
+
+        [[nodiscard]] bool Pending() const { return item != nullptr && !item->decoded.load(std::memory_order_acquire) && item->applied.load(std::memory_order_acquire) <= offset; }
+    };
+
+    void NotePushed(std::uint32_t queue, std::uint64_t submission, LastWrite lastWrite = {});
+    void NoteApplied(const Point& at);
     void NoteDecoded(std::uint32_t queue, std::uint64_t submission);
     [[nodiscard]] bool EarlierPending(std::uint32_t queue, std::uint64_t submission) const;
+    [[nodiscard]] Write EarlierWrite(std::uint32_t queue, std::uint64_t submission) const;
 
 private:
     static constexpr std::size_t Queues = 64;
+    static constexpr std::uint32_t UntilDecoded = ~0u;
     struct Lane {
-        SrwMutex mutex;
-        std::deque<std::uint64_t> pending;
+        mutable SrwMutex mutex;
+        std::deque<std::shared_ptr<Item>> pending;
         std::atomic<std::uint64_t> oldest{~std::uint64_t{0}};
     };
     std::array<Lane, Queues> lanes;
@@ -129,7 +165,8 @@ private:
 [[nodiscard]] std::uint64_t Changes();
 void Apply(const Scatter& scatter, const Point& at);
 void Drop(std::uint64_t address, std::uint64_t bytes);
-void NotePushed(std::uint32_t queue, std::uint64_t submission);
+void NotePushed(const std::shared_ptr<const DriverDetail::Submission>& submission);
+void NoteApplied(const Point& at);
 void NoteDecoded(std::uint32_t queue, std::uint64_t submission);
 void AwaitEarlier(const Point& at);
 [[nodiscard]] std::string Line();
