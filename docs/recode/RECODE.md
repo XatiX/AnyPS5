@@ -318,8 +318,10 @@ Optimisations have broken these before, so:
   descriptors must do the same and must run inside a `PointScope`.
   A lane that needs an earlier submission's table writes waits until the last of them is applied
   (`DecodeOrder::EarlierWrite`), and does not wait for submissions without one. Do not shorten the
-  40 ms limit to save time: a reader that gives up uses old descriptors, which with the former 4 ms
-  happened about 300 times a run. A long wait means one slow draw build on the graphics lane.
+  500 ms limit to save time: a reader that gives up uses old descriptors. With 4 ms that happened
+  about 300 times a run, with 40 ms 3 to 22 times. The longest wait measured was 111 ms (first shader
+  builds on the graphics lane); with 500 ms none gave up and frame times did not change. The log line
+  `[recode-table-updates]` must say `0 timed out`.
   The table's own writes are told apart from others by their place in the stream (`AppliedPoints`),
   never by program address: 007 keeps two copies of the scatter shader and alternates them every
   frame. Comparing with the last address seen could drop the whole table; its contents then stayed

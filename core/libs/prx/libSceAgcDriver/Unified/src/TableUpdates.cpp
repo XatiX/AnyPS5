@@ -13,7 +13,7 @@ namespace AgcDriver::Unified::TableUpdates {
 
 namespace {
 
-constexpr auto WaitLimit = std::chrono::milliseconds(40);
+constexpr auto WaitLimit = std::chrono::milliseconds(500);
 constexpr std::uint32_t MaxEntries = 1u << 14u;
 
 struct Totals {
