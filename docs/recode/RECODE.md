@@ -365,6 +365,15 @@ Optimisations have broken these before, so:
   may pass `BusyCheckFloor()` to a consume; everything else uses the current epoch. Tests:
   `testBusyCheckServesEarlierFloors`, and the submission cases in `UnifiedProtector.cpp`.
 
+- **I17. Content hashes mix their lanes with multiplications, never with shifts and XOR alone.** Symptom:
+  a page or descriptor block that really changed is taken as unchanged and the GPU keeps old bytes until the
+  next change. CRC32C is linear, so equal changes in several lanes cancel when the lanes are only shifted and
+  XORed: the page hash missed about 1 in 35,000 whole-page fills, and an SSE4.2 variant of `digestBytes`
+  (compiled only with a raised `-march`, so never in a normal build) missed 1 in 8 changes that moved two
+  addresses alike. Lanes go through `PageHash::Fold`. A faster variant for newer CPUs is chosen at run time,
+  not by compiler flags, and has to pass the same test. Test: the 4,000 fills in `testPageHashGuarded`
+  (`UnifiedProtector.cpp`).
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

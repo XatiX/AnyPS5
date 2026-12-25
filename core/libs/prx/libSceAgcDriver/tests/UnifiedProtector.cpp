@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Protector.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PageHash.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <latch>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -856,6 +858,20 @@ void testPageHashGuarded() {
     std::array<std::uint64_t, 4> lanesC{1u, 2u, 3u, 4u};
     Expect(GuestArena::GuestArenaPageHashGuarded_nid_no_patch(base, lanesC.data(), PageBytes), "GuestArenaPageHashGuarded hashes modified page");
     Expect(lanesC != lanesA, "GuestArenaPageHashGuarded detects single-byte change");
+
+    std::unordered_set<std::uint64_t> fills;
+    std::size_t hashed = 0;
+    std::uint32_t value = 0x9e3779b9u;
+    for (std::size_t fill = 0; fill < 4000u; ++fill) {
+        value = value * 1664525u + 1013904223u;
+        auto* const words = reinterpret_cast<std::uint32_t*>(base);
+        for (std::size_t word = 0; word < PageBytes / sizeof(std::uint32_t); ++word) words[word] = value;
+        std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
+        if (GuestArena::GuestArenaPageHashGuarded_nid_no_patch(base, lanes.data(), PageBytes)) ++hashed;
+        fills.insert(PageHash::Fold(lanes));
+    }
+    Expect(hashed == 4000u, "every filled page is hashed");
+    Expect(fills.size() == hashed, "pages filled with different values have different hashes");
 
     DWORD oldProtect = 0;
     Expect(VirtualProtect(reinterpret_cast<void*>(base + PageBytes), PageBytes, PAGE_NOACCESS, &oldProtect) != 0, "VirtualProtect PAGE_NOACCESS succeeds");

@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Unified/include/Downgrades.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FaultSites.hpp"
+#include "prx/libSceAgcDriver/Unified/include/PageHash.hpp"
 #include "prx/libSceAgcDriver/Unified/include/ReadbackAhead.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StreamMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
@@ -500,7 +501,7 @@ static std::uint64_t pageHashCrc32(const std::byte* data) {
         h2 = __builtin_ia32_crc32di(h2, words[2]);
         h3 = __builtin_ia32_crc32di(h3, words[3]);
     }
-    return h0 ^ (h1 << 16u) ^ (h2 << 32u) ^ (h3 << 48u) ^ (h1 >> 48u) ^ (h2 >> 32u) ^ (h3 >> 16u);
+    return PageHash::Fold({h0, h1, h2, h3});
 }
 #endif
 
@@ -514,7 +515,7 @@ bool MemoryCore::hashBytes(const std::byte* data, std::uint64_t& hash, bool guar
               return GuestArena::GuestArenaPageHashGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(data), lanes.data(), PageBytes);
           }();
     if (!ok) return false;
-    hash = lanes[0] ^ (lanes[1] << 16u) ^ (lanes[2] << 32u) ^ (lanes[3] << 48u) ^ (lanes[1] >> 48u) ^ (lanes[2] >> 32u) ^ (lanes[3] >> 16u);
+    hash = PageHash::Fold(lanes);
     return true;
 #else
     static_cast<void>(guarded);
@@ -531,7 +532,7 @@ bool MemoryCore::hashBytes(const std::byte* data, std::uint64_t& hash, bool guar
         std::memcpy(words.data(), data + i * sizeof(std::uint64_t), sizeof(words));
         for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = (lanes[lane] ^ words[lane]) * 0x100000001b3ull + (lanes[lane] >> 29u);
     }
-    hash = lanes[0] ^ (lanes[1] * 31u) ^ (lanes[2] * 131u) ^ (lanes[3] * 1031u);
+    hash = PageHash::Fold(lanes);
     return true;
 #endif
 }
