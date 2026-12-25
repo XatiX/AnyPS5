@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/ReadLists.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Events.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MemoryCore.hpp"
 #include "prx/libSceAgcDriver/Unified/include/StageCosts.hpp"
@@ -678,6 +679,7 @@ Table& table() {
 
 ReadStatus readGuestWord(void* context, std::uint64_t address, std::uint64_t learnedAddress, std::uint32_t& value) {
     auto& cache = *static_cast<GuestPageCache*>(context);
+    if (TableUpdates::Read(address, sizeof(value), std::as_writable_bytes(std::span(&value, 1))) == TableUpdates::Cover::All) return ReadStatus::Ok;
     auto& core = MemoryCore::Get();
     const auto page = address & ~(PageBytes - 1u);
     if (page != cache.page) {
@@ -1258,6 +1260,7 @@ Outcome Run(const ReadList& list, std::span<const std::uint32_t> userData, const
         const bool anyWritten = !written.Empty();
         for (const auto& [addr, bytes] : tv.ranges) {
             if (bytes == 0u) continue;
+            if (TableUpdates::Tracks(addr, bytes)) return Outcome::GpuOwned;
             if (anyWritten && written.Any(addr, bytes)) return Outcome::GpuOwned;
             if (nowSerial != prevSerial && events.ChangedSince(addr, bytes, prevSerial)) return Outcome::KeyChanged;
             if (!pages.QuietIn(addr, bytes)) return Outcome::KeyChanged;

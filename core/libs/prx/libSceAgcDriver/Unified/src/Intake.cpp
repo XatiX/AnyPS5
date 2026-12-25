@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Reports.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
@@ -166,6 +167,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             MemoryCore::Get().BumpConsumeEpoch();
             const bool hasFlips = !submission.flips.empty();
             if (Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
+            TableUpdates::NotePushed(submission.queue, submission.serial);
             Lanes().Push(take(), true, hasFlips);
             Reports::Report();
             return;
@@ -179,7 +181,10 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         StreamMemory::NoteSubmission();
     }
     if (decoding && Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
-    if (decoding) Lanes().Push(take());
+    if (decoding) {
+        TableUpdates::NotePushed(submission.queue, submission.serial);
+        Lanes().Push(take());
+    }
     Reports::Report();
 }
 

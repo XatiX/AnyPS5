@@ -64,6 +64,12 @@ public:
     // reads through the hook too, counting a difference.
     enum class PendingWrite : std::uint8_t { None, Sync, Raw, VerifyRaw, KnownValue, VerifyKnownValue };
     using PendingWriteQuery = PendingWrite (*)(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
+    struct KnownMemory {
+        bool (*tracks)(std::uint64_t address, std::uint64_t bytes);
+        bool (*read)(std::uint64_t address, std::span<std::byte> out);
+        std::uint64_t (*stamp)(std::uint64_t address, std::uint64_t bytes);
+    };
+    static void SetKnownMemory(const KnownMemory* known);
     // Words served from known values by every capture, and the verified ones and their mismatches
     // (APS5_VERIFY_KNOWN_VALUES=1), for Driver.cpp's [copy] line.
     struct KnownValueCounts {
@@ -219,6 +225,8 @@ private:
     std::size_t descriptorSpanBytes = 0;
     std::uint64_t rawInvalidations = 0;
     std::uint32_t forceSync = 0;
+    [[nodiscard]] bool skipsPendingBranch();
+
     std::uint64_t branchReadsRefused = 0;
     bool waitBranches = false;
     bool servedKnown = false;

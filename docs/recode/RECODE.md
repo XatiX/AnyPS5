@@ -307,6 +307,23 @@ Optimisations have broken these before, so:
   Guard: `testHostWriteLandingAfterAConsume`, `testPartialLandingInASharedPage`
   (`UnifiedHostWrites.cpp`).
 
+- **I12. A descriptor table the GPU fills is read as of the reader's place in the stream.** Symptom:
+  magenta and overexposed frames that then stay in the history buffers. Cause: 007 fills its shared
+  descriptor table (`0x3f00000000`) every frame with two scatter dispatches, and the lanes and
+  builders resolve shaders before those dispatches have run, so they used last frame's entries.
+  Rule: `TableUpdates` recognises the scatter programs by their code, applies them on the lane and
+  keeps four versions of each entry; a reader sees only updates before its own submission and packet.
+  Every resolve path that reads guest memory asks it first (`ShaderMemory`, `ReadLists`, `GpuImages`,
+  the capture memo), and any other write to the table drops the tracked copy. A new path that reads
+  descriptors must do the same and must run inside a `PointScope`.
+  Guard: `UnifiedTableUpdates.cpp`; cutscene run with no magenta frame.
+- **I13. A capture does not wait for the GPU to decide a branch.** Symptom: frame time spikes of 27
+  to 41 ms once I12 was in place. Cause: some shaders branch on a light index the GPU writes, and the
+  capture read it back. Rule: a condition over a word with a pending GPU write counts as undecided
+  and both sides are captured (`ShaderMemory::skipsPendingBranch`), on the block paths as well as the
+  word path; only a capture that then fails is repeated with waiting.
+  Guard: `[recode-owned]` faults a frame stay near zero in the cutscene.
+
 **Checking a change against these rules**
 
 1. `ctest -R "^agc_unified|Srt"`.

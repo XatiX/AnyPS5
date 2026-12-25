@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Programs.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -590,6 +591,8 @@ struct WatchedSpan {
     SpanDigest digest{};
     std::int8_t baseWord = -1;
     std::uint32_t baseValue = 0;
+    mutable std::uint64_t tableStamp = 0;
+    mutable std::uint64_t tableAddress = 0;
 };
 
 struct CaptureMemoEntry {
@@ -1263,6 +1266,18 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> prepareShader(const Shader
     return handle;
 }
 
+std::optional<SpanDigest> trackedDigest(std::uint64_t address, std::size_t bytes) {
+    std::array<std::byte, 512> small;
+    std::vector<std::byte> large;
+    if (bytes > small.size()) large.resize(bytes);
+    const auto out = bytes > small.size() ? std::span<std::byte>(large) : std::span<std::byte>(small).first(bytes);
+    if (TableUpdates::Read(address, bytes, out) == TableUpdates::Cover::All) return digestBytes(out.data(), bytes);
+    auto& core = MemoryCore::Get();
+    if (core.Written().Any(address, bytes) || !core.Pages().NoGpuOwnedIn(address, bytes) || !MemoryCore::TryCopyGuest(address, out.data(), bytes)) return std::nullopt;
+    static_cast<void>(TableUpdates::Read(address, bytes, out));
+    return digestBytes(out.data(), bytes);
+}
+
 template <typename Lap>
 bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRequest& request, const DriverDetail::ShaderSnapshot& snapshot, std::size_t codeOffset, std::uint32_t budget, ShaderMemory& shaderMemory, ProgramSet& out, const Lap& lap, StageProgram& stage, std::string& reason) {
     const ProbeScope probe(snapshot.codeAddress + codeOffset * sizeof(std::uint32_t));
@@ -1412,6 +1427,21 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                         matched = false;
                         break;
                     }
+                    if (TableUpdates::Tracks(*liveAddress, span.size)) {
+                        const auto stamp = TableUpdates::Stamp(*liveAddress, span.size);
+                        const bool stamped = stamp != 0u && span.tableStamp != 0u && span.tableAddress == *liveAddress;
+                        if (stamped && span.tableStamp == stamp) continue;
+                        const bool exact = stamped && (*liveAddress | span.size) % TableUpdates::History::BlockBytes == 0u;
+                        const auto seenDigest = exact ? std::nullopt : trackedDigest(*liveAddress, span.size);
+                        if (seenDigest == span.digest) {
+                            span.tableStamp = stamp;
+                            span.tableAddress = *liveAddress;
+                            continue;
+                        }
+                        failKind = 3;
+                        matched = false;
+                        break;
+                    }
                     if ((anyWritten && written.Any(*liveAddress, span.size)) || !pages.NoGpuOwnedIn(*liveAddress, span.size)) {
                         failKind = 2;
                         matched = false;
@@ -1554,6 +1584,7 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
     auto& invocation = *prepared;
     lap(PhasePrepare);
     const auto capturedSerial = Events::Shared().Serial();
+    const auto capturedChanges = TableUpdates::Changes();
     const auto capture = DriverDetail::CaptureInvocation(shaderMemory, snapshot, codeOffset, request, invocation, preparedEarly ? &linking : nullptr);
     if (linking != nullptr) {
         for (const auto& dependency : linking->dependencies) {
@@ -1703,6 +1734,12 @@ bool materializeStage(const ProgramInputs& inputs, ShaderRecompiler::RecompileRe
                     const auto baseVal = origin >= 0 ? request.context.userData[static_cast<std::uint32_t>(origin)] : 0u;
                     watched.push_back(WatchedSpan{region.guestAddress + byteOffset, byteSize, digestBytes(region.bytes.data() + byteOffset, byteSize), origin, baseVal});
                 });
+            }
+            for (const auto& span : watched) {
+                if (!TableUpdates::Tracks(span.address, span.size) || TableUpdates::Changes() != capturedChanges) continue;
+                span.tableStamp = TableUpdates::Stamp(span.address, span.size);
+                span.tableAddress = span.address;
+                if (TableUpdates::Changes() != capturedChanges) span.tableStamp = 0;
             }
             const std::size_t storedBytes = watched.size() * sizeof(WatchedSpan);
             auto& table = captureMemoTable();

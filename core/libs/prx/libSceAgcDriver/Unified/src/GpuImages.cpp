@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/GpuImages.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -304,6 +305,7 @@ TableRead guestRead(void*, std::uint64_t address, std::uint32_t* words, std::siz
     const auto bytes = static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
     const auto end = address + bytes;
     if (end < address) return TableRead::Unreadable;
+    if (const auto cover = TableUpdates::Read(address, bytes, std::as_writable_bytes(std::span(words, count))); cover != TableUpdates::Cover::None) return cover == TableUpdates::Cover::All ? TableRead::Ok : TableRead::GpuWritten;
     for (auto page = address & ~(GuestPageBytes - 1u); page < end; page += GuestPageBytes) {
         const auto state = core.Pages().StateOf(std::max(page, address));
         if (state == PageState::GpuOwned) return TableRead::GpuWritten;

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
+#include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"
@@ -671,8 +672,18 @@ void noteRepeat(const Operation& operation, const ResolvedDraw* resolved) {
     census.sizes = 0;
 }
 
+std::array<std::atomic<std::uint64_t>, 2> scatterPrograms{};
+
+void dropTableUpdates(const ResolvedDraw& resolved) {
+    if (!resolved.stages.empty() && std::ranges::any_of(scatterPrograms, [&](const auto& program) { return program.load(std::memory_order_relaxed) == resolved.stages.back().program.codeAddress; })) return;
+    for (const auto& use : resolved.uses) {
+        if (use.write) TableUpdates::Drop(use.address, use.size);
+    }
+}
+
 void noteWriters(const Operation& operation, const ResolvedDraw* resolved) {
     noteRepeat(operation, resolved);
+    if (resolved != nullptr) dropTableUpdates(*resolved);
     if (resolved == nullptr || !tracksWriters()) return;
     auto& all = pendingWriters();
     std::lock_guard lock(all.mutex);
@@ -1076,6 +1087,7 @@ private:
             const auto readBackBefore = MemoryCore::ThreadReadBackNanoseconds();
             const auto flushBefore = MemoryCore::ThreadFlushCosts();
             setResolvingQueue(job->operation.queue);
+            const TableUpdates::PointScope tablePoint({job->operation.queue, job->operation.submission, job->operation.packetOffset});
             try {
                 ProgramInputs inputs{job->queueState, *job->submission->shaders, *job->context, job->target, job->fixedSlots, job->templates, job->verify};
                 if (job->dispatch) {
@@ -1254,7 +1266,42 @@ public:
         return item;
     }
 
+    void applyTableUpdate(const Operation& operation, const ResolveInput& state) {
+        const auto& facts = operation.dispatch;
+        const auto* submission = state.CurrentSubmission();
+        if (submission == nullptr || submission->shaders == nullptr) return;
+        const auto& shader = state.Live().shader;
+        const auto written = [&](std::uint32_t offset) {
+            const auto found = shader.find(offset);
+            return found == shader.end() ? 0u : static_cast<std::uint32_t>(found->second);
+        };
+        const auto address = (static_cast<std::uint64_t>(written(0x20c)) << 8u) | (static_cast<std::uint64_t>(written(0x20d) & 0xffu) << 40u);
+        const auto snapshot = lookupProgram(submission->shaders.get(), address, 0);
+        if (snapshot == nullptr || address < snapshot->codeAddress) return;
+        const std::span code(snapshot->code);
+        const auto offset = static_cast<std::size_t>((address - snapshot->codeAddress) / sizeof(std::uint32_t));
+        const auto entryBytes = offset < code.size() ? TableUpdates::ScatterEntryBytes(code.subspan(offset)) : 0u;
+        if (entryBytes == 0u) return;
+        const bool plain = !facts.indirect && facts.groupsY == 1u && facts.groupsZ == 1u && ((written(0x213) >> 1u) & 0x1fu) == 12u && (written(0x207) & 0xffffu) == TableUpdates::Scatter::ThreadsPerGroup && written(0x204) == 0u;
+        std::array<std::uint32_t, 12> userData{};
+        for (std::uint32_t index = 0; index < userData.size(); ++index) userData[index] = written(0x240u + index);
+        const auto scatter = plain ? TableUpdates::DecodeScatter(userData, facts.groupsX, entryBytes) : std::nullopt;
+        if (!scatter) return TableUpdates::Drop(0, ~std::uint64_t{0});
+        scatterPrograms[entryBytes == 32u ? 0u : 1u].store(address, std::memory_order_relaxed);
+        TableUpdates::Apply(*scatter, {operation.queue, operation.submission, operation.packetOffset});
+    }
+
     void Consume(const Operation& operation, const ResolveInput& state) {
+        const TableUpdates::Point tablePoint{operation.queue, operation.submission, operation.packetOffset};
+        const TableUpdates::PointScope tableScope(tablePoint);
+        if (TableUpdates::Enabled()) {
+            if (operation.kind == OpKind::SubmissionEnd) TableUpdates::NoteDecoded(operation.queue, operation.submission);
+            else if (operation.kind == OpKind::Copy || operation.kind == OpKind::Fill) TableUpdates::Drop(operation.address, operation.size);
+            else if (IsDraw(operation.kind) || IsDispatch(operation.kind)) {
+                if (operation.queue < tableAwaited.size() && std::exchange(tableAwaited[operation.queue], operation.submission) != operation.submission) TableUpdates::AwaitEarlier(tablePoint);
+                if (operation.kind == OpKind::Dispatch) applyTableUpdate(operation, state);
+            }
+        }
         auto& watch = laneWatch(operation.queue);
         watch.submission.store(operation.submission, std::memory_order_relaxed);
         watch.offset.store(operation.packetOffset, std::memory_order_relaxed);
@@ -1784,6 +1831,8 @@ private:
         bool learn = false;
         std::vector<PatchWord> patch;
     };
+
+    std::array<std::uint64_t, 64> tableAwaited{};
 
     static std::shared_ptr<const DriverDetail::ShaderSnapshot> lookupProgram(const void* registry, std::uint64_t address, std::uint8_t type) {
         return DriverDetail::ProgramSnapshot(*static_cast<const DriverDetail::ShaderRegistry*>(registry), address, {type});
