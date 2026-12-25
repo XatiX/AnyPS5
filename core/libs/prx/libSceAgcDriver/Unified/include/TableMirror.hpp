@@ -6,6 +6,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -54,6 +55,14 @@ struct MirrorCounts {
 
 [[nodiscard]] bool ElementRequests(const ShaderRecompiler::ResolvedImageTables& tables, std::vector<Heap::SlotRequest>& requests, std::string& reason);
 [[nodiscard]] std::shared_ptr<PreparedTables> PrepareTables(const ShaderRecompiler::ResolvedImageTables& tables);
+struct MapTail {
+    std::vector<std::uint32_t> words;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> early;
+};
+
+using MapChange = std::function<void(std::size_t position, std::span<const std::uint32_t> words)>;
+
+void MapDelta(std::span<const std::uint32_t> words, std::span<const std::pair<std::uint32_t, std::uint32_t>> overrides, std::size_t slotBase, std::span<const std::uint32_t> held, MapTail& scratch, const MapChange& changed);
 [[nodiscard]] std::vector<std::uint32_t> MirrorMap(std::span<const std::uint32_t> map, std::span<const std::uint32_t> slots);
 
 [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> CoalescedSpans(std::span<const Heap::ImageUse> uses);

@@ -438,6 +438,48 @@ bool overlapsAny(const Heap::Span& memory, std::span<const std::pair<std::uint64
 
 }
 
+void MapDelta(std::span<const std::uint32_t> words, std::span<const std::pair<std::uint32_t, std::uint32_t>> overrides, std::size_t slotBase, std::span<const std::uint32_t> held, MapTail& scratch, const MapChange& changed) {
+    constexpr std::size_t Chunk = 64;
+    const auto compare = [&](const std::uint32_t* wanted, std::size_t from, std::size_t to) {
+        std::size_t at = from;
+        while (at < to) {
+            if (to - at >= Chunk && std::memcmp(wanted + at, held.data() + at, Chunk * sizeof(std::uint32_t)) == 0) {
+                at += Chunk;
+                continue;
+            }
+            const auto end = std::min(at + Chunk, to);
+            while (at < end) {
+                while (at < end && wanted[at] == held[at]) ++at;
+                const auto start = at;
+                while (at < end && wanted[at] != held[at]) ++at;
+                if (at != start) changed(start, {wanted + start, at - start});
+            }
+        }
+    };
+    const auto base = std::min(slotBase, words.size());
+    scratch.words.assign(words.begin() + static_cast<std::ptrdiff_t>(base), words.end());
+    scratch.early.clear();
+    for (const auto& [position, slot] : overrides) {
+        if (position >= words.size()) continue;
+        if (position >= base) scratch.words[position - base] = slot;
+        else scratch.early.emplace_back(position, slot);
+    }
+    std::ranges::stable_sort(scratch.early, {}, [](const auto& entry) { return entry.first; });
+    std::size_t from = 0;
+    for (std::size_t index = 0; index < scratch.early.size(); ++index) {
+        const auto& [position, slot] = scratch.early[index];
+        if (index + 1u < scratch.early.size() && scratch.early[index + 1u].first == position) continue;
+        compare(words.data(), from, position);
+        if (held[position] != slot) changed(position, {&slot, 1u});
+        from = position + 1u;
+    }
+    compare(words.data(), from, base);
+    for (std::size_t at = base; at < words.size(); ++at) {
+        const auto& wanted = scratch.words[at - base];
+        if (wanted != held[at]) changed(at, {&wanted, 1u});
+    }
+}
+
 std::shared_ptr<PreparedTables> PrepareTables(const ShaderRecompiler::ResolvedImageTables& tables) {
     auto prepared = std::make_shared<PreparedTables>();
     std::string reason;

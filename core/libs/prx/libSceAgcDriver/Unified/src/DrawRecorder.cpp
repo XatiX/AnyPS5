@@ -5146,35 +5146,17 @@ private:
                         }
                     }
                 }
-                mapUploadScratch.assign(words.begin(), words.end());
-                for (const auto& [position, slot] : mirror.overrides) {
-                    if (position < mapUploadScratch.size()) mapUploadScratch[position] = slot;
-                }
-                if (lin.buffer != nullptr && lin.buffer->Bytes().size() >= bytes && lin.shadow.size() == mapUploadScratch.size()) {
+                if (lin.buffer != nullptr && lin.buffer->Bytes().size() >= bytes && lin.shadow.size() == words.size()) {
                     deltaRunsScratch.clear();
                     deltaWordsScratch.clear();
-                    const std::size_t wordCount = mapUploadScratch.size();
-                    const auto* desired = mapUploadScratch.data();
                     auto* shadow = lin.shadow.data();
-                    std::size_t idx = 0;
-                    while (idx < wordCount) {
-                        while (idx + 2u <= wordCount) {
-                            std::uint64_t a = 0;
-                            std::uint64_t b = 0;
-                            std::memcpy(&a, desired + idx, sizeof(a));
-                            std::memcpy(&b, shadow + idx, sizeof(b));
-                            if (a != b) break;
-                            idx += 2u;
-                        }
-                        while (idx < wordCount && desired[idx] == shadow[idx]) ++idx;
-                        if (idx >= wordCount) break;
-                        const std::size_t runStart = idx;
-                        while (idx < wordCount && desired[idx] != shadow[idx]) ++idx;
-                        const std::size_t runLen = idx - runStart;
+                    Tables::MapDelta(words, mirror.overrides, mirror.slotBase, lin.shadow, mapTailScratch, [&](std::size_t position, std::span<const std::uint32_t> changed) {
                         const std::size_t packedOff = deltaWordsScratch.size() * sizeof(std::uint32_t);
-                        deltaWordsScratch.insert(deltaWordsScratch.end(), desired + runStart, desired + idx);
-                        deltaRunsScratch.push_back(VkBufferCopy{packedOff, runStart * sizeof(std::uint32_t), runLen * sizeof(std::uint32_t)});
-                    }
+                        const std::size_t dstOff = position * sizeof(std::uint32_t);
+                        deltaWordsScratch.insert(deltaWordsScratch.end(), changed.begin(), changed.end());
+                        if (!deltaRunsScratch.empty() && deltaRunsScratch.back().dstOffset + deltaRunsScratch.back().size == dstOff) deltaRunsScratch.back().size += changed.size_bytes();
+                        else deltaRunsScratch.push_back(VkBufferCopy{packedOff, dstOff, changed.size_bytes()});
+                    });
                     const std::size_t changedBytes = deltaWordsScratch.size() * sizeof(std::uint32_t);
                     if (changedBytes == 0u) {
                         lin.lastMirrorId = mirror.id;
@@ -5190,17 +5172,13 @@ private:
                     if (changedBytes <= bytes / 4u) {
                         const auto ringSpan = std::as_bytes(std::span<const std::uint32_t>(deltaWordsScratch));
                         if (const auto ringOff = ringWrite(ringSpan, serial, completed); ringOff.has_value()) {
+                            for (const auto& region : deltaRunsScratch) std::memcpy(shadow + region.dstOffset / sizeof(std::uint32_t), deltaWordsScratch.data() + region.srcOffset / sizeof(std::uint32_t), static_cast<std::size_t>(region.size));
                             for (auto& region : deltaRunsScratch) region.srcOffset += *ringOff;
                             const auto copyCmd = context.recorder->Commands();
                             const auto copyFn = cmdCopyBufferFn != nullptr ? cmdCopyBufferFn : (cmdCopyBufferFn = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer"));
                             Graphics::RecordMemoryBarrier(context, copyCmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                             copyFn(copyCmd, ring->Handle(), lin.buffer->Handle(), static_cast<std::uint32_t>(deltaRunsScratch.size()), deltaRunsScratch.data());
                             Graphics::RecordMemoryBarrier(context, copyCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-                            for (const auto& region : deltaRunsScratch) {
-                                const std::size_t wStart = static_cast<std::size_t>(region.dstOffset / sizeof(std::uint32_t));
-                                const std::size_t wLen = static_cast<std::size_t>(region.size / sizeof(std::uint32_t));
-                                std::memcpy(shadow + wStart, desired + wStart, wLen * sizeof(std::uint32_t));
-                            }
                             lin.lastMirrorId = mirror.id;
                             recordOverrides();
                             lin.lastUse = ++mapUseClock;
@@ -5213,6 +5191,10 @@ private:
                             return lin.buffer->Handle();
                         }
                     }
+                }
+                mapUploadScratch.assign(words.begin(), words.end());
+                for (const auto& [position, slot] : mirror.overrides) {
+                    if (position < mapUploadScratch.size()) mapUploadScratch[position] = slot;
                 }
                 const auto allocBytes = std::bit_ceil(std::max<std::size_t>(bytes, std::size_t{4096}));
                 if (lineageMaps.size() > 64u) {
@@ -8808,7 +8790,7 @@ private:
                 }
             }
         }
-        constexpr std::size_t MaxTablesPerLineage = 32u;
+        constexpr std::size_t MaxTablesPerLineage = 8u;
         const std::uint64_t tableKey = base->id != 0u ? base->id : base->lineage;
         const TableImages* seedSource = nullptr;
         TableImages* entryPtr = (tableKey != 0u && tableKey == lastTableLineage) ? lastTableEntry : nullptr;
@@ -8854,11 +8836,12 @@ private:
                                     }
                                 }
                             }
+                            auto& pred = predIt->second;
+                            if (pred.retirements != retirements) releaseRetired(pred);
                             if (victimIt != tableImages.end()) {
+                                followTable(victimIt->second, pred, retiredBatch);
                                 found = stealEntry(victimIt, victimKey);
                             } else {
-                                auto& pred = predIt->second;
-                                if (pred.retirements != retirements) releaseRetired(pred);
                                 seedSource = &pred;
                             }
                         }
@@ -9565,7 +9548,7 @@ private:
                 const auto beginPos = b * TableImages::OwnerBlockSize;
                 const auto endPos = std::min(beginPos + TableImages::OwnerBlockSize, entry.owners.size());
                 std::vector<std::shared_ptr<const void>> blockOwners;
-                blockOwners.reserve(endPos - beginPos);
+                blockOwners.reserve((endPos - beginPos) * 2u);
                 for (std::size_t p = beginPos; p < endPos; ++p) {
                     if (entry.owners[p] != nullptr) blockOwners.push_back(entry.owners[p]);
                     if (p < entry.records.size() && entry.records[p] != nullptr) {
@@ -13940,6 +13923,46 @@ private:
         return true;
     }
 
+    template <typename Pointer>
+    static void followPointers(std::vector<Pointer>& held, const std::vector<Pointer>& from, auto& retired) {
+        for (std::size_t position = from.size(); position < held.size(); ++position) {
+            if (held[position] != nullptr) retired.push_back(std::move(held[position]));
+        }
+        held.resize(from.size());
+        for (std::size_t position = 0; position < from.size(); ++position) {
+            if (held[position] == from[position]) continue;
+            if (held[position] != nullptr) retired.push_back(std::move(held[position]));
+            held[position] = from[position];
+        }
+    }
+
+    static void followTable(TableImages& held, const TableImages& from, TableReaper::RetiredBatch& retired) {
+        followPointers(held.owners, from.owners, retired.owners);
+        followPointers(held.records, from.records, retired.records);
+        followPointers(held.ownerBlocks, from.ownerBlocks, retired.owners);
+        held.lineage = from.lineage;
+        held.base = from.base;
+        held.basePtr = from.basePtr;
+        held.depths = from.depths;
+        held.sharedStamp = from.sharedStamp;
+        held.imagesStamp = from.imagesStamp;
+        held.retirements = from.retirements;
+        held.index = from.index;
+        held.elements = from.elements;
+        held.slots = from.slots;
+        held.memory = from.memory;
+        held.indexedRecords = from.indexedRecords;
+        held.storagePositions = from.storagePositions;
+        held.reportsStores = from.reportsStores;
+        held.depthPositions = from.depthPositions;
+        held.feedbackDepth = from.feedbackDepth;
+        held.feedbackStencil = from.feedbackStencil;
+        held.hasUnowned = from.hasUnowned;
+        held.overwritten.clear();
+        held.retiredPositions.clear();
+        held.retiredScanAll = true;
+    }
+
     static void markOverwritten(TableImages& held, std::size_t position, std::uint64_t serial) {
         if (held.overwritten.size() < held.records.size()) held.overwritten.resize(held.records.size(), 0u);
         held.overwritten[position] = std::max<std::uint64_t>(serial, 1u);
@@ -16899,6 +16922,7 @@ private:
     std::vector<MapBuffer> retiredMaps;
     std::unordered_map<std::size_t, std::vector<std::shared_ptr<Graphics::Buffer>>> spareMaps;
     std::vector<std::uint32_t> mapUploadScratch;
+    Tables::MapTail mapTailScratch;
     MapBuffer* lastMapEntry = nullptr;
     std::uint64_t mapUseClock = 0;
     std::uint64_t mapBytes = 0;

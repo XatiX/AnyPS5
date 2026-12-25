@@ -490,6 +490,32 @@ void testPreparedTablesBuildTheSameMirror() {
     }
 }
 
+void testMapDeltaMatchesAFullCompare() {
+    std::vector<std::uint32_t> words(1000u);
+    for (std::size_t at = 0; at < words.size(); ++at) words[at] = static_cast<std::uint32_t>(at * 7u);
+    auto held = words;
+    for (const std::size_t at : {0u, 63u, 64u, 65u, 500u, 899u, 900u, 999u}) held[at] ^= 1u;
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> overrides{{910u, 5u}, {920u, held[920]}, {500u, held[500]}, {40u, 1u}, {40u, 2u}, {2000u, 3u}};
+    auto wanted = words;
+    for (const auto& [position, slot] : overrides) {
+        if (position < wanted.size()) wanted[position] = slot;
+    }
+    std::size_t expected = 0;
+    for (std::size_t at = 0; at < words.size(); ++at) expected += wanted[at] != held[at] ? 1u : 0u;
+    std::size_t reported = 0;
+    std::size_t last = 0;
+    bool ordered = true;
+    Tables::MapTail scratch;
+    auto result = held;
+    Tables::MapDelta(words, overrides, 900u, held, scratch, [&](std::size_t position, std::span<const std::uint32_t> changed) {
+        if (position < last) ordered = false;
+        last = position + changed.size();
+        reported += changed.size();
+        std::ranges::copy(changed, result.begin() + static_cast<std::ptrdiff_t>(position));
+    });
+    Expect(result == wanted && reported == expected && ordered, "a map delta reports exactly the changed words in order");
+}
+
 void testPreparedTablesAreTakenOnce() {
     Fixture first;
     Fixture second;
@@ -506,6 +532,7 @@ void testPreparedTablesAreTakenOnce() {
 int main() {
     testPreparedTablesBuildTheSameMirror();
     testPreparedTablesAreTakenOnce();
+    testMapDeltaMatchesAFullCompare();
     testElementIndexRecentRangesFastpath();
     testElementIndexAtAddressAndChanged();
     testElementIndexUpdateFollowsMovedElements();
