@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/VulkanImages.hpp"
 #include "prx/libSceAgcDriver/Unified/shaders/CmaskColorClearFloatFrag_spv.h"
@@ -376,12 +377,13 @@ struct MetadataClears::PoolCache {
         return handle;
     }
 
-    void Recycle(VkDescriptorPool handle) {
+    void Recycle(VkDescriptorPool handle, bool discarded) {
         if (handle == VK_NULL_HANDLE) return;
         {
             std::lock_guard lock(mutex);
             if (alive && freePools.size() < 16u) {
-                if (resetPool(device, handle, 0u) == VK_SUCCESS) {
+                const auto result = discarded ? resetPool(device, handle, 0u) : CommandEncoder::ResetCompletedDescriptorPool(device, handle, 0u, resetPool);
+                if (result == VK_SUCCESS) {
                     freePools.push_back(handle);
                     return;
                 }
@@ -393,9 +395,10 @@ struct MetadataClears::PoolCache {
     struct Holder {
         std::shared_ptr<PoolCache> cache;
         VkDescriptorPool pool = VK_NULL_HANDLE;
+        bool discarded = false;
 
         ~Holder() {
-            if (cache != nullptr) cache->Recycle(pool);
+            if (cache != nullptr) cache->Recycle(pool, discarded);
         }
     };
 };
@@ -1256,6 +1259,9 @@ VkDescriptorSet MetadataClears::allocateOptimalSet(Graphics::Recorder& recorder,
         optPool = holder->pool;
         optPoolBatch = serial;
         recorder.Keep(std::static_pointer_cast<void>(holder));
+        recorder.OnDiscard([kept = std::weak_ptr<PoolCache::Holder>(holder)] {
+            if (const auto lost = kept.lock()) lost->discarded = true;
+        });
     }
     VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocate.descriptorPool = optPool;
@@ -1538,6 +1544,9 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
         pool = holder->pool;
         poolBatch = serial;
         recorder.Keep(std::static_pointer_cast<void>(holder));
+        recorder.OnDiscard([kept = std::weak_ptr<PoolCache::Holder>(holder)] {
+            if (const auto lost = kept.lock()) lost->discarded = true;
+        });
     }
     VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocate.descriptorPool = pool;

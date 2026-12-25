@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/shaders/HtileClearVert_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/HtileScan_spv.h"
@@ -81,12 +82,13 @@ struct HtileClears::PoolCache {
         return handle;
     }
 
-    void Recycle(VkDescriptorPool handle) {
+    void Recycle(VkDescriptorPool handle, bool discarded) {
         if (handle == VK_NULL_HANDLE) return;
         {
             std::lock_guard lock(mutex);
             if (alive && freePools.size() < 16u) {
-                if (resetPool(device, handle, 0u) == VK_SUCCESS) {
+                const auto result = discarded ? resetPool(device, handle, 0u) : CommandEncoder::ResetCompletedDescriptorPool(device, handle, 0u, resetPool);
+                if (result == VK_SUCCESS) {
                     freePools.push_back(handle);
                     return;
                 }
@@ -98,9 +100,10 @@ struct HtileClears::PoolCache {
     struct Holder {
         std::shared_ptr<PoolCache> cache;
         VkDescriptorPool pool = VK_NULL_HANDLE;
+        bool discarded = false;
 
         ~Holder() {
-            if (cache != nullptr) cache->Recycle(pool);
+            if (cache != nullptr) cache->Recycle(pool, discarded);
         }
     };
 };
@@ -302,6 +305,9 @@ bool HtileClears::Apply(Graphics::Recorder& recorder, const std::shared_ptr<Dept
             pool = holder->pool;
             poolBatch = serial;
             recorder.Keep(std::static_pointer_cast<void>(holder));
+            recorder.OnDiscard([kept = std::weak_ptr<PoolCache::Holder>(holder)] {
+                if (const auto lost = kept.lock()) lost->discarded = true;
+            });
         }
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocate.descriptorPool = pool;
