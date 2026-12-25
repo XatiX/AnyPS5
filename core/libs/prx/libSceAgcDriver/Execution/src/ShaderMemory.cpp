@@ -728,6 +728,14 @@ std::uint64_t knownStamp(std::uint64_t address, std::uint64_t bytes) {
     return known == nullptr ? 0u : known->stamp(address, bytes);
 }
 
+bool defersKnownFlushes() {
+    static const bool on = [] {
+        const char* value = std::getenv("APS5_RECODE_DEFER_KNOWN_FLUSH");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return on;
+}
+
 }
 
 void ShaderMemory::SetKnownMemory(const KnownMemory* known) {
@@ -826,6 +834,8 @@ ShaderMemory::Page& ShaderMemory::addPage(std::size_t position, std::uint64_t ba
     owned->kept.Reset();
     owned->wordwise = false;
     owned->lazy = false;
+    owned->unflushed = false;
+    owned->known = 0;
     const auto gen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     owned->backingGeneration = gen;
     owned->backing = PageBacking(base, PageBytes, gen);
@@ -890,7 +900,8 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
         GuestMemory::GuardRead(base, PageBytes);
         const auto flushStarted = prepareTimer.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (prepareTimer.on) ThreadCostsOf().guardNanoseconds += NanosecondsSince(guardStarted);
-        GuestMemory::FlushGpuWrites(base, PageBytes);
+        page.unflushed = defersKnownFlushes() && knownStamp(base, PageBytes) != 0u;
+        if (!page.unflushed) GuestMemory::FlushGpuWrites(base, PageBytes);
         if (prepareTimer.on) ThreadCostsOf().flushNanoseconds += NanosecondsSince(flushStarted);
         if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
         page.lazy = true;
@@ -901,6 +912,52 @@ bool ShaderMemory::skipsPendingBranch() {
     if (waitBranches || !BranchesSkipPendingWords() || !ShaderRecompiler::SrtEvaluatingBranch()) return false;
     ++branchReadsRefused;
     if (CaptureProfiled()) ++CaptureTotals().branchReadsRefused;
+    return true;
+}
+
+void ShaderMemory::flushDeferred(Page& page, std::uint64_t base) {
+    if (!std::exchange(page.unflushed, false)) return;
+    GuestMemory::FlushGpuWrites(base, PageBytes);
+}
+
+bool ShaderMemory::fillKnown(Page& page, std::uint64_t base, std::size_t first, std::size_t words) {
+    const auto address = base + first * sizeof(std::uint32_t);
+    const auto bytes = words * sizeof(std::uint32_t);
+    const bool empty = page.valid.None();
+    const auto before = tracksKnown(address, bytes) && (empty || page.known != 0u) ? knownStamp(base, PageBytes) : 0u;
+    if (!readKnown(address, &page.words[first], bytes)) {
+        page.known = 0;
+        return false;
+    }
+    page.known = before != 0u && (empty || page.known == before) && knownStamp(base, PageBytes) == before ? before : 0u;
+    return true;
+}
+
+bool ShaderMemory::fillBlock(Page& page, std::uint64_t base, std::size_t index) {
+    const auto first = index / BlockWords * BlockWords;
+    const auto* block = reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t));
+    const auto* word = reinterpret_cast<const void*>(base + index * sizeof(std::uint32_t));
+    constexpr auto BlockBytes = BlockWords * sizeof(std::uint32_t);
+    if (fillKnown(page, base, first, BlockWords)) {
+        page.valid.SetBlock(index);
+        return true;
+    }
+    flushDeferred(page, base);
+    // False leaves the block invalid: a GPU page whose mirror read failed is neither stale nor zero bytes.
+    if (!GuestMemory::RangeHasGpuOwned(block, BlockBytes)) {
+        if (!GuestMemory::CopyGuestBytesChecked(&page.words[first], block, BlockBytes)) return false;
+        page.valid.SetBlock(index);
+    } else if (GuestMemory::CopyGuestBytesUnwritten(&page.words[first], block, BlockBytes)) {
+        page.valid.SetBlock(index);
+    } else if (GuestMemory::CopyGuestBytesUnwritten(&page.words[index], word, sizeof(std::uint32_t))) {
+        page.valid.Set(index);
+    } else if (skipsPendingBranch()) {
+        return false;
+    } else {
+        if (!GuestMemory::CopyGuestBytesChecked(&page.words[index], word, sizeof(std::uint32_t))) return false;
+        page.valid.Set(index);
+    }
+    static_cast<void>(readKnown(reinterpret_cast<std::uintptr_t>(block), &page.words[first], BlockBytes));
     return true;
 }
 
@@ -925,28 +982,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         }
         if (fastPage != nullptr && fastPage->lazy && !fastPage->wordwise) {
             const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
-            if (!fastPage->valid.Test(index)) {
-                const auto first = index / BlockWords * BlockWords;
-                const auto* blockPtr = reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t));
-                constexpr auto blockBytes = BlockWords * sizeof(std::uint32_t);
-                // False leaves the block invalid: a GPU page whose mirror read failed is neither stale nor zero bytes.
-                if (readKnown(reinterpret_cast<std::uintptr_t>(blockPtr), &fastPage->words[first], blockBytes)) {
-                    fastPage->valid.SetBlock(index);
-                } else if (!GuestMemory::RangeHasGpuOwned(blockPtr, blockBytes)) {
-                    if (!GuestMemory::CopyGuestBytesChecked(&fastPage->words[first], blockPtr, blockBytes)) return false;
-                    fastPage->valid.SetBlock(index);
-                } else if (GuestMemory::CopyGuestBytesUnwritten(&fastPage->words[first], blockPtr, blockBytes)) {
-                    fastPage->valid.SetBlock(index);
-                } else if (GuestMemory::CopyGuestBytesUnwritten(&fastPage->words[index], reinterpret_cast<const void*>(address), sizeof(*value))) {
-                    fastPage->valid.Set(index);
-                } else if (self.skipsPendingBranch()) {
-                    return false;
-                } else {
-                    if (!GuestMemory::CopyGuestBytesChecked(&fastPage->words[index], reinterpret_cast<const void*>(address), sizeof(*value))) return false;
-                    fastPage->valid.Set(index);
-                }
-                static_cast<void>(readKnown(reinterpret_cast<std::uintptr_t>(blockPtr), &fastPage->words[first], blockBytes));
-            }
+            if (!fastPage->valid.Test(index) && !self.fillBlock(*fastPage, base, index)) return false;
             fastPage->read.Set(index);
             fastPage->recent.Set(index);
             *value = fastPage->words[index];
@@ -979,27 +1015,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
     if (!self.supplied.empty()) self.spillTouching(address, address + sizeof(*value));
     auto& page = self.page(address & ~static_cast<std::uint64_t>(PageBytes - 1));
     const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*value));
-    if (!page.valid.Test(index) && page.lazy) {
-        const auto first = index / BlockWords * BlockWords;
-        const auto* blockPtr = reinterpret_cast<const void*>((address & ~static_cast<std::uint64_t>(PageBytes - 1)) + first * sizeof(std::uint32_t));
-        constexpr auto blockBytes = BlockWords * sizeof(std::uint32_t);
-        if (readKnown(reinterpret_cast<std::uintptr_t>(blockPtr), &page.words[first], blockBytes)) {
-            page.valid.SetBlock(index);
-        } else if (!GuestMemory::RangeHasGpuOwned(blockPtr, blockBytes)) {
-            if (!GuestMemory::CopyGuestBytesChecked(&page.words[first], blockPtr, blockBytes)) return false;
-            page.valid.SetBlock(index);
-        } else if (GuestMemory::CopyGuestBytesUnwritten(&page.words[first], blockPtr, blockBytes)) {
-            page.valid.SetBlock(index);
-        } else if (GuestMemory::CopyGuestBytesUnwritten(&page.words[index], reinterpret_cast<const void*>(address), sizeof(*value))) {
-            page.valid.Set(index);
-        } else if (self.skipsPendingBranch()) {
-            return false;
-        } else {
-            if (!GuestMemory::CopyGuestBytesChecked(&page.words[index], reinterpret_cast<const void*>(address), sizeof(*value))) return false;
-            page.valid.Set(index);
-        }
-        static_cast<void>(readKnown(reinterpret_cast<std::uintptr_t>(blockPtr), &page.words[first], blockBytes));
-    }
+    if (!page.valid.Test(index) && page.lazy && !self.fillBlock(page, address & ~static_cast<std::uint64_t>(PageBytes - 1), index)) return false;
     const auto spanNeedsSync = [](PendingWrite spanPolicy) {
         return spanPolicy == PendingWrite::Sync || spanPolicy == PendingWrite::VerifyRaw || spanPolicy == PendingWrite::VerifyKnownValue;
     };
@@ -1129,6 +1145,8 @@ bool ShaderMemory::pagesCurrent() {
         existing->backing = backing;
         existing->wordwise = false;
         existing->lazy = false;
+        existing->unflushed = false;
+        existing->known = 0;
         preparePage(*existing, pageBase);
         current = false;
     }
@@ -1262,7 +1280,8 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                     // Blocks captured before stay valid; this run stays invalid so a retry reads it again.
                     const auto runAddress = base + first * sizeof(std::uint32_t);
                     const auto runBytes = (last - first) * sizeof(std::uint32_t);
-                    if (!readKnown(runAddress, &page->words[first], runBytes)) {
+                    if (!self.fillKnown(*page, base, first, last - first)) {
+                        self.flushDeferred(*page, base);
                         if (!GuestMemory::CopyGuestBytesChecked(&page->words[first], reinterpret_cast<const void*>(runAddress), runBytes)) return false;
                         static_cast<void>(readKnown(runAddress, &page->words[first], runBytes));
                     }
@@ -1375,6 +1394,7 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
         if (stamp == 0) return {};
         for (auto index = fetched; index < self.pages.size() && self.pages[index].first < address + bytes; ++index) {
             const auto& page = *self.pages[index].second;
+            if (page.known != 0u && knownStamp(self.pages[index].first, PageBytes) == page.known) continue;
             const auto from = std::max(address, self.pages[index].first) & ~std::uint64_t{3};
             const auto to = std::min(address + bytes, self.pages[index].first + PageBytes) & ~std::uint64_t{3};
             std::array<std::uint32_t, PageWords> current{};
@@ -1437,6 +1457,8 @@ bool ShaderMemory::place(std::uint64_t address, const std::uint32_t* values, std
         const auto tail = (index + words + BlockWords - 1) / BlockWords * BlockWords;
         const bool headOpen = page.lazy && !page.valid.Test(head);
         const bool tailOpen = page.lazy && !page.valid.Test(tail - 1);
+        if ((headOpen && head < index) || (tailOpen && index + words < tail)) flushDeferred(page, base);
+        page.known = 0;
         if (overwrite || page.valid.None()) {
             std::memcpy(page.words.data() + index, values, words * sizeof(std::uint32_t));
         } else {

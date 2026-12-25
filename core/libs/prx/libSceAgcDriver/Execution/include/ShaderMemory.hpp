@@ -166,6 +166,8 @@ private:
         WordMask kept;
         bool wordwise = false;
         bool lazy = false;
+        bool unflushed = false;
+        std::uint64_t known = 0;
         std::uint64_t backing = 0;
         std::uint64_t backingGeneration = 0;
     };
@@ -190,6 +192,9 @@ private:
     bool invalidateChangedRawPages();
     Page& page(std::uint64_t base);
     void preparePage(Page& page, std::uint64_t base);
+    static void flushDeferred(Page& page, std::uint64_t base);
+    static bool fillKnown(Page& page, std::uint64_t base, std::size_t first, std::size_t words);
+    bool fillBlock(Page& page, std::uint64_t base, std::size_t index);
     [[nodiscard]] std::size_t pageAtOrAfter(std::uint64_t base) const;
     Page& addPage(std::size_t position, std::uint64_t base);
     [[nodiscard]] bool overlapsInitial(std::uint64_t begin, std::uint64_t end) const;

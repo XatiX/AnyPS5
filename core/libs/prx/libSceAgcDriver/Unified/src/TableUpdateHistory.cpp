@@ -228,7 +228,18 @@ bool History::copyLatest(const Table& table, std::uint64_t from, std::uint64_t t
     for (auto cursor = from; cursor < to;) {
         const auto place = cursor - table.base;
         const auto within = place % sizeof(std::uint64_t);
-        const auto word = table.latest[static_cast<std::size_t>(place / sizeof(std::uint64_t))].load(std::memory_order_relaxed);
+        const auto* next = table.latest.get() + static_cast<std::size_t>(place / sizeof(std::uint64_t));
+        if (within == 0u && to - cursor >= sizeof(std::uint64_t)) {
+            const auto whole = static_cast<std::size_t>((to - cursor) / sizeof(std::uint64_t));
+            auto* target = out + (cursor - from);
+            for (std::size_t index = 0; index < whole; ++index) {
+                const auto word = next[index].load(std::memory_order_relaxed);
+                std::memcpy(target + index * sizeof(word), &word, sizeof(word));
+            }
+            cursor += whole * sizeof(std::uint64_t);
+            continue;
+        }
+        const auto word = next->load(std::memory_order_relaxed);
         const auto size = std::min<std::uint64_t>(sizeof(word) - within, to - cursor);
         std::memcpy(out + (cursor - from), reinterpret_cast<const std::byte*>(&word) + within, static_cast<std::size_t>(size));
         cursor += size;
