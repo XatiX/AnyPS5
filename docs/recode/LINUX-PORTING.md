@@ -27,7 +27,7 @@ This guide tracks every Windows-only (`_WIN32`) code path built or modified for 
 - **Files:**
   - `core/libs/prx/libSceAgcDriver/Unified/src/MemoryCore.cpp` (`probesBeforeGuardedHash`, `readableHash`, `changedSinceHashed`, `ConsumeDirty`, `storeHashes`, `ConsumeDirtyIn`)
 - **What Windows does:**
-  - Because Windows `hashBytes()` runs `GuestArenaPageHashGuarded_nid_no_patch` under `ProbeReadGuard` (with `GuestArenaRecoverRead_nid_no_patch` catching `EXCEPTION_ACCESS_VIOLATION` / `EXCEPTION_IN_PAGE_ERROR` directly), `probesBeforeGuardedHash()` defaults to `false` on `_WIN32`, skipping `Protector::Readable` / `Protector::QueryReadableBatch` (`K32QueryWorkingSetEx` + `VirtualQuery`) kernel syscalls on non-`GpuOwned` pages. Set `APS5_RECODE_PROBE_BEFORE_HASH=1` to restore pre-hash readability probes.
+  - Because Windows `hashBytes()` runs `GuestArenaPageHashGuarded_nid_no_patch` under `ProbeReadGuard` (with `GuestArenaRecoverRead_nid_no_patch` catching `EXCEPTION_ACCESS_VIOLATION` / `EXCEPTION_IN_PAGE_ERROR` directly), `probesBeforeGuardedHash()` defaults to `false` on `_WIN32`, skipping `Protector::Readable` / `Protector::QueryReadableBatch` (`K32QueryWorkingSetEx` + `VirtualQuery`) kernel syscalls on non-`GpuOwned` pages. Set `APS5_RECODE_PROBE_BEFORE_HASH=1` to restore pre-hash readability probes. `MemoryCore::copiesWithoutProbe` skips the probe the same way before copying a GPU-shared page in `narrowShared`.
 - **What Linux does today:**
   - `probesBeforeGuardedHash()` returns `true` on non-Windows so Linux keeps `Protector::QueryReadableBatch` (`/proc/self/maps` VMA stepping) and `Protector::probe` (`process_vm_readv`) before `hashBytes()`.
 - **Linux equivalent needed:**

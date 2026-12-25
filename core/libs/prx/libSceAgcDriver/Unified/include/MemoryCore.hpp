@@ -415,6 +415,7 @@ private:
     bool rehash(std::uint64_t page, bool proven, std::uint64_t& okBegin, std::uint64_t& okEnd, int readableHint = -1, VertexPageHashes* vertex = nullptr, Protector::ProbeWalk* walk = nullptr, bool* unreadable = nullptr, bool* skipped = nullptr, bool guarded = false, std::shared_lock<SrwMutex>* busySharedLock = nullptr);
     bool rehashKnown(std::uint64_t page, bool proven, std::uint64_t hash, std::shared_lock<SrwMutex>* busySharedLock = nullptr);
     bool changedSinceHashed(std::uint64_t page, std::uint64_t& okBegin, std::uint64_t& okEnd, bool guarded = false);
+    [[nodiscard]] bool copiesWithoutProbe(std::uint64_t page) const;
     std::vector<DirtyRange> narrowShared(std::vector<DirtyRange> ranges, bool useView = false);
     std::vector<DirtyRange> withoutUnlandedWrites(std::vector<DirtyRange> ranges);
     void pollWatchedRuns(std::span<const DirtyRange> runs, std::vector<DirtyRange>& dirtyRanges, std::vector<ProtectionChange>& fallbackRearm);

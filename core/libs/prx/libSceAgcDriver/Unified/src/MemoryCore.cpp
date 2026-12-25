@@ -1362,6 +1362,14 @@ std::vector<DirtyRange> MemoryCore::withoutUnlandedWrites(std::vector<DirtyRange
     return kept;
 }
 
+bool MemoryCore::copiesWithoutProbe(std::uint64_t page) const {
+    if (!probesBeforeGuardedHash()) {
+        const auto state = pages.StateOf(page);
+        if (state == PageState::CpuClean || state == PageState::CpuDirty) return true;
+    }
+    return Protector::Readable(page);
+}
+
 std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges, bool useView) {
     if (sharedPages.empty() && sharedPreImages.empty()) return ranges;
     auto* currentHost = useView ? host.load(std::memory_order_acquire) : nullptr;
@@ -1377,6 +1385,11 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
         for (auto at = range.address; at < end;) {
             const std::uint64_t page = at & ~(PageBytes - 1u);
             const auto stop = std::min(end, page + PageBytes);
+            if (!isSharedPageFast(page)) {
+                emit(at, stop - at);
+                at = stop;
+                continue;
+            }
             const auto found = sharedPreImages.find(page);
             const bool isShared = found != sharedPreImages.end() || sharedPages.contains(page);
             if (!isShared) {
@@ -1387,7 +1400,7 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
             static FastTls<std::array<std::byte, PageBytes>> pageCopyTls;
             auto& pageCopy = pageCopyTls.Get();
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
-            const bool readable = src != nullptr && (useView || Protector::Readable(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
+            const bool readable = src != nullptr && (useView || copiesWithoutProbe(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
             const auto landed = landedInShared.find(page);
             if (found == sharedPreImages.end() || !readable) {
                 emit(at, stop - at);

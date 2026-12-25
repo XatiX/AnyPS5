@@ -1492,6 +1492,18 @@ private:
         return result;
     }
 
+    static bool protectViews(std::uintptr_t from, std::uintptr_t to, DWORD protection) {
+        DWORD previous;
+        if (VirtualProtect(reinterpret_cast<void*>(from), to - from, protection, &previous) != 0) return true;
+        const auto middle = (from + (to - from) / 2) & ~(pageBytes - 1);
+        if (middle <= from) {
+            const auto next = (from & ~(pageBytes - 1)) + pageBytes;
+            return next < to && protectViews(from, next, protection) && protectViews(next, to, protection);
+        }
+        const bool first = protectViews(from, middle, protection);
+        return protectViews(middle, to, protection) && first;
+    }
+
     bool trackProtectLocked(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
@@ -1499,10 +1511,27 @@ private:
         setCoreCap(start, end, cap);
         bool done = true;
         bool kept = false;
+        std::uintptr_t openFrom = 0;
+        std::uintptr_t openTo = 0;
+        std::uintptr_t openLimit = 0;
+        DWORD openProtection = 0;
+        const Section* joinedSection = nullptr;
+        std::uintptr_t joinedStart = 0;
+        std::uintptr_t joinedNext = 0;
+        std::uint64_t joinedOffset = 0;
+        const auto protectOpen = [&] {
+            if (openFrom == openTo) return;
+            done = protectViews(openFrom, openTo, openProtection) && done;
+            openFrom = openTo;
+        };
+        auto run = residentRuns.upper_bound(start);
+        if (run != residentRuns.begin() && std::prev(run)->second.end > start) --run;
+        auto position = views.lower_bound(start & ~(pageBytes - 1));
         for (auto cursor = start; cursor < end;) {
             const auto base = cursor & ~(pageBytes - 1);
-            const auto found = views.find(base);
+            const auto found = viewAt(base, position);
             if (found == views.end()) {
+                protectOpen();
                 const auto next = views.lower_bound(base + pageBytes);
                 const auto stop = next == views.end() ? end : std::min(end, next->first);
                 done = protectCommitted(cursor, stop - cursor, capped(PAGE_READWRITE, cap)) && done;
@@ -1523,17 +1552,35 @@ private:
                 cursor = stop;
                 continue;
             }
+            while (run != residentRuns.end() && run->second.end <= cursor) ++run;
+            auto limit = base + pageBytes;
+            if (run != residentRuns.end() && run->first <= cursor) {
+                limit = run->second.end;
+            } else if (!view.fileBacked) {
+                const bool continues = joinedSection == view.section.get() && joinedNext == base && joinedOffset == view.offset;
+                if (!continues) joinedStart = base;
+                joinedSection = view.section.get();
+                joinedNext = base + pageBytes;
+                joinedOffset = view.offset + pageBytes;
+                if (continues && openFrom != openTo && openFrom >= joinedStart) openLimit = std::max(openLimit, limit);
+            }
             for (auto from = cursor; from < stop;) {
                 const auto applied = capped(intended(base, view, from), cap);
                 auto to = from + subpageBytes;
                 while (to < stop && capped(intended(base, view, to), cap) == applied) to += subpageBytes;
                 if (cap == CapNone && !writable(applied)) kept = true;
-                DWORD previous;
-                done = VirtualProtect(reinterpret_cast<void*>(from), to - from, applied, &previous) != 0 && done;
+                if (from != openTo || openFrom == openTo || applied != openProtection || to > openLimit) {
+                    protectOpen();
+                    openFrom = from;
+                    openLimit = limit;
+                    openProtection = applied;
+                }
+                openTo = to;
                 from = to;
             }
             cursor = stop;
         }
+        protectOpen();
         if (held != nullptr) *held = kept;
         return done;
     }

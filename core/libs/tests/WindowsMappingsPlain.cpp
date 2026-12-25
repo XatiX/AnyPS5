@@ -107,6 +107,45 @@ static void CheckViewsAreInterest() {
     CloseHandle(section);
 }
 
+static std::set<DWORD> ProtectionsIn(std::uintptr_t start, std::size_t bytes) {
+    std::set<DWORD> found;
+    for (auto page = start; page < start + bytes; page += 4096) {
+        MEMORY_BASIC_INFORMATION memory{};
+        Require(VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) == sizeof(memory));
+        found.insert(memory.Protect);
+    }
+    return found;
+}
+
+static void CheckTrackedProtectionCoversViews(bool resident) {
+    constexpr std::size_t View = 0x4000;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto region = ReserveAligned(mappings, 8 * Granule);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, 8 * Granule, nullptr);
+    Require(section != nullptr);
+    auto* base = reinterpret_cast<unsigned char*>(region.start);
+    mappings.Map(base, 2 * Granule, section, 0, PAGE_READWRITE, true, resident);
+    mappings.Map(base + 2 * Granule, 2 * Granule, section, 2 * Granule, PAGE_READWRITE, true, resident);
+    mappings.Commit(base + 4 * Granule, 2 * Granule, PAGE_READWRITE, 2 * Granule, true);
+    const auto bytes = 6 * Granule;
+    bool held = true;
+    Require(mappings.TrackProtect(region.start, bytes, GuestArena::WindowsMappings::CapReadOnly, &held) && !held);
+    Require(ProtectionsIn(region.start, bytes) == std::set<DWORD>{PAGE_READONLY});
+    const auto hole = region.start + View + 4096;
+    Require(mappings.TrackProtect(hole, 2 * View, GuestArena::WindowsMappings::CapNoAccess, &held));
+    Require(ProtectionsIn(hole, 2 * View) == std::set<DWORD>{PAGE_NOACCESS});
+    Require(ProtectionsIn(region.start, hole - region.start) == std::set<DWORD>{PAGE_READONLY});
+    Require(ProtectionsIn(hole + 2 * View, region.start + bytes - hole - 2 * View) == std::set<DWORD>{PAGE_READONLY});
+    mappings.SetProtection(region.start + 2 * Granule, View, PAGE_READONLY);
+    Require(mappings.TrackProtect(region.start, bytes, GuestArena::WindowsMappings::CapNone, &held) && held);
+    Require(ProtectionsIn(region.start, 2 * Granule) == std::set<DWORD>{PAGE_READWRITE});
+    Require(ProtectionsIn(region.start + 2 * Granule, View) == std::set<DWORD>{PAGE_READONLY});
+    Require(ProtectionsIn(region.start + 2 * Granule + View, bytes - 2 * Granule - View) == std::set<DWORD>{PAGE_READWRITE});
+    ReleaseRegion(mappings, region);
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 static void CheckZeroMarksAndCollect() {
     auto& mappings = GuestArena::WindowsMappings::Get();
     const auto region = ReserveAligned(mappings, 4 * Granule);
@@ -261,6 +300,8 @@ int main() {
     try {
         CheckPrivateMemoryIsPlain();
         CheckViewsAreInterest();
+        CheckTrackedProtectionCoversViews(true);
+        CheckTrackedProtectionCoversViews(false);
         CheckZeroMarksAndCollect();
         CheckOwnedArmingRacesPlainWrites();
         CheckThreadExitReleasesPlainSlot();
