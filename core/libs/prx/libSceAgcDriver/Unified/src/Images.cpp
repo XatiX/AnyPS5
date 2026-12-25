@@ -810,6 +810,10 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
     surface.stamp = shared.Serial();
     surface.imageStamp = gpuWrites.Serial();
     counts.ownWrites++;
+    if (surface.readyGeneration != surface.generation) {
+        surface.readyGeneration = surface.generation;
+        NoteReadyImage({surface.key.address, false, surface.key.format, surface.key.width, surface.key.height});
+    }
     if (surface.mirrorStale) return;
     if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) {
         surface.mirrorStale = true;
@@ -1124,6 +1128,52 @@ void RaiseGeneration(Surface& surface) {
     }
     log.surfaces.push_back(&surface);
     log.pending.store(true, std::memory_order_release);
+}
+
+namespace {
+
+constexpr std::size_t ReadyImageBound = 1024u;
+
+struct ReadyImageLog {
+    std::atomic<bool> on{false};
+    std::atomic<bool> pending{false};
+    std::mutex mutex;
+    std::vector<ReadyImage> images;
+};
+
+ReadyImageLog& readyImageLog() {
+    static ReadyImageLog log;
+    return log;
+}
+
+}
+
+void LogReadyImages(bool on) {
+    auto& log = readyImageLog();
+    std::lock_guard lock(log.mutex);
+    log.on.store(on, std::memory_order_relaxed);
+    log.images.clear();
+    log.pending.store(false, std::memory_order_release);
+}
+
+void NoteReadyImage(const ReadyImage& image) {
+    auto& log = readyImageLog();
+    if (!log.on.load(std::memory_order_relaxed) || image.address == 0u) return;
+    std::lock_guard lock(log.mutex);
+    if (log.images.size() >= ReadyImageBound) log.images.erase(log.images.begin(), log.images.begin() + ReadyImageBound / 2u);
+    log.images.push_back(image);
+    log.pending.store(true, std::memory_order_release);
+}
+
+bool HasReadyImages() {
+    return readyImageLog().pending.load(std::memory_order_acquire);
+}
+
+std::vector<ReadyImage> TakeReadyImages() {
+    auto& log = readyImageLog();
+    std::lock_guard lock(log.mutex);
+    log.pending.store(false, std::memory_order_release);
+    return std::exchange(log.images, {});
 }
 
 void LogChangedSurfaces(bool on) {

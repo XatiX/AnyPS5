@@ -165,6 +165,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
             static_cast<void>(hooked);
             MemoryCore::Get().BumpConsumeEpoch();
             const bool hasFlips = !submission.flips.empty();
+            if (Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
             Lanes().Push(take(), true, hasFlips);
             Reports::Report();
             return;
@@ -177,6 +178,7 @@ static void submitWith(const DriverDetail::Submission& submission, Take&& take) 
         if (!submission.flips.empty()) RouteMemory::AdvanceFrame();
         StreamMemory::NoteSubmission();
     }
+    if (decoding && Loop::OwnsLoop()) Loop::QueueFor(submission.queue).Expect(submission.serial);
     if (decoding) Lanes().Push(take());
     Reports::Report();
 }

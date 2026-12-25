@@ -208,6 +208,102 @@ What failed, and why it shapes this design (details in `archive\notes\core-revie
     at its retime, stage by stage and by the frame.
 11. A timing without the render size the title chose is not a measurement.
 
+### 3.1 Rules that fixed picture faults and device losses
+
+Each entry is a fault that reached the screen or lost the device, and the rule that keeps it away.
+Optimisations have broken these before, so:
+
+- Before changing a file named here, read its entries. A faster version must still keep the rule.
+- Do not weaken or remove a guarding test to make a change pass. Where the guard is a recording,
+  repeat the recording.
+- A new fix adds its entry here in the same commit: symptom, cause, rule, guard.
+- A rule that has to go is replaced in this list, with the reason and the run that shows it.
+
+**Order of work**
+
+- **I1. The record thread takes submissions in submission order across queues.**
+  Symptom: shadows missing for single frames. Cause: Wave 11D (`8cc70dcf46`) let queue 0 run ahead
+  while a render pass was open, to save pass breaks, so an async compute pass was recorded after
+  later draws and its write retired shadow maps those draws had just made. The game orders these
+  passes only by submission; there is no label wait to rely on.
+  Rule: `runSharedThread` (`RecordLoop.cpp`) picks the lowest submission among queues that are not
+  parked. Never prefer a queue to save a pass break.
+  Guard: cabin recording (below).
+- **I2. An earlier submission still being resolved holds back newer work, for a bounded time.**
+  Cause: I1 alone sees only work that has reached a record queue; a lane can still be resolving an
+  older submission. Rule: `RecordQueue::Expect` is called before a submission is pushed to a lane,
+  and `EarlierWork` holds newer work for at most `APS5_RECODE_EARLIER_WORK_US` in total for each
+  awaited submission. A parked queue is never waited for. The limit is what prevents a deadlock, so
+  do not make the hold unbounded.
+  Guard: `testExpectedSubmissionsEndInOrder`, `testEarlierWorkIsHeldForABoundedTime`
+  (`UnifiedRecordQueue.cpp`).
+- **I3. Compute dispatches do not overlap on the GPU by default (user, 2026-12-24).**
+  Symptom: device loss in 007 and Astro Bot. History: `5ba83f696f` (`r1855`) turned overlap off and
+  widened the barrier at the start of a run; `ee7168550a` (20 Dec) turned it back on together with a
+  stricter check for shader pointers no known range covers; it is off again since the shadow fixes
+  of 24 Dec, as a safety measure. The separate `APS5_RECODE_COMPUTE_EPOCH_OVERLAP` caused a GPU
+  time-out (`r1824`) and stays off too.
+  Rule: `overlapsDispatches()` is true only for `APS5_RECODE_NO_DISPATCH_OVERLAP=0`. Turning it on
+  by default is the user's decision and needs repeated long runs of 007 and Astro Bot without a
+  device loss. A shader with an access that cannot be attributed takes the full barrier even then.
+  Guard: the attribution cases in `BdaContracts.cpp`; long runs.
+
+**GPU image table (`GpuImages.cpp`)**
+
+- **I4. An image the GPU writes gets its table entry before a shader can read it.**
+  Symptom: shadows flickering (depth maps), and whole cabin frames going nearly black (the filtered
+  shadow map a compute pass writes). Cause: the game allocates these at new addresses each frame; a
+  key with no entry reads zero for that batch and was bound only after the miss.
+  Rule: the first GPU write of each image generation is noted (`Images::NoteReadyImage`) and
+  `Directory::BindReady` binds the key forms that shaders have used for that shape, before the next
+  dispatch. Any faster prepare path must still see pending ready images (`Directory::ReadsAny`).
+  Colour images keep every address bit; they are only 4 KiB aligned.
+  Guard: `testReadyImages`, `testReadyColorImages` (`UnifiedGpuImages.cpp`).
+- **I5. A replaced table entry is held until the batches that may read it complete.** Dropping the
+  owner or its slot early is a use after free on the GPU. Rule: replaced entries go to `held` with
+  the open serial and are released by `Release(CompletedThrough())`.
+  Guard: the release checks in `testLifecycle` and `testSlotOwnerHeldUntilRelease`.
+
+**Depth records and metadata**
+
+- **I6. Starting a depth map does not retire that same map.** Symptom: shadows missing for single
+  frames. Cause: a late metadata clear, applied while the draw prepares its depth target, counts as
+  a write and retired the record being started.
+  Rule: `RetireOverlapping` is given the record being started (`startingDepth` in
+  `DrawRecorder.cpp`) and skips it. Guard: cabin recording; there is no unit test, it needs a device.
+- **I7. Each drawn depth plane is saved once.** Symptom: black rectangles. Cause: a record handed
+  over for its depth plane alone stayed marked as drawn, so the next writer wrote the old plane over
+  a newly recorded HTILE clear. Rule: drawn state is kept per plane (`DrawnPlanes`).
+  Guard: `testEachDrawnPlaneIsSavedOnce` (`UnifiedDepthHtile.cpp`). Fixed in `cb0c2b26c0`.
+- **I8. A metadata clear not yet applied outlives the target it was matched to.** Symptom: black
+  flicker over the ocean. Cause: the clear was matched to an abandoned target at that address and
+  dropped with it, so the new target's CMASK stayed zero and tile passes skipped it.
+  Rule: when a target is forgotten, detached or given a new layout, the ranges behind its pending
+  clears return to the early write list. Guard: `UnifiedMetadataClears.cpp`. Fixed in `9f4754d259`.
+
+**Storage tables, transient images and memory**
+
+- **I9. Binding a storage table is not a write to every element.** Symptom: NaN and magenta history
+  buffers; when the rule was applied to small tables too, a nearly black interior.
+  Rule: only large bindless tables bind speculatively (`isBindlessStorageTable`) and only stores the
+  shader reports count as writes; small tables mark their records written at once.
+  Guard: none; cutscene run (`r1863`, `r1866`).
+- **I10. The mirror does not evict or release live buffers by default.** Symptom: character T-pose,
+  missing textures, checkerboards and a shader time-out at the beach. Cause: a shader reading an
+  unbound mirror page has no fault recovery and reads zero.
+  Rule: `APS5_RECODE_MIRROR_EVICT` stays opt-in and `APS5_RECODE_MIRROR_IDLE_FRAMES` stays 0 under
+  mirror addressing. Guard: none; beach run (`r1866`).
+
+**Checking a change against these rules**
+
+1. `ctest -R "^agc_unified|Srt"`.
+2. A cabin recording: `scripts\cutscene-record.ps1` with `-From 62 -Seconds 112`, then
+   `scripts\flickscore.py -s 5 -t 32` against the last good run. One run varies, so also look at the
+   worst frames.
+3. For ordering, lifetime, layout or barrier changes: a run under Vulkan synchronization validation,
+   compared with the same run on the previous driver, and repeated full-length runs with no device
+   loss.
+
 ## 4. Architecture: the finished core
 
 ### 4.1 Threads and stages

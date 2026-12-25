@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/include/DepthExpand.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Unified/include/PageTable.hpp"
@@ -338,7 +339,7 @@ void DepthRecord::Initialize(VkCommandBuffer commands, float clearDepth, std::ui
     barrier.newLayout = finalLayout;
     pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, optimal ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), 0, 0, nullptr, 0, nullptr, 1, &barrier);
     currentLayout = finalLayout;
-    initialized = true;
+    SetInitialized();
     reusedImage = false;
     writtenAspects.store(0u, std::memory_order_release);
     drawSerial.fetch_add(1u, std::memory_order_acq_rel);
@@ -880,7 +881,7 @@ std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> DepthRe
     return found;
 }
 
-std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t bytes) {
+std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t bytes, const DepthRecord* keep) {
     if (bytes == 0u) return 0;
     std::lock_guard lock(mutex);
     const auto end = address + bytes;
@@ -890,7 +891,7 @@ std::size_t DepthRecords::RetireOverlapping(std::uint64_t address, std::uint64_t
         const auto& record = at->second;
         const bool hitsDepth = key.address < end && address < key.address + record->PlaneBytes();
         const bool hitsStencil = key.stencilAddress != 0u && key.stencilAddress < end && address < key.stencilAddress + record->StencilBytes();
-        if (hitsDepth || hitsStencil) {
+        if ((hitsDepth || hitsStencil) && record.get() != keep) {
             if (key.stencilAddress != 0u) {
                 if (const auto stencil = byStencil.find(key.stencilAddress); stencil != byStencil.end()) {
                     stencil->second.erase(key);
@@ -1144,6 +1145,11 @@ std::shared_ptr<DepthRecord> DepthRecords::Find(const Graphics::Context& context
     counts.created++;
     if (counts.created <= 16u) std::fprintf(stderr, "[recode-depth] record 0x%llx stencil 0x%llx htile 0x%llx %ux%u format %d slice %u clear %g/%u\n", static_cast<unsigned long long>(key.address), static_cast<unsigned long long>(key.stencilAddress), static_cast<unsigned long long>(key.htileAddress), key.width, key.height, static_cast<int>(key.format), key.slice, static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil));
     return created;
+}
+
+void NoteReadyDepth(const DepthKey& key) {
+    if (key.slice != 0u || key.samples > 1u) return;
+    NoteReadyImage({key.address, true, static_cast<std::uint32_t>(key.format), key.width, key.height});
 }
 
 DepthRecords& Depths() {

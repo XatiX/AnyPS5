@@ -1177,7 +1177,7 @@ bool servesFaultPages() {
 bool overlapsDispatches() {
     static const bool overlaps = [] {
         const char* value = std::getenv("APS5_RECODE_NO_DISPATCH_OVERLAP");
-        return value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0;
+        return value != nullptr && std::strcmp(value, "0") == 0;
     }();
     return overlaps;
 }
@@ -10346,7 +10346,9 @@ private:
 
     void markRecordWritten(Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
         static const bool retiresDepth = std::getenv("APS5_RECODE_NO_DEPTH_RETIRE_ON_WRITE") == nullptr;
-        if (retiresDepth && Images::DepthRecordsOn()) static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes));
+        if (retiresDepth && Images::DepthRecordsOn()) {
+            static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes, startingDepth));
+        }
         const bool wasStale = record.mirrorStale;
         const bool wasNewer = record.gpuNewer;
         if (shadowsGhosts()) {
@@ -11156,6 +11158,18 @@ private:
         return false;
     }
 
+    class StartingDepth {
+    public:
+        StartingDepth(const Images::DepthRecord*& held, const Images::DepthRecord& record) : held(held), before(std::exchange(held, &record)) {}
+        ~StartingDepth() { held = before; }
+        StartingDepth(const StartingDepth&) = delete;
+        StartingDepth& operator=(const StartingDepth&) = delete;
+
+    private:
+        const Images::DepthRecord*& held;
+        const Images::DepthRecord* before;
+    };
+
     void writeBackStaleForDepth(const Context& context, Images::DepthRecord& record, VkImageAspectFlags aspectMask) {
         auto* table = Resolve::Surfaces();
         if (table == nullptr || context.recorder == nullptr || !ownsImages()) return;
@@ -11167,6 +11181,7 @@ private:
             planeRanges.emplace_back(record.Key().stencilAddress, record.StencilBytes());
         }
         if (planeRanges.empty()) return;
+        const StartingDepth starting(startingDepth, record);
         if (!pendingGhosts.empty()) flushPendingGhostsIn(context, *context.recorder, planeRanges, 3u);
         for (const auto& surface : table->StaleOverlappingIn(planeRanges)) {
             if (surface->retired) continue;
@@ -11204,6 +11219,7 @@ private:
         if ((aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && (record.Aspects() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && record.Key().stencilAddress != 0u && record.StencilBytes() != 0u) {
             planeRanges[rangeCount++] = {record.Key().stencilAddress, record.StencilBytes()};
         }
+        const StartingDepth starting(startingDepth, record);
         if (rangeCount != 0u && !pendingGhosts.empty()) {
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(planeRanges.data(), rangeCount));
         }
@@ -14778,6 +14794,10 @@ private:
                     out.source = record.get();
                     out.address = record->key.address;
                     out.bytes = record->key.bytes;
+                    if (record->gpuNewer) out.kind = GpuImages::ImageKind::Color;
+                    out.format = record->key.format;
+                    out.width = record->key.width;
+                    out.height = record->key.height;
                 } else if (depthRecord != nullptr) {
                     out.current = [held = std::weak_ptr<Images::DepthRecord>(depthRecord), heap = Resolve::HeapDevice()] {
                         const auto live = held.lock();
@@ -14789,6 +14809,10 @@ private:
                     } else {
                         out.address = depthRecord->Key().address;
                         out.bytes = depthRecord->PlaneBytes();
+                        if (depthRecord->Key().slice == 0u && depthRecord->Key().samples <= 1u) out.kind = GpuImages::ImageKind::Depth;
+                        out.format = static_cast<std::uint32_t>(depthRecord->Key().format);
+                        out.width = depthRecord->Key().width;
+                        out.height = depthRecord->Key().height;
                     }
                 } else if (Images::DepthRecordsOn()) {
                     const auto depthGeneration = Images::Depths().Generation();
@@ -14841,7 +14865,11 @@ private:
         }
         bool overflowed = false;
         const auto changed = Images::HasChangedSurfaces() ? Images::TakeChangedSurfaces(overflowed) : std::vector<const void*>{};
-        if (!table->Prepare(*context.recorder, binder, std::span<const GpuImages::OrderedKeys>(ordered.data(), orderedCount), changed, overflowed, notes, reason, hasHoist ? hoist.depthGeneration : std::uint64_t{0}, hasHoist ? static_cast<const void*>(hoist.currentHeap) : nullptr)) return false;
+        std::vector<GpuImages::ReadyImage> ready;
+        if (hasHoist && Images::HasReadyImages()) {
+            for (const auto& image : Images::TakeReadyImages()) ready.push_back({image.address, image.depth ? GpuImages::ImageKind::Depth : GpuImages::ImageKind::Color, image.format, image.width, image.height});
+        }
+        if (!table->Prepare(*context.recorder, binder, std::span<const GpuImages::OrderedKeys>(ordered.data(), orderedCount), changed, overflowed, notes, reason, hasHoist ? hoist.depthGeneration : std::uint64_t{0}, hasHoist ? static_cast<const void*>(hoist.currentHeap) : nullptr, ready)) return false;
         if (notes.refreshed != 0u) drainSurfaces(context, *context.recorder);
         table->Served();
         if (notes.refused != 0u) Downgrades::Note(program->codeAddress, Downgrades::Kind::GpuImageRefused, 0u, "a T# the GPU table cannot bind samples zero");
@@ -16954,6 +16982,7 @@ private:
     std::vector<std::uint32_t> depthQueryScratch;
     const char* askOrigin = "other";
     bool askWrites = false;
+    const Images::DepthRecord* startingDepth = nullptr;
     std::string handOverAsk;
     const Images::SurfaceKey* askKey = nullptr;
     static std::uint64_t tableGroupKey(std::uint64_t lineage, std::uint64_t key) noexcept {

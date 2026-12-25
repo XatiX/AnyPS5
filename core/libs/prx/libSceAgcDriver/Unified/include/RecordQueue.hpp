@@ -55,8 +55,28 @@ struct QueueCounts {
     std::size_t deepest = 0;
 };
 
+class EarlierWork {
+public:
+    explicit EarlierWork(std::chrono::microseconds limit) : limit(limit) {}
+    [[nodiscard]] bool Holds(std::uint64_t awaited, std::chrono::steady_clock::time_point now);
+    void Clear() { since.reset(); }
+    [[nodiscard]] std::uint64_t Holding() const { return holds; }
+    [[nodiscard]] std::uint64_t GivenUp() const { return givenUp; }
+
+private:
+    std::chrono::microseconds limit;
+    std::optional<std::chrono::steady_clock::time_point> since;
+    std::uint64_t awaiting = 0;
+    std::chrono::microseconds spent{0};
+    std::uint64_t holds = 0;
+    std::uint64_t givenUp = 0;
+};
+
 class RecordQueue {
 public:
+    static constexpr std::uint64_t NoSubmission = ~std::uint64_t{0};
+
+    void Expect(std::uint64_t submission);
     void Push(Item item);
     [[nodiscard]] std::optional<Item> Pop(std::chrono::milliseconds wait);
     [[nodiscard]] std::optional<Item> TryPop();
@@ -67,20 +87,25 @@ public:
     void Close();
     [[nodiscard]] std::size_t Size() const;
     [[nodiscard]] std::optional<std::uint64_t> FrontSubmission() const;
+    [[nodiscard]] std::optional<std::uint64_t> ExpectedSubmission() const;
     [[nodiscard]] std::uint64_t Popped() const;
     [[nodiscard]] QueueCounts Counts() const;
 
 private:
     void syncFrontLocked();
+    void syncExpectedLocked();
+    void noteTakenLocked(const Item& item);
 
     mutable SrwMutex mutex;
     SrwCondVar ready;
     std::deque<Item> items;
+    std::deque<std::uint64_t> expected;
     QueueCounts counts;
     bool closed = false;
     std::uint32_t popWaiters = 0;
     std::atomic<bool> hasFront{false};
     std::atomic<std::uint64_t> frontSubmission{0};
+    std::atomic<std::uint64_t> expectedSubmission{NoSubmission};
 };
 
 [[nodiscard]] bool OwnsLoop();

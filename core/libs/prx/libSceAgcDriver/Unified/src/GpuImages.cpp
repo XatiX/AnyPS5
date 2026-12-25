@@ -39,6 +39,10 @@ constexpr std::uint64_t GuestPageBytes = 4096u;
 constexpr std::uint32_t ReductionBits = 3u << 29u;
 constexpr std::uint64_t DomainPositions = 256u;
 
+constexpr std::uint64_t AddressMask = 0xffffffffffffull;
+constexpr std::uint32_t MetadataWord = 6u;
+constexpr std::uint32_t MetadataLowShift = 24u;
+
 std::uint32_t causeBit(PassCause cause) {
     return 1u << static_cast<std::uint32_t>(cause);
 }
@@ -368,6 +372,32 @@ struct DeviceTable::Rings {
     bool usedReady = false;
     std::atomic<bool> pending{false};
 };
+
+std::uint64_t KeyAddress(const Key& key) {
+    return ((static_cast<std::uint64_t>(key[1] & 0xffu) << 32u) | key[0]) << 8u;
+}
+
+static Key movedKey(const Key& key, std::uint64_t from, std::uint64_t to) {
+    auto moved = key;
+    const auto base = to >> 8u;
+    moved[0] = static_cast<std::uint32_t>(base);
+    moved[1] = (key[1] & ~0xffu) | static_cast<std::uint32_t>(base >> 32u);
+    const auto metadata = (static_cast<std::uint64_t>(key[MetadataWord + 1u]) << 16u) | ((key[MetadataWord] >> MetadataLowShift) << 8u);
+    if (metadata == 0u) return moved;
+    const auto shifted = (metadata + to - from) & AddressMask;
+    moved[MetadataWord] = (key[MetadataWord] & ((1u << MetadataLowShift) - 1u)) | (static_cast<std::uint32_t>((shifted >> 8u) & 0xffu) << MetadataLowShift);
+    moved[MetadataWord + 1u] = static_cast<std::uint32_t>(shifted >> 16u);
+    return moved;
+}
+
+Key KeyAt(const Key& key, std::uint64_t address) {
+    const auto from = KeyAddress(key);
+    return movedKey(key, from, (address & AddressMask & ~std::uint64_t{0xffffu}) | (from & 0xffffu));
+}
+
+Key KeyMovedTo(const Key& key, std::uint64_t address) {
+    return movedKey(key, KeyAddress(key), address & AddressMask & ~std::uint64_t{0xffu});
+}
 
 Settings ParseSettings(const char* enabled, const char* stages, const char* programs, const char* keys) {
     Settings settings;
@@ -751,6 +781,76 @@ std::size_t Directory::Prime(const Primer& primer, std::size_t budget) {
     return primed;
 }
 
+bool Directory::bindKey(const Key& key, Wanting wanting, const Binder& binder, std::vector<Key>& later) {
+    const bool missed = wanting == Wanting::Missed;
+    const bool primed = wanting == Wanting::Primed;
+    if (entries.contains(key)) return false;
+    if (primed && entries.size() >= Capacity() / 2u) {
+        ++counts.primeSkips;
+        return false;
+    }
+    if (!primed && entries.size() >= Capacity()) static_cast<void>(evictOldest(Capacity() / 2u));
+    if (entries.size() >= Capacity()) {
+        ++counts.full;
+        clearSeen = true;
+        return false;
+    }
+    KeyRequests requests;
+    std::string refusal;
+    Bound result;
+    Graphics::DeviceImageValue value;
+    bool refused = false;
+    if (!RequestsFor(key, requests, refusal)) {
+        refused = true;
+    } else {
+        requests.creates = missed;
+        const bool ready = requests.settled || binder(requests, result, refusal);
+        requests.creates = false;
+        if (!ready) {
+            if (missed) {
+                ++counts.unbound;
+                later.push_back(key);
+            } else {
+                ++counts.unheld;
+            }
+            return false;
+        }
+    }
+    value.mode = requests.mode;
+    if (refused) {
+        value.fault = RefusedFault;
+        value.samplerSlot = 0u;
+        ++counts.refusals;
+    } else {
+        value.slot = result.slot;
+        value.samplerSlot = result.samplerSlot;
+    }
+    auto insertion = keys.Insert(key, value);
+    if (insertion == Graphics::DeviceImageKeys::Insertion::Full && purge() != 0u) insertion = keys.Insert(key, value);
+    if (insertion == Graphics::DeviceImageKeys::Insertion::Full) {
+        ++counts.full;
+        clearSeen = true;
+        return false;
+    }
+    if (dead.erase(key) != 0u) ++counts.revived;
+    else if (insertion == Graphics::DeviceImageKeys::Insertion::Updated) ++counts.updates;
+    else ++counts.inserts;
+    noteInsertion(key, insertion, PassCause::Miss);
+    if (const auto previous = retired.find(key); previous != retired.end()) {
+        ++counts.reinserts;
+        retired.erase(previous);
+    }
+    indexSource(key, result.source, static_cast<bool>(result.current));
+    const bool noBacking = refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
+    if (const auto existing = entries.find(key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
+    auto& stored = entries[key];
+    stored = {std::move(result), requests, now, false, 0u, noBacking};
+    indexLiveSpan(stored.bound, stored.noBacking);
+    ++spanVersion;
+    learnReady(key, stored.bound, missed);
+    return true;
+}
+
 std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
     std::size_t bound = 0;
     std::vector<Key> later;
@@ -763,72 +863,62 @@ std::size_t Directory::Bind(const Binder& binder, std::size_t budget) {
             queued.erase(found);
         }
         --budget;
-        if (entries.contains(key)) continue;
-        if (!missed && entries.size() >= Capacity() / 2u) {
-            ++counts.primeSkips;
-            continue;
-        }
-        if (missed && entries.size() >= Capacity()) static_cast<void>(evictOldest(Capacity() / 2u));
-        if (entries.size() >= Capacity()) {
-            ++counts.full;
-            clearSeen = true;
-            continue;
-        }
-        KeyRequests requests;
-        std::string refusal;
-        Bound result;
-        Graphics::DeviceImageValue value;
-        bool refused = false;
-        if (!RequestsFor(key, requests, refusal)) {
-            refused = true;
-        } else {
-            requests.creates = missed;
-            const bool ready = requests.settled || binder(requests, result, refusal);
-            requests.creates = false;
-            if (!ready) {
-                if (missed) {
-                    ++counts.unbound;
-                    later.push_back(key);
-                } else {
-                    ++counts.unheld;
-                }
-                continue;
-            }
-        }
-        value.mode = requests.mode;
-        if (refused) {
-            value.fault = RefusedFault;
-            value.samplerSlot = 0u;
-            ++counts.refusals;
-        } else {
-            value.slot = result.slot;
-            value.samplerSlot = result.samplerSlot;
-        }
-        auto insertion = keys.Insert(key, value);
-        if (insertion == Graphics::DeviceImageKeys::Insertion::Full && purge() != 0u) insertion = keys.Insert(key, value);
-        if (insertion == Graphics::DeviceImageKeys::Insertion::Full) {
-            ++counts.full;
-            clearSeen = true;
-            continue;
-        }
-        if (dead.erase(key) != 0u) ++counts.revived;
-        else if (insertion == Graphics::DeviceImageKeys::Insertion::Updated) ++counts.updates;
-        else ++counts.inserts;
-        noteInsertion(key, insertion, PassCause::Miss);
-        if (const auto previous = retired.find(key); previous != retired.end()) {
-            ++counts.reinserts;
-            retired.erase(previous);
-        }
-        indexSource(key, result.source, static_cast<bool>(result.current));
-        const bool noBacking = refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
-        if (const auto existing = entries.find(key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
-        auto& stored = entries[key];
-        stored = {std::move(result), requests, now, false, 0u, noBacking};
-        indexLiveSpan(stored.bound, stored.noBacking);
-        ++spanVersion;
-        ++bound;
+        if (bindKey(key, missed ? Wanting::Missed : Wanting::Primed, binder, later)) ++bound;
     }
     if (!later.empty()) clearSeen = true;
+    return bound;
+}
+
+void Directory::learnReady(const Key& key, const Bound& bound, bool missed) {
+    Key form;
+    if (bound.kind == ImageKind::Depth) {
+        if ((KeyAddress(key) & ~std::uint64_t{0xffffu}) != (bound.address & ~std::uint64_t{0xffffu})) return;
+        form = KeyAt(key, 0u);
+    } else if (bound.kind == ImageKind::Color) {
+        if (!missed || KeyAddress(key) != bound.address) return;
+        form = KeyMovedTo(key, 0u);
+    } else {
+        return;
+    }
+    const std::tuple shape{bound.kind, bound.format, bound.width, bound.height};
+    auto found = readyKeys.find(shape);
+    if (found == readyKeys.end()) {
+        if (readyKeys.size() >= ReadyShapes) return;
+        found = readyKeys.try_emplace(shape).first;
+    }
+    auto& known = found->second;
+    if (std::ranges::find(known, form) != known.end()) return;
+    if (known.size() >= ReadyShapeKeys) known.pop_front();
+    known.push_back(form);
+}
+
+bool Directory::ReadsAny(std::span<const ReadyImage> ready) const {
+    return std::ranges::any_of(ready, [this](const ReadyImage& image) { return readyKeys.contains({image.kind, image.format, image.width, image.height}); });
+}
+
+std::size_t Directory::BindReady(std::span<const ReadyImage> ready, const Binder& binder, std::uint64_t serial) {
+    std::size_t bound = 0;
+    std::vector<Key> stale;
+    std::vector<Key> later;
+    for (const auto& image : ready) {
+        ++counts.imagesReady;
+        const auto shape = readyKeys.find({image.kind, image.format, image.width, image.height});
+        if (shape == readyKeys.end()) continue;
+        const std::vector<Key> forms(shape->second.begin(), shape->second.end());
+        for (const auto& form : forms) {
+            const auto key = image.kind == ImageKind::Depth ? KeyAt(form, image.address) : KeyMovedTo(form, image.address);
+            const auto found = entries.find(key);
+            if (found == entries.end()) {
+                bound += bindKey(key, Wanting::Ready, binder, later) ? 1u : 0u;
+                continue;
+            }
+            const auto outcome = checkEntry(key, found->second, serial, binder, false, PassCause::Check);
+            if (outcome == Recheck::Failed) stale.push_back(key);
+            else if (outcome != Recheck::Current) ++bound;
+        }
+    }
+    static_cast<void>(retireStale(stale, serial, binder));
+    counts.readyKeys += bound;
     return bound;
 }
 
@@ -1173,6 +1263,7 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
         if (const auto existing = entries.find(streamKey.key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
         auto& stored = entries[streamKey.key];
         stored = {std::move(result), requests, now, true, events, noBacking};
+        learnReady(streamKey.key, stored.bound, false);
         indexLiveSpan(stored.bound, stored.noBacking);
         ++spanVersion;
         ++counts.keysInserted;
@@ -1351,7 +1442,7 @@ void DeviceTable::NoteEligible(bool readList, bool plan) {
     if (plan) plans.fetch_add(1u, std::memory_order_relaxed);
 }
 
-bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason, std::uint64_t unsourcedStamp, const void* heapTag) {
+bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason, std::uint64_t unsourcedStamp, const void* heapTag, std::span<const ReadyImage> ready) {
     std::unique_lock lock(mutex);
     try {
         const auto open = recorder.OpenSerial();
@@ -1360,7 +1451,8 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
         const bool passOpen = recorder.RenderPassOpen();
         const bool heapChanged = heapTag != nullptr && (!heapTagSeen || heapTag != checkedHeapTag);
         const bool ringReady = ring != nullptr && (frameRing ? !ringNeedsSwap(frame) : (ringBatch == open));
-        if (prepareOnce && headerReady && !republish && ringReady && frame == preparedFrame && !pendingCheck && !pendingUnsourced && unsourcedStamp == checkedUnsourcedStamp && !heapChanged && !pendingClear && !pendingUsedReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u && directory.Pending() == 0u) {
+        const bool readsReady = directory.ReadsAny(ready);
+        if (prepareOnce && headerReady && !republish && ringReady && frame == preparedFrame && !pendingCheck && !pendingUnsourced && unsourcedStamp == checkedUnsourcedStamp && !heapChanged && !pendingClear && !pendingUsedReady && !readsReady && changed.empty() && !changedOverflowed && (passOpen || pendingChanged.empty()) && !rings->pending.load(std::memory_order_acquire) && directory.Wanted() == 0u && directory.Pending() == 0u) {
             bool allCurrent = true;
             for (const auto& stage : ordered) {
                 if (stage.keys != nullptr && !directory.SetCurrent(*stage.keys, events)) {
@@ -1455,6 +1547,7 @@ bool DeviceTable::Prepare(Graphics::Recorder& recorder, const Directory::Binder&
             }
         }
         if (pendingCheck) ++counts.deferred;
+        if (readsReady) static_cast<void>(directory.BindReady(ready, binder, open));
         for (const auto& stage : ordered) {
             if (stage.keys != nullptr) static_cast<void>(directory.BindInOrder(*stage.keys, stage.binder, open, events));
         }
@@ -1943,8 +2036,8 @@ std::string CensusLine(std::uint64_t frame) {
     std::string line = text;
     const auto cause = [&](PassCause which) { return delta(now.passBreakCauses[static_cast<std::size_t>(which)], last.passBreakCauses[static_cast<std::size_t>(which)]); };
     const auto skipped = [&](TableSkip which) { return delta(now.forming.skipped[static_cast<std::size_t>(which)], last.forming.skipped[static_cast<std::size_t>(which)]); };
-    std::snprintf(text, sizeof(text), "; keys in stream order %llu checked (%llu current, %llu sets current as a whole, %llu prepare fast, %llu refreshed in place, %llu rebound to a new slot, %llu inserted, %llu unbound, %llu full, %llu record bytes refreshed), %llu key sets formed (%llu from the memo), tables read %llu (%llu keys), tables skipped: GPU-written %llu, too large %llu, shape %llu, unreadable %llu, table samplers %llu; %llu buckets written through the mapping, %llu miss ring switches in the stream (earlier batches in flight), %llu checks deferred while a pass is open; pass breaks by cause: insert %llu, batch %llu, rebuild %llu, slot change %llu, check %llu, evict %llu, miss %llu, seen clear %llu, readback %llu; misses after record changes %llu, after evictions %llu, new %llu",
-        delta(now.keysChecked, last.keysChecked), delta(now.keysCurrent, last.keysCurrent), delta(now.setsCurrent, last.setsCurrent), delta(now.prepareFast, last.prepareFast), delta(now.keysRefreshed, last.keysRefreshed), delta(now.keysRebound, last.keysRebound), delta(now.keysInserted, last.keysInserted), delta(now.keysUnbound, last.keysUnbound), delta(now.keysFull, last.keysFull), delta(now.bytesRefreshed, last.bytesRefreshed), delta(now.forming.sets, last.forming.sets), delta(now.forming.memoHits, last.forming.memoHits), delta(now.forming.tables, last.forming.tables), delta(now.forming.keys, last.forming.keys), skipped(TableSkip::GpuWritten), skipped(TableSkip::TooLarge), skipped(TableSkip::Shape), skipped(TableSkip::Unreadable), skipped(TableSkip::TableSampler), delta(now.directBuckets, last.directBuckets), delta(now.streamedRings, last.streamedRings), delta(now.deferred, last.deferred), cause(PassCause::Insert), cause(PassCause::Batch), cause(PassCause::Rebuild), cause(PassCause::SlotChange), cause(PassCause::Check), cause(PassCause::Evict), cause(PassCause::Miss), cause(PassCause::Clear), cause(PassCause::Readback), delta(now.missesChanged, last.missesChanged), delta(now.missesEvicted, last.missesEvicted), delta(now.missesOther, last.missesOther));
+    std::snprintf(text, sizeof(text), "; keys in stream order %llu checked (%llu current, %llu sets current as a whole, %llu prepare fast, %llu refreshed in place, %llu rebound to a new slot, %llu inserted, %llu unbound, %llu full, %llu record bytes refreshed), %llu key sets formed (%llu from the memo), tables read %llu (%llu keys), tables skipped: GPU-written %llu, too large %llu, shape %llu, unreadable %llu, table samplers %llu; %llu buckets written through the mapping, %llu miss ring switches in the stream (earlier batches in flight), %llu checks deferred while a pass is open; pass breaks by cause: insert %llu, batch %llu, rebuild %llu, slot change %llu, check %llu, evict %llu, miss %llu, seen clear %llu, readback %llu; misses after record changes %llu, after evictions %llu, new %llu; %llu images first written by the GPU, %llu of their keys bound before a shader read them",
+        delta(now.keysChecked, last.keysChecked), delta(now.keysCurrent, last.keysCurrent), delta(now.setsCurrent, last.setsCurrent), delta(now.prepareFast, last.prepareFast), delta(now.keysRefreshed, last.keysRefreshed), delta(now.keysRebound, last.keysRebound), delta(now.keysInserted, last.keysInserted), delta(now.keysUnbound, last.keysUnbound), delta(now.keysFull, last.keysFull), delta(now.bytesRefreshed, last.bytesRefreshed), delta(now.forming.sets, last.forming.sets), delta(now.forming.memoHits, last.forming.memoHits), delta(now.forming.tables, last.forming.tables), delta(now.forming.keys, last.forming.keys), skipped(TableSkip::GpuWritten), skipped(TableSkip::TooLarge), skipped(TableSkip::Shape), skipped(TableSkip::Unreadable), skipped(TableSkip::TableSampler), delta(now.directBuckets, last.directBuckets), delta(now.streamedRings, last.streamedRings), delta(now.deferred, last.deferred), cause(PassCause::Insert), cause(PassCause::Batch), cause(PassCause::Rebuild), cause(PassCause::SlotChange), cause(PassCause::Check), cause(PassCause::Evict), cause(PassCause::Miss), cause(PassCause::Clear), cause(PassCause::Readback), delta(now.missesChanged, last.missesChanged), delta(now.missesEvicted, last.missesEvicted), delta(now.missesOther, last.missesOther), delta(now.imagesReady, last.imagesReady), delta(now.readyKeys, last.readyKeys));
     line += text;
     last = now;
     lastFrame = frame;

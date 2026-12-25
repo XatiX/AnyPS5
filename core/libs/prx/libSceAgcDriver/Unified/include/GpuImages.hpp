@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -53,6 +55,8 @@ inline constexpr std::uint32_t DeadSamplerSlot = 0xffffffffu;
 inline constexpr std::size_t EvictedMemory = 65536u;
 inline constexpr std::size_t CheckedSets = 4096u;
 inline constexpr std::size_t KeyMemos = 4096u;
+inline constexpr std::size_t ReadyShapes = 64u;
+inline constexpr std::size_t ReadyShapeKeys = 32u;
 
 struct Settings {
     bool enabled = false;
@@ -94,6 +98,9 @@ struct KeySet {
 };
 
 [[nodiscard]] StreamKey Hashed(const Key& key);
+[[nodiscard]] std::uint64_t KeyAddress(const Key& key);
+[[nodiscard]] Key KeyAt(const Key& key, std::uint64_t address);
+[[nodiscard]] Key KeyMovedTo(const Key& key, std::uint64_t address);
 
 enum class TableRead : std::uint8_t { Ok, GpuWritten, Unreadable };
 using TableReader = TableRead (*)(void* context, std::uint64_t address, std::uint32_t* words, std::size_t count);
@@ -125,6 +132,8 @@ struct FormTotals {
 [[nodiscard]] TableSource GuestTables();
 [[nodiscard]] FormTotals FormCounts();
 
+enum class ImageKind : std::uint8_t { Other, Depth, Color };
+
 struct Bound {
     std::uint32_t slot = 0;
     std::uint32_t samplerSlot = 0;
@@ -136,6 +145,18 @@ struct Bound {
     const void* source = nullptr;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
+    ImageKind kind = ImageKind::Other;
+    std::uint32_t format = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+struct ReadyImage {
+    std::uint64_t address = 0;
+    ImageKind kind = ImageKind::Depth;
+    std::uint32_t format = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
 };
 
 enum class PassCause : std::uint32_t { Insert, Batch, Rebuild, SlotChange, Check, Evict, Miss, Clear, Readback, Count };
@@ -185,6 +206,8 @@ struct Counts {
     std::uint64_t released = 0;
     std::uint64_t primed = 0;
     std::uint64_t primeSkips = 0;
+    std::uint64_t imagesReady = 0;
+    std::uint64_t readyKeys = 0;
     std::uint64_t primerWords = 0;
     std::uint64_t publications = 0;
     std::uint64_t uploads = 0;
@@ -236,6 +259,8 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> LastUsed(const Key& key) const;
     std::size_t Prime(const Primer& primer, std::size_t budget);
     std::size_t Bind(const Binder& binder, std::size_t budget);
+    [[nodiscard]] bool ReadsAny(std::span<const ReadyImage> ready) const;
+    std::size_t BindReady(std::span<const ReadyImage> ready, const Binder& binder, std::uint64_t serial);
     std::size_t BindInOrder(const KeySet& set, const Binder& binder, std::uint64_t serial, std::uint64_t events);
     [[nodiscard]] bool SetCurrent(const KeySet& set, std::uint64_t events);
     std::size_t Retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
@@ -313,6 +338,9 @@ private:
     static constexpr std::uint32_t LiveBucketShift = 22u;
     static constexpr std::uint64_t LargeLiveSpanBytes = std::uint64_t{16} << 20u;
 
+    enum class Wanting : std::uint8_t { Primed, Missed, Ready };
+    bool bindKey(const Key& key, Wanting wanting, const Binder& binder, std::vector<Key>& later);
+    void learnReady(const Key& key, const Bound& bound, bool missed);
     std::size_t retire(const std::function<bool(const Key&)>& drop, std::uint64_t serial);
     std::size_t retireKeys(std::span<const Key> dropped, std::uint64_t serial);
     std::size_t retireStale(const std::vector<Key>& stale, std::uint64_t serial, const Binder& binder);
@@ -336,6 +364,7 @@ private:
     std::deque<Held> held;
     std::deque<Key> wanted;
     std::unordered_map<Key, bool, KeyHash> queued;
+    std::map<std::tuple<ImageKind, std::uint32_t, std::uint32_t, std::uint32_t>, std::deque<Key>> readyKeys;
     std::vector<Registered> uses;
     std::uint64_t primedEnd = 0;
     std::size_t primedUses = 0;
@@ -383,7 +412,7 @@ public:
     [[nodiscard]] std::uint64_t HeaderBytes() const;
     void Register(std::span<const Use> uses);
     void PrepareBatch(Graphics::Recorder& recorder);
-    [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason, std::uint64_t unsourcedStamp = 0, const void* heapTag = nullptr);
+    [[nodiscard]] bool Prepare(Graphics::Recorder& recorder, const Directory::Binder& binder, std::span<const OrderedKeys> ordered, std::span<const void* const> changed, bool changedOverflowed, PrepareNotes& notes, std::string& reason, std::uint64_t unsourcedStamp = 0, const void* heapTag = nullptr, std::span<const ReadyImage> ready = {});
     void Served();
     void NoteEligible(bool readList, bool plan);
     [[nodiscard]] Counts Totals() const;

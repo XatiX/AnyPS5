@@ -1325,6 +1325,121 @@ void testSlotOwnerHeldUntilRelease(const Fixture& served) {
 
 }
 
+void testReadyImages(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    auto first = KeyOf(served, 0u, uses[0]);
+    first[Abi::DescriptorWords - 2u] = 0x10000000u;
+    first[Abi::DescriptorWords - 1u] = 0x00426942u;
+    constexpr std::uint64_t firstAddress = 0x4269220000ull;
+    constexpr std::uint64_t secondAddress = 0x4268b30000ull;
+    first = GpuImages::KeyAt(first, firstAddress);
+    const auto second = GpuImages::KeyAt(first, secondAddress);
+    const auto metadataOf = [](const Abi::Key& key) { return (static_cast<std::uint64_t>(key[7]) << 16u) | ((key[6] >> 24u) << 8u); };
+    Expect(GpuImages::KeyAddress(first) >> 16u == firstAddress >> 16u && GpuImages::KeyAddress(second) >> 16u == secondAddress >> 16u, "drawn: a moved key does not name the new address");
+    Expect(metadataOf(second) - secondAddress == metadataOf(first) - firstAddress, "drawn: a moved key's metadata did not move with it");
+    Expect(GpuImages::KeyAt(second, firstAddress) == first && GpuImages::KeyAt(GpuImages::KeyAt(first, 0u), secondAddress) == second, "drawn: moving a key there and back changed it");
+
+    std::map<std::uint64_t, std::uint32_t> depths;
+    std::uint64_t creating = 0;
+    std::uint32_t slot = 1;
+    const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) {
+        if (requests.creates) ++creating;
+        const auto address = (((static_cast<std::uint64_t>(requests.image.words[1] & 0xffu) << 32u) | requests.image.words[0]) << 8u) & ~std::uint64_t{0xffffu};
+        const auto live = depths.find(address);
+        if (live == depths.end()) {
+            refusal = "no record";
+            return false;
+        }
+        out.slot = slot++;
+        out.owner = std::make_shared<int>(0);
+        out.address = address;
+        out.bytes = 0x200000u;
+        out.kind = GpuImages::ImageKind::Depth;
+        out.width = 1024u;
+        out.height = 1024u;
+        out.current = [&depths, address, version = live->second] {
+            const auto now = depths.find(address);
+            return now != depths.end() && now->second == version;
+        };
+        return true;
+    };
+    GpuImages::Directory directory(16u, 64u);
+    std::vector<GpuImages::ReadyImage> ready{{firstAddress, GpuImages::ImageKind::Depth, 0u, 1024u, 1024u}};
+    depths[firstAddress] = 1u;
+    Expect(directory.BindReady(ready, binder, 1u) == 0u, "drawn: a depth map of a shape no shader read was bound");
+    InsertMissed(directory, first, binder);
+    Expect(directory.Present(first) && creating == 1u, "drawn: the missed depth key was not bound");
+
+    depths[secondAddress] = 1u;
+    ready = {{secondAddress, GpuImages::ImageKind::Depth, 0u, 1024u, 1024u}};
+    Expect(directory.BindReady(ready, binder, 2u) == 1u && directory.Present(second) && creating == 1u, "drawn: a depth map drawn at a new address was not bound before a shader missed it");
+    ready = {{secondAddress, GpuImages::ImageKind::Depth, 0u, 512u, 512u}};
+    Expect(directory.BindReady(ready, binder, 2u) == 0u, "drawn: a depth map of another size took the keys of this one");
+
+    depths.erase(firstAddress);
+    Expect(directory.CheckUnsourced(3u, binder) == 1u && !directory.Present(first), "drawn: the key of a retired depth map stayed live");
+    depths[firstAddress] = 2u;
+    ready = {{firstAddress, GpuImages::ImageKind::Depth, 0u, 1024u, 1024u}};
+    Expect(directory.BindReady(ready, binder, 4u) == 1u && directory.Present(first) && directory.Totals().revived == 1u, "drawn: a depth map drawn again at a used address did not bring its key back");
+    const auto before = directory.Find(first);
+    depths[firstAddress] = 3u;
+    Expect(directory.BindReady(ready, binder, 5u) == 1u && directory.Find(first)->slot != before->slot, "drawn: a live key kept the view of the replaced depth map");
+    Expect(directory.BindReady(ready, binder, 5u) == 0u && creating == 1u, "drawn: a current key was bound again, or a record was created for it");
+
+    for (std::uint32_t index = 0; directory.Live() < directory.Capacity() / 2u; ++index) InsertMissed(directory, RefusedKey(first, index), binder);
+    constexpr std::uint64_t thirdAddress = 0x425b500000ull;
+    depths[thirdAddress] = 1u;
+    ready = {{thirdAddress, GpuImages::ImageKind::Depth, 0u, 1024u, 1024u}};
+    Expect(directory.BindReady(ready, binder, 6u) == 1u && directory.Present(GpuImages::KeyAt(first, thirdAddress)), "drawn: a half full table refused a drawn depth map");
+}
+
+void testReadyColorImages(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    if (uses.empty()) return;
+    constexpr std::uint64_t firstAddress = 0x425c28d000ull;
+    constexpr std::uint64_t secondAddress = 0x425caae000ull;
+    constexpr std::uint64_t thirdAddress = 0x425ea51000ull;
+    const auto first = GpuImages::KeyMovedTo(KeyOf(served, 0u, uses[0]), firstAddress);
+    const auto second = GpuImages::KeyMovedTo(first, secondAddress);
+    Expect(GpuImages::KeyAddress(first) == firstAddress && GpuImages::KeyAddress(second) == secondAddress, "ready: a moved key lost the low bits of the new address");
+    Expect(GpuImages::KeyMovedTo(second, firstAddress) == first, "ready: moving a key there and back changed it");
+
+    std::set<std::uint64_t> written{firstAddress};
+    std::uint32_t slot = 1;
+    std::uint32_t asked = 0;
+    const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal) {
+        ++asked;
+        const auto address = ((static_cast<std::uint64_t>(requests.image.words[1] & 0xffu) << 32u) | requests.image.words[0]) << 8u;
+        if (!written.contains(address)) {
+            refusal = "no record";
+            return false;
+        }
+        out.slot = slot++;
+        out.owner = std::make_shared<int>(0);
+        out.address = address;
+        out.bytes = 0x200000u;
+        out.kind = GpuImages::ImageKind::Color;
+        out.format = 13u;
+        out.width = 1024u;
+        out.height = 1024u;
+        out.current = [] { return true; };
+        return true;
+    };
+    const auto readyAt = [](std::uint64_t address, std::uint32_t format) { return std::vector<GpuImages::ReadyImage>{{address, GpuImages::ImageKind::Color, format, 1024u, 1024u}}; };
+    GpuImages::Directory directory(16u, 64u);
+    Expect(directory.BindReady(readyAt(firstAddress, 13u), binder, 1u) == 0u && asked == 0u, "ready: an image of a shape no shader missed was looked up");
+    Expect(!directory.ReadsAny(readyAt(firstAddress, 13u)), "ready: a shape no shader missed counts as read");
+    InsertMissed(directory, first, binder);
+    Expect(directory.ReadsAny(readyAt(secondAddress, 13u)) && !directory.ReadsAny(readyAt(secondAddress, 14u)), "ready: the shape of a missed image is not the one that counts as read");
+    Expect(directory.Present(first), "ready: the missed key was not bound");
+    written.insert(secondAddress);
+    Expect(directory.BindReady(readyAt(secondAddress, 13u), binder, 2u) == 1u && directory.Present(second), "ready: an image written at a new address was not bound before a shader missed it");
+    const auto before = asked;
+    Expect(directory.BindReady(readyAt(thirdAddress, 14u), binder, 3u) == 0u && asked == before, "ready: an image of another format took the keys of this one");
+    Expect(directory.BindReady(readyAt(thirdAddress, 13u), binder, 3u) == 0u && !directory.Present(GpuImages::KeyMovedTo(first, thirdAddress)), "ready: a key was bound for an image that has no record");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "atomic-formats") {
@@ -1358,6 +1473,8 @@ int main(int argc, char** argv) {
         testPrepareOnceSetCurrentAndPrimer(*served);
         testLiveSpansNoBacking(*served);
         testSlotOwnerHeldUntilRelease(*served);
+        testReadyImages(*served);
+        testReadyColorImages(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;
@@ -1366,6 +1483,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;
     }
-    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding, eviction by pressure, stamp readback, retirement in place, compaction, rechecks after record changes, priming bound, key forming, served draw stage, GPU-written and large tables, stream-order binding, ordered keys outside the frame check, per-key check cost passed\n");
+    std::printf("gpu image tables: settings, served capture, read-list eligibility, requests, prime, bind, retire, release after completion, ring drain and re-insert, refresh in place, moved rebind, lookup-only rebinding, eviction by pressure, stamp readback, retirement in place, compaction, rechecks after record changes, priming bound, key forming, served draw stage, GPU-written and large tables, stream-order binding, ordered keys outside the frame check, per-key check cost, keys of images first written by the GPU passed\n");
     return 0;
 }

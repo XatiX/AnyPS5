@@ -71,6 +71,47 @@ void RecordQueue::syncFrontLocked() {
     }
 }
 
+bool EarlierWork::Holds(std::uint64_t awaited, std::chrono::steady_clock::time_point now) {
+    if (awaited != awaiting) {
+        awaiting = awaited;
+        spent = std::chrono::microseconds{0};
+        since.reset();
+    }
+    if (spent >= limit) return false;
+    if (!since) {
+        since = now;
+        ++holds;
+        return true;
+    }
+    spent += std::chrono::duration_cast<std::chrono::microseconds>(now - *since);
+    since = now;
+    if (spent < limit) return true;
+    ++givenUp;
+    return false;
+}
+
+void RecordQueue::syncExpectedLocked() {
+    expectedSubmission.store(expected.empty() ? NoSubmission : expected.front(), std::memory_order_release);
+}
+
+void RecordQueue::noteTakenLocked(const Item& item) {
+    if (item.operation.kind != OpKind::SubmissionEnd || expected.empty()) return;
+    while (!expected.empty() && expected.front() <= item.operation.submission) expected.pop_front();
+    syncExpectedLocked();
+}
+
+void RecordQueue::Expect(std::uint64_t submission) {
+    std::lock_guard lock(mutex);
+    expected.push_back(submission);
+    syncExpectedLocked();
+}
+
+std::optional<std::uint64_t> RecordQueue::ExpectedSubmission() const {
+    const auto submission = expectedSubmission.load(std::memory_order_acquire);
+    if (submission == NoSubmission) return std::nullopt;
+    return submission;
+}
+
 void RecordQueue::Push(Item item) {
     bool notify = false;
     {
@@ -91,6 +132,7 @@ std::optional<Item> RecordQueue::TryPop() {
     if (items.empty()) return std::nullopt;
     auto item = std::move(items.front());
     items.pop_front();
+    noteTakenLocked(item);
     counts.popped++;
     syncFrontLocked();
     return item;
@@ -151,6 +193,7 @@ std::optional<Item> RecordQueue::Pop(std::chrono::milliseconds wait) {
     if (items.empty()) return std::nullopt;
     auto item = std::move(items.front());
     items.pop_front();
+    noteTakenLocked(item);
     counts.popped++;
     syncFrontLocked();
     return item;

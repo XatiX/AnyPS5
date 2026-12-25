@@ -172,6 +172,42 @@ void testCloseEndsAWait() {
     Expect(!item.has_value() && std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2000), "closing the queue ends a waiting pop");
 }
 
+void testExpectedSubmissionsEndInOrder() {
+    Loop::RecordQueue queue;
+    const auto take = [&](std::uint64_t submission, OpKind kind) {
+        auto item = itemOf(0, kind);
+        item.operation.submission = submission;
+        queue.Push(std::move(item));
+        static_cast<void>(queue.TryPop());
+    };
+    Expect(!queue.ExpectedSubmission().has_value(), "a queue nobody submitted to expects nothing");
+    queue.Expect(7);
+    queue.Expect(9);
+    Expect(queue.ExpectedSubmission() == 7u, "the oldest submission is expected first");
+    take(7, OpKind::Dispatch);
+    Expect(queue.ExpectedSubmission() == 7u, "a submission stays expected until its end is taken");
+    take(7, OpKind::SubmissionEnd);
+    Expect(queue.ExpectedSubmission() == 9u, "the end of a submission uncovers the next one");
+    take(9, OpKind::SubmissionEnd);
+    Expect(!queue.ExpectedSubmission().has_value(), "nothing is expected once every submission ended");
+}
+
+void testEarlierWorkIsHeldForABoundedTime() {
+    using std::chrono::microseconds;
+    const std::chrono::steady_clock::time_point start{};
+    Loop::EarlierWork earlier(microseconds(100));
+    Expect(earlier.Holds(5, start), "newer work waits for an earlier submission");
+    Expect(earlier.Holds(5, start + microseconds(60)), "the wait goes on inside the limit");
+    earlier.Clear();
+    Expect(earlier.Holds(5, start + microseconds(500)), "time without a wait does not count");
+    Expect(!earlier.Holds(5, start + microseconds(540)), "a submission holds others for the limit in all");
+    Expect(!earlier.Holds(5, start + microseconds(550)), "a submission given up on holds nobody again");
+    Expect(earlier.Holds(6, start + microseconds(560)), "the next submission gets its own limit");
+    Expect(earlier.Holding() == 3u && earlier.GivenUp() == 1u, "waits and give-ups are counted");
+    Loop::EarlierWork off(microseconds(0));
+    Expect(!off.Holds(5, start), "a zero limit never holds");
+}
+
 }
 
 int main() {
@@ -181,6 +217,8 @@ int main() {
     testPopWaitsForAPush();
     testCloseEndsAWait();
     testCollectLeadingDraws();
+    testExpectedSubmissionsEndInOrder();
+    testEarlierWorkIsHeldForABoundedTime();
     if (failures != 0) return 1;
     std::printf("agc_unified_record_queue_tests passed\n");
     return 0;

@@ -93,6 +93,14 @@ std::chrono::microseconds passLabelDeadline() {
     }();
     return deadline;
 }
+std::chrono::microseconds earlierWorkLimit() {
+    static const auto limit = [] {
+        const char* value = std::getenv("APS5_RECODE_EARLIER_WORK_US");
+        return std::chrono::microseconds(value != nullptr ? std::strtoull(value, nullptr, 10) : 1000u);
+    }();
+    return limit;
+}
+
 std::chrono::microseconds idleSubmitDelay() {
     static const auto delay = [] {
         const char* value = std::getenv("APS5_RECODE_IDLE_SUBMIT_US");
@@ -2419,7 +2427,7 @@ void runSharedThread() {
     };
     auto now = TickClock::now();
     std::uint32_t opsSinceClock = 0;
-    std::uint32_t passOpenStreak = 0;
+    EarlierWork earlier(earlierWorkLimit());
     const bool blocks = Waits::Enabled();
     if (blocks) Graphics::Recorder::SetProgressHook(&Wake);
     for (;;) {
@@ -2476,38 +2484,26 @@ void runSharedThread() {
         }
         Runner* chosen = nullptr;
         std::uint64_t lowest = ~std::uint64_t{0};
-        Runner* passOpenRunner = nullptr;
-        if (passOpenStreak < 64u) {
-            if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
-                std::unique_lock lock(RecordMutex(), std::defer_lock);
-                if (token.owns_lock() || lock.try_lock()) {
-                    if (auto* activeRec = device->graphicsContextRef().recorder; activeRec != nullptr && activeRec->RenderPassOpen()) {
-                        for (auto* runner : held) {
-                            if (runner->Queue() == 0u && !runner->Parked()) {
-                                if (const auto front = QueueFor(0u).FrontSubmission(); front.has_value()) {
-                                    passOpenRunner = runner;
-                                    lowest = *front;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
+        for (auto* runner : held) {
+            if (runner->Parked()) continue;
+            const auto front = QueueFor(runner->Queue()).FrontSubmission();
+            if (front && *front < lowest) {
+                lowest = *front;
+                chosen = runner;
             }
         }
-        if (passOpenRunner != nullptr) {
-            chosen = passOpenRunner;
-            ++passOpenStreak;
-        } else {
-            passOpenStreak = 0;
+        bool holding = false;
+        if (chosen != nullptr) {
+            auto awaited = lowest;
             for (auto* runner : held) {
                 if (runner->Parked()) continue;
-                const auto front = QueueFor(runner->Queue()).FrontSubmission();
-                if (front && *front < lowest) {
-                    lowest = *front;
-                    chosen = runner;
-                }
+                const auto& queue = QueueFor(runner->Queue());
+                const auto expected = queue.ExpectedSubmission();
+                if (expected && *expected < awaited && !queue.FrontSubmission()) awaited = *expected;
             }
+            holding = awaited < lowest && earlier.Holds(awaited, std::chrono::steady_clock::now());
+            if (holding) chosen = nullptr;
+            else earlier.Clear();
         }
         if (chosen != nullptr) {
             auto& queue = QueueFor(chosen->Queue());
@@ -2618,7 +2614,7 @@ void runSharedThread() {
             reported = now;
             for (auto* runner : held) runner->Report();
             std::fprintf(stderr, "[recode-record-thread] stalls with every queue parked that released a held flip: %llu\n", static_cast<unsigned long long>(shared.stallReleases.load()));
-            std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()));
+            std::fprintf(stderr, "[recode-record-thread] queues %zu, operations %llu, parks %llu, resumes %llu, token yields %llu, idle sleeps %llu, holds for earlier work %llu (%llu given up)\n", held.size(), static_cast<unsigned long long>(shared.operations.load()), static_cast<unsigned long long>(shared.parks.load()), static_cast<unsigned long long>(shared.resumes.load()), static_cast<unsigned long long>(shared.yields.load()), static_cast<unsigned long long>(shared.idles.load()), static_cast<unsigned long long>(earlier.Holding()), static_cast<unsigned long long>(earlier.GivenUp()));
             if (blocks) std::fprintf(stderr, "%s\n", Waits::CensusLine().c_str());
         }
         if (auto* hook = parkedStallHook.load(std::memory_order_acquire); hook != nullptr) {
@@ -2632,6 +2628,12 @@ void runSharedThread() {
                 shared.stallReleases.fetch_add(1, std::memory_order_relaxed);
                 hook(true);
             }
+        }
+        if (holding && !ran) {
+            CommandEncoder::Flush();
+            releaseToken();
+            static_cast<void>(Waits::Spin(Waits::Kind::Record, [&] { return WakeSerial() != wakeSeen; }));
+            continue;
         }
         if (ran) continue;
         requireResidency();

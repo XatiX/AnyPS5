@@ -1141,6 +1141,7 @@ public:
         heap.reset();
         GpuImages::Install(nullptr);
         Images::LogChangedSurfaces(false);
+        Images::LogReadyImages(false);
         gpuImages.reset();
         table.reset();
         memo.reset();
@@ -1170,6 +1171,7 @@ public:
             heap = std::make_unique<Heap::VulkanHeapDevice>(*context, gpuImages != nullptr ? gpuImages->HeaderBuffer() : 0u, gpuImages != nullptr ? gpuImages->HeaderBytes() : 0u);
             GpuImages::Install(gpuImages.get());
             Images::LogChangedSurfaces(gpuImages != nullptr);
+            Images::LogReadyImages(gpuImages != nullptr);
             table = std::make_unique<Heap::SlotTable>(*heap, heap->SampledSlotCount(), heap->SamplerSlotCount(), heap->StorageSlotCount());
             memo = std::make_unique<Heap::Memo>(Events::Shared(), Events::Images());
             refill = std::make_unique<Heap::Refill>(*table, *memo, [this](const Heap::SlotRequest& request) { return image(request); }, [this](const Heap::SlotRequest& request) { return sampler(request); });

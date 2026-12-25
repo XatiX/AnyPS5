@@ -117,6 +117,7 @@ struct Surface {
     bool refreshing = false;
     std::uint64_t generation = 0;
     std::uint64_t targetGeneration = 0;
+    std::uint64_t readyGeneration = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> published{};
 
     [[nodiscard]] std::shared_ptr<void> SlotOwner() const {
@@ -206,6 +207,19 @@ private:
 void RaiseGeneration(Surface& surface);
 void LogChangedSurfaces(bool on);
 [[nodiscard]] bool HasChangedSurfaces();
+
+struct ReadyImage {
+    std::uint64_t address = 0;
+    bool depth = false;
+    std::uint32_t format = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+void LogReadyImages(bool on);
+void NoteReadyImage(const ReadyImage& image);
+[[nodiscard]] bool HasReadyImages();
+[[nodiscard]] std::vector<ReadyImage> TakeReadyImages();
 [[nodiscard]] std::vector<const void*> TakeChangedSurfaces(bool& overflowed);
 
 [[nodiscard]] inline bool Current(const Surface& surface, std::uint64_t learned) {

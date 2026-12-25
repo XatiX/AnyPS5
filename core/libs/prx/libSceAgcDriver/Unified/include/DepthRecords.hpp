@@ -41,6 +41,8 @@ struct DepthKey {
 
 [[nodiscard]] bool DepthOptimalLayoutEnabled();
 
+void NoteReadyDepth(const DepthKey& key);
+
 class DrawnPlanes {
 public:
     void Mark(VkImageAspectFlags planes) { held.fetch_or(planes, std::memory_order_relaxed); }
@@ -68,7 +70,7 @@ public:
         pendingClear = true;
         pendingClearDepth = clearDepth;
         pendingClearStencil = clearStencil;
-        initialized = true;
+        SetInitialized();
         writtenAspects.store(0u, std::memory_order_release);
         drawSerial.fetch_add(1u, std::memory_order_acq_rel);
     }
@@ -106,7 +108,9 @@ public:
     [[nodiscard]] VkImageAspectFlags TakeDrawnIn(VkImageAspectFlags planes) { return drawn.Take(planes & aspects); }
     [[nodiscard]] bool ReusedImage() const { return reusedImage; }
     [[nodiscard]] bool TakeReusedImage() { return std::exchange(reusedImage, false); }
-    void SetInitialized() { initialized = true; }
+    void SetInitialized() {
+        if (!std::exchange(initialized, true)) NoteReadyDepth(key);
+    }
     void NoteHtileWrite() { htileWritten.store(true, std::memory_order_release); }
     [[nodiscard]] bool TakeHtileWrite() { return htileWritten.exchange(false, std::memory_order_acq_rel); }
     void NoteGpuHtileWrite() { htileGpuWritten.store(true, std::memory_order_release); }
@@ -261,7 +265,7 @@ public:
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> Overlapping(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::vector<std::shared_ptr<DepthRecord>> OverlappingIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     [[nodiscard]] std::vector<std::pair<std::shared_ptr<DepthRecord>, VkImageAspectFlags>> OverlappingAspectsIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
-    std::size_t RetireOverlapping(std::uint64_t address, std::uint64_t bytes);
+    std::size_t RetireOverlapping(std::uint64_t address, std::uint64_t bytes, const DepthRecord* keep = nullptr);
     std::size_t NoteHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWrites(std::uint64_t address, std::uint64_t bytes);
     std::size_t NoteGpuHtileWritesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
