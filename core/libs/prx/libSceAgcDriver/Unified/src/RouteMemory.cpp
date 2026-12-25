@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Resolve.hpp"
 #include "prx/libSceAgcDriver/Unified/include/UploadClash.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include "prx/libSceAgcDriver/Unified/include/DepthRecords.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Images.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MetadataWatch.hpp"
@@ -137,7 +138,10 @@ struct ConsumePublishScope {
     ~ConsumePublishScope() noexcept {
         --localConsumePublishDepthTls.Get();
         activeConsumePublishes.fetch_sub(1u, std::memory_order_seq_cst);
-        if (consumePublishWaiters.load(std::memory_order_seq_cst) != 0u) activeConsumePublishes.notify_all();
+        if (consumePublishWaiters.load(std::memory_order_seq_cst) != 0u) {
+            Waits::NoteWake(Waits::Kind::Publish);
+            activeConsumePublishes.notify_all();
+        }
     }
     ConsumePublishScope(const ConsumePublishScope&) = delete;
     ConsumePublishScope& operator=(const ConsumePublishScope&) = delete;
@@ -149,6 +153,8 @@ void waitForConsumePublishes() noexcept {
     const auto localDepth = static_cast<std::uint32_t>(localConsumePublishDepthTls.Get());
     if (seen <= localDepth) return;
     if ((Loop::RecordMutex().HeldByThisThread() || GuestMemory::GpuMutex().HeldByThisThread()) && !ResidencyService::Get().PreparesOffRecordMutex()) return;
+    if (Waits::Spin(Waits::Kind::Publish, [&] { return activeConsumePublishes.load(std::memory_order_acquire) <= localDepth; })) return;
+    const auto sleptAt = Waits::Now();
     consumePublishWaiters.fetch_add(1u, std::memory_order_seq_cst);
     seen = activeConsumePublishes.load(std::memory_order_seq_cst);
     while (seen > localDepth) {
@@ -156,6 +162,7 @@ void waitForConsumePublishes() noexcept {
         seen = activeConsumePublishes.load(std::memory_order_acquire);
     }
     consumePublishWaiters.fetch_sub(1u, std::memory_order_release);
+    Waits::NoteSleep(Waits::Kind::Publish, sleptAt);
 }
 
 void consumeMemory() {

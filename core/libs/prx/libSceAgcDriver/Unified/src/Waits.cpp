@@ -65,7 +65,7 @@ Counters& of(Kind kind) {
     return counters()[static_cast<std::size_t>(kind)];
 }
 
-constexpr std::array<const char*, KindCount> KindNames{"encoder", "encoder room", "record", "lane", "lane room"};
+constexpr std::array<const char*, KindCount> KindNames{"encoder", "encoder room", "record", "lane", "lane room", "publish"};
 constexpr std::array<const char*, TimedCount> TimedNames{"guest label", "parked submit", "lock busy", "no timeline", "safety"};
 
 }

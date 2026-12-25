@@ -6,7 +6,7 @@
 
 namespace AgcDriver::Unified::Waits {
 
-enum class Kind : std::uint32_t { Encoder, EncoderRoom, Record, Lane, LaneRoom, Count };
+enum class Kind : std::uint32_t { Encoder, EncoderRoom, Record, Lane, LaneRoom, Publish, Count };
 
 enum class Timed : std::uint32_t { GuestLabel, ParkedSubmit, LockBusy, NoTimeline, Safety, Count };
 
