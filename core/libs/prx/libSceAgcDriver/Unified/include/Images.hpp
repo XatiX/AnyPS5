@@ -240,9 +240,13 @@ public:
 
 private:
     static constexpr std::size_t Words = static_cast<std::size_t>(OccupancyFlatBlocks / 64u);
+    static constexpr std::size_t ChunkBlocks = 4096u;
+    static constexpr std::size_t Chunks = static_cast<std::size_t>(OccupancyFlatBlocks / ChunkBlocks);
     void set(std::uint64_t block, bool on);
+    std::uint32_t& heldIn(std::uint64_t block);
     std::unique_ptr<std::atomic<std::uint64_t>[]> bits;
-    std::unordered_map<std::uint64_t, std::uint32_t> counts;
+    std::vector<std::unique_ptr<std::uint32_t[]>> chunks;
+    std::unordered_map<std::uint64_t, std::uint32_t> highCounts;
     std::unordered_map<std::uint64_t, std::uint32_t> high;
     std::atomic<std::size_t> highCount{0};
     std::atomic<std::uint64_t> blocks{0};

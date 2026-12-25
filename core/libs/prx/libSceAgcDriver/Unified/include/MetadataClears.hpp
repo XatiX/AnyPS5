@@ -85,7 +85,8 @@ private:
     };
 
     static constexpr std::size_t SpanBloomWords = 256u;
-    static std::uint32_t pendingBit(std::uint64_t address) { return static_cast<std::uint32_t>(((address >> 12u) * 0x9e3779b97f4a7c15ull) >> 54u); }
+    static constexpr std::size_t PendingBits = 16384u;
+    static std::uint32_t pendingBit(std::uint64_t address, std::uint64_t bytes) { return static_cast<std::uint32_t>((((address >> 8u) + bytes * 0xbf58476d1ce4e5b9ull) * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t spanBloomBit1(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0x9e3779b97f4a7c15ull) >> 50u); }
     static std::uint32_t spanBloomBit2(std::uint64_t page64k) { return static_cast<std::uint32_t>((page64k * 0xbf58476d1ce4e5b9ull) >> 50u); }
     static std::uint32_t regionBloomBit1(std::uint64_t region2m) { return static_cast<std::uint32_t>((region2m * 0x9e3779b97f4a7c15ull) >> 50u); }
@@ -171,8 +172,8 @@ private:
     MetadataCounts counts;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
     std::shared_ptr<std::atomic<std::uint64_t>> mixedKeys = std::make_shared<std::atomic<std::uint64_t>>(0);
-    std::vector<std::uint64_t> pendingTargets;
-    std::array<std::atomic<std::uint64_t>, 16> pendingMask{};
+    std::array<std::uint16_t, PendingBits> pendingHeld{};
+    std::array<std::atomic<std::uint64_t>, PendingBits / 64u> pendingMask{};
     std::atomic<std::uint32_t> pendingCount{0};
     std::atomic<std::uint64_t> pendingGeneration{0};
     std::atomic<std::uint64_t> spanMin{~std::uint64_t{0}};

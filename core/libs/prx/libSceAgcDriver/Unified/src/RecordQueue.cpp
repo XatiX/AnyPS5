@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Waits.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -230,12 +231,33 @@ QueueCounts RecordQueue::Counts() const {
 }
 
 RecordQueue& QueueFor(std::uint32_t queue) {
+    struct Entry {
+        std::uint32_t id = 0;
+        RecordQueue items;
+    };
+    static constexpr std::size_t KnownQueues = 64u;
     static SrwMutex queuesMutex;
-    static std::map<std::uint32_t, std::unique_ptr<RecordQueue>> queues;
+    static std::map<std::uint32_t, std::unique_ptr<Entry>> queues;
+    static std::array<std::atomic<Entry*>, KnownQueues> known{};
+    const auto first = static_cast<std::size_t>((queue * 0x9e3779b9u) >> 26u);
+    for (std::size_t step = 0; step < KnownQueues; ++step) {
+        auto* entry = known[(first + step) % KnownQueues].load(std::memory_order_acquire);
+        if (entry == nullptr) break;
+        if (entry->id == queue) return entry->items;
+    }
     std::lock_guard lock(queuesMutex);
     auto& held = queues[queue];
-    if (held == nullptr) held = std::make_unique<RecordQueue>();
-    return *held;
+    if (held == nullptr) {
+        held = std::make_unique<Entry>();
+        held->id = queue;
+        for (std::size_t step = 0; step < KnownQueues; ++step) {
+            auto& slot = known[(first + step) % KnownQueues];
+            if (slot.load(std::memory_order_relaxed) != nullptr) continue;
+            slot.store(held.get(), std::memory_order_release);
+            break;
+        }
+    }
+    return held->items;
 }
 
 bool OwnsLoop() {

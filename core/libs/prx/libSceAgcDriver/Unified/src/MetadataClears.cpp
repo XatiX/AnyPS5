@@ -917,24 +917,18 @@ void MetadataClears::setPending(std::uint64_t address, Target& target, bool dcc,
     const bool after = dcc || cmask;
     if (!after) target.pendingWrites.clear();
     if (!before && after) {
-        pendingTargets.push_back(address);
-        const auto bit = pendingBit(address);
-        pendingMask[bit >> 6u].fetch_or(std::uint64_t{1} << (bit & 63u), std::memory_order_release);
+        const auto bit = pendingBit(address, target.bytes);
+        if (pendingHeld[bit]++ == 0u) pendingMask[bit >> 6u].fetch_or(std::uint64_t{1} << (bit & 63u), std::memory_order_release);
         pendingCount.fetch_add(1u, std::memory_order_release);
     } else if (before && !after) {
-        std::erase(pendingTargets, address);
-        std::array<std::uint64_t, 16> mask{};
-        for (const auto addr : pendingTargets) {
-            const auto bit = pendingBit(addr);
-            mask[bit >> 6u] |= std::uint64_t{1} << (bit & 63u);
-        }
-        for (std::size_t word = 0; word < mask.size(); ++word) pendingMask[word].store(mask[word], std::memory_order_release);
+        const auto bit = pendingBit(address, target.bytes);
+        if (--pendingHeld[bit] == 0u) pendingMask[bit >> 6u].fetch_and(~(std::uint64_t{1} << (bit & 63u)), std::memory_order_release);
         pendingCount.fetch_sub(1u, std::memory_order_release);
     }
 }
 
 bool MetadataClears::Pending(std::uint64_t target, std::uint64_t bytes) const {
-    const auto bit = pendingBit(target);
+    const auto bit = pendingBit(target, bytes);
     if ((pendingMask[bit >> 6u].load(std::memory_order_acquire) & (std::uint64_t{1} << (bit & 63u))) == 0u) return false;
     std::shared_lock lock(mutex);
     const auto found = targets.find(target);

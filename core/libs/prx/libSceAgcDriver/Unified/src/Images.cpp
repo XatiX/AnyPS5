@@ -1202,7 +1202,14 @@ std::vector<const void*> TakeChangedSurfaces(bool& overflowed) {
     return std::exchange(log.surfaces, {});
 }
 
-Occupancy::Occupancy() : bits(new std::atomic<std::uint64_t>[Words]()) {}
+Occupancy::Occupancy() : bits(new std::atomic<std::uint64_t>[Words]()), chunks(Chunks) {}
+
+std::uint32_t& Occupancy::heldIn(std::uint64_t block) {
+    if (block >= OccupancyFlatBlocks) return highCounts[block];
+    auto& chunk = chunks[static_cast<std::size_t>(block / ChunkBlocks)];
+    if (chunk == nullptr) chunk = std::make_unique<std::uint32_t[]>(ChunkBlocks);
+    return chunk[static_cast<std::size_t>(block % ChunkBlocks)];
+}
 
 void Occupancy::set(std::uint64_t block, bool on) {
     if (block < OccupancyFlatBlocks) {
@@ -1225,7 +1232,7 @@ void Occupancy::Add(std::uint64_t address, std::uint64_t bytes) {
     std::size_t pendingWord = 0u;
     std::uint64_t pendingMask = 0u;
     for (auto block = first; block <= last; ++block) {
-        if (counts[block]++ != 0u) continue;
+        if (heldIn(block)++ != 0u) continue;
         ++added;
         if (block < OccupancyFlatBlocks) {
             const auto word = static_cast<std::size_t>(block / 64u);
@@ -1252,10 +1259,13 @@ void Occupancy::Remove(std::uint64_t address, std::uint64_t bytes) {
     std::size_t pendingWord = 0u;
     std::uint64_t pendingMask = 0u;
     for (auto block = first; block <= last; ++block) {
-        const auto found = counts.find(block);
-        if (found == counts.end()) continue;
-        if (--found->second != 0u) continue;
-        counts.erase(found);
+        auto& held = heldIn(block);
+        if (held == 0u) {
+            if (block >= OccupancyFlatBlocks) highCounts.erase(block);
+            continue;
+        }
+        if (--held != 0u) continue;
+        if (block >= OccupancyFlatBlocks) highCounts.erase(block);
         ++removed;
         if (block < OccupancyFlatBlocks) {
             const auto word = static_cast<std::size_t>(block / 64u);
