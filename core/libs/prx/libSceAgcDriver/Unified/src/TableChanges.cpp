@@ -32,6 +32,13 @@ bool ChangeFeed::watches(std::uint64_t begin, std::uint64_t end) const {
 
 void ChangeFeed::Watch(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return;
+    if (!watching) {
+        if (follows) {
+            next = log.NotesTaken();
+            forgotten = next;
+        }
+        watching = true;
+    }
     log.Watch(address, bytes);
     const auto first = address / BlockBytes;
     const auto count = std::min<std::uint64_t>((address + bytes - 1u) / BlockBytes - first + 1u, Blocks);
@@ -102,6 +109,11 @@ void ChangeFeed::add(std::uint64_t begin, std::uint64_t end, std::uint64_t posit
 std::uint64_t ChangeFeed::Pull() {
     if (!follows) return 0u;
     const auto end = log.NotesTaken();
+    if (!watching) {
+        next = end;
+        forgotten = end;
+        return next;
+    }
     if (end - next > Events::ChangeLog::NotesKept / 2u) {
         counts.lost += end - next;
         clear();

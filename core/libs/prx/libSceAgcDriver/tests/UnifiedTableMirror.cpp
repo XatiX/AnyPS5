@@ -513,6 +513,28 @@ void testChangeFeedForgetsHonestly() {
     Expect(!feed.Knows(full) && feed.Knows(late) && feed.Counts().lost != 0u, "a feed that fell far behind starts over");
 }
 
+void testChangeFeedSkipsNotesBeforeFirstWatch() {
+    Events::ChangeLog log;
+    Tables::ChangeFeed feed(log);
+    for (std::uint64_t note = 0; note < Events::ChangeLog::NotesKept + 100u; ++note) static_cast<void>(log.Note(0x900000000ull, 0x10u));
+    const auto before = feed.Pull();
+    Expect(feed.Counts().lost == 0u && feed.Counts().notes == 0u && feed.Knows(before), "pulling before any watch advances cleanly without reporting lost notes");
+
+    Events::ChangeLog log2;
+    Tables::ChangeFeed feed2(log2);
+    for (std::uint64_t note = 0; note < Events::ChangeLog::NotesKept + 100u; ++note) static_cast<void>(log2.Note(0x900000000ull, 0x10u));
+    const auto watchedAt = log2.NotesTaken();
+    feed2.Watch(0x200000000ull, 0x10000u);
+    static_cast<void>(log2.Note(0x200000000ull, 0x10u));
+    const auto after = feed2.Pull();
+    Expect(feed2.Counts().lost == 0u && feed2.Counts().kept == 1u && feed2.Knows(watchedAt) && after == watchedAt + 1u, "first watch starts at the current log tail without false lost notes");
+    bool sawWatched = false;
+    feed2.Since(watchedAt, [&](std::uint64_t begin, std::uint64_t end, std::uint64_t) {
+        if (begin <= 0x200000000ull && end > 0x200000000ull) sawWatched = true;
+    });
+    Expect(sawWatched, "notes recorded after the first watch are reported");
+}
+
 void testInheritedTablesMatchShiftedAndAlternating() {
     Fixture fixture(512u);
     std::string reason;
@@ -1195,6 +1217,7 @@ int main() {
     testElementIndexReportsChanges();
     testChangeFeedReportsEveryNoteOverATable();
     testChangeFeedForgetsHonestly();
+    testChangeFeedSkipsNotesBeforeFirstWatch();
     testReleasedTablesAreDropped();
     testBoundedSpansMergeSmallestGaps();
     testQuietRegionsSkipSpanQueries();

@@ -57,6 +57,7 @@ private:
 
     const Events::ChangeLog& log;
     bool follows = false;
+    bool watching = false;
     std::uint64_t next = 0;
     std::uint64_t forgotten = 0;
     std::uint32_t newest = None;
