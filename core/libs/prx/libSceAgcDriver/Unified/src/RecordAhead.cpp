@@ -162,6 +162,7 @@ std::size_t Feed::Take(std::vector<Entry>& out, std::size_t limit) {
 std::size_t Feed::TakeKept(std::uint64_t floor, std::vector<Entry>& out) {
     const auto passed = popped.load(std::memory_order_acquire);
     while (!kept.empty() && kept.front().index < passed) kept.pop_front();
+    if (held.load(std::memory_order_seq_cst)) return 0;
     if (floor == keptFloor) return 0;
     keptFloor = floor;
     const auto count = kept.size();

@@ -345,6 +345,23 @@ void testKeptWorkIsLookedAtOncePerFloor() {
     Expect(feed.TakeKept(9, again) == 0 && again.size() == 2, "work that was not kept again is gone");
 }
 
+void testKeptWorkRespectsHold() {
+    static const int slot = 0;
+    Loop::RecordQueue queue;
+    RecordAhead::Feed feed;
+    queue.FeedAhead(&feed);
+    queue.Push(workOf(0, OpKind::Draw, slot));
+    queue.Push(workOf(1, OpKind::Draw, slot));
+    std::vector<RecordAhead::Entry> taken;
+    std::vector<RecordAhead::Entry> again;
+    Expect(feed.Take(taken, 16) == 2 && feed.TakeKept(7, again) == 0, "kept entries start at the current floor");
+    for (auto& entry : taken) feed.Keep(std::move(entry));
+    queue.HoldAhead(true);
+    Expect(feed.TakeKept(8, again) == 0 && again.empty(), "held feed does not release kept entries when floor rises");
+    queue.HoldAhead(false);
+    Expect(feed.TakeKept(8, again) == 2 && again[0].index == 0 && again[1].index == 1, "unholding releases kept entries for the raised floor");
+}
+
 void testAFoundPipelineStaysWithItsOperation() {
     const auto make = [](std::uint64_t hash) {
         auto found = std::make_unique<RecordAhead::FoundPipeline>();
@@ -564,6 +581,7 @@ int main() {
     testAheadTakesWorkUpToARenderingWait();
     testAheadPassesLabelWaits();
     testKeptWorkIsLookedAtOncePerFloor();
+    testKeptWorkRespectsHold();
     testAFoundPipelineStaysWithItsOperation();
     testAheadKeepsItsLead();
     testAheadBesideAProducerAndAConsumer();
