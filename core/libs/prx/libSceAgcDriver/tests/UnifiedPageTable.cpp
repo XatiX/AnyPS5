@@ -844,6 +844,9 @@ void testAlreadyCheckedInAndLoopHooks() {
     bool skippedBusy = false;
     table.DirtyRangesIn(span0, true, dirtyOut, quietCount, lockedCount, 14u, &skippedBusy);
     Expect(dirtyOut.empty() && quietCount == 1u && lockedCount == 0u && skippedBusy, "DirtyRangesIn skips busy-checked page in matching epoch");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span1{{{Base + PageBytes, PageBytes}}};
+    table.DirtyRangesIn(span1, true, dirtyOut, quietCount, lockedCount, 14u, &skippedBusy);
+    Expect(dirtyOut.empty() && quietCount == 2u && lockedCount == 0u && !skippedBusy, "DirtyRangesIn ignores busy-checked sibling page outside queried range");
     table.DirtyRangesIn(span0, true, dirtyOut, quietCount, lockedCount, 15u, &skippedBusy);
     Expect(dirtyOut.size() == 1u && lockedCount == 1u && !skippedBusy, "DirtyRangesIn reports busy page dirty in newer epoch");
     changes.clear();
