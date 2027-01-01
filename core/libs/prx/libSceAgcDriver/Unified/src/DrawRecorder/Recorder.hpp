@@ -1276,7 +1276,7 @@ private:
     }
 
     bool keepsBlockTexels(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key);
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr);
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr, std::optional<Images::StorageShape> blockStorageShape = std::nullopt);
     std::string writeBacksByAskText() const;
     bool overlapsDrawTargets(const Images::Surface& record) const;
     void noteDrawTargets(const Resolve::ResolvedDraw& work);

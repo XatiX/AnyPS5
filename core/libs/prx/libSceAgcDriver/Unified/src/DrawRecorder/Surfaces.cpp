@@ -468,7 +468,7 @@ inline bool DrawRecorder::keepsBlockTexels(const std::vector<std::shared_ptr<Ima
     return holdsBlockTexels(key);
 }
 
-inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer, Absorbed* absorbed, bool* replaced, bool deferDrain, bool* skippedGpuNewer, bool keepOverlapping, std::uint64_t* skippedStamp) {
+inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer, Absorbed* absorbed, bool* replaced, bool deferDrain, bool* skippedGpuNewer, bool keepOverlapping, std::uint64_t* skippedStamp, std::optional<Images::StorageShape> blockStorageShape) {
     auto ownedMark = TickClock::now();
     auto& overlapping = ownedOverlapScratch;
     struct OverlapGuard {
@@ -484,8 +484,17 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
         totals.ownedCounts[part]++;
     };
     askWrites = replaced != nullptr;
+    const auto blockTexelMatch = [&](const Images::Surface& record) {
+        if (!blockStorageShape.has_value() || !Graphics::IsBlockCompressed(record.key.format) || Graphics::IsBlockCompressed(key.format)) return false;
+        if (!Images::SameBlockTexels(record.key, key) || record.key.tileMode != key.tileMode || record.key.pipeBankXor != key.pipeBankXor) return false;
+        const auto flat = [](std::uint32_t dim) { return dim == static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) || dim == static_cast<std::uint32_t>(Graphics::TextureDimension::k2DArray); };
+        if (record.key.dimension != key.dimension && !(flat(record.key.dimension) && flat(key.dimension) && record.key.depth == key.depth)) return false;
+        if (record.key.dimension == key.dimension && record.key.depth != key.depth) return false;
+        const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record.device.get());
+        return vulkan != nullptr && vulkan->AcceptsBlockTexelStorage(key.format, *blockStorageShape);
+    };
     for (const auto& record : overlapping) {
-        if (!record->seeded || record->retired || !Images::SameBacking(record->key, key)) continue;
+        if (!record->seeded || record->retired || (!Images::SameBacking(record->key, key) && !blockTexelMatch(*record))) continue;
         table.Touch(*record);
         if (table.RefreshIfChanged(record)) {
             totals.recordsRefreshed++;

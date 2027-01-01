@@ -219,7 +219,13 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context
             }
         }
     }
-    auto record = ownedRecord(context, *table, surface, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable);
+    std::optional<Images::StorageShape> blockStorageShape;
+    if (!wide && (request.flags & Heap::RequestFlag::Atomic) == 0u && request.kind > Heap::LastSampledKind) {
+        const auto shape = (request.kind - Heap::LastSampledKind - 1u) % 7u;
+        if (shape == 2u) blockStorageShape = Images::StorageShape::Flat;
+        else if (shape == 3u) blockStorageShape = Images::StorageShape::Array;
+    }
+    auto record = ownedRecord(context, *table, surface, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable, nullptr, blockStorageShape);
     totals.storageSplit[1] += elapsed(missMark);
     missMark = TickClock::now();
     bool created = false;

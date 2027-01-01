@@ -81,6 +81,8 @@ public:
     }
     [[nodiscard]] bool TakeRecycled() { return recycled.exchange(false, std::memory_order_acq_rel); }
     [[nodiscard]] bool Compressed() const { return compressed; }
+    [[nodiscard]] bool BlockStorage() const { return blockStorage; }
+    [[nodiscard]] bool AcceptsBlockTexelStorage(std::uint32_t guestFormat, StorageShape shape) const;
     void SetInitialized() {
         pendingClear.store(false, std::memory_order_release);
         initialized.store(true, std::memory_order_release);

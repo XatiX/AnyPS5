@@ -595,6 +595,13 @@ VkFormat Atomic64StorageFormat(const Graphics::Context& context) {
     return (properties.optimalTilingFeatures & required) == required ? format : VK_FORMAT_UNDEFINED;
 }
 
+bool VulkanSurface::AcceptsBlockTexelStorage(std::uint32_t guestFormat, StorageShape shape) const {
+    if (!blockStorage) return false;
+    if (shape != StorageShape::Flat && !(shape == StorageShape::Array && context.blockTexelViewMultipleLayers)) return false;
+    const auto storageFormat = linearStorageFormat(Graphics::ResolveTextureFormat(guestFormat));
+    return storageFormat != VK_FORMAT_UNDEFINED && storageFormat == blockStorageView(format);
+}
+
 VkImageView VulkanSurface::ShapedStorageView(std::uint32_t level, StorageShape shape, bool uintView, bool atomic, std::string& reason, std::uint32_t layer, std::uint32_t guestFormat, bool atomic64) {
     if (compressed && !blockStorage) {
         reason = "storage view of a compressed surface";
