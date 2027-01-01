@@ -45,6 +45,9 @@
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#ifdef __linux__
+#include "prx/libc/include/General.hpp"
+#endif
 
 namespace AgcDriver::Unified {
 
@@ -140,7 +143,7 @@ std::atomic<std::uint64_t> faultProtectNanoseconds{0};
 std::atomic<std::uint64_t> lockFreeWrites{0};
 
 bool probesBeforeGuardedHash() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     return false;
 #else
     return true;

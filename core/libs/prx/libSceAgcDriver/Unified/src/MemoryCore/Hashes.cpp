@@ -57,9 +57,7 @@ bool MemoryCore::hashBytes(const std::byte* data, std::uint64_t& hash, bool guar
 bool MemoryCore::readVertexHash(VertexPageHashes& cache, std::uint64_t page, std::uint64_t& hash) {
     auto& entry = cache.entries[page % VertexPageHashes::Slots];
     VertexPageHashes::Words current;
-    const iovec local{current.data(), PageBytes};
-    const iovec remote{reinterpret_cast<void*>(page * PageBytes), PageBytes};
-    if (::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(PageBytes)) {
+    if (!tryCopyGuest(page * PageBytes, current.data(), PageBytes)) {
         entry.page = 0;
         return false;
     }
@@ -80,6 +78,11 @@ bool MemoryCore::readVertexHash(VertexPageHashes& cache, std::uint64_t page, std
 
 bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk, bool guarded) {
     if (page == 0u) return false;
+#ifdef __linux__
+    static_cast<void>(walk);
+    std::array<std::byte, PageBytes> copy;
+    return tryCopyGuest(page * PageBytes, copy.data(), copy.size()) && hashBytes(copy.data(), hash, guarded);
+#else
 #ifndef _WIN32
     const bool readable = Protector::probe(page * PageBytes, walk);
     if (!readable) return false;
@@ -88,6 +91,7 @@ bool MemoryCore::tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector:
 #endif
     const bool ok = hashBytes(reinterpret_cast<const std::byte*>(page * PageBytes), hash, guarded);
     return ok;
+#endif
 }
 
 bool MemoryCore::TryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes) {
@@ -100,6 +104,9 @@ bool MemoryCore::tryCopyGuest(std::uint64_t address, void* destination, std::siz
 #ifdef _WIN32
     const ProbeReadGuard guard;
     return GuestArena::GuestArenaCopyGuarded_nid_no_patch(static_cast<std::uintptr_t>(address), destination, bytes);
+#elif defined(__linux__)
+    const ProbeReadGuard guard;
+    return GuestCopyInUnsynced_nid_no_patch(destination, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes);
 #else
     if (!Protector::Readable(address) || !Protector::Readable(address + bytes - 1u)) return false;
     std::memcpy(destination, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes);

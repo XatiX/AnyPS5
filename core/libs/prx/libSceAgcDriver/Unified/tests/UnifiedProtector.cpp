@@ -64,6 +64,26 @@ bool fakeTracker(std::uintptr_t address, std::size_t bytes, std::uint32_t protec
 }
 
 #ifdef __linux__
+void testGuardedCopyStopsAtUnreadablePages() {
+    auto* data = static_cast<std::byte*>(::mmap(nullptr, 4u * PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Expect(data != MAP_FAILED, "guarded copy fixture mapped");
+    if (data == MAP_FAILED) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(data);
+    std::memset(data, 0x3c, PageBytes);
+    std::memset(data + PageBytes, 0xa5, PageBytes);
+    std::vector<std::byte> copied(PageBytes + 137u);
+    Expect(MemoryCore::TryCopyGuest(base + 17u, copied.data(), copied.size()), "a copy across two readable pages");
+    Expect(copied.front() == std::byte{0x3c} && copied.back() == std::byte{0xa5}, "the copied bytes");
+    Expect(::mprotect(data + 2u * PageBytes, PageBytes, PROT_NONE) == 0, "take the third page's access");
+    Expect(!MemoryCore::TryCopyGuest(base + 2u * PageBytes, copied.data(), 64u), "no copy from a page without access");
+    Expect(!MemoryCore::TryCopyGuest(base + PageBytes + 100u, copied.data(), PageBytes), "no copy that runs into a page without access");
+    Expect(::munmap(data + 3u * PageBytes, PageBytes) == 0, "unmap the fourth page");
+    Expect(!MemoryCore::TryCopyGuest(base + 3u * PageBytes, copied.data(), PageBytes), "no copy from an unmapped page");
+    Expect(::mprotect(data + 2u * PageBytes, PageBytes, PROT_READ) == 0, "give the third page's access back");
+    Expect(MemoryCore::TryCopyGuest(base + 2u * PageBytes, copied.data(), PageBytes), "a copy once the page is readable again");
+    ::munmap(data, 3u * PageBytes);
+}
+
 void testRepeatedVertexHashes() {
     auto* data = static_cast<unsigned char*>(::mmap(nullptr, PageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Expect(data != MAP_FAILED, "vertex hash fixture mapped");
@@ -1509,6 +1529,7 @@ int main() {
     testBusyChangedInEpochStaysUnchecked();
     testRegionFaultIsolationAndDirtyRangesNarrowing();
 #ifdef __linux__
+    testGuardedCopyStopsAtUnreadablePages();
     testRepeatedVertexHashes();
 #endif
 #ifdef _WIN32
