@@ -1269,7 +1269,7 @@ private:
     bool keepsOverwritten(const Heap::SlotRequest& request, Images::SurfaceTable* table, std::uint64_t& stamp, Images::SurfaceKey& shape);
     static bool layerRunIn(const Images::Surface& record, const Images::SurfaceKey& key, std::uint32_t& first);
     void absorbLayers(const Context& context, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, const Absorbed& absorbed);
-    bool replacesWrittenShapes(Images::SurfaceTable& table, const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key);
+    std::uint8_t replacesWrittenShapes(Images::SurfaceTable& table, const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key);
 
     bool holdsBlockTexels(const Images::SurfaceKey& key) const {
         return !blockTexelPlaces.empty() && blockTexelPlaces.contains({key.address, key.bytes, key.width, key.height});

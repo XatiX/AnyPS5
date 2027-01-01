@@ -2734,7 +2734,7 @@ VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<cons
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
     overlapped = joinsRun(queueKey, owners, accesses, imageReader, barrierEpoch);
     if (!overlapped) {
-        if (queueKey != 0 && open != nullptr && open->deferredDispatchQueue == queueKey && !open->renderPass.open && !open->run.open && open->afterRun.empty()) {
+        if (queueKey != 0 && open != nullptr && open->deferredDispatchQueue != 0 && !open->renderPass.open && !open->run.open && open->afterRun.empty()) {
             flushDeferredDispatchComputeOnly();
             if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
             if (coveredStages != nullptr) *coveredStages = open->coveredStages;

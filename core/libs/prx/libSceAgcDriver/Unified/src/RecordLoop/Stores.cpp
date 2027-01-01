@@ -22,7 +22,8 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
         recent[recentNext++ % recent.size()] = {address, std::min<std::size_t>(bytes.size(), 8u), value};
         if (FrameTimeline::Tracing()) FrameTimeline::Trace(FrameTimeline::Event::LabelRecorded, address, value);
     }
-    totals().labels.fetch_add(1, std::memory_order_relaxed);
+    if (inRow) ++rowLabels;
+    else totals().labels.fetch_add(1, std::memory_order_relaxed);
     if (inStream && bytes.size() <= GpuStoreLimit && address % 4u == 0u && bytes.size() % 4u == 0u && !bytes.empty()) {
         if (Record::StoreToMirror(context, *context.recorder, address, bytes, stamp, queue) == 0) {
             dropPendingLabel(address, bytes.size());
@@ -227,7 +228,8 @@ inline void Runner::timestamp(VulkanDevice& device, const Pm4::TimestampWrite& w
     stamp.serial = Labels::Table().ReserveTimestamp(write.address, write.bytes, MemoryCore::Get().BusyCheckFloor());
     notePendingLabel(write.address, write.bytes);
     list->AddStamp(context, write.address, write.bytes, storeOpcode, stamp);
-    totals().labels.fetch_add(1, std::memory_order_relaxed);
+    if (inRow) ++rowLabels;
+    else totals().labels.fetch_add(1, std::memory_order_relaxed);
     totals().timestamps.fetch_add(1, std::memory_order_relaxed);
     submitSoon(recorder);
 }
@@ -262,7 +264,8 @@ inline void Runner::store(VulkanDevice& device, const Item& item) {
         std::unique_lock<RecordMutexType> lock(RecordMutex(), std::defer_lock);
         if (!inRow) lock.lock();
         const auto& context = device.graphicsContextRef();
-        totals().sampleDumps.fetch_add(1, std::memory_order_relaxed);
+        if (inRow) ++rowSampleDumps;
+        else totals().sampleDumps.fetch_add(1, std::memory_order_relaxed);
         const auto address = item.operation.address;
         if (const auto landing = Record::RecordSampleDump(context, *context.recorder, address, Pm4::SampleDumpBytes, item.sampleDumpBlocks)) {
             auto* list = landingList(context, Joining::Samples);
@@ -332,7 +335,8 @@ inline void Runner::store(VulkanDevice& device, const Item& item) {
     }
     if (opcode == 0x46u) {
         if (!Pm4::SampleDump(item.words)) return;
-        totals().sampleDumps.fetch_add(1, std::memory_order_relaxed);
+        if (inRow) ++rowSampleDumps;
+        else totals().sampleDumps.fetch_add(1, std::memory_order_relaxed);
         const auto address = Pm4::SampleDumpAddress(item.words);
         if (const auto landing = Record::RecordSampleDump(context, *context.recorder, address, Pm4::SampleDumpBytes, item.sampleDumpBlocks)) {
             auto* list = landingList(context, Joining::Samples);

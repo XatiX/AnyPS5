@@ -22,7 +22,11 @@ public:
     Row(const Row&) = delete;
     Row& operator=(const Row&) = delete;
     ~Row() {
-        if (std::exchange(runner.owesWake, false)) Wake();
+        flushRowCounters();
+        if (std::exchange(runner.owesWake, false)) {
+            Wake();
+            notifyLabelWaiters();
+        }
     }
 
     [[nodiscard]] std::span<const Record::RunDraw> Draws() const { return std::span(run).first(count); }
@@ -45,7 +49,11 @@ public:
     }
 
     void Leave(std::size_t recorded) {
-        if (std::exchange(runner.owesWake, false)) Wake();
+        flushRowCounters();
+        if (std::exchange(runner.owesWake, false)) {
+            Wake();
+            notifyLabelWaiters();
+        }
         if (reached != recorded) runner.drawnSinceSeal = true;
         const auto done = std::max<std::size_t>(passed, behind(recorded));
         if (done == 0u) return;
@@ -56,6 +64,11 @@ public:
 
 private:
     static constexpr std::size_t MostStores = 4 * Record::MostRunDraws;
+
+    void flushRowCounters() {
+        if (const auto n = std::exchange(runner.rowLabels, 0u); n != 0u) totals().labels.fetch_add(n, std::memory_order_relaxed);
+        if (const auto n = std::exchange(runner.rowSampleDumps, 0u); n != 0u) totals().sampleDumps.fetch_add(n, std::memory_order_relaxed);
+    }
 
     [[nodiscard]] std::size_t behind(std::size_t index) const { return index < 2u ? 0u : places[index - 1u] + 1u; }
 

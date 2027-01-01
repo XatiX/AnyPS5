@@ -431,30 +431,51 @@ inline void DrawRecorder::absorbLayers(const Context& context, Images::SurfaceTa
     if (copied) markRecordWritten(*context.recorder, table, *record);
 }
 
-inline bool DrawRecorder::replacesWrittenShapes(Images::SurfaceTable& table, const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
+inline std::uint8_t DrawRecorder::replacesWrittenShapes(Images::SurfaceTable& table, const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
     bool any = false;
+    bool allContained = true;
+    const auto keyEnd = key.address + key.bytes;
     for (const auto& record : overlapping) {
         if (!record->seeded || record->retired) continue;
         std::uint32_t first = 0;
         if (layerRunIn(*record, key, first)) {
             totals.shapesKeptForLayers++;
-            return false;
+            return 0u;
         }
         if (!record->gpuNewer) {
             totals.shapesKeptCpuContent++;
-            return false;
+            return 0u;
         }
         if (table.ChangedWithoutOwnerSinceWrite(*record)) {
             totals.shapesKeptChanged++;
-            return false;
+            return 0u;
         }
-        if (record->key.address < key.address || record->key.address + record->key.bytes > key.address + key.bytes) {
-            totals.shapesKeptPartial++;
-            return false;
+        if (record->key.address < key.address || record->key.address + record->key.bytes > keyEnd) {
+            allContained = false;
         }
         any = true;
     }
-    return any;
+    if (!any) return 0u;
+    if (allContained) return 1u;
+    if (key.bytes != 0u) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        spans.reserve(overlapping.size());
+        for (const auto& record : overlapping) {
+            if (!record->seeded || record->retired) continue;
+            const auto lo = std::max(record->key.address, key.address);
+            const auto hi = std::min(record->key.address + record->key.bytes, keyEnd);
+            if (lo < hi) spans.emplace_back(lo, hi);
+        }
+        if (spans.size() > 1u) std::ranges::sort(spans);
+        std::uint64_t reach = key.address;
+        for (const auto& [lo, hi] : spans) {
+            if (lo > reach) break;
+            if (hi > reach) reach = hi;
+        }
+        if (reach >= keyEnd) return 2u;
+    }
+    totals.shapesKeptPartial++;
+    return 0u;
 }
 
 inline bool DrawRecorder::keepsBlockTexels(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key) {
@@ -520,7 +541,8 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
     }
     if (replaced == nullptr) totals.shapesReadFirst++;
     const bool blockTexels = keepsBlockTexels(overlapping, key);
-    if (replaced != nullptr && !blockTexels && replacesWrittenShapes(table, overlapping, key)) {
+    const std::uint8_t replaceMode = (replaced != nullptr && !blockTexels) ? replacesWrittenShapes(table, overlapping, key) : 0u;
+    if (replaceMode == 1u) {
         if (!pendingGhosts.empty()) {
             const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
             clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
@@ -536,7 +558,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
         noteOwned(3);
         return nullptr;
     }
-    const bool willStartCleared = replaced != nullptr && !blockTexels && writtenByCard(key);
+    const bool willStartCleared = replaceMode == 2u || (replaced != nullptr && !blockTexels && writtenByCard(key));
     if (willStartCleared && !pendingGhosts.empty()) {
         const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
         clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));

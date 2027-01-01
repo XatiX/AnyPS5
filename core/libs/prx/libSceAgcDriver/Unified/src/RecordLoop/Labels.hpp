@@ -67,15 +67,21 @@ LabelChanges& labelChanges() {
     return held;
 }
 
-void noteLabelChange(bool wake = true) {
+void notifyLabelWaiters() {
     auto& changes = labelChanges();
-    changes.serial.fetch_add(1);
-    if (wake) Wake();
-    if (changes.waiters.load() == 0u) return;
+    if (changes.waiters.load(std::memory_order_acquire) == 0u) return;
     {
         std::lock_guard lock(changes.mutex);
     }
     changes.changed.notify_all();
+}
+
+void noteLabelChange(bool wake = true) {
+    auto& changes = labelChanges();
+    changes.serial.fetch_add(1, std::memory_order_release);
+    if (!wake) return;
+    Wake();
+    notifyLabelWaiters();
 }
 
 void dropPendingLabel(std::uint64_t address, std::uint64_t bytes) {
