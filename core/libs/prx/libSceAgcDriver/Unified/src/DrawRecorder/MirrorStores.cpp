@@ -90,8 +90,32 @@ static const std::shared_ptr<SampleSlots>& freeSampleSlots(const Context& contex
 }
 
 std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
+    struct SampleMirrorCache {
+        std::uint64_t page = 0;
+        std::uint64_t mirror = 0;
+        std::uint64_t removals = ~std::uint64_t{0};
+    };
+    static FastTls<std::array<SampleMirrorCache, 16>> cacheTls;
     auto& residency = ResidencyService::Get();
-    auto mirror = residency.TranslateMapped(address, bytes);
+    std::uint64_t mirror = 0;
+    const auto page = address & ~std::uint64_t{4095u};
+    const bool singlePage = bytes != 0u && ((address + bytes - 1u) & ~std::uint64_t{4095u}) == page;
+    const auto removals = residency.Removals();
+    if (singlePage) {
+        auto& entry = cacheTls.Get()[static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 60u)];
+        if (entry.page == page && entry.removals == removals && entry.mirror != 0u) {
+            mirror = entry.mirror + (address - page);
+        } else {
+            const auto pageMirror = residency.TranslateMapped(page, 4096u);
+            if (pageMirror != 0u && residency.Removals() == removals) {
+                entry = {page, pageMirror, removals};
+                mirror = pageMirror + (address - page);
+            }
+        }
+    }
+    if (mirror == 0u) {
+        mirror = residency.TranslateMapped(address, bytes);
+    }
     if (mirror == 0u) {
         const auto span = residency.MirrorSpan(address, bytes);
         mirror = span ? span->address : 0u;

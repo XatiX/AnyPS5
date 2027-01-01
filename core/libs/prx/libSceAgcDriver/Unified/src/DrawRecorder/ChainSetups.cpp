@@ -152,6 +152,8 @@ inline void DrawRecorder::takeNotes(std::uint64_t since) {
 }
 
 inline void DrawRecorder::dropBase() {
+    passStartHandoff.offer = nullptr;
+    passStartHandoff.pipeline.reset();
     passBase.open = false;
     passBase.opener.reset();
     dropChains();
@@ -877,8 +879,16 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     if (limit < 2u || !chainAllowed()) return shape;
     if (made == nullptr || made->shape == 0u) return Miss::Pipeline;
     if (!draw.complete || draw.state == nullptr || draw.stages.empty() || ringAddress == 0u || layoutUsesGds(draw.layout)) return Miss::Stages;
+    const auto handoff = std::exchange(passStartHandoff, PassStartHandoff{});
+    const auto* tableForHandoff = Resolve::Surfaces();
+    const bool fromPassStart = &hand == &main && handoff.offer == offer.get() && handoff.pipeline != nullptr && tableForHandoff != nullptr &&
+        handoff.recorder == recorder.Id() && handoff.generation == recorder.RenderPassGeneration() && handoff.serial == recorder.OpenBatchSerial() &&
+        handoff.creations == tableForHandoff->Creations() && handoff.retirements == tableForHandoff->Retirements() &&
+        handoff.depthGeneration == Images::Depths().Generation() &&
+        handoff.clearGeneration == (metadataClears != nullptr ? metadataClears->PendingGeneration() : 0u) &&
+        handoff.sharedSerial == Events::Shared().Serial();
     const Chain* base = nullptr;
-    seekImages(draw);
+    if (!(fromPassStart && handoff.directImagesReady)) seekImages(draw);
     if (const auto miss = directPlace(hand, draw, base); miss != Miss::None) return miss;
     if (made->device != handleBits(context.device) || made->heap != handleBits(hand.chain->heap->Layout())) return Miss::Pipeline;
     if (Downgrades::Watching() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
@@ -891,7 +901,7 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     std::string reason;
     if (!precheck(draw, parameters, nullptr, reason)) return Miss::Stages;
     if (const auto miss = directUses(hand, context, draw); miss != Miss::None) return miss;
-    const auto pipeline = Graphics::TouchCachedPipeline(context, made->hash, std::static_pointer_cast<Graphics::Pipeline>(made->pipeline.lock()));
+    const auto pipeline = fromPassStart ? handoff.pipeline : Graphics::TouchCachedPipeline(context, made->hash, std::static_pointer_cast<Graphics::Pipeline>(made->pipeline.lock()));
     if (pipeline == nullptr) return Miss::Pipeline;
     const StageOverrideScope overrides(*this, draw.stages.size());
     if (const auto miss = directTables(hand, context, draw); miss != Miss::None) return miss;
@@ -901,7 +911,9 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     for (std::uint32_t set = 0; set < (draw.layout.split ? 2u : 1u); ++set) {
         if (!directSet(hand, context, draw, set, handleFrom<VkDescriptorSetLayout>(set == 0u ? made->mainLayout : made->fragmentLayout), pageTable, fault, sets[set])) return Miss::Set;
     }
-    if (const auto miss = directImages(hand, recorder, draw, true); miss != Miss::None) return miss;
+    if (!(fromPassStart && handoff.directImagesReady)) {
+        if (const auto miss = directImages(hand, recorder, draw, true); miss != Miss::None) return miss;
+    }
     auto next = hand.chainsUsed < limit ? hand.chainsUsed : (hand.chainNext + 1u) % limit;
     if (&hand.chains[next] == base) next = (next + 1u) % limit;
     hand.chainNext = next;

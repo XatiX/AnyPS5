@@ -1858,6 +1858,36 @@ private:
     std::vector<std::size_t> changedElementsScratch;
     std::vector<std::size_t> droppedElementsScratch;
     std::vector<std::size_t> stalePositionsScratch;
+    struct PassStartHandoff {
+        const Resolve::ResolvedDraw* offer = nullptr;
+        std::shared_ptr<Graphics::Pipeline> pipeline;
+        std::uint64_t recorder = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t serial = 0;
+        std::uint64_t creations = 0;
+        std::uint64_t retirements = 0;
+        std::uint64_t depthGeneration = 0;
+        std::uint64_t clearGeneration = 0;
+        std::uint64_t sharedSerial = 0;
+        bool directImagesReady = false;
+    };
+    PassStartHandoff passStartHandoff;
+    struct DepthRetireMemo {
+        const Images::DepthRecord* record = nullptr;
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        VkImageAspectFlags aspects = 0;
+        std::uint64_t surfaceCreations = ~std::uint64_t{0};
+    };
+    std::array<DepthRetireMemo, 8> depthRetireMemos{};
+    struct ColorDepthRetireMemo {
+        const Images::Surface* record = nullptr;
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        const Images::DepthRecord* starting = nullptr;
+        std::uint64_t depthGeneration = ~std::uint64_t{0};
+    };
+    std::array<ColorDepthRetireMemo, 16> colorDepthRetireMemos{};
     std::unordered_map<std::uint64_t, std::uint64_t> overwrittenShapes;
     std::vector<bool> staleScratch;
     std::vector<std::size_t> rebindScratch;

@@ -488,7 +488,13 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
     if (record == nullptr && !creates) return false;
     if (record == nullptr && why.empty()) {
         layer = 0;
-        record = table->Create(surface, deferred.request.words, why, false);
+        const bool overGpu = Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u);
+        const bool sampledDirectStorage = overGpu && context.oneImageLayout && !Graphics::IsBlockCompressed(surface.format) && surface.samples <= 1u &&
+            surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k3D) &&
+            surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k1D) &&
+            surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k1DArray) &&
+            Graphics::TextureDetiler::ImageElementFormat(Graphics::BytesPerElement(surface.format)) != VK_FORMAT_UNDEFINED;
+        record = table->Create(surface, deferred.request.words, why, sampledDirectStorage);
         if (skippedGpuNewer && record != nullptr && context.recorder != nullptr) {
             const auto* vulkan = dynamic_cast<const Images::VulkanSurface*>(record->device.get());
             if (vulkan != nullptr && !vulkan->Compressed() && isFloatingSurfaceFormat(vulkan->Format()) && !Events::Shared().ChangedByCpuSince(surface.address, surface.bytes, skippedStamp)) {
@@ -501,7 +507,6 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
             absorbLayers(context, *table, record, absorbed);
             totals.sampledRecordsCreated++;
             const bool fromTable = hoist != nullptr && hoist->deferDrain;
-            const bool overGpu = Events::GpuWrites().ChangedSince(surface.address, surface.bytes, 0u);
             totals.sampledCreatedBy[(fromTable ? 2u : 0u) + (overGpu ? 1u : 0u)]++;
             if (Downgrades::Active()) {
                 char shape[200];

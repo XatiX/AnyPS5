@@ -194,6 +194,12 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     };
     std::string reason;
     if (!bindsImagesAhead(context, draw) || !bindsTablesAhead(context, draw) || !prepareGpuImages(context, draw, reason)) return refusesStart(PassStartMiss::Images);
+    const auto imagesCreations = table->Creations();
+    const auto imagesRetirements = table->Retirements();
+    const auto imagesDepthGen = Images::Depths().Generation();
+    const auto imagesClearGen = metadataClears != nullptr ? metadataClears->PendingGeneration() : 0u;
+    const auto imagesSharedSerial = Events::Shared().Serial();
+    const bool imagesReadyAhead = std::ranges::none_of(draw.stages, tableImagesDeferred);
     drain();
     if (!startWritesScratch.empty()) {
         if (queuedStoresTouch(*recorder, startWritesScratch)) return refusesStart(PassStartMiss::QueuedStores);
@@ -263,10 +269,16 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
     Graphics::Pipeline::BeginOps beginOps{};
     const bool hasBeginOps = settleTargets(start.commands, *pipeline, state, targetRecords, depthRecord, layouts, VK_IMAGE_LAYOUT_GENERAL, beginOps);
-    auto& shaders = shadersScratch;
-    shaders.clear();
-    for (const auto& stage : draw.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
-    const auto masked = maskedOutputs(state, fragmentOutputs(shaders));
+    std::uint32_t fragOutputs = 0u;
+    if (const auto* prep = findChainPrep(draw); prep != nullptr) {
+        fragOutputs = prep->fragOutputs;
+    } else {
+        auto& shaders = shadersScratch;
+        shaders.clear();
+        for (const auto& stage : draw.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
+        fragOutputs = fragmentOutputs(shaders);
+    }
+    const auto masked = maskedOutputs(state, fragOutputs);
     if (dynamicPass) {
         pipeline->Begin(recorder->GraphicsState(), views, state.renderExtent, state, masked ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_GENERAL, hasBeginOps ? &beginOps : nullptr);
     } else {
@@ -304,6 +316,22 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     passBase.fenced = true;
     passBase.open = true;
     drawChainOpen().store(true, std::memory_order_release);
+    const auto nowClearGen = metadataClears != nullptr ? metadataClears->PendingGeneration() : 0u;
+    const auto nowDepthGen = Images::Depths().Generation();
+    const auto nowSharedSerial = Events::Shared().Serial();
+    passStartHandoff = {
+        offer.get(),
+        pipeline,
+        passBase.recorder,
+        passBase.generation,
+        passBase.serial,
+        table->Creations(),
+        table->Retirements(),
+        nowDepthGen,
+        nowClearGen,
+        nowSharedSerial,
+        imagesReadyAhead && !main.computes && table->Creations() == imagesCreations && table->Retirements() == imagesRetirements && nowDepthGen == imagesDepthGen && nowClearGen == imagesClearGen && nowSharedSerial == imagesSharedSerial
+    };
     return true;
 }
 

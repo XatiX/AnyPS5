@@ -153,10 +153,16 @@ inline void DrawRecorder::retireSurfacesUnderDepthWrite(const Context& context, 
     if (rangeCount != 0u && !pendingGhosts.empty()) {
         clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(planeRanges.data(), rangeCount));
     }
+    const auto creations = table->Creations();
+    const auto memoSlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(&record) * 0x9e3779b97f4a7c15ull) >> 61u);
+    auto& memo = depthRetireMemos[memoSlot];
+    const auto keyBytes = record.PlaneBytes() + (record.Key().stencilAddress != 0u ? record.StencilBytes() : 0u);
+    const bool surfacesChecked = memo.record == &record && memo.address == record.Key().address && memo.bytes == keyBytes && (memo.aspects & aspectMask) == aspectMask && memo.surfaceCreations == creations;
     for (std::size_t index = 0; index < rangeCount; ++index) {
         const auto [begin, bytes] = planeRanges[index];
         static_cast<void>(Events::GpuWrites().Note(begin, bytes, 0u));
         static_cast<void>(Events::Shared().Note(begin, bytes, 0u, "depth target write"));
+        if (surfacesChecked) continue;
         for (const auto& other : table->Overlapping(begin, bytes)) {
             if (other == nullptr || other->retired) continue;
             const bool covered = begin <= other->key.address && other->key.address + other->key.bytes <= begin + bytes;
@@ -169,6 +175,13 @@ inline void DrawRecorder::retireSurfacesUnderDepthWrite(const Context& context, 
                 keepRetiredSurfaceBytes(context.recorder, other);
                 table->Retire(other, "depth target write");
             }
+        }
+    }
+    if (!surfacesChecked && table->Creations() == creations) {
+        if (memo.record == &record && memo.address == record.Key().address && memo.bytes == keyBytes && memo.surfaceCreations == creations) {
+            memo.aspects |= aspectMask;
+        } else {
+            memo = {&record, record.Key().address, keyBytes, aspectMask, creations};
         }
     }
 }

@@ -129,7 +129,14 @@ inline void DrawRecorder::noteStorageWrites(const Context& context, Graphics::Re
 }
 
 inline void DrawRecorder::markRecordWritten(Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
-    static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes, startingDepth));
+    const auto depthGen = Images::Depths().Generation();
+    const auto depthMemoSlot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(&record) * 0x9e3779b97f4a7c15ull) >> 60u);
+    auto& depthMemo = colorDepthRetireMemos[depthMemoSlot];
+    const bool depthChecked = depthMemo.record == &record && depthMemo.address == record.key.address && depthMemo.bytes == record.key.bytes && depthMemo.starting == startingDepth && depthMemo.depthGeneration == depthGen;
+    if (!depthChecked) {
+        static_cast<void>(Images::Depths().RetireOverlapping(record.key.address, record.key.bytes, startingDepth));
+        depthMemo = {&record, record.key.address, record.key.bytes, startingDepth, Images::Depths().Generation()};
+    }
     const bool wasStale = record.mirrorStale;
     const bool wasNewer = record.gpuNewer;
     if (!pendingGhosts.empty()) {

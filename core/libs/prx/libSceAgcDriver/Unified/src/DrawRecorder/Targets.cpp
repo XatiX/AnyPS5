@@ -88,6 +88,9 @@ inline void DrawRecorder::rememberRecordTargets(const Graphics::Recorder& record
                 break;
             }
         }
+        const VkImageView depthView = state.depth ? views.back() : VK_NULL_HANDLE;
+        const auto colorViewCount = targetRecords.size();
+        const bool sameBacking = slot != nullptr && slot->targetRecords == targetRecords && slot->views.size() == colorViewCount && std::equal(slot->views.begin(), slot->views.end(), views.begin()) && slot->depthRecord == depthRecord && slot->depthView == depthView;
         if (slot == nullptr) {
             const auto free = std::ranges::find_if(held, [](const auto& entry) { return !entry.valid; });
             slot = free != held.end() ? &*free : &held[crossPassTargetNext++ % held.size()];
@@ -98,12 +101,14 @@ inline void DrawRecorder::rememberRecordTargets(const Graphics::Recorder& record
         slot->surfaceRetirements = memo.surfaceRetirements;
         slot->depthGeneration = memo.depthGeneration;
         slot->frame = frame;
-        slot->colors.assign(state.colors.begin(), state.colors.end());
-        slot->targetRecords = targetRecords;
-        slot->views.assign(views.begin(), views.begin() + static_cast<std::ptrdiff_t>(targetRecords.size()));
-        slot->depth = state.depth;
-        slot->depthRecord = depthRecord;
-        slot->depthView = state.depth ? views.back() : VK_NULL_HANDLE;
+        if (!sameBacking) {
+            slot->colors.assign(state.colors.begin(), state.colors.end());
+            slot->targetRecords = targetRecords;
+            slot->views.assign(views.begin(), views.begin() + static_cast<std::ptrdiff_t>(colorViewCount));
+            slot->depth = state.depth;
+            slot->depthRecord = depthRecord;
+            slot->depthView = depthView;
+        }
     }
 }
 
