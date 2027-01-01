@@ -95,6 +95,7 @@ public:
     };
 
     void BeginWriteBackBatch(Graphics::Recorder& recorder) noexcept;
+    void FlushWriteBackBatch(Graphics::Recorder& recorder);
     void EndWriteBackBatch(Graphics::Recorder& recorder);
     void Record(Graphics::Recorder& recorder, SurfaceTable& table, std::span<const std::shared_ptr<Surface>> surfaces, const Refused& refused);
     bool WriteBack(Graphics::Recorder& recorder, const std::shared_ptr<Surface>& surface, std::string& reason);

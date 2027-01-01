@@ -57,6 +57,7 @@ inline void DrawRecorder::applyMetadataClear(const Context& context, const std::
         if (vulkan == nullptr) return;
     }
     if (vulkan->PendingClear()) vulkan->FlushPendingClear(context.recorder->Commands());
+    if (surfaceDetiler != nullptr) surfaceDetiler->FlushWriteBackBatch(*context.recorder);
     if (record->state != Images::State::Ready || record->refreshing) metadataClears->ExpandSingleIfPending(*context.recorder, record->key.address, *vulkan);
     drainSurfaces(context, *context.recorder);
     std::string reason;
@@ -238,7 +239,10 @@ inline void DrawRecorder::handOverForWriters(const Context& context, const Resol
         }
     }
     if (!table->OccupiedIn(writerRanges)) return;
-    for (const auto& record : table->GpuNewerOverlappingIn(writerRanges)) {
+    const auto gpuNewerOverlapping = table->GpuNewerOverlappingIn(writerRanges);
+    if (gpuNewerOverlapping.size() > 1u && surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+    Images::SurfaceDetiler::WriteBackScope wbScope(gpuNewerOverlapping.size() > 1u ? surfaceDetiler.get() : nullptr, context.recorder);
+    for (const auto& record : gpuNewerOverlapping) {
         if (Downgrades::Active() && !work.stages.empty()) {
             ShapeHandOverKey handOverKey;
             handOverKey.bufferWrite = true;

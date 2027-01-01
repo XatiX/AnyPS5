@@ -142,6 +142,16 @@ void SurfaceDetiler::BeginWriteBackBatch(Graphics::Recorder& recorder) noexcept 
     ++wbBatchDepth;
 }
 
+void SurfaceDetiler::FlushWriteBackBatch(Graphics::Recorder& recorder) {
+    if (!wbBatchHasWrite || wbBatchRecorder != &recorder) return;
+    wbBatchPreEmitted = false;
+    wbBatchHasWrite = false;
+    wbBatchRanges.clear();
+    const auto commands = recorder.Commands();
+    emitWriteBackSync(commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, writeBackReaders2(context), VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, WriteBackCovered2);
+    recorder.MarkCovered(WriteBackCovered);
+}
+
 void SurfaceDetiler::EndWriteBackBatch(Graphics::Recorder& recorder) {
     if (wbBatchDepth == 0u) return;
     --wbBatchDepth;
@@ -249,12 +259,13 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
             continue;
         }
         const auto& geometry = vulkan->Geometry();
-        const bool direct = vulkan->SupportsStorage() && !vulkan->Compressed() && !vulkan->Line() && !geometry.thick && geometry.imageDepth <= 1u;
+        const bool direct = vulkan->SupportsStorage() && (!vulkan->Compressed() || vulkan->BlockStorage()) && !vulkan->Line() && !geometry.thick && geometry.imageDepth <= 1u;
         if (direct) directCount++;
         served.push_back({&surface, vulkan, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), key.address - span.origin, direct});
     }
     counts.serveNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - serveStart).count());
     if (served.empty()) return;
+    FlushWriteBackBatch(recorder);
     VkCommandBuffer commands = VK_NULL_HANDLE;
     auto timing = Graphics::Recorder::NoTiming;
     const auto uploadStart = std::chrono::steady_clock::now();
@@ -333,12 +344,13 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 const auto& geometry = one.vulkan->Geometry();
                 const auto elementBytes = Graphics::BytesPerElement(resource.format);
                 const auto layers = copyLayers(geometry);
+                const auto changed = changedLayers(**one.surface, *one.vulkan, layers);
                 Graphics::DetileWindow window;
                 window.pipeBankXor = resource.pipeBankXor;
                 for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                     const auto& mip = geometry.mips[level];
                     for (std::uint32_t layer = 0; layer < layers; ++layer) {
-                        if (!geometry.HasLayer(level, layer)) continue;
+                        if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
                         detiler->DispatchImage(commands, resource.tileMode, elementBytes, one.buffer, one.base + geometry.GuestOffset(layer, mip), one.vulkan->StorageView(level, layer, elementBytes), mip, false, layer, window);
                         counts.dispatches++;
                     }
@@ -752,7 +764,7 @@ bool SurfaceDetiler::writeBackInPlace(Graphics::Recorder& recorder, const std::s
     const auto& geometry = vulkan.Geometry();
     const auto elementBytes = Graphics::BytesPerElement(resource.format);
     const auto layers = copyLayers(geometry);
-    const bool throughBuf = !vulkan.SupportsStorage() || vulkan.Compressed() || vulkan.Line() || geometry.thick || geometry.imageDepth > 1u;
+    const bool throughBuf = !vulkan.SupportsStorage() || (vulkan.Compressed() && !vulkan.BlockStorage()) || vulkan.Line() || geometry.thick || geometry.imageDepth > 1u;
     const bool overlaps = batched && wbBatchHasWrite && std::ranges::any_of(spans, [&](const auto& span) { return batchOverlaps(span.first, span.second); });
     const bool needMem = !batched || !wbBatchPreEmitted || overlaps || uploaded;
     const VkPipelineStageFlags2 memSrcStage = !batched || !wbBatchPreEmitted ? writeBackWriters2(context) : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
@@ -861,7 +873,7 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
     }
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto base = key.address - span.origin;
-    if (vulkan->SupportsStorage() && !vulkan->Compressed() && !vulkan->Line()) {
+    if (vulkan->SupportsStorage() && (!vulkan->Compressed() || vulkan->BlockStorage()) && !vulkan->Line()) {
         auto spans = clamped;
         for (auto& [begin, end] : spans) {
             begin -= recBegin;
@@ -931,7 +943,7 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
     }
     if (batched && overlaps) wbBatchRanges.clear();
     copyBufferFn(commands, buffer, staging->Handle(), static_cast<std::uint32_t>(toStaging.size()), toStaging.data());
-    const bool throughBuf = !vulkan->SupportsStorage() || vulkan->Compressed() || vulkan->Line() || geometry.thick || geometry.imageDepth > 1u;
+    const bool throughBuf = !vulkan->SupportsStorage() || (vulkan->Compressed() && !vulkan->BlockStorage()) || vulkan->Line() || geometry.thick || geometry.imageDepth > 1u;
     if (!throughBuf) {
         VkImageMemoryBarrier2 imgBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         imgBarrier.srcStageMask = writeBackWriters2(context);

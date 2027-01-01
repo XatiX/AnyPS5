@@ -177,7 +177,8 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context
     askOrigin = "target";
     auto owned = ownedRecord(context, *table, ownedKey->surface, &containingLayer, &absorbed, &replaced);
     if (owned == nullptr && ownedWhy.empty()) {
-        auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, false);
+        const bool targetDirectStorage = context.oneImageLayout && !Graphics::IsBlockCompressed(ownedKey->surface.format) && ownedResource.samples <= 1u && ownedResource.dimension != Graphics::TextureDimension::k3D && Graphics::TextureDetiler::ImageElementFormat(Graphics::BytesPerElement(ownedResource.format)) != VK_FORMAT_UNDEFINED;
+        auto adopted = table->CreateResource(ownedKey->surface, ownedResource, ownedWhy, targetDirectStorage);
         if ((replaced || (!holdsBlockTexels(ownedKey->surface) && writtenByCard(ownedKey->surface))) && adopted != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *adopted, true);
         owned = table->Seed(adopted);
         absorbLayers(context, *table, owned, absorbed);
@@ -540,6 +541,8 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
         const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
         clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
     }
+    if (overlapping.size() > 1u && context.recorder != nullptr && surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+    Images::SurfaceDetiler::WriteBackScope wbScope(overlapping.size() > 1u ? surfaceDetiler.get() : nullptr, context.recorder);
     for (const auto& record : overlapping) {
         if (!record->seeded || record->retired) continue;
         std::uint32_t first = 0;
