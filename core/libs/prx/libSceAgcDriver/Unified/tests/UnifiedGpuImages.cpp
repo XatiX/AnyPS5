@@ -859,11 +859,16 @@ std::set<Abi::Key> ExpectedKeys(const Fixture& fixture) {
 
 std::set<std::array<std::uint32_t, 8>> Relative(const std::set<std::array<std::uint32_t, 8>>& words) {
     if (words.empty()) return {};
-    std::uint32_t first = 0xffffffffu;
-    for (const auto& descriptor : words) first = std::min(first, descriptor[0]);
+    const auto baseOf = [](const std::array<std::uint32_t, 8>& descriptor) {
+        return (static_cast<std::uint64_t>(descriptor[1] & 0xffu) << 32u) | descriptor[0];
+    };
+    auto first = ~std::uint64_t{0};
+    for (const auto& descriptor : words) first = std::min(first, baseOf(descriptor));
     std::set<std::array<std::uint32_t, 8>> relative;
     for (auto descriptor : words) {
-        descriptor[0] -= first;
+        const auto delta = baseOf(descriptor) - first;
+        descriptor[0] = static_cast<std::uint32_t>(delta);
+        descriptor[1] = (descriptor[1] & ~0xffu) | static_cast<std::uint32_t>((delta >> 32u) & 0xffu);
         relative.insert(descriptor);
     }
     return relative;
