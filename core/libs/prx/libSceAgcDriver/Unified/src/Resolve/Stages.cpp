@@ -381,6 +381,16 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::resolveStages(Finishing& wo
             return refused();
         }
     }
+    if (BarycentricStages::Needed(draw)) {
+        try {
+            std::lock_guard lock(mutex);
+            if (attached == nullptr) throw std::runtime_error("emulated barycentrics without a device");
+            barycentrics.Expand(draw, target, attached->GeometryLimits(), attached->ProvokingVertexLast());
+        } catch (const std::exception& error) {
+            reason = error.what();
+            return refused();
+        }
+    }
     if (!describeLayout(work.layouts, draw, reason)) return refused();
     Bindings::CountSources(draw.layout, counts.sources);
     counts.bufferUses += draw.uses.size() - beforeBuffers;

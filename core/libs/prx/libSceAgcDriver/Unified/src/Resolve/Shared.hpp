@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Unified/include/FrameTimeline.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TableUpdates.hpp"
 #include "prx/libSceAgcDriver/Unified/include/TickClock.hpp"
+#include "prx/libSceAgcDriver/Unified/include/BarycentricStages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Unified/include/LanePlans.hpp"

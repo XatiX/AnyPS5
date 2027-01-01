@@ -1,5 +1,6 @@
 #if ANYPS5_UNIFIED
 #if defined(APS5_TEST_UNIFIED_RECTANGLES)
+#include "prx/libSceAgcDriver/Unified/include/BarycentricStages.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Rectangles.hpp"
 #endif
 #endif
@@ -13506,6 +13507,76 @@ void vertexLayerRelocationTests() {
 
 #if ANYPS5_UNIFIED
 #if defined(APS5_TEST_UNIFIED_RECTANGLES)
+void unifiedBarycentricStageTests() {
+    using namespace ShaderRecompiler;
+    namespace U = AgcDriver::Unified;
+    namespace G = AgcDriver::Graphics;
+    using U::Resolve::ResolvedDraw;
+    static constexpr std::array<std::uint32_t, 2> capabilities{spv::CapabilityShader, spv::CapabilityGeometry};
+    SpirvTarget target{};
+    target.vulkanVersion = VK_API_VERSION_1_1;
+    target.spirvVersion = 0x00010400u;
+    target.supportedCapabilities = capabilities;
+    target.directResources = true;
+    const GeometryStageLimits limits{64u, 128u, 256u, 1024u, 128u};
+    auto vertex = std::make_shared<RecompileResult>();
+    vertex->spirv = makeModule({.parameterOutput = true});
+    vertex->parameterExports = {0};
+    auto fragment = std::make_shared<RecompileResult>();
+    fragment->spirv = makeModule({.fragment = true});
+    fragment->fragmentParameters = {{0, 0, false, true}};
+    fragment->barycentricEmulation.active = true;
+    auto plain = std::make_shared<RecompileResult>(*fragment);
+    plain->barycentricEmulation.active = false;
+    const auto reference = BuildBarycentricGeometryShader(*vertex, *fragment, target, limits);
+    U::Resolve::BarycentricStages cache;
+    auto queue = makeState();
+    const auto makeDraw = [&](const std::shared_ptr<RecompileResult>& pixel) {
+        ResolvedDraw draw{};
+        draw.state = std::make_shared<const G::State>(G::DecodeState(queue));
+        draw.stages.resize(2);
+        draw.stages[0].program.stage = ShaderStage::Vertex;
+        draw.stages[0].program.result = vertex;
+        draw.stages[1].program.stage = ShaderStage::Fragment;
+        draw.stages[1].program.result = pixel;
+        draw.stages[1].program.pushOffset = 32;
+        draw.stages[1].slots = {13};
+        return draw;
+    };
+    auto untouched = makeDraw(plain);
+    cache.Expand(untouched, target, limits, true);
+    Require(untouched.stages.size() == 2, "a pixel shader without emulated barycentrics got a geometry stage");
+    auto first = makeDraw(fragment);
+    cache.Expand(first, target, limits, true);
+    Require(first.stages.size() == 3 && first.stages[0].program.result == vertex && first.stages[1].program.stage == ShaderStage::Geometry && first.stages[2].program.result == fragment, "emulated barycentrics did not get a geometry stage between the vertex and the pixel shader");
+    Require(first.stages[1].program.result->Identity() == reference.Identity() && first.stages[2].program.pushOffset == 32 && first.stages[2].slots == std::vector<std::uint32_t>{13}, "the geometry stage or the pixel shader's data is wrong");
+    std::vector<G::CompiledShader> shaders;
+    for (const auto& stage : first.stages) shaders.push_back({stage.program.stage, stage.program.result.get(), stage.program.pushOffset});
+    Require(G::GeneratedAfterVertex(*first.state, shaders), "the pipeline does not take the geometry stage as generated");
+    auto second = makeDraw(fragment);
+    cache.Expand(second, target, limits, true);
+    Require(second.stages[1].program.result == first.stages[1].program.result, "the same shaders built their geometry stage again");
+    auto other = makeDraw(std::make_shared<RecompileResult>(*fragment));
+    cache.Expand(other, target, limits, true);
+    Require(other.stages[1].program.result != first.stages[1].program.result, "a different pixel shader reused the geometry stage");
+    auto unavailable = makeDraw(std::make_shared<RecompileResult>(*fragment));
+    expectFailure([&] { cache.Expand(unavailable, target, std::nullopt, true); }, "geometry shaders are unavailable");
+    Require(unavailable.stages.size() == 2, "a refused draw kept a geometry stage");
+    queue.context[0x205] = 0x240u | (1u << 19u);
+    auto last = makeDraw(fragment);
+    expectFailure([&] { cache.Expand(last, target, limits, false); }, "last provoking vertex");
+    cache.Expand(last, target, limits, true);
+    Require(last.stages.size() == 3, "the last provoking vertex lost the geometry stage");
+    queue.context[0x205] = 0x240u;
+    queue.userConfig[0x242] = 2;
+    auto lines = makeDraw(fragment);
+    expectFailure([&] { cache.Expand(lines, target, limits, true); }, "require triangle primitives");
+    queue.userConfig[0x242] = 17;
+    auto rectangle = makeDraw(fragment);
+    cache.Expand(rectangle, target, limits, true);
+    Require(rectangle.stages.size() == 2, "a rectangle list got a geometry stage beside its tessellation stages");
+}
+
 void unifiedRectangleTests() {
     using namespace ShaderRecompiler;
     namespace U = AgcDriver::Unified;
@@ -21596,6 +21667,10 @@ int main(int argc, char** argv) {
 #if defined(APS5_TEST_UNIFIED_RECTANGLES)
         if (argc == 2 && std::string_view(argv[1]) == "--unified-rectangles") {
             unifiedRectangleTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--unified-barycentric-stages") {
+            unifiedBarycentricStageTests();
             return 0;
         }
 #endif

@@ -36,6 +36,7 @@ agc_unified_test_mode(agc_pm4_timestamps agc_driver_pm4_tests ARGS timestamps)
 agc_unified_test_mode(agc_pipeline_heap_layout agc_driver_graphics_tests TIMEOUT 30 ARGS --pipeline-heap-layout)
 target_compile_definitions(agc_driver_graphics_tests PRIVATE APS5_TEST_UNIFIED_RECTANGLES=1)
 agc_unified_test_mode(agc_driver_unified_rectangles agc_driver_graphics_tests TIMEOUT 30 ARGS --unified-rectangles)
+agc_unified_test_mode(agc_driver_unified_barycentric_stages agc_driver_graphics_tests TIMEOUT 30 ARGS --unified-barycentric-stages)
 agc_unified_test_mode(agc_driver_guest_memory_lifetime_import_lease agc_driver_guest_memory_lifetime_tests TIMEOUT 120 ARGS import_lease
         ENVIRONMENT ${agcUnifiedRouted} APS5_PROTECT_TRACKING=1)
 agc_unified_test_mode(agc_guest_timestamps agc_driver_recorder_tests SKIPS TIMEOUT 15 ARGS --guest-timestamps-only)

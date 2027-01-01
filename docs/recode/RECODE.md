@@ -1591,7 +1591,7 @@ Optimisations have broken these before, so:
 - **I118. A draw without a plan is finished on the builder that built it.** `rc commit` resolved every such draw by itself, one after another: descriptors, table maps, the plan, the pack, the look ahead for the recorder. In the cutscene of 007 that were 1,330 draws a frame
   at 22 us, because draws with image tables take no plan (`learnPlan`, "image tables"; comparing the table memory was tried on 11 Dec and missed too often). The thread was full (30.3 of 32.9 ms), the recorder waited for it and eight builders were idle for two thirds of the time.
   Rule: (a) `finishJob` runs on the builder right after the build. What it needs for itself, counts, lists and the memo of layouts, belongs to the thread (`Finishing`); the report adds the threads up.
-  (b) The lock `mutex` covers the refill of descriptors, the table maps and the rectangle shaders, nothing else, and their pointers are read only under it: a change of the device takes them away.
+  (b) The lock `mutex` covers the refill of descriptors, the table maps, the rectangle shaders and the generated barycentric stages, nothing else, and their pointers are read only under it: a change of the device takes them away.
   (c) The handover (I147) goes in order and does for every draw what a replayed draw needs there (`finishReplayed`). Whatever is added to it is paid by one thread for all draws of a queue.
   (d) Versions of a table map are no longer made in the order of the game. Each version is complete in itself; the list of changes against its predecessor only saves time.
   (e) A batch goes into one pack, replayed and built draws alike, so the recorder sees fewer and longer blocks.

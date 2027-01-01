@@ -29,6 +29,7 @@ inline void Resolver::Attach(const std::shared_ptr<VulkanDevice>& device) {
     publishedTable.store(nullptr, std::memory_order_release);
     mirror.reset();
     rectangles.Clear();
+    barycentrics.Clear();
     attachments.fetch_add(1, std::memory_order_release);
     heap.reset();
     GpuImages::Install(nullptr);

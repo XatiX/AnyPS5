@@ -244,6 +244,7 @@ private:
     Tables::TableResolutions resolutions{tableMemoBudgetBytes(), true, Tables::ResolutionIdleFinds};
     Tables::PickedTables pickedTables;
     Rectangles rectangles;
+    BarycentricStages barycentrics;
     std::atomic<std::uint64_t> attachments{0};
     SrwMutex finishersMutex;
     std::vector<std::shared_ptr<Finishing>> finishers;
