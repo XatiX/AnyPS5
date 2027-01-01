@@ -117,4 +117,31 @@ VkDescriptorSet TextureDetiler::allocateSet(bool image) {
     return allocateFrom(descriptorSets, descriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 * 2}}, "vkCreateDescriptorPool texture detiler", "vkAllocateDescriptorSets texture detiler", "vkResetDescriptorPool texture detiler");
 }
 
+#if ANYPS5_UNIFIED
+void TextureDetiler::noteRecorder() {
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) return;
+    const auto id = recorder->Id();
+    if (!recorders.empty() && recorders.back().first == recorder && recorders.back().second == id) return;
+    if (std::none_of(recorders.begin(), recorders.end(), [&](const auto& used) { return used.first == recorder && used.second == id; })) {
+        recorders.emplace_back(recorder, id);
+    }
+}
+
+void TextureDetiler::bindDescriptors(VkCommandBuffer commands, VkPipelineLayout layout, bool image, std::span<VkWriteDescriptorSet> writes) {
+    if (context.pushDescriptors) {
+        noteRecorder();
+        context.Resolved(&DeviceFunctions::cmdPushDescriptorSet, "vkCmdPushDescriptorSetKHR")(
+            commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0u, static_cast<std::uint32_t>(writes.size()), writes.data());
+        return;
+    }
+    const auto set = allocateSet(image);
+    for (auto& write : writes) write.dstSet = set;
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(
+        context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(
+        commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+}
+#endif
+
 }

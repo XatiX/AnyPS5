@@ -45,7 +45,10 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+#if ANYPS5_UNIFIED
+        context.pushDescriptors = false;
+#endif
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr, "detiler pool bound: no active recorder");
 

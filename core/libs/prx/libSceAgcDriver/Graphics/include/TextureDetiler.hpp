@@ -105,6 +105,10 @@ namespace AgcDriver::Graphics {
             std::uint32_t used = 0;
         };
         VkDescriptorSet allocateSet(bool image = false);
+#if ANYPS5_UNIFIED
+        void noteRecorder();
+        void bindDescriptors(VkCommandBuffer commands, VkPipelineLayout layout, bool image, std::span<VkWriteDescriptorSet> writes);
+#endif
         VkDescriptorSet allocateFrom(DescriptorRing& ring, VkDescriptorSetLayout layout, const std::vector<VkDescriptorPoolSize>& sizes, const char* createWhat, const char* allocateWhat, const char* resetWhat);
         void resetRing(DescriptorRing& ring, const char* resetWhat);
         void checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const;
