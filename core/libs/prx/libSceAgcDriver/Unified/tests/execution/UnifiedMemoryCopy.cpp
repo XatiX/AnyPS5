@@ -232,7 +232,7 @@ public:
         const auto stamp = 0x6b000000u + round;
         const auto place = stamped.At(TileBytes + StampWord * 4u);
         std::vector<std::uint32_t> commands;
-        copyByShader(commands, stamped.At(TileBytes), output.At(), TileBytes);
+        copyByShader(commands, stamped.At(), output.At(), FeedbackBytes);
         Append(commands, 0x49, {0x06200504u, 0x20000000u, Low(place), High(place), stamp, 0u, 0u});
         submit(commands, 0u, [] {});
         auto written = pattern(round + 400u, TileBytes);
