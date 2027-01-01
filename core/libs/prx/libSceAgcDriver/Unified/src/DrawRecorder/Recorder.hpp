@@ -1236,6 +1236,14 @@ private:
     void rememberPass(Graphics::Recorder& recorder, bool onPass, std::optional<std::uint64_t> seeded, RecordPlans::PassCheck result, std::uint64_t keyShape, std::uint64_t key, std::uintptr_t pipelineHandle, std::uint64_t framebufferExtent, const std::shared_ptr<Graphics::Framebuffer>& framebuffer);
     [[nodiscard]] bool writtenByCard(const Images::SurfaceKey& key) const;
     std::shared_ptr<Images::Surface> targetRecord(const Context& context, const Graphics::ColorTarget& color, VkImageView& view);
+    struct DrawnLinearTarget {
+        std::weak_ptr<Images::Surface> record;
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+    };
+    std::vector<DrawnLinearTarget> drawnLinearTargets;
+    void forgetDrawnTargets();
+    void takeTargetWrites(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record);
 
     static bool layered(std::uint32_t dimension) {
         return dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) || dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::k2DArray) || dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::kCube);

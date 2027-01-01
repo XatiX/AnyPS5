@@ -130,7 +130,7 @@ std::vector<DirtyRange> PageTable::GrowWriteFault(std::uint64_t address, std::ui
     const auto test = [&](const std::array<std::atomic<std::uint64_t>, RegionPages / 64>& bits, std::size_t at) { return (bits[at / 64].load(std::memory_order_acquire) & (std::uint64_t{1} << (at % 64))) != 0; };
     std::size_t first = slot;
     std::size_t last = slot;
-    if (test(region->whole, slot)) {
+    if (test(region->whole, slot) && !test(region->drawn, slot)) {
         while (first > 0 && slot - (first - 1) < WholeLimitPages && test(region->whole, first - 1)) --first;
         while (last + 1 < RegionPages && last + 1 - first < WholeLimitPages && test(region->whole, last + 1)) ++last;
         wholeFaults.fetch_add(1, std::memory_order_relaxed);
@@ -240,6 +240,46 @@ void PageTable::ClearWhole(std::uint64_t address, std::uint64_t size) {
             const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
             const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
             region->whole[at / 64].fetch_and(~mask, std::memory_order_acq_rel);
+            at += span;
+        }
+    }
+}
+
+bool PageTable::MarkDrawn(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return false;
+    std::lock_guard lock(mutex);
+    bool added = false;
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        auto* region = regionOf(page, false);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        page += stop - slot;
+        if (region == nullptr) continue;
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            added = (region->drawn[at / 64].fetch_or(mask, std::memory_order_acq_rel) & mask) != mask || added;
+            at += span;
+        }
+    }
+    return added;
+}
+
+void PageTable::ClearDrawn(std::uint64_t address, std::uint64_t size) {
+    if (size == 0) return;
+    std::lock_guard lock(mutex);
+    const auto end = endPage(address, size);
+    for (auto page = firstPage(address); page < end;) {
+        auto* region = regionOf(page, false);
+        const auto slot = slotOf(page);
+        const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
+        page += stop - slot;
+        if (region == nullptr) continue;
+        for (auto at = slot; at < stop;) {
+            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+            region->drawn[at / 64].fetch_and(~mask, std::memory_order_acq_rel);
             at += span;
         }
     }

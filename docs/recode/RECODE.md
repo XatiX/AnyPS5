@@ -1928,6 +1928,14 @@ Optimisations have broken these before, so:
   (c) Between its mark and its end an opener takes no lock that somebody holds while waiting for it. Whoever adds a step to an opening has to keep it so.
   (d) A fault of a unit test that comes once in many runs is repeated in several processes at once before it is called a chance: alone the test passed 80 times, in six processes three failed within ten rounds.
   Tests: `agc_unified_gpu_owned` (`testNobodyOvertakesAnOpening`: the test itself is the thread that opens the page, while another one writes there or prepares a host write; both cases failed every time without the waits. An opener that never ends must not hold them up).
+- **I156. A pass into a linear target starts from what the game stored there.** Symptom: SuperTuxKart (PPSA69421) is far too bright in a race, and brighter with every frame. It clears its two light images (1920x1080, R11G11B10, linear) with the processor before each frame and adds the lights with blending.
+  Cause: a target the card had drawn (`gpuNewer`) was used again without asking whether its memory had been written since, so each frame added its light to the one before. Depth has asked since I55, a hand-over to another shape always did.
+  Rule: (a) Whoever starts a pass into a held linear target calls `takeTargetWrites`. It takes the CPU writes of the memory first, for the reason given in I55 (b): a write from before the last draw that is found later would throw the drawing away.
+  (b) It decides per 64 KiB: blocks the CPU wrote after the last draw come from memory, the others keep what the card drew. The standard core does the same.
+  (c) Comparing contents cannot replace the notes of the write faults. The card's result never went to guest memory, so the game stores zeros over zeros and the pages look unchanged; and one fault opens up to 16 pages, of which only the first is known to be written.
+  (d) Pages under such a target close at every collection (`PageTable::MarkDrawn`), however often they are written. A page that stays open for its writer takes no fault, so the clear of its block goes unseen: the block was written back to memory each frame instead, and SuperTuxKart lost 14 % of its frame rate to that and to the faults on the pages it marked as shared. The mark ends when the record is retired.
+  (e) Not covered: a tiled target the CPU writes, and a target that is only read after the CPU wrote it, with no draw between.
+  Counter: "CPU writes over drawn linear targets taken" in the `[recode-record]` report. Test: `agc_driver_unified_target_rewrites` (needs a GPU: the same bytes, other bytes, one block, no store, and two passes in a frame) and `agc_unified_page_table` (`testDrawnPagesCloseAtEveryConsume`).
 
 **Checking a change against these rules**
 

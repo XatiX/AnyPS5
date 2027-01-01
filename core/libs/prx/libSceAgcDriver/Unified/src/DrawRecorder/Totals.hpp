@@ -271,6 +271,9 @@ struct Totals {
     std::uint64_t depthLayersSampled = 0;
     std::uint64_t depthArrayGathers = 0;
     std::uint64_t recordsRefreshed = 0;
+    std::uint64_t targetWritesTaken = 0;
+    std::uint64_t targetWriteBytes = 0;
+    std::uint64_t targetWritesRefused = 0;
     std::uint64_t layersAbsorbed = 0;
     std::uint64_t layersAbsorbedOverChanges = 0;
     std::uint64_t staleShapes = 0;

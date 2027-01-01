@@ -303,6 +303,8 @@ public:
     void EndGrow(std::span<const DirtyRange> runs);
     void OpenWhole(std::uint64_t address, std::uint64_t size);
     void ClearWhole(std::uint64_t address, std::uint64_t size);
+    bool MarkDrawn(std::uint64_t address, std::uint64_t size);
+    void ClearDrawn(std::uint64_t address, std::uint64_t size);
     void ClearBusyChecked(std::uint64_t address, std::uint64_t size);
     void ClearAllBusyChecked();
     [[nodiscard]] std::vector<UnprovenPage> TakeRearmedUnproven();
@@ -350,6 +352,7 @@ private:
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> gpuWritten{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> shared{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> mirrorAhead{};
+        std::array<std::atomic<std::uint64_t>, RegionPages / 64> drawn{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> writeProof{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> asleep{};
         mutable std::array<std::atomic<std::uint64_t>, RegionPages / 64> readNow{};
@@ -493,6 +496,7 @@ private:
     }
     std::uint8_t noteWritten(Region& region, std::uint64_t page, std::uint32_t epoch);
     [[nodiscard]] bool staysOpen(const Region& region, std::size_t slot) const;
+    [[nodiscard]] static bool drawnPage(const Region& region, std::size_t slot) { return ((region.drawn[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1u) != 0u; }
     void arm(Region& region, std::uint64_t page, std::vector<ProtectionChange>& changes);
     static void forget(Region& region, std::size_t slot);
     static bool unchangedOpenPage(const Region& region, std::size_t slot) { return ((region.unchangedOpen[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1u) != 0u; }

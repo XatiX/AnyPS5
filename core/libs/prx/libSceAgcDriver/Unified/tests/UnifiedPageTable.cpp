@@ -792,6 +792,34 @@ void testGpuWrittenGapNotCoalescedAndNeverPromotedBusy() {
     }
 }
 
+void testDrawnPagesCloseAtEveryConsume() {
+    for (const bool ranged : {false, true}) {
+        PageTable table;
+        static_cast<void>(table.Register(Base, 2 * PageBytes));
+        std::vector<ProtectionChange> changes;
+        static_cast<void>(table.ConsumeDirty(changes));
+        Expect(table.MarkDrawn(Base, PageBytes) && !table.MarkDrawn(Base, PageBytes), "a page is marked drawn once");
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spans{{{Base, 2 * PageBytes}}};
+        const auto writeAndConsume = [&] {
+            table.AdvanceFrame();
+            changes.clear();
+            static_cast<void>(table.HandleWrite(Base, changes));
+            static_cast<void>(table.HandleWrite(Base + PageBytes, changes));
+            changes.clear();
+            const auto ranges = ranged ? consumeIn(table, spans, changes) : table.ConsumeDirty(changes);
+            Expect(ranges == std::vector<DirtyRange>{{Base, 2 * PageBytes}}, "both written pages are reported");
+        };
+        for (int frame = 0; frame < 6; ++frame) {
+            writeAndConsume();
+            Expect(table.StateOf(Base) == PageState::CpuClean && !table.HasBusyIn(Base, PageBytes), "a page under a drawn target closes at every consume");
+        }
+        Expect(table.StateOf(Base + PageBytes) == PageState::CpuDirty, "the page beside the target stays open");
+        table.ClearDrawn(Base, PageBytes);
+        for (int frame = 0; frame < 4; ++frame) writeAndConsume();
+        Expect(table.StateOf(Base) == PageState::CpuDirty, "a page no longer under a target stays open again");
+    }
+}
+
 void testSharedPagesStayOpenWhileWritten() {
     PageTable table;
     table.SetWindowed(true);
@@ -1793,6 +1821,7 @@ int main() {
     testLaterWritesNeedNoCheck();
     testUnprovenPageMarkedBusyCheckedInSameEpoch();
     testSharedPagesStayOpenWhileWritten();
+    testDrawnPagesCloseAtEveryConsume();
     testPageHashesAgreeWithAMap();
     testAlreadyCheckedInAndLoopHooks();
     testGpuWrittenGapNotCoalescedAndNeverPromotedBusy();

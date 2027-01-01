@@ -295,6 +295,8 @@ inline bool DrawRecorder::crossPassTargetsFromCache(const Context& context, Grap
             if (!record->gpuNewer && !record->mirrorStale && table->RefreshIfChanged(record)) {
                 totals.recordsRefreshed++;
                 drainSurfaces(context, recorder);
+            } else {
+                takeTargetWrites(context, recorder, *table, record);
             }
             const auto genBefore = record->generation;
             if (metadataClears != nullptr && metadataClears->AnyPending()) applyMetadataClear(context, record, recordingProgram, Images::MetadataAccess::Target);

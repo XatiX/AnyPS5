@@ -143,6 +143,7 @@ std::vector<ProtectionChange> PageTable::Unregister(std::uint64_t address, std::
         region->whole[word].fetch_and(clearMask, std::memory_order_acq_rel);
         region->shared[word].fetch_and(clearMask, std::memory_order_acq_rel);
         region->mirrorAhead[word].fetch_and(clearMask, std::memory_order_acq_rel);
+        region->drawn[word].fetch_and(clearMask, std::memory_order_acq_rel);
         region->unproven[word].fetch_and(clearMask, std::memory_order_acq_rel);
         region->writeProof[word].fetch_and(clearMask, std::memory_order_acq_rel);
         if ((region->gpuWritten[word].fetch_and(clearMask, std::memory_order_acq_rel) & bit) != 0u) {

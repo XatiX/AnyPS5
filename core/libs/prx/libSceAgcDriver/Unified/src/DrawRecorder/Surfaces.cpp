@@ -104,6 +104,55 @@ inline bool DrawRecorder::writtenByCard(const Images::SurfaceKey& key) const {
     return Events::GpuWrites().ChangedSincePrecise(key.address, key.bytes, 0u, Events::TargetOwner);
 }
 
+inline void DrawRecorder::forgetDrawnTargets() {
+    std::erase_if(drawnLinearTargets, [](const auto& held) {
+        const auto record = held.record.lock();
+        if (record != nullptr && !record->retired) return false;
+        MemoryCore::Get().ClearDrawn(held.address, held.bytes);
+        return true;
+    });
+}
+
+inline void DrawRecorder::takeTargetWrites(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record) {
+    const auto& key = record->key;
+    if (key.tileMode != static_cast<std::uint32_t>(Graphics::TextureTileMode::kLinear) || key.samples > 1u || key.bytes == 0u || record->retired || !record->seeded) return;
+    if (std::ranges::none_of(drawnLinearTargets, [&](const auto& held) { return held.record.lock() == record; })) drawnLinearTargets.push_back({record, key.address, key.bytes});
+    MemoryCore::Get().MarkDrawn(key.address, key.bytes);
+    if (!chainClean(key.address, key.bytes)) static_cast<void>(RouteMemory::TakeCpuWritesIn(key.address, key.bytes));
+    if (!record->gpuNewer || !table.ChangedSinceWrite(*record) || !table.ChangedOnlyByCpuSinceWrite(*record)) return;
+    const auto owner = Images::OwnerOf(*record);
+    const auto end = key.address + key.bytes;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    std::uint64_t taken = 0;
+    for (auto begin = key.address; begin < end;) {
+        const auto next = std::min(end, (begin / Events::BucketBytes + 1u) * Events::BucketBytes);
+        if (Events::Shared().ChangedByCpuSince(begin, next - begin, record->stamp) && Events::Shared().ChangedSincePrecise(begin, next - begin, record->stamp, owner)) taken += next - begin;
+        else if (!kept.empty() && kept.back().second == begin) kept.back().second = next;
+        else kept.emplace_back(begin, next);
+        begin = next;
+    }
+    if (taken == 0u) return;
+    flushPendingSurfaceClear(context, record);
+    if (!kept.empty()) {
+        writeBackOlderFirst(context, table, record);
+        if (surfaceDetiler == nullptr) surfaceDetiler = std::make_unique<Images::SurfaceDetiler>(context);
+        std::string reason;
+        if (!surfaceDetiler->WriteBackRanges(recorder, record, kept, reason)) {
+            totals.targetWritesRefused++;
+            if (seen.insert("target writes: " + reason).second) std::fprintf(stderr, "[recode-images] first CPU write over a drawn target not taken: %s\n", reason.c_str());
+            return;
+        }
+        const auto writtenAt = record->stamp;
+        for (const auto& [begin, last] : kept) noteWrittenBack(begin, last - begin, false, "target write-backs beside CPU writes");
+        restampAfterWriteBack(table, record, writtenAt, false);
+    }
+    table.ClearGpuNewer(*record);
+    if (!table.RefreshIfChanged(record)) return;
+    totals.targetWritesTaken++;
+    totals.targetWriteBytes += taken;
+    drainSurfaces(context, recorder);
+}
+
 inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context& context, const Graphics::ColorTarget& color, VkImageView& view) {
     const auto refuse = [&](const std::string& why) {
         lastTargetRefusal = why;
@@ -134,6 +183,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context
         absorbLayers(context, *table, owned, absorbed);
     }
     if (owned == nullptr) return refuse("target surface: " + ownedWhy);
+    if (context.recorder != nullptr) takeTargetWrites(context, *context.recorder, *table, owned);
     applyMetadataClear(context, owned, recordingProgram, Images::MetadataAccess::Target);
     auto* ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
     if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
@@ -184,6 +234,7 @@ inline void DrawRecorder::giveUpBuried() {
     const auto frame = ResidencyService::Get().Frame();
     if (frame == lastBurialFrame) return;
     lastBurialFrame = frame;
+    forgetDrawnTargets();
     auto* table = Resolve::Surfaces();
     if (table == nullptr) return;
     constexpr std::size_t ExaminedPerFrame = 64;
