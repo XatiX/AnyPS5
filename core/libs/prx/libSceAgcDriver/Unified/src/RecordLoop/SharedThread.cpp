@@ -51,11 +51,10 @@ std::chrono::microseconds blockingSleep(const std::vector<Runner*>& held, bool a
         if (!runner->Parked() && runner->LockMissed()) pick(std::chrono::duration_cast<std::chrono::microseconds>(ParkedProbeInterval), Waits::Timed::LockBusy);
     }
     if (Graphics::Recorder::PendingUrgentSince().has_value()) pick(UrgentLabelDeadline, Waits::Timed::ParkedSubmit);
-    else if (Graphics::Recorder::PendingLabelSince().has_value()) pick(RecorderLabelDeadline, Waits::Timed::ParkedSubmit);
-    else if (Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(IdleSubmitDelay, Waits::Timed::ParkedSubmit);
-    if (const auto device = Resolve::AttachedDevice(); device != nullptr) {
-        if (const auto* recorder = device->graphicsContextRef().recorder; recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
-    }
+    const auto device = Resolve::AttachedDevice();
+    const auto* recorder = device != nullptr ? device->graphicsContextRef().recorder : nullptr;
+    if (Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0u) pick(idleSubmitDelay(recorder), Waits::Timed::ParkedSubmit);
+    if (recorder != nullptr && !recorder->HasTimeline()) pick(IdleSleep, Waits::Timed::NoTimeline);
     Waits::NoteTimed(reason);
     return std::max(limit, ShortestSleep);
 }

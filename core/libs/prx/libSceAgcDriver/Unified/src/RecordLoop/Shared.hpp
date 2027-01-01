@@ -82,6 +82,12 @@ constexpr auto RecorderLabelDeadline = std::chrono::microseconds(3000);
 constexpr auto PassLabelDeadline = std::chrono::microseconds(8000);
 
 constexpr auto IdleSubmitDelay = std::chrono::microseconds(1500);
+constexpr auto IdleCardSubmitDelay = std::chrono::microseconds(250);
+
+std::chrono::microseconds idleSubmitDelay(const Graphics::Recorder* recorder) {
+    const bool cardIdle = recorder != nullptr && recorder->HasTimeline() && !Graphics::Recorder::HasUnfinishedInFlight();
+    return cardIdle && Graphics::Recorder::PendingLabelSince().has_value() ? IdleCardSubmitDelay : IdleSubmitDelay;
+}
 
 std::atomic<std::int64_t>& sharedLastSubmitTicks() {
     static std::atomic<std::int64_t> ticks{0};

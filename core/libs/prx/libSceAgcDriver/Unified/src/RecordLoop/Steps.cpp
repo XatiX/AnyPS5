@@ -457,7 +457,7 @@ inline void Runner::settleIdle() {
     if (recorder == nullptr || recorder->Idle()) return;
     const auto recentWork = loadSharedWork();
     const auto now = TickClock::now();
-    const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < IdleSubmitDelay;
+    const bool deferIdleSubmit = !Graphics::Recorder::PendingUrgentSince().has_value() && recentWork.time_since_epoch().count() != 0 && now - recentWork < idleSubmitDelay(recorder);
     if (!deferIdleSubmit) {
         submitRecorder(*recorder, SubmitCause::Idle);
         noteSharedSubmit(now);

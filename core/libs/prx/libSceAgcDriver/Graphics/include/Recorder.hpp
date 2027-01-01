@@ -860,6 +860,7 @@ public:
     static std::uint64_t PendingCompletionStores();
 #if ANYPS5_UNIFIED
     static bool HasCompletedInFlight();
+    static bool HasUnfinishedInFlight();
 #endif
     // write-back completions (OnComplete) of unfinished batches: a reaper retires them when every
     // worker sleeps, as for the labels above;

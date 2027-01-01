@@ -630,6 +630,7 @@ constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
 std::atomic<std::int64_t> pendingUrgentSince{NoPendingLabel};
 std::atomic<std::uint64_t> oldestInFlightSerial{0};
+std::atomic<std::uint64_t> newestInFlightSerial{0};
 std::atomic<std::uint64_t> watchedReachedSerial{0};
 #else
 constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
@@ -1828,6 +1829,7 @@ Recorder::~Recorder() {
         activeRecorder = nullptr;
 #if ANYPS5_UNIFIED
         oldestInFlightSerial.store(0, std::memory_order_release);
+        newestInFlightSerial.store(0, std::memory_order_release);
         watchedReachedSerial.store(0, std::memory_order_release);
 #endif
         pendingWrites.store(nullptr, std::memory_order_release);
@@ -1976,9 +1978,15 @@ bool Recorder::HasCompletedInFlight() {
     return oldest != 0u && watchedReachedSerial.load(std::memory_order_acquire) >= oldest;
 }
 
+bool Recorder::HasUnfinishedInFlight() {
+    const auto newest = newestInFlightSerial.load(std::memory_order_acquire);
+    return newest != 0u && watchedReachedSerial.load(std::memory_order_acquire) < newest;
+}
+
 void Recorder::publishOldestInFlight() const {
     if (activeRecorder != this) return;
     oldestInFlightSerial.store((!fenceless || inFlight.empty()) ? 0u : inFlight.front()->serial, std::memory_order_release);
+    newestInFlightSerial.store((!fenceless || inFlight.empty()) ? 0u : inFlight.back()->serial, std::memory_order_release);
 }
 
 #endif
