@@ -151,6 +151,7 @@ private:
     bool owesWake = false;
     std::uint32_t rowLabels = 0;
     std::uint32_t rowSampleDumps = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> rowSampleRanges;
     std::uint64_t countersSerial = 0;
     std::uint64_t lastSubmission = 0;
     std::uint64_t handedFloor = 0;

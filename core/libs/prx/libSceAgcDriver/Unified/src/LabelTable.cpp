@@ -64,7 +64,8 @@ LabelTable::Word& LabelTable::wordAt(std::uint64_t address) {
 
 std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t floor) {
     std::lock_guard lock(mutex);
-    const auto stamp = serial.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    const auto stamp = serial.load(std::memory_order_relaxed) + 1u;
+    serial.store(stamp, std::memory_order_release);
     if (bytes.size() > BlockFromBytes) {
         auto& block = blocks[address];
         block.stamp = stamp;
@@ -83,7 +84,8 @@ std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte>
 
 std::uint64_t LabelTable::ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t floor) {
     std::lock_guard lock(mutex);
-    const auto stamp = serial.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    const auto stamp = serial.load(std::memory_order_relaxed) + 1u;
+    serial.store(stamp, std::memory_order_release);
     for (std::size_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) wordAt(address + offset).Push(markOf(stamp, true), 0u, floor);
     return stamp;
 }

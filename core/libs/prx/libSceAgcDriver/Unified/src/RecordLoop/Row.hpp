@@ -66,6 +66,12 @@ private:
     static constexpr std::size_t MostStores = 4 * Record::MostRunDraws;
 
     void flushRowCounters() {
+        if (!runner.rowSampleRanges.empty()) {
+            for (const auto& [begin, end] : runner.rowSampleRanges) {
+                if (end > begin) Events::Shared().Note(begin, end - begin, 0, "sample dumps");
+            }
+            runner.rowSampleRanges.clear();
+        }
         if (const auto n = std::exchange(runner.rowLabels, 0u); n != 0u) totals().labels.fetch_add(n, std::memory_order_relaxed);
         if (const auto n = std::exchange(runner.rowSampleDumps, 0u); n != 0u) totals().sampleDumps.fetch_add(n, std::memory_order_relaxed);
     }

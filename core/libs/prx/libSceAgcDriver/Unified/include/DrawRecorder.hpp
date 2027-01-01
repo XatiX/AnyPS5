@@ -60,7 +60,7 @@ struct SampleLanding {
     std::shared_ptr<SampleSlots> slots;
     std::uint64_t offset = 0;
 };
-[[nodiscard]] std::optional<SampleLanding> RecordSampleDump(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks);
+[[nodiscard]] std::optional<SampleLanding> RecordSampleDump(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks, bool deferEventNote = false);
 [[nodiscard]] bool DumpSamplesToMirror(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks);
 void DeviceReplaced(const Graphics::Context& context, Graphics::Recorder& recorder);
 [[nodiscard]] std::shared_ptr<Graphics::Buffer> ReadMirrorAfterBatch(const Graphics::Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes);

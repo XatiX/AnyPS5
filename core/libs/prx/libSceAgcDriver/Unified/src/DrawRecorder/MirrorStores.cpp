@@ -89,7 +89,7 @@ static const std::shared_ptr<SampleSlots>& freeSampleSlots(const Context& contex
     return slots;
 }
 
-std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks) {
+std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes, std::uint32_t blocks, bool deferEventNote) {
     struct SampleMirrorCache {
         std::uint64_t page = 0;
         std::uint64_t mirror = 0;
@@ -131,8 +131,8 @@ std::optional<SampleLanding> RecordSampleDump(const Context& context, Graphics::
     ++slots->taken;
     if (const auto serial = recorder.OpenBatchSerial(); std::exchange(slots->kept, serial) != serial) recorder.Keep(slots->buffer);
     const std::array written{std::pair{address, address + bytes}};
-    RouteMemory::NoteGpuWrites(written);
-    Events::NoteRanges(written, 0, "sample dumps");
+    if (deferEventNote) RouteMemory::NoteGpuWrites(written);
+    else Events::NoteRanges(written, 0, "sample dumps");
     sampleDumpsLanded.fetch_add(1, std::memory_order_relaxed);
     return SampleLanding{slots, offset};
 }

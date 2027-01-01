@@ -84,9 +84,13 @@ void noteLabelChange(bool wake = true) {
     notifyLabelWaiters();
 }
 
-void dropPendingLabel(std::uint64_t address, std::uint64_t bytes) {
+void dropPendingLabel(std::uint64_t address, std::uint64_t bytes, bool wake) {
     pendingLabels().Drop(address, bytes);
-    noteLabelChange();
+    noteLabelChange(wake);
+}
+
+void dropPendingLabel(std::uint64_t address, std::uint64_t bytes) {
+    dropPendingLabel(address, bytes, true);
 }
 
 bool LabelsPending(std::uint64_t address, std::uint64_t bytes) {
