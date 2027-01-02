@@ -98,17 +98,64 @@ inline bool DrawRecorder::registerBufferWrites(const Context& context, const Res
     return true;
 }
 
+inline void DrawRecorder::clearChainShapeIndex(Hand& hand) {
+    if (++hand.chainShapeStamp == 0u) {
+        hand.chainShapeIndex.fill({});
+        hand.chainShapeStamp = 1u;
+    }
+}
+
+inline void DrawRecorder::insertChainShape(Hand& hand, std::uint64_t shape, std::size_t slot) {
+    if (shape == 0u) return;
+    const auto bucket = static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 55u) & (Hand::ChainShapeSlots - 1u);
+    for (std::size_t probe = 0; probe < Hand::ChainShapeSlots; ++probe) {
+        auto& entry = hand.chainShapeIndex[(bucket + probe) & (Hand::ChainShapeSlots - 1u)];
+        if (entry.stamp != hand.chainShapeStamp) {
+            entry = {shape, hand.chainShapeStamp, static_cast<std::uint16_t>(slot)};
+            return;
+        }
+    }
+}
+
+inline void DrawRecorder::rebuildChainShapeIndex(Hand& hand) {
+    clearChainShapeIndex(hand);
+    for (std::size_t index = 0; index < hand.chainsUsed; ++index) {
+        if (hand.chains[index].open && hand.chainShapes[index] != 0u) insertChainShape(hand, hand.chainShapes[index], index);
+    }
+}
+
+inline std::size_t DrawRecorder::pickChainSlot(const Hand& hand, std::size_t limit, const Chain* keep) {
+    if (hand.chainsUsed < limit) return hand.chainsUsed;
+    std::size_t victim = 0u;
+    bool victimOpen = true;
+    std::uint32_t oldest = ~std::uint32_t{0};
+    for (std::size_t index = 0; index < limit; ++index) {
+        if (&hand.chains[index] == keep) continue;
+        const bool isOpen = hand.chains[index].open;
+        if (!isOpen) return index;
+        if (victimOpen && hand.chainLastUsed[index] < oldest) {
+            oldest = hand.chainLastUsed[index];
+            victim = index;
+        }
+    }
+    return victim;
+}
+
 inline void DrawRecorder::dropChains() {
     pauseChains();
+    main.directPrepDraw = nullptr;
     if (main.chainsUsed == 0u) return;
     for (std::size_t index = 0; index < main.chainsUsed; ++index) {
         auto& held = main.chains[index];
         main.chainShapes[index] = 0u;
+        main.chainLastUsed[index] = 0u;
         held.open = false;
         held.opener.reset();
         held.pipeline.reset();
     }
     main.chainsUsed = 0u;
+    main.chainUseClock = 0u;
+    clearChainShapeIndex(main);
 }
 
 inline bool DrawRecorder::apartFromImages(Graphics::GuestRangeList writes) {
@@ -179,22 +226,27 @@ inline bool DrawRecorder::standOnBase(Hand& hand, Graphics::Recorder& recorder) 
 }
 
 inline void DrawRecorder::closeNotedSetups() {
+    bool closedAny = false;
     for (std::size_t index = 0; index < main.chainsUsed; ++index) {
         auto& held = main.chains[index];
         if (!held.open || !notesReachSetup(*held.opener, notedRanges)) continue;
         main.chainShapes[index] = 0u;
+        main.chainLastUsed[index] = 0u;
         held.open = false;
         held.opener.reset();
         held.pipeline.reset();
+        closedAny = true;
     }
-    if (main.chain->open) return;
-    const auto used = std::span(main.chains).first(main.chainsUsed);
-    const auto open = std::ranges::find_if(used, [](const auto& held) { return held.open; });
-    if (open == used.end()) return dropChains();
-    main.chain = &*open;
-    main.chain->bound = false;
-    main.chain->matched = false;
-    main.chain->expecting = false;
+    if (!main.chain->open) {
+        const auto used = std::span(main.chains).first(main.chainsUsed);
+        const auto open = std::ranges::find_if(used, [](const auto& held) { return held.open; });
+        if (open == used.end()) return dropChains();
+        main.chain = &*open;
+        main.chain->bound = false;
+        main.chain->matched = false;
+        main.chain->expecting = false;
+    }
+    if (closedAny) rebuildChainShapeIndex(main);
 }
 
 inline void DrawRecorder::keepChains(Graphics::Recorder& recorder) {
@@ -223,18 +275,28 @@ inline void DrawRecorder::takeChainSlot(const Resolve::ResolvedDraw& draw, Graph
     }
     const auto limit = DrawChain::Held();
     if (limit < 2u || !main.chain->open || sameChain(*main.chain->opener, draw) == DrawChain::Miss::None) return;
-    main.chainNext = main.chainsUsed < limit ? main.chainsUsed : (main.chainNext + 1u) % limit;
+    main.chainNext = pickChainSlot(main, limit, nullptr);
     main.chain = &main.chains[main.chainNext];
 }
 
 inline DrawChain::Miss DrawRecorder::findChain(Hand& hand, const Resolve::ResolvedDraw& draw) {
     auto miss = hand.chain->open ? sameChain(*hand.chain->opener, draw) : DrawChain::Miss::NotOpen;
+    if (miss == DrawChain::Miss::None) {
+        if (hand.chain >= hand.chains.data() && hand.chain < hand.chains.data() + hand.chains.size()) {
+            hand.chainLastUsed[static_cast<std::size_t>(hand.chain - hand.chains.data())] = ++hand.chainUseClock;
+        }
+        return miss;
+    }
     const auto limit = DrawChain::Held();
-    if (limit < 2u || miss == DrawChain::Miss::None) return miss;
+    if (limit < 2u || hand.chainsUsed == 0u) return miss;
     const auto* found = draw.aheadPipeline.Get();
     if (found == nullptr || found->shape == 0u) return miss;
-    for (std::size_t index = 0; index < hand.chainsUsed; ++index) {
-        if (hand.chainShapes[index] != found->shape) continue;
+    const auto bucket = static_cast<std::size_t>((found->shape * 0x9e3779b97f4a7c15ull) >> 55u) & (Hand::ChainShapeSlots - 1u);
+    for (std::size_t probe = 0; probe < Hand::ChainShapeSlots; ++probe) {
+        const auto& entry = hand.chainShapeIndex[(bucket + probe) & (Hand::ChainShapeSlots - 1u)];
+        if (entry.stamp != hand.chainShapeStamp) break;
+        if (entry.shape != found->shape) continue;
+        const auto index = static_cast<std::size_t>(entry.slot);
         auto& held = hand.chains[index];
         if (&held == hand.chain || !held.open) continue;
         if (const auto differs = sameChain(*held.opener, draw); differs != DrawChain::Miss::None) {
@@ -242,6 +304,7 @@ inline DrawChain::Miss DrawRecorder::findChain(Hand& hand, const Resolve::Resolv
             continue;
         }
         hand.chain = &held;
+        hand.chainLastUsed[index] = ++hand.chainUseClock;
         hand.chain->bound = false;
         hand.chain->matched = false;
         hand.chain->expecting = false;
@@ -324,7 +387,9 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
     main.chain->split = start.split;
     main.chain->opener = *chainOffer;
     const auto slot = static_cast<std::size_t>(main.chain - main.chains.data());
+    const bool wasIndexed = main.chainShapes[slot] != 0u;
     main.chainShapes[slot] = draw.aheadPipeline.Get()->shape;
+    main.chainLastUsed[slot] = ++main.chainUseClock;
     main.chainsUsed = std::max(main.chainsUsed, slot + 1u);
     if (start.knownWrites) main.chain->writes.assign(passWritesScratch.begin(), passWritesScratch.end());
     else main.chain->writes.clear();
@@ -357,6 +422,8 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
         if (hasStageOverrides && index < stageOverridesScratch.size() && stageOverridesScratch[index].hasWords) main.chain->slots[index] = stageOverridesScratch[index].slots;
     }
     main.chain->open = true;
+    if (wasIndexed) rebuildChainShapeIndex(main);
+    else insertChainShape(main, main.chainShapes[slot], slot);
     drawChainOpen().store(true, std::memory_order_release);
     ++chainCounts.opened;
 }
@@ -435,7 +502,14 @@ inline DrawRecorder::ChainPrepEntry* DrawRecorder::findChainPrep(const Resolve::
 inline bool DrawRecorder::prepareChain(Hand& hand, const Context& context) {
     const auto& opener = *hand.chain->opener;
     if (opener.stages.front().program.vertexAttributes.size() > ChainVertexBuffers) return false;
-    if (const auto* prep = findChainPrep(opener); prep != nullptr) {
+    const ChainPrepEntry* prep = nullptr;
+    if (hand.directPrepDraw == &opener) {
+        prep = hand.directPrep;
+        hand.directPrepDraw = nullptr;
+    } else {
+        prep = findChainPrep(opener);
+    }
+    if (prep != nullptr) {
         if (!prep->wordsOk) return false;
         hand.chain->wordCounts = prep->wordCounts;
         for (std::size_t set = 0; set < 2u; ++set) {
@@ -914,8 +988,7 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     if (!(fromPassStart && handoff.directImagesReady)) {
         if (const auto miss = directImages(hand, recorder, draw, true); miss != Miss::None) return miss;
     }
-    auto next = hand.chainsUsed < limit ? hand.chainsUsed : (hand.chainNext + 1u) % limit;
-    if (&hand.chains[next] == base) next = (next + 1u) % limit;
+    const auto next = pickChainSlot(hand, limit, base);
     hand.chainNext = next;
     auto& held = hand.chains[next];
     const auto passKey = base->passKey;
@@ -956,7 +1029,10 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     held.pageTable = pageTable;
     held.sets = sets;
     held.passKey = passKey;
-    if (const auto* prep = findChainPrep(draw); prep != nullptr) {
+    const auto* prep = findChainPrep(draw);
+    hand.directPrep = prep;
+    hand.directPrepDraw = prep != nullptr ? offer.get() : nullptr;
+    if (prep != nullptr) {
         held.timedProgram = prep->timedProgram;
         held.pushStages = prep->pushStages;
     } else {
@@ -979,8 +1055,12 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
         if (DrawChain::Chosen() == DrawChain::Mode::Compare) held.tables[index] = map;
     }
     held.open = true;
+    const bool wasIndexed = hand.chainShapes[next] != 0u;
     hand.chainShapes[next] = made->shape;
+    hand.chainLastUsed[next] = ++hand.chainUseClock;
     hand.chainsUsed = std::max(hand.chainsUsed, next + 1u);
+    if (wasIndexed) rebuildChainShapeIndex(hand);
+    else insertChainShape(hand, made->shape, next);
     hand.chain = &held;
     return Miss::None;
 }
@@ -988,10 +1068,13 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
 inline void DrawRecorder::closeDirect(Hand& hand, Chain* base) {
     const auto slot = static_cast<std::size_t>(hand.chain - hand.chains.data());
     hand.chainShapes[slot] = 0u;
+    hand.chainLastUsed[slot] = 0u;
+    hand.directPrepDraw = nullptr;
     hand.chain->open = false;
     hand.chain->opener.reset();
     hand.chain->pipeline.reset();
     if (slot + 1u == hand.chainsUsed) --hand.chainsUsed;
+    rebuildChainShapeIndex(hand);
     if (base == hand.chain) return;
     hand.chain = base;
     hand.chain->bound = false;

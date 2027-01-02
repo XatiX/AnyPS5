@@ -10,10 +10,12 @@ inline bool DrawRecorder::takePackBit(std::span<std::uint64_t> bits, std::uint32
     return (std::exchange(word, word | bit) & bit) == 0u;
 }
 
-inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end) {
+inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end, std::uint64_t renewFloor) {
     auto& use = *hand.packUse;
     if (use.renewed >= end) return;
     const auto held = ring->Bytes();
+    const auto& corePages = MemoryCore::Get().Pages();
+    auto& events = Events::Shared();
     const auto isQuiet = [&](std::uint8_t page) {
         return (use.quietRenewPages[page / 64u] >> (page % 64u) & 1u) != 0u;
     };
@@ -33,6 +35,11 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
             }
         }
         if (allQuiet) continue;
+        if (!events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u)) {
+            const bool constQuiet = (pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u && corePages.QuietIn(constant.address, constant.bytes);
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> constSpan{{{constant.address, constant.bytes}}};
+            if (constQuiet || (renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, false))) continue;
+        }
         std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
         ++packCounts.renewed;
         wrote = true;
@@ -466,7 +473,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
             if (use.renews && !Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
                 const bool quiet = (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes);
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> pageSpan{{{pack.pages[at].address, pack.pages[at].bytes}}};
-                if (quiet || (renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 16u, false))) {
+                if (quiet || (renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, false))) {
                     use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
                 }
             }
@@ -477,7 +484,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         ++packCounts.changed;
     }
     use.pages = std::max(use.pages, to.pagesEnd);
-    if (use.renews) renewPack(hand, pack, to.constantsEnd);
+    if (use.renews) renewPack(hand, pack, to.constantsEnd, renewFloor);
     if (answered && askAnswered(hand, context, recorder, source, last, pagesFrom, answered->staleSettled)) {
         if (!hand.computes) sendPlaces(hand, context, source, last);
         return;

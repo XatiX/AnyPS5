@@ -20,7 +20,7 @@ enum class Mode : std::uint8_t { Off, On, Compare };
 [[nodiscard]] std::uint32_t CompareEveryOf(const char* value);
 [[nodiscard]] std::uint32_t CompareEvery();
 
-inline constexpr std::size_t MaxHeld = 64;
+inline constexpr std::size_t MaxHeld = 256;
 [[nodiscard]] std::size_t HeldOf(const char* value);
 [[nodiscard]] std::size_t Held();
 

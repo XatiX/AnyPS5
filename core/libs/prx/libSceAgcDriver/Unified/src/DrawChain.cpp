@@ -133,7 +133,7 @@ std::uint32_t CompareEvery() {
 }
 
 std::size_t HeldOf(const char* value) {
-    constexpr std::size_t Usual = 64;
+    constexpr std::size_t Usual = 256;
     if (value == nullptr || *value == '\0') return Usual;
     return std::clamp<std::size_t>(std::strtoul(value, nullptr, 10), 1u, MaxHeld);
 }

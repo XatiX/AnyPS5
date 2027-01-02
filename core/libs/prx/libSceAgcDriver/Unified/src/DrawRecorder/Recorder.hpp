@@ -753,6 +753,8 @@ private:
         std::uint32_t pagesTo = 0;
     };
 
+    struct ChainPrepEntry;
+
     struct Hand {
         explicit Hand(bool allocateChains = true) {
             if (allocateChains) {
@@ -763,8 +765,21 @@ private:
         Hand(const Hand&) = delete;
         Hand& operator=(const Hand&) = delete;
 
+        static constexpr std::size_t ChainShapeSlots = 512;
+        struct ChainShapeSlot {
+            std::uint64_t shape = 0;
+            std::uint32_t stamp = 0;
+            std::uint16_t slot = 0;
+        };
+
         std::vector<Chain> chains;
         std::array<std::uint64_t, DrawChain::MaxHeld> chainShapes{};
+        std::array<ChainShapeSlot, ChainShapeSlots> chainShapeIndex{};
+        std::uint32_t chainShapeStamp = 1;
+        std::array<std::uint32_t, DrawChain::MaxHeld> chainLastUsed{};
+        std::uint32_t chainUseClock = 0;
+        const ChainPrepEntry* directPrep = nullptr;
+        const Resolve::ResolvedDraw* directPrepDraw = nullptr;
         std::size_t chainsUsed = 0;
         Chain* chain = nullptr;
         std::size_t chainNext = 0;
@@ -956,6 +971,10 @@ private:
     }
 
     [[nodiscard]] DrawChain::Miss sameChain(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& draw);
+    static void clearChainShapeIndex(Hand& hand);
+    static void insertChainShape(Hand& hand, std::uint64_t shape, std::size_t slot);
+    static void rebuildChainShapeIndex(Hand& hand);
+    [[nodiscard]] static std::size_t pickChainSlot(const Hand& hand, std::size_t limit, const Chain* keep);
     void takeChainSlot(const Resolve::ResolvedDraw& draw, Graphics::Recorder& recorder);
     DrawChain::Miss findChain(Hand& hand, const Resolve::ResolvedDraw& draw);
     DrawChain::Refusal chainRefusal(const Resolve::ResolvedDraw& draw, std::span<const Resolve::ResolvedStage> stages, const Graphics::Recorder& recorder, const std::shared_ptr<Graphics::Pipeline>& pipeline, const std::shared_ptr<Images::DepthRecord>& depthRecord, bool forced, bool anyWrites, bool knownWrites);
@@ -1093,7 +1112,7 @@ private:
     DrawChain::Miss buildChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed);
     static bool takePackBit(std::span<std::uint64_t> bits, std::uint32_t index);
     static bool packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp, bool checkPendingWrites = true, bool checkEvents = true);
-    void renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end);
+    void renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end, std::uint64_t renewFloor);
 
     [[nodiscard]] std::uint32_t packKnownEnd(const Hand& hand, const DrawPacks::Draw& entry) const { return hand.packUse->changed ? entry.knownEnd : entry.copiedBegin; }
 

@@ -269,6 +269,7 @@ struct Pack {
     std::array<Span, Pages> pages;
     std::array<std::uint8_t, ConstantPages> constantPages;
     std::array<std::uint64_t, Pages / 64> copiedUnquiet{};
+    std::array<std::uint64_t, Constants / 64> unquietConstants{};
     std::array<Constant, Constants> constants;
     std::array<Run, Runs> runs;
     std::array<GuestRange, Runs> ranges;

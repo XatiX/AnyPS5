@@ -591,6 +591,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
     pack->epoch = memory.epoch != nullptr ? memory.epoch() : 0u;
     pack->stamp = memory.changes();
     pack->copiedUnquiet = {};
+    pack->unquietConstants = {};
     state = draw.state;
     submission = draw.operation.submission;
     queue = draw.operation.queue;
@@ -796,6 +797,7 @@ std::uint32_t Writer::constantFor(std::uint64_t address, std::uint32_t bytes, bo
         if (device != 0u && memory.faultEpoch != nullptr && memory.faultEpoch() != faultBefore) {
             device = 0u;
         } else if (device != 0u && (!wasQuiet || memory.faultEpoch == nullptr)) {
+            pack->unquietConstants[constants / 64u] |= std::uint64_t{1} << (constants % 64u);
             for (std::uint8_t i = 0; i < refsCount; ++i) {
                 const auto place = pack->constantPages[refsBegin + i];
                 pack->copiedUnquiet[place / 64u] |= std::uint64_t{1} << (place % 64u);

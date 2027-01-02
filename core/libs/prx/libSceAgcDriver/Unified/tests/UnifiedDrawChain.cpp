@@ -610,7 +610,7 @@ void testModeAndLine() {
     Expect(DrawChain::ModeOf(nullptr) == Mode::On && DrawChain::ModeOf("") == Mode::On && DrawChain::ModeOf("1") == Mode::On, "the chain is on by default");
     Expect(DrawChain::ModeOf("0") == Mode::Off && DrawChain::ModeOf("compare") == Mode::Compare, "the switch turns it off or compares");
     Expect(DrawChain::ModeOf("compare:64") == Mode::Compare && DrawChain::CompareEveryOf("compare:64") == 64u && DrawChain::CompareEveryOf("compare") == 1u && DrawChain::CompareEveryOf(nullptr) == 1u, "compare takes every nth draw when asked");
-    Expect(DrawChain::HeldOf(nullptr) == 64u && DrawChain::HeldOf("") == 64u && DrawChain::HeldOf("1") == 1u, "sixty-four chains are kept unless the switch says one");
+    Expect(DrawChain::HeldOf(nullptr) == 256u && DrawChain::HeldOf("") == 256u && DrawChain::HeldOf("1") == 1u, "two hundred fifty-six chains are kept unless the switch says one");
     Expect(DrawChain::HeldOf("0") == 1u && DrawChain::HeldOf("900") == DrawChain::MaxHeld, "the number of kept chains stays in range");
     for (std::size_t index = 1; index < static_cast<std::size_t>(Miss::Count); ++index) Expect(DrawChain::MissName(static_cast<Miss>(index)) != "?", "every miss has a name");
     for (std::size_t index = 1; index < static_cast<std::size_t>(DrawChain::Refusal::Count); ++index) Expect(DrawChain::RefusalName(static_cast<DrawChain::Refusal>(index)) != "?", "every refusal has a name");
