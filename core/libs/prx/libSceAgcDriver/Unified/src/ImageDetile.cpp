@@ -718,7 +718,10 @@ bool SurfaceDetiler::WriteBack(Graphics::Recorder& recorder, const std::shared_p
         reason = "multisampled color needs per-sample write-back";
         return false;
     }
-    if (vulkan->PendingClear()) vulkan->FlushPendingClear(recorder.Commands());
+    if (vulkan->PendingClear()) {
+        vulkan->FlushPendingClear(recorder.Commands());
+        if (wbBatchDepth != 0u && wbBatchRecorder == &recorder) wbBatchPreEmitted = false;
+    }
     if (!vulkan->Initialized() && !surface->gpuNewer) {
         reason = "record never filled";
         return false;
@@ -879,7 +882,10 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
         reason = "multisampled color needs per-sample write-back";
         return false;
     }
-    if (vulkan->PendingClear()) vulkan->FlushPendingClear(recorder.Commands());
+    if (vulkan->PendingClear()) {
+        vulkan->FlushPendingClear(recorder.Commands());
+        if (wbBatchDepth != 0u && wbBatchRecorder == &recorder) wbBatchPreEmitted = false;
+    }
     if (!vulkan->Initialized() && !surface->gpuNewer) {
         reason = "record never filled";
         return false;
