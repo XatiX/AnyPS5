@@ -108,11 +108,21 @@ inline bool DrawRecorder::isProvenOverwrite(const Resolve::ResolvedDraw& dispatc
     static const bool enabled = std::getenv("APS5_RECODE_NO_PROVEN_OVERWRITE") == nullptr;
     const auto miss = [&](const char* why) {
         if (Downgrades::Active() && surface.bytes >= 4u * 1024u * 1024u) {
-            const auto hash = dispatch.stages.empty() ? 0ull : Downgrades::ProgramHash(dispatch.stages.front().program.codeAddress);
+            const auto code = dispatch.stages.empty() ? 0ull : dispatch.stages.front().program.codeAddress;
+            const auto hash = code != 0ull ? Downgrades::ProgramHash(code) : 0ull;
             char key[96];
             std::snprintf(key, sizeof(key), "ow:%016llx:%u:%s", static_cast<unsigned long long>(hash), request.resource, why);
             if (seen.insert(key).second) {
-                std::fprintf(stderr, "[recode-overwrite] %016llx res=%u %ux%u dim=%u mips=%u fmt=%u miss=%s\n", static_cast<unsigned long long>(hash), request.resource, surface.width, surface.height, surface.dimension, surface.mips, surface.format, why);
+                char extra[160]{};
+                if (!dispatch.stages.empty() && dispatch.stages.front().program.variant != nullptr && request.resource < dispatch.stages.front().program.variant->info.info.images.size()) {
+                    const auto& info = dispatch.stages.front().program.variant->info.info;
+                    const auto& img = info.images[request.resource];
+                    std::snprintf(extra, sizeof(extra), " code=0x%llx tbl=%u opt=%u idim=%u mip=%u byE=%u pk=%u r128=%u dma=%u rd=%u wr=%u",
+                        static_cast<unsigned long long>(code), img.table, img.optionalDescriptor ? 1u : 0u,
+                        static_cast<unsigned>(img.dimension), static_cast<unsigned>(img.mipMode), img.byElements,
+                        img.packed ? 1u : 0u, img.r128 ? 1u : 0u, info.usesDma ? 1u : 0u, img.read ? 1u : 0u, img.written ? 1u : 0u);
+                }
+                std::fprintf(stderr, "[recode-overwrite] %016llx res=%u %ux%u dim=%u mips=%u fmt=%u miss=%s%s\n", static_cast<unsigned long long>(hash), request.resource, surface.width, surface.height, surface.dimension, surface.mips, surface.format, why, extra);
             }
         }
         return false;
@@ -138,7 +148,7 @@ inline bool DrawRecorder::isProvenOverwrite(const Resolve::ResolvedDraw& dispatc
     for (std::size_t index = 0; index < dispatch.uses.size(); ++index) {
         const auto& use = dispatch.uses[index];
         if (use.size == 0u) continue;
-        if (index < dispatch.imageBegin || !use.write) {
+        if (index < dispatch.imageBegin || !use.write || use.address != surface.address || use.size != surface.bytes) {
             if (use.address < surfaceEnd && surface.address < use.address + use.size) return miss("use-alias");
         }
     }

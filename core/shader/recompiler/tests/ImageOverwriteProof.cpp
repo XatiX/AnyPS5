@@ -423,6 +423,14 @@ void StoreInZeroTripLoop() {
     Require(!kernel.Prove(image).proved, "a store inside a loop that can run zero times is proved");
 }
 
+void DmaShaderStillProves() {
+    Kernel kernel;
+    kernel.program.Resources().info.usesDma = true;
+    const auto image = kernel.Image(ImageResourceClass::Storage, true, false);
+    kernel.Store(image, kernel.Tiled(0, 3), kernel.Tiled(1, 3), kernel.Bool(true));
+    Require(kernel.Prove(image).proved, "a DMA shader's full-image storage overwrite is not proved");
+}
+
 }
 
 int main() {
@@ -449,6 +457,7 @@ int main() {
         ThreadLimitOnEveryAxis();
         LoopBeforeStore();
         StoreInZeroTripLoop();
+        DmaShaderStillProves();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "image overwrite proof: %s\n", error.what());
         return 1;

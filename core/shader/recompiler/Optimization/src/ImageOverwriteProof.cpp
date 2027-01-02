@@ -1187,7 +1187,7 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
 void ProveImageOverwrites(IrProgram& program, const std::array<std::uint32_t, 3>& threads) {
     auto& info = program.Resources().info;
     for (auto& image : info.images) image.overwrite = {};
-    if (info.usesDma || program.BlockOrder().empty() || program.BlockOrder().front() == nullptr) return;
+    if (program.BlockOrder().empty() || program.BlockOrder().front() == nullptr) return;
 
     const auto imageCount = static_cast<std::uint32_t>(info.images.size());
     std::vector<std::uint32_t> candidateIndex(imageCount, InvalidIndex);
