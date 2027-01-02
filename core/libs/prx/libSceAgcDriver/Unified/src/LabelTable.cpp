@@ -15,8 +15,10 @@ std::uint64_t markOf(std::uint64_t stamp, bool pending) {
 }
 
 void LabelTable::Word::Push(std::uint64_t mark, std::uint32_t value, std::uint64_t writerFloor) {
-    std::shift_right(marks.begin(), marks.end(), 1);
-    std::shift_right(values.begin(), values.end(), 1);
+    if (((mark | marks[0] | marks[1] | marks[2] | marks[3]) & 1u) != 0u) {
+        std::shift_right(marks.begin(), marks.end(), 1);
+        std::shift_right(values.begin(), values.end(), 1);
+    }
     marks[0] = mark;
     values[0] = value;
     floor = std::max(floor, writerFloor);

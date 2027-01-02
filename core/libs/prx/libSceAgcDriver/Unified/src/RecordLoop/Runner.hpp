@@ -147,6 +147,7 @@ private:
     TickClock::time_point lastUrgentSubmit{};
     std::uint32_t opsSinceKeep = 0;
     bool inRow = false;
+    bool rowBrokeDispatch = false;
     bool owesSubmit = false;
     bool owesWake = false;
     std::uint32_t rowLabels = 0;

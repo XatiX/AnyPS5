@@ -96,7 +96,10 @@ inline void Runner::passInRow(VulkanDevice& device, const Item& item) {
         sealPassWrites(device);
         return;
     }
-    if (!item.operation.plainRelease && (item.words.empty() || !Pm4::PlainRelease(item.words))) Record::BreakDispatchChain();
+    if (!rowBrokeDispatch && !item.operation.plainRelease && (item.words.empty() || !Pm4::PlainRelease(item.words))) {
+        rowBrokeDispatch = true;
+        Record::BreakDispatchChain();
+    }
     try {
         store(device, item);
     } catch (const std::exception& error) {

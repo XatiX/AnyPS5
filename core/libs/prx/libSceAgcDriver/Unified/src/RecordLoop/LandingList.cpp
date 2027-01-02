@@ -56,6 +56,17 @@ inline void LandingList::AddLabel(std::uint64_t address, std::span<const std::by
     entries.push_back({address, value, static_cast<std::uint32_t>(bytes.size()), 0u, static_cast<std::uint8_t>(opcode), Kind::Label});
 }
 
+inline bool LandingList::UpdateTrailingLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
+    if (entries.empty()) return false;
+    auto& back = entries.back();
+    if (back.kind != Kind::Label || back.address != address || back.length != bytes.size()) return false;
+    std::uint64_t value = 0;
+    if (!bytes.empty()) std::memcpy(&value, bytes.data(), bytes.size());
+    back.value = value;
+    back.opcode = static_cast<std::uint8_t>(opcode);
+    return true;
+}
+
 inline void LandingList::AddBytes(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
     entries.push_back({address, payload.size(), static_cast<std::uint32_t>(bytes.size()), 0u, static_cast<std::uint8_t>(opcode), Kind::Bytes});
     payload.insert(payload.end(), bytes.begin(), bytes.end());

@@ -5,6 +5,12 @@
 namespace AgcDriver::Unified::Labels {
 
 void PendingRanges::hold(std::uint32_t bucket, const Range& range) {
+    for (auto index = heads[bucket]; index != None; index = nodes[index].next) {
+        if (nodes[index].range == range) {
+            ++nodes[index].refs;
+            return;
+        }
+    }
     auto index = spare;
     if (index != None) {
         spare = nodes[index].next;
@@ -12,7 +18,7 @@ void PendingRanges::hold(std::uint32_t bucket, const Range& range) {
         index = static_cast<std::uint32_t>(nodes.size());
         nodes.emplace_back();
     }
-    nodes[index] = {range, heads[bucket]};
+    nodes[index] = {range, heads[bucket], 1u};
     if (heads[bucket] == None) {
         auto& word = filter[bucket >> 6u];
         word.store(word.load(std::memory_order_relaxed) | std::uint64_t{1} << (bucket & 63u), std::memory_order_release);
@@ -24,8 +30,9 @@ bool PendingRanges::release(std::uint32_t bucket, const Range& range) {
     for (auto* link = &heads[bucket]; *link != None; link = &nodes[*link].next) {
         const auto index = *link;
         if (nodes[index].range != range) continue;
+        if (--nodes[index].refs != 0u) return true;
         *link = nodes[index].next;
-        nodes[index] = {{}, spare};
+        nodes[index] = {{}, spare, 0u};
         spare = index;
         if (heads[bucket] == None) {
             auto& word = filter[bucket >> 6u];

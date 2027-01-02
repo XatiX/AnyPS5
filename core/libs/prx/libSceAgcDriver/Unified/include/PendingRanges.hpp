@@ -42,6 +42,7 @@ private:
     struct Node {
         Range range;
         std::uint32_t next = None;
+        std::uint32_t refs = 0;
     };
 
     static std::uint32_t bucketOf(std::uint64_t unit) noexcept { return static_cast<std::uint32_t>((unit * 0x9e3779b97f4a7c15ull) >> (64u - BucketBits)); }

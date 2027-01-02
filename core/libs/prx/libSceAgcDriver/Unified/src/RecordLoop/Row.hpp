@@ -10,6 +10,7 @@ namespace {
 class Runner::Row final : public Record::RunSteps {
 public:
     Row(Runner& runner, VulkanDevice& device, const Item& first) : runner(runner), device(device), waiting(QueueFor(runner.queue)) {
+        runner.rowBrokeDispatch = false;
         items[0] = &first;
         places[0] = 0u;
         const auto most = 1u + (first.pack != nullptr && first.guards.empty() ? waiting.Following(first, std::span(items).subspan(1u), true, std::span(places).subspan(1u)) : std::size_t{0});
@@ -22,6 +23,7 @@ public:
     Row(const Row&) = delete;
     Row& operator=(const Row&) = delete;
     ~Row() {
+        runner.rowBrokeDispatch = false;
         flushRowCounters();
         if (std::exchange(runner.owesWake, false)) {
             Wake();

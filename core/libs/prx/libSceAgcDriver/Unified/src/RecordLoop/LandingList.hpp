@@ -37,6 +37,7 @@ public:
     [[nodiscard]] bool TakesFirstLabel() { return !std::exchange(labels, true); }
 
     void AddLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
+    [[nodiscard]] bool UpdateTrailingLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
     void AddBytes(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
     void AddSamples(std::uint64_t address, const Record::SampleLanding& landing, std::uint32_t blocks);
     void AddStamp(const Graphics::Context& context, std::uint64_t address, std::uint32_t bytes, std::uint32_t opcode, Stamp stamp);

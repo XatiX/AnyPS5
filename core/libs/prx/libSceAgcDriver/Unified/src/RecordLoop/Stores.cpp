@@ -12,6 +12,26 @@ void notePendingLabel(std::uint64_t address, std::uint64_t bytes) {
 }
 
 inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t address, std::span<const std::byte> bytes, bool inStream, std::unique_lock<RecordMutexType>* heldLock) {
+    const bool wide = bytes.size() > sizeof(std::uint64_t);
+    static const bool census = ReadbackAhead::CensusOn();
+    if (!inStream && !wide && !census && openList != nullptr) {
+        auto& recorder = *context.recorder;
+        const auto tail = recorder.OpenCompletionTail();
+        if (openListRecorder == recorder.Id() && openListTail == tail && tail.first != 0u && openList->UpdateTrailingLabel(address, bytes, storeOpcode)) {
+            static_cast<void>(Labels::Table().Note(address, bytes, MemoryCore::Get().BusyCheckFloor()));
+            noteLabelChange(!inRow);
+            if (inRow) owesWake = true;
+            if (bytes.size() >= 4u) {
+                std::uint64_t value = 0;
+                std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+                recent[recentNext++ % recent.size()] = {address, std::min<std::size_t>(bytes.size(), 8u), value};
+                if (FrameTimeline::Tracing()) FrameTimeline::Trace(FrameTimeline::Event::LabelRecorded, address, value);
+            }
+            if (inRow) ++rowLabels;
+            else totals().labels.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     notePendingLabel(address, bytes.size());
     const auto stamp = Labels::Table().Note(address, bytes, MemoryCore::Get().BusyCheckFloor());
     noteLabelChange(!inRow);
@@ -35,7 +55,6 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
         totals().labelsAtOnce.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const bool wide = bytes.size() > sizeof(std::uint64_t);
     const auto add = [&](LandingList& list) {
         if (wide) list.AddBytes(address, bytes, storeOpcode);
         else list.AddLabel(address, bytes, storeOpcode);
