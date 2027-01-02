@@ -104,7 +104,7 @@ inline void DrawRecorder::clearRecord(const Context& context, Graphics::Recorder
     vulkan->SetInitialized();
 }
 
-inline bool DrawRecorder::isProvenOverwrite(const Resolve::ResolvedDraw& dispatch, const Heap::SlotRequest& request, const Images::SurfaceKey& surface) {
+inline bool DrawRecorder::isProvenOverwrite(const Context& context, const Resolve::ResolvedDraw& dispatch, const Heap::SlotRequest& request, const Images::SurfaceKey& surface) {
     static const bool enabled = std::getenv("APS5_RECODE_NO_PROVEN_OVERWRITE") == nullptr;
     const auto miss = [&](const char* why) {
         if (Downgrades::Active() && surface.bytes >= 4u * 1024u * 1024u) {
@@ -137,7 +137,24 @@ inline bool DrawRecorder::isProvenOverwrite(const Resolve::ResolvedDraw& dispatc
     if (surface.bytes == 0u || !dimOk || surface.mips != 1u || surface.depth > 1u || surface.samples > 1u || Graphics::IsBlockCompressed(surface.format) || holdsBlockTexels(surface)) return miss("surface-shape");
     const auto decoded = Graphics::TryDecodeTextureResource(request.words);
     if (decoded.rejection != nullptr || decoded.resource.dccAddress != 0u || decoded.resource.mipCount != 1u || decoded.resource.baseLevel != 0u || decoded.resource.baseArray != 0u || decoded.resource.depthOrLastArray != 0u) return miss(decoded.resource.dccAddress != 0u ? "dcc" : "desc-shape");
-    if (!ShaderRecompiler::ImageOverwriteCovers(image.overwrite, dispatch.overwriteDispatch, surface.width, surface.height)) return miss("not-covered");
+    struct ConstReadContext {
+        const Context* context;
+        const Resolve::ResolvedStage* stage;
+    } readCtx{&context, &stage};
+    const ShaderRecompiler::ImageOverwriteConstReader constReader{&readCtx, [](const void* raw, std::uint32_t kbIndex, std::uint32_t byteOffset, std::uint32_t& out) {
+        const auto& ctx = *static_cast<const ConstReadContext*>(raw);
+        if (kbIndex >= ctx.stage->knownBuffers.size()) return false;
+        const auto& kb = ctx.stage->knownBuffers[kbIndex];
+        if (kb.empty || kb.address == 0u || byteOffset + sizeof(std::uint32_t) > kb.bytes) return false;
+        const auto addr = kb.address + byteOffset;
+        if (!MemoryCore::Get().Pages().NoGpuOwnedOrWrittenIn(addr, sizeof(std::uint32_t)) || gpuPending(addr, sizeof(std::uint32_t))) return false;
+        if (ctx.context->recorder != nullptr && ctx.context->recorder->PendingWriteOverlaps(addr, sizeof(std::uint32_t))) return false;
+        const auto* ptr = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(addr));
+        if (!GuestMemory::Accessible(ptr, sizeof(std::uint32_t))) return false;
+        std::memcpy(&out, ptr, sizeof(std::uint32_t));
+        return true;
+    }};
+    if (!ShaderRecompiler::ImageOverwriteCovers(image.overwrite, dispatch.overwriteDispatch, surface.width, surface.height, constReader)) return miss("not-covered");
     const auto surfaceEnd = surface.address + surface.bytes;
     const auto bda = shaderUnattributedBdaAccess(stage);
     if (bda.reads || bda.stores) return miss("bda");
@@ -315,7 +332,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context
         if (shape == 2u) blockStorageShape = Images::StorageShape::Flat;
         else if (shape == 3u) blockStorageShape = Images::StorageShape::Array;
     }
-    const bool provenOverwrite = directWrite && overwriteDispatch != nullptr && isProvenOverwrite(*overwriteDispatch, request, surface);
+    const bool provenOverwrite = directWrite && overwriteDispatch != nullptr && isProvenOverwrite(context, *overwriteDispatch, request, surface);
     auto record = ownedRecord(context, *table, surface, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable, nullptr, blockStorageShape, provenOverwrite);
     totals.storageSplit[1] += elapsed(missMark);
     missMark = TickClock::now();

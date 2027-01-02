@@ -35,10 +35,12 @@ struct BoolMask {
 struct Form {
     std::array<std::int64_t, 3> group{};
     std::uint32_t uniform = NoRegister;
+    ImageOverwriteConst constTerm{};
     LaneValues values;
 
     [[nodiscard]] bool HasGroup() const { return group[0] != 0 || group[1] != 0 || group[2] != 0; }
-    [[nodiscard]] bool LaneOnly() const { return !HasGroup() && uniform == NoRegister; }
+    [[nodiscard]] bool HasUniform() const { return uniform != NoRegister || constTerm.Active(); }
+    [[nodiscard]] bool LaneOnly() const { return !HasGroup() && !HasUniform(); }
     [[nodiscard]] std::optional<std::uint32_t> GroupAxis() const {
         std::optional<std::uint32_t> axis;
         for (std::uint32_t index = 0; index < 3; ++index) {
@@ -67,6 +69,7 @@ struct Bound {
     LaneValues values;
     std::uint32_t reg = NoRegister;
     std::uint32_t immediate = 0;
+    ImageOverwriteConst constTerm{};
 };
 
 struct Atoms {
@@ -87,7 +90,8 @@ public:
     std::vector<ImageOverwriteRange> ranges;
     std::vector<std::uint8_t> covered;
 
-    void Reset(const std::array<std::uint32_t, 3>& groupThreads) {
+    void Reset(const IrProgram& prog, const std::array<std::uint32_t, 3>& groupThreads) {
+        programPtr = &prog;
         threads = groupThreads;
         lanes = static_cast<std::size_t>(groupThreads[0]) * groupThreads[1] * groupThreads[2];
         ranges.clear();
@@ -200,6 +204,7 @@ public:
     }
 
 private:
+    const IrProgram* programPtr = nullptr;
     std::array<std::uint32_t, 3> threads{};
     std::size_t lanes = 0;
     std::vector<Form> forms;
@@ -356,7 +361,7 @@ private:
     }
 
     bool require(const Form& form, std::uint32_t bits) {
-        if (form.uniform != NoRegister || bits == 0u || bits >= 32u) return false;
+        if (form.HasUniform() || bits == 0u || bits >= 32u) return false;
         const auto axis = form.GroupAxis();
         if (!axis.has_value() || form.group[*axis] <= 0) return false;
         std::int64_t low = form.values.scalar;
@@ -481,6 +486,21 @@ private:
             form.uniform = index;
             return form;
         }
+        case IrOpcode::ReadConstBuffer: {
+            if (programPtr == nullptr || value->ArgumentCount() != 2) return std::nullopt;
+            std::uint32_t argOffset = 0;
+            if (!ImmediateOperand(value->Argument(1), argOffset) || argOffset != 0u) return std::nullopt;
+            const auto memIdx = value->Flags<MemoryFlags>().index;
+            const auto& mems = programPtr->Resources().memoryInfo;
+            if (memIdx >= mems.size()) return std::nullopt;
+            const auto& mem = mems[memIdx];
+            const auto& known = programPtr->Resources().info.knownBuffers;
+            if (mem.kind != ResourceKind::ScalarBuffer || mem.dataBits != 32u || mem.dataDwords != 1u || mem.planningOnly || mem.knownBuffer >= known.size()) return std::nullopt;
+            if (known[mem.knownBuffer].written || known[mem.knownBuffer].Pointer() || (mem.offset & 3u) != 0u) return std::nullopt;
+            Form form = constant(0);
+            form.constTerm = {mem.knownBuffer, mem.offset, 0u, 0u, 0u};
+            return form;
+        }
         case IrOpcode::IAdd32:
         case IrOpcode::ISub32: {
             if (value->ArgumentCount() != 2) return std::nullopt;
@@ -490,9 +510,10 @@ private:
             const Form left = forms[static_cast<std::size_t>(leftIdx)];
             const Form right = forms[static_cast<std::size_t>(rightIdx)];
             const std::int64_t sign = op == IrOpcode::IAdd32 ? 1 : -1;
-            if (right.uniform != NoRegister && (sign < 0 || left.uniform != NoRegister)) return std::nullopt;
+            if (right.HasUniform() && (sign < 0 || left.HasUniform())) return std::nullopt;
             Form result = left;
             if (right.uniform != NoRegister) result.uniform = right.uniform;
+            if (right.constTerm.Active()) result.constTerm = right.constTerm;
             for (std::size_t axis = 0; axis < 3; ++axis) result.group[axis] += sign * right.group[axis];
             result.values = mapBinary(left.values, right.values, [sign](std::int64_t a, std::int64_t b) { return a + sign * b; });
             return result;
@@ -505,7 +526,7 @@ private:
             if (!(forms[rightIdx].LaneOnly() && allEqual(forms[rightIdx].values))) std::swap(leftIdx, rightIdx);
             const Form left = forms[static_cast<std::size_t>(leftIdx)];
             const Form right = forms[static_cast<std::size_t>(rightIdx)];
-            if (!(right.LaneOnly() && allEqual(right.values)) || left.uniform != NoRegister) return std::nullopt;
+            if (!(right.LaneOnly() && allEqual(right.values)) || left.HasUniform()) return std::nullopt;
             const auto factor = static_cast<std::int64_t>(static_cast<std::int32_t>(U32(frontLane(right.values))));
             if (factor < 0 || factor > 0xffff) return std::nullopt;
             Form result = left;
@@ -518,6 +539,10 @@ private:
             const int idx = EvaluateIdx(value->Argument(0));
             if (idx == MemoNull || forms[idx].uniform != NoRegister) return std::nullopt;
             Form result = forms[static_cast<std::size_t>(idx)];
+            if (result.constTerm.Active()) {
+                if (result.constTerm.shiftLeft + immediate >= 24u) return std::nullopt;
+                result.constTerm.shiftLeft += immediate;
+            }
             for (auto& coefficient : result.group) coefficient <<= immediate;
             const bool laneOnly = result.LaneOnly();
             const std::int64_t scale = std::int64_t{1} << immediate;
@@ -529,10 +554,23 @@ private:
         case IrOpcode::ShiftRightLogical32: {
             if (value->ArgumentCount() != 2 || !ImmediateOperand(value->Argument(1), immediate) || immediate >= 32u) return std::nullopt;
             const int idx = EvaluateIdx(value->Argument(0));
-            if (idx == MemoNull || !forms[idx].LaneOnly()) return std::nullopt;
+            if (idx == MemoNull) return std::nullopt;
             Form result = forms[static_cast<std::size_t>(idx)];
-            result.values = mapUnary(result.values, [immediate](std::int64_t v) { return static_cast<std::int64_t>(U32(v) >> immediate); });
-            return result;
+            if (result.LaneOnly()) {
+                result.values = mapUnary(result.values, [immediate](std::int64_t v) { return static_cast<std::int64_t>(U32(v) >> immediate); });
+                return result;
+            }
+            if (!result.HasGroup() && result.uniform == NoRegister && result.constTerm.Active()
+                && result.constTerm.shiftRight == 0u && result.constTerm.shiftLeft == 0u
+                && result.values.uniform && result.values.scalar >= 0 && result.values.scalar <= 0xffff) {
+                const auto sum = std::uint64_t{result.constTerm.add} + static_cast<std::uint64_t>(result.values.scalar);
+                if (sum > 0xffffu) return std::nullopt;
+                result.constTerm.add = static_cast<std::uint32_t>(sum);
+                result.constTerm.shiftRight = immediate;
+                result.values = LaneValues{true, 0, 0u};
+                return result;
+            }
+            return std::nullopt;
         }
         case IrOpcode::BitwiseAnd32: {
             if (value->ArgumentCount() != 2) return std::nullopt;
@@ -577,7 +615,7 @@ private:
             if (forms[leftIdx].LaneOnly()) std::swap(leftIdx, rightIdx);
             const Form left = forms[static_cast<std::size_t>(leftIdx)];
             const Form right = forms[static_cast<std::size_t>(rightIdx)];
-            if (!right.LaneOnly() || left.uniform != NoRegister) return std::nullopt;
+            if (!right.LaneOnly() || left.HasUniform()) return std::nullopt;
             int zeros = 32;
             for (const auto coefficient : left.group) {
                 if (coefficient != 0) zeros = std::min(zeros, std::countr_zero(static_cast<std::uint64_t>(coefficient < 0 ? -coefficient : coefficient)));
@@ -674,12 +712,15 @@ private:
             return true;
         }
         const auto axis = value.GroupAxis();
-        if (!axis.has_value() || value.uniform != NoRegister || bound.HasGroup() || !allEqual(bound.values)) return false;
+        if (!axis.has_value() || value.HasUniform() || bound.HasGroup() || !allEqual(bound.values)) return false;
         Bound entry{*axis, value.group[*axis], value.values};
         const auto front = frontLane(bound.values);
         if (bound.uniform != NoRegister) {
             if (U32(front) != 0u) return false;
             entry.reg = bound.uniform;
+        } else if (bound.constTerm.Active()) {
+            if (U32(front) != 0u) return false;
+            entry.constTerm = bound.constTerm;
         } else {
             entry.immediate = U32(front);
             if (entry.immediate == 0u) return false;
@@ -1039,7 +1080,7 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
                                          const std::vector<CandidateWrite>& writes,
                                          const std::array<std::uint32_t, 3>& threads) {
     if (writes.empty()) return std::nullopt;
-    prover.Reset(threads);
+    prover.Reset(program, threads);
     if (prover.Lanes() == 0u || prover.Lanes() > MaxLanes) return std::nullopt;
     const auto& memoryInfo = program.Resources().memoryInfo;
     std::vector<Store> stores;
@@ -1077,12 +1118,44 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
     const auto& first = stores.front();
     for (std::size_t index = 0; index < 2; ++index) {
         const auto axis = first.coordinate[index].GroupAxis();
-        if (!axis.has_value() || first.coordinate[index].group[*axis] <= 0 || first.coordinate[index].group[*axis] > 4096) return std::nullopt;
+        if (!axis.has_value()) return std::nullopt;
+        const auto coeff = first.coordinate[index].group[*axis];
+        const auto absCoeff = coeff < 0 ? -coeff : coeff;
+        if (absCoeff <= 0 || absCoeff > 4096) return std::nullopt;
+        if (coeff < 0 && !first.coordinate[index].HasUniform()) return std::nullopt;
         proof.axes[index].groupAxis = *axis;
-        proof.axes[index].tile = static_cast<std::uint32_t>(first.coordinate[index].group[*axis]);
+        proof.axes[index].tile = static_cast<std::uint32_t>(absCoeff);
         proof.axes[index].offsetRegister = first.coordinate[index].uniform;
+        proof.axes[index].reversed = coeff < 0;
+        proof.axes[index].baseConst = first.coordinate[index].constTerm;
     }
     if (proof.axes[0].groupAxis == proof.axes[1].groupAxis) return std::nullopt;
+    std::array<std::int64_t, 2> shift{0, 0};
+    for (std::size_t index = 0; index < 2; ++index) {
+        if (!proof.axes[index].reversed) continue;
+        bool hasAny = false;
+        std::int64_t minLane = std::numeric_limits<std::int64_t>::max();
+        for (const auto& store : stores) {
+            const auto& vals = store.coordinate[index].values;
+            if (vals.uniform) {
+                if (store.atoms.allActive || std::any_of(store.atoms.active.begin(), store.atoms.active.end(), [](std::uint8_t a) { return a != 0u; })) {
+                    minLane = std::min(minLane, vals.scalar);
+                    hasAny = true;
+                }
+            } else {
+                const auto* lp = prover.LanePtr(vals.offset);
+                const auto lanes = prover.Lanes();
+                for (std::size_t lane = 0; lane < lanes; ++lane) {
+                    if (!store.atoms.allActive && store.atoms.active[lane] == 0u) continue;
+                    minLane = std::min(minLane, lp[lane]);
+                    hasAny = true;
+                }
+            }
+        }
+        if (!hasAny || minLane < -(std::int64_t{1} << 20) || minLane > (std::int64_t{1} << 20)) return std::nullopt;
+        shift[index] = -minLane;
+        proof.axes[index].reverseShift = static_cast<std::int32_t>(shift[index]);
+    }
     const auto tileX = proof.axes[0].tile;
     const auto tileY = proof.axes[1].tile;
     const std::size_t tileCells = std::size_t{tileX} * tileY;
@@ -1093,21 +1166,25 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
     for (const auto& store : stores) {
         for (std::size_t index = 0; index < 2; ++index) {
             const auto& coordinate = store.coordinate[index];
-            if (coordinate.group != first.coordinate[index].group || coordinate.uniform != first.coordinate[index].uniform) return std::nullopt;
+            if (coordinate.group != first.coordinate[index].group || coordinate.uniform != first.coordinate[index].uniform || coordinate.constTerm != first.coordinate[index].constTerm) return std::nullopt;
         }
         proof.fullGroups |= store.atoms.fullGroups;
         std::array<std::uint32_t, 2> reg{NoRegister, NoRegister};
         std::array<std::uint32_t, 2> immediate{0u, 0u};
+        std::array<ImageOverwriteConst, 2> boundConst{};
         for (const auto& bound : store.atoms.bounds) {
             std::size_t index = 2;
             for (std::size_t candidate = 0; candidate < 2; ++candidate) {
                 if (proof.axes[candidate].groupAxis == bound.axis) index = candidate;
             }
-            if (index == 2 || bound.scale != static_cast<std::int64_t>(proof.axes[index].tile)) return std::nullopt;
+            if (index == 2 || proof.axes[index].reversed || bound.scale != static_cast<std::int64_t>(proof.axes[index].tile)) return std::nullopt;
             if (!CheckBoundAxis(prover, store, bound, index)) return std::nullopt;
             if (bound.reg != NoRegister) {
                 if (reg[index] != NoRegister && reg[index] != bound.reg) return std::nullopt;
                 reg[index] = bound.reg;
+            } else if (bound.constTerm.Active()) {
+                if (boundConst[index].Active() && boundConst[index] != bound.constTerm) return std::nullopt;
+                boundConst[index] = bound.constTerm;
             } else {
                 immediate[index] = immediate[index] == 0u ? bound.immediate : std::min(immediate[index], bound.immediate);
             }
@@ -1116,17 +1193,20 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
             if (!boundsSet) {
                 proof.axes[index].boundRegister = reg[index];
                 proof.axes[index].boundImmediate = immediate[index];
-            } else if (proof.axes[index].boundRegister != reg[index] || proof.axes[index].boundImmediate != immediate[index]) {
+                proof.axes[index].boundConst = boundConst[index];
+            } else if (proof.axes[index].boundRegister != reg[index] || proof.axes[index].boundImmediate != immediate[index] || proof.axes[index].boundConst != boundConst[index]) {
                 return std::nullopt;
             }
         }
         boundsSet = true;
+        const auto shiftX = shift[0];
+        const auto shiftY = shift[1];
         const auto recordCoords = [&](auto getX, auto getY) {
             const std::size_t lanes = prover.Lanes();
             if (store.atoms.allActive) {
                 for (std::size_t lane = 0; lane < lanes; ++lane) {
-                    const auto x = getX(lane);
-                    const auto y = getY(lane);
+                    const auto x = getX(lane) + shiftX;
+                    const auto y = getY(lane) + shiftY;
                     if (x < 0 || y < 0 || x >= (std::int64_t{1} << 30) || y >= (std::int64_t{1} << 30)) return false;
                     proof.axes[0].maxLane = std::max(proof.axes[0].maxLane, static_cast<std::uint32_t>(x));
                     proof.axes[1].maxLane = std::max(proof.axes[1].maxLane, static_cast<std::uint32_t>(y));
@@ -1137,8 +1217,8 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
             const std::uint8_t* active = store.atoms.active.data();
             for (std::size_t lane = 0; lane < lanes; ++lane) {
                 if (active[lane] == 0u) continue;
-                const auto x = getX(lane);
-                const auto y = getY(lane);
+                const auto x = getX(lane) + shiftX;
+                const auto y = getY(lane) + shiftY;
                 if (x < 0 || y < 0 || x >= (std::int64_t{1} << 30) || y >= (std::int64_t{1} << 30)) return false;
                 proof.axes[0].maxLane = std::max(proof.axes[0].maxLane, static_cast<std::uint32_t>(x));
                 proof.axes[1].maxLane = std::max(proof.axes[1].maxLane, static_cast<std::uint32_t>(y));
@@ -1150,8 +1230,8 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
         const auto& yv = store.coordinate[1].values;
         bool ok = false;
         if (xv.uniform && yv.uniform) {
-            const auto sx = xv.scalar;
-            const auto sy = yv.scalar;
+            const auto sx = xv.scalar + shiftX;
+            const auto sy = yv.scalar + shiftY;
             if (!store.atoms.allActive && std::none_of(store.atoms.active.begin(), store.atoms.active.end(), [](std::uint8_t a) { return a != 0u; })) {
                 ok = true;
             } else if (sx >= 0 && sy >= 0 && sx < (std::int64_t{1} << 30) && sy < (std::int64_t{1} << 30)) {

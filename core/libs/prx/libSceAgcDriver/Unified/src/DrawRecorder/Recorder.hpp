@@ -1290,7 +1290,7 @@ private:
     static std::string& lastRefusedImage();
     static void noteRefusedImage(std::string_view why);
     void reclaimStorageSlots(const Context& context, const TableImages* activeTable = nullptr, bool allowSync = false);
-    bool isProvenOverwrite(const Resolve::ResolvedDraw& dispatch, const Heap::SlotRequest& request, const Images::SurfaceKey& surface);
+    bool isProvenOverwrite(const Context& context, const Resolve::ResolvedDraw& dispatch, const Heap::SlotRequest& request, const Images::SurfaceKey& surface);
     std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut = nullptr, bool* keptOut = nullptr, const SampledHoist* hoist = nullptr, bool speculativeTable = false, const TableImages* activeTable = nullptr, bool* reclaimedForTable = nullptr, const Resolve::ResolvedDraw* overwriteDispatch = nullptr);
     void noteStaleRecordRead(const Resolve::ResolvedStage& stage, const Heap::DeferredImage& deferred);
     static const Resolve::StageProgram* gpuImagesProgram(const Resolve::ResolvedDraw& work);

@@ -4095,7 +4095,8 @@ constexpr std::size_t bindlessFieldCount() {
 
 static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
-static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 10, "ImageOverwriteAxis changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageOverwriteConst>() == 5, "ImageOverwriteConst changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
 
 ImageResource bindlessInterfaceImage(const ImageResource& image) {
@@ -4144,6 +4145,15 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
         mix(axis.boundRegister);
         mix(axis.boundImmediate);
         mix(axis.maxLane);
+        mix(axis.reversed ? 1u : 0u);
+        mix(static_cast<std::uint32_t>(axis.reverseShift));
+        for (const auto& term : {axis.baseConst, axis.boundConst}) {
+            mix(term.knownBuffer);
+            mix(term.byteOffset);
+            mix(term.add);
+            mix(term.shiftRight);
+            mix(term.shiftLeft);
+        }
     }
     for (const auto& range : image.overwrite.ranges) {
         mix(range.groupAxis);

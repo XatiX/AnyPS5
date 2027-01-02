@@ -431,6 +431,45 @@ void DmaShaderStillProves() {
     Require(kernel.Prove(image).proved, "a DMA shader's full-image storage overwrite is not proved");
 }
 
+void ReversedConstBufferY() {
+    Kernel kernel;
+    KnownBuffer kb;
+    kb.written = false;
+    kb.pointerBytes = 0u;
+    kernel.program.Resources().info.knownBuffers.push_back(kb);
+    MemoryInfo mem;
+    mem.kind = ResourceKind::ScalarBuffer;
+    mem.offset = 0x14u;
+    mem.dataBits = 32u;
+    mem.dataDwords = 1u;
+    mem.knownBuffer = 0u;
+    kernel.program.Resources().memoryInfo.push_back(mem);
+    auto& buf = kernel.Emit(IrOpcode::GetBufferResource, IrType::Opaque, {&kernel.UserData(8)});
+    auto& heightWord = kernel.Emit(IrOpcode::ReadConstBuffer, IrType::U32, {&buf, &kernel.Immediate(0)});
+    heightWord.SetFlags(MemoryFlags{static_cast<std::uint32_t>(kernel.program.Resources().memoryInfo.size() - 1), 0});
+    auto& plus7 = kernel.Emit(IrOpcode::IAdd32, IrType::U32, {&heightWord, &kernel.Immediate(7)});
+    auto& groupsY = kernel.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&plus7, &kernel.Immediate(3)});
+    auto& revGroup = kernel.Emit(IrOpcode::ISub32, IrType::U32, {&groupsY, &kernel.Builtin(StageInputKind::WorkgroupId, 1)});
+    auto& revBase = kernel.Emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&revGroup, &kernel.Immediate(3)});
+    auto& revMinus8 = kernel.Emit(IrOpcode::IAdd32, IrType::U32, {&revBase, &kernel.Immediate(0xfffffff8u)});
+    auto& y = kernel.Emit(IrOpcode::IAdd32, IrType::U32, {&revMinus8, &kernel.Builtin(StageInputKind::LocalInvocationId, 1)});
+    const auto image = kernel.Image(ImageResourceClass::Storage, true, false);
+    kernel.Store(image, kernel.Tiled(0, 3), y, kernel.Bool(true));
+    const auto& proof = kernel.Prove(image);
+    Require(proof.proved && proof.axes[1].reversed && proof.axes[1].baseConst.Active(), "reversed cbuffer Y overwrite is not proved");
+    std::uint32_t cbHeight = 2160u;
+    const ImageOverwriteConstReader reader{&cbHeight, [](const void* ctx, std::uint32_t idx, std::uint32_t off, std::uint32_t& out) {
+        if (idx != 0u || off != 0x14u) return false;
+        out = *static_cast<const std::uint32_t*>(ctx);
+        return true;
+    }};
+    Require(!ImageOverwriteCovers(proof, Grid(480, 270), 3840, 2160), "reversed cbuffer Y covers without const reader");
+    Require(ImageOverwriteCovers(proof, Grid(480, 270), 3840, 2160, reader), "reversed cbuffer Y 480x270 grid does not cover 3840x2160");
+    Require(!ImageOverwriteCovers(proof, Grid(480, 269), 3840, 2160, reader), "reversed cbuffer Y 480x269 grid covers 3840x2160");
+    cbHeight = 2152u;
+    Require(!ImageOverwriteCovers(proof, Grid(480, 270), 3840, 2160, reader), "reversed cbuffer Y with height 2152 covers 2160");
+}
+
 }
 
 int main() {
@@ -458,6 +497,7 @@ int main() {
         LoopBeforeStore();
         StoreInZeroTripLoop();
         DmaShaderStillProves();
+        ReversedConstBufferY();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "image overwrite proof: %s\n", error.what());
         return 1;

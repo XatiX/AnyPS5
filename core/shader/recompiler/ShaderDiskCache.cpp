@@ -728,6 +728,22 @@ private:
     bool ok = true;
 };
 
+void encodeOverwriteConst(Writer& out, const ImageOverwriteConst& term) {
+    out.Value(term.knownBuffer);
+    out.Value(term.byteOffset);
+    out.Value(term.add);
+    out.Value(term.shiftRight);
+    out.Value(term.shiftLeft);
+}
+
+void decodeOverwriteConst(Reader& in, ImageOverwriteConst& term) {
+    in.Value(term.knownBuffer);
+    in.Value(term.byteOffset);
+    in.Value(term.add);
+    in.Value(term.shiftRight);
+    in.Value(term.shiftLeft);
+}
+
 void encodeOverwrite(Writer& out, const ImageOverwrite& proof) {
     out.Value(proof.proved);
     out.Value(proof.fullGroups);
@@ -738,6 +754,10 @@ void encodeOverwrite(Writer& out, const ImageOverwrite& proof) {
         out.Value(axis.boundRegister);
         out.Value(axis.boundImmediate);
         out.Value(axis.maxLane);
+        out.Value(axis.reversed);
+        out.Value(axis.reverseShift);
+        encodeOverwriteConst(out, axis.baseConst);
+        encodeOverwriteConst(out, axis.boundConst);
     }
     for (const auto& range : proof.ranges) {
         out.Value(range.groupAxis);
@@ -758,6 +778,10 @@ void decodeOverwrite(Reader& in, ImageOverwrite& proof) {
         in.Value(axis.boundRegister);
         in.Value(axis.boundImmediate);
         in.Value(axis.maxLane);
+        in.Value(axis.reversed);
+        in.Value(axis.reverseShift);
+        decodeOverwriteConst(in, axis.baseConst);
+        decodeOverwriteConst(in, axis.boundConst);
     }
     for (auto& range : proof.ranges) {
         in.Value(range.groupAxis);
