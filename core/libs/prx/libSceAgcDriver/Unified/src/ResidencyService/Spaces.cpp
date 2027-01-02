@@ -58,7 +58,7 @@ void ResidencyService::serveSpaces(std::span<const SpaceCommit> commits) {
         }
         bool served = true;
         for (const auto& [from, to] : commit.committed) {
-            if (to <= from || uploads->Prepare(from, to - from, now)) continue;
+            if (to <= from || uploads->Prepare(from, to - from, now, true)) continue;
             served = false;
             noteRefusal("a committed part of a space could not be made resident", from, to - from);
         }

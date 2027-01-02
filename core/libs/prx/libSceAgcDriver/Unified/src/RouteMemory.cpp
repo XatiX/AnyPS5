@@ -465,7 +465,7 @@ struct OwnedServe {
 SrwMutex ownedServesMutex;
 std::uint64_t ownedServesGen = 0;
 std::uint64_t ownedOverflowGen = 0;
-std::uint64_t ownedServesLayout = 1;
+std::atomic<std::uint64_t> ownedServesVersion{1};
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ownedChangesScratch;
 
 std::map<std::uint64_t, OwnedServe>& ownedServes() {
@@ -473,29 +473,68 @@ std::map<std::uint64_t, OwnedServe>& ownedServes() {
     return value;
 }
 
-struct OwnedHint {
-    std::uint64_t first = 0;
-    std::uint64_t layout = 0;
-    std::map<std::uint64_t, OwnedServe>::iterator at;
+struct OwnedServeCacheSlot {
+    std::uint64_t from = 0;
+    std::uint64_t to = 0;
+    std::uint64_t frame = 0;
+    std::uint64_t removals = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t overflowGen = 0;
+    std::uint64_t gen = 0;
+    std::uint64_t version = 0;
+    OwnedSpan span;
 };
 
-std::map<std::uint64_t, OwnedServe>::iterator ownedServeBefore(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t first) {
-    static auto& hints = *new std::array<OwnedHint, 1024>();
-    auto& hint = hints[static_cast<std::size_t>((first * 0x9e3779b97f4a7c15ull) >> 54u)];
-    if (hint.layout == ownedServesLayout && hint.first == first) return hint.at;
-    auto found = served.upper_bound(first);
-    if (found == served.begin()) return served.end();
-    hint = {first, ownedServesLayout, --found};
-    return found;
+struct OwnedServesTls {
+    static constexpr std::size_t Slots = 512;
+    OwnedServeCacheSlot last{};
+    std::array<OwnedServeCacheSlot, Slots> slots{};
+
+    [[nodiscard]] static std::size_t slotOf(std::uint64_t first) {
+        return static_cast<std::size_t>(((first >> 16u) * 0x9e3779b97f4a7c15ull) >> 55u) & (Slots - 1u);
+    }
+
+    [[nodiscard]] bool find(std::uint64_t ver, std::uint64_t generation, std::uint64_t first, std::uint64_t lastAddr, std::uint64_t removals, std::uint64_t requiredFrame, std::uint64_t address, OwnedSpan* span) {
+        const auto matches = [&](const OwnedServeCacheSlot& entry) {
+            return entry.version == ver
+                && entry.gen == generation
+                && entry.from <= first
+                && lastAddr <= entry.to
+                && entry.removals == removals
+                && entry.generation >= entry.overflowGen
+                && (requiredFrame == 0u || entry.frame == requiredFrame);
+        };
+        if (matches(last)) {
+            *span = last.span;
+            span->address += address - last.from;
+            return true;
+        }
+        const auto& entry = slots[slotOf(first)];
+        if (!matches(entry)) return false;
+        last = entry;
+        *span = entry.span;
+        span->address += address - entry.from;
+        return true;
+    }
+
+    void put(std::uint64_t first, const OwnedServeCacheSlot& entry) {
+        slots[slotOf(first)] = entry;
+        last = entry;
+    }
+};
+
+OwnedServesTls& ownedServesTls() {
+    static FastTls<OwnedServesTls> tlsStorage;
+    return tlsStorage.Get();
 }
 
 void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t generation) {
     if (generation == ownedServesGen) return;
     if (ownedServesGen == 0u) {
         ownedServesGen = generation;
+        ownedServesVersion.fetch_add(1, std::memory_order_release);
         return;
     }
-    ++ownedServesLayout;
     ownedChangesScratch.clear();
     std::uint64_t current = generation;
     if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(ownedServesGen, ownedChangesScratch, current)) {
@@ -516,10 +555,11 @@ void syncOwnedServesLocked(std::map<std::uint64_t, OwnedServe>& served, std::uin
         ownedOverflowGen = current;
         ownedServesGen = current;
     }
+    ownedServesVersion.fetch_add(1, std::memory_order_release);
 }
 
 void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::uint64_t from, OwnedServe entry) {
-    ++ownedServesLayout;
+    bool invalidated = false;
     auto to = entry.to;
     auto it = served.lower_bound(from);
     if (it != served.begin()) {
@@ -533,6 +573,7 @@ void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::ui
         if (!curValid) {
             if (curFrom < to && curTo > from) {
                 it = served.erase(it);
+                invalidated = true;
                 continue;
             }
             ++it;
@@ -560,15 +601,18 @@ void insertOwnedServeLocked(std::map<std::uint64_t, OwnedServe>& served, std::ui
                 entry.committed.resize(out);
             }
             it = served.erase(it);
+            invalidated = true;
             continue;
         }
         if (curFrom < to && curTo > from) {
             it = served.erase(it);
+            invalidated = true;
         } else {
             ++it;
         }
     }
-    served.insert_or_assign(from, std::move(entry));
+    const bool inserted = served.insert_or_assign(from, std::move(entry)).second;
+    if (invalidated || !inserted) ownedServesVersion.fetch_add(1, std::memory_order_release);
 }
 
 }
@@ -603,6 +647,12 @@ bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     const auto last = (address + size + PageBytes - 1) & ~(PageBytes - 1);
     const auto removals = service.Removals();
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    auto& tls = ownedServesTls();
+    const auto ver = ownedServesVersion.load(std::memory_order_acquire);
+    if (tls.find(ver, generation, first, last, removals, 0u, address, span)) {
+        service.NoteUse(first, last - first);
+        return true;
+    }
     std::shared_lock readLock(ownedServesMutex);
     if (ownedServesGen != generation) return false;
     const auto& served = ownedServes();
@@ -611,9 +661,9 @@ bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
     --found;
     const auto& kept = found->second;
     if (first >= kept.to || kept.removals != removals || kept.generation < ownedOverflowGen) return false;
-    bool covers = last <= kept.to;
+    auto curTo = kept.to;
+    bool covers = last <= curTo;
     if (!covers) {
-        auto curTo = kept.to;
         auto next = std::next(found);
         while (next != served.end() && next->first == curTo && next->second.removals == removals && next->second.generation >= ownedOverflowGen && next->second.span.handle == kept.span.handle && next->second.span.address == kept.span.address + (next->first - found->first)) {
             curTo = next->second.to;
@@ -625,6 +675,8 @@ bool FindServed(std::uint64_t address, std::uint64_t size, OwnedSpan* span) {
         }
     }
     if (!covers) return false;
+    const auto lockedVer = ownedServesVersion.load(std::memory_order_relaxed);
+    tls.put(first, {found->first, curTo, kept.frame, removals, kept.generation, ownedOverflowGen, ownedServesGen, lockedVer, kept.span});
     service.NoteUse(first, last - first);
     *span = kept.span;
     span->address += address - found->first;
@@ -645,43 +697,21 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     const auto frame = service.Frame();
     const auto removals = service.Removals();
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    {
-        std::shared_lock readLock(servedMutex);
-        if (ownedServesGen == generation) {
-            if (const auto found = ownedServeBefore(served, first); found != served.end()) {
-                const auto& kept = found->second;
-                if (first < kept.to && kept.removals == removals && kept.frame == frame && kept.generation >= ownedOverflowGen) {
-                    bool covers = last <= kept.to;
-                    if (!covers) {
-                        auto curTo = kept.to;
-                        auto next = std::next(found);
-                        while (next != served.end() && next->first == curTo && next->second.removals == removals && next->second.generation >= ownedOverflowGen && next->second.span.handle == kept.span.handle && next->second.span.address == kept.span.address + (next->first - found->first)) {
-                            curTo = next->second.to;
-                            if (last <= curTo) {
-                                covers = true;
-                                break;
-                            }
-                            ++next;
-                        }
-                    }
-                    if (covers) {
-                        service.NoteUse(first, last - first);
-                        *span = kept.span;
-                        span->address += address - found->first;
-                        return true;
-                    }
-                }
-            }
-        }
+    auto& tls = ownedServesTls();
+    const auto ver = ownedServesVersion.load(std::memory_order_acquire);
+    if (tls.find(ver, generation, first, last, removals, frame, address, span)) {
+        service.NoteUse(first, last - first);
+        return true;
     }
     std::lock_guard lock(servedMutex);
     syncOwnedServesLocked(served, generation);
-    if (const auto found = ownedServeBefore(served, first); found != served.end()) {
+    if (auto upper = served.upper_bound(first); upper != served.begin()) {
+        const auto found = std::prev(upper);
         auto& kept = found->second;
         if (first < kept.to && kept.removals == removals) {
-            bool covers = last <= kept.to;
+            auto curTo = kept.to;
+            bool covers = last <= curTo;
             if (!covers) {
-                auto curTo = kept.to;
                 auto next = std::next(found);
                 while (next != served.end() && next->first == curTo && next->second.removals == removals && next->second.generation >= ownedOverflowGen && next->second.span.handle == kept.span.handle && next->second.span.address == kept.span.address + (next->first - found->first)) {
                     curTo = next->second.to;
@@ -702,6 +732,8 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
                     current = true;
                 }
                 if (current) {
+                    const auto lockedVer = ownedServesVersion.load(std::memory_order_relaxed);
+                    tls.put(first, {found->first, curTo, frame, removals, kept.generation, ownedOverflowGen, ownedServesGen, lockedVer, kept.span});
                     service.NoteUse(first, last - first);
                     *span = kept.span;
                     span->address += address - found->first;
@@ -729,12 +761,14 @@ bool ServeOwned(const Graphics::Context& context, std::uint64_t address, std::ui
     totals.ownedWalks.fetch_add(1, std::memory_order_relaxed);
     totals.ownedWalkNanoseconds.fetch_add(nanosecondsSince(start), std::memory_order_relaxed);
     if (!base) {
-        ++ownedServesLayout;
-        served.erase(from);
+        if (served.erase(from) != 0u) ownedServesVersion.fetch_add(1, std::memory_order_release);
         return false;
     }
     const OwnedSpan whole{base->handle, base->address, from - base->offset};
-    insertOwnedServeLocked(served, from, {to, frame, service.Removals(), generation, std::move(committed), whole});
+    const auto serveRemovals = service.Removals();
+    insertOwnedServeLocked(served, from, {to, frame, serveRemovals, generation, std::move(committed), whole});
+    const auto lockedVer = ownedServesVersion.load(std::memory_order_relaxed);
+    tls.put(first, {from, to, frame, serveRemovals, generation, ownedOverflowGen, ownedServesGen, lockedVer, whole});
     *span = whole;
     span->address += address - from;
     return true;

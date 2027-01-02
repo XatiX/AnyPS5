@@ -326,7 +326,7 @@ std::span<const ResidentPiece> ResidentUploads::inRoomSizes(std::span<const Resi
     return partsScratch;
 }
 
-void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry) {
+void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry, bool knownAccessible) {
     if (filter != nullptr) filter->Add(address, address + size);
     std::uint64_t covered = 0;
     std::uint64_t mirroredTo = address;
@@ -348,7 +348,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         mirroredTo = cursor + piece.device.bytes;
         const auto stop = cursor + piece.device.bytes;
         const auto len = static_cast<std::size_t>(stop - cursor);
-        const bool whole = !committed || (accessible && accessible(reinterpret_cast<const void*>(cursor), len, false));
+        const bool whole = knownAccessible || !committed || (accessible && accessible(reinterpret_cast<const void*>(cursor), len, false));
         auto base = cursor;
         auto* dst = full || whole ? allocate(len) : nullptr;
         auto run = cursor;
@@ -631,13 +631,17 @@ void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ra
     clearFilterLocked();
 }
 
-bool ResidentUploads::Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame) {
+bool ResidentUploads::Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame, bool knownAccessible) {
     if (size == 0) return true;
     std::lock_guard lock(mutex);
     const auto pieces = residency.Covering(address, size);
     if (pieces.empty()) return false;
+    const auto end = address + size;
     for (const auto& piece : pieces) {
-        for (const auto& span : residency.MakeResident(piece.address, piece.size, frame)) snapshot(span.address, span.size, true);
+        for (const auto& span : residency.MakeResident(piece.address, piece.size, frame)) {
+            const bool spanAccessible = knownAccessible && span.address >= address && span.address + span.size <= end;
+            snapshot(span.address, span.size, true, false, spanAccessible);
+        }
     }
     clearFilterLocked();
     return residency.Translate(address, size).has_value();

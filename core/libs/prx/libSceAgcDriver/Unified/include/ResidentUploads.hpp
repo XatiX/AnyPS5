@@ -120,7 +120,7 @@ public:
     void SetRooms(UploadRooms::Open source);
     void NoteDirty(std::span<const DirtyRange> ranges);
     void NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ranges, std::uint64_t writtenSeq);
-    bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
+    bool Prepare(std::uint64_t address, std::uint64_t size, std::uint64_t frame, bool knownAccessible = false);
     bool PrepareFilled(std::uint64_t address, std::uint64_t size, std::uint64_t frame);
     std::vector<PendingUpload> Take();
     void TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSlab& outBytes);
@@ -137,7 +137,7 @@ public:
     [[nodiscard]] UploadCounts Counts() const;
 
 private:
-    void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false);
+    void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false, bool knownAccessible = false);
     [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
     [[nodiscard]] std::span<const ResidentPiece> piecesOf(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::span<const ResidentPiece> inRoomSizes(std::span<const ResidentPiece> pieces);

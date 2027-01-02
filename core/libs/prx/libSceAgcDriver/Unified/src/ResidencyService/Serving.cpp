@@ -100,7 +100,7 @@ std::optional<DeviceSpan> ResidencyService::Serve(std::uint64_t address, std::ui
     for (const auto& [from, to] : committed) {
         const auto first = std::max(from, address);
         const auto last = std::min(to, end);
-        if (first < last && !uploads->Prepare(first, last - first, now)) {
+        if (first < last && !uploads->Prepare(first, last - first, now, true)) {
             ++serveRefusals;
             noteRefusal("a committed part could not be made resident", first, last - first);
             return std::nullopt;
@@ -144,7 +144,7 @@ bool ResidencyService::ServeFaultPage(std::uint64_t page, std::uint64_t allocati
     for (const auto& [from, to] : committed) {
         const auto first = std::max(from, page);
         const auto last = std::min(to, end);
-        if (first < last && !uploads->Prepare(first, last - first, now)) {
+        if (first < last && !uploads->Prepare(first, last - first, now, true)) {
             ++faultPagesRefused;
             return false;
         }
