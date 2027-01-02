@@ -39,14 +39,14 @@ constexpr std::string_view Manifest =
 
 }
 
-PeDirectory WindowsIconResourceBuilder::Build(const std::optional<std::vector<std::uint8_t>>& png, const std::filesystem::path& iconPath, std::vector<PeSection>& sections, const std::uint32_t nextRva) const {
+PeDirectory WindowsIconResourceBuilder::Build(const std::optional<std::vector<std::uint8_t>>& png, const std::filesystem::path& iconPath, std::vector<PeSection>& sections, const std::uint32_t nextRva, const std::vector<Resource>& applicationResources) const {
     if (nextRva < LoadRva || nextRva % SectionAlignment != 0)
         throw Domain::RelinkerException("Invalid Windows resource section RVA", nextRva);
     if (std::any_of(sections.begin(), sections.end(), [](const auto& section) { return section.Name == ".rsrc"; }))
         throw Domain::RelinkerException("Duplicate Windows resource section");
     if (!sections.empty() && nextRva < AlignRva(static_cast<std::uint64_t>(sections.back().Rva) + sections.back().MemorySize()))
         throw Domain::RelinkerException("Windows resource section overlaps preceding section", nextRva);
-    std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> resources;
+    std::vector<Resource> resources;
     if (png) {
         if (png->size() > 0x7fffffffu - 512) throw Domain::RelinkerException("Invalid Windows icon size");
         validatePng(*png, iconPath);
@@ -65,6 +65,11 @@ PeDirectory WindowsIconResourceBuilder::Build(const std::optional<std::vector<st
         resources.emplace_back(14, std::move(group));
     }
     resources.emplace_back(24, std::vector<std::uint8_t>(Manifest.begin(), Manifest.end()));
+    for (const auto& resource : applicationResources) {
+        if (resource.first < 256 || resource.first <= resources.back().first || resource.second.size() > 0x7fffffffu - 512)
+            throw Domain::RelinkerException("Invalid Windows application resource", resource.first);
+        resources.push_back(resource);
+    }
     const std::size_t count = resources.size();
     const std::size_t names = 16 + 8 * count;
     const std::size_t languages = names + 24 * count;

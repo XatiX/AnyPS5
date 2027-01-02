@@ -31,6 +31,8 @@ struct Args {
     bool dryRunJson = false;
     bool windowsDiagnostics = false;
     bool windowsGui = false;
+    bool writeLauncher = false;
+    bool launcherOnly = false;
     std::optional<std::uint64_t> windowsFixedBase;
     bool traceImports = false;
     std::optional<std::uint64_t> linuxFixedBase;

@@ -4,6 +4,7 @@
 #include <relinker/parsing/Self/SelfReader.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <Cli.hpp>
+#include <GameLauncher.hpp>
 #include <domain/ImportModule.hpp>
 #include <domain/Types.hpp>
 #include <io/FileReader.hpp>
@@ -402,6 +403,22 @@ int RunVerifyPatches(const Cli::Args& args) {
     return mismatches == 0 ? 0 : 1;
 }
 
+int WriteLauncherOnly(const Cli::Args& args, const std::filesystem::path& executable) {
+    if (!std::filesystem::is_regular_file(executable))
+        throw Domain::RelinkerException("There is no converted executable: " + Io::Utf8Path(executable));
+    const auto input = Io::AbsolutePath(Io::NativePath(args.inputPath));
+    if (!std::filesystem::is_regular_file(input)) throw Domain::RelinkerException("Cannot open file: " + args.inputPath);
+    const auto program = Cli::LauncherProgramPath();
+    const auto launcher = Cli::PrepareGameLauncher(program, Cli::LauncherMetadataDirectory(input, executable), executable);
+    for (const auto& source : {input, program})
+        if (Io::OutputPathExists(launcher.Path) && SameOutputFile(source, launcher.Path))
+            throw Domain::RelinkerException("Launcher output would overwrite an input file: " + Io::Utf8Path(launcher.Path));
+    if (std::filesystem::is_directory(launcher.Path)) throw Domain::RelinkerException("Launcher output is a directory: " + Io::Utf8Path(launcher.Path));
+    Io::FileWriter().Write(Io::Utf8Path(launcher.Path), launcher.Bytes);
+    std::cout << "Launcher: " << Io::Utf8Path(launcher.Path) << '\n';
+    return 0;
+}
+
 int Run(const int argc, char* argv[]) {
     Cli::Args args;
     try {
@@ -463,6 +480,7 @@ int Run(const int argc, char* argv[]) {
         }
 #endif
         const std::string absPath = Io::Utf8Path(absoluteOutput);
+        if (args.launcherOnly) return WriteLauncherOnly(args, absoluteOutput);
 
         struct ExtraExecutable {
             std::string Argument;
@@ -535,7 +553,11 @@ int Run(const int argc, char* argv[]) {
         const Elfpatcher::Linux::LinuxDesktopEntryWriter desktopEntryWriter;
         const auto metadataRoot = Io::NativePath(args.inputPath).parent_path() / "sce_sys";
         const auto desktopEntry = args.toWindows || args.toMacos ? std::nullopt : desktopEntryWriter.Prepare(metadataRoot, Io::NativePath(absPath));
+        std::optional<Cli::GameLauncher> gameLauncher;
+        const auto launcherMetadata = Cli::LauncherMetadataDirectory(Io::AbsolutePath(Io::NativePath(args.inputPath)), Io::NativePath(absPath));
+        if (args.writeLauncher) gameLauncher = Cli::PrepareGameLauncher(Cli::LauncherProgramPath(), launcherMetadata, Io::NativePath(absPath));
         std::vector<std::filesystem::path> metadataInputs;
+        if (gameLauncher) metadataInputs = {Cli::LauncherProgramPath(), launcherMetadata / "icon0.png", launcherMetadata / "pic0.png", launcherMetadata / "pic1.png", launcherMetadata / "param.json", launcherMetadata / "param.sfo"};
         if (args.toWindows || desktopEntry) metadataInputs.push_back(metadataRoot / "icon0.png");
         if (desktopEntry) metadataInputs.insert(metadataInputs.end(), {metadataRoot / "param.json", metadataRoot / "param.sfo"});
 
@@ -560,6 +582,7 @@ int Run(const int argc, char* argv[]) {
             checkOutputInputs(desktopEntry->IconPath, "Icon");
             checkOutputInputs(desktopEntry->EntryPath, "Desktop entry");
         }
+        if (gameLauncher) checkOutputInputs(gameLauncher->Path, "Launcher");
         const auto windowsDiagnosticsPath = Io::NativePath(absPath).parent_path() / "windows-diagnostics-imports.txt";
         if (args.windowsDiagnostics) checkOutputInputs(windowsDiagnosticsPath, "Windows import diagnostics");
 
@@ -609,6 +632,7 @@ int Run(const int argc, char* argv[]) {
             outputPaths.push_back(desktopEntry->EntryPath);
         }
         if (args.windowsDiagnostics) outputPaths.push_back(windowsDiagnosticsPath);
+        if (gameLauncher) outputPaths.push_back(gameLauncher->Path);
         std::vector<std::filesystem::path> canonicalOutputPaths(outputPaths.size());
         for (std::size_t index = 0; index < outputPaths.size(); ++index) {
             auto& destination = canonicalOutputPaths[index];
@@ -639,6 +663,7 @@ int Run(const int argc, char* argv[]) {
                     kinds.emplace(desktopEntry->EntryPath, "desktop-entry");
                 }
                 if (args.windowsDiagnostics) kinds.emplace(windowsDiagnosticsPath, "windows-diagnostics");
+                if (gameLauncher) kinds.emplace(gameLauncher->Path, "launcher");
                 conversionOutput.WriteJson(DryRunJson(args, executables, outputPaths, kinds));
                 return 0;
             }
@@ -677,7 +702,9 @@ int Run(const int argc, char* argv[]) {
             fileWriter.Write(Io::Utf8Path(neededPaths[index]), registryContents[index].Needed);
         }
         if (!manifestPath.empty()) fileWriter.Write(Io::Utf8Path(manifestPath), manifestText);
+        if (gameLauncher) fileWriter.Write(Io::Utf8Path(gameLauncher->Path), gameLauncher->Bytes);
         progress.Finish();
+        if (gameLauncher) std::cout << "Launcher: " << Io::Utf8Path(gameLauncher->Path) << '\n';
         if (!manifestPath.empty()) std::cout << "Patch manifest: " << Io::Utf8Path(manifestPath) << '\n';
         if (desktopEntry) std::cout << "Desktop entry: " << Io::Utf8Path(desktopEntryWriter.Write(*desktopEntry)) << '\n';
         std::cout << "\nConversion complete\n"

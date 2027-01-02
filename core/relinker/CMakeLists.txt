@@ -319,6 +319,8 @@ add_executable(relinker
     ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/CliArgs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/Autorun.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/GameLauncher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsLauncherBuilder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxDesktopEntryWriter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamJsonParser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamSfoParser.cpp
@@ -329,7 +331,7 @@ target_link_libraries(relinker PRIVATE relinker_core)
 if(WIN32)
     target_link_libraries(relinker PRIVATE advapi32)
 endif()
-target_include_directories(relinker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+target_include_directories(relinker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/include)
 set_target_properties(relinker PROPERTIES CXX_EXTENSIONS OFF)
 
 find_package(Git QUIET)
@@ -1337,6 +1339,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/io/include
     )
     add_test(NAME windows_icon_resource COMMAND windows_icon_resource_tests)
+
+    add_test_executable(windows_launcher_builder_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsLauncherBuilderTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsLauncherBuilder.cpp
+    )
+    target_include_directories(windows_launcher_builder_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../launcher/include)
+    target_link_libraries(windows_launcher_builder_tests PRIVATE relinker_core)
+    add_test(NAME windows_launcher_builder COMMAND windows_launcher_builder_tests)
 
     add_test_executable(windows_trampoline_builder_tests ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsTrampolineBuilderTests.cpp)
     target_link_libraries(windows_trampoline_builder_tests PRIVATE relinker_core)

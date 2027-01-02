@@ -95,7 +95,7 @@ Use `--dry-run-json` in place of `--dry-run` for scripts. A successful conversio
 - `schemaVersion` is `1`. Check it before reading other fields.
 - `target` is `linux`, `windows` or `macos`.
 - `convertedExecutables` and `convertedModules` count the converted executables and shared guest modules. `externalPrxReferences` counts the main executable's external PRX references.
-- `outputs` lists the same planned files in the same order as the text dry run. Each entry has an absolute `path` in the host's path syntax and a `kind` of `executable`, `module`, `registry`, `needed-libraries`, `patch-manifest`, `desktop-icon`, `desktop-entry`, `windows-diagnostics` or `other` for an additional output type.
+- `outputs` lists the same planned files in the same order as the text dry run. Each entry has an absolute `path` in the host's path syntax and a `kind` of `executable`, `module`, `registry`, `needed-libraries`, `patch-manifest`, `desktop-icon`, `desktop-entry`, `windows-diagnostics`, `launcher` or `other` for an additional output type.
 
 ### Needed modules that were not converted
 
@@ -192,6 +192,8 @@ All switches are disabled by default. `unused-filter` defaults to `0`; `--rpath`
 | `--windows`                   | Produce a Windows PE executable.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `--macos`                     | Produce an x86-64 Mach-O executable, with bundled modules as Mach-O libraries under `app0/`, each in the directory it was found in (`sce_module`, `sce_modules`, `prx` or a `--module-dir`). Conflicts with `--windows`.                                                                                                                                                                                                                                                                                                                                             |
 | `--windows-diagnostics`       | Write startup dependency diagnostics to `windows-diagnostics-imports.txt` beside the output executable. Requires `--windows`.                                                                                                                                                                                                                                                                                                                                               |
+| `--launcher`                  | Also write `<output-stem>-Launcher.exe` beside the output, a [settings window](#game-launcher) for this title. Needs `anyps5-launcher.exe` beside the relinker. Requires `--windows`. |
+| `--launcher-only`             | Write only the launcher for a title that was converted before; the output executable is checked for but not changed. Takes no other conversion option. Requires `--windows`. |
 | `--windows-gui`               | Select the Windows GUI subsystem instead of the console subsystem. Requires `--windows`.                                                                                                                                                                                                                                                                                                                                                                                    |
 | `--windows-fixed-base <address>` | Map the lowest ELF load page at this fixed Windows address instead of the preferred `0x400000`, given in decimal or hexadecimal (`0x`). Requires `--windows`, a 64 KiB-aligned address from `0x20000` through `0x7fffffff0000`, and a complete image fitting in the user address space. The main executable has no ASLR or base relocations; an occupied address fails to load. Bundled modules keep their normal placement. |
 | `--trace-imports`             | Pass each function import through the libc.prx call tracer, see [tracing system library calls](#tracing-system-library-calls). Windows, Linux and macOS output; conflicts with `--lazy-binding`.                                                                                                                                                                                                                                                                             |
@@ -370,6 +372,20 @@ When at least one patch is applied, `<output-stem>.patches.toml` is written besi
 With `--verify-output`, `<path>` is a converted Linux ELF or Windows PE; Mach-O outputs are refused. The file must have `main_target`, so verify the generated manifest, not a hand-written file. Entries are checked at their `va` plus the manifest's `linux_base` in an `ET_EXEC` output, which requires `linux_base`; an `ET_DYN` output, from `--lazy-binding`, requires a manifest without it. In a PE output, which also requires a manifest without `linux_base`, each entry is checked at its `output_rva`, which every checked entry must have; bytes of a section past its file data are the zeros the loader maps there, and the report says when a range holds only such bytes. The entry whose target is `main_target` is checked against `<path>`, and entries for the `--executable` strings given are checked against the output file derived as in a conversion; an entry holding `value` is `applied`. Every other entry is `not-checked (module, or executable not named with --executable)`, including a mistyped module target. Two targets with the same name, such as an `--executable` equal to `main_target`, are an `ambiguous patch target` error. Module discovery options are rejected with `--verify-output`.
 
 Verify mode rejects the conversion options (`--windows`, `--macos`, `--to-intel`, `--rpath`, `--patches`, `--no-patches` and the like) and a second path.
+
+## Game launcher
+
+`relinker --windows --launcher input.elf app.exe` also writes `app-Launcher.exe`, a window with the settings of this one title. To add it to a title that is already converted, run `relinker --windows --launcher-only input.elf app.exe`.
+
+- The relinker copies `anyps5-launcher.exe` from its own folder and adds the title's data to the copy: `sce_sys/icon0.png` as its icon, `sce_sys/pic0.png` (or `pic1.png`) as the banner, and the name, title ID and version from `param.json` or `param.sfo`. If the input has no `sce_sys` beside it, `app0/sce_sys` beside the output is used. A missing picture is left out; an invalid one stops the conversion.
+- **Play** starts the title with the chosen settings as [environment variables](../dev/ENVIRONMENT.md). Starting `app.exe` directly does not use them.
+- The choices are kept in `app-Launcher.ini`, one `NAME=value` per line. A new conversion does not change this file.
+- **Tell the game** sets `APS5_OUTPUT_RESOLUTION`. The console reports only 1920x1080 or 3840x2160 to a title, so there are no other values. Whether a title draws less at 1080p is up to the title.
+- **FSR 1 upscaling** is not selectable while the last recorded output size already fills the window, because it would do nothing.
+- The **Debug** page has diagnostic switches, a log file (`app-Launcher.log`) and a field for other variables.
+- **Precompile shaders** is not available yet.
+
+The launcher is not part of the release downloads yet. [BUILD](../dev/BUILD.md) describes how to build it.
 
 ## Runtime layout
 

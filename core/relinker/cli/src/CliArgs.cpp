@@ -22,6 +22,8 @@ const char* Usage() {
            "  --macos                        Produce an x86-64 Mach-O executable; bundled modules become Mach-O libraries.\n"
            "  --windows-diagnostics          Include startup dependency diagnostics. Requires --windows.\n"
            "  --windows-gui                  Select the Windows GUI subsystem. Requires --windows.\n"
+           "  --launcher                     Also write <output-stem>-Launcher.exe, a settings window for this title. Requires --windows.\n"
+           "  --launcher-only                Write only the launcher for an <output> converted before. Requires --windows.\n"
            "  --to-intel                     Convert supported AMD-only instructions for Intel CPUs.\n"
            "  --to-rosetta                   Convert as --to-intel and lower what Rosetta lacks too. Implies --to-intel.\n"
            "  --rosetta-report-host-features With --to-rosetta, make CPUID report the features Rosetta executes although it\n"
@@ -81,11 +83,13 @@ namespace {
 
 constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
-    "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--linux-page-zero-alias", "--macos-fixed-base",
+    "--windows", "--macos", "--windows-gui", "--launcher", "--launcher-only", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--linux-page-zero-alias", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
     "--rosetta-report-host-features",
     "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
+
+constexpr std::string_view kLauncherOnlyOptions[] = {"--windows", "--launcher-only", "--help", "--version"};
 
 constexpr std::string_view kModuleDiscoveryOptions[] = {"--sce-module-path", "--module-dir", "--exclude-sce-module", "--skip-sce-module"};
 
@@ -240,6 +244,10 @@ Args ParseArgs(int argc, char* argv[]) {
             args.windowsDiagnostics = true;
         } else if (arg == "--windows-gui") {
             args.windowsGui = true;
+        } else if (arg == "--launcher") {
+            args.writeLauncher = true;
+        } else if (arg == "--launcher-only") {
+            args.launcherOnly = true;
         } else if (arg == "--trace-imports") {
             args.traceImports = true;
         } else if (arg.rfind("--", 0) == 0 || arg == "unused-filter") {
@@ -300,6 +308,13 @@ Args ParseArgs(int argc, char* argv[]) {
 
     if (args.windowsGui && !args.toWindows)
         throw std::runtime_error("--windows-gui requires --windows");
+    if (args.writeLauncher && !args.toWindows)
+        throw std::runtime_error("--launcher requires --windows");
+    if (args.launcherOnly) {
+        if (!args.toWindows) throw std::runtime_error("--launcher-only requires --windows");
+        for (const auto& option : givenOptions)
+            if (!IsOneOf(option, kLauncherOnlyOptions)) throw std::runtime_error(option + " has no effect with --launcher-only");
+    }
 
     if (args.windowsFixedBase && !args.toWindows)
         throw std::runtime_error("--windows-fixed-base requires --windows");

@@ -264,6 +264,18 @@ void windowsDiagnosticsRequiresWindows() {
     require(after.windowsDiagnostics && after.toWindows, "--windows-diagnostics after --windows was rejected");
 }
 
+void launcher() {
+    expectThrows({"--launcher", "input.elf", "output.exe"}, "--launcher requires --windows");
+    expectThrows({"--launcher-only", "input.elf", "output.exe"}, "--launcher-only requires --windows");
+    expectThrows({"--windows", "--launcher-only", "--launcher", "input.elf", "output.exe"}, "--launcher has no effect with --launcher-only");
+    expectThrows({"--windows", "--launcher-only", "unused-filter=1", "input.elf", "output.exe"}, "unused-filter= has no effect with --launcher-only");
+    const auto converted = parse({"--windows", "--launcher", "--registry", "input.elf", "output.exe"});
+    require(converted.writeLauncher && !converted.launcherOnly && converted.writeRegistry, "--launcher was ignored");
+    const auto only = parse({"--windows", "--launcher-only", "input.elf", "output.exe"});
+    require(only.launcherOnly && !only.writeLauncher, "--launcher-only was ignored");
+    require(!parse({"--windows", "input.elf", "output.exe"}).writeLauncher, "a launcher is written without being asked for");
+}
+
 void windowsGuiRequiresWindows() {
     const std::string message = "--windows-gui requires --windows";
     expectThrows({"--windows-gui", "input.elf", "output.elf"}, message);
@@ -491,6 +503,7 @@ int main() {
         emptyPositionals();
         tooManyPositionals();
         windowsDiagnosticsRequiresWindows();
+        launcher();
         windowsGuiRequiresWindows();
         frameRedZoneRequiresWindows();
         missingPositionals();
