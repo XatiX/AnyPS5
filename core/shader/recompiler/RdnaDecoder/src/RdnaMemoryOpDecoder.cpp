@@ -929,6 +929,9 @@ RdnaInstruction DecodeRdnaMubuf(std::uint32_t programCounter, std::span<const st
     if (lds && (!supportsMubufLds(info.opcode) || (word0 & (1u << 17u)) != 0u || (word1 & ((1u << 23u) | (1u << 21u))) != 0u)) {
         throw std::runtime_error("unsupported MUBUF lds modifier: requires an untyped byte, short or dword load or format_x, no TFE or reserved bits");
     }
+    if (!lds && vdata + info.dataDwords > 256u) {
+        throw std::runtime_error("MUBUF data register range overflow");
+    }
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;
@@ -968,6 +971,9 @@ RdnaInstruction DecodeRdnaMtbuf(std::uint32_t programCounter, std::span<const st
     const auto srsrc = (word1 >> 16u) & 0x1Fu;
     const auto soffsetCode = (word1 >> 24u) & 0xFFu;
     const auto& info = lookupOpcode(mtbufOpcodes, opcode, "MTBUF", "MTBUF opcode is not supported");
+    if (vdata + info.dataDwords > 256u) {
+        throw std::runtime_error("MTBUF data register range overflow");
+    }
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;
@@ -1018,6 +1024,12 @@ RdnaInstruction DecodeRdnaFlat(std::uint32_t programCounter, std::span<const std
     }
     if (info.opcode == RdnaOpcode::GlobalAtomicCsub && seg != 2u) {
         throw std::runtime_error("global_atomic_csub is available only in the global segment");
+    }
+    if ((isFlatStoreOpcode(info.opcode) || atomic) && data + info.dataDwords > 256u) {
+        throw std::runtime_error("FLAT data register range overflow");
+    }
+    if (!isFlatStoreOpcode(info.opcode) && (!atomic || glc) && vdst + info.dataDwords > 256u) {
+        throw std::runtime_error("FLAT destination register range overflow");
     }
 
     RdnaInstruction instruction{};
@@ -1112,6 +1124,23 @@ RdnaInstruction DecodeRdnaDs(std::uint32_t programCounter, std::span<const std::
         }
         if (vdst + 2u > 256u) {
             throw std::runtime_error("DS conditional exchange destination register range overflow");
+        }
+    }
+    if (info.dataDwords > 1u) {
+        const auto sources = dsSourceCount(info.opcode);
+        const bool isPairOp = info.opcode == RdnaOpcode::DsWrite2B32 || info.opcode == RdnaOpcode::DsWrite2st64B32 ||
+                              info.opcode == RdnaOpcode::DsWrite2B64 || info.opcode == RdnaOpcode::DsWrite2st64B64 ||
+                              info.opcode == RdnaOpcode::DsWrxchg2RtnB32 || info.opcode == RdnaOpcode::DsWrxchg2st64RtnB32 ||
+                              info.opcode == RdnaOpcode::DsWrxchg2RtnB64 || info.opcode == RdnaOpcode::DsWrxchg2st64RtnB64;
+        const std::uint32_t srcDwords = isPairOp ? (info.dataDwords / 2u) : info.dataDwords;
+        if (sources >= 2u && data0 + srcDwords > 256u) {
+            throw std::runtime_error("DS source0 register range overflow");
+        }
+        if (sources >= 3u && data1 + srcDwords > 256u) {
+            throw std::runtime_error("DS source1 register range overflow");
+        }
+        if (!isDsWriteOpcode(info.opcode) && vdst + info.dataDwords > 256u) {
+            throw std::runtime_error("DS destination register range overflow");
         }
     }
 

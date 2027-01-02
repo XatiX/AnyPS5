@@ -44,9 +44,11 @@ std::uint32_t emitDwordByDword(SpirvEmitterState& state, std::uint32_t byte, con
     for (std::uint32_t dword = 0; dword < MostDwords; ++dword) {
         const auto at = EmitAddU32(state, byte, ConstantU32(state, dword * 4u));
         const auto inside = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpUGreaterThanEqual, boolean, at, byte), Binary(state, spv::OpULessThan, boolean, at, end));
-        const auto loaded = loadAt(state, addressOf(state, span.device, Select(state, u32, inside, at, ConstantU32(state, 0u))), 1u);
-        state.stableLoads.push_back(loaded);
-        values[dword] = Select(state, u32, inside, loaded, ConstantU32(state, 0u));
+        values[dword] = EmitValueOrZeroIfCondition(state, inside, [&] {
+            const auto loaded = loadAt(state, addressOf(state, span.device, at), 1u);
+            state.stableLoads.push_back(loaded);
+            return loaded;
+        });
     }
     return compose(state, values);
 }
@@ -104,25 +106,37 @@ std::uint32_t EmitLoads(SpirvValueEmitContext& context, const IrValue& instructi
     if (immediate != 0u) size = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, byte, argument), size, ConstantU32(state, 0u));
     const auto bytes = ConstantU32(state, count * 4u);
     const auto whole = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpUGreaterThanEqual, boolean, size, bytes), Binary(state, spv::OpULessThanEqual, boolean, byte, Binary(state, spv::OpISub, u32, size, bytes)));
-    const auto loaded = loadAt(state, addressOf(state, anchor->device, Select(state, u32, whole, byte, ConstantU32(state, 0u))), count);
-    state.stableLoads.push_back(loaded);
-    if (count == 1u) return Select(state, u32, whole, loaded, ConstantU32(state, 0u));
-    const auto vector = TypeU32Vector(state, MostDwords);
-    std::array<std::uint32_t, MostDwords> values{};
-    values.fill(ConstantU32(state, 0u));
-    for (std::uint32_t dword = 0; dword < count; ++dword) {
-        const auto value = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, u32, value, loaded, dword);
-        values[dword] = Select(state, u32, whole, value, ConstantU32(state, 0u));
+    if (count == 1u) {
+        return EmitValueOrZeroIfCondition(state, whole, [&] {
+            const auto loaded = loadAt(state, addressOf(state, anchor->device, byte), 1u);
+            state.stableLoads.push_back(loaded);
+            return loaded;
+        });
     }
-    const auto straight = compose(state, values);
-    const auto partial = Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, whole), Binary(state, spv::OpULessThan, boolean, byte, EmitAndConstant(state, size, ~3u)));
-    const auto function = partialFunction(state);
-    return EmitValueIfElse(state, partial, vector, [&] {
-        const auto result = state.module.AllocateId();
-        state.module.AddFunction(spv::OpFunctionCall, vector, result, function, byte, anchor->device, size);
-        return result;
-    }, [&] { return straight; });
+    const auto vector = TypeU32Vector(state, MostDwords);
+    const auto zero = ConstantU32(state, 0u);
+    const auto zeros = state.module.Constant(spv::OpConstantComposite, vector, zero, zero, zero, zero);
+    return EmitValueIfElse(state, whole, vector, [&] {
+        const auto loaded = loadAt(state, addressOf(state, anchor->device, byte), count);
+        state.stableLoads.push_back(loaded);
+        if (count == MostDwords) return loaded;
+        std::array<std::uint32_t, MostDwords> values{};
+        values.fill(zero);
+        for (std::uint32_t dword = 0; dword < count; ++dword) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, value, loaded, dword);
+            values[dword] = value;
+        }
+        return compose(state, values);
+    }, [&] {
+        const auto partial = Binary(state, spv::OpULessThan, boolean, byte, EmitAndConstant(state, size, ~3u));
+        const auto function = partialFunction(state);
+        return EmitValueIfElse(state, partial, vector, [&] {
+            const auto result = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionCall, vector, result, function, byte, anchor->device, size);
+            return result;
+        }, [&] { return zeros; });
+    });
 }
 
 }

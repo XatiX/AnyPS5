@@ -4925,6 +4925,8 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         if (full) state.module.AddFunction(spv::OpStore, hashVariable, hash);
         const auto table = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderTableLow), BindlessHeaderWord(state, Table::HeaderTableHigh));
         const auto mask = BindlessHeaderWord(state, Table::HeaderMask);
+        const auto tableReady = binary(spv::OpINotEqual, boolean, table, BdaConstant(state, 0u));
+        EmitIfCondition(state, tableReady, [&] {
         const auto home = binary(spv::OpBitwiseAnd, u32, hash, mask);
         state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
         state.module.AddFunction(spv::OpStore, doneVariable, ConstantBool(state, false));
@@ -4987,6 +4989,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
                 state.module.AddFunction(spv::OpStore, BindlessPhysicalPointer(state, used, hitBucket), stamp, spv::MemoryAccessAlignedMask, 4u);
             });
         });
+        });
     });
     const auto found = load(foundVariable, uvec4);
     const auto present = binary(spv::OpINotEqual, boolean, BindlessExtract(state, found, 3u), constant(0u));
@@ -5003,7 +5006,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             auto tag = constant(Table::SeenTagSeed);
             for (const auto word : key) tag = binary(spv::OpIMul, u32, binary(spv::OpBitwiseXor, u32, tag, word), constant(Table::SeenTagPrime));
             tag = binary(spv::OpBitwiseOr, u32, tag, constant(1u));
-            const auto unset = equal(seenSlots, constant(0u));
+            const auto unset = either(equal(seenSlots, constant(0u)), equal(seen, BdaConstant(state, 0u)));
             state.module.AddFunction(spv::OpStore, claimVariable, unset);
             state.module.AddFunction(spv::OpStore, settledVariable, unset);
             state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
@@ -5041,15 +5044,17 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             EmitIfCondition(state, report, [&] {
                 const auto ring = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderRingLow), BindlessHeaderWord(state, Table::HeaderRingHigh));
                 const auto capacity = BindlessHeaderWord(state, Table::HeaderRingCapacity);
-                const auto index = state.module.AllocateId();
-                state.module.AddFunction(spv::OpAtomicIAdd, u32, index, BindlessPhysicalPointer(state, ring, constant(Table::RingCountWord)), constant(spv::ScopeDevice), constant(spv::MemorySemanticsMaskNone), constant(1u));
-                EmitIfCondition(state, binary(spv::OpULessThan, boolean, index, capacity), [&] {
-                    const auto first = binary(spv::OpIAdd, u32, constant(Table::RingRecordsWord), binary(spv::OpIMul, u32, index, constant(Table::RecordWords)));
-                    const auto store = [&](std::uint32_t word, std::uint32_t value) {
-                        state.module.AddFunction(spv::OpStore, BindlessPhysicalPointer(state, ring, binary(spv::OpIAdd, u32, first, constant(word))), value, spv::MemoryAccessAlignedMask, 4u);
-                    };
-                    for (std::uint32_t word = 0; word < Table::KeyWords; ++word) store(word, key[word]);
-                    store(Table::RecordPcWord, pc);
+                EmitIfCondition(state, both(binary(spv::OpINotEqual, boolean, ring, BdaConstant(state, 0u)), binary(spv::OpINotEqual, boolean, capacity, constant(0u))), [&] {
+                    const auto index = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpAtomicIAdd, u32, index, BindlessPhysicalPointer(state, ring, constant(Table::RingCountWord)), constant(spv::ScopeDevice), constant(spv::MemorySemanticsMaskNone), constant(1u));
+                    EmitIfCondition(state, binary(spv::OpULessThan, boolean, index, capacity), [&] {
+                        const auto first = binary(spv::OpIAdd, u32, constant(Table::RingRecordsWord), binary(spv::OpIMul, u32, index, constant(Table::RecordWords)));
+                        const auto store = [&](std::uint32_t word, std::uint32_t value) {
+                            state.module.AddFunction(spv::OpStore, BindlessPhysicalPointer(state, ring, binary(spv::OpIAdd, u32, first, constant(word))), value, spv::MemoryAccessAlignedMask, 4u);
+                        };
+                        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) store(word, key[word]);
+                        store(Table::RecordPcWord, pc);
+                    });
                 });
             });
         });

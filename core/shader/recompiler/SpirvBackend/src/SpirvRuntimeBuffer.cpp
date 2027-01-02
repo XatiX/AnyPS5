@@ -1956,17 +1956,22 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
                 state.module.AddFunction(spv::OpFunctionCall, TypeScalarU64(state), physical, state.bdaAtomicPointerFunction, guest, ConstantU32(state, bits / 8u), BdaInstructionPc(state, instruction));
                 const auto mapped = Binary(state, spv::OpINotEqual, TypeBool(state), physical, BdaConstant(state, 0u));
                 return EmitValueOrDefaultIfCondition(state, mapped, type, zero, [&] {
-                    const auto pointer = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), pointer, physical);
-                    auto result = state.requirements.bufferAtomicLocks ? lockedAtQword(state, guest, type, zero, [&] { return operation(pointer, 0u); }) : operation(pointer, 0u);
-                    if (split) {
-                        const auto high = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpIAdd, TypeScalarU64(state), high, physical, BdaConstant(state, 4u));
-                        const auto highPointer = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), highPointer, high);
-                        result = operation(highPointer, 1u);
-                    }
-                    return result;
+                    const auto alignBytes = wide ? 8u : 4u;
+                    const auto physicalUnaligned = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), physical, BdaConstant(state, alignBytes - 1u)), BdaConstant(state, 0u));
+                    faultIf(context, instruction, physicalUnaligned, guest, bits / 8u, BdaAbi::FaultReason::Unaligned);
+                    return EmitValueOrDefaultIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), physicalUnaligned), type, zero, [&] {
+                        const auto pointer = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), pointer, physical);
+                        auto result = state.requirements.bufferAtomicLocks ? lockedAtQword(state, guest, type, zero, [&] { return operation(pointer, 0u); }) : operation(pointer, 0u);
+                        if (split) {
+                            const auto high = state.module.AllocateId();
+                            state.module.AddFunction(spv::OpIAdd, TypeScalarU64(state), high, physical, BdaConstant(state, 4u));
+                            const auto highPointer = state.module.AllocateId();
+                            state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), highPointer, high);
+                            result = operation(highPointer, 1u);
+                        }
+                        return result;
+                    });
                 });
             };
             const auto atomicAt = [&](std::uint32_t guest) {
@@ -1974,9 +1979,13 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
                 if (!target) return lookupAt(guest);
                 return EmitValueIfElse(state, target->served, type, [&] {
                     return EmitValueOrDefaultIfCondition(state, target->inside, type, zero, [&] {
-                        const auto pointer = state.module.AllocateId();
-                        state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), pointer, target->translated);
-                        return operation(pointer, 0u);
+                        const auto physicalUnaligned = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), target->translated, BdaConstant(state, 3u)), BdaConstant(state, 0u));
+                        faultIf(context, instruction, physicalUnaligned, guest, 4u, BdaAbi::FaultReason::Unaligned);
+                        return EmitValueOrDefaultIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), physicalUnaligned), type, zero, [&] {
+                            const auto pointer = state.module.AllocateId();
+                            state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), pointer, target->translated);
+                            return operation(pointer, 0u);
+                        });
                     });
                 }, [&] { return lookupAt(guest); });
             };
@@ -2036,12 +2045,16 @@ std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const 
                 state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaAtomicPointerFunction, access.guest, ConstantU32(state, 8u), BdaInstructionPc(state, instruction));
                 const auto mapped = Binary(state, spv::OpINotEqual, TypeBool(state), physical, BdaConstant(state, 0u));
                 return EmitValueOrDefaultIfCondition(state, mapped, type, zero, [&] {
-                    const auto lowPointer = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), lowPointer, physical);
-                    const auto highPointer = state.module.AllocateId();
-                    state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), highPointer, Binary(state, spv::OpIAdd, u64, physical, BdaConstant(state, 4u)));
-                    const auto result = lockedAtQword(state, access.guest, type, zero, [&] { return operation(lowPointer, highPointer); });
-                    return result;
+                    const auto physicalUnaligned = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u));
+                    faultIf(context, instruction, physicalUnaligned, access.guest, 8u, BdaAbi::FaultReason::Unaligned);
+                    return EmitValueOrDefaultIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), physicalUnaligned), type, zero, [&] {
+                        const auto lowPointer = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), lowPointer, physical);
+                        const auto highPointer = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), highPointer, Binary(state, spv::OpIAdd, u64, physical, BdaConstant(state, 4u)));
+                        const auto result = lockedAtQword(state, access.guest, type, zero, [&] { return operation(lowPointer, highPointer); });
+                        return result;
+                    });
                 });
             });
         });

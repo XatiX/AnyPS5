@@ -553,7 +553,9 @@ static std::uint32_t DefineBdaNoteWrite(SpirvEmitterState& state) {
         EmitIfCondition(state, claimed, [&] {
             const auto index = state.module.AllocateId();
             state.module.AddFunction(spv::OpAtomicIAdd, u32, index, BdaWord(state, state.faultBufferVariable, constant(BdaAbi::NotedCountWord)), scope, relaxed, constant(1u));
-            state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, binary(spv::OpIAdd, u32, constant(BdaAbi::NotedListWord), index)), scope, relaxed, slot);
+            EmitIfCondition(state, binary(spv::OpULessThan, boolean, index, constant(BdaAbi::NotedPageSlots)), [&] {
+                state.module.AddFunction(spv::OpAtomicStore, BdaWord(state, state.faultBufferVariable, binary(spv::OpIAdd, u32, constant(BdaAbi::NotedListWord), index)), scope, relaxed, slot);
+            });
         });
     });
     const auto holds = state.module.AllocateId();

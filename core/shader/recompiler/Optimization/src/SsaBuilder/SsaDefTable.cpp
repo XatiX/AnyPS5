@@ -71,11 +71,19 @@ void DefTable::Set(IrBlock& block, ScalarMaskTag variable, IrValue* value) {
 }
 
 IrValue* DefTable::Get(IrBlock& block, VectorReg reg) const {
-    return block.ssaVectorValues[RegIndex(reg)];
+    const auto index = RegIndex(reg);
+    if (index >= 256u) {
+        throw std::out_of_range("DefTable::Get vector register index is out of range");
+    }
+    return block.ssaVectorValues[index];
 }
 
 void DefTable::Set(IrBlock& block, VectorReg reg, IrValue* value) {
-    block.ssaVectorValues[RegIndex(reg)] = value;
+    const auto index = RegIndex(reg);
+    if (index >= 256u) {
+        throw std::out_of_range("DefTable::Set vector register index is out of range");
+    }
+    block.ssaVectorValues[index] = value;
 }
 
 IrValue* DefTable::Get(IrBlock& block, GotoVariable variable) const {

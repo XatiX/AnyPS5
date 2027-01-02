@@ -119,13 +119,23 @@ public:
     int EvaluateIdx(const IrValue* value) {
         value = value->Resolve();
         const auto id = value->Id();
+        constexpr int MemoVisiting = -3;
         int slot = MemoUnset;
         if (id < DenseIdLimit) {
             if (id < memoDense.size()) slot = memoDense[id];
         } else if (const auto found = memoOverflow.find(id); found != memoOverflow.end()) {
             slot = found->second;
         }
+        if (slot == MemoVisiting) return MemoNull;
         if (slot != MemoUnset) return slot;
+
+        if (id < DenseIdLimit) {
+            if (id >= memoDense.size()) memoDense.resize(static_cast<std::size_t>(id) + 1u, MemoUnset);
+            memoDense[id] = MemoVisiting;
+            memoTouched.push_back(id);
+        } else {
+            memoOverflow.emplace(id, MemoVisiting);
+        }
 
         auto computed = compute(value);
         int nextSlot = MemoNull;
@@ -134,11 +144,9 @@ public:
             forms.push_back(*computed);
         }
         if (id < DenseIdLimit) {
-            if (id >= memoDense.size()) memoDense.resize(static_cast<std::size_t>(id) + 1u, MemoUnset);
             memoDense[id] = nextSlot;
-            memoTouched.push_back(id);
         } else {
-            memoOverflow.emplace(id, nextSlot);
+            memoOverflow[id] = nextSlot;
         }
         return nextSlot;
     }
@@ -146,6 +154,7 @@ public:
     std::optional<Form> Half(const IrValue* value, std::uint32_t shift) {
         value = value->Resolve();
         const auto id = value->Id();
+        constexpr int MemoVisiting = -3;
         const bool useDense = id < DenseIdLimit && (shift == 0u || shift == 16u);
         const std::uint32_t denseKey = (id << 1u) | (shift == 16u ? 1u : 0u);
         const std::uint64_t overflowKey = (static_cast<std::uint64_t>(id) << 32u) | shift;
@@ -155,9 +164,17 @@ public:
         } else if (const auto found = halfOverflow.find(overflowKey); found != halfOverflow.end()) {
             slot = found->second;
         }
+        if (slot == MemoVisiting) return std::nullopt;
         if (slot != MemoUnset) {
             if (slot == MemoNull) return std::nullopt;
             return forms[static_cast<std::size_t>(slot)];
+        }
+        if (useDense) {
+            if (denseKey >= halfDense.size()) halfDense.resize(static_cast<std::size_t>(denseKey) + 1u, MemoUnset);
+            if (halfDense[denseKey] == MemoUnset) halfTouched.push_back(denseKey);
+            halfDense[denseKey] = MemoVisiting;
+        } else {
+            halfOverflow.emplace(overflowKey, MemoVisiting);
         }
         auto computed = computeHalf(value, shift);
         int nextSlot = MemoNull;
@@ -166,11 +183,9 @@ public:
             forms.push_back(*computed);
         }
         if (useDense) {
-            if (denseKey >= halfDense.size()) halfDense.resize(static_cast<std::size_t>(denseKey) + 1u, MemoUnset);
-            if (halfDense[denseKey] == MemoUnset) halfTouched.push_back(denseKey);
             halfDense[denseKey] = nextSlot;
         } else {
-            halfOverflow.emplace(overflowKey, nextSlot);
+            halfOverflow[overflowKey] = nextSlot;
         }
         return computed;
     }

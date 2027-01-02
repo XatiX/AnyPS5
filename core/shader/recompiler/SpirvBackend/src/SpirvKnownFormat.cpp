@@ -458,8 +458,11 @@ std::uint32_t emitWhole(SpirvEmitterState& state, const Parameters& parameters, 
     const auto mapped = both(state, Binary(state, spv::OpUGreaterThanEqual, boolean, size, end), Binary(state, spv::OpULessThanEqual, boolean, byte, Binary(state, spv::OpISub, u32, size, end)));
     const auto inside = both(state, parameters.enable, both(state, aligned, both(state, reach.whole, mapped)));
     const auto rest = both(state, both(state, parameters.enable, negated(state, inside)), either(state, reach.some, negated(state, aligned)));
-    const auto kept = Select(state, u32, inside, byte, ConstantU32(state, 0u));
-    const auto loaded = shape.Load(Binary(state, spv::OpIAdd, u64, parameters.device, Unary(state, spv::OpUConvert, u64, kept)));
+    const auto zero = ConstantU32(state, 0u);
+    const auto zeroVec = state.module.Constant(spv::OpConstantComposite, TypeU32Vector(state, 4u), zero, zero, zero, zero);
+    const auto loaded = EmitValueIfElse(state, inside, TypeU32Vector(state, 4u), [&] {
+        return shape.Load(Binary(state, spv::OpIAdd, u64, parameters.device, Unary(state, spv::OpUConvert, u64, byte)));
+    }, [&] { return zeroVec; });
     std::array<std::uint32_t, 4> values{};
     for (std::uint32_t output = 0; output < components; ++output) values[output] = shape.Value(output, loaded, inside);
     const auto value = components == 1u ? values[0] : compose(state, valueType, std::span<const std::uint32_t>(values).first(components));

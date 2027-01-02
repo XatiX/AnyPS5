@@ -160,16 +160,20 @@ private:
             if (value.Argument(0)->Resolve()->Opcode() == IrOpcode::GetExec || value.Argument(2)->Resolve()->Opcode() == IrOpcode::LoadVectorWindow) return arg(1);
             const auto lhs = arg(1);
             const auto rhs = arg(2);
-            if (lhs && rhs) return std::max(*lhs, *rhs);
-            return lhs ? lhs : rhs;
+            if (!lhs || !rhs) return std::nullopt;
+            return std::max(*lhs, *rhs);
         }
         case IrOpcode::ReadFirstLane:
             return arg(0);
         case IrOpcode::Identity:
+            return arg(0);
         case IrOpcode::Phi: {
+            if (value.ArgumentCount() == 0u) return std::nullopt;
             Bound bound;
             for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
-                if (const auto incoming = arg(index)) bound = std::max(bound.value_or(0u), *incoming);
+                const auto incoming = arg(index);
+                if (!incoming) return std::nullopt;
+                bound = std::max(bound.value_or(0u), *incoming);
             }
             return bound;
         }
