@@ -77,8 +77,12 @@ void endFrames(std::size_t frames) {
 }
 
 void coverTicket(std::uint64_t ticket, bool beside) {
-    if (consumeTickets().Cover(ticket, [&] { collectMemory(beside); }, endFrames)) Resolve::NoteMemoryCollected(consumeTickets().Covered());
-    else RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
+    if (consumeTickets().Cover(ticket, [&] { collectMemory(beside); }, endFrames)) {
+        Resolve::NoteMemoryCollected(consumeTickets().Covered());
+        Loop::NoteMemoryCollected();
+    } else {
+        RouteMemory::Counts().consumesCovered.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 ConsumeAhead& consumeHelper() {

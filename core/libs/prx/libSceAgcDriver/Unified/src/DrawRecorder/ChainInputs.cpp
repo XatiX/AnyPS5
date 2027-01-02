@@ -377,6 +377,14 @@ inline bool DrawRecorder::readsBesideGhosts(Hand& hand) const {
     return !pendingGhostsOverlap(hand.chainExact);
 }
 
+inline bool DrawRecorder::readsBesideFeedback(Hand& hand) const {
+    if (hand.chainReader == nullptr) return false;
+    collectExactReads(hand);
+    hand.chainExact.insert(hand.chainExact.end(), hand.chainReader->decodeReads.begin(), hand.chainReader->decodeReads.end());
+    for (auto& [address, bytes] : hand.chainExact) bytes += address;
+    return !RecordPlans::PassFeedback(true, hand.chainExact, passTargets);
+}
+
 inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& context, Graphics::Recorder& recorder) {
     using DrawChain::Level;
     using DrawChain::Miss;
@@ -390,7 +398,8 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
         if (!wanted.vertex) reads.emplace_back(wanted.first, wanted.bytes);
         hand.chainPairs.emplace_back(wanted.first, wanted.first + wanted.bytes);
     }
-    if (!hand.computes && RecordPlans::PassFeedback(true, hand.chainPairs, passTargets)) return Miss::Feedback;
+    const bool isFeedback = !hand.computes && RecordPlans::PassFeedback(true, hand.chainPairs, passTargets);
+    if (isFeedback && !readsBesideFeedback(hand)) return Miss::Feedback;
     const bool isGhostly = pendingGhostsOverlap(spans);
     if (isGhostly && !readsBesideGhosts(hand)) return Miss::Ghosts;
     bool isBeside = false;
@@ -412,7 +421,8 @@ inline DrawChain::Miss DrawRecorder::verifyChain(Hand& hand, const Context& cont
     if (queuedStoresTouch(recorder, hand.chainPairs)) return Miss::Stores;
     for (const auto& wanted : hand.chainWanted) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{wanted.first, wanted.bytes}}};
-        const bool ordered = !isGhostly || !pendingGhostsOverlap(span);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> spanPair{{{wanted.first, wanted.first + wanted.bytes}}};
+        const bool ordered = (!isGhostly || !pendingGhostsOverlap(span)) && (!isFeedback || !RecordPlans::PassFeedback(true, spanPair, passTargets));
         const bool holdsImages = ordered && (isBeside || wanted.vertex) && readsUnsaved(span);
         hand.chainRanges.See(wanted.first, wanted.bytes);
         if (ordered && !holdsImages) hand.chainRanges.Add(wanted.first, wanted.bytes, wanted.level, wanted.at);

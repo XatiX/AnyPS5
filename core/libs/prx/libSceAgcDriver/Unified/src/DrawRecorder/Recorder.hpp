@@ -90,7 +90,7 @@ public:
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items);
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
-    bool recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
+    bool recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::span<const RunDraw> run = {});
     [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
     [[nodiscard]] std::uint64_t FollowedDraws();
     [[nodiscard]] std::uint64_t StoresPassed();
@@ -726,6 +726,7 @@ private:
         bool unsendable = false;
         bool besideUnsaved = false;
         bool besideGhosts = false;
+        bool besideFeedback = false;
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> changedPages{};
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> quietRenewPages{};
         DrawPacks::Pack::ReadBits askedReads{};
@@ -1097,6 +1098,7 @@ private:
     void collectExactReads(Hand& hand) const;
     [[nodiscard]] bool readsBesideUnsaved(Hand& hand);
     [[nodiscard]] bool readsBesideGhosts(Hand& hand) const;
+    [[nodiscard]] bool readsBesideFeedback(Hand& hand) const;
     DrawChain::Miss verifyChain(Hand& hand, const Context& context, Graphics::Recorder& recorder);
     void putChainKnown(const Hand& hand, const Resolve::ResolvedDraw& draw, std::uint32_t stage, std::span<std::byte> bytes) const;
     std::uint64_t copyChainKnown(Hand& hand, const Context& context, const ChainKnown& known, std::uint64_t completed);
@@ -1133,7 +1135,7 @@ private:
     [[nodiscard]] std::optional<DrawPacks::BlockStop> listBlock(Hand& hand, const Graphics::Recorder& recorder, std::span<const DrawPacks::Run> runs);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> placeBlockMemory(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last, BlockSeen& seen);
     [[nodiscard]] bool collectBlockExactReads(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t fromDraw, std::uint32_t sourceIndex, std::uint32_t last, bool includeDecodeReads) const;
-    [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t fromDraw, std::uint32_t sourceIndex, std::uint32_t last, std::span<const DrawPacks::GuestRange> ranges, std::span<const DrawPacks::GuestRange> reads);
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t fromDraw, std::uint32_t sourceIndex, std::uint32_t last, std::span<const DrawPacks::GuestRange> ranges, std::span<const DrawPacks::GuestRange> reads, bool commit = true);
     [[nodiscard]] static bool holdsPackBit(std::span<const std::uint64_t> bits, std::uint32_t index) { return (bits[index / 64u] >> (index % 64u) & 1u) != 0u; }
     static void setPackBits(std::span<std::uint64_t> bits, std::uint32_t first, std::uint32_t end);
     [[nodiscard]] static bool answersSpan(const PackUse& use, const DrawPacks::Pack& pack, std::uint32_t span) { return holdsPackBit(use.answeredSpans, span) && pack.served[span].handle != 0u; }
@@ -1154,7 +1156,7 @@ private:
     [[nodiscard]] bool placeConstants(Hand& hand, const Context& context, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry, std::span<std::uint64_t> asked);
     void noteInputCopies(Hand& hand, const DrawPacks::Pack& pack, Graphics::Recorder& recorder, bool flushReads = true);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> askOpen(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, BlockSeen* seen, bool staleSettled);
-    [[nodiscard]] bool askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t last, std::uint32_t pagesFrom, bool staleSettled);
+    [[nodiscard]] bool askAnswered(Hand& hand, const Context& context, Graphics::Recorder& recorder, const PackedDraw& source, std::uint32_t& last, std::uint32_t pagesFrom, bool staleSettled);
     void seeBlock(Hand& hand, const PackedDraw& source, const SeenBlock& block);
     static void settleSeen(Hand& hand);
     [[nodiscard]] bool askBlock(Hand& hand, const Context& context, Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last);
@@ -1215,9 +1217,9 @@ private:
     [[nodiscard]] bool storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count);
     std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps);
     void finishChained(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
-    DrawChain::Miss recordChained(Hand& hand, const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted);
+    DrawChain::Miss recordChained(Hand& hand, const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted, std::span<const RunDraw> run = {});
     DrawChain::Miss askUsual(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
-    DrawChain::Miss recordOnChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted);
+    DrawChain::Miss recordOnChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted, std::span<const RunDraw> run = {});
     static bool shortDispatchAllowed();
     [[nodiscard]] bool prepareCompute(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, ComputeSetup& setup);
     [[nodiscard]] ComputeSetup* computeSetup(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, std::uint64_t shape);

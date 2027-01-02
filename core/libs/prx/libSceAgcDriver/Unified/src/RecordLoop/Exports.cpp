@@ -223,6 +223,11 @@ void RequestSubmit(std::uint64_t serial) {
     if (Waits::Enabled()) Wake();
 }
 
+void NoteMemoryCollected() {
+    if (Waits::Enabled()) Wake();
+    notifyLabelWaiters();
+}
+
 void PrintRecentWaits() {
     auto& history = waitHistory();
     std::lock_guard lock(history.mutex);

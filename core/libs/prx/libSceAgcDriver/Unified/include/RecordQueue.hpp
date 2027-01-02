@@ -160,6 +160,7 @@ private:
 [[nodiscard]] RecordQueue& QueueFor(std::uint32_t queue);
 [[nodiscard]] std::uint64_t WakeSerial();
 void Wake();
+void NoteMemoryCollected();
 void WaitForWake(std::uint64_t seen, std::chrono::microseconds limit);
 
 }

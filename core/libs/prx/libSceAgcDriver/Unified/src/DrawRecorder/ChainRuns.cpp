@@ -287,18 +287,18 @@ inline void DrawRecorder::finishChained(Hand& hand, const Context& context, Grap
     noteUses(draw, "draw");
 }
 
-inline DrawChain::Miss DrawRecorder::recordChained(Hand& hand, const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted) {
+inline DrawChain::Miss DrawRecorder::recordChained(Hand& hand, const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted, std::span<const RunDraw> run) {
     using DrawChain::Miss;
     leaveBase(hand);
     auto shape = Miss::None;
     const bool missed = std::exchange(runMissed, nullptr) == offer.get();
     if (offer->state != nullptr && !DrawChain::MeshFits(*offer->state, parameters)) return Miss::Stages;
     if (const auto miss = chainCurrent(hand, context, *offer, shape); miss != Miss::None) return miss;
-    if (shape == Miss::None) return recordOnChain(hand, context, *offer, parameters, source, false, emitted);
+    if (shape == Miss::None) return recordOnChain(hand, context, *offer, parameters, source, false, emitted, run);
     if (missed) return runMiss;
     auto* base = hand.chain;
     if (const auto miss = openDirect(hand, context, offer, parameters, shape); miss != Miss::None) return miss;
-    const auto miss = recordOnChain(hand, context, *offer, parameters, source, true, emitted);
+    const auto miss = recordOnChain(hand, context, *offer, parameters, source, true, emitted, run);
     if (miss != Miss::None) closeDirect(hand, base);
     else ++chainCounts.direct;
     return miss;
@@ -314,7 +314,7 @@ inline DrawChain::Miss DrawRecorder::askUsual(Hand& hand, const Context& context
     return miss;
 }
 
-inline DrawChain::Miss DrawRecorder::recordOnChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted) {
+inline DrawChain::Miss DrawRecorder::recordOnChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool direct, bool& emitted, std::span<const RunDraw> run) {
     using DrawChain::Miss;
     auto& recorder = *context.recorder;
     if (!direct && !shareDepth(passStepOf(draw), hand.chain->samplesDepth, depthWritesOf(*draw.state) != 0u)) return Miss::Feedback;
@@ -332,8 +332,9 @@ inline DrawChain::Miss DrawRecorder::recordOnChain(Hand& hand, const Context& co
     wakeChained(hand, draw);
     openChainRanges(hand, draw, recorder);
     hand.packReader = &draw;
-    hand.packRun = {};
+    hand.packRun = run;
     const auto* const packed = packedDraw(hand, context, recorder, source);
+    hand.packRun = {};
     const bool usual = packed == nullptr || (DrawPacks::Chosen() == DrawChain::Mode::Compare && packCompareTurn++ % DrawPacks::CompareEvery() == 0u);
     const bool compares = usual && packed != nullptr && buildPacked(hand, context, *source.pack, *packed, parameters, hand.packNext, recorder.CompletedThrough()) == Miss::None;
     std::string difference;
