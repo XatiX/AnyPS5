@@ -139,7 +139,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             const auto epoch = framePaced ? frameEpoch : consumeEpoch;
             if (!closes && region->busyUntil[slot] > epoch && epoch - region->lastConsume[slot] < (framePaced && windowed ? HistoryFrames : QuietEpochs)) {
                 dirty.push_back(page);
-                if (slice == nullptr || slice->lastUnreadable == nullptr || !*slice->lastUnreadable) markCollected(*region, slot, checkedEpoch);
+                if (slice != nullptr && slice->lastUnreadable != nullptr && !*slice->lastUnreadable) markCollected(*region, slot, checkedEpoch);
                 continue;
             }
             forget(*region, slot);
@@ -187,7 +187,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
             ++counts.keptBusy;
             if (written && !shared) static_cast<void>(written(page, true));
             dirty.push_back(page);
-            if (shared || slice == nullptr || slice->lastUnreadable == nullptr || !*slice->lastUnreadable) markCollected(*region, slot, checkedEpoch);
+            if (shared || (slice != nullptr && slice->lastUnreadable != nullptr && !*slice->lastUnreadable)) markCollected(*region, slot, checkedEpoch);
             continue;
         }
         if (busyUntil != 0) forget(*region, slot);

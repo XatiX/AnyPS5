@@ -532,8 +532,7 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
     const auto from = known ? std::min(masks[place].begin, begin) : begin;
     const auto to = known ? std::max(masks[place].end, end) : end;
     const auto bytes = static_cast<std::size_t>(to - from);
-    const auto runBytes = static_cast<std::size_t>(end - begin);
-    if (committed && !isAccessibleLocked(known ? begin : from, known ? runBytes : bytes)) return false;
+    if (committed && !isAccessibleLocked(from, bytes)) return false;
     if (!known) {
         const auto saved = maskBytes.Here();
         auto* const target = maskBytes.Allocate(PageBytes);
@@ -546,8 +545,8 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
         insertMaskLocked(page, place);
     } else {
         alignas(64) std::array<std::byte, PageBytes> held;
-        if (!copy(held.data(), begin, runBytes)) return false;
-        std::memcpy(masks[place].data + (begin - page), held.data(), runBytes);
+        if (!copy(held.data(), from, bytes)) return false;
+        std::memcpy(masks[place].data + (from - page), held.data(), bytes);
     }
     auto& entry = masks[place];
     entry.order = ++queued;
