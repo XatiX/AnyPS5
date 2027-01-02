@@ -113,6 +113,7 @@ inline bool DrawRecorder::RecordColorMetadataPass(const Context& context, const 
             reason = "resolve destination without a Vulkan image";
             return false;
         }
+        const std::uint32_t srcSlice = containingLayer + srcResource.baseArray + source.arraySlice;
         const VkExtent3D extent{std::min(source.extent.width, destination.extent.width), std::min(source.extent.height, destination.extent.height), 1u};
         if (extent.width != 0u && extent.height != 0u) {
             const auto commands = context.recorder->Commands();
@@ -124,13 +125,13 @@ inline bool DrawRecorder::RecordColorMetadataPass(const Context& context, const 
                 Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
                 if (srcVulkan->Samples() > 1u) {
                     VkImageResolve region{};
-                    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, source.arraySlice, 1u};
+                    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, srcSlice, 1u};
                     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, destination.mip, destination.arraySlice, 1u};
                     region.extent = extent;
                     context.Function<PFN_vkCmdResolveImage>("vkCmdResolveImage")(commands, srcVulkan->Image(), srcTransferLayout, destVulkan->Image(), dstTransferLayout, 1u, &region);
                 } else {
                     VkImageCopy region{};
-                    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, source.arraySlice, 1u};
+                    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, srcSlice, 1u};
                     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, destination.mip, destination.arraySlice, 1u};
                     region.extent = extent;
                     context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, srcVulkan->Image(), srcTransferLayout, destVulkan->Image(), dstTransferLayout, 1u, &region);
@@ -138,9 +139,13 @@ inline bool DrawRecorder::RecordColorMetadataPass(const Context& context, const 
                 srcVulkan->EnsureLayout(commands, srcVulkan->DefaultLayout());
                 destVulkan->EnsureLayout(commands, destVulkan->DefaultLayout());
                 Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-            } else {
-                const VkFormat resolveFormat = destVulkan->AllowsFormat(source.format) ? source.format : destVulkan->Format();
-                const VkImageView srcView = srcVulkan->AttachmentView(resolveFormat, source.mip, source.arraySlice, 1u, reason);
+            } else if (srcVulkan->Samples() > 1u) {
+                const VkFormat resolveFormat = (destVulkan->AllowsFormat(source.format) && srcVulkan->AllowsFormat(source.format)) ? source.format : destVulkan->Format();
+                if (!srcVulkan->AllowsFormat(resolveFormat) || !destVulkan->AllowsFormat(resolveFormat)) {
+                    reason = "resolve format mismatch";
+                    return false;
+                }
+                const VkImageView srcView = srcVulkan->AttachmentView(resolveFormat, source.mip, srcSlice, 1u, reason);
                 const VkImageView dstView = destVulkan->AttachmentView(resolveFormat, destination.mip, destination.arraySlice, 1u, reason);
                 if (srcView == VK_NULL_HANDLE || dstView == VK_NULL_HANDLE) return false;
                 const VkRenderPass renderPass = resolveRenderPass(context, resolveFormat, srcVulkan->Samples());
@@ -159,6 +164,21 @@ inline bool DrawRecorder::RecordColorMetadataPass(const Context& context, const 
                 destVulkan->EnsureLayout(commands, destVulkan->DefaultLayout());
                 Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
                 context.recorder->Keep(std::move(framebuffer));
+            } else {
+                const VkImageLayout srcTransferLayout = srcVulkan->OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                const VkImageLayout dstTransferLayout = destVulkan->OptimalLayout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                srcVulkan->EnsureLayout(commands, srcTransferLayout);
+                destVulkan->EnsureLayout(commands, dstTransferLayout);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                VkImageBlit region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source.mip, srcSlice, 1u};
+                region.srcOffsets[1] = {static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), 1};
+                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, destination.mip, destination.arraySlice, 1u};
+                region.dstOffsets[1] = {static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), 1};
+                context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, srcVulkan->Image(), srcTransferLayout, destVulkan->Image(), dstTransferLayout, 1u, &region, VK_FILTER_NEAREST);
+                srcVulkan->EnsureLayout(commands, srcVulkan->DefaultLayout());
+                destVulkan->EnsureLayout(commands, destVulkan->DefaultLayout());
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
             }
             destVulkan->SetInitialized();
         }

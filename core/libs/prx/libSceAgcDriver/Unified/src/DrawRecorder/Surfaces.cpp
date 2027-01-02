@@ -418,6 +418,7 @@ inline void DrawRecorder::absorbLayers(const Context& context, Images::SurfaceTa
             const auto levels = std::min(targetLevels, static_cast<std::uint32_t>(std::max<std::size_t>(source->Geometry().mips.size(), 1u)));
             Images::CopySurfaceContent(context, commands, *source, *target, levels, layers, first);
             context.recorder->Keep(held);
+            context.recorder->Keep(record->device);
             if (table.ChangedSinceWrite(*held)) totals.layersAbsorbedOverChanges++;
             totals.layersAbsorbed++;
             record->contentClock = std::max(record->contentClock, held->contentClock);

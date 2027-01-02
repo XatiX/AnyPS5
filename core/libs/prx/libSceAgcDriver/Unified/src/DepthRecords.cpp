@@ -622,7 +622,7 @@ bool DepthArray::Gather(VkCommandBuffer commands, const std::vector<std::shared_
     }
     VkImageMemoryBarrier2 target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     target.srcStageMask = depthStages | shaderStages | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    target.srcAccessMask = initialized ? VK_ACCESS_2_SHADER_READ_BIT : 0u;
+    target.srcAccessMask = initialized ? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT) : 0u;
     target.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     target.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     target.oldLayout = initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;

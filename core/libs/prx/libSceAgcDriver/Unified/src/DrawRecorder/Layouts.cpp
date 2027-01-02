@@ -194,6 +194,7 @@ inline void DrawRecorder::promoteSurfaceToStorage(const Context& context, const 
             replacement->EnsureGeneral(commands);
         }
         context.recorder->Keep(record->device);
+        context.recorder->Keep(replacement);
         if (oldSlotOwner != nullptr) context.recorder->Keep(std::move(oldSlotOwner));
         if (oldStorageSlotOwner != nullptr) context.recorder->Keep(std::move(oldStorageSlotOwner));
         context.recorder->KeepBytes(record->device.get(), static_cast<std::size_t>(record->key.bytes));

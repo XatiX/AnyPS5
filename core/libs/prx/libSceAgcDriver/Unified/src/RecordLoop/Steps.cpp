@@ -319,8 +319,12 @@ inline void Runner::finish(const Item& item) {
     requireResidency(item.operation.submission);
     auto& progress = *busy;
     progress.busySince.store(0, std::memory_order_release);
+    const auto nextSeq = progress.seq.load(std::memory_order_relaxed) + 1u;
+    progress.seq.store(nextSeq, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     progress.offset.store(item.operation.packetOffset, std::memory_order_relaxed);
     progress.submission.store(item.operation.submission, std::memory_order_relaxed);
+    progress.seq.store(nextSeq + 1u, std::memory_order_release);
     progress.any.store(true, std::memory_order_release);
     const bool graphicsOp = IsDraw(item.operation.kind) || IsDispatch(item.operation.kind);
     if (!graphicsOp || progress.waiters.load(std::memory_order_relaxed) != 0u) {

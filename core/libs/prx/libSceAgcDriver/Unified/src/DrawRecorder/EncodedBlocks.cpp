@@ -32,13 +32,14 @@ inline void DrawRecorder::sendPlaces(Hand& hand, const Context& context, const P
     for (auto draw = source.index; draw <= last; ++draw) {
         const auto& entry = pack.draws[draw];
         for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) {
-            const auto bit = std::uint64_t{1} << at;
-            if ((use.sentWritten & bit) != 0u) continue;
+            const auto word = at / 64u;
+            const auto bit = std::uint64_t{1} << (at % 64u);
+            if ((use.sentWritten[word] & bit) != 0u) continue;
             const auto& target = pack.written[at];
             const auto device = mirroredWrite(target.address, target.bytes, hand.chain->removals);
             if (device == 0u) continue;
             encodedWritten.push_back({static_cast<std::uint32_t>(at), device});
-            use.sentWritten |= bit;
+            use.sentWritten[word] |= bit;
         }
     }
     const auto at = static_cast<std::uint32_t>(&use - hand.packUses.data());
@@ -51,13 +52,14 @@ inline bool DrawRecorder::ensureEncodedWritten(Hand& hand, const DrawPacks::Pack
     auto& use = *hand.packUse;
     encodedWritten.clear();
     for (std::size_t at = entry.writtenBegin; at < entry.writtenEnd; ++at) {
-        const auto bit = std::uint64_t{1} << at;
-        if ((use.sentWritten & bit) != 0u) continue;
+        const auto word = at / 64u;
+        const auto bit = std::uint64_t{1} << (at % 64u);
+        if ((use.sentWritten[word] & bit) != 0u) continue;
         const auto& target = pack.written[at];
         const auto device = mirroredWrite(target.address, target.bytes, hand.chain->removals);
         if (device == 0u) return false;
         encodedWritten.push_back({static_cast<std::uint32_t>(at), device});
-        use.sentWritten |= bit;
+        use.sentWritten[word] |= bit;
     }
     if (!encodedWritten.empty()) EncodedDraws::SendPlaces(static_cast<std::uint32_t>(&use - hand.packUses.data()), {}, {}, encodedWritten);
     return true;

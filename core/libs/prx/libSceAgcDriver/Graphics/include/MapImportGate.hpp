@@ -47,8 +47,8 @@ public:
     PublishHold& operator=(const PublishHold&) = delete;
 
 private:
-    enum class Mode : std::uint8_t { Nested, Fast, Striped };
-    Mode mode = Mode::Nested;
+    enum class Mode : std::uint8_t { Empty, Nested, Fast, Striped };
+    Mode mode = Mode::Empty;
     Stripes added;
 };
 

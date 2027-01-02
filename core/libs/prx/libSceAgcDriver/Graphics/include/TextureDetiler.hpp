@@ -101,6 +101,7 @@ namespace AgcDriver::Graphics {
         struct DescriptorRing {
             std::vector<VkDescriptorPool> pools;
             std::vector<std::uint64_t> serials;
+            std::vector<std::pair<Recorder*, std::uint64_t>> owners;
             std::vector<bool> standaloneUsers;
             std::size_t current = 0;
             std::uint32_t used = 0;

@@ -1065,7 +1065,7 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
     access.anyReads = pageTableHandle != VK_NULL_HANDLE || gpuImagesProgram(draw) != nullptr;
     access.step = passStepOf(draw);
     access.anyWrites = pageTableHandle != VK_NULL_HANDLE && std::ranges::any_of(stages, [&](const Resolve::ResolvedStage& stage) {
-        return shaderStoresThroughAddresses(stage.program.result.get()) && (access.step == 0u || !draw.complete || shaderUnattributedBdaAccess(stage).stores);
+        return shaderStoresThroughAddresses(stage.program.result) && (access.step == 0u || !draw.complete || shaderUnattributedBdaAccess(stage).stores);
     });
     const bool feedback = recorder->RenderPassOpen() && readsPassTargets(passReads, access.step);
     const bool sharesDepth = context.oneImageLayout && useOptimalDepth;

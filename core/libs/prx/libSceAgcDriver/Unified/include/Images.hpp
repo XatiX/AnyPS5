@@ -502,7 +502,7 @@ private:
     std::vector<std::pair<std::string, std::uint64_t>> refusals;
     std::uint64_t refusedImages = 0;
     mutable SrwMutex staleMutex;
-    std::map<std::uint64_t, std::shared_ptr<Surface>> stale;
+    std::multimap<std::uint64_t, std::shared_ptr<Surface>> stale;
     struct StaleSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;

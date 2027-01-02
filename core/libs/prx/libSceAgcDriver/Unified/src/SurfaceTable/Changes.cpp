@@ -28,7 +28,7 @@ void SurfaceTable::MarkGpuWritten(Surface& surface) {
     if (const auto found = surfaces.find(surface.key); found != surfaces.end() && found->second.get() == &surface) {
         surface.mirrorStale = true;
         std::lock_guard staleLock(staleMutex);
-        stale[surface.key.address] = found->second;
+        stale.emplace(surface.key.address, found->second);
         staleFlatDirty = true;
         staleFilter.InvalidateLocked();
         staleSpan = std::max(staleSpan, surface.key.bytes);
@@ -56,10 +56,14 @@ void SurfaceTable::dropStale(Surface& surface) {
     if (!surface.mirrorStale) return;
     surface.mirrorStale = false;
     std::lock_guard staleLock(staleMutex);
-    if (const auto found = stale.find(surface.key.address); found != stale.end() && found->second.get() == &surface) {
-        stale.erase(found);
-        staleFlatDirty = true;
-        staleFilter.InvalidateLocked();
+    const auto [begin, end] = stale.equal_range(surface.key.address);
+    for (auto it = begin; it != end; ++it) {
+        if (it->second.get() == &surface) {
+            stale.erase(it);
+            staleFlatDirty = true;
+            staleFilter.InvalidateLocked();
+            break;
+        }
     }
     staleCount.store(stale.size(), std::memory_order_release);
 }

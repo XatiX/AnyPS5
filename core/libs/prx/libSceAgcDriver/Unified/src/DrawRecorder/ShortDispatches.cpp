@@ -384,7 +384,11 @@ inline bool DrawRecorder::readyDispatch(const Context& context, const std::share
 inline void DrawRecorder::keepCompute(Graphics::Recorder& recorder, ComputeSetup& setup, const Resolve::ResolvedDraw& dispatch, std::uint64_t serial) {
     if (std::exchange(setup.keptSerial, serial) != serial) {
         recorder.Keep(setup.pipeline);
-        if (setup.chain.pageTable != VK_NULL_HANDLE && cachedMirrorTable != nullptr && std::exchange(keptMirrorTableSerial, serial) != serial) recorder.Keep(cachedMirrorTable);
+        if (setup.chain.pageTable != VK_NULL_HANDLE && cachedMirrorTable != nullptr && (keptMirrorTableSerial != serial || keptMirrorTableHandle != setup.chain.pageTable)) {
+            keptMirrorTableSerial = serial;
+            keptMirrorTableHandle = setup.chain.pageTable;
+            recorder.Keep(cachedMirrorTable);
+        }
     }
     for (const auto& owner : dispatch.stages.front().owners) keepOwnerOnce(recorder, serial, owner);
 }

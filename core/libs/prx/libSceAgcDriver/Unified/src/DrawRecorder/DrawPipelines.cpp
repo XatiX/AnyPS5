@@ -165,7 +165,9 @@ inline bool DrawRecorder::DrawPipelinePending(const Context& context, const Reso
             std::array<std::uint32_t, 4> pushOffsets{};
             std::uint64_t vertexHash = 0;
             std::uint64_t layoutHash = 0;
+            std::uint64_t detachments = 0;
         };
+        const auto detachments = RecordAhead::Detachments().load(std::memory_order_acquire);
         static FastTls<std::array<DrawBuiltEntry, 2048>> drawBuiltCacheTls;
         auto& drawBuiltCache = drawBuiltCacheTls.Get();
         bool valid = true;
@@ -191,7 +193,7 @@ inline bool DrawRecorder::DrawPipelinePending(const Context& context, const Reso
             hash ^= vHash ^ (lHash * 0x9e3779b97f4a7c15ull);
             const auto slot = static_cast<std::size_t>(hash ^ (hash >> 17u)) & (drawBuiltCache.size() - 1u);
             const auto& entry = drawBuiltCache[slot];
-            if (entry.device == context.device && entry.heap == heap->Layout() && entry.stateRaw == draw.state.get() && entry.stageCount == draw.stages.size() && entry.split == draw.layout.split && entry.vertexHash == vHash && entry.layoutHash == lHash && !entry.state.expired() && !entry.state.owner_before(draw.state) && !draw.state.owner_before(entry.state)) {
+            if (entry.device == context.device && entry.heap == heap->Layout() && entry.detachments == detachments && entry.stateRaw == draw.state.get() && entry.stageCount == draw.stages.size() && entry.split == draw.layout.split && entry.vertexHash == vHash && entry.layoutHash == lHash && !entry.state.expired() && !entry.state.owner_before(draw.state) && !draw.state.owner_before(entry.state)) {
                 bool stagesMatch = true;
                 for (std::size_t i = 0; i < draw.stages.size(); ++i) {
                     const auto& st = draw.stages[i].program;
@@ -213,6 +215,7 @@ inline bool DrawRecorder::DrawPipelinePending(const Context& context, const Reso
                 dst.split = draw.layout.split;
                 dst.vertexHash = vHash;
                 dst.layoutHash = lHash;
+                dst.detachments = detachments;
                 for (std::size_t i = 0; i < draw.stages.size(); ++i) {
                     const auto& st = draw.stages[i].program;
                     dst.resultRaws[i] = st.result.get();

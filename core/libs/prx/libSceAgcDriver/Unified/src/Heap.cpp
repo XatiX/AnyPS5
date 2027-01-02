@@ -49,11 +49,18 @@ std::uint32_t SlotTable::Capacity(std::uint32_t kind) const noexcept {
 }
 
 std::size_t SlotTable::sweepLocked(KindSlots& table) {
-    const auto freed = std::erase_if(table.slots, [&](const auto& entry) {
+    auto freed = std::erase_if(table.slots, [&](const auto& entry) {
         if (entry.second.Alive()) return false;
         table.free.push_back(entry.second.index);
         return true;
     });
+    if (!table.retired.empty()) {
+        freed += std::erase_if(table.retired, [&](const Entry& entry) {
+            if (entry.Alive()) return false;
+            table.free.push_back(entry.index);
+            return true;
+        });
+    }
     table.sweptAt = std::chrono::steady_clock::now();
     table.sweptInVain = freed == 0u;
     counts.sweeps++;
@@ -110,22 +117,36 @@ std::uint32_t SlotTable::ImageSlot(std::uint32_t kind, const ImageRef& image, st
         auto& entry = found->second;
         const bool alive = entry.Alive();
         const bool sameView = !NamesAnotherView(entry.viewOwner, image.viewOwner) && (alive || image.viewOwner != nullptr);
-        if (alive && sameView) {
-            AttachOwner(entry.owner, entry.extraOwners, image.owner);
-        } else {
-            entry.extraOwners.clear();
-            entry.owner = image.owner;
-        }
         if (sameView) {
+            if (alive) {
+                AttachOwner(entry.owner, entry.extraOwners, image.owner);
+            } else {
+                entry.extraOwners.clear();
+                entry.owner = image.owner;
+            }
             counts.hits++;
             return entry.index;
         }
-        entry.viewOwner = image.viewOwner;
-        device.WriteImage(kind, entry.index, image.view, image.layout);
-        counts.writes++;
-        if (alive) counts.replaced++;
-        else counts.recycled++;
-        return entry.index;
+        const std::weak_ptr<const void> none;
+        const bool hadNamedView = entry.viewOwner.owner_before(none) || none.owner_before(entry.viewOwner);
+        if (alive && hadNamedView && !entry.viewOwner.expired()) {
+            table.retired.push_back(std::move(entry));
+            table.slots.erase(found);
+            counts.replaced++;
+        } else {
+            if (alive && !hadNamedView) {
+                AttachOwner(entry.owner, entry.extraOwners, image.owner);
+            } else {
+                entry.extraOwners.clear();
+                entry.owner = image.owner;
+            }
+            entry.viewOwner = image.viewOwner;
+            device.WriteImage(kind, entry.index, image.view, image.layout);
+            counts.writes++;
+            if (alive) counts.replaced++;
+            else counts.recycled++;
+            return entry.index;
+        }
     }
     auto remaining = table.Remaining(capacity);
     if (remaining == 0u || (minFreeSlots != 0u && remaining <= minFreeSlots)) {

@@ -221,7 +221,7 @@ inline bool DrawRecorder::findNonTargetWrite(const Resolve::ResolvedDraw& draw) 
     }
     std::lock_guard lock(mutex);
     for (const auto& stage : draw.stages) {
-        if (shaderStoresThroughAddresses(stage.program.result.get())) return true;
+        if (shaderStoresThroughAddresses(stage.program.result)) return true;
     }
     return false;
 }
@@ -398,8 +398,8 @@ inline std::uint64_t DrawRecorder::DrawsLeftToEncoder() {
 inline std::size_t DrawRecorder::RecordChainedRun(const Context& context, std::span<const RunDraw> run, RunSteps& steps) {
     const auto& first = run.front();
     const bool follows = first.pack != nullptr && followsRuns();
-    encoding = encodesDraws();
     std::lock_guard lock(mutex);
+    encoding = encodesDraws();
     std::size_t total = 0;
     if (follows && !first.parameters->indirect.has_value()) {
         const bool stoppedHere = std::exchange(runStopped, nullptr) == first.draw->get();

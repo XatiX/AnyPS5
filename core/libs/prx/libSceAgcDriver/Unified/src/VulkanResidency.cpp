@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -148,6 +149,7 @@ bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> bind
         std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) recordLock.lock();
+        const Graphics::QueueAccess queueAccess(ownQueue ? VK_NULL_HANDLE : context.queue);
         submitted = [&] {
             std::shared_lock gate(GuestMemory::SubmitGate());
             return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
@@ -272,6 +274,7 @@ VkResult VulkanResidency::submit(std::span<const VkSparseBufferMemoryBindInfo> b
     std::unique_lock<Loop::RecordMutexType> recordLock(Loop::RecordMutex(), std::defer_lock);
     if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
     else if (!GuestMemory::GpuMutex().HeldByThisThread() && !Loop::RecordMutex().HeldByThisThread()) recordLock.lock();
+    const Graphics::QueueAccess queueAccess(ownQueue ? VK_NULL_HANDLE : context.queue);
     std::shared_lock gate(GuestMemory::SubmitGate());
     return context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, VK_NULL_HANDLE);
 }

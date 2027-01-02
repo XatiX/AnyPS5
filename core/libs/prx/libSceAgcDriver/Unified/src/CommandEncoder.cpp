@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/FastLock.hpp"
 #include "prx/libSceAgcDriver/Unified/include/MultiEncoder.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RouteDefaults.hpp"
@@ -861,6 +862,7 @@ void replayQueueSubmit(const std::byte* at) {
     }
     VkResult result;
     {
+        std::shared_lock gate(GuestMemory::SubmitGate());
         std::lock_guard qlock(queueMutex());
         result = real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits.data(), fence);
     }
@@ -1009,6 +1011,7 @@ void replayQueueSubmit2(const std::byte* at) {
     }
     VkResult result;
     {
+        std::shared_lock gate(GuestMemory::SubmitGate());
         std::lock_guard qlock(queueMutex());
         result = real<PFN_vkQueueSubmit2>(Kind)(queue, count, submits.data(), fence);
     }
@@ -1785,7 +1788,7 @@ struct DestroyCall<void (VKAPI_PTR*)(A...)> {
 
     template<std::uint32_t Kind>
     static void VKAPI_CALL thunk(A... args) {
-        if (fusedInline()) {
+        if (onOwnerThread() && activeFused.load(std::memory_order_relaxed)) {
             countOwn(stats().destroysDirect, 1u);
             real<Pfn>(Kind)(args...);
             return;

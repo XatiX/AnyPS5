@@ -98,6 +98,7 @@ private:
         std::unordered_map<SlotKey, Entry, SlotKeyHash> slots;
         std::vector<std::uint32_t> free;
         std::uint32_t next = 1;
+        std::vector<Entry> retired;
         std::chrono::steady_clock::time_point sweptAt{};
         bool sweptInVain = false;
         bool crowded = false;

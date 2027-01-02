@@ -182,6 +182,8 @@ inline bool DrawRecorder::bindTableImages(const Context& context, const Resolve:
             if (held != tableImages.end()) known = &held->second;
         }
         if (known != nullptr && tableUnchanged(*known, *base, moment)) {
+            lastTableLineage = base->id;
+            lastTableEntry = known;
             known->lastUse = ++tableImagesClock;
             known->usedAt = tableNow;
             totals.tableImageHits++;

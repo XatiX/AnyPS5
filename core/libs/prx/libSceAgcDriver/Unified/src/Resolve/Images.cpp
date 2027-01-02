@@ -9,8 +9,7 @@ constexpr std::uint32_t MultisampleArrayShape = 5u;
 
 inline std::optional<Heap::ResolvedImage> Resolver::image(const Heap::SlotRequest& request) {
     if ((request.flags & Heap::RequestFlag::Storage) != 0u) return storageImage(request);
-    if (!firstImage) {
-        firstImage = true;
+    if (!firstImage.load(std::memory_order_relaxed) && !firstImage.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "[recode-resolve] first image lookup\n");
     }
     if (surfaces != nullptr && ownedByRecord(request)) return deferredImage(request);
@@ -85,6 +84,7 @@ inline void Resolver::noteTargetWrites(std::span<const GuestUse> uses) {
 }
 
 inline void Resolver::noteSurfaceReason(const std::string& why) {
+    std::lock_guard lock(recordMutex);
     if (seenSurfaceReasons.insert(why).second) std::fprintf(stderr, "[recode-resolve] first surface refusal: %s\n", why.c_str());
     if (surfaceReasons.size() < 16u || surfaceReasons.contains(why)) surfaceReasons[why]++;
 }
@@ -132,7 +132,12 @@ inline std::optional<Heap::ResolvedImage> Resolver::storageImage(const Heap::Slo
         }
         return deferred;
     } catch (const std::exception& error) {
-        if (seenSurfaceReasons.insert(std::string("words of storage: ") + error.what()).second) {
+        bool firstSeen = false;
+        {
+            std::lock_guard lock(recordMutex);
+            firstSeen = seenSurfaceReasons.insert(std::string("words of storage: ") + error.what()).second;
+        }
+        if (firstSeen) {
             const auto& words = request.words;
             std::fprintf(stderr, "[recode-resolve] storage descriptor refused (%s): %08x %08x %08x %08x %08x %08x %08x %08x, kind %u, flags 0x%x\n", error.what(), words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], request.kind, request.flags);
         }
@@ -153,7 +158,7 @@ inline std::optional<Heap::ResolvedImage> Resolver::surfaceImage(const Heap::Slo
     }
     if (found.has_value()) view = found->surface->device->View(key->view, request.kind, why);
     if (view == 0u) {
-        ++surfaceRefusals;
+        surfaceRefusals.fetch_add(1u, std::memory_order_relaxed);
         noteSurfaceReason(why);
         fallback = true;
         return std::nullopt;

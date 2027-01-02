@@ -43,12 +43,10 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
             else if (run.address == last) last = run.address + run.size;
         }
         protector.Open(first, last - first, &held);
-#ifdef __linux__
-        if (held) {
+        if (held && (first != page || last != page + PageBytes)) {
             held = false;
             protector.Open(page, PageBytes, &held);
         }
-#endif
         pages.EndWriteFault(address);
         for (const auto& run : grown) {
             if (run.address < first || run.address >= last) protector.Open(run.address, run.size);
@@ -119,12 +117,10 @@ bool MemoryCore::handleFault(std::uint64_t address, bool write, bool trackSubpag
     bool held = false;
     const auto protectStart = std::chrono::steady_clock::now();
     protector.Apply(changes, &held);
-#ifdef __linux__
     if (held) {
         held = false;
         protector.Open(address & ~(PageBytes - 1), PageBytes, &held);
     }
-#endif
     consumeEpoch.fetch_add(1, std::memory_order_release);
     writeFaultEpoch.fetch_add(1, std::memory_order_release);
     faultProtectNanoseconds.fetch_add(since(protectStart), std::memory_order_relaxed);

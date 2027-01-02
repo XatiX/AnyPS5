@@ -10,6 +10,7 @@ namespace {
 struct Progress {
     std::mutex mutex;
     std::condition_variable advanced;
+    std::atomic<std::uint64_t> seq{0};
     std::atomic<std::uint64_t> submission{0};
     std::atomic<std::uint32_t> offset{0};
     std::atomic<bool> any{false};
@@ -46,8 +47,16 @@ Progress& progressFor(std::uint32_t queue) {
 
 bool reached(const Progress& progress, std::uint64_t submission, std::uint32_t offset) {
     if (!progress.any.load(std::memory_order_acquire)) return false;
-    const auto doneSub = progress.submission.load(std::memory_order_acquire);
-    return doneSub > submission || (doneSub == submission && progress.offset.load(std::memory_order_acquire) >= offset);
+    for (;;) {
+        const auto s0 = progress.seq.load(std::memory_order_acquire);
+        if ((s0 & 1u) != 0u) continue;
+        const auto doneSub = progress.submission.load(std::memory_order_relaxed);
+        const auto doneOff = progress.offset.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (progress.seq.load(std::memory_order_relaxed) == s0) {
+            return doneSub > submission || (doneSub == submission && doneOff >= offset);
+        }
+    }
 }
 
 Labels::PendingRanges& pendingLabels() {

@@ -314,8 +314,20 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
                 continue;
             }
             CpuCacheProfile::CopyNonTemporal(bytes.data() + at, upload.data, upload.dataSize);
-            if (upload.handle != batchHandle) copyAlone();
-            batchHandle = upload.handle;
+            if (upload.handle != batchHandle) {
+                copyAlone();
+                batchHandle = upload.handle;
+            } else if (!copyRegionsScratch.empty()) {
+                const auto dstBegin = upload.offset;
+                const auto dstEnd = dstBegin + upload.dataSize;
+                const bool overlaps = std::ranges::any_of(copyRegionsScratch, [&](const VkBufferCopy& prev) {
+                    return prev.dstOffset < dstEnd && dstBegin < prev.dstOffset + prev.size;
+                });
+                if (overlaps) {
+                    copyAlone();
+                    Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                }
+            }
             copyRegionsScratch.push_back(VkBufferCopy{baseOffset + at, upload.offset, upload.dataSize});
             at += upload.dataSize;
         }

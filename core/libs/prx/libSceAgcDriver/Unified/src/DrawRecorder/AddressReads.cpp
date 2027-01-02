@@ -26,30 +26,34 @@ inline std::size_t DrawRecorder::consumeDirtyReads(std::vector<std::pair<std::ui
     return RouteMemory::ConsumeIn(ranges, nullptr, MemoryCore::Get().BusyCheckFloor());
 }
 
-inline bool DrawRecorder::shaderHasBdaPagetable(const ShaderRecompiler::RecompileResult* result) {
+inline bool DrawRecorder::shaderHasBdaPagetable(const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result) {
     if (result == nullptr) return false;
-    const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(result) * 0x9e3779b97f4a7c15ull) >> 53u) & (hasBdaPagetableCache.size() - 1u);
+    const auto* raw = result.get();
+    const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(raw) * 0x9e3779b97f4a7c15ull) >> 53u) & (hasBdaPagetableCache.size() - 1u);
     auto& entry = hasBdaPagetableCache[slot];
-    if (entry.result == result) return entry.stores;
-    const bool has = std::ranges::any_of(result->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
-    entry = {result, has};
+    if (entry.result == raw && !entry.resultWeak.expired() && !entry.resultWeak.owner_before(result) && !result.owner_before(entry.resultWeak)) return entry.stores;
+    const bool has = std::ranges::any_of(raw->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
+    entry = {raw, result, has};
     return has;
 }
 
-inline bool DrawRecorder::shaderStoresThroughAddresses(const ShaderRecompiler::RecompileResult* result) {
+inline bool DrawRecorder::shaderStoresThroughAddresses(const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result) {
     if (result == nullptr) return false;
-    const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(result) * 0x9e3779b97f4a7c15ull) >> 53u) & (storesThroughAddrCache.size() - 1u);
+    const auto* raw = result.get();
+    const auto slot = static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(raw) * 0x9e3779b97f4a7c15ull) >> 53u) & (storesThroughAddrCache.size() - 1u);
     auto& entry = storesThroughAddrCache[slot];
-    if (entry.result == result) return entry.stores;
-    const bool stores = Graphics::ShaderStoresThroughAddresses(result->spirv);
-    entry = {result, stores};
+    if (entry.result == raw && !entry.resultWeak.expired() && !entry.resultWeak.owner_before(result) && !result.owner_before(entry.resultWeak)) return entry.stores;
+    const bool stores = Graphics::ShaderStoresThroughAddresses(raw->spirv);
+    entry = {raw, result, stores};
     return stores;
 }
 
 inline DrawRecorder::UnattributedBdaAccess DrawRecorder::shaderUnattributedBdaAccess(const Resolve::ResolvedStage& stage) {
-    const auto* result = stage.program.result.get();
+    const auto& resultSp = stage.program.result;
+    const auto* result = resultSp.get();
     if (result == nullptr) return {};
-    const auto* variant = stage.program.variant.get();
+    const auto& variantSp = stage.program.variant;
+    const auto* variant = variantSp.get();
     const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
     bool unattributedRead = false;
     bool unattributedStore = false;
@@ -59,7 +63,10 @@ inline DrawRecorder::UnattributedBdaAccess DrawRecorder::shaderUnattributedBdaAc
     bool hasPhysicalPointers = false;
     const auto key = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(result)) * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(variant)) * 0xbf58476d1ce4e5b9ull) ^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plan)) * 0x94d049bb133111ebull);
     auto& entry = unattributedBdaCache[static_cast<std::size_t>(key >> 52u) & (unattributedBdaCache.size() - 1u)];
-    if (entry.result == result && entry.variant == variant && entry.plan == plan && (plan == nullptr || !entry.planWeak.expired())) {
+    const bool resultMatch = entry.result == result && !entry.resultWeak.expired() && !entry.resultWeak.owner_before(resultSp) && !resultSp.owner_before(entry.resultWeak);
+    const bool variantMatch = entry.variant == variant && (variant == nullptr || (!entry.variantWeak.expired() && !entry.variantWeak.owner_before(variantSp) && !variantSp.owner_before(entry.variantWeak)));
+    const bool planMatch = entry.plan == plan && (plan == nullptr || (!entry.planWeak.expired() && !entry.planWeak.owner_before(stage.program.capture->plan) && !stage.program.capture->plan.owner_before(entry.planWeak)));
+    if (resultMatch && variantMatch && planMatch) {
         unattributedRead = entry.unattributedRead;
         unattributedStore = entry.unattributedStore;
         readMask = entry.readMask;
@@ -73,7 +80,7 @@ inline DrawRecorder::UnattributedBdaAccess DrawRecorder::shaderUnattributedBdaAc
         const auto analysis = Unified::ShaderAnalyzeKnownBuffers(result->spirv, kbDword, kbCount, guestBases);
         std::weak_ptr<const ShaderRecompiler::IrResourcePlan> planWeak;
         if (stage.program.capture != nullptr) planWeak = stage.program.capture->plan;
-        entry = {result, variant, plan, std::move(planWeak), analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers, analysis.bindlessDescriptorRead};
+        entry = {result, resultSp, variant, variantSp, plan, std::move(planWeak), analysis.unattributedRead, analysis.unattributedStore, analysis.readMask, analysis.storedMask, analysis.hasPhysicalPointers, analysis.bindlessDescriptorRead};
         unattributedRead = analysis.unattributedRead;
         unattributedStore = analysis.unattributedStore;
         readMask = analysis.readMask;

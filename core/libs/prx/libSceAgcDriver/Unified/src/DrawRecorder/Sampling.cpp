@@ -247,7 +247,7 @@ inline bool DrawRecorder::trySampledMemoHit(const Context& context, const Resolv
             const VkImageLayout depthSampleLayout = depthRecord->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             if (slot != Heap::NoSlot && memoEntry->heap == currentHeap) {
                 boundSlotOk = true;
-            } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, depthSampleLayout, depthRecord, slot)) {
+            } else if (Resolve::BindViewSlot(deferred.request, memoEntry->view, depthSampleLayout, depthRecord, slot, depthRecord)) {
                 memoEntry->slot = slot;
                 memoEntry->heap = currentHeap;
                 boundSlotOk = true;
@@ -452,7 +452,7 @@ inline bool DrawRecorder::ownedSampledSlot(const Context& context, const Resolve
                 noteDepthInAttachmentLayout(depth);
             }
             std::uint32_t depthSlot = 0;
-            if (depthView != VK_NULL_HANDLE && Resolve::BindViewSlot(deferred.request, reinterpret_cast<std::uint64_t>(depthView), depthSampleLayout, depth, depthSlot)) {
+            if (depthView != VK_NULL_HANDLE && Resolve::BindViewSlot(deferred.request, reinterpret_cast<std::uint64_t>(depthView), depthSampleLayout, depth, depthSlot, depth)) {
                 if (memoizes && !depthFeedback && depthAt != 0u) {
                     if (sampledMemos.size() >= SampledMemosKept) {
                         forgetSampled();

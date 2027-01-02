@@ -44,7 +44,7 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
         if (allQuiet) continue;
         if (!anyDirty) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> constSpan{{{constant.address, constant.bytes}}};
-            const bool copiedQuiet = (pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u;
+            const bool copiedQuiet = (pack.unquietConstants[use.renewed / 64u].load(std::memory_order_acquire) >> (use.renewed % 64u) & 1u) == 0u;
             const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, copiedQuiet);
             const bool constQuiet = checked || (copiedQuiet && corePages.QuietIn(constant.address, constant.bytes));
             if (constQuiet && (!eventsChanged || !events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u))) continue;
@@ -587,7 +587,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp, checkPendingWrites, checkEvents)) {
             if (use.renews) {
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> pageSpan{{{pack.pages[at].address, pack.pages[at].bytes}}};
-                const bool copiedQuiet = (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u;
+                const bool copiedQuiet = (pack.copiedUnquiet[at / 64u].load(std::memory_order_acquire) >> (at % 64u) & 1u) == 0u;
                 const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, copiedQuiet);
                 const bool quiet = checked || (copiedQuiet && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes));
                 if (quiet) {
@@ -802,7 +802,7 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.besideUnsaved = false;
         use.besideGhosts = false;
         use.besideFeedback = false;
-        use.sentWritten = 0;
+        use.sentWritten = {};
         use.changed = false;
         if (wasChanged) use.changedPages = {};
         if (wasRenews) {

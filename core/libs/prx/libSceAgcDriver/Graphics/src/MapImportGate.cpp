@@ -149,6 +149,7 @@ PublishHold::PublishHold(std::uint64_t address, std::uint64_t bytes) {
             }
         }
         ++publisher.depth;
+        mode = Mode::Nested;
         return;
     }
     RequireNoLeafLockHeld("a storage image publication");
@@ -175,6 +176,8 @@ PublishHold::PublishHold(std::uint64_t address, std::uint64_t bytes) {
 
 PublishHold::~PublishHold() {
     switch (mode) {
+    case Mode::Empty:
+        return;
     case Mode::Fast:
         publisher.fast = false;
         publisher.depth = 0;

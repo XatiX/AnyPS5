@@ -721,7 +721,7 @@ private:
         bool alone = false;
         bool mixed = false;
         bool failed = false;
-        std::uint64_t sentWritten = 0;
+        std::array<std::uint64_t, (DrawPacks::Pack::Writes + 63u) / 64u> sentWritten{};
         bool sent = false;
         bool unsendable = false;
         bool besideUnsaved = false;
@@ -1435,11 +1435,14 @@ private:
 
     struct StoresThroughAddrEntry {
         const ShaderRecompiler::RecompileResult* result = nullptr;
+        std::weak_ptr<const ShaderRecompiler::RecompileResult> resultWeak;
         bool stores = false;
     };
     struct UnattributedBdaEntry {
         const ShaderRecompiler::RecompileResult* result = nullptr;
+        std::weak_ptr<const ShaderRecompiler::RecompileResult> resultWeak;
         const ShaderRecompiler::CompiledVariant* variant = nullptr;
+        std::weak_ptr<const ShaderRecompiler::CompiledVariant> variantWeak;
         const ShaderRecompiler::IrResourcePlan* plan = nullptr;
         std::weak_ptr<const ShaderRecompiler::IrResourcePlan> planWeak;
         bool unattributedRead = false;
@@ -1454,8 +1457,8 @@ private:
         bool stores = false;
         bool bindlessRead = false;
     };
-    bool shaderHasBdaPagetable(const ShaderRecompiler::RecompileResult* result);
-    bool shaderStoresThroughAddresses(const ShaderRecompiler::RecompileResult* result);
+    bool shaderHasBdaPagetable(const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result);
+    bool shaderStoresThroughAddresses(const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result);
     UnattributedBdaAccess shaderUnattributedBdaAccess(const Resolve::ResolvedStage& stage);
     bool shaderHasUnattributedBdaAccess(const Resolve::ResolvedStage& stage);
     bool shaderHasUnattributedDataBdaAccess(const Resolve::ResolvedStage& stage);

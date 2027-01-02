@@ -128,7 +128,7 @@ inline void DrawRecorder::serveKnownBuffers(const Context& context, const Resolv
     static const std::vector<ShaderRecompiler::DescriptorValue> none;
     const auto& known = stage.program.capture != nullptr ? stage.program.capture->snapshot.knownBuffers : none;
     const auto& infos = stage.program.variant->info.info.knownBuffers;
-    const bool preferOwnedReads = RouteMemory::ServesOwned() && shaderHasBdaPagetable(stage.program.result.get());
+    const bool preferOwnedReads = RouteMemory::ServesOwned() && shaderHasBdaPagetable(stage.program.result);
     if (!knownWrites.empty() && knownWrites.front().serial <= completed) landKnownWrites(completed);
     const auto currentFrame = ResidencyService::Get().Frame();
     auto currentRemovals = ResidencyService::Get().Removals();

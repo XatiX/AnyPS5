@@ -256,7 +256,7 @@ inline DrawChain::Miss DrawRecorder::askChainKnown(Hand& hand, const Resolve::Re
         if (count == 0u) continue;
         if (stage.knownBuffers.size() != count) return Miss::Known;
         const auto& infos = stage.program.variant->info.info.knownBuffers;
-        const bool prefersOwned = shaderHasBdaPagetable(stage.program.result.get());
+        const bool prefersOwned = shaderHasBdaPagetable(stage.program.result);
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto& span = stage.knownBuffers[index];
             if (span.written && (hand.chain->writes.empty() || span.address == 0u || span.bytes == 0u)) return Miss::Written;

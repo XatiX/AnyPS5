@@ -267,7 +267,7 @@ private:
     TemplateTable templates{templateBudget()};
     PacketTable<ResolvedDraw> handoff;
     PacketTable<ResolvedDraw> dispatchHandoff;
-    std::uint64_t surfaceRefusals = 0;
+    std::atomic<std::uint64_t> surfaceRefusals{0};
     std::set<std::string> seenReasons;
     std::set<std::string> seenSurfaceReasons;
     struct RangePairHash {
@@ -283,7 +283,7 @@ private:
     std::atomic<std::uint64_t> storageWrittenVersion{0};
     std::map<std::string, std::uint64_t> surfaceReasons;
     std::atomic<bool> firstBuilt{false};
-    bool firstImage = false;
+    std::atomic<bool> firstImage{false};
     struct LaneLabelStore {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;

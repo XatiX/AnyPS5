@@ -33,6 +33,7 @@ void TextureDetiler::EndStandaloneBatch() {
 void TextureDetiler::resetRing(DescriptorRing& ring, const char* resetWhat) {
     for (const auto pool : ring.pools) Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, pool, 0), resetWhat);
     std::fill(ring.serials.begin(), ring.serials.end(), std::uint64_t{0});
+    std::fill(ring.owners.begin(), ring.owners.end(), std::pair<Recorder*, std::uint64_t>{nullptr, 0});
     std::fill(ring.standaloneUsers.begin(), ring.standaloneUsers.end(), false);
     ring.current = 0;
     ring.used = 0;
@@ -43,14 +44,22 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
     constexpr std::size_t maxPools = 64;
     auto* recorder = Recorder::Active();
     const bool standalone = recorder == nullptr || standaloneBatches.load(std::memory_order_acquire) != 0;
+    const auto poolDone = [&](std::size_t index) -> bool {
+        if (ring.standaloneUsers[index] && standaloneBatches.load(std::memory_order_acquire) != 0) return false;
+        if (ring.serials[index] == 0u) return true;
+        const auto [owner, ownerId] = ring.owners[index];
+        if (owner == nullptr) return true;
+        if (owner == recorder && ownerId == recorder->Id()) return ring.serials[index] <= recorder->CompletedThrough();
+        if (!Recorder::Alive(ownerId)) return true;
+        return ring.serials[index] <= owner->CompletedThrough();
+    };
     if (ring.pools.empty() || ring.used == setsPerPool) {
-        const auto completed = recorder != nullptr ? recorder->CompletedThrough() : 0;
         const bool standaloneInFlight = standaloneBatches.load(std::memory_order_acquire) != 0;
         auto next = ring.pools.size();
         if (!standalone) {
             for (std::size_t step = 1; step <= ring.pools.size(); ++step) {
                 const auto index = (ring.current + step) % ring.pools.size();
-                if (ring.serials[index] <= completed && !(ring.standaloneUsers[index] && standaloneInFlight)) {
+                if (poolDone(index)) {
                     next = index;
                     break;
                 }
@@ -61,6 +70,8 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
                 std::uint64_t oldestSerial = std::numeric_limits<std::uint64_t>::max();
                 for (std::size_t index = 0; index < ring.pools.size(); ++index) {
                     if (ring.standaloneUsers[index] && standaloneInFlight) continue;
+                    const auto [owner, ownerId] = ring.owners[index];
+                    if (owner != recorder || ownerId != recorder->Id()) continue;
                     if (ring.serials[index] >= openSerial) continue;
                     if (ring.serials[index] < oldestSerial) {
                         oldestSerial = ring.serials[index];
@@ -79,6 +90,8 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
 #else
             Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, ring.pools[next], 0), resetWhat);
 #endif
+            ring.serials[next] = 0;
+            ring.owners[next] = {nullptr, 0};
             ring.standaloneUsers[next] = false;
         } else {
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -87,11 +100,13 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
             info.pPoolSizes = sizes.data();
             ring.pools.reserve(ring.pools.size() + 1);
             ring.serials.reserve(ring.serials.size() + 1);
+            ring.owners.reserve(ring.owners.size() + 1);
             ring.standaloneUsers.reserve(ring.standaloneUsers.size() + 1);
             VkDescriptorPool pool = VK_NULL_HANDLE;
             Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &info, nullptr, &pool), createWhat);
             ring.pools.push_back(pool);
             ring.serials.push_back(0);
+            ring.owners.emplace_back(nullptr, 0);
             ring.standaloneUsers.push_back(false);
         }
         ring.current = next;
@@ -106,7 +121,14 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
     ++ring.used;
     if (standalone) ring.standaloneUsers[ring.current] = true;
     if (recorder != nullptr) {
-        ring.serials[ring.current] = std::max(ring.serials[ring.current], recorder->OpenSerial());
+        const auto curOwner = ring.owners[ring.current];
+        if (curOwner.first != nullptr && (curOwner.first != recorder || curOwner.second != recorder->Id())) {
+            // Pool already used by another recorder; force fresh pool on next allocate and avoid overwriting its owner.
+            ring.used = setsPerPool;
+        } else {
+            ring.owners[ring.current] = {recorder, recorder->Id()};
+            ring.serials[ring.current] = std::max(ring.serials[ring.current], recorder->OpenSerial());
+        }
         if (std::none_of(recorders.begin(), recorders.end(), [&](const auto& used) { return used.first == recorder && used.second == recorder->Id(); })) recorders.emplace_back(recorder, recorder->Id());
     }
     return set;

@@ -174,6 +174,8 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
     auto& gpuBatch = gpuBatchScratch;
     gpuBatch.clear();
     meshBatchScratch.clear();
+    std::vector<PrepatchedArgumentKey> gpuBatchKeys;
+    bool patchBarrierEmitted = false;
     auto* surfaceTable = Resolve::Surfaces();
     for (const auto& item : items) {
         if (item.draw == nullptr || item.parameters == nullptr || !item.parameters->indirect.has_value() || item.draw->state == nullptr) continue;
@@ -215,7 +217,12 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
         const Graphics::Recorder::DrawArgumentRules rules{args.count, args.stride / 4u, args.recordBytes / 4u, maxWork, args.vertexRule == Rule::Constant ? 1u : 0u, args.VertexDwordOffset() / 4u, args.vertexConstant, (args.instanceRule == Rule::Constant ? 1u : 0u) | 0u, args.InstanceDwordOffset() / 4u, args.instanceConstant};
         if (sourceDevice != 0u) {
             gpuBatch.push_back({sourceDevice, ringAddress + *placed, rules, 0u, 0u});
+            gpuBatchKeys.push_back(key);
         } else {
+            if (!patchBarrierEmitted) {
+                Graphics::RecordMemoryBarrier(context, commands, GuestShaderStages(context) | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                patchBarrierEmitted = true;
+            }
             PatchIndirectArguments(context, commands, args, argumentInput->buffer, argumentInput->offset, ring->Handle(), *placed);
         }
         recorder->NotePendingRead(args.arguments, bytes, Graphics::Recorder::ReadKind::Indirect);
@@ -242,10 +249,12 @@ inline void DrawRecorder::PrepatchIndirectArguments(const Context& context, std:
         if (batchPlaced.has_value()) {
             dispatchedBatch = recorder->RecordDrawArgumentsBatch(commands, ringAddress + *batchPlaced, static_cast<std::uint32_t>(gpuBatch.size()), false);
         }
-        if (dispatchedBatch) {
-        } else {
-            for (const auto& entry : gpuBatch) {
-                static_cast<void>(recorder->RecordDrawArguments(commands, entry.source, entry.arguments, entry.rules, false));
+        if (!dispatchedBatch) {
+            for (std::size_t idx = 0; idx < gpuBatch.size(); ++idx) {
+                const auto& entry = gpuBatch[idx];
+                if (!recorder->RecordDrawArguments(commands, entry.source, entry.arguments, entry.rules, false)) {
+                    prepatchedArguments.erase(gpuBatchKeys[idx]);
+                }
             }
         }
     }
