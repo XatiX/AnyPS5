@@ -43,7 +43,7 @@ inline void DrawRecorder::sendPlaces(Hand& hand, const Context& context, const P
     }
     const auto at = static_cast<std::uint32_t>(&use - hand.packUses.data());
     if (!std::exchange(use.sent, true)) EncodedDraws::SendPack(at, *source.owner);
-    EncodedDraws::SendPlaces(at, encodedPlaces, encodedInputs, encodedWritten);
+    if (!encodedPlaces.empty() || !encodedInputs.empty() || !encodedWritten.empty()) EncodedDraws::SendPlaces(at, encodedPlaces, encodedInputs, encodedWritten);
 }
 
 inline bool DrawRecorder::ensureEncodedWritten(Hand& hand, const DrawPacks::Pack& pack, const DrawPacks::Draw& entry) {

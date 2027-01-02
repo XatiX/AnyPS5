@@ -44,8 +44,9 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
         if (allQuiet) continue;
         if (!anyDirty) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> constSpan{{{constant.address, constant.bytes}}};
-            const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, false);
-            const bool constQuiet = checked || ((pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u && corePages.QuietIn(constant.address, constant.bytes));
+            const bool copiedQuiet = (pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u;
+            const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, copiedQuiet);
+            const bool constQuiet = checked || (copiedQuiet && corePages.QuietIn(constant.address, constant.bytes));
             if (constQuiet && (!eventsChanged || !events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u))) continue;
         }
         std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
@@ -472,13 +473,15 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
         packCounts.openRuns += openEnd - openFrom;
     }
     if (seen == nullptr) return std::nullopt;
+    std::array<std::uint64_t, (DrawPacks::Pack::Spans + 63u) / 64u> checkedSpans{};
+    std::array<std::uint64_t, (DrawPacks::Pack::Constants + 63u) / 64u> checkedConstants{};
     for (auto draw = source.index; draw <= last; ++draw) {
         const auto& entry = pack.draws[draw];
         const auto& answer = pack.answers[draw];
         if (staleSettled && answer.hasSmallPlacedInputs) {
             for (auto at = entry.inputsBegin; at < entry.inputsBegin + entry.vertexCount + (entry.indexed ? 1u : 0u); ++at) {
                 const auto place = pack.inputs[at].span;
-                if (!answersSpan(use, pack, place)) continue;
+                if (!answersSpan(use, pack, place) || !takePackBit(checkedSpans, place)) continue;
                 const auto& span = pack.spans[place];
                 if (span.bytes <= DrawInputs::InputCopyLimitBytes && !chainClean(span.address, span.bytes, true)) {
                     if (holdsGpuResults(recorder, span.address, span.bytes)) {
@@ -500,7 +503,7 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
         if (staleSettled && answer.hasSmallPlacedConstants) {
             for (auto at = entry.knownBegin; at < entry.copiedBegin; ++at) {
                 const auto place = pack.known[at].constant;
-                if (!answersConstant(use, pack, place)) continue;
+                if (!answersConstant(use, pack, place) || !takePackBit(checkedConstants, place)) continue;
                 const auto& constant = pack.constants[place];
                 if (constant.bytes <= DrawInputs::KnownCopyLimitBytes && !constantClean(constant.address, constant.bytes)) {
                     use.answeredConstants[place / 64u] &= ~(std::uint64_t{1} << (place % 64u));
@@ -584,8 +587,9 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp, checkPendingWrites, checkEvents)) {
             if (use.renews) {
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> pageSpan{{{pack.pages[at].address, pack.pages[at].bytes}}};
-                const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, false);
-                const bool quiet = checked || ((pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes));
+                const bool copiedQuiet = (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u;
+                const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, copiedQuiet);
+                const bool quiet = checked || (copiedQuiet && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes));
                 if (quiet) {
                     if (!eventsChanged || !Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
                         use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);

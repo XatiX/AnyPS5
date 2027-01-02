@@ -18,9 +18,10 @@ inline void DrawRecorder::wakePointed(PageTable& pages, const Resolve::ResolvedD
     for (const auto& [address, size] : operation.decodeReads) {
         if (address == 0u || size == 0u || budget == 0u) continue;
         const auto bytes = std::min(size, budget);
-        auto& memo = sleepScans[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 55u) & (sleepScans.size() - 1u)];
-        if (memo.address == address && memo.bytes == bytes && memo.generation == generation && (memo.submission == submission || !Events::Shared().ChangedSince(address, bytes, memo.stamp))) {
+        auto& memo = sleepScans[static_cast<std::size_t>(((address * 11400714819323198485ull) ^ (bytes * 14029467366897019727ull)) >> 52u) & (sleepScans.size() - 1u)];
+        if (memo.address == address && memo.bytes == bytes && memo.generation == generation && (memo.submission == submission || memo.stamp == stamp || !Events::Shared().ChangedSince(address, bytes, memo.stamp))) {
             memo.submission = submission;
+            memo.stamp = stamp;
             continue;
         }
         if (!rangeReadableCached(address, bytes) || !pages.NoGpuOwnedIn(address, bytes)) continue;

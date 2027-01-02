@@ -90,7 +90,7 @@ public:
     bool NeedsIndirectPrepatch(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     void PrepatchIndirectArguments(const Context& context, std::span<const IndirectPrepatchItem> items);
     bool RecordChained(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source);
-    bool recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::span<const RunDraw> run = {});
+    bool recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::span<const RunDraw> run = {}, DrawChain::Miss knownMiss = DrawChain::Miss::None);
     [[nodiscard]] std::uint64_t ShortDispatchesRecorded();
     [[nodiscard]] std::uint64_t FollowedDraws();
     [[nodiscard]] std::uint64_t StoresPassed();
@@ -1264,7 +1264,7 @@ private:
     void passStores(const RunDraw& next, std::size_t index, RunSteps& steps, Follow& follow);
     [[nodiscard]] bool seenInBlocks(const Hand& hand, std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count);
-    std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps);
+    std::size_t followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps, DrawChain::Miss* stopMiss = nullptr, bool* passedStopStores = nullptr);
     void finishChained(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
     DrawChain::Miss recordChained(Hand& hand, const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, bool& emitted, std::span<const RunDraw> run = {});
     DrawChain::Miss askUsual(Hand& hand, const Context& context, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
@@ -1590,7 +1590,7 @@ private:
         std::uint64_t generation = 0;
         std::uint64_t submission = 0;
     };
-    std::array<StreamScan, 512> sleepScans{};
+    std::array<StreamScan, 4096> sleepScans{};
     Sleepers::PointerSearch sleeperSearch;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> sleepingSpans;
     struct VertexInputAttrKey {

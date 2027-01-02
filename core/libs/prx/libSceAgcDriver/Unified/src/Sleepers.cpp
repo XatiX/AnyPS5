@@ -32,10 +32,14 @@ bool PointerSearch::startsABuffer(std::uint64_t address) {
 }
 
 void PointerSearch::In(const PageTable& pages, std::span<const std::byte> bytes) {
+    const auto [minBlock, maxBlock] = pages.UnseenBlockBounds();
+    if (minBlock > maxBlock) return;
     for (std::size_t offset = 0; offset + 8u <= bytes.size(); offset += 4u) {
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data() + offset, sizeof(value));
         const auto address = value & 0xffffffffffffull;
+        const auto raw = address >> 21u;
+        if (raw < minBlock || raw > maxBlock) continue;
         const auto base = pages.UnseenHalf(address);
         if (base == 0u || startsABuffer(address)) continue;
         if (std::ranges::find(halves, base) == halves.end()) halves.push_back(base);

@@ -231,7 +231,7 @@ inline bool DrawRecorder::RecordChained(const Context& context, const std::share
     return recordChainedLocked(context, offer, parameters, source);
 }
 
-inline bool DrawRecorder::recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::span<const RunDraw> run) {
+inline bool DrawRecorder::recordChainedLocked(const Context& context, const std::shared_ptr<const Resolve::ResolvedDraw>& offer, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::span<const RunDraw> run, DrawChain::Miss knownMiss) {
     if (offer->aheadPipeline.Get() == nullptr) static_cast<void>(findPipeline(context, *offer));
     const auto& draw = *offer;
     const auto started = TickClock::now();
@@ -241,13 +241,24 @@ inline bool DrawRecorder::recordChainedLocked(const Context& context, const std:
     main.chain->expecting = false;
     const auto notes = Events::ThreadNotes();
     try {
-        miss = recordChained(main, context, offer, parameters, source, emitted, run);
-        bool started = false;
-        for (std::uint32_t round = 0; round < 2u && !emitted && (round == 0u ? passSolves(miss) : (miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::Pass)) && startPass(context, offer, parameters, miss); ++round) {
-            started = true;
+        bool startedPass = false;
+        if (knownMiss == DrawChain::Miss::Targets && startPass(context, offer, parameters, knownMiss)) {
+            startedPass = true;
+            runMissed = nullptr;
             miss = recordChained(main, context, offer, parameters, source, emitted, run);
+            if (!emitted && (miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::Pass) && startPass(context, offer, parameters, miss)) {
+                runMissed = nullptr;
+                miss = recordChained(main, context, offer, parameters, source, emitted, run);
+            }
+        } else {
+            miss = recordChained(main, context, offer, parameters, source, emitted, run);
+            for (std::uint32_t round = 0; round < 2u && !emitted && (round == 0u ? passSolves(miss) : (miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::Pass)) && startPass(context, offer, parameters, miss); ++round) {
+                startedPass = true;
+                runMissed = nullptr;
+                miss = recordChained(main, context, offer, parameters, source, emitted, run);
+            }
         }
-        if (started && !emitted && miss != DrawChain::Miss::None) ++totals.passStartsInVain;
+        if (startedPass && !emitted && miss != DrawChain::Miss::None) ++totals.passStartsInVain;
     } catch (const std::exception& error) {
         reason = std::string("chained draw failed: ") + error.what();
     }
@@ -389,13 +400,34 @@ inline std::size_t DrawRecorder::RecordChainedRun(const Context& context, std::s
     const bool follows = first.pack != nullptr && followsRuns();
     encoding = encodesDraws();
     std::lock_guard lock(mutex);
+    std::size_t total = 0;
     if (follows && !first.parameters->indirect.has_value()) {
         const bool stoppedHere = std::exchange(runStopped, nullptr) == first.draw->get();
-        if (const auto done = stoppedHere ? std::size_t{0} : followRun(main, context, first.pack->draws[first.packDraw].step, run, 0u, steps); done != 0u) return done;
+        while (total < run.size()) {
+            const auto& cur = run[total];
+            DrawChain::Miss stopMiss = DrawChain::Miss::None;
+            bool passedStopStores = false;
+            if (total != 0u || !stoppedHere) {
+                const auto done = followRun(main, context, cur.pack->draws[cur.packDraw].step, run.subspan(total), total, steps, &stopMiss, &passedStopStores);
+                total += done;
+                if (total >= run.size()) return total;
+            }
+            const auto& next = run[total];
+            if (next.apart && !passedStopStores) {
+                Follow dummy;
+                dummy.notes = Events::ThreadNotes();
+                passStores(next, total, steps, dummy);
+            }
+            if (!recordChainedLocked(context, *next.draw, *next.parameters, {next.pack, next.packDraw, next.owner}, run.subspan(total), stopMiss)) {
+                runStopped = next.draw->get();
+                return total;
+            }
+            ++total;
+        }
+        return total;
     }
     if (!recordChainedLocked(context, *first.draw, *first.parameters, {first.pack, first.packDraw, first.owner}, follows ? run : std::span<const RunDraw>{})) return 0u;
-    if (run.size() < 2u || !follows) return 1u;
-    return 1u + followRun(main, context, first.pack->draws[first.packDraw].step, run.subspan(1u), 1u, steps);
+    return 1u;
 }
 
 inline bool DrawRecorder::Record(const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::string& reason, const std::shared_ptr<const Resolve::ResolvedDraw>* offer) {

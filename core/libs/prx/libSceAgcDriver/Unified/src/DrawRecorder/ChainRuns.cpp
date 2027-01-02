@@ -208,7 +208,9 @@ inline void DrawRecorder::passStores(const RunDraw& next, std::size_t index, Run
     follow.notes = Events::ThreadNotes();
 }
 
-inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps) {
+inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, std::uint32_t step, std::span<const RunDraw> run, std::size_t ahead, RunSteps& steps, DrawChain::Miss* stopMiss, bool* passedStopStores) {
+    if (stopMiss != nullptr) *stopMiss = DrawChain::Miss::None;
+    if (passedStopStores != nullptr) *passedStopStores = false;
     const auto& pass = hand.chain->open ? *hand.chain : passBase;
     if (!pass.open || hand.chain->expecting || context.recorder == nullptr || !recordTargetMemo.valid) return 0u;
     auto& recorder = *context.recorder;
@@ -225,12 +227,19 @@ inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, s
     if (depth != nullptr && lastNotedDepthRecord == depth) follow.allowed = ((lastNotedDepthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u ? 1u : 0u) | ((lastNotedDepthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u ? 2u : 0u);
     std::size_t done = 0;
     std::string reason;
+    bool stopStoresDone = false;
     try {
         while (done < run.size()) {
             steps.Prefetch(done + ahead);
-            if (run[done].apart) passStores(run[done], done + ahead, steps, follow);
+            if (run[done].apart) {
+                passStores(run[done], done + ahead, steps, follow);
+                stopStoresDone = true;
+            } else {
+                stopStoresDone = false;
+            }
             follow.emitted = false;
             if (!followDraw(hand, context, recorder, run.subspan(done), follow)) break;
+            stopStoresDone = false;
             done += follow.taken;
         }
     } catch (const std::exception& error) {
@@ -238,6 +247,8 @@ inline std::size_t DrawRecorder::followRun(Hand& hand, const Context& context, s
     }
     leaveBase(hand);
     runStopped = done < run.size() ? run[done].draw->get() : nullptr;
+    if (stopMiss != nullptr && done < run.size() && reason.empty()) *stopMiss = follow.miss;
+    if (passedStopStores != nullptr && done < run.size()) *passedStopStores = stopStoresDone;
     ++totals.runs;
     if (done == run.size()) ++totals.runEnds[static_cast<std::size_t>(RunEnd::Items)];
     else if (!reason.empty()) ++totals.runEnds[static_cast<std::size_t>(RunEnd::Failed)];

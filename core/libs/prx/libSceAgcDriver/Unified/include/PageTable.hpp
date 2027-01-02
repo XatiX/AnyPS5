@@ -134,15 +134,23 @@ struct SleepRules {
 class SleepFilter {
 public:
     void Mark(std::uint64_t address) {
-        const auto block = blockOf(address);
+        const auto raw = address >> Shift;
+        for (auto cur = minBlock.load(std::memory_order_relaxed); raw < cur && !minBlock.compare_exchange_weak(cur, raw, std::memory_order_acq_rel, std::memory_order_relaxed);) {}
+        for (auto cur = maxBlock.load(std::memory_order_relaxed); raw > cur && !maxBlock.compare_exchange_weak(cur, raw, std::memory_order_acq_rel, std::memory_order_relaxed);) {}
+        const auto block = static_cast<std::size_t>(raw) & (Blocks - 1u);
         if (counts[block]++ == 0u) bits[block / 64u].fetch_or(std::uint64_t{1} << (block % 64u), std::memory_order_seq_cst);
     }
     void Unmark(std::uint64_t address) {
         const auto block = blockOf(address);
         if (--counts[block] == 0u) bits[block / 64u].fetch_and(~(std::uint64_t{1} << (block % 64u)), std::memory_order_seq_cst);
     }
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> BlockBounds() const noexcept {
+        return {minBlock.load(std::memory_order_acquire), maxBlock.load(std::memory_order_acquire)};
+    }
     [[nodiscard]] bool MayHold(std::uint64_t address) const noexcept {
-        const auto block = blockOf(address);
+        const auto raw = address >> Shift;
+        if (raw < minBlock.load(std::memory_order_acquire) || raw > maxBlock.load(std::memory_order_acquire)) return false;
+        const auto block = static_cast<std::size_t>(raw) & (Blocks - 1u);
         return (bits[block / 64u].load(std::memory_order_acquire) >> (block % 64u) & 1u) != 0u;
     }
     [[nodiscard]] bool MayOverlap(std::uint64_t address, std::uint64_t size) const noexcept {
@@ -165,6 +173,8 @@ private:
 
     [[nodiscard]] static std::size_t blockOf(std::uint64_t address) noexcept { return static_cast<std::size_t>(address >> Shift) & (Blocks - 1u); }
 
+    std::atomic<std::uint64_t> minBlock{~std::uint64_t{0}};
+    std::atomic<std::uint64_t> maxBlock{0};
     std::array<std::atomic<std::uint64_t>, Blocks / 64> bits{};
     std::array<std::uint32_t, Blocks> counts{};
 };
@@ -208,6 +218,11 @@ public:
     [[nodiscard]] std::uint64_t SleepingCount() const noexcept { return sleepingPages.load(std::memory_order_acquire); }
     [[nodiscard]] bool SleepingIn(std::uint64_t address, std::uint64_t size, std::uint64_t busyFloor = 0) const noexcept;
     [[nodiscard]] bool AnyUnseen() const noexcept { return AnySleeping() || leavingHalfCount.load(std::memory_order_acquire) != 0u; }
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> UnseenBlockBounds() const noexcept {
+        const auto s = sleepFilter.BlockBounds();
+        const auto l = leavingFilter.BlockBounds();
+        return {std::min(s.first, l.first), std::max(s.second, l.second)};
+    }
     [[nodiscard]] std::uint64_t UnseenHalf(std::uint64_t address) const noexcept { return sleepFilter.MayHold(address) || leavingFilter.MayHold(address) ? unseenHalf(address) : 0u; }
     [[nodiscard]] bool LeftIn(std::uint64_t address, std::uint64_t size) const noexcept;
     void ForgetLeft();
