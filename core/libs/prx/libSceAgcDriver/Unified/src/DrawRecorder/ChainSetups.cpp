@@ -191,13 +191,17 @@ inline void DrawRecorder::dropChains() {
     pauseChains();
     main.directPrepDraw = nullptr;
     if (main.chainsUsed == 0u) return;
-    for (std::size_t index = 0; index < main.chainsUsed; ++index) {
-        auto& held = main.chains[index];
-        main.chainShapes[index] = 0u;
-        main.chainLastUsed[index] = 0u;
-        held.open = false;
-        held.opener.reset();
-        held.pipeline.reset();
+    for (std::size_t word = 0; word < main.chainOpenMask.size(); ++word) {
+        for (auto bits = main.chainOpenMask[word]; bits != 0u; bits &= bits - 1u) {
+            const auto index = (word << 6u) + static_cast<std::size_t>(std::countr_zero(bits));
+            if (index >= main.chainsUsed) break;
+            auto& held = main.chains[index];
+            main.chainShapes[index] = 0u;
+            main.chainLastUsed[index] = 0u;
+            held.open = false;
+            held.opener.reset();
+            held.pipeline.reset();
+        }
     }
     main.chainOpenMask = {};
     main.chainsUsed = 0u;
@@ -725,7 +729,12 @@ inline bool DrawRecorder::directArray(Graphics::Recorder& recorder, SampledMemo&
 
 inline bool DrawRecorder::directDepth(Graphics::Recorder& recorder, SampledMemo& memo, const DirectImageFrame& frame) {
     const auto depth = memo.depth.lock();
-    if (depth == nullptr || memo.depths != frame.depths || depth->PendingClear()) return false;
+    if (depth == nullptr || depth->Retired() || depth->PendingClear()) return false;
+    if (memo.depths != frame.depths) {
+        bool stencilPlane = false;
+        if (Images::Depths().At(memo.depthAddress, stencilPlane) != depth || stencilPlane != memo.stencil) return false;
+        memo.depths = frame.depths;
+    }
     if (depth->CurrentLayout() != depth->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)) return false;
     if (memo.keptSerial != frame.serial) {
         recorder.Keep(depth);
@@ -1044,7 +1053,7 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
     }
     const auto access = unnamedAccessOf(draw, *made);
     if (access.stores) return Miss::Written;
-    auto* const prep = findChainPrep(draw);
+    auto* const prep = (fromPassStart && handoff.prep != nullptr && handoff.prep->valid && handoff.prep->pipelineHash == made->hash && handoff.prep->drawShape == made->shape) ? handoff.prep : findChainPrep(draw);
     if (prep != nullptr && prep->precheckStagesOk && !draw.state->stages.mesh.has_value() && !draw.state->stages.tessellation.has_value() && draw.state->tessellationCapture == nullptr) {
         const auto& state = *draw.state;
         for (const auto& color : state.colors) {

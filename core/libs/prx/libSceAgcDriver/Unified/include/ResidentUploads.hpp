@@ -138,6 +138,7 @@ public:
 
 private:
     void snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry = false, bool knownAccessible = false);
+    [[nodiscard]] bool isAccessibleLocked(std::uint64_t address, std::size_t bytes);
     [[nodiscard]] bool snapshotRuns(std::span<const DirtyRange> runs);
     [[nodiscard]] std::span<const ResidentPiece> piecesOf(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::span<const ResidentPiece> inRoomSizes(std::span<const ResidentPiece> pieces);
@@ -200,6 +201,13 @@ private:
     };
     static constexpr std::size_t SegmentCacheSlots = 32;
     std::array<SegmentCache, SegmentCacheSlots> segmentCache{};
+    struct AccessiblePageEntry {
+        std::uint64_t page = 0;
+        std::uint64_t allocations = 0;
+        std::uint64_t forgets = 0;
+    };
+    static constexpr std::size_t AccessibleCacheSlots = 1024;
+    std::array<AccessiblePageEntry, AccessibleCacheSlots> accessibleCache{};
     std::uint64_t segmentCacheUnbinds = ~std::uint64_t{0};
 };
 

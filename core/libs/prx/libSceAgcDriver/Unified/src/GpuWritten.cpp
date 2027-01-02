@@ -181,6 +181,17 @@ bool GpuWritten::Any(std::uint64_t address, std::uint64_t size) const {
     return it != pieces.end() && it->first < end;
 }
 
+bool GpuWritten::AnyAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const {
+    if (size == 0 || !hasPieces.load(std::memory_order_acquire) || nextSequence.load(std::memory_order_acquire) <= afterSequence) return false;
+    const auto end = endOf(address, size);
+    if (!mayOverlap(address, end)) return false;
+    std::shared_lock lock(mutex);
+    for (auto it = firstOverlapping(address); it != pieces.end() && it->first < end; ++it) {
+        if (it->second.lastNote > afterSequence) return true;
+    }
+    return false;
+}
+
 std::vector<WrittenRange> GpuWritten::In(std::uint64_t address, std::uint64_t size) const {
     std::vector<WrittenRange> ranges;
     if (size == 0 || !hasPieces.load(std::memory_order_acquire)) return ranges;

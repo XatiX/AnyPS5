@@ -179,8 +179,16 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     const bool hasUnregisteredWrites = !startWritesScratch.empty() && (!recorder->RenderPassOpen() || std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, recorder->OpenBatchSerial()); }));
     if (wish == PassWish::None && !readySolves(miss) && !hasUnregisteredWrites) return opensBase(*recorder, offer);
     const auto generation = recorder->RenderPassOpen() ? recorder->RenderPassGeneration() : 0u;
+    const auto openSerialBefore = recorder->OpenBatchSerial();
     const auto& made = *draw.aheadPipeline.Get();
-    const auto pipeline = Graphics::TouchCachedPipeline(context, made.hash, std::static_pointer_cast<Graphics::Pipeline>(made.pipeline.lock()));
+    auto& pipeSlot = batchPipelines[static_cast<std::size_t>((made.hash * 0x9e3779b97f4a7c15ull) >> 58u)];
+    std::shared_ptr<Graphics::Pipeline> pipeline;
+    if (openSerialBefore != 0u && pipeSlot.serial == openSerialBefore && pipeSlot.hash == made.hash && pipeSlot.pipeline != nullptr && !made.pipeline.owner_before(pipeSlot.pipeline) && !pipeSlot.pipeline.owner_before(made.pipeline)) {
+        pipeline = pipeSlot.pipeline;
+    } else {
+        pipeline = Graphics::TouchCachedPipeline(context, made.hash, std::static_pointer_cast<Graphics::Pipeline>(made.pipeline.lock()));
+        if (pipeline != nullptr && openSerialBefore != 0u) pipeSlot = {made.hash, openSerialBefore, 0u, pipeline};
+    }
     if (pipeline == nullptr || !pipeline->DynamicRendering()) return refusesStart(PassStartMiss::Pipeline);
     if (runNotes.Pending()) flushRunNotes(RecordPlans::Flush::Reader);
     recordingProgram = draw.stages.back().program.codeAddress;
@@ -218,13 +226,14 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
             if (evicted) ++main.chainRangesEpoch;
         }
     }
+    if (miss == DrawChain::Miss::UnnamedReads) {
+        if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
+        if (recorder->HasQueuedStores()) recorder->FlushStores();
+        if (!RouteMemory::PublishesSettled() && !RouteMemory::PublishesCovered()) RouteMemory::AwaitPublishes();
+        if (RouteMemory::UploadsAnnounced()) recordUploads(*recorder);
+    }
     if (wish == PassWish::None) {
-        if (miss == DrawChain::Miss::UnnamedReads) {
-            recorder->FlushKeyStores();
-            recorder->FlushStores();
-            RouteMemory::AwaitPublishes();
-        }
-        if ((miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::UnnamedReads || !startWritesScratch.empty()) && RouteMemory::UploadsAnnounced()) recordUploads(*recorder);
+        if ((miss == DrawChain::Miss::Uploads || !startWritesScratch.empty()) && RouteMemory::UploadsAnnounced()) recordUploads(*recorder);
         if (recorder->RenderPassOpen() && recorder->RenderPassGeneration() == generation && suitsOpenPass(context, *recorder, state)) return opensBase(*recorder, offer);
         wish = recorder->RenderPassOpen() ? PassWish::Targets : PassWish::Closed;
     }
@@ -271,8 +280,9 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
     Graphics::Pipeline::BeginOps beginOps{};
     const bool hasBeginOps = settleTargets(start.commands, *pipeline, state, targetRecords, depthRecord, layouts, VK_IMAGE_LAYOUT_GENERAL, beginOps);
+    auto* const prep = findChainPrep(draw);
     std::uint32_t fragOutputs = 0u;
-    if (const auto* prep = findChainPrep(draw); prep != nullptr) {
+    if (prep != nullptr) {
         fragOutputs = prep->fragOutputs;
     } else {
         auto& shaders = shadersScratch;
@@ -289,10 +299,19 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     lastGraphicsHeapLayout = VK_NULL_HANDLE;
     lastGraphicsHeapSet = VK_NULL_HANDLE;
     recorder->LeaveRenderPassOpen(key, Graphics::Recorder::NoTiming, true, access);
-    recorder->Keep(pipeline);
+    const auto openSerialAfter = recorder->OpenBatchSerial();
+    if (pipeSlot.serial == openSerialAfter && pipeSlot.hash == made.hash && pipeSlot.pipeline == pipeline) {
+        if (pipeSlot.keptSerial != openSerialAfter) {
+            recorder->Keep(pipeline);
+            pipeSlot.keptSerial = openSerialAfter;
+        }
+    } else {
+        recorder->Keep(pipeline);
+        pipeSlot = {made.hash, openSerialAfter, openSerialAfter, pipeline};
+    }
     if (dynamicPass) {
         for (const auto& owner : owners) {
-            if (owner != nullptr) recorder->Keep(owner);
+            if (owner != nullptr) keepOwnerOnce(*recorder, openSerialAfter, owner);
         }
     } else {
         recorder->Keep(framebuffer);
@@ -304,15 +323,14 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     dropChains();
     if (!recordTargetMemo.valid || (depthRecord != nullptr && depthRecord->PendingClear())) return refusesStart(PassStartMiss::NotKept);
     if (!startWritesScratch.empty()) {
-        const auto openSerial = recorder->OpenBatchSerial();
-        if (std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, openSerial); })) {
-            static_cast<void>(registerBufferWrites(context, draw, openSerial, startWritesScratch, true));
+        if (std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, openSerialAfter); })) {
+            static_cast<void>(registerBufferWrites(context, draw, openSerialAfter, startWritesScratch, true));
         }
     }
     passBase.opener = offer;
     passBase.recorder = recorder->Id();
     passBase.generation = openPassGeneration;
-    passBase.serial = recorder->OpenBatchSerial();
+    passBase.serial = openSerialAfter;
     passBase.clearGeneration = metadataClears != nullptr ? metadataClears->PendingGeneration() : 0u;
     passBase.passKey = key;
     passBase.fenced = true;
@@ -324,6 +342,7 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     passStartHandoff = {
         offer.get(),
         pipeline,
+        prep,
         passBase.recorder,
         passBase.generation,
         passBase.serial,

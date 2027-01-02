@@ -326,6 +326,34 @@ std::span<const ResidentPiece> ResidentUploads::inRoomSizes(std::span<const Resi
     return partsScratch;
 }
 
+bool ResidentUploads::isAccessibleLocked(std::uint64_t address, std::size_t bytes) {
+    if (!accessible) return false;
+    if (bytes == 0u) return true;
+    if (accessible != &GuestMemory::Accessible) return accessible(reinterpret_cast<const void*>(address), bytes, false);
+    const auto first = address & ~(PageBytes - 1u);
+    const auto last = (address + bytes + PageBytes - 1u) & ~(PageBytes - 1u);
+    if (last - first > 4u * PageBytes) return accessible(reinterpret_cast<const void*>(address), bytes, false);
+    const auto forgets = GuestMemory::ForgetSerial();
+    if ((forgets & 1u) != 0u) return accessible(reinterpret_cast<const void*>(address), bytes, false);
+    const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    bool allCached = true;
+    for (auto page = first; page < last; page += PageBytes) {
+        const auto& entry = accessibleCache[static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 54u)];
+        if (entry.page != page || entry.allocations != allocations || entry.forgets != forgets) {
+            allCached = false;
+            break;
+        }
+    }
+    if (allCached) return true;
+    if (!accessible(reinterpret_cast<const void*>(address), bytes, false)) return false;
+    if (GuestMemory::ForgetSerial() == forgets && GuestAllocations::GuestAllocationsGeneration_nid_postfix() == allocations) {
+        for (auto page = first; page < last; page += PageBytes) {
+            accessibleCache[static_cast<std::size_t>((page * 0x9e3779b97f4a7c15ull) >> 54u)] = {page, allocations, forgets};
+        }
+    }
+    return true;
+}
+
 void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool full, bool retry, bool knownAccessible) {
     if (filter != nullptr) filter->Add(address, address + size);
     std::uint64_t covered = 0;
@@ -348,7 +376,7 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
         mirroredTo = cursor + piece.device.bytes;
         const auto stop = cursor + piece.device.bytes;
         const auto len = static_cast<std::size_t>(stop - cursor);
-        const bool whole = knownAccessible || !committed || (accessible && accessible(reinterpret_cast<const void*>(cursor), len, false));
+        const bool whole = knownAccessible || !committed || isAccessibleLocked(cursor, len);
         auto base = cursor;
         auto* dst = full || whole ? allocate(len) : nullptr;
         auto run = cursor;
@@ -504,7 +532,8 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
     const auto from = known ? std::min(masks[place].begin, begin) : begin;
     const auto to = known ? std::max(masks[place].end, end) : end;
     const auto bytes = static_cast<std::size_t>(to - from);
-    if (committed && !(accessible && accessible(reinterpret_cast<const void*>(from), bytes, false))) return false;
+    const auto runBytes = static_cast<std::size_t>(end - begin);
+    if (committed && !isAccessibleLocked(known ? begin : from, known ? runBytes : bytes)) return false;
     if (!known) {
         const auto saved = maskBytes.Here();
         auto* const target = maskBytes.Allocate(PageBytes);
@@ -517,8 +546,8 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
         insertMaskLocked(page, place);
     } else {
         alignas(64) std::array<std::byte, PageBytes> held;
-        if (!copy(held.data(), from, bytes)) return false;
-        std::memcpy(masks[place].data + (from - page), held.data(), bytes);
+        if (!copy(held.data(), begin, runBytes)) return false;
+        std::memcpy(masks[place].data + (begin - page), held.data(), runBytes);
     }
     auto& entry = masks[place];
     entry.order = ++queued;
@@ -546,7 +575,7 @@ bool ResidentUploads::snapshotRuns(std::span<const DirtyRange> runs) {
         return true;
     }
     if (resident.size() != 1u || resident[0].guest != begin || resident[0].device.bytes != bytes) return false;
-    if (committed && !(accessible && accessible(reinterpret_cast<const void*>(begin), bytes, false))) return false;
+    if (committed && !isAccessibleLocked(begin, bytes)) return false;
     alignas(64) std::array<std::byte, PageBytes> page;
     if (!copy(page.data(), begin, bytes)) return false;
     for (const auto& run : runs) {
@@ -603,7 +632,7 @@ void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ra
             const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
             const auto begin = runs.front().address;
             const auto bytes = runs.back().address + runs.back().size - begin;
-            if (runs.size() > 1u && (!hasNewerWrites || !written->Any(begin, bytes) || written->InAfter(begin, bytes, writtenSeq).empty()) && snapshotRuns(runs)) {
+            if (runs.size() > 1u && (!hasNewerWrites || !written->AnyAfter(begin, bytes, writtenSeq)) && snapshotRuns(runs)) {
                 at += runs.size() - 1u;
                 continue;
             }
@@ -611,7 +640,7 @@ void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ra
         }
         const auto& range = ranges[at];
         if (range.size == 0) continue;
-        if (!hasNewerWrites || !written->Any(range.address, range.size)) {
+        if (!hasNewerWrites || !written->AnyAfter(range.address, range.size, writtenSeq)) {
             snapshot(range.address, range.size, false);
             continue;
         }

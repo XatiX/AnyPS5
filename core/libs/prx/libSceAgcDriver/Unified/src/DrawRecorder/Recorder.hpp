@@ -1936,6 +1936,7 @@ private:
     struct PassStartHandoff {
         const Resolve::ResolvedDraw* offer = nullptr;
         std::shared_ptr<Graphics::Pipeline> pipeline;
+        ChainPrepEntry* prep = nullptr;
         std::uint64_t recorder = 0;
         std::uint64_t generation = 0;
         std::uint64_t serial = 0;

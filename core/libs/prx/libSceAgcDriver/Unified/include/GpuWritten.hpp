@@ -48,6 +48,7 @@ public:
     [[nodiscard]] bool Empty() const { return !hasPieces.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t Sequence() const { return nextSequence.load(std::memory_order_acquire); }
     [[nodiscard]] bool Any(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool AnyAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const;
     [[nodiscard]] std::vector<WrittenRange> In(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::vector<WrittenRange> InAfter(std::uint64_t address, std::uint64_t size, std::uint64_t afterSequence) const;
     std::vector<WrittenRange> Take(std::uint64_t address, std::uint64_t size, std::uint64_t completed);
