@@ -170,8 +170,17 @@ void Scope::Announce(std::span<const DirtyRange> ranges) {
     auto& runs = runsTls.Get();
     runs.clear();
     for (const auto& range : ranges) {
-        if (range.size != 0u) runs.emplace_back(range.address & ~(PageBytes - 1u), (range.address + range.size + PageBytes - 1u) & ~(PageBytes - 1u));
+        if (range.size == 0u) continue;
+        const auto first = range.address & ~(PageBytes - 1u);
+        const auto last = (range.address + range.size + PageBytes - 1u) & ~(PageBytes - 1u);
+        if (!runs.empty() && first <= runs.back().second && last >= runs.back().first) {
+            if (first < runs.back().first) runs.back().first = first;
+            if (last > runs.back().second) runs.back().second = last;
+        } else {
+            runs.emplace_back(first, last);
+        }
     }
+    if (runs.empty()) return;
     std::lock_guard lock(slots[slot].mutex);
     addRanges(slots[slot], runs);
 }
@@ -182,8 +191,17 @@ void Scope::AnnounceSpans(std::span<const std::pair<std::uint64_t, std::uint64_t
     auto& runs = runsTls.Get();
     runs.clear();
     for (const auto& [address, size] : spans) {
-        if (size != 0u) runs.emplace_back(address & ~(PageBytes - 1u), (address + size + PageBytes - 1u) & ~(PageBytes - 1u));
+        if (size == 0u) continue;
+        const auto first = address & ~(PageBytes - 1u);
+        const auto last = (address + size + PageBytes - 1u) & ~(PageBytes - 1u);
+        if (!runs.empty() && first <= runs.back().second && last >= runs.back().first) {
+            if (first < runs.back().first) runs.back().first = first;
+            if (last > runs.back().second) runs.back().second = last;
+        } else {
+            runs.emplace_back(first, last);
+        }
     }
+    if (runs.empty()) return;
     std::lock_guard lock(slots[slot].mutex);
     addRanges(slots[slot], runs);
 }

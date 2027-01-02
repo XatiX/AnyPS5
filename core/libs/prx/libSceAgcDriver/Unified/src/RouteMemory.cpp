@@ -168,7 +168,7 @@ ConsumePublishes::Cover recordingCover() {
     return {submission, submission == 0u ? 0u : MemoryCore::Get().BusyCheckFloor()};
 }
 
-constexpr std::size_t ConsumeSlicePages = 32;
+constexpr std::size_t ConsumeSlicePages = 64;
 
 std::vector<DirtyRange> consumeSlice(MemoryCore::ConsumeWalk& walk, std::vector<ProtectionChange>& hashChanges) {
     MemoryCore::DeferredConsumeWork deferred;

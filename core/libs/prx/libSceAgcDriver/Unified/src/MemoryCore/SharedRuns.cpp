@@ -139,9 +139,9 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
         std::uint64_t totalPages = 0;
         for (const auto& range : ranges) {
             totalPages += ((range.address + range.size + PageBytes - 1u) & ~(PageBytes - 1u)) / PageBytes - (range.address / PageBytes);
-            if (totalPages >= 64u) break;
+            if (totalPages >= 16u) break;
         }
-        if (totalPages >= 64u) {
+        if (totalPages >= 16u) {
             std::uint64_t lastPage = 0;
             bool haveLast = false;
             bool sortedUnique = true;
@@ -167,9 +167,9 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                     at = stop;
                 }
             }
-            if (sortedUnique && tasks.size() >= 64u) {
+            if (sortedUnique && tasks.size() >= 16u) {
                 useParallel = true;
-                constexpr std::size_t Part = 32u;
+                constexpr std::size_t Part = 8u;
                 const auto parts = (tasks.size() + Part - 1u) / Part;
                 MemoryCoreCheckCrew().Run(parts, [&](std::size_t part) {
                     const auto first = part * Part;

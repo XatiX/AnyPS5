@@ -329,34 +329,55 @@ inline bool DrawRecorder::seenInBlocks(const Hand& hand, std::uint64_t address, 
 inline bool DrawRecorder::storePasses(std::uint64_t address, std::uint64_t bytes, std::uint32_t count) {
     if (main.seenBlocks.size() > 8u) settleSeen(main);
     const auto* table = Resolve::Surfaces();
-    bool passes = table != nullptr && !main.chainRanges.Seen(address, bytes) && !seenInBlocks(main, address, bytes);
-    if (passes && !registeredWrites.ranges.empty()) {
-        const auto written = [&](const auto& range) { return range.first < address + bytes && address < range.second; };
-        passes = std::ranges::none_of(registeredWrites.ranges, written);
+    if (table == nullptr) {
+        chainCounts.storesStopped += count;
+        return false;
     }
-    if (passes) {
-        const auto page = address & ~std::uint64_t{4095u};
-        const bool singlePage = bytes != 0u && ((address + bytes - 1u) & ~std::uint64_t{4095u}) == page;
-        const auto creations = table->Creations();
-        const auto depthGen = Images::Depths().Generation();
-        if (singlePage) {
-            auto& entry = cleanStorePages[static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 60u)];
-            if (entry.page == page && entry.surfaceCreations == creations && entry.depthGeneration == depthGen) {
-                chainCounts.storesPassed += count;
-                return true;
-            }
+    if (!registeredWrites.ranges.empty()) {
+        const auto written = [&](const auto& range) { return range.first < address + bytes && address < range.second; };
+        if (std::ranges::any_of(registeredWrites.ranges, written)) {
+            chainCounts.storesStopped += count;
+            return false;
+        }
+    }
+    const bool seenMemory = main.chainRanges.Seen(address, bytes) || seenInBlocks(main, address, bytes);
+    if (seenMemory && !tableImages.empty()) {
+        chainCounts.storesStopped += count;
+        return false;
+    }
+    bool clearOfImages = false;
+    const auto page = address & ~std::uint64_t{4095u};
+    const bool singlePage = bytes != 0u && ((address + bytes - 1u) & ~std::uint64_t{4095u}) == page;
+    const auto creations = table->Creations();
+    const auto depthGen = Images::Depths().Generation();
+    if (singlePage) {
+        auto& entry = cleanStorePages[static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 60u)];
+        if (entry.page == page && entry.surfaceCreations == creations && entry.depthGeneration == depthGen) {
+            clearOfImages = true;
+        } else {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> pageSpan{{{page, 4096u}}};
             if (!table->OccupiedIn(pageSpan) && !Images::Depths().Overlaps(page, 4096u, false)) {
                 entry = {page, creations, depthGen};
-                chainCounts.storesPassed += count;
-                return true;
+                clearOfImages = true;
             }
         }
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
-        passes = !table->OccupiedIn(span) && !Images::Depths().Overlaps(address, bytes, false);
     }
-    (passes ? chainCounts.storesPassed : chainCounts.storesStopped) += count;
-    return passes;
+    if (!clearOfImages) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
+        clearOfImages = !table->OccupiedIn(span) && !Images::Depths().Overlaps(address, bytes, false);
+    }
+    if (!clearOfImages) {
+        chainCounts.storesStopped += count;
+        return false;
+    }
+    if (seenMemory) {
+        clearChainRanges(main);
+        main.chainCopies.Clear();
+        main.chainScope = {};
+        ++chainCounts.cleared;
+    }
+    chainCounts.storesPassed += count;
+    return true;
 }
 
 inline std::uint64_t DrawRecorder::DrawsLeftToEncoder() {

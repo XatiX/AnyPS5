@@ -603,7 +603,7 @@ void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ra
             const auto runs = ranges.subspan(at, SamePageRuns(ranges.subspan(at)));
             const auto begin = runs.front().address;
             const auto bytes = runs.back().address + runs.back().size - begin;
-            if (runs.size() > 1u && (!hasNewerWrites || written->InAfter(begin, bytes, writtenSeq).empty()) && snapshotRuns(runs)) {
+            if (runs.size() > 1u && (!hasNewerWrites || !written->Any(begin, bytes) || written->InAfter(begin, bytes, writtenSeq).empty()) && snapshotRuns(runs)) {
                 at += runs.size() - 1u;
                 continue;
             }
@@ -611,7 +611,7 @@ void ResidentUploads::NoteDirtyUnlessWrittenAfter(std::span<const DirtyRange> ra
         }
         const auto& range = ranges[at];
         if (range.size == 0) continue;
-        if (!hasNewerWrites) {
+        if (!hasNewerWrites || !written->Any(range.address, range.size)) {
             snapshot(range.address, range.size, false);
             continue;
         }
