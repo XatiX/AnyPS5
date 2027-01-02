@@ -211,12 +211,12 @@ bool mappedMemory(std::uint64_t address, std::uint64_t bytes) {
         std::uint64_t removals = 0;
         bool valid = false;
     };
-    static FastTls<std::array<MappedEntry, 128>> cacheTls;
+    static FastTls<std::array<MappedEntry, 512>> cacheTls;
     const auto first = address & ~(Page - 1u);
     const auto spanBytes = alignUp(address + bytes, Page) - first;
     auto& service = ResidencyService::Get();
     const auto removals = service.Removals();
-    auto& entry = cacheTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (spanBytes * 0xbf58476d1ce4e5b9ull)) >> 57u)];
+    auto& entry = cacheTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (spanBytes * 0xbf58476d1ce4e5b9ull)) >> 55u)];
     if (entry.valid && entry.first == first && entry.bytes == spanBytes && entry.removals == removals) return true;
     const std::array<GuestRange, 1> span{{{address, bytes}}};
     if (!service.UnmappedPagesIn(span).empty()) return false;
@@ -233,12 +233,12 @@ bool placeInMirror(std::uint64_t address, std::uint64_t bytes, DrawChain::Served
         std::uint64_t handle = 0;
         std::uint64_t offset = 0;
     };
-    static FastTls<std::array<MirrorCacheEntry, 128>> cacheTls;
+    static FastTls<std::array<MirrorCacheEntry, 512>> cacheTls;
     const auto first = address & ~(Page - 1u);
     const auto spanBytes = alignUp(address + bytes, Page) - first;
     auto& service = ResidencyService::Get();
     const auto removals = service.Removals();
-    auto& entry = cacheTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (spanBytes * 0xbf58476d1ce4e5b9ull)) >> 57u)];
+    auto& entry = cacheTls.Get()[static_cast<std::size_t>(((first * 0x9e3779b97f4a7c15ull) ^ (spanBytes * 0xbf58476d1ce4e5b9ull)) >> 55u)];
     if (entry.handle != 0u && entry.first == first && entry.bytes == spanBytes && entry.removals == removals) {
         out = {entry.device + (address - first), entry.handle, entry.offset + (address - first)};
         return true;

@@ -10,7 +10,7 @@ inline bool DrawRecorder::takePackBit(std::span<std::uint64_t> bits, std::uint32
     return (std::exchange(word, word | bit) & bit) == 0u;
 }
 
-inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end, std::uint64_t renewFloor) {
+inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end, std::uint64_t renewFloor, bool eventsChanged) {
     auto& use = *hand.packUse;
     if (use.renewed >= end) return;
     const auto held = ring->Bytes();
@@ -46,7 +46,7 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> constSpan{{{constant.address, constant.bytes}}};
             const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, false);
             const bool constQuiet = checked || ((pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u && corePages.QuietIn(constant.address, constant.bytes));
-            if (constQuiet && !events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u)) continue;
+            if (constQuiet && (!eventsChanged || !events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u))) continue;
         }
         std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
         ++packCounts.renewed;
@@ -577,6 +577,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     const auto pagesFrom = use.pages;
     const auto& corePages = MemoryCore::Get().Pages();
     const auto renewFloor = use.renews ? MemoryCore::RecordingEpoch() : 0u;
+    const bool eventsChanged = use.renews && Events::Shared().Serial() > pack.stamp;
     const bool checkPendingWrites = use.pages < to.pagesEnd && (!use.older || use.renews) && recorder.HasPendingWrites();
     const bool checkEvents = use.pages < to.pagesEnd && (!use.older || use.renews) && Events::Shared().StoredSerial() > pack.stamp;
     for (auto at = use.pages; at < to.pagesEnd; ++at) {
@@ -586,7 +587,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
                 const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, false);
                 const bool quiet = checked || ((pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes));
                 if (quiet) {
-                    if (!Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
+                    if (!eventsChanged || !Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
                         use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
                     }
                 } else if (pack.pages[at].bytes == DrawPacks::Page) {
@@ -600,7 +601,7 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
         ++packCounts.changed;
     }
     use.pages = std::max(use.pages, to.pagesEnd);
-    if (use.renews) renewPack(hand, pack, to.constantsEnd, renewFloor);
+    if (use.renews) renewPack(hand, pack, to.constantsEnd, renewFloor, eventsChanged);
     if (answered && askAnswered(hand, context, recorder, source, last, pagesFrom, answered->staleSettled)) {
         if (!hand.computes) sendPlaces(hand, context, source, last);
         return;

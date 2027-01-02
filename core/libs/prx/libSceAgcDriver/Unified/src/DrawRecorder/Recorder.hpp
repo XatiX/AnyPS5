@@ -950,6 +950,7 @@ private:
     std::uint32_t computeCompareTurn = 0;
     std::uint32_t computeDifferences = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> computeWrites;
+    std::vector<std::pair<std::shared_ptr<Images::DepthRecord>, VkImageAspectFlags>> computeDepthWrites;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> computeImageWrites;
     std::vector<std::shared_ptr<Images::Surface>> computeStored;
     static bool chainAllowed();
@@ -1165,7 +1166,7 @@ private:
     DrawChain::Miss buildChain(Hand& hand, const Context& context, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, std::uint64_t completed);
     static bool takePackBit(std::span<std::uint64_t> bits, std::uint32_t index);
     static bool packPageCurrent(const Graphics::Recorder& recorder, const DrawPacks::Span& page, std::uint64_t stamp, bool checkPendingWrites = true, bool checkEvents = true);
-    void renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end, std::uint64_t renewFloor);
+    void renewPack(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t end, std::uint64_t renewFloor, bool eventsChanged);
 
     [[nodiscard]] std::uint32_t packKnownEnd(const Hand& hand, const DrawPacks::Draw& entry) const { return hand.packUse->changed ? entry.knownEnd : entry.copiedBegin; }
 

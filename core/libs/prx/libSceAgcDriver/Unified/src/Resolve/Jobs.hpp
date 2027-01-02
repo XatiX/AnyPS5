@@ -86,24 +86,34 @@ struct SharedBanks {
 };
 
 struct BatchPin {
+    struct SeenSlot {
+        const Registers* ptr = nullptr;
+        std::uint32_t gen = 0;
+    };
     std::vector<std::shared_ptr<const Registers>> banks;
     std::vector<std::shared_ptr<const DriverDetail::Submission>> submissions;
-    std::array<const Registers*, 128> rawSeen{};
-    bool rawDirty = false;
+    std::array<SeenSlot, 128> rawSeen{};
+    std::uint32_t seenGen = 1;
     const Registers* lastContext = nullptr;
     const Registers* lastUserConfig = nullptr;
     const Registers* lastShaderFull = nullptr;
     const Registers* lastShaderBase = nullptr;
     const DriverDetail::Submission* lastSubmission = nullptr;
 
+    void resetSeen() {
+        if (++seenGen == 0u) {
+            rawSeen.fill({});
+            seenGen = 1u;
+        }
+    }
+
     [[nodiscard]] const Registers* Pin(const std::shared_ptr<const Registers>& ptr, const Registers*& last) {
         const auto* raw = ptr.get();
         if (raw != last) {
             last = raw;
-            const auto slot = static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(raw) >> 6u) * 0x9e3779b97f4a7c15ull) >> 57u);
-            if (rawSeen[slot] == raw) return raw;
-            rawSeen[slot] = raw;
-            rawDirty = true;
+            auto& slot = rawSeen[static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(raw) >> 6u) * 0x9e3779b97f4a7c15ull) >> 57u)];
+            if (slot.gen == seenGen && slot.ptr == raw) return raw;
+            slot = {raw, seenGen};
             if (banks.capacity() == 0u) banks.reserve(32u);
             banks.push_back(ptr);
         }
@@ -125,10 +135,7 @@ struct BatchPin {
     }
 
     void MoveInto(std::vector<std::shared_ptr<const Registers>>& dstBanks, std::vector<std::shared_ptr<const DriverDetail::Submission>>& dstSubmissions) {
-        if (rawDirty) {
-            rawSeen.fill(nullptr);
-            rawDirty = false;
-        }
+        resetSeen();
         lastContext = nullptr;
         lastUserConfig = nullptr;
         lastShaderFull = nullptr;
@@ -147,10 +154,7 @@ struct BatchPin {
     }
 
     void Clear() {
-        if (rawDirty) {
-            rawSeen.fill(nullptr);
-            rawDirty = false;
-        }
+        resetSeen();
         lastContext = nullptr;
         lastUserConfig = nullptr;
         lastShaderFull = nullptr;

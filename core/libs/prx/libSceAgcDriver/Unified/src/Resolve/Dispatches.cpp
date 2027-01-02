@@ -171,7 +171,7 @@ inline void Resolver::sendHeldDraws(std::uint32_t queue) {
     else heldPins[queue].Clear();
     {
         std::lock_guard pendingLock(pendingMutex);
-        for (auto& job : taken.ordered) pushPendingLocked(queue, std::move(job));
+        pushPendingBatchLocked(queue, taken.ordered);
     }
     auto first = std::move(taken.work.front());
     taken.work.erase(taken.work.begin());

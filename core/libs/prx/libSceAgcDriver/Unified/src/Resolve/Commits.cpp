@@ -220,6 +220,17 @@ inline void Resolver::pushPendingLocked(std::uint32_t queue, std::shared_ptr<Bui
     }
 }
 
+inline void Resolver::pushPendingBatchLocked(std::uint32_t queue, std::vector<std::shared_ptr<BuiltDrawJob>>& jobs) {
+    if (jobs.empty()) return;
+    const auto count = jobs.size();
+    auto& dst = pendingBuilds[queue];
+    for (auto& job : jobs) dst.push_back(std::move(job));
+    if (queue < FastQueueCounts) {
+        pendingQueueCounts[queue].fetch_add(count, std::memory_order_release);
+        inFlightQueueCounts[queue].fetch_add(count, std::memory_order_release);
+    }
+}
+
 }
 
 }

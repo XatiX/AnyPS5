@@ -231,6 +231,7 @@ private:
     std::array<std::atomic<std::size_t>, FastQueueCounts> pendingQueueCounts{};
     std::array<std::atomic<std::size_t>, FastQueueCounts> inFlightQueueCounts{};
     void pushPendingLocked(std::uint32_t queue, std::shared_ptr<BuiltDrawJob> job);
+    void pushPendingBatchLocked(std::uint32_t queue, std::vector<std::shared_ptr<BuiltDrawJob>>& jobs);
     SrwMutex pendingMutex;
     std::map<std::uint32_t, std::deque<std::shared_ptr<BuiltDrawJob>>> pendingBuilds;
     std::map<std::uint32_t, std::unique_ptr<SrwMutex>> commitMutexes;

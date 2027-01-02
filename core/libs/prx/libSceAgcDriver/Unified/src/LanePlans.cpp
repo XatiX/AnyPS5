@@ -31,11 +31,13 @@ constexpr std::size_t Shards = 16;
 
 struct alignas(64) Shard {
     SrwMutex mutex;
+    std::atomic<std::uint64_t> version{1};
     std::unordered_map<std::uint64_t, std::shared_ptr<const KeyPlans>> entries;
 };
 
 struct Table {
     std::array<Shard, Shards> shards;
+    std::atomic<std::uint64_t> clearGeneration{1};
     std::atomic<std::size_t> plans{0};
     std::atomic<std::size_t> bytes{0};
 };
@@ -115,12 +117,15 @@ void sweep(Shard& shard, std::uint64_t frame, std::uint64_t frames) {
     }
     if (keys.empty()) return;
     std::lock_guard lock(shard.mutex);
+    bool changed = false;
     for (const auto key : keys) {
         const auto at = shard.entries.find(key);
         if (at == shard.entries.end()) continue;
         drop(at->second, [&](const Plan& plan) { return idle(plan, frame, frames); });
         if (at->second == nullptr) shard.entries.erase(at);
+        changed = true;
     }
+    if (changed) shard.version.fetch_add(1u, std::memory_order_release);
 }
 
 void sweepAll(std::uint64_t frame, std::uint64_t frames) {
@@ -487,13 +492,42 @@ std::size_t KeyPlans::Count() const {
 }
 
 Found Lookup(std::uint64_t key, std::uint64_t frame) {
-    Found found;
+    struct LookupEntry {
+        std::uint64_t key = 0;
+        std::uint64_t version = 0;
+        std::shared_ptr<const KeyPlans> held;
+    };
+    struct LookupCache {
+        std::uint64_t clearGen = 0;
+        std::array<LookupEntry, 128> slots{};
+    };
+    static FastTls<LookupCache> cacheTls;
+    auto& cache = cacheTls.Get();
+    const auto clearGen = table().clearGeneration.load(std::memory_order_acquire);
+    if (cache.clearGen != clearGen) {
+        for (auto& slot : cache.slots) {
+            slot.key = 0;
+            slot.version = 0;
+            slot.held.reset();
+        }
+        cache.clearGen = clearGen;
+    }
     auto& shard = shardOf(key);
+    const auto ver = shard.version.load(std::memory_order_acquire);
+    auto& slot = cache.slots[static_cast<std::size_t>(((key * 0x9e3779b97f4a7c15ull) >> 57u))];
+    Found found;
+    if (slot.key == key && slot.version == ver && slot.held != nullptr) {
+        if (const auto& refusal = slot.held->refusal; refusal != nullptr && refusal->until <= frame) return found;
+        found.held = slot.held;
+        return found;
+    }
     std::shared_lock lock(shard.mutex);
+    const auto lockedVer = shard.version.load(std::memory_order_relaxed);
     const auto at = shard.entries.find(key);
     if (at == shard.entries.end()) return found;
     if (const auto& refusal = at->second->refusal; refusal != nullptr && refusal->until <= frame) return found;
     found.held = at->second;
+    slot = {key, lockedVer, found.held};
     return found;
 }
 
@@ -595,6 +629,7 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
         auto next = std::make_shared<KeyPlans>();
         next->refusal = std::move(plan);
         entry = std::move(next);
+        shard.version.fetch_add(1u, std::memory_order_release);
         return;
     }
     if (entry != nullptr) {
@@ -645,6 +680,7 @@ void Store(std::shared_ptr<const Plan> plan, std::uint64_t frame) {
     else if (count >= PlansPerChoice) evict(*group, oldest);
     group->plans.emplace(group->plans.begin() + static_cast<std::ptrdiff_t>(first), plan->chosen, std::move(plan));
     entry = std::move(next);
+    shard.version.fetch_add(1u, std::memory_order_release);
 }
 
 void EndFrame(std::uint64_t frame) {
@@ -657,7 +693,9 @@ void Clear() {
         std::lock_guard lock(shard.mutex);
         for (const auto& [key, entry] : shard.entries) releaseAll(entry.get());
         shard.entries.clear();
+        shard.version.fetch_add(1u, std::memory_order_release);
     }
+    table().clearGeneration.fetch_add(1u, std::memory_order_release);
 }
 
 std::size_t PlanCount() {

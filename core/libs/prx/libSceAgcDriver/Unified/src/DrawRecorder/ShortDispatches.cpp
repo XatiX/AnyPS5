@@ -97,12 +97,21 @@ inline void DrawRecorder::openComputeRanges(Hand& hand, const Resolve::ResolvedD
 
 inline DrawChain::Miss DrawRecorder::computeApart(const Images::SurfaceTable& table) {
     using DrawChain::Miss;
+    computeDepthWrites.clear();
     if (computeWrites.empty()) return Miss::None;
     tapeWritersScratch.clear();
     for (const auto& [begin, end] : computeWrites) tapeWritersScratch.emplace_back(begin, end - begin);
+    if (table.OccupiedIn(tapeWritersScratch) && table.HasGpuNewerOverlapping(tapeWritersScratch)) return Miss::Records;
+    if (pendingGhostsOverlap({}, tapeWritersScratch)) return Miss::Ghosts;
     refreshTapeDepth();
-    if (!RecordPlans::PreClear(table, tapeRun.depth, {}, tapeWritersScratch)) return Miss::Records;
-    return pendingGhostsOverlap({}, tapeWritersScratch) ? Miss::Ghosts : Miss::None;
+    if (!tapeRun.depth.Empty() && std::ranges::any_of(tapeWritersScratch, [&](const auto& range) { return tapeRun.depth.Overlaps(range.first, range.second); })) {
+        auto depthRecords = Images::Depths().OverlappingAspectsIn(tapeWritersScratch);
+        for (const auto& [record, aspectMask] : depthRecords) {
+            if (unsavedPlanes(*record, aspectMask) != 0u) return Miss::Records;
+        }
+        computeDepthWrites = std::move(depthRecords);
+    }
+    return Miss::None;
 }
 
 inline DrawChain::Miss DrawRecorder::computeImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& dispatch) {
@@ -334,6 +343,8 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     recorder.DeferDispatchBarrier(queueKey, {}, runAccessScratch, {}, epoch);
     chain.current ^= 1u;
     keepCompute(recorder, *setup, dispatch, serial);
+    for (const auto& [record, aspectMask] : computeDepthWrites) record->NotePlaneWrites(aspectMask);
+    computeDepthWrites.clear();
     if (writtenRecords.empty()) noteComputeWrites(dispatch);
     else noteComputeStores(context, recorder, dispatch);
     return Miss::None;
@@ -373,9 +384,9 @@ inline bool DrawRecorder::readyDispatch(const Context& context, const std::share
 inline void DrawRecorder::keepCompute(Graphics::Recorder& recorder, ComputeSetup& setup, const Resolve::ResolvedDraw& dispatch, std::uint64_t serial) {
     if (std::exchange(setup.keptSerial, serial) != serial) {
         recorder.Keep(setup.pipeline);
-        if (setup.chain.pageTable != VK_NULL_HANDLE && cachedMirrorTable != nullptr) recorder.Keep(cachedMirrorTable);
+        if (setup.chain.pageTable != VK_NULL_HANDLE && cachedMirrorTable != nullptr && std::exchange(keptMirrorTableSerial, serial) != serial) recorder.Keep(cachedMirrorTable);
     }
-    for (const auto& owner : dispatch.stages.front().owners) recorder.Keep(std::const_pointer_cast<void>(owner));
+    for (const auto& owner : dispatch.stages.front().owners) keepOwnerOnce(recorder, serial, owner);
 }
 
 inline void DrawRecorder::noteComputeWrites(const Resolve::ResolvedDraw& dispatch) {
