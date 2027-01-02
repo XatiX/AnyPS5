@@ -1534,6 +1534,7 @@ private:
         std::array<void*, ownedBlockBytes / 4096> written{};
         ULONG_PTR reported = written.size();
         DWORD granularity = 0;
+        markResidentReset(block, block + ownedBlockBytes);
         const bool walked = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) == 0;
         if (!walked || reported != 0) {
             auto& pending = ownedPending[block];
@@ -1822,16 +1823,19 @@ private:
         return pieces;
     }
 
-    static bool protectFencePieces(const std::vector<FencePiece>& pieces, bool fence) {
+    bool protectFencePieces(const std::vector<FencePiece>& pieces, bool fence) {
         bool complete = true;
         for (const auto& piece : pieces) {
             const DWORD protection = !fence ? piece.protection : piece.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
             for (auto cursor = piece.start; cursor < piece.end;) {
                 const auto memory = query(cursor);
-                const auto stop = std::min(piece.end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-                DWORD previous;
-                if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous)) complete = false;
-                cursor = stop;
+                const auto regionEnd = std::min(piece.end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                while (cursor < regionEnd) {
+                    const auto stop = coreCaps.RunEnd(cursor, regionEnd);
+                    DWORD previous;
+                    if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, capped(protection, coreCaps.At(cursor)), &previous)) complete = false;
+                    cursor = stop;
+                }
             }
         }
         return complete;
@@ -2108,12 +2112,20 @@ private:
         return std::all_of(bytes.begin(), bytes.end(), [](std::uint64_t word) { return word == 0; });
     }
 
+    void markResidentReset(std::uintptr_t start, std::uintptr_t end) {
+        if (residentRuns.empty() || end <= start) return;
+        auto run = residentRuns.upper_bound(start);
+        if (run != residentRuns.begin() && std::prev(run)->second.end > start) --run;
+        for (; run != residentRuns.end() && run->first < end; ++run) run->second.reset = true;
+    }
+
     UINT watchWrites(DWORD flags, void* address, std::size_t bytes, void** pages, ULONG_PTR* count, DWORD* granularity, bool dropZero = false) {
         const auto capacity = *count;
-        const auto result = GetWriteWatch(flags, address, bytes, pages, count, granularity);
-        if (result != 0 || zeroPages.empty()) return result;
         const auto first = reinterpret_cast<std::uintptr_t>(address) & ~std::uintptr_t{4095};
         const auto last = (reinterpret_cast<std::uintptr_t>(address) + bytes + 4095) & ~std::uintptr_t{4095};
+        if ((flags & WRITE_WATCH_FLAG_RESET) != 0) markResidentReset(first, last);
+        const auto result = GetWriteWatch(flags, address, bytes, pages, count, granularity);
+        if (result != 0 || zeroPages.empty()) return result;
         const bool complete = dropZero && (*count < capacity || capacity >= (last - first) / 4096);
         ULONG_PTR kept = 0;
         for (ULONG_PTR index = 0; index < *count; ++index) {
@@ -2137,6 +2149,7 @@ private:
     }
 
     bool resetWrites(std::uintptr_t start, std::uintptr_t end) {
+        markResidentReset(start, end);
         if (!anyZero(start, end)) return ResetWriteWatch(reinterpret_cast<void*>(start), end - start) == 0;
         std::vector<void*> written(((end + 4095) & ~std::uintptr_t{4095}) / 4096 - (start & ~std::uintptr_t{4095}) / 4096);
         ULONG_PTR reported = written.size();
