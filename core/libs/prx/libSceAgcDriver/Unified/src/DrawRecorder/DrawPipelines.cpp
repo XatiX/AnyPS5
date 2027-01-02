@@ -276,9 +276,11 @@ inline bool DrawRecorder::findPipeline(const Context& context, const Resolve::Re
     if (heap == nullptr || draw.state == nullptr || draw.stages.empty() || draw.stages.size() > 4u) return false;
     const auto* const plan = static_cast<const Resolve::Plans::Plan*>(draw.lanePlan.get());
     const auto publish = [&](std::uint64_t main, std::uint64_t fragment, std::uint64_t hash, const std::weak_ptr<void>& pipeline) {
-        const auto make = [&](std::uint64_t shape, bool namesBuffers) { return std::make_unique<RecordAhead::FoundPipeline>(RecordAhead::Detachments().load(std::memory_order_acquire), handleBits(context.device), handleBits(heap->Layout()), main, fragment, hash, pipeline, shape, namesBuffers); };
-        if (plan != nullptr && plan->pipeline.Get() == nullptr) plan->pipeline.Publish(make(0u, false));
-        draw.aheadPipeline.Publish(make(DrawChain::ShapeOf(draw), DrawChain::NamesBuffers(draw)));
+        const auto detachments = RecordAhead::Detachments().load(std::memory_order_acquire);
+        const auto deviceBits = handleBits(context.device);
+        const auto heapBits = handleBits(heap->Layout());
+        if (plan != nullptr && plan->pipeline.Get() == nullptr) plan->pipeline.Emplace(detachments, deviceBits, heapBits, main, fragment, hash, pipeline, std::uint64_t{0}, false);
+        draw.aheadPipeline.Emplace(detachments, deviceBits, heapBits, main, fragment, hash, pipeline, DrawChain::ShapeOf(draw), DrawChain::NamesBuffers(draw));
         return true;
     };
     if (const auto* known = plan != nullptr ? plan->pipeline.Get() : nullptr; known != nullptr && known->device == handleBits(context.device) && known->heap == handleBits(heap->Layout()) && !known->pipeline.expired()) {

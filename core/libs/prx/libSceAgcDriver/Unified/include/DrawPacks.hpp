@@ -240,17 +240,17 @@ struct Answer {
 };
 
 struct Pack {
-    static constexpr std::size_t Draws = 16;
-    static constexpr std::size_t Spans = 256;
-    static constexpr std::size_t Reads = 768;
+    static constexpr std::size_t Draws = 32;
+    static constexpr std::size_t Spans = 384;
+    static constexpr std::size_t Reads = 1024;
     static constexpr std::size_t Pages = 256;
-    static constexpr std::size_t ConstantPages = 2048;
-    static constexpr std::size_t Constants = 768;
-    static constexpr std::size_t Runs = 1024;
+    static constexpr std::size_t ConstantPages = 3072;
+    static constexpr std::size_t Constants = 1024;
+    static constexpr std::size_t Runs = 1536;
     static constexpr std::size_t Inputs = Draws * (MaxVertexBuffers + 1);
-    static constexpr std::size_t Known = 1024;
-    static constexpr std::size_t Writes = 64;
-    static constexpr std::size_t DataBytes = std::size_t{48} << 10u;
+    static constexpr std::size_t Known = 1536;
+    static constexpr std::size_t Writes = 96;
+    static constexpr std::size_t DataBytes = std::size_t{96} << 10u;
     static constexpr std::size_t Chunks = 8;
     using ReadBits = std::array<std::uint64_t, Reads / 64>;
 
@@ -278,7 +278,7 @@ struct Pack {
     std::array<KnownWord, Known> known;
     std::array<Span, Writes> writes;
     std::array<Written, Writes> written;
-    std::atomic<std::uint32_t> answered{0};
+    std::atomic<std::uint64_t> answered{0};
     std::uint64_t removals = 0;
     std::array<Answer, Draws> answers;
     std::array<std::uint16_t, Runs> openRuns;
@@ -348,6 +348,7 @@ public:
 
 private:
     static constexpr std::size_t PageSlots = 512;
+    static constexpr std::size_t SpanSlots = 512;
     static constexpr std::size_t ConstantSlots = 1024;
     static constexpr std::size_t MaxInputs = MaxVertexBuffers + 1;
     static constexpr std::uint16_t NoRead = 0xffffu;
@@ -360,6 +361,13 @@ private:
         std::uint8_t copies = 0;
         std::uint8_t place = 0;
         bool listed = false;
+    };
+    struct SpanEntry {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint32_t stamp = 0;
+        std::uint32_t index = 0;
+        bool vertex = false;
     };
     struct ConstantEntry {
         std::uint64_t address = 0;
@@ -451,6 +459,7 @@ private:
     std::vector<DrawChain::Served> placedSpans;
     std::vector<std::uint64_t> placedConstants;
     std::array<PageEntry, PageSlots> pageEntries{};
+    std::array<SpanEntry, SpanSlots> spanEntries{};
     std::array<ConstantEntry, ConstantSlots> constantEntries{};
 };
 

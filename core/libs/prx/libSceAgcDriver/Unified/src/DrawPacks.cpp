@@ -597,6 +597,7 @@ void Writer::begin(const Resolve::ResolvedDraw& draw, std::uint64_t allocations)
     queue = draw.operation.queue;
     if (++stamp == 0u) {
         pageEntries.fill({});
+        spanEntries.fill({});
         constantEntries.fill({});
         stamp = 1u;
     }
@@ -631,13 +632,20 @@ void Writer::Close() {
 }
 
 std::uint32_t Writer::spanFor(std::uint64_t first, std::uint64_t last, bool vertex) {
+    const auto bytes = last - first;
+    auto& entry = spanEntries[static_cast<std::size_t>(((first ^ (bytes << 32u) ^ (vertex ? 0x517cc1b727220a95ull : 0ull)) * 0x9e3779b97f4a7c15ull) >> 55u)];
+    if (entry.stamp == stamp && entry.address == first && entry.bytes == bytes && entry.vertex == vertex) return entry.index;
     for (auto index = spans; index-- > 0u;) {
         const auto& held = pack->spans[index];
-        if (held.vertex == vertex && held.address <= first && last <= held.address + held.bytes) return index;
+        if (held.vertex == vertex && held.address <= first && last <= held.address + held.bytes) {
+            entry = {first, bytes, stamp, index, vertex};
+            return index;
+        }
     }
     const auto page = first & ~(Page - 1u);
-    pack->spans[spans] = {first, last - first, vertex, memory.aliased != nullptr && memory.aliased(page, alignUp(last, Page) - page)};
+    pack->spans[spans] = {first, bytes, vertex, memory.aliased != nullptr && memory.aliased(page, alignUp(last, Page) - page)};
     pack->served[spans] = {};
+    entry = {first, bytes, stamp, spans, vertex};
     return spans++;
 }
 
@@ -971,7 +979,7 @@ bool Writer::AnswerMemory(const Reference& reference) {
     pack->answers[reference.index] = out;
     std::ranges::copy(placedSpans, pack->served.begin() + before.spansEnd);
     std::ranges::copy(placedConstants, pack->places.begin() + before.constantsEnd);
-    pack->answered.store(given | std::uint32_t{1} << reference.index, std::memory_order_release);
+    pack->answered.store(given | (std::uint64_t{1} << reference.index), std::memory_order_release);
     return true;
 }
 

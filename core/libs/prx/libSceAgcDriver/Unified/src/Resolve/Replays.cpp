@@ -36,7 +36,7 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                 live.operation = &operation;
                 live.patch = patch;
                 live.shader = dispatch || Plans::ReadsRegisters(found) ? &state.Shader() : nullptr;
-                live.registry = state.CurrentSubmission()->shaders.get();
+                live.registry = &state.CurrentSubmission()->shaders;
                 live.lookup = &Resolver::lookupProgram;
                 live.bufferUses = &Resolver::bufferUses;
                 live.imageSpan = &Resolver::decodedSpanCached;
@@ -228,7 +228,7 @@ inline void Resolver::learnPlan(BuiltDrawJob& job, const ResolvedDraw& draw) {
             source.mergedPointerRequired = program.merged && program.mergedPointerRequired;
             source.readsIndices = meshes;
             source.decodesVertex = stage != ShaderRecompiler::ShaderStage::Fragment;
-            if (job.submission == nullptr || job.submission->shaders == nullptr || lookupProgram(job.submission->shaders.get(), source.address, source.type) != program.snapshot) return refuse("program snapshot not stable");
+            if (job.submission == nullptr || job.submission->shaders == nullptr || lookupProgram(&job.submission->shaders, source.address, source.type) != program.snapshot) return refuse("program snapshot not stable");
             if (!program.nullPixel) Plans::LearnUserWords(source, job.patch, static_cast<std::uint32_t>(program.userData.size()) - (program.merged ? program.hiddenUserWords : 0u));
             sources.push_back(std::move(source));
         }

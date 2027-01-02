@@ -22,7 +22,7 @@ struct FoundPipeline {
     std::weak_ptr<void> pipeline;
     std::uint64_t shape = 0;
     bool namesBuffers = false;
-    std::unique_ptr<const FoundPipeline> before;
+    const FoundPipeline* before = nullptr;
 
     [[nodiscard]] bool Current() const noexcept { return detachments == Detachments().load(std::memory_order_acquire); }
 };
@@ -32,23 +32,47 @@ public:
     PipelineSlot() = default;
     PipelineSlot(const PipelineSlot&) noexcept {}
     PipelineSlot& operator=(const PipelineSlot&) noexcept { return *this; }
-    ~PipelineSlot() { delete held.load(std::memory_order_acquire); }
+    ~PipelineSlot() { clear(); }
 
     [[nodiscard]] const FoundPipeline* Get() const noexcept {
         const auto* const found = held.load(std::memory_order_acquire);
         return found != nullptr && found->Current() ? found : nullptr;
     }
+    template <typename... Args>
+    void Emplace(Args&&... args) const {
+        const auto* last = held.load(std::memory_order_acquire);
+        if (last != nullptr && last->Current()) return;
+        if (last == nullptr && !inlineClaimed.exchange(true, std::memory_order_acq_rel)) {
+            inlineStorage = FoundPipeline{std::forward<Args>(args)...};
+            if (held.compare_exchange_strong(last, &inlineStorage, std::memory_order_acq_rel, std::memory_order_acquire)) return;
+            inlineStorage = {};
+        }
+        Publish(std::make_unique<FoundPipeline>(std::forward<Args>(args)...));
+    }
     void Publish(std::unique_ptr<FoundPipeline> made) const noexcept {
         const auto* last = held.load(std::memory_order_acquire);
         if (last != nullptr && last->Current()) return;
-        made->before.reset(last);
+        made->before = last;
         if (held.compare_exchange_strong(last, made.get(), std::memory_order_acq_rel, std::memory_order_acquire)) static_cast<void>(made.release());
-        else static_cast<void>(made->before.release());
+        else made->before = nullptr;
     }
-    void Clear() noexcept { delete held.exchange(nullptr, std::memory_order_acq_rel); }
+    void Clear() noexcept { clear(); }
 
 private:
+    void clear() noexcept {
+        const auto* node = held.exchange(nullptr, std::memory_order_acq_rel);
+        while (node != nullptr) {
+            const auto* prev = node->before;
+            if (node != &inlineStorage) delete node;
+            node = prev;
+        }
+        inlineStorage = {};
+        inlineClaimed.store(false, std::memory_order_release);
+    }
+
     mutable std::atomic<const FoundPipeline*> held{nullptr};
+    mutable std::atomic<bool> inlineClaimed{false};
+    mutable FoundPipeline inlineStorage;
 };
 
 [[nodiscard]] bool OnBuilders();

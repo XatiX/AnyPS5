@@ -182,7 +182,7 @@ TableResolutions::Found TableResolutions::FindPrepared(const ShaderRecompiler::S
                         || !sameColumnsOnePass(entry->columns->nested, snapshot.tables.nested, false, usedContent)) continue;
                     const auto entryFound = entry->found.load(std::memory_order_relaxed);
                     const bool needsSplice = entry->held && entry->at != order.begin()
-                        && (entry->at == std::prev(order.end()) || (nextFinds > entryFound && nextFinds - entryFound >= 16u));
+                        && (entry->at == std::prev(order.end()) || (nextFinds > entryFound && nextFinds - entryFound >= 512u));
                     if (!needsSplice) {
                         const auto f = finds.fetch_add(1u, std::memory_order_relaxed) + 1u;
                         const auto c = clock.fetch_add(1u, std::memory_order_relaxed) + 1u;

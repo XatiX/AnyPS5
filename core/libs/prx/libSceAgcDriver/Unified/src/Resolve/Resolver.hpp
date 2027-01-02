@@ -124,7 +124,22 @@ private:
     std::array<std::optional<std::pair<std::uint64_t, std::uint32_t>>, LaneQueues> orderingWaits{};
 
     static std::shared_ptr<const DriverDetail::ShaderSnapshot> lookupProgram(const void* registry, std::uint64_t address, std::uint8_t type) {
-        return DriverDetail::ProgramSnapshot(*static_cast<const DriverDetail::ShaderRegistry*>(registry), address, {type});
+        const auto& shaders = *static_cast<const std::shared_ptr<const DriverDetail::ShaderRegistry>*>(registry);
+        if (shaders == nullptr) return nullptr;
+        struct CacheEntry {
+            std::weak_ptr<const DriverDetail::ShaderRegistry> registry;
+            std::uint64_t address = 0;
+            std::uint8_t type = 0;
+            std::shared_ptr<const DriverDetail::ShaderSnapshot> snapshot;
+        };
+        static FastTls<std::array<CacheEntry, 512>> cacheTls;
+        auto& entry = cacheTls.Get()[static_cast<std::size_t>((((address >> 4u) ^ (std::uint64_t{type} << 48u)) * 0x9e3779b97f4a7c15ull) >> 55u)];
+        if (entry.address == address && entry.type == type && entry.snapshot != nullptr && !entry.registry.owner_before(shaders) && !shaders.owner_before(entry.registry)) return entry.snapshot;
+        if (auto registered = DriverDetail::RegisteredProgram(*shaders, address, {type})) {
+            entry = {shaders, address, type, registered};
+            return registered;
+        }
+        return DriverDetail::ReadRawShader(address);
     }
 
     PlanAttempt attemptReplay(const Operation& operation, const ResolveInput& state, bool dispatch, bool repeated = false, const Pm4::DrawParameters* packs = nullptr);

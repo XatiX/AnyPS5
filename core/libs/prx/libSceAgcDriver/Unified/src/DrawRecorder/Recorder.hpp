@@ -707,7 +707,7 @@ private:
         std::uint64_t epoch = 0;
         std::uint64_t mapped = 0;
         std::uint32_t mappedDraws = 0;
-        std::uint32_t asked = 0;
+        std::uint64_t asked = 0;
         std::uint32_t pages = 0;
         std::uint32_t chunks = 0;
         std::uint32_t runs = 0;
@@ -738,9 +738,9 @@ private:
         std::array<std::uint64_t, DrawPacks::Pack::Constants / 64> answeredConstants{};
         std::array<DrawChain::Served, DrawPacks::Pack::Spans> served{};
         std::array<PackPlace, DrawPacks::Pack::Constants> places{};
-        static_assert(DrawPacks::Pack::Draws < 32u);
+        static_assert(DrawPacks::Pack::Draws < 64u);
         [[nodiscard]] bool Asked(std::uint32_t draw) const { return (asked >> draw & 1u) != 0u; }
-        void NoteAsked(std::uint32_t first, std::uint32_t last) { asked |= (std::uint32_t{2} << last) - (std::uint32_t{1} << first); }
+        void NoteAsked(std::uint32_t first, std::uint32_t last) { asked |= (std::uint64_t{2} << last) - (std::uint64_t{1} << first); }
     };
 
     struct MapChanges {

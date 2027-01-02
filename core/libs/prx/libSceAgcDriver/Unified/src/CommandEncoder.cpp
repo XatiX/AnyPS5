@@ -41,7 +41,7 @@ bool drainDestroys() {
     return enabled;
 }
 
-constexpr std::size_t RingBytes = std::size_t{16} << 20;
+constexpr std::size_t RingBytes = std::size_t{32} << 20;
 constexpr std::uint32_t DeferredSubmitLimit = 8u;
 constexpr std::uint32_t WrapKind = 0xffffffffu;
 constexpr std::uint32_t WorkKind = 0xfffffffeu;
@@ -129,6 +129,7 @@ struct Ring {
     alignas(64) std::atomic<std::uint64_t> tail{0};
     alignas(64) Waits::SleepFlag encoder;
     std::atomic<std::uint32_t> draining{0};
+    std::atomic<std::uint32_t> waitingRoom{0};
     std::uint64_t pendingHead = 0;
     std::uint32_t batchDepth = 0;
     std::uint64_t reserved = 0;
@@ -354,7 +355,7 @@ void runRecords(std::uint64_t until) {
         if (++batchCount >= 64u) {
             batchCount = 0;
             queue.tail.store(at, std::memory_order_seq_cst);
-            if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
+            if (queue.waitingRoom.load(std::memory_order_seq_cst) != 0u) {
                 if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
                 {
                     std::lock_guard lock(queue.wakeMutex);
@@ -364,8 +365,9 @@ void runRecords(std::uint64_t until) {
         }
     }
     queue.tail.store(at, std::memory_order_seq_cst);
-    if (queue.draining.load(std::memory_order_seq_cst) != 0u) {
-        if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
+    const bool hasRoomWaiter = queue.waitingRoom.load(std::memory_order_seq_cst) != 0u;
+    if (hasRoomWaiter || queue.draining.load(std::memory_order_seq_cst) != 0u) {
+        if (hasRoomWaiter && Waits::Enabled()) Waits::NoteWake(Waits::Kind::EncoderRoom);
         {
             std::lock_guard lock(queue.wakeMutex);
         }
@@ -465,13 +467,13 @@ void waitForRoom(std::uint64_t seen) {
     const auto sleptAt = Waits::Now();
     {
         std::unique_lock lock(queue.wakeMutex);
-        queue.draining.fetch_add(1, std::memory_order_seq_cst);
+        queue.waitingRoom.fetch_add(1, std::memory_order_seq_cst);
         if (queue.encoder.Asleep()) {
             if (Waits::Enabled()) Waits::NoteWake(Waits::Kind::Encoder);
             queue.headCv.notify_all();
         }
         queue.tailCv.wait(lock, [&] { return queue.tail.load(std::memory_order_seq_cst) != seen; });
-        queue.draining.fetch_sub(1, std::memory_order_seq_cst);
+        queue.waitingRoom.fetch_sub(1, std::memory_order_seq_cst);
     }
     Waits::NoteSleep(Waits::Kind::EncoderRoom, sleptAt);
 }
