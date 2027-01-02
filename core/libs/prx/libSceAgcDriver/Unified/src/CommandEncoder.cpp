@@ -186,6 +186,7 @@ InlineWorkSlot& inlineWork() {
 thread_local TickClock::time_point fusedBatchStart{};
 thread_local bool fusedBatchTiming = false;
 thread_local bool fusedCommandPrivate = true;
+thread_local VkCommandBuffer ownerIndependentBuffer = VK_NULL_HANDLE;
 
 PFN_vkGetDeviceProcAddr innerProc = nullptr;
 std::atomic<std::uint32_t> installs{0};
@@ -196,8 +197,12 @@ std::unordered_set<VkCommandPool>* independentPools = nullptr;
 std::unordered_set<VkCommandBuffer>* independentBuffers = nullptr;
 DrawCalls directCalls;
 
-bool onOwner() {
+bool onOwnerThread() {
     return CurrentThreadIdFast() == ownerThread.load(std::memory_order_relaxed);
+}
+
+bool onOwner() {
+    return ownerIndependentBuffer == VK_NULL_HANDLE && onOwnerThread();
 }
 
 bool fusedInline() {
@@ -597,7 +602,13 @@ void failDeferred(const char* call, VkResult result) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info) {
-    const bool own = onOwner();
+    const bool own = onOwnerThread();
+    if (isIndependentBuffer(commands)) {
+        if (!own) stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        const auto result = real<PFN_vkBeginCommandBuffer>(K_vkBeginCommandBuffer)(commands, info);
+        if (own && result == VK_SUCCESS) ownerIndependentBuffer = commands;
+        return result;
+    }
     if (own) {
         if (!activeFused.load(std::memory_order_relaxed) && policy().Fused()) {
             Drain();
@@ -618,7 +629,6 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commands, cons
         return VK_SUCCESS;
     }
     countDirect(K_vkBeginCommandBuffer);
-    if (!own && isIndependentBuffer(commands)) return real<PFN_vkBeginCommandBuffer>(K_vkBeginCommandBuffer)(commands, info);
     Drain();
     std::lock_guard lock(poolMutex());
     if (own && !isPrivateBuffer(commands)) stats().foreignBegins.fetch_add(1, std::memory_order_relaxed);
@@ -636,6 +646,10 @@ void replayBeginCommandBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL resetCommandBuffer(VkCommandBuffer commands, VkCommandBufferResetFlags flags) {
+    if (isIndependentBuffer(commands)) {
+        if (!onOwnerThread()) stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        return real<PFN_vkResetCommandBuffer>(K_vkResetCommandBuffer)(commands, flags);
+    }
     if (fusedInline()) {
         fusedCommandPrivate = isPrivateBuffer(commands);
         return callFused<K_vkResetCommandBuffer, PFN_vkResetCommandBuffer>(commands, flags);
@@ -648,7 +662,6 @@ VKAPI_ATTR VkResult VKAPI_CALL resetCommandBuffer(VkCommandBuffer commands, VkCo
         return VK_SUCCESS;
     }
     countDirect(K_vkResetCommandBuffer);
-    if (isIndependentBuffer(commands)) return real<PFN_vkResetCommandBuffer>(K_vkResetCommandBuffer)(commands, flags);
     Drain();
     std::lock_guard lock(poolMutex());
     return real<PFN_vkResetCommandBuffer>(K_vkResetCommandBuffer)(commands, flags);
@@ -663,10 +676,14 @@ void replayResetCommandBuffer(const std::byte* at) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(VkCommandBuffer commands) {
+    if (isIndependentBuffer(commands)) {
+        if (!onOwnerThread()) stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        if (ownerIndependentBuffer == commands) ownerIndependentBuffer = VK_NULL_HANDLE;
+        return real<PFN_vkEndCommandBuffer>(K_vkEndCommandBuffer)(commands);
+    }
     if (fusedInline()) return callFused<K_vkEndCommandBuffer, PFN_vkEndCommandBuffer>(commands);
     if (!onOwner()) {
         countDirect(K_vkEndCommandBuffer);
-        if (isIndependentBuffer(commands)) return real<PFN_vkEndCommandBuffer>(K_vkEndCommandBuffer)(commands);
         Drain();
         std::lock_guard lock(poolMutex());
         return real<PFN_vkEndCommandBuffer>(K_vkEndCommandBuffer)(commands);
@@ -708,6 +725,22 @@ void finishFusedSubmit() {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    const bool allIndep = count != 0u && submits != nullptr && submitsAllIndependent(count, submits);
+    if (allIndep) {
+        if (!onOwnerThread()) stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        const auto gfx = graphicsQueue.load(std::memory_order_acquire);
+        if (gfx != VK_NULL_HANDLE && queue != gfx) {
+            if (submitsWaitOnSemaphore(count, submits)) {
+                const auto queued = submitsQueued.load(std::memory_order_acquire);
+                if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
+            }
+            return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
+        }
+        const auto queued = submitsQueued.load(std::memory_order_acquire);
+        if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
+        std::lock_guard qlock(queueMutex());
+        return real<PFN_vkQueueSubmit>(K_vkQueueSubmit)(queue, count, submits, fence);
+    }
     if (queue != VK_NULL_HANDLE) {
         VkQueue expected = VK_NULL_HANDLE;
         graphicsQueue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel, std::memory_order_relaxed);
@@ -861,6 +894,22 @@ bool deferrableSubmits2(std::uint32_t count, const VkSubmitInfo2* submits) {
 
 template<std::uint32_t Kind>
 VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, std::uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
+    const bool allIndep = count != 0u && submits != nullptr && submits2AllIndependent(count, submits);
+    if (allIndep) {
+        if (!onOwnerThread()) stats().otherThread.fetch_add(1, std::memory_order_relaxed);
+        const auto gfx = graphicsQueue.load(std::memory_order_acquire);
+        if (gfx != VK_NULL_HANDLE && queue != gfx) {
+            if (submits2WaitOnSemaphore(count, submits)) {
+                const auto queued = submitsQueued.load(std::memory_order_acquire);
+                if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
+            }
+            return real<PFN_vkQueueSubmit2>(Kind)(queue, count, submits, fence);
+        }
+        const auto queued = submitsQueued.load(std::memory_order_acquire);
+        if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
+        std::lock_guard qlock(queueMutex());
+        return real<PFN_vkQueueSubmit2>(Kind)(queue, count, submits, fence);
+    }
     if (queue != VK_NULL_HANDLE) {
         VkQueue expected = VK_NULL_HANDLE;
         graphicsQueue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel, std::memory_order_relaxed);
@@ -1000,7 +1049,7 @@ VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKH
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL waitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
-    if (onOwner()) publishHead(ring());
+    if (onOwnerThread()) publishHead(ring());
     if (timeout != 0u) {
         const auto queued = submitsQueued.load(std::memory_order_acquire);
         if (submitsReplayed.load(std::memory_order_acquire) < queued) drainSubmits(queued);
@@ -1010,7 +1059,7 @@ VKAPI_ATTR VkResult VKAPI_CALL waitForFences(VkDevice device, std::uint32_t coun
 
 template<std::uint32_t Kind>
 VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
-    if (onOwner()) publishHead(ring());
+    if (onOwnerThread()) publishHead(ring());
     return real<PFN_vkWaitSemaphores>(Kind)(device, info, timeout);
 }
 
@@ -1651,7 +1700,7 @@ VKAPI_ATTR VkResult VKAPI_CALL allocateCommandBuffers(VkDevice device, const VkC
     }
     Drain();
     std::lock_guard lock(poolMutex());
-    if (!onOwner() || info == nullptr || privatePool == VK_NULL_HANDLE || device != encoderDevice) return allocate(device, info, buffers);
+    if (!onOwnerThread() || info == nullptr || privatePool == VK_NULL_HANDLE || device != encoderDevice) return allocate(device, info, buffers);
     auto moved = *info;
     moved.commandPool = privatePool;
     const auto result = allocate(device, &moved, buffers);
@@ -1668,7 +1717,10 @@ VKAPI_ATTR void VKAPI_CALL freeCommandBuffers(VkDevice device, VkCommandPool poo
         {
             std::lock_guard setLock(privateSetMutex());
             if (independentBuffers != nullptr) {
-                for (std::uint32_t index = 0; index < count; ++index) independentBuffers->erase(buffers[index]);
+                for (std::uint32_t index = 0; index < count; ++index) {
+                    if (buffers[index] == ownerIndependentBuffer) ownerIndependentBuffer = VK_NULL_HANDLE;
+                    independentBuffers->erase(buffers[index]);
+                }
             }
         }
         return release(device, pool, count, buffers);
@@ -1736,7 +1788,7 @@ struct DestroyCall<void (VKAPI_PTR*)(A...)> {
             real<Pfn>(Kind)(args...);
             return;
         }
-        if (!onOwner()) {
+        if (!onOwnerThread()) {
             stats().otherThread.fetch_add(1, std::memory_order_relaxed);
             if (drainDestroys()) {
                 Drain();
@@ -1963,7 +2015,7 @@ void AttachThisThread() {
 }
 
 bool OnRecordThread() {
-    return onOwner();
+    return onOwnerThread();
 }
 
 bool IsFused() {
@@ -2015,18 +2067,18 @@ const DrawCalls& DirectCalls() {
 }
 
 void BeginBatch() {
-    if (!onOwner()) return;
+    if (!onOwnerThread()) return;
     ++ring().batchDepth;
 }
 
 void EndBatch() {
-    if (!onOwner()) return;
+    if (!onOwnerThread()) return;
     auto& queue = ring();
     if (queue.batchDepth != 0u && --queue.batchDepth == 0u) publishHead(queue);
 }
 
 void Flush() {
-    if (!onOwner()) return;
+    if (!onOwnerThread()) return;
     if (ring().batchDepth != 0u) return;
     publishHead(ring());
 }
@@ -2045,7 +2097,7 @@ namespace {
 
 void drainSubmits(std::uint64_t target) {
     auto& queue = ring();
-    if (onOwner()) publishHead(queue);
+    if (onOwnerThread()) publishHead(queue);
     if (submitsReplayed.load(std::memory_order_acquire) >= target) return;
     stats().drains.fetch_add(1, std::memory_order_relaxed);
     const auto started = TickClock::now();
@@ -2076,7 +2128,7 @@ void drainSubmits(std::uint64_t target) {
 
 void Drain() {
     auto& queue = ring();
-    if (onOwner()) publishHead(queue);
+    if (onOwnerThread()) publishHead(queue);
     const auto head = queue.head.load(std::memory_order_seq_cst);
     if (queue.tail.load(std::memory_order_seq_cst) >= head) return;
     stats().drains.fetch_add(1, std::memory_order_relaxed);

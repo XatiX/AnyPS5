@@ -472,8 +472,14 @@ int main() {
         });
         other.join();
         Expect(allocCalls.load() == 1u && sparseCalls.load() == 1u && destroyCalls.load() == 1u && presentCalls.load() == 1u && submitCalls.load() == 2u && foreignRecordCalls.load() == 4u, "non-draining calls all executed while encoder was busy");
+        Expect(resetCmdFn(foreignCmd, 0u) == VK_SUCCESS, "owner thread independent vkResetCommandBuffer runs directly");
+        Expect(beginCmdFn(foreignCmd, &beginInfo) == VK_SUCCESS, "owner thread independent vkBeginCommandBuffer runs directly");
+        drawFn(foreignCmd, 3u, 1u, 0u, 0u);
+        Expect(endCmdFn(foreignCmd) == VK_SUCCESS, "owner thread independent vkEndCommandBuffer runs directly");
+        Expect(submitFn(settleQueue, 1u, &foreignSubmit, VK_NULL_HANDLE) == VK_SUCCESS, "owner thread independent settle queue submit runs directly");
+        Expect(submitCalls.load() == 3u && foreignRecordCalls.load() == 8u, "owner thread independent recording and submit bypassed the blocked encoder ring");
         const auto summary = CommandEncoder::Line();
-        Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread foreign recording, present, settle submit, alloc, sparse bind, fence wait, and destroy never drained the encoder");
+        Expect(says(summary, "drains 0") && says(summary, "direct 1"), "cross-thread and owner-thread independent recording, present, settle submit, alloc, sparse bind, fence wait, and destroy never drained the encoder");
         blockWork.store(false, std::memory_order_release);
         CommandEncoder::Drain();
         {
