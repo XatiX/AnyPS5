@@ -502,6 +502,7 @@ private:
     void zeroRecord(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record);
     static void flushPendingSurfaceClear(const Context& context, const std::shared_ptr<Images::Surface>& record);
     void startCleared(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record, bool deferAttachmentClear = false, bool clobberGhosts = true);
+    void startOverwritten(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record);
     static void clearRecord(const Context& context, Graphics::Recorder& recorder, Images::VulkanSurface& surface, const VkClearColorValue& value);
     void maybeDumpRecord(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::Surface>& record, std::uint64_t program, std::uint32_t writtenLevel = 0);
     void censusDepth(const Context& context, Graphics::Recorder& recorder, const std::shared_ptr<Images::DepthRecord>& record, std::uint64_t program);

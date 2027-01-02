@@ -858,7 +858,7 @@ struct BlockGraph {
                 return;
             }
             const auto& term = infos[pos].terminator;
-            if (term.loopHeader || term.kind == TerminatorKind::IndirectBranch || term.kind == TerminatorKind::Unsupported) {
+            if (term.kind == TerminatorKind::IndirectBranch || term.kind == TerminatorKind::Unsupported) {
                 disallowReachability = true;
                 return;
             }
@@ -937,11 +937,10 @@ struct BlockGraph {
         CollectConjuncts(predicate, conjuncts, conjunctPending);
         dfsState.assign(nodes.size(), 0u);
         stack.clear();
-        bool cyclic = false;
         bool escapes = false;
         stack.emplace_back(0u, 0u);
         dfsState[0] = 1u;
-        while (!stack.empty() && !cyclic) {
+        while (!stack.empty() && !escapes) {
             auto& [blockIdx, next] = stack.back();
             const auto& successors = nodes[blockIdx]->Successors();
             if (next == 0u && successors.empty() && blockIdx != storeIdx) escapes = true;
@@ -957,14 +956,12 @@ struct BlockGraph {
                 const auto* mask = harmlessMask[blockIdx];
                 if (std::find(conjuncts.begin(), conjuncts.end(), mask) != conjuncts.end()) continue;
             }
-            const auto seen = dfsState[succIdx];
-            if (seen == 1u) cyclic = true;
-            else if (seen == 0u) {
+            if (dfsState[succIdx] == 0u) {
                 dfsState[succIdx] = 1u;
                 stack.emplace_back(succIdx, 0u);
             }
         }
-        return !cyclic && !escapes && dfsState[storeIdx] != 0u;
+        return !escapes && dfsState[storeIdx] != 0u;
     }
 };
 
@@ -1204,7 +1201,6 @@ void ProveImageOverwrites(IrProgram& program, const std::array<std::uint32_t, 3>
 
     BlockGraph graph;
     graph.InitNodes(program);
-    if (graph.AnyCycle()) return;
 
     const auto& memoryInfo = program.Resources().memoryInfo;
     std::vector<std::vector<CandidateWrite>> writesByCandidate(candidates.size());

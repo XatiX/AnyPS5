@@ -41,6 +41,37 @@ inline void DrawRecorder::startCleared(const Context& context, Graphics::Recorde
     totals.recordsStartedCleared++;
 }
 
+inline void DrawRecorder::startOverwritten(const Context& context, Graphics::Recorder& recorder, Images::SurfaceTable& table, Images::Surface& record) {
+    auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record.device.get());
+    if (vulkan == nullptr || vulkan->Compressed() || record.state == Images::State::Ready) return;
+    const std::array range{std::pair{record.key.address, record.key.bytes}};
+    RouteMemory::StartGpuContent(range);
+    const auto commands = recorder.Commands();
+    const bool reused = vulkan->TakeRecycled() || vulkan->Initialized();
+    constexpr VkPipelineStageFlags2 OverwriteStages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = reused ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    barrier.srcAccessMask = reused ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0u;
+    barrier.dstStageMask = OverwriteStages;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = vulkan->Image();
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
+    Sync2::RecordImageBarrier(context, commands, barrier);
+    vulkan->SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+    vulkan->SetInitialized();
+    recorder.Keep(record.device);
+    table.MarkReady(record, Events::Shared().Serial(), Events::GpuWrites().Serial());
+    if (!pendingGhosts.empty()) {
+        const std::pair<std::uint64_t, std::uint64_t> cleared{record.key.address, record.key.bytes};
+        clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&cleared, 1u));
+    }
+    totals.recordsStartedCleared++;
+}
+
 inline void DrawRecorder::clearRecord(const Context& context, Graphics::Recorder& recorder, Images::VulkanSurface& surface, const VkClearColorValue& value) {
     auto* vulkan = &surface;
     const auto commands = recorder.Commands();
@@ -92,7 +123,8 @@ inline bool DrawRecorder::isProvenOverwrite(const Resolve::ResolvedDraw& dispatc
     if (stage.program.variant == nullptr || request.resource >= stage.program.variant->info.info.images.size()) return miss("no-variant-res");
     const auto& image = stage.program.variant->info.info.images[request.resource];
     if (!image.overwrite.proved || !image.written || image.read || image.atomic || image.atomic64) return miss(!image.overwrite.proved ? "not-proved" : image.read ? "also-read" : "atomic-or-unwritten");
-    if (surface.bytes == 0u || surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) || surface.mips != 1u || surface.depth > 1u || surface.samples > 1u || Graphics::IsBlockCompressed(surface.format) || holdsBlockTexels(surface)) return miss("surface-shape");
+    const bool dimOk = surface.dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) || (surface.dimension == static_cast<std::uint32_t>(Graphics::TextureDimension::k2DArray) && surface.depth <= 1u);
+    if (surface.bytes == 0u || !dimOk || surface.mips != 1u || surface.depth > 1u || surface.samples > 1u || Graphics::IsBlockCompressed(surface.format) || holdsBlockTexels(surface)) return miss("surface-shape");
     const auto decoded = Graphics::TryDecodeTextureResource(request.words);
     if (decoded.rejection != nullptr || decoded.resource.dccAddress != 0u || decoded.resource.mipCount != 1u || decoded.resource.baseLevel != 0u || decoded.resource.baseArray != 0u || decoded.resource.depthOrLastArray != 0u) return miss(decoded.resource.dccAddress != 0u ? "dcc" : "desc-shape");
     if (!ShaderRecompiler::ImageOverwriteCovers(image.overwrite, dispatch.overwriteDispatch, surface.width, surface.height)) return miss("not-covered");
@@ -283,7 +315,8 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context
         record = table->Create(surface, request.words, why, true);
         created = record != nullptr;
         const bool clearNew = !wide && (replaced || provenOverwrite || (directWrite && !holdsBlockTexels(surface) && writtenByCard(surface)) || (speculativeTable && skippedGpuNewer));
-        if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
+        if (provenOverwrite && !wide && record != nullptr && context.recorder != nullptr) startOverwritten(context, *context.recorder, *table, *record);
+        else if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
         record = table->Seed(record);
         if (record != nullptr) {
             if (context.recorder != nullptr) {

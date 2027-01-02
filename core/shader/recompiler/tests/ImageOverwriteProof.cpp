@@ -343,6 +343,86 @@ void PackedCoordinates() {
     Require(!ImageOverwriteCovers(proof, Grid(8193, 113), 1600, 900), "packed coordinates past 65535 are accepted");
 }
 
+void LoopBeforeStore() {
+    Kernel kernel;
+    auto& entry = *kernel.block;
+    auto& header = kernel.program.CreateBlock();
+    auto& body = kernel.program.CreateBlock();
+    auto& after = kernel.program.CreateBlock();
+    for (auto* block : {&header, &body, &after}) kernel.program.BlockOrder().push_back(block);
+    entry.AddSuccessor(&header);
+    header.AddPredecessor(&entry);
+    header.AddSuccessor(&body);
+    header.AddSuccessor(&after);
+    body.AddPredecessor(&header);
+    body.AddSuccessor(&header);
+    header.AddPredecessor(&body);
+    after.AddPredecessor(&header);
+    auto& infos = kernel.program.Metadata().blockInfo;
+    infos[0].terminator.kind = TerminatorKind::Branch;
+    infos[0].terminator.trueBlock = header.Id();
+    BlockInfo headerInfo;
+    headerInfo.id = header.Id();
+    headerInfo.terminator.kind = TerminatorKind::ConditionalBranch;
+    headerInfo.terminator.loopHeader = true;
+    headerInfo.terminator.trueBlock = body.Id();
+    headerInfo.terminator.falseBlock = after.Id();
+    infos.push_back(headerInfo);
+    BlockInfo bodyInfo;
+    bodyInfo.id = body.Id();
+    bodyInfo.terminator.kind = TerminatorKind::Branch;
+    bodyInfo.terminator.trueBlock = header.Id();
+    infos.push_back(bodyInfo);
+    BlockInfo afterInfo;
+    afterInfo.id = after.Id();
+    afterInfo.terminator.kind = TerminatorKind::Return;
+    infos.push_back(afterInfo);
+    const auto image = kernel.Image(ImageResourceClass::Storage, true, false);
+    kernel.block = &after;
+    kernel.Store(image, kernel.Tiled(0, 3), kernel.Tiled(1, 3), kernel.Bool(true));
+    Require(kernel.Prove(image).proved, "a store after a loop that every path reaches is not proved");
+}
+
+void StoreInZeroTripLoop() {
+    Kernel kernel;
+    auto& entry = *kernel.block;
+    auto& header = kernel.program.CreateBlock();
+    auto& body = kernel.program.CreateBlock();
+    auto& after = kernel.program.CreateBlock();
+    for (auto* block : {&header, &body, &after}) kernel.program.BlockOrder().push_back(block);
+    entry.AddSuccessor(&header);
+    header.AddPredecessor(&entry);
+    header.AddSuccessor(&body);
+    header.AddSuccessor(&after);
+    body.AddPredecessor(&header);
+    body.AddSuccessor(&header);
+    header.AddPredecessor(&body);
+    after.AddPredecessor(&header);
+    auto& infos = kernel.program.Metadata().blockInfo;
+    infos[0].terminator.kind = TerminatorKind::Branch;
+    infos[0].terminator.trueBlock = header.Id();
+    BlockInfo headerInfo;
+    headerInfo.id = header.Id();
+    headerInfo.terminator.kind = TerminatorKind::ConditionalBranch;
+    headerInfo.terminator.loopHeader = true;
+    headerInfo.terminator.trueBlock = body.Id();
+    headerInfo.terminator.falseBlock = after.Id();
+    infos.push_back(headerInfo);
+    BlockInfo bodyInfo;
+    bodyInfo.id = body.Id();
+    bodyInfo.terminator.kind = TerminatorKind::Branch;
+    bodyInfo.terminator.trueBlock = header.Id();
+    infos.push_back(bodyInfo);
+    BlockInfo afterInfo;
+    afterInfo.id = after.Id();
+    afterInfo.terminator.kind = TerminatorKind::Return;
+    infos.push_back(afterInfo);
+    const auto image = kernel.Image(ImageResourceClass::Storage, true, false);
+    kernel.block = &body;
+    kernel.Store(image, kernel.Tiled(0, 3), kernel.Tiled(1, 3), kernel.Bool(true));
+    Require(!kernel.Prove(image).proved, "a store inside a loop that can run zero times is proved");
+}
+
 }
 
 int main() {
@@ -367,6 +447,8 @@ int main() {
         EmptyGrid();
         FullGroupsPartialDispatch();
         ThreadLimitOnEveryAxis();
+        LoopBeforeStore();
+        StoreInZeroTripLoop();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "image overwrite proof: %s\n", error.what());
         return 1;
