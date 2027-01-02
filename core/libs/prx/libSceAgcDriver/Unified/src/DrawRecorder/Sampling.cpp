@@ -43,7 +43,7 @@ inline bool DrawRecorder::readsClearedDepth(const std::array<std::uint32_t, 8>& 
 }
 
 inline bool DrawRecorder::bindGpuImage(const Context& context, const Resolve::StageProgram& program, const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string& refusal, const SampledHoist* hoist) {
-    if ((requests.image.flags & Heap::RequestFlag::Inactive) == 0u) {
+    if (!requests.samplerOnly && (requests.image.flags & Heap::RequestFlag::Inactive) == 0u) {
         std::shared_ptr<const void> owner;
         std::shared_ptr<Images::Surface> record;
         std::shared_ptr<Images::DepthRecord> depthRecord;

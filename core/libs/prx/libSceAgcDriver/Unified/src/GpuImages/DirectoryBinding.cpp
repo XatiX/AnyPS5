@@ -47,6 +47,8 @@ Directory::Recheck Directory::checkEntry(const Key& key, Entry& entry, std::uint
     const auto oldSource = entry.bound.source;
     const bool oldHadCurrent = static_cast<bool>(entry.bound.current);
     Recheck outcome = Recheck::Refreshed;
+    fresh.slot = entry.requests.samplerOnly ? 0u : fresh.slot;
+    fresh.samplerSlot = entry.requests.samplerVariant != 0u ? entry.requests.samplerVariant : fresh.samplerSlot;
     if (fresh.slot == entry.bound.slot && fresh.samplerSlot == entry.bound.samplerSlot) {
         unindexLiveSpan(entry.bound, entry.noBacking);
         if (fresh.owner != entry.bound.owner || fresh.slotOwner != entry.bound.slotOwner || fresh.samplerOwner != entry.bound.samplerOwner) held.push_back({serial, std::move(entry.bound)});
@@ -161,8 +163,10 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
             value.fault = RefusedFault;
             ++counts.refusals;
         } else {
-            value.slot = result.slot;
-            value.samplerSlot = result.samplerSlot;
+            value.slot = requests.samplerOnly ? 0u : result.slot;
+            value.samplerSlot = requests.samplerVariant != 0u ? requests.samplerVariant : result.samplerSlot;
+            result.slot = value.slot;
+            result.samplerSlot = value.samplerSlot;
         }
         if (entries.size() >= Capacity()) static_cast<void>(evictOldest(Capacity() / 2u));
         auto insertion = entries.size() >= Capacity() ? Graphics::DeviceImageKeys::Insertion::Full : keys.Insert(streamKey.key, value);
@@ -185,7 +189,7 @@ std::size_t Directory::BindInOrder(const KeySet& set, const Binder& binder, std:
             retired.erase(previous);
         }
         indexSource(streamKey.key, result.source, static_cast<bool>(result.current));
-        const bool noBacking = refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
+        const bool noBacking = refused || requests.settled || requests.samplerOnly || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
         if (const auto existing = entries.find(streamKey.key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
         auto& stored = entries[streamKey.key];
         stored = {std::move(result), requests, now, true, events, noBacking};

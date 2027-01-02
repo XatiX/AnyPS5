@@ -1417,6 +1417,60 @@ void testReadyColorImages(const Fixture& served) {
     Expect(directory.BindReady(readyAt(thirdAddress, 13u), binder, 3u) == 0u && !directory.Present(GpuImages::KeyMovedTo(first, thirdAddress)), "ready: a key was bound for an image that has no record");
 }
 
+void testTableImageAndSamplerSplit(const Fixture& served) {
+    const auto uses = GpuImages::UsesOf(InfoOf(served), served.capture->snapshot);
+    Expect(!uses.empty(), "table split: served stage produced no uses");
+    const auto tableImageUse = GpuImages::Use{uses[0].interfaceId, Bindless::TableImageKeyClass, {}};
+    const auto imageKey = KeyOf(served, 0u, tableImageUse);
+    GpuImages::KeyRequests imageRequests;
+    std::string refusal;
+    Expect(GpuImages::RequestsFor(imageKey, imageRequests, refusal), "table split: TableImageKeyClass was refused: " + refusal);
+    Expect(!imageRequests.samplerOnly && !imageRequests.sampled && (imageRequests.samplerVariant & Bindless::SamplerVariant::OpaqueWhite) != 0u, "table split: TableImageKeyClass did not compute OpaqueWhite variant without sampler");
+
+    const std::array<std::uint32_t, 4> validSampler{0u, 0u, 0u, 0u};
+    const auto samplerKey = Bindless::MakeSamplerKey(imageRequests.samplerVariant, validSampler);
+    GpuImages::KeyRequests samplerRequests;
+    Expect(GpuImages::RequestsFor(samplerKey, samplerRequests, refusal), "table split: TableSamplerKeyClass was refused: " + refusal);
+    Expect(samplerRequests.samplerOnly && samplerRequests.sampled && (samplerRequests.sampler.flags & Heap::RequestFlag::TableSampler) != 0u, "table split: TableSamplerKeyClass did not mark samplerOnly/TableSampler");
+
+    std::array<std::uint32_t, 4> unnormalizedSampler{1u << 15u, 0u, 0u, 0u};
+    const auto badSamplerKey = Bindless::MakeSamplerKey(0u, unnormalizedSampler);
+    Expect(!GpuImages::RequestsFor(badSamplerKey, samplerRequests, refusal), "table split: unnormalized TableSamplerKeyClass was not refused");
+
+    GpuImages::Directory directory(16u, 64u);
+    std::uint32_t imageBinds = 0;
+    std::uint32_t samplerBinds = 0;
+    const GpuImages::Directory::Binder binder = [&](const GpuImages::KeyRequests& requests, GpuImages::Bound& out, std::string&) {
+        if (requests.samplerOnly) {
+            ++samplerBinds;
+            out.samplerSlot = 42u;
+            out.samplerOwner = std::make_shared<int>(42);
+            return true;
+        }
+        ++imageBinds;
+        out.slot = 17u;
+        out.owner = std::make_shared<int>(17);
+        out.current = [] { return true; };
+        return true;
+    };
+    directory.Want(imageKey, true);
+    directory.Want(samplerKey, true);
+    Expect(directory.Bind(binder, 8u) == 2u, "table split: directory did not bind image and sampler keys");
+    Expect(imageBinds == 1u && samplerBinds == 1u, "table split: unexpected bind counts");
+    const auto imageBucket = directory.Keys().BucketOf(imageKey);
+    const auto samplerBucket = directory.Keys().BucketOf(samplerKey);
+    Expect(imageBucket.has_value() && samplerBucket.has_value(), "table split: bound keys missing from table");
+    const auto& tableWords = directory.Keys().Words();
+    const auto readValue = [&](std::uint32_t bucket) {
+        const auto base = static_cast<std::size_t>(bucket) * Abi::BucketWords;
+        return std::array<std::uint32_t, 4>{tableWords[base + Abi::SlotWord], tableWords[base + Abi::ModeWord], tableWords[base + Abi::FaultWord], tableWords[base + Abi::SamplerSlotWord]};
+    };
+    const auto imageValue = readValue(*imageBucket);
+    const auto samplerValue = readValue(*samplerBucket);
+    Expect(imageValue[0] == 17u && imageValue[3] == imageRequests.samplerVariant, "table split: TableImageKeyClass value did not publish slot and samplerVariant");
+    Expect(samplerValue[0] == 0u && samplerValue[3] == 42u, "table split: TableSamplerKeyClass value did not publish zero image slot and samplerSlot");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "atomic-formats") {
@@ -1452,6 +1506,7 @@ int main(int argc, char** argv) {
         testSlotOwnerHeldUntilRelease(*served);
         testReadyImages(*served);
         testReadyColorImages(*served);
+        testTableImageAndSamplerSplit(*served);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: threw %s\n", error.what());
         return 1;

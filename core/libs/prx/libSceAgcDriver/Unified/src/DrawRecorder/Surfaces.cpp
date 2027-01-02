@@ -166,7 +166,6 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context
     if (table == nullptr) return refuse("no surface table");
     if (!supportedTargetSamples(color)) return refuse("multisampled target");
     if (color.staged) return refuse("staged target");
-    if (color.depthSlice != 0u) return refuse("target slice of a volume");
     std::string ownedWhy;
     const auto ownedResource = targetSurfaceResource(color);
     const auto ownedKey = Images::KeyOf(ownedResource, ownedWhy);
@@ -193,7 +192,8 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::targetRecord(const Context
         ownedVulkan = dynamic_cast<Images::VulkanSurface*>(owned->device.get());
         if (ownedVulkan == nullptr) return refuse("target surface without a Vulkan image");
     }
-    view = ownedVulkan->AttachmentView(color.format, color.mip, containingLayer + ownedResource.baseArray + color.arraySlice, std::max(color.layers, 1u), ownedWhy);
+    const auto baseLayer = containingLayer + ownedResource.baseArray + (color.volume || color.depth > 1u ? color.depthSlice : color.arraySlice);
+    view = ownedVulkan->AttachmentView(color.format, color.mip, baseLayer, std::max(color.layers, 1u), ownedWhy);
     if (view == VK_NULL_HANDLE) return refuse(ownedWhy);
     return owned;
 }

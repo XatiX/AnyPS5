@@ -179,7 +179,7 @@ inline std::optional<Heap::ResolvedSampler> Resolver::sampler(const Heap::SlotRe
         Graphics::BorderColor color{};
         const bool captured = (request.flags & Heap::RequestFlag::TableColor) != 0u;
         if (captured) std::ranges::copy(std::span(request.words).last(4), color.begin());
-        const auto found = context->samplerCache->Get(*context, std::span<const std::uint32_t>(request.words).first(4), (request.flags & Heap::RequestFlag::Compare) != 0u, (request.flags & Heap::RequestFlag::Unnormalized) != 0u, true, false, std::nullopt, captured ? &color : nullptr, (request.flags & Heap::RequestFlag::Scaled) != 0u);
+        const auto found = context->samplerCache->Get(*context, std::span<const std::uint32_t>(request.words).first(4), (request.flags & Heap::RequestFlag::Compare) != 0u, (request.flags & Heap::RequestFlag::Unnormalized) != 0u, (request.flags & Heap::RequestFlag::TableSampler) == 0u, (request.flags & Heap::RequestFlag::IntegerBorder) != 0u, std::nullopt, captured ? &color : nullptr, (request.flags & Heap::RequestFlag::Scaled) != 0u);
         if (found == nullptr) return std::nullopt;
         return Heap::ResolvedSampler{reinterpret_cast<std::uint64_t>(found->Handle()), found};
     } catch (const std::exception& error) {

@@ -194,6 +194,32 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
     }
     ShaderMemory shaderMemory(memory, &nothingPending, nullptr, nullptr, &nothingPending);
     const bool hasFragment = std::ranges::any_of(programs, [](const DriverDetail::DrawProgram& program) { return program.binary.stage == Stage::Fragment; });
+    std::vector<std::uint32_t> pushOffsets(programs.size(), 0u);
+    std::vector<std::uint32_t> budgets(programs.size(), 0u);
+    const auto finalizeStage = [&](std::size_t index, Stage stage, std::uint32_t pushOffset, std::span<const std::uint32_t> userData, StageProgram& built) -> bool {
+        const auto& result = built.result;
+        std::vector<ShaderRecompiler::VertexAttribute> attributes = result->vertexAttributes;
+        for (auto& attribute : attributes) {
+            const auto& live = vertexInfos[index];
+            if (!live.has_value() || attribute.location >= live->resources.size()) {
+                reason = "vertex attribute without live vertex info";
+                return false;
+            }
+            const auto& fields = live->resources[attribute.location].fields;
+            if (fields[3] != attribute.resource.fields[3] || (fields[1] >> 16u) != (attribute.resource.fields[1] >> 16u)) {
+                reason = "vertex format differs from the template";
+                return false;
+            }
+            attribute.resource = live->resources[attribute.location];
+        }
+        built.stage = stage;
+        built.codeAddress = programs[index].binary.codeAddress;
+        built.pushOffset = result->pushConstants.empty() ? 0u : pushOffset;
+        built.vertexAttributes = std::move(attributes);
+        built.vertexKey = vertexInfos[index].has_value() ? VertexFormatHash(*vertexInfos[index]) : 0u;
+        FormGpuKeys(built, userData);
+        return true;
+    };
     std::uint32_t pushCursor = 0;
     for (std::size_t i = 0; i < programs.size(); ++i) {
         const auto& program = programs[i];
@@ -208,6 +234,8 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
             return false;
         }
         const auto budget = Graphics::StagePushBudget(Graphics::StagePushLimit(state.stages, pushCursor, state.depthRemap.mode != 0u), pushCursor, stage, inputs.fixedSlots, hasFragment);
+        pushOffsets[i] = pushCursor;
+        budgets[i] = budget;
         ShaderRecompiler::RecompileRequest request{
             program.binary,
             {Graphics::StageWaveSize(state.stages, stage), program.firstUserSgpr, program.userData, std::nullopt, stage == Stage::Fragment ? std::optional(decode.pixel) : std::nullopt, vertexInfos[i], memory, DriverDetail::RegisteredFloatMode(*program.snapshot)},
@@ -218,29 +246,53 @@ bool BuildPrograms(const ProgramInputs& inputs, const DrawFacts& facts, ProgramS
         lap(PhaseDecode);
         StageProgram built;
         if (!materializeStage(inputs, request, *program.snapshot, program.codeOffset, budget, shaderMemory, out, lap, built, reason)) return false;
-        const auto& result = built.result;
-        std::vector<ShaderRecompiler::VertexAttribute> attributes = result->vertexAttributes;
-        for (auto& attribute : attributes) {
-            const auto& live = vertexInfos[i];
-            if (!live.has_value() || attribute.location >= live->resources.size()) {
-                reason = "vertex attribute without live vertex info";
-                return false;
-            }
-            const auto& fields = live->resources[attribute.location].fields;
-            if (fields[3] != attribute.resource.fields[3] || (fields[1] >> 16u) != (attribute.resource.fields[1] >> 16u)) {
-                reason = "vertex format differs from the template";
-                return false;
-            }
-            attribute.resource = live->resources[attribute.location];
-        }
-        built.stage = stage;
-        built.codeAddress = program.binary.codeAddress;
-        built.pushOffset = result->pushConstants.empty() ? 0u : pushCursor;
-        built.vertexAttributes = std::move(attributes);
-        built.vertexKey = vertexInfos[i].has_value() ? VertexFormatHash(*vertexInfos[i]) : 0u;
-        FormGpuKeys(built, request.context.userData);
+        if (!finalizeStage(i, stage, pushCursor, request.context.userData, built)) return false;
         out.stages.push_back(std::move(built));
         pushCursor += static_cast<std::uint32_t>(out.stages.back().result->pushConstants.size());
+    }
+    auto meshIndex = programs.size();
+    for (std::size_t i = 0; i < programs.size() && meshIndex == programs.size(); ++i) {
+        if (programs[i].binary.stage == Stage::Mesh && decode.roles[i] != Role::GeometryBack) meshIndex = i;
+    }
+    const bool meshPair = !state.rectList && state.stages.mesh && out.stages.size() == 2u && out.stages[0].stage == Stage::Mesh && out.stages[1].stage == Stage::Fragment && meshIndex < programs.size();
+    std::uint32_t meshLayerLocation = ShaderRecompiler::BarycentricEmulationLayout::NoLocation;
+    if (meshPair) {
+        meshLayerLocation = out.stages.back().result->meshLayerLocation;
+    } else if (!out.stages.empty() && out.stages.back().result->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) {
+        reason = "pixel shader reads Layer behind a mesh shader without a paired mesh stage";
+        return false;
+    }
+    std::optional<ShaderRecompiler::MeshBarycentricLayout> meshBarycentrics;
+    if (!out.stages.empty() && out.stages.back().result->barycentricEmulation.active && state.stages.path == Graphics::ShaderPath::Geometry) {
+        if (!meshPair || !inputs.target.mesh.has_value()) {
+            reason = "pixel shader reads barycentrics on mesh path without a paired mesh stage";
+            return false;
+        }
+        meshBarycentrics = ShaderRecompiler::MeshBarycentricLayoutOf(*out.stages.back().result);
+    }
+    if (meshPair && (out.stages[meshIndex].result->meshLayerLocation != meshLayerLocation || (meshBarycentrics.has_value() && out.stages[meshIndex].result->meshBarycentrics != meshBarycentrics))) {
+        const auto& program = programs[meshIndex];
+        const auto pushBytes = out.stages[meshIndex].result->pushConstants.size();
+        const auto exports = out.stages[meshIndex].result->parameterExports;
+        ShaderRecompiler::RecompileRequest request{
+            program.binary,
+            {Graphics::StageWaveSize(state.stages, Stage::Mesh), program.firstUserSgpr, program.userData, std::nullopt, std::nullopt, vertexInfos[meshIndex], memory, DriverDetail::RegisteredFloatMode(*program.snapshot)},
+            inputs.target,
+            {0, 0, pushOffsets[meshIndex], budgets[meshIndex]},
+            ShaderRecompiler::GraphicsCompileContext{program.firstUserSgpr, linked, Graphics::StageMeshConfiguration(state.stages, Stage::Mesh), state.stages.tessellation, {facts.indexAddress, facts.indexCount, facts.indexSize, facts.instanceCount}, meshBarycentrics, false, meshLayerLocation},
+        };
+        StageProgram rebuilt;
+        if (!materializeStage(inputs, request, *program.snapshot, program.codeOffset, budgets[meshIndex], shaderMemory, out, lap, rebuilt, reason)) return false;
+        if (rebuilt.result->pushConstants.size() != pushBytes || rebuilt.result->parameterExports != exports) {
+            reason = "pairing mesh shader changed push constants or parameter exports";
+            return false;
+        }
+        if (rebuilt.result->meshLayerLocation != meshLayerLocation || (meshBarycentrics.has_value() && rebuilt.result->meshBarycentrics != meshBarycentrics)) {
+            reason = "rebuilt mesh shader did not match pixel shader Layer or barycentric layout";
+            return false;
+        }
+        if (!finalizeStage(meshIndex, Stage::Mesh, pushOffsets[meshIndex], request.context.userData, rebuilt)) return false;
+        out.stages[meshIndex] = std::move(rebuilt);
     }
     captureBorderColors(inputs.queue, out);
     appendMaterializedReads(out.memory, initialMemory, out.decodeReads);

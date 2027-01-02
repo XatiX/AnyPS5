@@ -361,8 +361,116 @@ bool Served(const ShaderRecompiler::RecompileResult* result, const ShaderRecompi
     return result != nullptr && result->bindlessHeap && Materializer::BindlessServesTables(compiled.info, compiled.stage);
 }
 
+namespace {
+
+bool integerTextureFormat(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_B8G8R8A8_SINT:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+            return true;
+        default: return false;
+    }
+}
+
+bool fourComponentTextureFormat(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_USCALED: case VK_FORMAT_R8G8B8A8_SSCALED: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_SNORM_PACK32: case VK_FORMAT_A2B10G10R10_USCALED_PACK32: case VK_FORMAT_A2B10G10R10_SSCALED_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_USCALED: case VK_FORMAT_R16G16B16A16_SSCALED: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
+            return true;
+        default: return false;
+    }
+}
+
+bool keepsOpaqueWhite(const ShaderRecompiler::ImageResource& mode, const Graphics::GuestTextureResource& resource, VkFormat format) {
+    const auto component = [](std::uint8_t dstSel) { return dstSel >= 4u && dstSel <= 7u; };
+    const bool native = mode.conversionFormat == ShaderRecompiler::IrBufferFormat::Invalid && mode.packedFormat == ShaderRecompiler::IrBufferFormat::Invalid && !mode.depthBits;
+    return native && fourComponentTextureFormat(format) && component(resource.dstSelX) && component(resource.dstSelY) && component(resource.dstSelZ) && component(resource.dstSelW);
+}
+
+}
+
 bool RequestsFor(const Key& key, KeyRequests& out, std::string& refusal) {
     out = {};
+    const auto samplerClass = key[Abi::SamplerClassWord];
+    if (samplerClass == Bindless::TableSamplerKeyClass) {
+        namespace Variant = Bindless::SamplerVariant;
+        const auto variant = key[Bindless::SamplerVariantWord];
+        std::array<std::uint32_t, Abi::SamplerWords> words{};
+        std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, words.begin());
+        if (Graphics::BorderColorTableIndex(words).has_value()) {
+            refusal = "border color table sampler";
+            return false;
+        }
+        if ((variant & Variant::PointFilter) != 0u) words[2] = Heap::PointFilterWord(words[2]);
+        if ((words[0] & (1u << 15u)) != 0u) {
+            refusal = "unnormalized table sampler";
+            return false;
+        }
+        if (const auto reduction = (words[0] >> 29u) & 3u; reduction == 1u || reduction == 2u) {
+            refusal = "reducing table sampler";
+            return false;
+        }
+        const std::array<std::uint32_t, 3> clamps{words[0] & 7u, (words[0] >> 3u) & 7u, (words[0] >> 6u) & 7u};
+        if (std::ranges::any_of(clamps, [](std::uint32_t clamp) { return clamp == 4u || clamp == 5u || clamp == 7u; })) {
+            refusal = "unsupported border clamp table sampler";
+            return false;
+        }
+        const bool border = std::ranges::find(clamps, 6u) != clamps.end();
+        if (border && (words[3] >> 30u) == 2u && (variant & Variant::OpaqueWhite) == 0u) {
+            refusal = "opaque white border table sampler";
+            return false;
+        }
+        if (border && (variant & Variant::NumericMismatch) != 0u) {
+            refusal = "numeric mismatch border table sampler";
+            return false;
+        }
+        if (Graphics::SingleLevelSamplerWords(words, true, false).has_value()) {
+            refusal = "aniso override table sampler";
+            return false;
+        }
+        const bool integerBorder = border && (variant & Variant::IntegerView) != 0u;
+        try {
+            const auto descriptor = Graphics::DecodeSamplerResource(words, false, false, integerBorder);
+            if (Graphics::Sampler::ReadsOpaqueBlackBorder(descriptor)) {
+                refusal = "opaque black border table sampler";
+                return false;
+            }
+            if (Graphics::Sampler::ShaderAppliesLodBias(descriptor)) {
+                refusal = "lod bias table sampler";
+                return false;
+            }
+            if (descriptor.disableDegamma && (variant & Variant::Srgb) != 0u) {
+                refusal = "disable degamma srgb table sampler";
+                return false;
+            }
+        } catch (const std::exception& error) {
+            refusal = error.what();
+            return false;
+        }
+        out.samplerOnly = true;
+        out.sampled = true;
+        out.sampler.kind = Heap::SamplerKind;
+        out.sampler.flags = Heap::RequestFlag::Sampler | Heap::RequestFlag::TableSampler;
+        if ((variant & Variant::Compare) != 0u) out.sampler.flags |= Heap::RequestFlag::Compare;
+        if ((variant & Variant::PointFilter) != 0u) out.sampler.flags |= Heap::RequestFlag::Point;
+        if (integerBorder) out.sampler.flags |= Heap::RequestFlag::IntegerBorder;
+        std::copy_n(words.begin(), Abi::SamplerWords, out.sampler.words.begin());
+        return true;
+    }
     const auto id = static_cast<std::uint64_t>(key[Abi::InterfaceWord]) | (static_cast<std::uint64_t>(key[Abi::InterfaceWord + 1u]) << 32u);
     const auto found = Materializer::FindBindlessInterface(id);
     if (found == nullptr) {
@@ -381,6 +489,7 @@ bool RequestsFor(const Key& key, KeyRequests& out, std::string& refusal) {
     out.mode = *match.mode;
     if (mode.constantSwizzle) {
         out.settled = true;
+        if (samplerClass == Bindless::TableImageKeyClass) out.samplerVariant = Bindless::SamplerVariant::NoSampler;
         return true;
     }
     if (found->image.resourceClass != ShaderRecompiler::ImageResourceClass::Sampled) {
@@ -405,8 +514,30 @@ bool RequestsFor(const Key& key, KeyRequests& out, std::string& refusal) {
     if (found->image.depthCompare) Heap::PromoteCompareLineWords(out.image.words);
     if (mode.conversionFormat != ShaderRecompiler::IrBufferFormat::Invalid || mode.depthBits) out.image.words[3] = (out.image.words[3] & ~0xfffu) | ShaderRecompiler::ShaderImageIdentitySwizzle;
     if (Heap::NullImageWords(out.image.words)) out.image.flags = Heap::RequestFlag::Inactive;
-    const auto samplerClass = key[Abi::SamplerClassWord];
     if (samplerClass == Bindless::NoSamplerClass) return true;
+    if (samplerClass == Bindless::TableImageKeyClass) {
+        namespace Variant = Bindless::SamplerVariant;
+        std::uint32_t variant = 0u;
+        if (mode.depthCompare) variant |= Variant::Compare;
+        if (Materializer::RequiresPointSampler(mode)) variant |= Variant::PointFilter;
+        if ((out.image.flags & Heap::RequestFlag::Inactive) == 0u) {
+            try {
+                const auto resource = Graphics::DecodeTextureResource(out.image.words);
+                const auto format = Graphics::ResolveTextureFormat(resource.format);
+                const bool integerImage = mode.numericClass == ShaderRecompiler::IrTextureNumericClass::Uint || mode.numericClass == ShaderRecompiler::IrTextureNumericClass::Sint;
+                const bool integerView = mode.conversionFormat == ShaderRecompiler::IrBufferFormat::Invalid && !mode.depthBits && integerTextureFormat(format);
+                if (integerView) variant |= Variant::IntegerView;
+                if (integerView != integerImage) variant |= Variant::NumericMismatch;
+                if (keepsOpaqueWhite(mode, resource, format)) variant |= Variant::OpaqueWhite;
+                if (Graphics::IsSrgbTextureFormat(resource.format)) variant |= Variant::Srgb;
+            } catch (const std::exception& error) {
+                refusal = error.what();
+                return false;
+            }
+        }
+        out.samplerVariant = variant;
+        return true;
+    }
     if (samplerClass != Bindless::TableSamplerClass && samplerClass != Bindless::DirectSamplerClass) {
         refusal = "unknown sampler class";
         return false;

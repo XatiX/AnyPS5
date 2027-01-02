@@ -24,6 +24,8 @@ inline constexpr std::uint32_t UintView = 256u;
 inline constexpr std::uint32_t Compare = 512u;
 inline constexpr std::uint32_t Unnormalized = 1024u;
 inline constexpr std::uint32_t Scaled = 2048u;
+inline constexpr std::uint32_t IntegerBorder = 4096u;
+inline constexpr std::uint32_t TableSampler = 8192u;
 inline constexpr std::uint32_t MipShift = 16u;
 }
 

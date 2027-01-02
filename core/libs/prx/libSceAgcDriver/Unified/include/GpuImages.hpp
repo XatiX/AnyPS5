@@ -74,6 +74,8 @@ void Apply(ShaderRecompiler::RecompileRequest& request, std::uint64_t codeAddres
 struct KeyRequests {
     std::uint32_t mode = 0;
     bool settled = false;
+    bool samplerOnly = false;
+    std::uint32_t samplerVariant = 0;
     Heap::SlotRequest image;
     bool sampled = false;
     Heap::SlotRequest sampler;

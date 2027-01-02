@@ -150,8 +150,10 @@ bool Directory::bindKey(const Key& key, Wanting wanting, const Binder& binder, s
         value.samplerSlot = 0u;
         ++counts.refusals;
     } else {
-        value.slot = result.slot;
-        value.samplerSlot = result.samplerSlot;
+        value.slot = requests.samplerOnly ? 0u : result.slot;
+        value.samplerSlot = requests.samplerVariant != 0u ? requests.samplerVariant : result.samplerSlot;
+        result.slot = value.slot;
+        result.samplerSlot = value.samplerSlot;
     }
     auto insertion = keys.Insert(key, value);
     if (insertion == Graphics::DeviceImageKeys::Insertion::Full && purge() != 0u) insertion = keys.Insert(key, value);
@@ -169,7 +171,7 @@ bool Directory::bindKey(const Key& key, Wanting wanting, const Binder& binder, s
         retired.erase(previous);
     }
     indexSource(key, result.source, static_cast<bool>(result.current));
-    const bool noBacking = refused || requests.settled || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
+    const bool noBacking = refused || requests.settled || requests.samplerOnly || (requests.image.flags & Heap::RequestFlag::Inactive) != 0u;
     if (const auto existing = entries.find(key); existing != entries.end()) unindexLiveSpan(existing->second.bound, existing->second.noBacking);
     auto& stored = entries[key];
     stored = {std::move(result), requests, now, false, 0u, noBacking};
