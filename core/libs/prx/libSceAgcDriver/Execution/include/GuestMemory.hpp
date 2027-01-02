@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #if ANYPS5_UNIFIED
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include <shared_mutex>
 #endif
 #include <optional>
@@ -408,7 +409,7 @@ private:
 };
 GpuMutexType& GpuMutex();
 #if ANYPS5_UNIFIED
-std::shared_mutex& SubmitGate();
+PrimedSharedMutex& SubmitGate();
 #endif
 void SetGpuMutexBlockHookForTest(void (*hook)());
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);

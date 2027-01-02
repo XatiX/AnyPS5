@@ -4996,8 +4996,8 @@ std::uint32_t GpuLockThreadTag() {
 }
 
 #if ANYPS5_UNIFIED
-std::shared_mutex& SubmitGate() {
-    static auto* gate = new std::shared_mutex;
+PrimedSharedMutex& SubmitGate() {
+    static auto* gate = new PrimedSharedMutex;
     return *gate;
 }
 
