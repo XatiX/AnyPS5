@@ -19,6 +19,9 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
     const auto isQuiet = [&](std::uint8_t page) {
         return (use.quietRenewPages[page / 64u] >> (page % 64u) & 1u) != 0u;
     };
+    const auto isDirty = [&](std::uint8_t page) {
+        return (use.dirtyRenewPages[page / 64u] >> (page % 64u) & 1u) != 0u;
+    };
     bool wrote = false;
     for (; use.renewed < end; ++use.renewed) {
         const auto& constant = pack.constants[use.renewed];
@@ -28,17 +31,22 @@ inline void DrawRecorder::renewPack(Hand& hand, const DrawPacks::Pack& pack, std
             continue;
         }
         bool allQuiet = constant.pageRefsCount != 0u;
+        bool anyDirty = false;
         for (std::uint8_t i = 0; i < constant.pageRefsCount; ++i) {
-            if (!isQuiet(pack.constantPages[constant.pageRefsBegin + i])) {
+            const auto page = pack.constantPages[constant.pageRefsBegin + i];
+            if (!isQuiet(page)) allQuiet = false;
+            if (isDirty(page)) {
+                anyDirty = true;
                 allQuiet = false;
                 break;
             }
         }
         if (allQuiet) continue;
-        if (!events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u)) {
-            const bool constQuiet = (pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u && corePages.QuietIn(constant.address, constant.bytes);
+        if (!anyDirty) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> constSpan{{{constant.address, constant.bytes}}};
-            if (constQuiet || (renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, false))) continue;
+            const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(constSpan, renewFloor, 32u, false);
+            const bool constQuiet = checked || ((pack.unquietConstants[use.renewed / 64u] >> (use.renewed % 64u) & 1u) == 0u && corePages.QuietIn(constant.address, constant.bytes));
+            if (constQuiet && !events.ChangedSincePrecise(constant.address, constant.bytes, pack.stamp, 0u)) continue;
         }
         std::memcpy(held.data() + (constant.device - ringAddress), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(constant.address)), constant.bytes);
         ++packCounts.renewed;
@@ -87,7 +95,7 @@ inline bool DrawRecorder::collectBlockExactReads(Hand& hand, const DrawPacks::Pa
         const auto limit = std::min(draw.imageBegin, draw.uses.size());
         for (std::size_t index = 0; index < limit; ++index) {
             const auto& use = draw.uses[index];
-            if (use.size != 0u && (index < draw.targetBegin || index >= draw.targetEnd)) hand.chainExact.emplace_back(use.address, use.size);
+            if (use.size != 0u && !use.write && (index < draw.targetBegin || index >= draw.targetEnd)) hand.chainExact.emplace_back(use.address, use.size);
         }
         if (includeDecodeReads) hand.chainExact.insert(hand.chainExact.end(), draw.decodeReads.begin(), draw.decodeReads.end());
     };
@@ -246,18 +254,27 @@ inline bool DrawRecorder::askAnswered(Hand& hand, const Context& context, Graphi
     };
     bool stoppedAtHold = false;
     auto stop = tryEnd(last, stoppedAtHold);
-    if (stop && stoppedAtHold && last > source.index && use.runDraws == source.index && !holdAt(source.index, false).has_value()) {
-        std::uint32_t lo = source.index;
-        std::uint32_t hi = last - 1u;
-        while (lo < hi) {
-            const auto mid = lo + (hi - lo + 1u) / 2u;
-            if (!holdAt(mid, false).has_value()) lo = mid;
-            else hi = mid - 1u;
+    if (stop && stoppedAtHold && last > source.index && use.runDraws == source.index) {
+        const auto passesPrefix = [&](std::uint32_t endDraw) {
+            const auto& endEntry = pack.draws[endDraw];
+            const auto endRanges = std::span(pack.ranges).subspan(from.runsEnd, endEntry.runsEnd - from.runsEnd);
+            if (*stop == DrawPacks::BlockStop::Uploads) return !RouteMemory::UploadsPendingNowOverlappingRanges(endRanges);
+            if (*stop == DrawPacks::BlockStop::Stores) return !queuedStoresTouch(recorder, endRanges);
+            return !holdAt(endDraw, false).has_value();
+        };
+        if (passesPrefix(source.index)) {
+            std::uint32_t lo = source.index;
+            std::uint32_t hi = last - 1u;
+            while (lo < hi) {
+                const auto mid = lo + (hi - lo + 1u) / 2u;
+                if (passesPrefix(mid)) lo = mid;
+                else hi = mid - 1u;
+            }
+            use.answeredSpans = before.spans;
+            use.answeredConstants = before.constants;
+            last = lo;
+            stop = tryEnd(last, stoppedAtHold);
         }
-        use.answeredSpans = before.spans;
-        use.answeredConstants = before.constants;
-        last = lo;
-        stop = tryEnd(last, stoppedAtHold);
     }
     if (stop) {
         ++packCounts.stops[static_cast<std::size_t>(*stop)];
@@ -413,21 +430,32 @@ inline std::optional<DrawPacks::BlockStop> DrawRecorder::askOpen(Hand& hand, con
         auto& core = MemoryCore::Get();
         const auto& pages = core.Pages();
         const auto floor = core.BusyCheckFloor();
-        for (auto at = from.runsEnd; at < to.runsEnd; ++at) {
-            const auto& run = pack.runs[at];
-            if (!run.settles) continue;
-            const auto bytes = run.end - run.begin;
-            if (pages.QuietIn(run.begin, bytes)) continue;
-            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> runSpan{{{run.begin, bytes}}};
-            if (floor != 0u && pages.AlreadyCheckedIn(runSpan, floor, CleanConsumePageLimit, true, true) && core.BusyCheckFloor() == floor) continue;
-            if (holdsGpuResults(recorder, run.begin, bytes)) {
-                if (run.reads) return DrawPacks::BlockStop::Changed;
-                const bool liveGpu = !pages.NoGpuOwnedIn(run.begin, bytes) || gpuPending(run.begin, bytes) || recorder.PendingWriteOverlaps(run.begin, static_cast<std::size_t>(bytes));
-                if (!liveGpu) {
-                    if (!pages.NoDirtyIn(runSpan, CleanConsumePageLimit)) hand.blockChanged.emplace_back(run.begin, bytes);
+        bool batchSettled = false;
+        if (floor != 0u) {
+            hand.chainSpans.clear();
+            for (auto at = from.runsEnd; at < to.runsEnd; ++at) {
+                const auto& run = pack.runs[at];
+                if (run.settles) hand.chainSpans.emplace_back(run.begin, run.end - run.begin);
+            }
+            batchSettled = hand.chainSpans.empty() || (pages.AlreadyCheckedIn(hand.chainSpans, floor, CleanConsumePageLimit, true, true) && core.BusyCheckFloor() == floor);
+        }
+        if (!batchSettled) {
+            for (auto at = from.runsEnd; at < to.runsEnd; ++at) {
+                const auto& run = pack.runs[at];
+                if (!run.settles) continue;
+                const auto bytes = run.end - run.begin;
+                const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> runSpan{{{run.begin, bytes}}};
+                if (floor != 0u && pages.AlreadyCheckedIn(runSpan, floor, CleanConsumePageLimit, true, true) && core.BusyCheckFloor() == floor) continue;
+                if (pages.QuietIn(run.begin, bytes)) continue;
+                if (holdsGpuResults(recorder, run.begin, bytes)) {
+                    if (run.reads) return DrawPacks::BlockStop::Changed;
+                    const bool liveGpu = !pages.NoGpuOwnedIn(run.begin, bytes) || gpuPending(run.begin, bytes) || recorder.PendingWriteOverlaps(run.begin, static_cast<std::size_t>(bytes));
+                    if (!liveGpu) {
+                        if (!pages.NoDirtyIn(runSpan, CleanConsumePageLimit)) hand.blockChanged.emplace_back(run.begin, bytes);
+                    }
+                } else {
+                    hand.blockChanged.emplace_back(run.begin, bytes);
                 }
-            } else {
-                hand.blockChanged.emplace_back(run.begin, bytes);
             }
         }
         for (auto at = openFrom; at < openEnd; ++at) {
@@ -553,11 +581,16 @@ inline void DrawRecorder::askPack(Hand& hand, const Context& context, Graphics::
     const bool checkEvents = use.pages < to.pagesEnd && (!use.older || use.renews) && Events::Shared().StoredSerial() > pack.stamp;
     for (auto at = use.pages; at < to.pagesEnd; ++at) {
         if ((!use.older || use.renews) && packPageCurrent(recorder, pack.pages[at], pack.stamp, checkPendingWrites, checkEvents)) {
-            if (use.renews && !Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
-                const bool quiet = (pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes);
+            if (use.renews) {
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> pageSpan{{{pack.pages[at].address, pack.pages[at].bytes}}};
-                if (quiet || (renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, false))) {
-                    use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
+                const bool checked = renewFloor != 0u && corePages.AlreadyCheckedIn(pageSpan, renewFloor, 256u, false);
+                const bool quiet = checked || ((pack.copiedUnquiet[at / 64u] >> (at % 64u) & 1u) == 0u && corePages.QuietIn(pack.pages[at].address, pack.pages[at].bytes));
+                if (quiet) {
+                    if (!Events::Shared().ChangedSincePrecise(pack.pages[at].address, pack.pages[at].bytes, pack.stamp, 0u)) {
+                        use.quietRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
+                    }
+                } else if (pack.pages[at].bytes == DrawPacks::Page) {
+                    use.dirtyRenewPages[at / 64u] |= std::uint64_t{1} << (at % 64u);
                 }
             }
             continue;
@@ -767,7 +800,10 @@ inline const DrawPacks::Draw* DrawRecorder::packedDraw(Hand& hand, const Context
         use.sentWritten = 0;
         use.changed = false;
         if (wasChanged) use.changedPages = {};
-        if (wasRenews) use.quietRenewPages = {};
+        if (wasRenews) {
+            use.quietRenewPages = {};
+            use.dirtyRenewPages = {};
+        }
         if (wasMixed) use.askedReads = {};
         if (wasFailed) use.failedReads = {};
         use.askedSpans = {};

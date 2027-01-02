@@ -58,11 +58,13 @@ bool PageTable::QuietIn(std::uint64_t address, std::uint64_t bytes) const {
         if (region == nullptr) return false;
         const auto slot = slotOf(page);
         const auto stop = slot + static_cast<std::size_t>(std::min<std::uint64_t>(end - page, RegionPages - slot));
-        for (auto at = slot; at < stop;) {
-            const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
-            const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
-            if ((region->faulted[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
-            at += span;
+        if (region->openingPages.load(std::memory_order_acquire) != 0u || region->faultedPages.load(std::memory_order_acquire) != 0u) {
+            for (auto at = slot; at < stop;) {
+                const auto span = std::min<std::size_t>(stop - at, 64u - at % 64u);
+                const auto mask = (span == 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << span) - 1u) << (at % 64u);
+                if ((region->faulted[at / 64].load(std::memory_order_acquire) & mask) != 0u) return false;
+                at += span;
+            }
         }
         if (region->watchedPages.load(std::memory_order_acquire) != 0u) {
             for (auto at = slot; at < stop;) {
