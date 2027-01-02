@@ -24,6 +24,7 @@ public:
     PendingRanges& operator=(const PendingRanges&) = delete;
 
     void Note(std::uint64_t address, std::uint64_t bytes);
+    void NoteBatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     bool Drop(std::uint64_t address, std::uint64_t bytes);
     void Drop(std::span<const std::pair<std::uint64_t, std::uint64_t>> dropped);
     [[nodiscard]] bool Overlaps(std::uint64_t address, std::uint64_t bytes) const;

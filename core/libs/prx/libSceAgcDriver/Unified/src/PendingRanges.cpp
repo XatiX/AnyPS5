@@ -57,6 +57,27 @@ void PendingRanges::Note(std::uint64_t address, std::uint64_t bytes) {
     count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
 }
 
+void PendingRanges::NoteBatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (ranges.empty()) return;
+    std::lock_guard lock(mutex);
+    std::size_t added = 0;
+    bool addedWide = false;
+    for (const auto& [address, bytes] : ranges) {
+        if (bytes == 0u) continue;
+        const Range range{address, address + bytes};
+        if (isWide(range)) {
+            wide.push_back(range);
+            addedWide = true;
+        } else {
+            const auto last = (range.end - 1u) / UnitBytes;
+            for (auto unit = range.begin / UnitBytes; unit <= last; ++unit) hold(bucketOf(unit), range);
+        }
+        ++added;
+    }
+    if (addedWide) wideCount.store(wide.size(), std::memory_order_release);
+    if (added != 0u) count.store(count.load(std::memory_order_relaxed) + added, std::memory_order_release);
+}
+
 bool PendingRanges::Drop(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0u) return false;
     std::lock_guard lock(mutex);

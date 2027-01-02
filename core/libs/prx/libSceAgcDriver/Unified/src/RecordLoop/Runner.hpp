@@ -92,6 +92,8 @@ private:
     void convertArgumentsAhead(VulkanDevice& device, const Item& item);
     class Row;
     void passInRow(VulkanDevice& device, const Item& item);
+    void passRowLabels(VulkanDevice& device, const RecordQueue& waiting, std::size_t place, std::size_t end);
+    void flushRowLabels();
     bool drawChained(VulkanDevice& device, const Item& item);
     void draw(VulkanDevice& device, const Item& item);
     void sealPassWrites(VulkanDevice& device);
@@ -153,6 +155,8 @@ private:
     std::uint32_t rowLabels = 0;
     std::uint32_t rowSampleDumps = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> rowSampleRanges;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> rowPendingBatch;
+    std::vector<Labels::SmallLabel> rowLabelBatch;
     std::uint64_t countersSerial = 0;
     std::uint64_t lastSubmission = 0;
     std::uint64_t handedFloor = 0;

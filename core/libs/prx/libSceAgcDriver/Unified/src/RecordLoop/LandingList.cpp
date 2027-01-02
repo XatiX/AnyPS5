@@ -40,7 +40,37 @@ inline void LandingList::Clear() {
     raised.clear();
     results = nullptr;
     labels = false;
+    invalidateOpenLabels();
     dropSamples();
+}
+
+inline void LandingList::invalidateOpenLabels() {
+    if (++openLabelGeneration == 0u) {
+        openLabels.fill({});
+        openLabelGeneration = 1u;
+    }
+}
+
+inline void LandingList::trackOpenLabel(std::uint64_t address, std::size_t size, std::size_t entryIndex) {
+    if (entryIndex > std::numeric_limits<std::uint32_t>::max()) {
+        invalidateOpenLabels();
+        return;
+    }
+    if (size == 4u && (address & 3u) == 0u) {
+        const auto slot = static_cast<std::size_t>((address >> 2u) & (OpenLabelSlots - 1u));
+        openLabels[slot] = {address, static_cast<std::uint32_t>(entryIndex), openLabelGeneration};
+        return;
+    }
+    if (size == 8u && (address & 7u) == 0u) {
+        const auto key = address | 1u;
+        const auto first = static_cast<std::size_t>((address >> 2u) & (OpenLabelSlots - 1u));
+        const auto second = (first + 1u) & (OpenLabelSlots - 1u);
+        const OpenLabelSlot tracked{key, static_cast<std::uint32_t>(entryIndex), openLabelGeneration};
+        openLabels[first] = tracked;
+        openLabels[second] = tracked;
+        return;
+    }
+    invalidateOpenLabels();
 }
 
 inline void LandingList::dropSamples() {
@@ -53,26 +83,64 @@ inline void LandingList::dropSamples() {
 inline void LandingList::AddLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
     std::uint64_t value = 0;
     if (!bytes.empty()) std::memcpy(&value, bytes.data(), bytes.size());
+    const auto index = entries.size();
     entries.push_back({address, value, static_cast<std::uint32_t>(bytes.size()), 0u, static_cast<std::uint8_t>(opcode), Kind::Label});
+    trackOpenLabel(address, bytes.size(), index);
 }
 
-inline bool LandingList::UpdateTrailingLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
+inline bool LandingList::UpdateOpenLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
     if (entries.empty()) return false;
-    auto& back = entries.back();
-    if (back.kind != Kind::Label || back.address != address || back.length != bytes.size()) return false;
+    std::size_t entryIndex = 0;
+    bool matched = false;
+    if (bytes.size() == 4u && (address & 3u) == 0u) {
+        const auto slot = static_cast<std::size_t>((address >> 2u) & (OpenLabelSlots - 1u));
+        const auto& held = openLabels[slot];
+        if (held.generation == openLabelGeneration && held.key == address) {
+            entryIndex = held.entry;
+            matched = true;
+        }
+    } else if (bytes.size() == 8u && (address & 7u) == 0u) {
+        const auto key = address | 1u;
+        const auto first = static_cast<std::size_t>((address >> 2u) & (OpenLabelSlots - 1u));
+        const auto second = (first + 1u) & (OpenLabelSlots - 1u);
+        const auto& heldFirst = openLabels[first];
+        const auto& heldSecond = openLabels[second];
+        if (heldFirst.generation == openLabelGeneration && heldSecond.generation == openLabelGeneration && heldFirst.key == key && heldSecond.key == key && heldFirst.entry == heldSecond.entry) {
+            entryIndex = heldFirst.entry;
+            matched = true;
+        }
+    } else {
+        const auto& back = entries.back();
+        if (back.kind == Kind::Label && back.address == address && back.length == bytes.size()) {
+            entryIndex = entries.size() - 1u;
+            matched = true;
+        }
+    }
+    if (!matched) return false;
+    auto& previous = entries[entryIndex];
+    if (previous.kind != Kind::Label || previous.address != address || previous.length != bytes.size()) return false;
     std::uint64_t value = 0;
     if (!bytes.empty()) std::memcpy(&value, bytes.data(), bytes.size());
-    back.value = value;
-    back.opcode = static_cast<std::uint8_t>(opcode);
+    if (entryIndex + 1u == entries.size()) {
+        previous.value = value;
+        previous.opcode = static_cast<std::uint8_t>(opcode);
+        return true;
+    }
+    previous.kind = Kind::Gone;
+    const auto replacement = entries.size();
+    entries.push_back({address, value, static_cast<std::uint32_t>(bytes.size()), 0u, static_cast<std::uint8_t>(opcode), Kind::Label});
+    trackOpenLabel(address, bytes.size(), replacement);
     return true;
 }
 
 inline void LandingList::AddBytes(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode) {
+    invalidateOpenLabels();
     entries.push_back({address, payload.size(), static_cast<std::uint32_t>(bytes.size()), 0u, static_cast<std::uint8_t>(opcode), Kind::Bytes});
     payload.insert(payload.end(), bytes.begin(), bytes.end());
 }
 
 inline void LandingList::AddSamples(std::uint64_t address, const Record::SampleLanding& landing, std::uint32_t blocks) {
+    invalidateOpenLabels();
     if (samples == nullptr) {
         samples = landing.slots;
         Record::NoteLandingsAwaited();
@@ -82,6 +150,7 @@ inline void LandingList::AddSamples(std::uint64_t address, const Record::SampleL
 }
 
 inline void LandingList::AddStamp(const Graphics::Context& context, std::uint64_t address, std::uint32_t bytes, std::uint32_t opcode, Stamp stamp) {
+    invalidateOpenLabels();
     if (results == nullptr) {
         device = context.device;
         results = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
@@ -92,6 +161,7 @@ inline void LandingList::AddStamp(const Graphics::Context& context, std::uint64_
 }
 
 inline bool LandingList::AddInterrupt(std::uint32_t queue, std::uint32_t interrupt) {
+    invalidateOpenLabels();
     const Raised now{interrupt, entries.size(), TickClock::now()};
     entries.push_back({queue, interrupt, 0u, 0u, 0u, Kind::Interrupt});
     const auto same = std::ranges::find(raised, interrupt, &Raised::interrupt);

@@ -17,10 +17,10 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
     if (!inStream && !wide && !census && openList != nullptr) {
         auto& recorder = *context.recorder;
         const auto tail = recorder.OpenCompletionTail();
-        if (openListRecorder == recorder.Id() && openListTail == tail && tail.first != 0u && openList->UpdateTrailingLabel(address, bytes, storeOpcode)) {
+        if (openListRecorder == recorder.Id() && openListTail == tail && tail.first != 0u && openList->UpdateOpenLabel(address, bytes, storeOpcode)) {
             static_cast<void>(Labels::Table().Note(address, bytes, MemoryCore::Get().BusyCheckFloor()));
-            noteLabelChange(!inRow);
             if (inRow) owesWake = true;
+            else noteLabelChange(true);
             if (bytes.size() >= 4u) {
                 std::uint64_t value = 0;
                 std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
@@ -34,8 +34,8 @@ inline void Runner::storeBytes(const Graphics::Context& context, std::uint64_t a
     }
     notePendingLabel(address, bytes.size());
     const auto stamp = Labels::Table().Note(address, bytes, MemoryCore::Get().BusyCheckFloor());
-    noteLabelChange(!inRow);
     if (inRow) owesWake = true;
+    else noteLabelChange(true);
     if (bytes.size() >= 4u) {
         std::uint64_t value = 0;
         std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
@@ -263,6 +263,67 @@ inline void Runner::raise(const Graphics::Context& context, std::uint32_t interr
         return;
     }
     if (list->AddInterrupt(queue, interrupt)) totals().interruptsJoined.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void Runner::flushRowLabels() {
+    if (!rowPendingBatch.empty()) {
+        pendingLabels().NoteBatch(rowPendingBatch);
+        rowPendingBatch.clear();
+    }
+    if (!rowLabelBatch.empty()) {
+        Labels::Table().NoteSmallBatch(rowLabelBatch, MemoryCore::Get().BusyCheckFloor());
+        rowLabelBatch.clear();
+    }
+}
+
+inline void Runner::passRowLabels(VulkanDevice& device, const RecordQueue& waiting, std::size_t place, std::size_t end) {
+    for (std::size_t at = place; at < end && !rowBrokeDispatch; ++at) {
+        const auto& item = waiting.At(at);
+        if (!item.operation.plainRelease && (item.words.empty() || !Pm4::PlainRelease(item.words))) {
+            rowBrokeDispatch = true;
+            Record::BreakDispatchChain();
+        }
+    }
+    try {
+        const auto& context = device.graphicsContextRef();
+        static const bool census = ReadbackAhead::CensusOn();
+        const bool captureEvents = Record::CapturesLoopEvents();
+        const bool tracing = FrameTimeline::Tracing();
+        auto* list = landingList(context, Joining::Label, 0u);
+        std::shared_ptr<LandingList> alone;
+        if (list == nullptr) {
+            alone = LandingList::Make();
+            list = alone.get();
+        }
+        for (std::size_t at = place; at < end; ++at) {
+            const auto& item = waiting.At(at);
+            const auto& operation = item.operation;
+            storeOpcode = operation.opcode;
+            if (captureEvents) captureLoopEvent("label store", operation, operation.address, operation.value, 's');
+            const auto size = std::min<std::size_t>(static_cast<std::size_t>(operation.size), sizeof(operation.value));
+            const auto bytes = std::as_bytes(std::span(&operation.value, 1u)).first(size);
+            if (census || !list->UpdateOpenLabel(operation.address, bytes, operation.opcode)) {
+                rowPendingBatch.emplace_back(operation.address, size);
+                list->AddLabel(operation.address, bytes, operation.opcode);
+            }
+            rowLabelBatch.push_back({operation.address, operation.value, static_cast<std::uint32_t>(size)});
+            if (size >= 4u) {
+                recent[recentNext++ % recent.size()] = {operation.address, size, operation.value};
+                if (tracing) FrameTimeline::Trace(FrameTimeline::Event::LabelRecorded, operation.address, operation.value);
+            }
+        }
+        owesWake = true;
+        owesSubmit = true;
+        rowLabels += static_cast<std::uint32_t>(end - place);
+        if (alone != nullptr) {
+            flushRowLabels();
+            Record::AfterLandings([alone = std::move(alone)] { alone->Land(TickClock::now()); });
+            totals().labelsAtOnce.fetch_add(end - place, std::memory_order_relaxed);
+        }
+    } catch (const std::exception& error) {
+        Record::RefuseUnrecorded("loop operation", 0, std::string("record loop threw: ") + error.what());
+        totals().refused.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 inline void Runner::store(VulkanDevice& device, const Item& item) {

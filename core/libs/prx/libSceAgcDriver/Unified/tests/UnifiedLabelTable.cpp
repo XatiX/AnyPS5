@@ -182,9 +182,33 @@ void testWaitOnAFreshStoreNeedsNoCheck() {
     Expect(!sources.OwnStore(0x8000, 1u, latest()), "the processor's label is remembered when others are dropped");
 }
 
+void testSmallBatchMatchesSequentialNotes() {
+    LabelTable table;
+    const std::array<SmallLabel, 4> batch{{
+        {0xb000, 0x11111111u, 4u},
+        {0xb008, 0x0000002200000033ull, 8u},
+        {0xb000, 0x44444444u, 4u},
+        {0xb00c, 0x55555555u, 4u},
+    }};
+    const auto before = table.Serial();
+    table.NoteSmallBatch(batch, 19u);
+    Expect(table.Serial() == before + batch.size(), "small batch advances serial once per label");
+    const auto first = table.Latest(0xb000, 4);
+    Expect(first && first->value == 0x44444444u && first->floor == 19u && first->stamp == before + 3u, "repeated address keeps newest batch value and stamp");
+    const auto low = table.Latest(0xb008, 4);
+    const auto high = table.Latest(0xb00c, 4);
+    Expect(low && low->value == 0x33u && high && high->value == 0x55555555u && high->stamp == before + 4u, "later 4-byte overwrite splits an earlier 8-byte batch label");
+    Expect(!table.Latest(0xb008, 8).has_value(), "split 8-byte label does not rejoin mismatched stamps");
+    const std::array<SmallLabel, 1> intact{{0xb020, 0x0000007700000088ull, 8u}};
+    table.NoteSmallBatch(intact, 21u);
+    const auto wide = table.Latest(0xb020, 8);
+    Expect(wide && wide->value == 0x0000007700000088ull && wide->floor == 21u, "8-byte batch label joins both words with writer floor");
+}
+
 }
 
 int main() {
+    testSmallBatchMatchesSequentialNotes();
     testASignalCarriesTheFloorOfItsWriter();
     testStoresAfterASubmission();
     testWaitOnAFreshStoreNeedsNoCheck();

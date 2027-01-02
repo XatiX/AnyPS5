@@ -119,9 +119,27 @@ void testStoreIsSeen() {
     Expect(seen, "a range that is no longer pending has its store visible");
 }
 
+void testNoteBatch() {
+    PendingRanges pending;
+    constexpr auto Wide = PendingRanges::UnitBytes * PendingRanges::NarrowUnits * 2u;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 5> batch{{
+        {0x3000, 4},
+        {0x3000, 4},
+        {0x303c, 8},
+        {0x3000, 0},
+        {0x200000, Wide},
+    }};
+    pending.NoteBatch(batch);
+    Expect(pending.Size() == 4u, "batch skips empty ranges and counts duplicates");
+    Expect(pending.Overlaps(0x3000, 4) && pending.Overlaps(0x3040, 4) && pending.Overlaps(0x200000 + Wide - 1u, 1), "batch notes narrow, straddling, and wide ranges");
+    Expect(pending.Drop(0x3000, 4) && pending.Overlaps(0x3000, 4) && pending.Drop(0x3000, 4) && !pending.Overlaps(0x3000, 4), "duplicate batch ranges refcount cleanly");
+    Expect(pending.Drop(0x303c, 8) && pending.Drop(0x200000, Wide) && pending.Size() == 0u, "all batched ranges drop cleanly");
+}
+
 }
 
 int main() {
+    testNoteBatch();
     testEdges();
     testEqualRanges();
     testWideRanges();

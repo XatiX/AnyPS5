@@ -84,6 +84,28 @@ std::uint64_t LabelTable::Note(std::uint64_t address, std::span<const std::byte>
     return stamp;
 }
 
+void LabelTable::NoteSmallBatch(std::span<const SmallLabel> labels, std::uint64_t floor) {
+    if (labels.empty()) return;
+    std::lock_guard lock(mutex);
+    auto stamp = serial.load(std::memory_order_relaxed);
+    for (const auto& label : labels) {
+        ++stamp;
+        const auto mark = markOf(stamp, false);
+        const auto bytes = std::min<std::size_t>(label.size, sizeof(label.value));
+        if (bytes == sizeof(std::uint32_t)) {
+            wordAt(label.address).Push(mark, static_cast<std::uint32_t>(label.value), floor);
+        } else if (bytes == sizeof(std::uint64_t)) {
+            wordAt(label.address).Push(mark, static_cast<std::uint32_t>(label.value), floor);
+            wordAt(label.address + sizeof(std::uint32_t)).Push(mark, static_cast<std::uint32_t>(label.value >> 32u), floor);
+        } else {
+            for (std::size_t offset = 0; offset + sizeof(std::uint32_t) <= bytes; offset += sizeof(std::uint32_t)) {
+                wordAt(label.address + offset).Push(mark, static_cast<std::uint32_t>(label.value >> (offset * 8u)), floor);
+            }
+        }
+    }
+    serial.store(stamp, std::memory_order_release);
+}
+
 std::uint64_t LabelTable::ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t floor) {
     std::lock_guard lock(mutex);
     const auto stamp = serial.load(std::memory_order_relaxed) + 1u;

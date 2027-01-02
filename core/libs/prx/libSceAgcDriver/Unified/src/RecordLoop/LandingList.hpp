@@ -37,7 +37,7 @@ public:
     [[nodiscard]] bool TakesFirstLabel() { return !std::exchange(labels, true); }
 
     void AddLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
-    [[nodiscard]] bool UpdateTrailingLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
+    [[nodiscard]] bool UpdateOpenLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
     void AddBytes(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t opcode);
     void AddSamples(std::uint64_t address, const Record::SampleLanding& landing, std::uint32_t blocks);
     void AddStamp(const Graphics::Context& context, std::uint64_t address, std::uint32_t bytes, std::uint32_t opcode, Stamp stamp);
@@ -107,9 +107,21 @@ private:
     void landInterrupt(std::size_t at, TickClock::time_point done) const;
     void finishStores(std::size_t end);
     void finishStamp(Stamp& stamp, std::optional<std::uint64_t> value) const;
+    static constexpr std::size_t OpenLabelSlots = 128;
+
+    struct OpenLabelSlot {
+        std::uint64_t key = 0;
+        std::uint32_t entry = 0;
+        std::uint32_t generation = 0;
+    };
+
+    void invalidateOpenLabels();
+    void trackOpenLabel(std::uint64_t address, std::size_t size, std::size_t entryIndex);
     void dropSamples();
 
     std::vector<Entry> entries;
+    std::array<OpenLabelSlot, OpenLabelSlots> openLabels{};
+    std::uint32_t openLabelGeneration = 1;
     std::vector<std::byte> payload;
     std::vector<Stamp> stamps;
     std::vector<Raised> raised;

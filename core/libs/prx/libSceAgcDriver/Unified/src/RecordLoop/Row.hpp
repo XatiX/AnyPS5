@@ -24,11 +24,9 @@ public:
     Row& operator=(const Row&) = delete;
     ~Row() {
         runner.rowBrokeDispatch = false;
+        runner.flushRowLabels();
         flushRowCounters();
-        if (std::exchange(runner.owesWake, false)) {
-            Wake();
-            notifyLabelWaiters();
-        }
+        if (std::exchange(runner.owesWake, false)) noteLabelChange(true);
     }
 
     [[nodiscard]] std::span<const Record::RunDraw> Draws() const { return std::span(run).first(count); }
@@ -44,18 +42,29 @@ public:
     void PassStores(std::size_t index) override {
         runner.drawnSinceSeal = true;
         runner.inRow = true;
-        for (std::size_t place = behind(index); place < places[index]; ++place) runner.passInRow(device, waiting.At(place));
+        const auto to = places[index];
+        for (std::size_t place = behind(index); place < to;) {
+            const auto& item = waiting.At(place);
+            if (item.operation.kind == OpKind::LabelStore && item.operation.rowLabel) {
+                auto end = place + 1u;
+                while (end < to && waiting.At(end).operation.kind == OpKind::LabelStore && waiting.At(end).operation.rowLabel) ++end;
+                runner.passRowLabels(device, waiting, place, end);
+                place = end;
+                continue;
+            }
+            if (item.operation.kind != OpKind::Marker) runner.flushRowLabels();
+            runner.passInRow(device, item);
+            ++place;
+        }
         runner.inRow = false;
         passed = places[index];
         reached = index;
     }
 
     void Leave(std::size_t recorded) {
+        runner.flushRowLabels();
         flushRowCounters();
-        if (std::exchange(runner.owesWake, false)) {
-            Wake();
-            notifyLabelWaiters();
-        }
+        if (std::exchange(runner.owesWake, false)) noteLabelChange(true);
         if (reached != recorded) runner.drawnSinceSeal = true;
         const auto done = std::max<std::size_t>(passed, behind(recorded));
         if (done == 0u) return;

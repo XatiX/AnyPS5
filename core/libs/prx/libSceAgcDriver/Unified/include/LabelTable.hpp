@@ -23,9 +23,16 @@ struct Issued {
     std::uint64_t floor = 0;
 };
 
+struct SmallLabel {
+    std::uint64_t address = 0;
+    std::uint64_t value = 0;
+    std::uint32_t size = 0;
+};
+
 class LabelTable {
 public:
     std::uint64_t Note(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t floor = 0);
+    void NoteSmallBatch(std::span<const SmallLabel> labels, std::uint64_t floor = 0);
     std::uint64_t ReserveTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t floor = 0);
     void FinishTimestamp(std::uint64_t address, std::size_t bytes, std::uint64_t stamp, std::optional<std::uint64_t> value);
     [[nodiscard]] std::optional<Issued> Latest(std::uint64_t address, std::size_t bytes) const;
