@@ -77,19 +77,29 @@ layout(push_constant) uniform Push {
     uint dstSliceStride;
 } params;
 
-uint equationBit(uint mask, uvec2 p) {
-    uint activeSlice = params.slice + gl_GlobalInvocationID.z;
-    uint selected = (p.x & (mask & 0xfffu)) ^ ((p.y << 12) & (mask & 0xfff000u)) ^ ((activeSlice << 24) & (mask & 0xff000000u));
-    return bitCount(selected) & 1u;
+uint equationBit(uint mask, uint coord) {
+    return mask == 0u ? 0u : (bitCount(coord & mask) & 1u);
 }
 
 uint equationOffset(uvec2 p) {
-    const uint eq[16] = uint[16](EQ0, EQ1, EQ2, EQ3, EQ4, EQ5, EQ6, EQ7, EQ8, EQ9, EQ10, EQ11, EQ12, EQ13, EQ14, EQ15);
-    uint offset = 0u;
-    for (uint bit = 0u; bit < 16u; ++bit) {
-        offset |= equationBit(eq[bit], p) << bit;
-    }
-    return offset;
+    uint activeSlice = params.slice + gl_GlobalInvocationID.z;
+    uint coord = (p.x & 0xfffu) | ((p.y & 0xfffu) << 12) | ((activeSlice & 0xffu) << 24);
+    return equationBit(EQ0, coord)
+        | (equationBit(EQ1, coord) << 1)
+        | (equationBit(EQ2, coord) << 2)
+        | (equationBit(EQ3, coord) << 3)
+        | (equationBit(EQ4, coord) << 4)
+        | (equationBit(EQ5, coord) << 5)
+        | (equationBit(EQ6, coord) << 6)
+        | (equationBit(EQ7, coord) << 7)
+        | (equationBit(EQ8, coord) << 8)
+        | (equationBit(EQ9, coord) << 9)
+        | (equationBit(EQ10, coord) << 10)
+        | (equationBit(EQ11, coord) << 11)
+        | (equationBit(EQ12, coord) << 12)
+        | (equationBit(EQ13, coord) << 13)
+        | (equationBit(EQ14, coord) << 14)
+        | (equationBit(EQ15, coord) << 15);
 }
 
 uint standardOffset(uint x, uint y) {
@@ -264,7 +274,9 @@ bool locate(uvec2 p, out uint src, out uint dst, out uint ranged) {
     uint blockIndex = block.y * params.blocksPerRow + block.x;
     uint tiledOffset = blockIndex * BLOCK_BYTES + blockOffset(swizzle);
     if (SPLIT0 != 0u) {
-        uint split = equationBit(SPLIT0, p) | (equationBit(SPLIT1, p) << 1) | (equationBit(SPLIT2, p) << 2) | (equationBit(SPLIT3, p) << 3);
+        uint activeSlice = params.slice + gl_GlobalInvocationID.z;
+        uint coord = (p.x & 0xfffu) | ((p.y & 0xfffu) << 12) | ((activeSlice & 0xffu) << 24);
+        uint split = equationBit(SPLIT0, coord) | (equationBit(SPLIT1, coord) << 1) | (equationBit(SPLIT2, coord) << 2) | (equationBit(SPLIT3, coord) << 3);
         tiledOffset += split * params.splitStride;
     }
     ranged = tiledOffset;
@@ -314,6 +326,53 @@ void main() {
     uvec2 p = uvec2(gl_GlobalInvocationID.x * count, gl_GlobalInvocationID.y) + uvec2(params.columnBegin, params.rowBegin);
     if (p.x >= params.width || p.y >= params.height) {
         return;
+    }
+    if (TILE_FAMILY == 2u) {
+        if (SPLIT0 == 0u) {
+            if (RETILE != 0u) {
+                uint hiEq = 0u;
+                hiEq |= EQ2; hiEq |= EQ3; hiEq |= EQ4; hiEq |= EQ5;
+                hiEq |= EQ6; hiEq |= EQ7; hiEq |= EQ8; hiEq |= EQ9;
+                hiEq |= EQ10; hiEq |= EQ11; hiEq |= EQ12; hiEq |= EQ13;
+                hiEq |= EQ14; hiEq |= EQ15;
+                bool eqHorizontal = false;
+                if (ELEMENT_BYTES == 1u) {
+                    if (EQ0 == 1u) {
+                        if (EQ1 == 2u) eqHorizontal = (hiEq & 3u) == 0u;
+                    }
+                } else if (ELEMENT_BYTES == 2u) {
+                    if (EQ0 == 0u) {
+                        if (EQ1 == 1u) eqHorizontal = (hiEq & 1u) == 0u;
+                    }
+                }
+                if (eqHorizontal && params.tail == 0u && (params.pipeBankXor & 3u) == 0u && p.x + count <= params.width && (p.x & (count - 1u)) == 0u) {
+                    uint src0;
+                    uint dst0;
+                    uint ranged0;
+                    if (locate(p, src0, dst0, ranged0) && (dst0 & 3u) == 0u && ranged0 + 4u <= params.rangeEnd) {
+                        uint word = 0u;
+                        for (uint i = 0u; i < count; ++i) {
+#ifdef LINEAR_IMAGE
+#ifdef LINEAR_IMAGE_ARRAY
+                            uint value = imageLoad(linearImage, ivec3(p.x + i, p.y, int(params.slice + gl_GlobalInvocationID.z))).x & mask;
+#else
+                            uint value = imageLoad(linearImage, ivec2(p.x + i, p.y)).x & mask;
+#endif
+#else
+                            uint value = (inputBuffer.data[(src0 + i * ELEMENT_BYTES) >> 2] >> (((src0 + i * ELEMENT_BYTES) & 3u) * 8u)) & mask;
+#endif
+                            word |= value << (i * ELEMENT_BYTES * 8u);
+                        }
+#ifdef LINEAR_IMAGE
+                        tiledBuffer.data[dst0 >> 2] = word;
+#else
+                        outputBuffer.data[dst0 >> 2] = word;
+#endif
+                        return;
+                    }
+                }
+            }
+        }
     }
     uint first = 0u;
     uint word = 0u;

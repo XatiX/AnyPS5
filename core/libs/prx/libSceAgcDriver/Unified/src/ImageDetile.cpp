@@ -779,21 +779,25 @@ bool SurfaceDetiler::writeBackInPlace(Graphics::Recorder& recorder, const std::s
     const VkPipelineStageFlags2 memSrcStage = !batched || !wbBatchPreEmitted ? writeBackWriters2(context) : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
     const VkPipelineStageFlags2 memDstStage = batched ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     const VkAccessFlags2 memSrcAccess = !batched || !wbBatchPreEmitted ? (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) : (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    const VkAccessFlags2 memDstAccess = batched ? (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT) : VK_ACCESS_2_SHADER_WRITE_BIT;
+    const VkAccessFlags2 memDstAccess = batched ? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT) : VK_ACCESS_2_SHADER_WRITE_BIT;
     if (!throughBuf) {
-        VkImageMemoryBarrier2 imgBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        imgBarrier.srcStageMask = writeBackWriters2(context);
-        imgBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        imgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        imgBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-        imgBarrier.oldLayout = vulkan.CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED ? vulkan.CurrentLayout() : VK_IMAGE_LAYOUT_GENERAL;
-        imgBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imgBarrier.image = vulkan.Image();
-        imgBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
-        emitWriteBackSync(commands, needMem ? memSrcStage : 0u, needMem ? memDstStage : 0u, needMem ? memSrcAccess : 0u, needMem ? memDstAccess : 0u, &imgBarrier);
-        vulkan.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+        const VkImageLayout curLayout = vulkan.CurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED ? vulkan.CurrentLayout() : VK_IMAGE_LAYOUT_GENERAL;
+        const bool skipImgBarrier = batched && wbBatchPreEmitted && !needMem && curLayout == VK_IMAGE_LAYOUT_GENERAL;
+        if (!skipImgBarrier) {
+            VkImageMemoryBarrier2 imgBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            imgBarrier.srcStageMask = writeBackWriters2(context);
+            imgBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            imgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            imgBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+            imgBarrier.oldLayout = curLayout;
+            imgBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imgBarrier.image = vulkan.Image();
+            imgBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
+            emitWriteBackSync(commands, needMem ? memSrcStage : 0u, needMem ? memDstStage : 0u, needMem ? memSrcAccess : 0u, needMem ? memDstAccess : 0u, &imgBarrier);
+            vulkan.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+        }
     } else if (needMem) {
         emitWriteBackSync(commands, memSrcStage, memDstStage, memSrcAccess, memDstAccess);
     }

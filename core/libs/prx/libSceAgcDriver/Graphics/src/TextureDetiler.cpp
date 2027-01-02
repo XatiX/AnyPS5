@@ -308,8 +308,9 @@ VkFormat TextureDetiler::ImageElementFormat(std::uint32_t elementBytes) {
 }
 
 bool TextureDetiler::MovesWholeWords(std::uint32_t elementBytes, bool equation, bool retile, bool image) {
+    static_cast<void>(equation);
     if (elementBytes >= 4u) return false;
-    return image ? retile && !equation : !retile || !equation;
+    return image ? retile : true;
 }
 
 VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image, bool imageArray) {

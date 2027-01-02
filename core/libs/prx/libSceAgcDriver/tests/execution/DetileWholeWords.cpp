@@ -85,13 +85,9 @@ void detile(const Context& context, TextureDetiler& detiler, TextureTileMode mod
     }
 }
 
-void retile(const Context& context, TextureDetiler& detiler, std::uint32_t bytes) {
-    constexpr auto mode = TextureTileMode::kStandard4KB;
-    const auto block = ThinBlockLayout(mode, bytes);
-    const auto width = block[1] * 2u;
-    const auto height = block[2] * 2u;
+void retileMode(const Context& context, TextureDetiler& detiler, TextureTileMode mode, std::uint32_t bytes, std::uint32_t width, std::uint32_t height, std::uint32_t pipeBankXor) {
     const auto mip = ComputeElementMipLayout(mode, bytes, width, height, 1u).front();
-    const auto what = "SW_4KB_S at " + std::to_string(bytes) + " bytes";
+    const auto what = "mode " + std::to_string(static_cast<int>(mode)) + " " + std::to_string(width) + "x" + std::to_string(height) + " at " + std::to_string(bytes) + " bytes";
     Buffer linear(context, static_cast<std::size_t>(mip.linearSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer tiled(context, static_cast<std::size_t>(mip.tiledSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer back(context, static_cast<std::size_t>(mip.linearSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -103,16 +99,18 @@ void retile(const Context& context, TextureDetiler& detiler, std::uint32_t bytes
             for (std::uint32_t byte = 0; byte < bytes; ++byte) linear.Bytes()[static_cast<std::size_t>(y) * mip.pitchBytes + static_cast<std::size_t>(x) * bytes + byte] = static_cast<std::byte>(elementByte(x, y, byte));
         }
     }
+    DetileWindow window{};
+    window.pipeBankXor = pipeBankXor;
     {
         CommandBatch batch(context);
         detiler.BeginBatch();
-        detiler.Dispatch(batch.Handle(), mode, bytes, linear.Handle(), 0, tiled.Handle(), 0, mip, true);
+        detiler.Dispatch(batch.Handle(), mode, bytes, linear.Handle(), 0, tiled.Handle(), 0, mip, true, 0, false, window);
         submit(context, batch);
     }
     {
         CommandBatch batch(context);
         detiler.BeginBatch();
-        detiler.Dispatch(batch.Handle(), mode, bytes, tiled.Handle(), 0, back.Handle(), 0, mip);
+        detiler.Dispatch(batch.Handle(), mode, bytes, tiled.Handle(), 0, back.Handle(), 0, mip, false, 0, false, window);
         submit(context, batch);
     }
     for (std::uint32_t y = 0; y < height; ++y) {
@@ -122,6 +120,17 @@ void retile(const Context& context, TextureDetiler& detiler, std::uint32_t bytes
                 if (got != elementByte(x, y, byte)) Require(false, what + ": element " + std::to_string(x) + "," + std::to_string(y) + " byte " + std::to_string(byte) + " came back as " + std::to_string(got) + ", expected " + std::to_string(elementByte(x, y, byte)));
             }
         }
+    }
+}
+
+void retile(const Context& context, TextureDetiler& detiler, std::uint32_t bytes) {
+    constexpr auto mode = TextureTileMode::kStandard4KB;
+    const auto block = ThinBlockLayout(mode, bytes);
+    retileMode(context, detiler, mode, bytes, block[1] * 2u, block[2] * 2u, 0u);
+    using enum TextureTileMode;
+    for (const auto eqMode : {kS4KBX, kD4KBX, kS64KBX, kD64KBX, kR64KBX, kZ64KBX}) {
+        const auto eqBlock = ThinBlockLayout(eqMode, bytes);
+        retileMode(context, detiler, eqMode, bytes, eqBlock[1] + 5u, eqBlock[2] + 3u, 0x3u << 8u);
     }
 }
 
@@ -231,7 +240,7 @@ void selection() {
         for (const bool equation : {false, true}) {
             for (const bool retile : {false, true}) {
                 for (const bool image : {false, true}) {
-                    const bool expected = bytes < 4u && (image ? retile && !equation : !retile || !equation);
+                    const bool expected = bytes < 4u && (image ? retile : true);
                     Require(TextureDetiler::MovesWholeWords(bytes, equation, retile, image) == expected, "wrong shader choice for " + std::to_string(bytes) + " bytes, equation " + std::to_string(equation) + ", retile " + std::to_string(retile) + ", image " + std::to_string(image));
                 }
             }
