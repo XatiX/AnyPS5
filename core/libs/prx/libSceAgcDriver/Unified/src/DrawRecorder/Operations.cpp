@@ -526,6 +526,7 @@ inline bool DrawRecorder::RecordShortDispatch(const Context& context, const std:
 inline bool DrawRecorder::RecordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason, const DispatchesAhead& ahead) {
     ensureMemoryReliefHook();
     std::lock_guard lock(mutex);
+    lastComputeHeapLayout = VK_NULL_HANDLE;
     const auto started = TickClock::now();
     if (hangMarking() && context.recorder != nullptr) markHangPhase(context, *context.recorder, 4u);
     bool recorded = false;

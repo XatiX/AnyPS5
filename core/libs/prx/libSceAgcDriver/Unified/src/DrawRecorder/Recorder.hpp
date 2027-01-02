@@ -724,6 +724,8 @@ private:
         std::uint64_t sentWritten = 0;
         bool sent = false;
         bool unsendable = false;
+        bool besideUnsaved = false;
+        bool besideGhosts = false;
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> changedPages{};
         std::array<std::uint64_t, DrawPacks::Pack::Pages / 64> quietRenewPages{};
         DrawPacks::Pack::ReadBits askedReads{};
@@ -813,6 +815,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> chainExact;
         const Resolve::ResolvedDraw* chainReader = nullptr;
         const Resolve::ResolvedDraw* packReader = nullptr;
+        std::span<const RunDraw> packRun;
         std::vector<std::uint32_t> packCopies;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> blockDecodes;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> blockChanged;
@@ -1129,7 +1132,8 @@ private:
     [[nodiscard]] bool holdsGpuResults(const Graphics::Recorder& recorder, std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] std::optional<DrawPacks::BlockStop> listBlock(Hand& hand, const Graphics::Recorder& recorder, std::span<const DrawPacks::Run> runs);
     [[nodiscard]] std::optional<DrawPacks::BlockStop> placeBlockMemory(Hand& hand, const Context& context, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t index, std::uint32_t last, BlockSeen& seen);
-    [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder, std::span<const DrawPacks::GuestRange> ranges, std::span<const DrawPacks::GuestRange> reads);
+    [[nodiscard]] bool collectBlockExactReads(Hand& hand, const DrawPacks::Pack& pack, std::uint32_t fromDraw, std::uint32_t sourceIndex, std::uint32_t last, bool includeDecodeReads) const;
+    [[nodiscard]] std::optional<DrawPacks::BlockStop> holdBlock(Hand& hand, const Graphics::Recorder& recorder, const DrawPacks::Pack& pack, std::uint32_t fromDraw, std::uint32_t sourceIndex, std::uint32_t last, std::span<const DrawPacks::GuestRange> ranges, std::span<const DrawPacks::GuestRange> reads);
     [[nodiscard]] static bool holdsPackBit(std::span<const std::uint64_t> bits, std::uint32_t index) { return (bits[index / 64u] >> (index % 64u) & 1u) != 0u; }
     static void setPackBits(std::span<std::uint64_t> bits, std::uint32_t first, std::uint32_t end);
     [[nodiscard]] static bool answersSpan(const PackUse& use, const DrawPacks::Pack& pack, std::uint32_t span) { return holdsPackBit(use.answeredSpans, span) && pack.served[span].handle != 0u; }
@@ -1958,6 +1962,10 @@ private:
     std::uint64_t lastGraphicsHeapSerial = 0;
     VkPipelineLayout lastGraphicsHeapLayout = VK_NULL_HANDLE;
     VkDescriptorSet lastGraphicsHeapSet = VK_NULL_HANDLE;
+    VkCommandBuffer lastComputeHeapCmd = VK_NULL_HANDLE;
+    std::uint64_t lastComputeHeapSerial = 0;
+    VkPipelineLayout lastComputeHeapLayout = VK_NULL_HANDLE;
+    VkDescriptorSet lastComputeHeapSet = VK_NULL_HANDLE;
     std::uint64_t lastArgumentsAddress = 0;
     std::array<std::uint32_t, 8> lastArgumentsCpu{};
     bool lastArgumentsGpu = false;

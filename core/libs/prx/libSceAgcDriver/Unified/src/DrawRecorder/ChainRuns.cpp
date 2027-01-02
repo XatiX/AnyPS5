@@ -125,7 +125,9 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
     if (chainReadsUnnamed(hand) && wakeFor(draw)) return endsRun(follow, RunEnd::Sleeping);
     openChainRanges(hand, draw, recorder);
     hand.packReader = &draw;
+    hand.packRun = rest;
     const auto* const packed = packedDraw(hand, context, recorder, source);
+    hand.packRun = {};
     if (packed == nullptr) return endsRun(follow, RunEnd::Pack);
     if (!notePackWrites(hand, *source.pack, *packed)) return endsRun(follow, RunEnd::Writes);
     if (opens && verifyDirect(hand, recorder) != Miss::None) return endsRun(follow, RunEnd::Images);
@@ -330,6 +332,7 @@ inline DrawChain::Miss DrawRecorder::recordOnChain(Hand& hand, const Context& co
     wakeChained(hand, draw);
     openChainRanges(hand, draw, recorder);
     hand.packReader = &draw;
+    hand.packRun = {};
     const auto* const packed = packedDraw(hand, context, recorder, source);
     const bool usual = packed == nullptr || (DrawPacks::Chosen() == DrawChain::Mode::Compare && packCompareTurn++ % DrawPacks::CompareEvery() == 0u);
     const bool compares = usual && packed != nullptr && buildPacked(hand, context, *source.pack, *packed, parameters, hand.packNext, recorder.CompletedThrough()) == Miss::None;

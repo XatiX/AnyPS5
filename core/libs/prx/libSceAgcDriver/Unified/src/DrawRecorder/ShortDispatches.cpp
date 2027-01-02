@@ -210,6 +210,7 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
         setup->keptSerial = 0u;
     }
     hand.packReader = &dispatch;
+    hand.packRun = {};
     const auto* const packed = packedDraw(hand, context, recorder, source);
     if (packed == nullptr) return Miss::Known;
     if (const auto miss = verifyDirect(hand, recorder); miss != Miss::None) return miss;
@@ -305,7 +306,15 @@ inline DrawChain::Miss DrawRecorder::recordShortDispatch(const Context& context,
     } else {
         bindComputeSet(hand, bind, commands, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DescriptorSet, chain.sets[0], offsets);
     }
-    bindComputeSet(hand, bind, commands, setup->pipeline->layout, ShaderRecompiler::RuntimeAbi::DirectHeapSet, chain.heap->Set(), {});
+    const auto computeLayout = setup->pipeline->layout;
+    const auto computeHeapSet = chain.heap->Set();
+    if (!joined || commands != lastComputeHeapCmd || serial != lastComputeHeapSerial || computeLayout != lastComputeHeapLayout || computeHeapSet != lastComputeHeapSet) {
+        bindComputeSet(hand, bind, commands, computeLayout, ShaderRecompiler::RuntimeAbi::DirectHeapSet, computeHeapSet, {});
+        lastComputeHeapCmd = commands;
+        lastComputeHeapSerial = serial;
+        lastComputeHeapLayout = computeLayout;
+        lastComputeHeapSet = computeHeapSet;
+    }
     if (!stage.program.words.pushConstants.empty()) {
         const auto push = cmdPushConstantsFn != nullptr ? cmdPushConstantsFn : context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
         push(commands, setup->pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, Graphics::ComputePushConstantBytes, next.block.data());
