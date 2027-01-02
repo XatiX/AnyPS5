@@ -1144,6 +1144,41 @@ void testConsumeDirtyDoesNotPoisonConsumeDirtyIn() {
     core.Unregister(base, 2u * PageBytes);
     VirtualFree(block, 0, MEM_RELEASE);
 }
+
+void testConsumeDirtyMarksUnchangedAndPromotedBusyCollected() {
+    auto* block = VirtualAlloc(nullptr, 2u * PageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Expect(block != nullptr, "VirtualAlloc for ConsumeDirty busy-collected test");
+    if (block == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(block, 0x11, 2u * PageBytes);
+
+    auto& core = MemoryCore::Get();
+    core.SetStagedHashes(true);
+    core.Register(base, 2u * PageBytes);
+    core.AdvanceFrame();
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{base, PageBytes}}};
+    for (unsigned step = 0; step < PageTable::BusyAfterWrites; ++step) {
+        core.AdvanceFrame();
+        std::vector<ProtectionChange> changes;
+        Expect(core.Pages().HandleWrite(base, changes), "HandleWrite steps page toward busy");
+        core.Protection().Apply(changes);
+        *reinterpret_cast<volatile std::uint8_t*>(base + 8u) = static_cast<std::uint8_t>(0x20u + step);
+        core.BumpConsumeEpoch();
+        static_cast<void>(core.ConsumeDirty());
+    }
+    Expect(core.Pages().HasBusyIn(base, PageBytes), "page promoted to busy during ConsumeDirty");
+    const auto promotedEpoch = core.BusyCheckEpoch();
+    Expect(core.Pages().AlreadyCheckedIn(span, promotedEpoch, 16u, false), "newly promoted busy page is marked collected for its epoch");
+
+    core.BumpConsumeEpoch();
+    const auto unchangedEpoch = core.BusyCheckEpoch();
+    Expect(!core.Pages().AlreadyCheckedIn(span, unchangedEpoch, 16u, false), "bumped epoch invalidates earlier busy check");
+    static_cast<void>(core.ConsumeDirty());
+    Expect(core.Pages().AlreadyCheckedIn(span, unchangedEpoch, 16u, false), "unchanged busy page hashed in ConsumeDirty is marked collected for its epoch");
+
+    core.Unregister(base, 2u * PageBytes);
+    VirtualFree(block, 0, MEM_RELEASE);
+}
 #endif
 
 void testAnyBitSetAndNot64() {
@@ -1546,6 +1581,7 @@ int main() {
     testHelpersFindEveryChangedPage();
     testConsumeAnnouncesWhatItReturns();
     testConsumeDirtyDoesNotPoisonConsumeDirtyIn();
+    testConsumeDirtyMarksUnchangedAndPromotedBusyCollected();
     testHostWriteScopedBusyInvalidation();
     testWritesAfterASubmissionWaitForTheNext();
 #endif

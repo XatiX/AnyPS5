@@ -141,7 +141,10 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
     std::vector<std::uint64_t> unchanged;
     const int directReadableHint = probesBeforeGuardedHash() ? -1 : 1;
     std::shared_lock<SrwMutex> busySharedLock(busyMutex, std::defer_lock);
-    const PageTable::WriteCheck written = [this, &current, &busySharedLock, &unchanged, &okBegin, &okEnd, directReadableHint](std::uint64_t page, bool proven) {
+    bool lastUnreadable = false;
+    current.slice.lastUnreadable = &lastUnreadable;
+    const PageTable::WriteCheck written = [this, &current, &busySharedLock, &unchanged, &okBegin, &okEnd, directReadableHint, &lastUnreadable](std::uint64_t page, bool proven) {
+        lastUnreadable = false;
         const auto early = proven ? EarlyCheck::Unknown : current.early.Of(page, current.earlyAt);
         if (early != EarlyCheck::Unknown) earlyHashesKept.fetch_add(1, std::memory_order_relaxed);
         if (early == EarlyCheck::Changed) return true;
@@ -151,7 +154,9 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
         }
         if (!busySharedLock.owns_lock()) busySharedLock.lock();
         consumeHashes.fetch_add(1, std::memory_order_relaxed);
-        const bool changed = rehash(page, proven, okBegin, okEnd, directReadableHint, nullptr, nullptr, nullptr, nullptr, true, &busySharedLock);
+        bool unreadable = false;
+        const bool changed = rehash(page, proven, okBegin, okEnd, directReadableHint, nullptr, nullptr, &unreadable, nullptr, true, &busySharedLock);
+        lastUnreadable = unreadable;
         if (!changed) unchanged.push_back(page);
         return changed;
     };
@@ -159,6 +164,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
         const ProbeReadGuard probeGuard;
         return pages.ConsumeDirty(changes, written, TakeNotice{hooks.context, hooks.takesPages}, &current.slice);
     }();
+    current.slice.lastUnreadable = nullptr;
     if (busySharedLock.owns_lock()) busySharedLock.unlock();
     tryPromoteToWatch(changes);
     if (!fallbackRearm.empty()) changes.insert(changes.end(), fallbackRearm.begin(), fallbackRearm.end());

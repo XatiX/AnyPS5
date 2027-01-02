@@ -116,6 +116,7 @@ struct ConsumeSlice {
     const EarlyChecks* early = nullptr;
     std::size_t earlyAt = 0;
     std::uint64_t checkedEpoch = 0;
+    bool* lastUnreadable = nullptr;
 };
 
 struct TakeNotice {
