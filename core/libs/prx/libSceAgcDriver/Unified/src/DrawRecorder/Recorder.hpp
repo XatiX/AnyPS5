@@ -1767,7 +1767,7 @@ private:
         std::uint64_t surfaceCreations = 0;
         std::uint64_t depthGeneration = 0;
     };
-    std::array<CleanStorePage, 16> cleanStorePages{};
+    std::array<CleanStorePage, 128> cleanStorePages{};
     RecordTargetMemo recordTargetMemo;
     std::uint64_t lastNotedPassRecorder = 0;
     std::uint64_t lastNotedPassGen = 0;

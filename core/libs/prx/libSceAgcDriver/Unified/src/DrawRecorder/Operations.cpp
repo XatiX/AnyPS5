@@ -351,7 +351,7 @@ inline bool DrawRecorder::storePasses(std::uint64_t address, std::uint64_t bytes
     const auto creations = table->Creations();
     const auto depthGen = Images::Depths().Generation();
     if (singlePage) {
-        auto& entry = cleanStorePages[static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 60u)];
+        auto& entry = cleanStorePages[static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 57u)];
         if (entry.page == page && entry.surfaceCreations == creations && entry.depthGeneration == depthGen) {
             clearOfImages = true;
         } else {
