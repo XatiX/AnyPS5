@@ -98,7 +98,7 @@ int ReadFontStyle(FontHandle fontHandle, bool checkMagic, Getter&& getter) {
 template<typename Access>
 int AccessFontSettings(FontHandle fontHandle, Access&& access) {
     return ReadFontStyle(fontHandle, true, [&](FontHandleNative*) {
-        FontState* state = TryGetState(fontHandle);
+        auto state = TryGetState(fontHandle);
         return state ? access(*state) : SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     });
 }

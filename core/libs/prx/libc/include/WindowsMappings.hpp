@@ -274,18 +274,63 @@ public:
         }
     }
 
-    void SetProtection(std::uintptr_t address, std::size_t bytes, DWORD protection) {
+    void SetProtection(std::uintptr_t address, std::size_t bytes, DWORD protection, std::uintptr_t arenaBegin = 0, std::uintptr_t arenaEnd = 0, std::uintptr_t overflowBegin = 0, std::uintptr_t overflowEnd = 0) {
         std::lock_guard lock(mutex);
-        disown(address, address + bytes);
-        reopenPartialArmed(address, address + bytes);
-        forgetArmed(address, address + bytes);
+        const BlockHold blocks(protectBlocks, address, bytes);
+        const auto reqEnd = bytes > std::numeric_limits<std::uintptr_t>::max() - address ? std::numeric_limits<std::uintptr_t>::max() : address + bytes;
+        disown(address, reqEnd);
+        reopenPartialArmed(address, reqEnd);
+        forgetArmed(address, reqEnd);
         collectableRanges.clear();
-        for (auto it = views.lower_bound(address); it != views.end() && it->first < address + bytes; ++it) {
+        const auto protectCappedPrivate = [&](std::uintptr_t from, std::uintptr_t to) {
+            for (auto cursor = from; cursor < to;) {
+                MEMORY_BASIC_INFORMATION memory{};
+                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
+                const auto regionEnd = std::min(to, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                if (memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE) {
+                    for (auto at = cursor; at < regionEnd;) {
+                        const auto cap = coreCaps.At(at);
+                        const auto stop = std::min(regionEnd, coreCaps.RunEnd(at, regionEnd));
+                        DWORD previous = 0;
+                        static_cast<void>(VirtualProtect(reinterpret_cast<void*>(at), stop - at, capped(protection, cap), &previous));
+                        at = stop;
+                    }
+                }
+                cursor = regionEnd;
+            }
+        };
+        const auto protectSpan = [&](std::uintptr_t spanBegin, std::uintptr_t spanEnd) {
+            if (spanBegin >= spanEnd) return;
+            const auto from = std::max(address, spanBegin);
+            const auto to = std::min(reqEnd, spanEnd);
+            if (from >= to) return;
+            auto it = views.lower_bound(from & ~(pageBytes - 1));
+            for (auto cursor = from; cursor < to;) {
+                while (it != views.end() && it->first + it->second.viewBytes <= cursor) ++it;
+                if (it != views.end() && it->first <= cursor) {
+                    const auto stop = std::min(to, it->first + it->second.viewBytes);
+                    for (auto at = cursor; at < stop;) {
+                        const auto cap = coreCaps.At(at);
+                        const auto runStop = std::min(stop, coreCaps.RunEnd(at, stop));
+                        static_cast<void>(protectViews(at, runStop, capped(protection, cap)));
+                        at = runStop;
+                    }
+                    cursor = stop;
+                } else {
+                    const auto nextView = it != views.end() ? std::min(to, it->first) : to;
+                    protectCappedPrivate(cursor, nextView);
+                    cursor = nextView;
+                }
+            }
+        };
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < reqEnd; ++it) {
             it->second.protection = protection;
             it->second.armed = 0;
             invalidate(it->first, it->second);
         }
-        updateResidentNoAccess(address, address + bytes, protection);
+        protectSpan(arenaBegin, arenaEnd);
+        protectSpan(overflowBegin, overflowEnd);
+        updateResidentNoAccess(address, reqEnd, protection);
     }
 
     void Pin(std::uintptr_t address, std::size_t bytes) {
@@ -802,6 +847,7 @@ public:
             return false;
         }
         std::shared_lock lock(mutex);
+        const BlockHold blocks(protectBlocks, page, subpageBytes);
         const auto cap = coreCaps.At(page);
         if (cap == CapNone) {
             if (end != nullptr) *end = coreCaps.RunEnd(page, UINTPTR_MAX);
@@ -1453,16 +1499,19 @@ private:
         void lock_shared() {
             if (pthread) fallback.lock();
             else AcquireSRWLockShared(&native);
+            ++sharedDepth;
         }
         void unlock_shared() {
+            --sharedDepth;
             if (pthread) fallback.unlock();
             else ReleaseSRWLockShared(&native);
         }
         void Replace() noexcept { replaced = true; }
         std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
-        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
+        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId() || sharedDepth != 0u; }
 
     private:
+        inline static thread_local std::uint32_t sharedDepth = 0;
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
         std::atomic<std::uint64_t> replacements{0};
@@ -1971,8 +2020,12 @@ private:
     bool trackProtectLocked(std::uintptr_t address, std::size_t bytes, std::uint8_t cap, bool* held) {
         const auto start = address & ~(subpageBytes - 1);
         const auto end = (address + bytes + subpageBytes - 1) & ~(subpageBytes - 1);
+        if (cap != CapNone && ((!ownedHostAccess.empty() && overlapsOwnedRange(ownedHostAccess, start, end)) || (!ownedPins.empty() && overlapsOwnedRange(ownedPins, start, end)) || plainWriteOverlaps(start, end))) {
+            if (held != nullptr) *held = false;
+            return false;
+        }
         const bool hadCap = cap != CapNone || coreCaps.AnyIn(start, end);
-        coreCaps.Set(start, end, cap);
+        if (cap != CapNone) coreCaps.Set(start, end, cap);
         bool done = true;
         bool kept = false;
         std::uintptr_t openFrom = 0;
@@ -2004,6 +2057,13 @@ private:
             }
             const auto& view = found->second;
             const auto stop = std::min(end, base + pageBytes);
+            if (cap != CapNone && (view.hostWrites != 0u || view.pins != 0u)) {
+                protectOpen();
+                coreCaps.Set(cursor, stop, CapNone);
+                done = false;
+                cursor = stop;
+                continue;
+            }
             if (cap == CapNone && !hadCap) {
                 if (held != nullptr && !kept) {
                     for (auto from = cursor; from < stop; from += subpageBytes) {
@@ -2045,6 +2105,7 @@ private:
             cursor = stop;
         }
         protectOpen();
+        if (cap == CapNone && hadCap) coreCaps.Set(start, end, CapNone);
         if (held != nullptr) *held = kept;
         return done;
     }

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -109,6 +110,7 @@ struct FallbackFace {
 
 struct FontState {
     std::uint64_t generation = 0;
+    FT_Library ftLibrary = nullptr;
     std::shared_ptr<const std::vector<unsigned char>> faceData;
     FT_Face face = nullptr;
     std::vector<FallbackFace> fallbacks;
@@ -142,6 +144,7 @@ struct GeneratedGlyph {
     bool metricsInitialized = false;
     bool outlineInitialized = false;
     int attribute = 0;
+    std::mutex initMutex;
 };
 
 struct SystemFontFile {
@@ -174,9 +177,9 @@ FontObj* FindSubFont(FontObj* head, std::uint32_t subFontIndex);
 void* FontContext(const FontLibNative* library, const FontHandleNative* font);
 int ReleaseFontObjectsForHandle(FontHandleNative* font);
 
-FontState* TryGetState(FontHandle handle, std::uint64_t* generation = nullptr);
-FontState* TryGetGlyphOwner(const GeneratedGlyph& glyph);
-FontState& ResetState(FontHandle handle);
+std::shared_ptr<FontState> TryGetState(FontHandle handle, std::uint64_t* generation = nullptr);
+std::shared_ptr<FontState> TryGetGlyphOwner(const GeneratedGlyph& glyph);
+std::shared_ptr<FontState> ResetState(FontHandle handle);
 void RemoveState(FontHandle handle);
 void LoadStateFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
 void AddStateFallbackFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
@@ -195,9 +198,9 @@ std::filesystem::path SystemFontDirectory();
 std::optional<SystemFontFile> FindSystemFontFile(std::uint32_t fontSetType);
 std::vector<SystemFontFile> FindSystemFontFallbackFiles(std::uint32_t fontSetType);
 
-void TrackGeneratedGlyph(FontGlyph glyph);
+void TrackGeneratedGlyph(std::shared_ptr<GeneratedGlyph> glyph);
 bool ForgetGeneratedGlyph(FontGlyph glyph);
-GeneratedGlyph* TryGetGeneratedGlyph(FontGlyph glyph);
+std::shared_ptr<GeneratedGlyph> TryGetGeneratedGlyph(FontGlyph glyph);
 void PopulateGlyphMetricVariants(GeneratedGlyph& glyph);
 void BuildBoundingOutline(GeneratedGlyph& glyph);
 bool BuildTrueOutline(GeneratedGlyph& glyph);

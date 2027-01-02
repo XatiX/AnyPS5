@@ -7,6 +7,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -676,15 +677,33 @@ bool OpPriority(SceFiosOp op, std::int32_t& priority) {
 }
 
 const SceFiosOpAttr* OpAttr(SceFiosOp op) {
-    const std::lock_guard lock(Global().mutex);
-    const auto found = FindOp(Global(), op);
-    return found ? &found->attr : nullptr;
+    SceFiosOpAttr copy{};
+    {
+        const std::lock_guard lock(Global().mutex);
+        const auto found = FindOp(Global(), op);
+        if (!found) return nullptr;
+        copy = found->attr;
+    }
+    thread_local std::array<SceFiosOpAttr, 64> ring{};
+    thread_local std::size_t cursor = 0;
+    auto& slot = ring[cursor++ & (ring.size() - 1)];
+    slot = copy;
+    return &slot;
 }
 
 const char* OpPath(SceFiosOp op) {
-    const std::lock_guard lock(Global().mutex);
-    const auto found = FindOp(Global(), op);
-    return found ? found->path.c_str() : nullptr;
+    std::string copy;
+    {
+        const std::lock_guard lock(Global().mutex);
+        const auto found = FindOp(Global(), op);
+        if (!found) return nullptr;
+        copy = found->path;
+    }
+    thread_local std::array<std::string, 64> ring{};
+    thread_local std::size_t cursor = 0;
+    auto& slot = ring[cursor++ & (ring.size() - 1)];
+    slot = std::move(copy);
+    return slot.c_str();
 }
 
 void* OpBuffer(SceFiosOp op) {

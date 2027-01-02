@@ -348,7 +348,7 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     auto* queued = reinterpret_cast<QueuedDelivery*>(parameter);
     const auto handler = queued->handler;
     const int signum = queued->signum;
-    const bool claimed = !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
+    const bool claimed = !queued->closed.load(std::memory_order_acquire) && !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
     if (!claimed) return;
     CONTEXT context{};
@@ -699,7 +699,6 @@ QueuedDelivery* ClaimOwnReturn(ReturnBreak& entry, DWORD self) {
     CONTEXT context = stored->context;
     const auto handler = stored->handler;
     const int signum = stored->signum;
-    delete stored;
     DeliverRaise(handler, signum, context);
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
@@ -733,10 +732,15 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
-        auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
+        const DWORD64 deliveryAddress = (context->Rsp - RedZone - sizeof(Delivery)) & ~static_cast<DWORD64>(15);
+        auto* stored = reinterpret_cast<Delivery*>(deliveryAddress);
+        stored->handler = queued->handler;
+        stored->signum = queued->signum;
+        stored->context = *context;
         stored->context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
         stored->context.Dr0 = stored->context.Dr1 = stored->context.Dr2 = stored->context.Dr3 = stored->context.Dr6 = stored->context.Dr7 = 0;
-        context->Rsp = ((context->Rsp - RedZone - 64) & ~static_cast<DWORD64>(15)) - 8;
+        stored->saveVectors = 0;
+        context->Rsp = ((deliveryAddress - 64) & ~static_cast<DWORD64>(15)) - 8;
         context->Rip = reinterpret_cast<DWORD64>(&ReturnBreakEntry);
         context->Rcx = reinterpret_cast<DWORD64>(stored);
     }

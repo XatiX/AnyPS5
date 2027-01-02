@@ -78,7 +78,7 @@ static std::uint32_t RemainingCommandBytes(const Apr::CommandBufferObject& buffe
 struct ExpandedCommandBuffer {
     std::uint8_t* originalBase;
     std::uint32_t originalSize;
-    std::uint8_t* allocation;
+    std::shared_ptr<std::uint8_t> allocation;
 };
 
 static std::mutex g_expandedCommandBuffersMutex;
@@ -98,36 +98,28 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
     const auto newSize = static_cast<std::uint32_t>(capacity);
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     auto expanded = g_expandedCommandBuffers.find(buffer);
-    if (expanded == g_expandedCommandBuffers.end()) {
-        void* raw = nullptr;
-        try {
-            raw = GuestHeap::GuestHeapAllocate_nid_postfix(newSize);
-        } catch (const std::bad_alloc&) {
-            return SCE_KERNEL_ERROR_ENOMEM;
-        }
-        if (!raw) return SCE_KERNEL_ERROR_ENOMEM;
-        std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
-            static_cast<std::uint8_t*>(raw),
-            GuestHeap::GuestHeapFree_nid_postfix);
-        std::memcpy(allocation.get(), buffer->base, buffer->offset);
-        const auto [inserted, created] = g_expandedCommandBuffers.emplace(
-            buffer, ExpandedCommandBuffer{buffer->base, buffer->size, allocation.get()});
-        if (!created) throw std::logic_error("AMPR: command buffer expansion state already exists");
-        buffer->base = inserted->second.allocation;
-        buffer->size = newSize;
-        allocation.release();
-        return 0;
-    }
     void* raw = nullptr;
     try {
-        raw = GuestHeap::GuestHeapReallocate_nid_postfix(expanded->second.allocation, newSize);
+        raw = GuestHeap::GuestHeapAllocate_nid_postfix(newSize);
     } catch (const std::bad_alloc&) {
         return SCE_KERNEL_ERROR_ENOMEM;
     }
     if (!raw) return SCE_KERNEL_ERROR_ENOMEM;
-    auto* allocation = static_cast<std::uint8_t*>(raw);
-    expanded->second.allocation = allocation;
-    buffer->base = allocation;
+    std::shared_ptr<std::uint8_t> allocation(
+        static_cast<std::uint8_t*>(raw),
+        GuestHeap::GuestHeapFree_nid_postfix);
+    if (expanded == g_expandedCommandBuffers.end()) {
+        std::memcpy(allocation.get(), buffer->base, buffer->offset);
+        const auto [inserted, created] = g_expandedCommandBuffers.emplace(
+            buffer, ExpandedCommandBuffer{buffer->base, buffer->size, std::move(allocation)});
+        if (!created) throw std::logic_error("AMPR: command buffer expansion state already exists");
+        buffer->base = inserted->second.allocation.get();
+        buffer->size = newSize;
+        return 0;
+    }
+    std::memcpy(allocation.get(), expanded->second.allocation.get(), buffer->offset);
+    expanded->second.allocation = std::move(allocation);
+    buffer->base = expanded->second.allocation.get();
     buffer->size = newSize;
     return 0;
 }
@@ -136,7 +128,6 @@ static bool ReleaseExpandedCommandBuffer(Apr::CommandBufferObject* buffer) {
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     const auto expanded = g_expandedCommandBuffers.find(buffer);
     if (expanded == g_expandedCommandBuffers.end()) return false;
-    GuestHeap::GuestHeapFree_nid_postfix(expanded->second.allocation);
     buffer->base = expanded->second.originalBase;
     buffer->size = expanded->second.originalSize;
     buffer->offset = 0;
@@ -150,12 +141,6 @@ static bool ReleaseExpandedCommandBufferByOriginalBase(const void* base) {
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     for (auto it = g_expandedCommandBuffers.begin(); it != g_expandedCommandBuffers.end(); ++it) {
         if (it->second.originalBase == base) {
-            GuestHeap::GuestHeapFree_nid_postfix(it->second.allocation);
-            auto* oldBuffer = it->first;
-            oldBuffer->base = it->second.originalBase;
-            oldBuffer->size = it->second.originalSize;
-            oldBuffer->offset = 0;
-            oldBuffer->numCommands = 0;
             g_expandedCommandBuffers.erase(it);
             return true;
         }
@@ -163,19 +148,19 @@ static bool ReleaseExpandedCommandBufferByOriginalBase(const void* base) {
     return false;
 }
 
-static void* ResolveBufferBase(void* base) {
-    if (!base) return nullptr;
+static std::pair<void*, std::shared_ptr<std::uint8_t>> ResolveBufferBase(void* base) {
+    if (!base) return {nullptr, nullptr};
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     for (const auto& [buffer, expanded] : g_expandedCommandBuffers) {
-        if (expanded.originalBase == base) return expanded.allocation;
+        if (expanded.originalBase == base) return {expanded.allocation.get(), expanded.allocation};
     }
-    return base;
+    return {base, nullptr};
 }
 
 static void* OriginalBufferBase(const Apr::CommandBufferObject* buffer, void* base) {
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     const auto expanded = g_expandedCommandBuffers.find(const_cast<Apr::CommandBufferObject*>(buffer));
-    if (expanded != g_expandedCommandBuffers.end() && expanded->second.allocation == base) return expanded->second.originalBase;
+    if (expanded != g_expandedCommandBuffers.end() && expanded->second.allocation.get() == base) return expanded->second.originalBase;
     return base;
 }
 
@@ -1185,14 +1170,16 @@ int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int thres
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {
     if (priority > 2u) return SCE_KERNEL_ERROR_EINVAL;
     if (!base) return SCE_KERNEL_ERROR_EPERM;
-    AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset);
+    const auto [resolved, keepAlive] = ResolveBufferBase(base);
+    AmmSubmit_nid_no_patch(resolved, offset);
     return 0;
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer2(void* base, std::uint32_t offset, std::uint32_t priority, AmmSubmitResult* result, std::uint32_t* id) {
     if (priority > 2u) return SCE_KERNEL_ERROR_EINVAL;
     if (!base) return SCE_KERNEL_ERROR_EPERM;
-    const auto submitted = AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset);
+    const auto [resolved, keepAlive] = ResolveBufferBase(base);
+    const auto submitted = AmmSubmit_nid_no_patch(resolved, offset);
     if (result) {
         const AmmSubmitResult value{0, 0};
         if (!CopyGuestOut(result, value)) return SCE_KERNEL_ERROR_EFAULT;
@@ -1204,7 +1191,8 @@ int APS5_VABI sceAmprAmmSubmitCommandBuffer2(void* base, std::uint32_t offset, s
 int APS5_VABI sceAmprAmmSubmitCommandBuffer3(void* base, std::uint32_t offset, std::uint32_t priority, std::uint32_t* id) {
     if (priority > 2u) return SCE_KERNEL_ERROR_EINVAL;
     if (!base) return SCE_KERNEL_ERROR_EPERM;
-    const auto submitted = AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset);
+    const auto [resolved, keepAlive] = ResolveBufferBase(base);
+    const auto submitted = AmmSubmit_nid_no_patch(resolved, offset);
     if (id && !CopyGuestOut(id, submitted)) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
 }

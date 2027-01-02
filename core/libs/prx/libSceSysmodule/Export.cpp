@@ -319,34 +319,59 @@ int APS5_VABI sceSysmoduleGetModuleHandleInternal(std::uint32_t id, std::int32_t
         throw std::runtime_error(std::string("sceSysmoduleGetModuleHandleInternal: unknown id ") + std::to_string(id));
     }
     const char* name = kModuleTable.nameAtSlot(slot);
-    std::lock_guard<std::mutex> lock(gMutex);
+    std::unique_lock<std::mutex> lock(gMutex);
     auto& state = gModules[slot];
     if (state.count < 1) {
         return SCE_SYSMODULE_ERROR_UNLOADED;
     }
     if (state.hasHandle) {
+        const auto existing = state.handle;
+        lock.unlock();
         const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(handle, &state.handle, sizeof(state.handle));
+        const bool copied = GuestCopyOut_nid_no_patch(handle, &existing, sizeof(existing));
         errno = savedErrno;
         if (!copied) {
             throw std::runtime_error("sceSysmoduleGetModuleHandleInternal: invalid handle pointer");
         }
         return 0;
     }
+    lock.unlock();
     void* module = openHostModule(name);
     if (!module) {
         throw std::runtime_error(std::string("sceSysmoduleGetModuleHandleInternal: failed to open ") + name);
     }
-    const auto value = static_cast<KernelModule>(reinterpret_cast<std::intptr_t>(module));
+    lock.lock();
+    if (state.count < 1) {
+        lock.unlock();
+        dlclose_nid_postfix(module);
+        return SCE_SYSMODULE_ERROR_UNLOADED;
+    }
+    KernelModule value = static_cast<KernelModule>(reinterpret_cast<std::intptr_t>(module));
+    bool closeDuplicate = false;
+    if (state.hasHandle) {
+        value = state.handle;
+        closeDuplicate = true;
+    } else {
+        state.handle = value;
+        state.hasHandle = true;
+    }
+    lock.unlock();
+    if (closeDuplicate) dlclose_nid_postfix(module);
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(handle, &value, sizeof(value));
     errno = savedErrno;
     if (!copied) {
-        dlclose_nid_postfix(module);
+        if (!closeDuplicate) {
+            lock.lock();
+            if (state.hasHandle && state.handle == value) {
+                state.hasHandle = false;
+                state.handle = 0;
+            }
+            lock.unlock();
+            dlclose_nid_postfix(module);
+        }
         throw std::runtime_error("sceSysmoduleGetModuleHandleInternal: invalid handle pointer");
     }
-    state.handle = value;
-    state.hasHandle = true;
     return 0;
 }
 

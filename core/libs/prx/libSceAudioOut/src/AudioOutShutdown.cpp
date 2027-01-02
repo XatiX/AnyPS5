@@ -62,3 +62,18 @@ std::uint32_t AudioOutCall::ActiveCount() {
 std::uint32_t AudioOutCall::ThreadDepth() {
     return ThreadDepthSlot::Get();
 }
+
+bool AudioOutCall::TryEnterBackground() {
+    static const bool registered = LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(Stop, SuspendForShutdown, ResumeAfterShutdown);
+    if (!registered) return false;
+    inside.fetch_add(1);
+    if (stopping.load() || LibcShutdownToken_nid_postfix().stop_requested()) {
+        Leave();
+        return false;
+    }
+    return true;
+}
+
+void AudioOutCall::LeaveBackground() {
+    Leave();
+}

@@ -211,6 +211,7 @@ struct Decoder {
     std::size_t retained = 0;
     std::uint32_t bufferSize = 0;
     float streamAspect = 0.0f;
+    double streamFrameRate = 0.0;
     std::uint64_t epoch = 0;
     std::uint64_t skipBefore = 0;
     bool seamless = false;
@@ -793,6 +794,7 @@ private:
             decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
             const auto entry = std::ranges::find(streams, index, &StreamEntry::stream);
             decoder.streamAspect = entry != streams.end() ? entry->info.details.video.aspect_ratio : 0.0f;
+            decoder.streamFrameRate = entry != streams.end() ? entry->infoEx.details.video.frame_rate : 0.0;
             if (entry != streams.end() && entry->useAvcSpsAspect) decoder.context->sample_aspect_ratio = {0, 1};
         }
         if (avcodec_open2(decoder.context, codec, nullptr) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
@@ -1305,8 +1307,7 @@ private:
         info.details.video.luma_bit_depth = 8;
         info.details.video.chroma_bit_depth = 8;
         info.details.video.video_full_range_flag = frame.color_range == AVCOL_RANGE_JPEG;
-        const auto rate = av_guess_frame_rate(format, format->streams[index], nullptr);
-        info.details.video.frame_rate = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 0.0;
+        info.details.video.frame_rate = decoder.streamFrameRate;
         publish(decoder, output);
         return true;
     }

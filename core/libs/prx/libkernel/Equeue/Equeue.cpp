@@ -374,7 +374,10 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     lock.lock();
     RemovePoller(m_pollers, waker);
     if (!waited) {
-        m_cond.WaitUntil(lock, deadlineNanos);
+        if (!wait.queues.empty()) PollEvents();
+        if (!std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; })) {
+            m_cond.WaitUntil(lock, deadlineNanos);
+        }
     }
 }
 

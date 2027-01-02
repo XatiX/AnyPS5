@@ -442,7 +442,10 @@ std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::u
 #ifdef _WIN32
     static_cast<void>(subclassId);
     if (message == WM_SIZING) {
-        reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+        try {
+            reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+        } catch (...) {
+        }
         return TRUE;
     }
     return DefSubclassProc(static_cast<HWND>(hwnd), message, static_cast<WPARAM>(wParam), static_cast<LPARAM>(lParam));

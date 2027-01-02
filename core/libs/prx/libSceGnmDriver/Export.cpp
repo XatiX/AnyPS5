@@ -874,10 +874,16 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
     const std::uint32_t target = std::min(nextOffsetInDwords, ring.size);
     const std::uint32_t start = ring.writeOffset % ring.size;
     std::size_t count = 0;
-    if (ring.writeOffset != target) count = target == ring.size ? ring.size - start : (target + ring.size - start) % ring.size;
-    std::vector<std::uint32_t> words;
-    words.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) words.push_back(ring.words[(start + i) % ring.size]);
+    if (ring.writeOffset != target) {
+        count = target == ring.size ? ring.size - start : (target + ring.size - start) % ring.size;
+        if (count == 0 && target != ring.writeOffset) count = ring.size;
+    }
+    std::vector<std::uint32_t> words(count);
+    if (count != 0) {
+        const std::size_t firstPart = std::min<std::size_t>(count, ring.size - start);
+        if (!GuestCopyIn_nid_no_patch(words.data(), ring.words + start, firstPart * sizeof(std::uint32_t))) return SCE_KERNEL_ERROR_EFAULT;
+        if (count > firstPart && !GuestCopyIn_nid_no_patch(words.data() + firstPart, ring.words, (count - firstPart) * sizeof(std::uint32_t))) return SCE_KERNEL_ERROR_EFAULT;
+    }
     std::vector<std::uint32_t> lowered;
     std::size_t at = 0;
     for (; at < words.size();) {
@@ -896,8 +902,9 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
         const Packet packet{lowered.data(), static_cast<std::uint32_t>(lowered.size()), 0, {}};
         sceAgcDriverSubmitAcb(FirstComputeQueue + id - 1, &packet);
     }
-    ring.writeOffset = at == words.size() ? target : (start + static_cast<std::uint32_t>(at)) % ring.size;
-    *ring.readOffset = target;
+    const std::uint32_t consumed = at == words.size() ? target : (start + static_cast<std::uint32_t>(at)) % ring.size;
+    ring.writeOffset = consumed;
+    if (ring.readOffset != nullptr) static_cast<void>(GuestCopyOut_nid_no_patch(const_cast<std::uint32_t*>(ring.readOffset), &consumed, sizeof(consumed)));
     return 0;
 }
 

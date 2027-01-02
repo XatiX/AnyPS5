@@ -41,7 +41,9 @@ void WriteWaitWords(std::uint32_t* cmd, const WaitWords& packet, std::size_t fir
 
 bool IsWriteData(const std::uint32_t* cmd, const char* function) {
     Agc::Command::CheckAddress(reinterpret_cast<std::uintptr_t>(cmd), 4, function);
-    return ((cmd[0] >> 8u) & 0xffu) == 0x37u;
+    std::uint32_t header = 0;
+    Agc::Command::Require(GuestCopyIn_nid_no_patch(&header, cmd, sizeof(header)), function, "packet is not readable");
+    return ((header >> 8u) & 0xffu) == 0x37u;
 }
 
 void ValidateWriteData(const std::uint32_t* cmd, const char* function) {
@@ -51,25 +53,31 @@ void ValidateWriteData(const std::uint32_t* cmd, const char* function) {
 int SetWriteDataAddress(std::uint32_t* cmd, std::uint64_t address, bool compute, const char* function) {
     ValidateWriteData(cmd, function);
     Agc::Command::Require(compute || (address & 3u) == 0, function, "misaligned write address");
-    cmd[2] = static_cast<std::uint32_t>(address);
-    cmd[3] = static_cast<std::uint32_t>(address >> 32u);
+    const std::array<std::uint32_t, 2> words{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + 2, words.data(), sizeof(words)), function, "packet is not writable");
     return 0;
 }
 
 int SetWriteDataDst(std::uint32_t* cmd, std::uint8_t dst, bool compute, const char* function) {
     ValidateWriteData(cmd, function);
     Agc::Command::CheckBits(dst, compute ? 0xfu : 0x1fu, function);
-    Agc::Command::Require(dst != 0 || (cmd[1] & (1u << 20u)) == 0, function, "register writes do not support write confirmation");
+    std::uint32_t word1 = 0;
+    Agc::Command::Require(GuestCopyIn_nid_no_patch(&word1, cmd + 1, sizeof(word1)), function, "packet is not readable");
+    Agc::Command::Require(dst != 0 || (word1 & (1u << 20u)) == 0, function, "register writes do not support write confirmation");
     const auto mask = compute ? 0xfu << 8u : (1u << 30u) | (0xfu << 8u);
     const auto destination = compute ? static_cast<std::uint32_t>(dst) << 8u : ((dst & 1u) << 30u) | ((dst & 0x1eu) << 7u);
-    cmd[1] = (cmd[1] & ~mask) | destination;
+    word1 = (word1 & ~mask) | destination;
+    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + 1, &word1, sizeof(word1)), function, "packet is not writable");
     return 0;
 }
 
 int SetWriteDataCachePolicy(std::uint32_t* cmd, std::uint8_t cachePolicy, const char* function) {
     ValidateWriteData(cmd, function);
     Agc::Command::CheckBits(cachePolicy, 3, function);
-    cmd[1] = (cmd[1] & ~(3u << 25u)) | (static_cast<std::uint32_t>(cachePolicy) << 25u);
+    std::uint32_t word1 = 0;
+    Agc::Command::Require(GuestCopyIn_nid_no_patch(&word1, cmd + 1, sizeof(word1)), function, "packet is not readable");
+    word1 = (word1 & ~(3u << 25u)) | (static_cast<std::uint32_t>(cachePolicy) << 25u);
+    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + 1, &word1, sizeof(word1)), function, "packet is not writable");
     return 0;
 }
 

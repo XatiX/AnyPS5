@@ -11,6 +11,8 @@ public:
     AudioOutCall& operator=(const AudioOutCall&) = delete;
     static std::uint32_t ActiveCount();
     static std::uint32_t ThreadDepth();
+    static bool TryEnterBackground();
+    static void LeaveBackground();
 };
 
 #endif

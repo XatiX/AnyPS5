@@ -135,7 +135,7 @@ bool Player::WarningDelivered(std::uint64_t ticket) {
 }
 
 void Player::OnError() {
-    queue({0, 0, false, true, 0, playback});
+    queue({0, 0, false, true, 0, playback.load(std::memory_order_acquire)});
 }
 
 void Player::controllerLoop(const bool& closed) {
@@ -164,7 +164,7 @@ void Player::controllerLoop(const bool& closed) {
 void Player::deliver(const Event& event) {
     if (event.error) {
         std::lock_guard lock(mutex);
-        if (source && event.playback == playback && state != State::Stop) {
+        if (source && event.playback == playback.load(std::memory_order_acquire) && state != State::Stop) {
             previous = state;
             state = State::Error;
         }
@@ -325,7 +325,7 @@ int Player::Start(std::uint64_t startTime) {
 int Player::startLocked(std::uint64_t startTime) {
     if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    ++playback;
+    playback.fetch_add(1, std::memory_order_acq_rel);
     const int result = source->Start(startTime);
     if (result != SCE_OK) {
         previous = state;

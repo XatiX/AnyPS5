@@ -52,9 +52,11 @@ public:
             const auto mask = maskOf(at, stop);
             const auto wanted = patternOf(cap) & mask;
             auto& word = (*chunk)[wordOf(at)];
-            if (const auto held = word.load(std::memory_order_acquire) & mask; held != wanted) {
-                if (held != 0u) word.fetch_and(~mask, std::memory_order_acq_rel);
-                if (wanted != 0u) word.fetch_or(wanted, std::memory_order_acq_rel);
+            auto held = word.load(std::memory_order_acquire);
+            for (;;) {
+                const auto next = (held & ~mask) | wanted;
+                if (next == held) break;
+                if (word.compare_exchange_weak(held, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
             }
             at = stop;
         }

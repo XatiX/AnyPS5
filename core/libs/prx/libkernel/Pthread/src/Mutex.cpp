@@ -114,6 +114,11 @@ int acquireMutex(PthreadMutex mutex, TAcquire acquire, int unavailable, bool try
         if (tryOnly) return static_cast<bool>(acquire(native));
         if (!owned && spinAcquire(mutex, native)) return true;
         if (StoryOn() && native.try_lock()) return true;
+        mutex->_waiters.fetch_add(1u, std::memory_order_acq_rel);
+        struct WaiterGuard {
+            std::atomic<std::uint32_t>& waiters;
+            ~WaiterGuard() { waiters.fetch_sub(1u, std::memory_order_acq_rel); }
+        } waiterGuard{mutex->_waiters};
         const StoryWaitScope story("scePthreadMutexLock", mutex);
         return static_cast<bool>(acquire(native));
     };
@@ -289,11 +294,16 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     }
     PthreadMutex released = *mutex;
     if (released) {
-        if (released->_owner.load(std::memory_order_acquire) != std::thread::id{})
+        if (released->_owner.load(std::memory_order_acquire) != std::thread::id{} || released->_waiters.load(std::memory_order_acquire) != 0u)
             return SCE_KERNEL_ERROR_EBUSY;
         const bool locked = released->_type == MutexType::Recursive ? released->_rmtx.try_lock() : released->_mtx.try_lock();
         if (!locked)
             return SCE_KERNEL_ERROR_EBUSY;
+        if (released->_waiters.load(std::memory_order_acquire) != 0u) {
+            if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
+            else released->_mtx.unlock();
+            return SCE_KERNEL_ERROR_EBUSY;
+        }
         if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed))) {
             if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
             else released->_mtx.unlock();

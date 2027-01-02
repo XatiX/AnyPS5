@@ -19,18 +19,15 @@
 namespace {
 
 std::mutex stateMutex;
-std::mutex faceMutex;
-std::unordered_map<FontHandle, std::unique_ptr<Font::FontState>> fontStates;
+std::unordered_map<FontHandle, std::shared_ptr<Font::FontState>> fontStates;
 std::mutex glyphMutex;
-std::unordered_set<FontGlyph> generatedGlyphs;
+std::unordered_map<FontGlyph, std::shared_ptr<Font::GeneratedGlyph>> generatedGlyphs;
 
-FT_Library HostFreeTypeLibrary() {
-    static const FT_Library library = [] {
-        FT_Library created = nullptr;
-        if (FT_Init_FreeType(&created) != 0) return static_cast<FT_Library>(nullptr);
-        return created;
-    }();
-    return library;
+FT_Library EnsureStateFreeTypeLibrary(Font::FontState& state) {
+    if (!state.ftLibrary) {
+        if (FT_Init_FreeType(&state.ftLibrary) != 0) state.ftLibrary = nullptr;
+    }
+    return state.ftLibrary;
 }
 
 bool AcquireMagicLock(std::uint32_t& word, const std::uint16_t& magic, std::uint16_t expectedMagic, std::uint32_t& previous) {
@@ -55,9 +52,11 @@ void ReleaseWord(std::uint32_t& word, std::uint32_t previous) {
 }
 
 Font::FontState::~FontState() {
-    std::lock_guard lock(faceMutex);
     if (face) FT_Done_Face(face);
-    for (const FallbackFace& fallback : fallbacks) FT_Done_Face(fallback.face);
+    for (const FallbackFace& fallback : fallbacks) {
+        if (fallback.face) FT_Done_Face(fallback.face);
+    }
+    if (ftLibrary) FT_Done_FreeType(ftLibrary);
 }
 
 void Font::Backoff() {
@@ -235,28 +234,28 @@ int Font::ReleaseFontObjectsForHandle(FontHandleNative* font) {
     return SCE_FONT_OK;
 }
 
-Font::FontState* Font::TryGetState(FontHandle handle, std::uint64_t* generation) {
+std::shared_ptr<Font::FontState> Font::TryGetState(FontHandle handle, std::uint64_t* generation) {
     if (!handle) return nullptr;
     std::lock_guard lock(stateMutex);
     const auto it = fontStates.find(handle);
     if (it == fontStates.end()) return nullptr;
     if (generation) *generation = it->second->generation;
-    return it->second.get();
+    return it->second;
 }
 
-Font::FontState* Font::TryGetGlyphOwner(const GeneratedGlyph& glyph) {
+std::shared_ptr<Font::FontState> Font::TryGetGlyphOwner(const GeneratedGlyph& glyph) {
     std::uint64_t generation = 0;
-    auto* state = TryGetState(glyph.owner, &generation);
+    auto state = TryGetState(glyph.owner, &generation);
     return generation == glyph.ownerGeneration ? state : nullptr;
 }
 
-Font::FontState& Font::ResetState(FontHandle handle) {
+std::shared_ptr<Font::FontState> Font::ResetState(FontHandle handle) {
     std::lock_guard lock(stateMutex);
     static std::uint64_t nextGeneration = 1;
-    auto& slot = fontStates[handle];
-    slot = std::make_unique<FontState>();
-    slot->generation = nextGeneration++;
-    return *slot;
+    auto created = std::make_shared<FontState>();
+    created->generation = nextGeneration++;
+    fontStates[handle] = created;
+    return created;
 }
 
 void Font::RemoveState(FontHandle handle) {
@@ -300,14 +299,13 @@ void ClearStateCaches(Font::FontState& state) {
 }
 
 void Font::LoadStateFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex) {
-    std::lock_guard lock(faceMutex);
     ClearStateCaches(state);
     if (state.face) {
         FT_Done_Face(state.face);
         state.face = nullptr;
     }
     state.faceData = std::move(bytes);
-    const FT_Library library = HostFreeTypeLibrary();
+    const FT_Library library = EnsureStateFreeTypeLibrary(state);
     if (!library || !state.faceData || state.faceData->empty()) return;
     FT_Face face = nullptr;
     if (FT_New_Memory_Face(library, state.faceData->data(), static_cast<FT_Long>(state.faceData->size()), static_cast<FT_Long>(subFontIndex), &face) != 0) return;
@@ -316,8 +314,7 @@ void Font::LoadStateFace(FontState& state, std::shared_ptr<const std::vector<uns
 }
 
 void Font::AddStateFallbackFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex) {
-    std::lock_guard lock(faceMutex);
-    const FT_Library library = HostFreeTypeLibrary();
+    const FT_Library library = EnsureStateFreeTypeLibrary(state);
     if (!library || !bytes || bytes->empty()) return;
     FT_Face face = nullptr;
     if (FT_New_Memory_Face(library, bytes->data(), static_cast<FT_Long>(bytes->size()), static_cast<FT_Long>(subFontIndex), &face) != 0) return;
@@ -469,24 +466,34 @@ Font::RenderedGlyphCacheEntry& Font::AcquireRenderedGlyphSlot(FontState& state, 
     return entry;
 }
 
-void Font::TrackGeneratedGlyph(FontGlyph glyph) {
+void Font::TrackGeneratedGlyph(std::shared_ptr<GeneratedGlyph> glyph) {
     std::lock_guard lock(glyphMutex);
-    generatedGlyphs.insert(glyph);
+    FontGlyph key = &glyph->glyph;
+    generatedGlyphs[key] = std::move(glyph);
 }
 
 bool Font::ForgetGeneratedGlyph(FontGlyph glyph) {
-    std::lock_guard lock(glyphMutex);
-    return generatedGlyphs.erase(glyph) > 0;
+    std::shared_ptr<GeneratedGlyph> removed;
+    {
+        std::lock_guard lock(glyphMutex);
+        const auto it = generatedGlyphs.find(glyph);
+        if (it == generatedGlyphs.end()) return false;
+        removed = std::move(it->second);
+        generatedGlyphs.erase(it);
+    }
+    return true;
 }
 
-Font::GeneratedGlyph* Font::TryGetGeneratedGlyph(FontGlyph glyph) {
+std::shared_ptr<Font::GeneratedGlyph> Font::TryGetGeneratedGlyph(FontGlyph glyph) {
     if (!glyph || glyph->magic != GLYPH_MAGIC) return nullptr;
     std::lock_guard lock(glyphMutex);
-    if (!generatedGlyphs.contains(glyph)) return nullptr;
-    return reinterpret_cast<GeneratedGlyph*>(glyph);
+    const auto it = generatedGlyphs.find(glyph);
+    if (it == generatedGlyphs.end()) return nullptr;
+    return it->second;
 }
 
 void Font::PopulateGlyphMetricVariants(GeneratedGlyph& glyph) {
+    std::lock_guard lock(glyph.initMutex);
     if (glyph.metricsInitialized) return;
     glyph.metricsHorizontal.width = glyph.metrics.width;
     glyph.metricsHorizontal.height = glyph.metrics.height;

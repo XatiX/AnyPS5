@@ -274,7 +274,11 @@ public:
    stopping = true;
   }
   changed.notify_all();
-  worker.join();
+#ifdef _WIN32
+  if (worker.joinable()) worker.detach();
+#else
+  if (worker.joinable()) worker.join();
+#endif
  }
  void Enqueue(CallbackNotification notification) {
   {

@@ -44,9 +44,9 @@ static bool Run(unsigned workers, unsigned iterations, bool replace, bool churn,
             const auto handle = reinterpret_cast<FontHandle>(&nativeFonts[worker]);
             for (unsigned iteration = 0; iteration < iterations; ++iteration) {
                 phase.arrive_and_wait();
-                auto& state = replace && iteration != 0 ? *Font::TryGetState(handle) : Font::ResetState(handle);
-                Font::LoadStateFace(state, bytes, 0);
-                ObserveFace(state, destroyed);
+                auto state = replace && iteration != 0 ? Font::TryGetState(handle) : Font::ResetState(handle);
+                Font::LoadStateFace(*state, bytes, 0);
+                ObserveFace(*state, destroyed);
                 if (!churn) phase.arrive_and_wait();
                 if (!replace) Font::RemoveState(handle);
             }

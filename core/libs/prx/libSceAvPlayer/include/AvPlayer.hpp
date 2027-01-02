@@ -199,7 +199,7 @@ private:
     std::unique_ptr<ISource> source;
     State state = State::Initial;
     State previous = State::Initial;
-    std::uint64_t playback = 0;
+    std::atomic<std::uint64_t> playback{0};
     bool looping = false;
     std::int32_t speed = NormalSpeed;
     std::uint32_t activeSourceType = SourceTypeUnknown;

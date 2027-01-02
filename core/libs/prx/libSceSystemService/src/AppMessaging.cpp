@@ -1,6 +1,8 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/Shutdown.hpp"
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +39,15 @@ int APS5_VABI sceAppMessagingClearEventFlag(std::int32_t, std::uint64_t flags) {
 int APS5_VABI sceAppMessagingReceiveMsg(AppMessagingMessage* message) {
     if (!message || !GuestWritable_nid_no_patch(message, sizeof(*message))) return AppMessagingNullPointer;
     std::unique_lock lock(queueMutex);
-    queueReady.wait(lock, [] { return !queue.empty(); });
+    while (queue.empty()) {
+        if (LibcShutdownToken_nid_postfix().stop_requested()) {
+            lock.unlock();
+            LibcAwaitExit_nid_postfix();
+        }
+        queueReady.wait_for(lock, std::chrono::milliseconds(50), [] {
+            return !queue.empty() || LibcShutdownToken_nid_postfix().stop_requested();
+        });
+    }
     const AppMessagingMessage next = queue.front();
     const GuestArena::HostWrite guard(message, sizeof(next));
     if (!guard.Open() || !GuestWritable_nid_no_patch(message, sizeof(next)) || !GuestCopyOut_nid_no_patch(message, &next, sizeof(next))) return AppMessagingNullPointer;

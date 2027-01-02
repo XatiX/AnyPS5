@@ -181,7 +181,7 @@ int RenderGlyph(FontGlyph glyph, const FontStyleFrame* styleFrame, FontRenderer 
         ClearRenderOutputs(metrics, result);
         return rc;
     };
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     if (!generated) return fail(SCE_FONT_ERROR_INVALID_GLYPH);
     if (!renderer || static_cast<const RendererNative*>(renderer)->magic != RENDERER_MAGIC) return fail(SCE_FONT_ERROR_INVALID_RENDERER);
     if (!surface || !metrics || !result) return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
@@ -190,7 +190,8 @@ int RenderGlyph(FontGlyph glyph, const FontStyleFrame* styleFrame, FontRenderer 
     auto* font = TryGetGlyphOwner(*generated) ? GetNativeFont(owner) : nullptr;
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
-    if (!TryGetGlyphOwner(*generated)) {
+    auto ownerState = TryGetGlyphOwner(*generated);
+    if (!ownerState) {
         ReleaseFontLock(font, fontLock);
         return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     }
@@ -362,8 +363,7 @@ int APS5_VABI sceFontGetKerning(FontHandle fontHandle, std::uint32_t preCode, st
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     FontKerning localKerning{};
-    FontState* state = TryGetState(fontHandle);
-    if (state) {
+    if (auto state = TryGetState(fontHandle)) {
         float scaleW = 0.0f;
         float scaleH = 0.0f;
         StyleStateGetScalePixel(&font->style, &scaleW, &scaleH);
@@ -391,8 +391,7 @@ int APS5_VABI sceFontGetRenderScaledKerning(FontHandle fontHandle, std::uint32_t
         float scaleW = 0.0f;
         float scaleH = 0.0f;
         rc = StyleStateGetScalePixel(&font->cached_style.state, &scaleW, &scaleH);
-        FontState* state = TryGetState(fontHandle);
-        if (rc == SCE_FONT_OK && state) {
+        if (auto state = TryGetState(fontHandle); rc == SCE_FONT_OK && state) {
             LoadKerning(*state, scaleW, scaleH, preCode, code, &localKerning);
             if (!CopyOutGuest(kerning, localKerning)) rc = SCE_FONT_ERROR_INVALID_PARAMETER;
         }
@@ -611,8 +610,12 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     if (rc != SCE_FONT_OK) return rc;
     std::uint64_t metricsGeneration = 0;
     if (!TryGetState(fontHandle, &metricsGeneration) || metricsGeneration != ownerGeneration) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
-    auto* generated = new (std::nothrow) GeneratedGlyph();
-    if (!generated) return SCE_FONT_ERROR_ALLOCATION_FAILED;
+    std::shared_ptr<GeneratedGlyph> generated;
+    try {
+        generated = std::make_shared<GeneratedGlyph>();
+    } catch (const std::bad_alloc&) {
+        return SCE_FONT_ERROR_ALLOCATION_FAILED;
+    }
     generated->codepoint = code;
     generated->metrics = metrics;
     generated->glyph.magic = GLYPH_MAGIC;
@@ -630,10 +633,10 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     generated->owner = fontHandle;
     generated->ownerGeneration = ownerGeneration;
     generated->outline.outline_flags = generated->glyph.flags;
-    TrackGeneratedGlyph(&generated->glyph);
-    if (!Font::CopyOutGuest(pGlyph, static_cast<FontGlyph>(&generated->glyph))) {
-        ForgetGeneratedGlyph(&generated->glyph);
-        delete generated;
+    FontGlyph guestGlyph = &generated->glyph;
+    TrackGeneratedGlyph(std::move(generated));
+    if (!Font::CopyOutGuest(pGlyph, guestGlyph)) {
+        ForgetGeneratedGlyph(guestGlyph);
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
     return SCE_FONT_OK;
@@ -645,7 +648,6 @@ int APS5_VABI sceFontDeleteGlyph(const FontMemory* memory, FontGlyph* pGlyph) {
     FontGlyph glyph = nullptr;
     if (!Font::CopyInGuest(glyph, pGlyph) || !Font::OutputWritable(pGlyph)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!glyph || glyph->magic != GLYPH_MAGIC || !ForgetGeneratedGlyph(glyph)) return SCE_FONT_ERROR_INVALID_GLYPH;
-    delete reinterpret_cast<GeneratedGlyph*>(glyph);
     Font::CopyOutGuest(pGlyph, FontGlyph{});
     return SCE_FONT_OK;
 }
@@ -670,9 +672,9 @@ int APS5_VABI sceFontGlyphDefineAttribute(FontGlyph glyph, std::int32_t attribut
 int APS5_VABI sceFontGlyphGetAttribute(FontGlyph glyph, int attribute, int* nowAttribute) {
     (void)attribute;
     if (!nowAttribute) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     if (!generated) return SCE_FONT_ERROR_INVALID_GLYPH;
-    const int attr = (glyph->flags & 2) ? 0x11 : 0x10;
+    const int attr = (generated->glyph.flags & 2) ? 0x11 : 0x10;
     if (!CopyOutGuest(nowAttribute, attr)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
@@ -695,26 +697,26 @@ int APS5_VABI sceFontGlyphGetScalePixel(FontGlyph glyph, float* w, float* h) {
 }
 
 const FontGlyphMetrics* APS5_VABI sceFontGlyphRefersMetrics(FontGlyph glyph) {
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     return generated ? &generated->metrics : nullptr;
 }
 
 const FontGlyphMetricsHorizontal* APS5_VABI sceFontGlyphRefersMetricsHorizontal(FontGlyph glyph) {
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     if (!generated) return nullptr;
     PopulateGlyphMetricVariants(*generated);
     return &generated->metricsHorizontal;
 }
 
 const FontGlyphMetricsHorizontalAdvance* APS5_VABI sceFontGlyphRefersMetricsHorizontalAdvance(FontGlyph glyph) {
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     if (!generated) return nullptr;
     PopulateGlyphMetricVariants(*generated);
     return &generated->metricsHorizontalAdvance;
 }
 
 const FontGlyphMetricsHorizontalX* APS5_VABI sceFontGlyphRefersMetricsHorizontalX(FontGlyph glyph) {
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     if (!generated) return nullptr;
     PopulateGlyphMetricVariants(*generated);
     return &generated->metricsHorizontalX;
@@ -722,8 +724,9 @@ const FontGlyphMetricsHorizontalX* APS5_VABI sceFontGlyphRefersMetricsHorizontal
 
 FontGlyphOutline* APS5_VABI sceFontGlyphRefersOutline(FontGlyph glyph) {
     if (!glyph || glyph->magic != GLYPH_MAGIC || glyph->glyph_form != 1) return nullptr;
-    auto* generated = TryGetGeneratedGlyph(glyph);
+    auto generated = TryGetGeneratedGlyph(glyph);
     if (!generated) return nullptr;
+    std::lock_guard lock(generated->initMutex);
     if (!generated->outlineInitialized && !BuildTrueOutline(*generated)) BuildBoundingOutline(*generated);
     return &generated->outline;
 }

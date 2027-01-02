@@ -473,7 +473,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
         if (rc != SCE_FONT_OK) clearMetrics();
         return rc;
     };
-    FontState* state = TryGetState(handle);
+    auto state = TryGetState(handle);
     if (!state) return finish(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     if (useCachedStyle && !font->renderer) return finish(SCE_FONT_ERROR_NOT_BOUND_RENDERER);
     const StyleStateBlock* style = useCachedStyle ? &font->cached_style.state : &font->style;
@@ -610,10 +610,10 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
         return driver->set_char_with_dpi(target, style->dpi_x ? style->dpi_x : 0x48, style->dpi_y ? style->dpi_y : 0x48, style->scale_w, style->scale_h, &outScaleX, &outScaleY);
     };
     if (setCharSize(obj) != SCE_FONT_OK) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
-    FontState* state = TryGetState(handle);
+    auto state = TryGetState(handle);
     if (state) InvalidateStateFaceSizeCache(*state, static_cast<FT_Face>(obj->ft_face));
     std::uint32_t glyphIndex = 0;
-    if (driver->glyph_index(obj, code, &glyphIndex) == SCE_FONT_OK && glyphIndex != 0) return finish(RenderGlyphIndexToSurface(*obj, glyphIndex, style->slant_ratio, surface, x, y, metrics, result, state));
+    if (driver->glyph_index(obj, code, &glyphIndex) == SCE_FONT_OK && glyphIndex != 0) return finish(RenderGlyphIndexToSurface(*obj, glyphIndex, style->slant_ratio, surface, x, y, metrics, result, state.get()));
     FT_UInt fallbackIndex = 0;
     const FT_Face fallbackFace = state ? FallbackFaceForCode(*state, code, &fallbackIndex) : nullptr;
     if (!fallbackFace) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
@@ -621,7 +621,7 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
     fallback.ft_face = fallbackFace;
     if (setCharSize(&fallback) != SCE_FONT_OK) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     InvalidateStateFaceSizeCache(*state, fallbackFace);
-    return finish(RenderGlyphIndexToSurface(fallback, fallbackIndex, style->slant_ratio, surface, x, y, metrics, result, state));
+    return finish(RenderGlyphIndexToSurface(fallback, fallbackIndex, style->slant_ratio, surface, x, y, metrics, result, state.get()));
 }
 
 bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
@@ -636,7 +636,7 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     };
     const FontLock fontLock{font, previousFontLock};
 
-    FontState* state = TryGetGlyphOwner(glyph);
+    auto state = TryGetGlyphOwner(glyph);
     if (!state || !state->face) return false;
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, glyph.codepoint, &glyphIndex);

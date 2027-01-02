@@ -143,6 +143,8 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     const auto functionTable = reserve(12 * 32);
     const auto unwindRva = CheckedRva(dataRva + data.size());
     data.insert(data.end(), {1, 10, 6, 0, 10, 0xb2, 6, 0xc0, 4, 0x70, 3, 0x60, 2, 0x50, 1, 0x30});
+    const auto exitUnwindRva = CheckedRva(dataRva + data.size());
+    data.insert(data.end(), {1, 4, 1, 0, 4, 0x42, 0, 0});
 
     std::vector<std::uint32_t> allocatorPaths;
     std::vector<std::size_t> allocatorUnits;
@@ -979,6 +981,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     guestStartup.Finalize(code, guestModules, handles, guestFinished);
     code.Emit({0x48, 0x83, 0xc4, 0x28});
     code.Emit({0xc3});
+    const auto exitCallbackEnd = code.GetRva();
     const auto tlsResolver = guestStartup.EmitTlsResolver(code);
     for (const auto offset : tlsResolverAddresses) code.PatchBranch(offset, tlsResolver);
 
@@ -1000,6 +1003,10 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         Io::WriteU32(data, functionTable - dataRva + 20, unwindRva);
         ++exceptionEntries;
     }
+    Io::WriteU32(data, functionTable - dataRva + exceptionEntries * 12, functionEnd);
+    Io::WriteU32(data, functionTable - dataRva + exceptionEntries * 12 + 4, exitCallbackEnd);
+    Io::WriteU32(data, functionTable - dataRva + exceptionEntries * 12 + 8, exitUnwindRva);
+    ++exceptionEntries;
     if (dependencyBuilder.has_value()) {
         const auto dependency = dependencyBuilder->Build(code, nativeImports);
         for (const auto offset : dependencyCalls)

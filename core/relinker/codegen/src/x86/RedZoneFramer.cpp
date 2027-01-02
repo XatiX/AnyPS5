@@ -2637,6 +2637,9 @@ bool StubKeepsRedZone(const TrampolineSite& site) {
 void LowerRspAroundStub(TrampolineSite& site) {
     const auto lower = lowerRsp(kRedZoneBytes);
     const auto raise = raiseRsp(kRedZoneBytes);
+    const std::size_t afterReturn = std::min(site.Body.size(), site.ReturnBranchOffset + 5u);
+    const bool hasTrailingData = site.Body.size() > afterReturn;
+    const std::size_t padSize = hasTrailingData ? (16u - ((lower.size() + raise.size()) % 16u)) % 16u : 0u;
     auto original = site.Body;
     visitStub(site, [&](const Insn& insn) {
         const auto target = internalRipTarget(site, insn);
@@ -2644,7 +2647,7 @@ void LowerRspAroundStub(TrampolineSite& site) {
             const auto field = insn.Offset + insn.Info.RipRelativeDispOffset;
             std::int32_t displacement = 0;
             std::memcpy(&displacement, original.data() + field, sizeof(displacement));
-            displacement += static_cast<std::int32_t>(raise.size());
+            displacement += static_cast<std::int32_t>(raise.size() + (*target >= afterReturn ? padSize : 0u));
             std::memcpy(original.data() + field, &displacement, sizeof(displacement));
         }
         return true;
@@ -2653,7 +2656,9 @@ void LowerRspAroundStub(TrampolineSite& site) {
     std::vector<std::uint8_t> body(lower.begin(), lower.end());
     body.insert(body.end(), site.Body.begin(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset));
     body.insert(body.end(), raise.begin(), raise.end());
-    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.end());
+    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.begin() + static_cast<std::ptrdiff_t>(afterReturn));
+    body.insert(body.end(), padSize, 0x00u);
+    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(afterReturn), site.Body.end());
     shiftRelocations(site.Relocations, lower.size());
     site.ReturnBranchOffset += lower.size() + raise.size();
     site.Body = std::move(body);

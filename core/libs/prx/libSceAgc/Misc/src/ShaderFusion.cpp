@@ -102,7 +102,32 @@ std::size_t AlignUp(std::size_t value, std::size_t alignment) {
 void ValidateGeometryHalf(const char* function, const Shader* shader) {
     if (shader->file_header != SHADER_FILE_HEADER_MAGIC || shader->version != SHADER_VERSION) Fail(function, "invalid shader header or version");
     if (shader->code == nullptr || shader->shader_size == 0 || (shader->shader_size & 3u) != 0) Fail(function, "invalid shader half code");
-    if ((shader->num_sh_registers != 0 && shader->sh_registers == nullptr) || (shader->num_cx_registers != 0 && shader->cx_registers == nullptr)) Fail(function, "shader half registers missing");
+    if (!GuestReadable_nid_no_patch(const_cast<const void*>(shader->code), shader->shader_size)) Fail(function, "shader half code is not readable");
+    if ((shader->num_sh_registers != 0 && (shader->sh_registers == nullptr || !GuestReadable_nid_no_patch(shader->sh_registers, std::size_t{shader->num_sh_registers} * sizeof(ShaderRegister)))) ||
+        (shader->num_cx_registers != 0 && (shader->cx_registers == nullptr || !GuestReadable_nid_no_patch(shader->cx_registers, std::size_t{shader->num_cx_registers} * sizeof(ShaderRegister))))) {
+        Fail(function, "shader half registers missing");
+    }
+    if (shader->special_sizes_bytes != 0 && (shader->specials == nullptr || !GuestReadable_nid_no_patch(shader->specials, shader->special_sizes_bytes))) {
+        Fail(function, "shader half specials are not readable");
+    }
+    if (shader->num_input_semantics != 0 && (shader->input_semantics == nullptr || !GuestReadable_nid_no_patch(shader->input_semantics, std::size_t{shader->num_input_semantics} * sizeof(ShaderSemantic)))) {
+        Fail(function, "shader half input semantics are not readable");
+    }
+    if (shader->num_output_semantics != 0 && (shader->output_semantics == nullptr || !GuestReadable_nid_no_patch(shader->output_semantics, std::size_t{shader->num_output_semantics} * sizeof(ShaderSemantic)))) {
+        Fail(function, "shader half output semantics are not readable");
+    }
+    if (shader->user_data != nullptr) {
+        ShaderUserData userData{};
+        if (!GuestCopyIn_nid_no_patch(&userData, shader->user_data, sizeof(userData))) Fail(function, "shader half user data is not readable");
+        if (userData.direct_resource_count != 0 && (userData.direct_resource_offset == nullptr || !GuestReadable_nid_no_patch(userData.direct_resource_offset, std::size_t{userData.direct_resource_count} * sizeof(std::uint16_t)))) {
+            Fail(function, "shader half direct resource table is not readable");
+        }
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (userData.sharp_resource_count[i] != 0 && (userData.sharp_resource_offset[i] == nullptr || !GuestReadable_nid_no_patch(userData.sharp_resource_offset[i], std::size_t{userData.sharp_resource_count[i]} * sizeof(ShaderSharp)))) {
+                Fail(function, "shader half sharp resource table is not readable");
+            }
+        }
+    }
 }
 
 struct FrontProgram {
@@ -361,7 +386,10 @@ std::map<std::vector<std::uint8_t>, std::vector<ShaderRegister>> HullTables;
 std::map<const Shader*, HullInPlace> HullFusedInPlace;
 
 std::vector<ShaderRegister> HullBackInputs(const Shader* back, const Shader& backHeader) {
-    std::vector<ShaderRegister> current(backHeader.sh_registers, backHeader.sh_registers + backHeader.num_sh_registers);
+    std::vector<ShaderRegister> current(backHeader.num_sh_registers);
+    if (!current.empty() && (backHeader.sh_registers == nullptr || !GuestCopyIn_nid_no_patch(current.data(), backHeader.sh_registers, current.size() * sizeof(ShaderRegister)))) {
+        throw std::invalid_argument("sceAgcFuseShaderHalves_0200: invalid argument");
+    }
     std::lock_guard lock(HullTablesMutex);
     const auto found = HullFusedInPlace.find(back);
     if (found != HullFusedInPlace.end() && found->second.fused.size() == current.size() &&
@@ -435,12 +463,21 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
     if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     if (frontHeader.specials == nullptr || backHeader.specials == nullptr) Fail("sceAgcFuseShaderHalves_0200", "shader half has no special registers");
+    ShaderSpecialRegs frontSpecials{};
+    ShaderSpecialRegs backSpecials{};
+    if (!GuestCopyIn_nid_no_patch(&frontSpecials, frontHeader.specials, sizeof(frontSpecials)) ||
+        !GuestCopyIn_nid_no_patch(&backSpecials, backHeader.specials, sizeof(backSpecials))) {
+        APS5_INVALID_ARG_EX;
+    }
     const bool isGs = GeometryHalves(&frontHeader);
     const std::uint32_t stageBit = isGs ? (1u << 22u) : (1u << 21u);
-    if (((frontHeader.specials->vgt_shader_stages_en.value ^ backHeader.specials->vgt_shader_stages_en.value) & stageBit) != 0) {
+    if (((frontSpecials.vgt_shader_stages_en.value ^ backSpecials.vgt_shader_stages_en.value) & stageBit) != 0) {
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
     if (isGs) return FuseGeometryHalves(fused_result, &frontHeader, &backHeader, scratch_mem);
+    if (frontHeader.num_sh_registers != 0 && (frontHeader.sh_registers == nullptr || !GuestReadable_nid_no_patch(frontHeader.sh_registers, std::size_t{frontHeader.num_sh_registers} * sizeof(ShaderRegister)))) {
+        APS5_INVALID_ARG_EX;
+    }
     Shader fusedHeader = backHeader;
     fusedHeader.type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
     const std::vector<ShaderRegister> backInputs = HullBackInputs(back, backHeader);

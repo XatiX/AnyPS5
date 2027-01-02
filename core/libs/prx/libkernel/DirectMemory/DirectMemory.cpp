@@ -2335,6 +2335,7 @@ std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t 
         }
         const auto physical = mapPhys + (address - mapStart);
         const auto mappingBytes = mapEnd - mapStart;
+        const auto viewGenBefore = view->DirectGeneration();
         const bool wholeMapped = view->DirectMapped(mapPhys, mappingBytes);
         if (!wholeMapped && !view->DirectMapped(physical, bytes)) {
             if (g_directMappingsGeneration.load(std::memory_order_acquire) != genBefore) continue;
@@ -2345,8 +2346,8 @@ std::uint8_t* GuestViewAddress_nid_no_patch(std::uintptr_t address, std::size_t 
         auto cacheEnd = wholeMapped ? mapEnd : address + bytes;
         auto* cacheView = wholeMapped ? view->DirectAddress(mapPhys) : result;
         const auto curMapGen = g_directMappingsGeneration.load(std::memory_order_acquire);
-        if (curMapGen != genBefore) continue;
         const auto curViewGen = view->DirectGeneration();
+        if (curMapGen != genBefore || curViewGen != viewGenBefore) continue;
         auto curSeq = slot.seq.load(std::memory_order_relaxed);
         if ((curSeq & 1u) == 0u && slot.seq.compare_exchange_strong(curSeq, curSeq + 1u, std::memory_order_acq_rel)) {
             std::atomic_thread_fence(std::memory_order_release);

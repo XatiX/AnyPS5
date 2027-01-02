@@ -322,7 +322,8 @@ static int OpenFontMemoryLocal(FontLibrary library, const void* fontAddress, std
     const int rc = OpenFontInContext(request, libraryLock, pFontHandle);
     if (rc != SCE_FONT_OK) return rc;
     const auto* bytes = static_cast<const unsigned char*>(fontAddress);
-    LoadStateFace(ResetState(*pFontHandle), std::make_shared<const std::vector<unsigned char>>(bytes, bytes + fontSize), subFontIndex);
+    auto state = ResetState(*pFontHandle);
+    LoadStateFace(*state, std::make_shared<const std::vector<unsigned char>>(bytes, bytes + fontSize), subFontIndex);
     return SCE_FONT_OK;
 }
 
@@ -353,8 +354,8 @@ static int OpenFontFileLocal(FontLibrary library, const char* path, std::uint32_
     const OpenRequest request{lib, lib->external_fonts_ctx, modeLow, modeLow + 4, hostPathString.c_str(), 0, false, subFontIndex, uniqueId};
     const int rc = OpenFontInContext(request, libraryLock, pFontHandle);
     if (rc != SCE_FONT_OK) return rc;
-    FontState& state = ResetState(*pFontHandle);
-    if (auto bytes = ReadFileBytes(hostPath)) LoadStateFace(state, std::move(bytes), subFontIndex);
+    auto state = ResetState(*pFontHandle);
+    if (auto bytes = ReadFileBytes(hostPath)) LoadStateFace(*state, std::move(bytes), subFontIndex);
     return SCE_FONT_OK;
 }
 
@@ -438,12 +439,19 @@ static int OpenFontInstanceLocal(FontHandle fontHandle, FontHandle setupFont, Fo
         return fail(rc);
     }
     if (owned) LinkFontToLibrary(library, target);
-    ReleaseFontLock(source, sourceLock);
-    FontState& targetState = ResetState(target);
-    if (FontState* sourceState = TryGetState(fontHandle)) {
-        if (sourceState->faceData && !sourceState->faceData->empty()) LoadStateFace(targetState, sourceState->faceData, subFontIndex);
-        for (const FallbackFace& fallback : sourceState->fallbacks) AddStateFallbackFace(targetState, fallback.data, fallback.subFontIndex);
+    std::shared_ptr<const std::vector<unsigned char>> copiedFaceData;
+    std::vector<std::pair<std::shared_ptr<const std::vector<unsigned char>>, std::uint32_t>> copiedFallbacks;
+    if (auto sourceState = TryGetState(fontHandle)) {
+        copiedFaceData = sourceState->faceData;
+        copiedFallbacks.reserve(sourceState->fallbacks.size());
+        for (const FallbackFace& fallback : sourceState->fallbacks) {
+            copiedFallbacks.emplace_back(fallback.data, fallback.subFontIndex);
+        }
     }
+    ReleaseFontLock(source, sourceLock);
+    auto targetState = ResetState(target);
+    if (copiedFaceData && !copiedFaceData->empty()) LoadStateFace(*targetState, std::move(copiedFaceData), subFontIndex);
+    for (auto& [data, fallbackIndex] : copiedFallbacks) AddStateFallbackFace(*targetState, std::move(data), fallbackIndex);
     if (pFontHandle) *pFontHandle = target;
     return SCE_FONT_OK;
 }
@@ -486,10 +494,10 @@ static int OpenFontSetLocal(FontLibrary library, std::uint32_t fontSetType, std:
         GetNativeFont(*pFontHandle)->open_info.fontset_flags = fontSetType;
         const std::vector<SystemFontFile> fallbackFiles = FindSystemFontFallbackFiles(fontSetType);
         for (const SystemFontFile& fallback : fallbackFiles) APS5_LOG_OUT("fontSetType=0x%08X fallback=%s", fontSetType, fallback.path.string().c_str());
-        FontState& state = ResetState(*pFontHandle);
-        if (auto bytes = SystemFontBytes(file->path)) LoadStateFace(state, std::move(bytes), file->subFontIndex);
+        auto state = ResetState(*pFontHandle);
+        if (auto bytes = SystemFontBytes(file->path)) LoadStateFace(*state, std::move(bytes), file->subFontIndex);
         for (const SystemFontFile& fallback : fallbackFiles) {
-            if (auto bytes = SystemFontBytes(fallback.path)) AddStateFallbackFace(state, std::move(bytes), fallback.subFontIndex);
+            if (auto bytes = SystemFontBytes(fallback.path)) AddStateFallbackFace(*state, std::move(bytes), fallback.subFontIndex);
         }
         return SCE_FONT_OK;
     }

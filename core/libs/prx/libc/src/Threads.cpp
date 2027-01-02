@@ -1406,17 +1406,13 @@ void APS5_VABI _ZNSt8__sce_v230_Cnd_unregister_at_thread_exitEPP13pthread_mutex_
 
 void APS5_VABI _ZNSt8__sce_v232_Cnd_do_broadcast_at_thread_exitEv_nid_postfix() {
     void* const thread = _ZNSt8__sce_v28_Thrd_idEv_nid_postfix();
+    std::vector<SceV2AtThreadExitEntry> due;
     _ZNSt8__sce_v226_Lock_at_thread_exit_mutexEv_nid_postfix();
     for (auto* block = &sceV2AtThreadExitEntries; block != nullptr; block = block->next) {
         if (block->count == 0) continue;
         for (auto& entry : block->entries) {
             if (entry.mutex != nullptr && entry.thread == thread) {
-                if (entry.ready != nullptr) {
-                    static_cast<void>(_ZNSt8__sce_v29_Mtx_lockEPP13pthread_mutex_nid_postfix(entry.mutex));
-                    *entry.ready = 1;
-                }
-                _ZNSt8__sce_v214_Cnd_broadcastEPP12pthread_cond_nid_postfix(entry.condition);
-                _ZNSt8__sce_v211_Mtx_unlockEPP13pthread_mutex_nid_postfix(entry.mutex);
+                due.push_back(entry);
                 entry.mutex = nullptr;
                 --block->count;
             }
@@ -1424,6 +1420,14 @@ void APS5_VABI _ZNSt8__sce_v232_Cnd_do_broadcast_at_thread_exitEv_nid_postfix() 
         }
     }
     _ZNSt8__sce_v228_Unlock_at_thread_exit_mutexEv_nid_postfix();
+    for (const auto& entry : due) {
+        if (entry.ready != nullptr) {
+            static_cast<void>(_ZNSt8__sce_v29_Mtx_lockEPP13pthread_mutex_nid_postfix(entry.mutex));
+            *entry.ready = 1;
+        }
+        _ZNSt8__sce_v214_Cnd_broadcastEPP12pthread_cond_nid_postfix(entry.condition);
+        _ZNSt8__sce_v211_Mtx_unlockEPP13pthread_mutex_nid_postfix(entry.mutex);
+    }
 }
 
 int APS5_VABI _ZNSt8__sce_v228_Timespec64_diff_to_usecondsEPK8timespec_nid_postfix(const Xtime* target) {

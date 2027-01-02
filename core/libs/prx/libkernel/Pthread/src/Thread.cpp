@@ -2232,9 +2232,11 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     std::lock_guard lock(thread->nameLock);
     thread->name = std::move(copy);
 #ifdef _WIN32
-    StoryThreadNamed_nid_no_patch(GetThreadId(static_cast<HANDLE>(thread->nativeHandle)), thread->name.c_str());
-    SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
-    ApplyJobAffinity(*thread, thread->nativeHandle);
+    if (thread->nativeHandle != nullptr) {
+        StoryThreadNamed_nid_no_patch(GetThreadId(static_cast<HANDLE>(thread->nativeHandle)), thread->name.c_str());
+        SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
+        ApplyJobAffinity(*thread, thread->nativeHandle);
+    }
 #elif defined(__linux__)
     StoryThreadNamed_nid_no_patch(static_cast<std::uint64_t>(thread->hostTid), thread->name.c_str());
     if (thread == CurrentGuestState().current) static_cast<void>(ThreadName::SetCurrent(thread->name.c_str()));

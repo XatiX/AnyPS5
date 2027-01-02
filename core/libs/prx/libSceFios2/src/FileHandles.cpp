@@ -472,12 +472,22 @@ SceFiosSize APS5_VABI sceFiosFHGetSize(SceFiosFH fh) {
 
 const char* APS5_VABI sceFiosFHGetPath(SceFiosFH fh) {
     const auto file = Fios::FindFile(fh);
-    return file ? file->path.c_str() : nullptr;
+    if (!file) return nullptr;
+    thread_local std::array<std::string, 64> ring{};
+    thread_local std::size_t cursor = 0;
+    auto& slot = ring[cursor++ & (ring.size() - 1)];
+    slot = file->path;
+    return slot.c_str();
 }
 
 const SceFiosOpenParams* APS5_VABI sceFiosFHGetOpenParams(SceFiosFH fh) {
     const auto file = Fios::FindFile(fh);
-    return file ? &file->params : nullptr;
+    if (!file) return nullptr;
+    thread_local std::array<SceFiosOpenParams, 64> ring{};
+    thread_local std::size_t cursor = 0;
+    auto& slot = ring[cursor++ & (ring.size() - 1)];
+    slot = file->params;
+    return &slot;
 }
 
 }

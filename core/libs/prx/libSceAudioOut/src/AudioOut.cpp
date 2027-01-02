@@ -266,7 +266,17 @@ static bool defaultOutputChanged(Port& port) {
 }
 
 static void replaceDeviceInBackground(std::size_t index, std::uint64_t generation, DeviceSettings settings, SDL_AudioDeviceID stopped) {
+    struct BackgroundGuard {
+        ~BackgroundGuard() { AudioOutCall::LeaveBackground(); }
+    } backgroundGuard;
     closeHostDevice(stopped);
+    if (LibcShutdownToken_nid_postfix().stop_requested()) {
+        std::lock_guard<std::mutex> lock(Ports().mutex);
+        Port& port = Ports().ports[index];
+        if (port.used && port.generation == generation) port.opening = false;
+        Ports().deviceOpened.notify_all();
+        return;
+    }
     SDL_AudioSpec obtained{};
     std::string defaultOutput;
     AudioOut2PadLayout padLayout{};
@@ -326,9 +336,15 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
     port.opening = true;
     const auto index = static_cast<std::size_t>(&port - Ports().ports);
     const std::uint64_t generation = port.generation;
+    if (!AudioOutCall::TryEnterBackground()) {
+        port.opening = false;
+        closeHostDevice(stopped);
+        return;
+    }
     try {
         std::thread(replaceDeviceInBackground, index, generation, deviceSettings(port), stopped).detach();
     } catch (const std::system_error&) {
+        AudioOutCall::LeaveBackground();
         port.opening = false;
         port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
         closeHostDevice(stopped);
@@ -748,8 +764,9 @@ int AudioOutClose_nid_no_patch(int handle, std::uint64_t generation) {
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
     SDL_AudioDeviceID device = 0;
     {
-        std::lock_guard<std::mutex> lock(Ports().mutex);
+        std::unique_lock<std::mutex> lock(Ports().mutex);
         Port& port = Ports().ports[handle - 1];
+        Ports().deviceOpened.wait(lock, [&] { return !port.openingInitialDevice; });
         if (!port.used || (generation != 0 && port.generation != generation)) return -2144993277;
         const bool wasMain = port.type == PORT_TYPE_MAIN;
         device = port.device;
