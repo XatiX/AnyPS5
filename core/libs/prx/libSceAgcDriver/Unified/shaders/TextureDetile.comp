@@ -38,7 +38,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #ifdef LINEAR_IMAGE
 layout(set = 0, binding = 0, std430) buffer Tiled { uint data[]; } tiledBuffer;
+#ifdef LINEAR_IMAGE_ARRAY
+layout(set = 0, binding = 1) uniform uimage2DArray linearImage;
+#else
 layout(set = 0, binding = 1) uniform uimage2D linearImage;
+#endif
 #else
 layout(set = 0, binding = 0, std430) readonly buffer Input { uint data[]; } inputBuffer;
 layout(set = 0, binding = 1, std430) buffer Output { uint data[]; } outputBuffer;
@@ -174,11 +178,19 @@ void storeElement(uint src, uvec2 p) {
             value.w = tiledBuffer.data[word + 3u];
         }
     }
+#ifdef LINEAR_IMAGE_ARRAY
+    imageStore(linearImage, ivec3(p, int(params.slice + gl_GlobalInvocationID.z)), value);
+#else
     imageStore(linearImage, ivec2(p), value);
+#endif
 }
 
 void loadElement(uvec2 p, uint dst) {
+#ifdef LINEAR_IMAGE_ARRAY
+    uvec4 value = imageLoad(linearImage, ivec3(p, int(params.slice + gl_GlobalInvocationID.z)));
+#else
     uvec4 value = imageLoad(linearImage, ivec2(p));
+#endif
     uint word = dst >> 2;
     if (ELEMENT_BYTES >= 4u) {
         tiledBuffer.data[word] = value.x;
@@ -211,8 +223,14 @@ void copyElement(uint src, uint dst) {
 #endif
 
 bool locate(uvec2 p, out uint src, out uint dst, out uint ranged) {
+#ifdef LINEAR_IMAGE_ARRAY
+    uint slabIndex = params.dstSliceStride > 1u ? (params.slice + gl_GlobalInvocationID.z) / params.dstSliceStride - params.slice / params.dstSliceStride : gl_GlobalInvocationID.z;
+    uint sliceSrcBase = params.srcBase + slabIndex * params.srcSliceStride;
+    uint sliceDstBase = params.dstBase + slabIndex * params.srcSliceStride;
+#else
     uint sliceSrcBase = params.srcBase + gl_GlobalInvocationID.z * params.srcSliceStride;
     uint sliceDstBase = params.dstBase + gl_GlobalInvocationID.z * params.dstSliceStride;
+#endif
     uint linearOffset = p.y * params.pitchBytes + p.x * ELEMENT_BYTES;
 
     if (TILE_FAMILY == 0u) {
@@ -312,7 +330,11 @@ void main() {
         whole = whole && dst == first + i * ELEMENT_BYTES;
         if (whole) {
 #ifdef LINEAR_IMAGE
+#ifdef LINEAR_IMAGE_ARRAY
+            uint value = imageLoad(linearImage, ivec3(p.x + i, p.y, int(params.slice + gl_GlobalInvocationID.z))).x & mask;
+#else
             uint value = imageLoad(linearImage, ivec2(p.x + i, p.y)).x & mask;
+#endif
 #else
             uint value = (inputBuffer.data[src >> 2] >> ((src & 3u) * 8u)) & mask;
 #endif

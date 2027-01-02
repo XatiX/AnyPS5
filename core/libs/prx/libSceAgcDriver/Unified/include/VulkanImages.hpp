@@ -52,6 +52,7 @@ public:
     [[nodiscard]] VkImageLayout DefaultLayout() const noexcept { return OptimalLayout() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL; }
     void EnsureLayout(VkCommandBuffer commands, VkImageLayout target);
     [[nodiscard]] VkImageView StorageView(std::uint32_t level, std::uint32_t layer, std::uint32_t elementBytes);
+    [[nodiscard]] VkImageView ArrayStorageView(std::uint32_t level, std::uint32_t elementBytes);
     [[nodiscard]] VkImageView SlicesStorageView(std::uint32_t level, std::uint32_t elementBytes);
     [[nodiscard]] std::uint32_t Slices(std::uint32_t level) const;
     [[nodiscard]] bool Volume() const { return resource.dimension == Graphics::TextureDimension::k3D; }

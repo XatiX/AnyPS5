@@ -111,6 +111,7 @@ void ResolvedDraw::Renew(const Operation& next, std::size_t stageCount) {
     readPages.writes = false;
     readPages.prepared = false;
     touches.Clear();
+    hasOverwriteDispatch = false;
 }
 
 void ResolvedDraw::LetGo() {

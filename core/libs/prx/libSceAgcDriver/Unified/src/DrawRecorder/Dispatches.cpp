@@ -85,7 +85,7 @@ inline bool DrawRecorder::recordDispatch(const Context& context, const Resolve::
     } clearWritten{written};
     const auto& stage = dispatch.stages.front();
     emitDerived(RecordPlans::Piece::Images);
-    if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason)) return false;
+    if (!stage.deferredImages.empty() && !bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason, 0, 0, &dispatch)) return false;
     auto hMark = splitTimers ? TickClock::now() : TickClock::time_point{};
     if (!bindTableImages(context, stage, stageOverridesScratch[0].tableMap, reason)) return false;
     if (splitTimers) totals.hotSplit[5] += elapsed(hMark);

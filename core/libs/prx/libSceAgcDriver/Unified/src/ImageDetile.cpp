@@ -259,7 +259,7 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
             continue;
         }
         const auto& geometry = vulkan->Geometry();
-        const bool direct = vulkan->SupportsStorage() && (!vulkan->Compressed() || vulkan->BlockStorage()) && !vulkan->Line() && !geometry.thick && geometry.imageDepth <= 1u;
+        const bool direct = vulkan->SupportsStorage() && (!vulkan->Compressed() || vulkan->BlockStorage()) && !vulkan->Line();
         if (direct) directCount++;
         served.push_back({&surface, vulkan, reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle)), key.address - span.origin, direct});
     }
@@ -349,9 +349,18 @@ void SurfaceDetiler::Record(Graphics::Recorder& recorder, SurfaceTable& table, s
                 window.pipeBankXor = resource.pipeBankXor;
                 for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                     const auto& mip = geometry.mips[level];
+                    const std::uint32_t levelSlices = std::min(layers, one.vulkan->Slices(level));
+                    if (levelSlices > 1u && changed.empty()) {
+                        const std::uint32_t mipBlockDepth = (geometry.thick && !mip.gcnMicroTiled) ? std::max(geometry.blockDepth, 1u) : 1u;
+                        const std::uint64_t slabStride = geometry.levelMajor ? mip.tiledSize : geometry.layerBytes;
+                        if (detiler->DispatchImageSlices(commands, resource.tileMode, elementBytes, one.buffer, one.base + geometry.GuestOffset(0u, mip), slabStride, mipBlockDepth, one.vulkan->ArrayStorageView(level, elementBytes), mip, 0u, levelSlices, false, window, geometry.thick)) {
+                            counts.dispatches++;
+                            continue;
+                        }
+                    }
                     for (std::uint32_t layer = 0; layer < layers; ++layer) {
                         if (!geometry.HasLayer(level, layer) || (!changed.empty() && changed[layer] == 0u)) continue;
-                        detiler->DispatchImage(commands, resource.tileMode, elementBytes, one.buffer, one.base + geometry.GuestOffset(layer, mip), one.vulkan->StorageView(level, layer, elementBytes), mip, false, layer, window);
+                        detiler->DispatchImage(commands, resource.tileMode, elementBytes, one.buffer, one.base + geometry.GuestOffset(layer, mip), one.vulkan->StorageView(level, layer, elementBytes), mip, false, layer, window, geometry.thick);
                         counts.dispatches++;
                     }
                 }
@@ -764,7 +773,7 @@ bool SurfaceDetiler::writeBackInPlace(Graphics::Recorder& recorder, const std::s
     const auto& geometry = vulkan.Geometry();
     const auto elementBytes = Graphics::BytesPerElement(resource.format);
     const auto layers = copyLayers(geometry);
-    const bool throughBuf = !vulkan.SupportsStorage() || (vulkan.Compressed() && !vulkan.BlockStorage()) || vulkan.Line() || geometry.thick || geometry.imageDepth > 1u;
+    const bool throughBuf = !vulkan.SupportsStorage() || (vulkan.Compressed() && !vulkan.BlockStorage()) || vulkan.Line();
     const bool overlaps = batched && wbBatchHasWrite && std::ranges::any_of(spans, [&](const auto& span) { return batchOverlaps(span.first, span.second); });
     const bool needMem = !batched || !wbBatchPreEmitted || overlaps || uploaded;
     const VkPipelineStageFlags2 memSrcStage = !batched || !wbBatchPreEmitted ? writeBackWriters2(context) : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
@@ -798,7 +807,7 @@ bool SurfaceDetiler::writeBackInPlace(Graphics::Recorder& recorder, const std::s
         if (parts != nullptr) {
             for (const auto& part : *parts) {
                 const auto& mip = geometry.mips[part.level];
-                detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(part.layer, mip), vulkan.StorageView(part.level, part.layer, elementBytes), mip, true, part.layer, part.window);
+                detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(part.layer, mip), vulkan.StorageView(part.level, part.layer, elementBytes), mip, true, part.layer, part.window, geometry.thick);
                 counts.writeBackDispatches++;
             }
         } else if (throughBuf) {
@@ -806,9 +815,18 @@ bool SurfaceDetiler::writeBackInPlace(Graphics::Recorder& recorder, const std::s
         } else {
             for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                 const auto& mip = geometry.mips[level];
+                const std::uint32_t levelSlices = std::min(layers, vulkan.Slices(level));
+                if (levelSlices > 1u) {
+                    const std::uint32_t mipBlockDepth = (geometry.thick && !mip.gcnMicroTiled) ? std::max(geometry.blockDepth, 1u) : 1u;
+                    const std::uint64_t slabStride = geometry.levelMajor ? mip.tiledSize : geometry.layerBytes;
+                    if (detiler->DispatchImageSlices(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(0u, mip), slabStride, mipBlockDepth, vulkan.ArrayStorageView(level, elementBytes), mip, 0u, levelSlices, true, window, geometry.thick)) {
+                        counts.writeBackDispatches++;
+                        continue;
+                    }
+                }
                 for (std::uint32_t layer = 0; layer < layers; ++layer) {
                     if (!geometry.HasLayer(level, layer)) continue;
-                    detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(layer, mip), vulkan.StorageView(level, layer, elementBytes), mip, true, layer, window);
+                    detiler->DispatchImage(commands, resource.tileMode, elementBytes, buffer, base + geometry.GuestOffset(layer, mip), vulkan.StorageView(level, layer, elementBytes), mip, true, layer, window, geometry.thick);
                     counts.writeBackDispatches++;
                 }
             }
@@ -943,7 +961,7 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
     }
     if (batched && overlaps) wbBatchRanges.clear();
     copyBufferFn(commands, buffer, staging->Handle(), static_cast<std::uint32_t>(toStaging.size()), toStaging.data());
-    const bool throughBuf = !vulkan->SupportsStorage() || (vulkan->Compressed() && !vulkan->BlockStorage()) || vulkan->Line() || geometry.thick || geometry.imageDepth > 1u;
+    const bool throughBuf = !vulkan->SupportsStorage() || (vulkan->Compressed() && !vulkan->BlockStorage()) || vulkan->Line();
     if (!throughBuf) {
         VkImageMemoryBarrier2 imgBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         imgBarrier.srcStageMask = writeBackWriters2(context);
@@ -972,9 +990,18 @@ bool SurfaceDetiler::WriteBackRanges(Graphics::Recorder& recorder, const std::sh
         } else {
             for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
                 const auto& mip = geometry.mips[level];
+                const std::uint32_t levelSlices = std::min(layers, vulkan->Slices(level));
+                if (levelSlices > 1u) {
+                    const std::uint32_t mipBlockDepth = (geometry.thick && !mip.gcnMicroTiled) ? std::max(geometry.blockDepth, 1u) : 1u;
+                    const std::uint64_t slabStride = geometry.levelMajor ? mip.tiledSize : geometry.layerBytes;
+                    if (detiler->DispatchImageSlices(commands, resource.tileMode, elementBytes, staging->Handle(), geometry.GuestOffset(0u, mip), slabStride, mipBlockDepth, vulkan->ArrayStorageView(level, elementBytes), mip, 0u, levelSlices, true, window, geometry.thick)) {
+                        counts.writeBackDispatches++;
+                        continue;
+                    }
+                }
                 for (std::uint32_t layer = 0; layer < layers; ++layer) {
                     if (!geometry.HasLayer(level, layer)) continue;
-                    detiler->DispatchImage(commands, resource.tileMode, elementBytes, staging->Handle(), geometry.GuestOffset(layer, mip), vulkan->StorageView(level, layer, elementBytes), mip, true, layer, window);
+                    detiler->DispatchImage(commands, resource.tileMode, elementBytes, staging->Handle(), geometry.GuestOffset(layer, mip), vulkan->StorageView(level, layer, elementBytes), mip, true, layer, window, geometry.thick);
                     counts.writeBackDispatches++;
                 }
             }

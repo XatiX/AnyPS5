@@ -73,7 +73,55 @@ inline void DrawRecorder::clearRecord(const Context& context, Graphics::Recorder
     vulkan->SetInitialized();
 }
 
-inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut, bool* keptOut, const SampledHoist* hoist, bool speculativeTable, const TableImages* activeTable, bool* reclaimedForTable) {
+inline bool DrawRecorder::isProvenOverwrite(const Resolve::ResolvedDraw& dispatch, const Heap::SlotRequest& request, const Images::SurfaceKey& surface) {
+    static const bool enabled = std::getenv("APS5_RECODE_NO_PROVEN_OVERWRITE") == nullptr;
+    const auto miss = [&](const char* why) {
+        if (Downgrades::Active() && surface.bytes >= 4u * 1024u * 1024u) {
+            const auto hash = dispatch.stages.empty() ? 0ull : Downgrades::ProgramHash(dispatch.stages.front().program.codeAddress);
+            char key[96];
+            std::snprintf(key, sizeof(key), "ow:%016llx:%u:%s", static_cast<unsigned long long>(hash), request.resource, why);
+            if (seen.insert(key).second) {
+                std::fprintf(stderr, "[recode-overwrite] %016llx res=%u %ux%u dim=%u mips=%u fmt=%u miss=%s\n", static_cast<unsigned long long>(hash), request.resource, surface.width, surface.height, surface.dimension, surface.mips, surface.format, why);
+            }
+        }
+        return false;
+    };
+    if (!enabled) return false;
+    if (!dispatch.hasOverwriteDispatch || !dispatch.complete || dispatch.stages.size() != 1u) return miss(!dispatch.hasOverwriteDispatch ? "no-dispatch" : "incomplete");
+    const auto& stage = dispatch.stages.front();
+    if (stage.program.variant == nullptr || request.resource >= stage.program.variant->info.info.images.size()) return miss("no-variant-res");
+    const auto& image = stage.program.variant->info.info.images[request.resource];
+    if (!image.overwrite.proved || !image.written || image.read || image.atomic || image.atomic64) return miss(!image.overwrite.proved ? "not-proved" : image.read ? "also-read" : "atomic-or-unwritten");
+    if (surface.bytes == 0u || surface.dimension != static_cast<std::uint32_t>(Graphics::TextureDimension::k2D) || surface.mips != 1u || surface.depth > 1u || surface.samples > 1u || Graphics::IsBlockCompressed(surface.format) || holdsBlockTexels(surface)) return miss("surface-shape");
+    const auto decoded = Graphics::TryDecodeTextureResource(request.words);
+    if (decoded.rejection != nullptr || decoded.resource.dccAddress != 0u || decoded.resource.mipCount != 1u || decoded.resource.baseLevel != 0u || decoded.resource.baseArray != 0u || decoded.resource.depthOrLastArray != 0u) return miss(decoded.resource.dccAddress != 0u ? "dcc" : "desc-shape");
+    if (!ShaderRecompiler::ImageOverwriteCovers(image.overwrite, dispatch.overwriteDispatch, surface.width, surface.height)) return miss("not-covered");
+    const auto surfaceEnd = surface.address + surface.bytes;
+    const auto bda = shaderUnattributedBdaAccess(stage);
+    if (bda.reads || bda.stores) return miss("bda");
+    if (bda.bindlessRead) {
+        const auto* gpuTable = GpuImages::Installed();
+        if (gpuTable == nullptr || gpuTable->OverlapsLive(surface.address, surfaceEnd)) return miss("bindless");
+    }
+    for (std::size_t index = 0; index < dispatch.uses.size(); ++index) {
+        const auto& use = dispatch.uses[index];
+        if (use.size == 0u) continue;
+        if (index < dispatch.imageBegin || !use.write) {
+            if (use.address < surfaceEnd && surface.address < use.address + use.size) return miss("use-alias");
+        }
+    }
+    for (const auto& other : stage.deferredImages) {
+        if (&other.request == &request || other.request.resource == request.resource || (other.request.flags & Heap::RequestFlag::Inactive) != 0u) continue;
+        const auto otherDecoded = Graphics::TryDecodeTextureResource(other.request.words);
+        if (otherDecoded.rejection != nullptr) return miss("other-reject");
+        const auto otherBase = otherDecoded.resource.baseAddress;
+        const auto otherBytes = Graphics::SurfaceGuestBytes(otherDecoded.resource);
+        if (otherBytes != 0u && otherBase < surfaceEnd && surface.address < otherBase + otherBytes) return miss("other-alias");
+    }
+    return true;
+}
+
+inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut, bool* keptOut, const SampledHoist* hoist, bool speculativeTable, const TableImages* activeTable, bool* reclaimedForTable, const Resolve::ResolvedDraw* overwriteDispatch) {
     auto* table = hoist != nullptr ? hoist->table : Resolve::Surfaces();
     if (table == nullptr) return nullptr;
     const bool wide = (request.flags & Heap::RequestFlag::Atomic64) != 0u;
@@ -225,7 +273,8 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context
         if (shape == 2u) blockStorageShape = Images::StorageShape::Flat;
         else if (shape == 3u) blockStorageShape = Images::StorageShape::Array;
     }
-    auto record = ownedRecord(context, *table, surface, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable, nullptr, blockStorageShape);
+    const bool provenOverwrite = directWrite && overwriteDispatch != nullptr && isProvenOverwrite(*overwriteDispatch, request, surface);
+    auto record = ownedRecord(context, *table, surface, &layer, &absorbed, directWrite ? &replaced : nullptr, false, &skippedGpuNewer, speculativeTable, nullptr, blockStorageShape, provenOverwrite);
     totals.storageSplit[1] += elapsed(missMark);
     missMark = TickClock::now();
     bool created = false;
@@ -233,7 +282,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedStorage(const Context
         layer = 0;
         record = table->Create(surface, request.words, why, true);
         created = record != nullptr;
-        const bool clearNew = !wide && (replaced || (directWrite && !holdsBlockTexels(surface) && writtenByCard(surface)) || (speculativeTable && skippedGpuNewer));
+        const bool clearNew = !wide && (replaced || provenOverwrite || (directWrite && !holdsBlockTexels(surface) && writtenByCard(surface)) || (speculativeTable && skippedGpuNewer));
         if (clearNew && record != nullptr && context.recorder != nullptr) startCleared(context, *context.recorder, *table, *record, false, !speculativeTable);
         record = table->Seed(record);
         if (record != nullptr) {

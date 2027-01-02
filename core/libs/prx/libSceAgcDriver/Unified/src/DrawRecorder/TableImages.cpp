@@ -44,7 +44,7 @@ std::size_t tableImagesBytes(const TableImages& entry) {
         entry.unbound.capacity() * sizeof(std::uint32_t);
 }
 
-inline bool DrawRecorder::bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason, std::uint64_t feedbackDepthAddress, std::uint64_t feedbackStencilAddress) {
+inline bool DrawRecorder::bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason, std::uint64_t feedbackDepthAddress, std::uint64_t feedbackStencilAddress, const Resolve::ResolvedDraw* overwriteDispatch) {
     out.slots.assign(stage.slots.begin(), stage.slots.end());
     copyTemplateWordsReuse(out.words, stage.program.words);
     written.reserve(written.size() + stage.deferredImages.size());
@@ -93,7 +93,7 @@ inline bool DrawRecorder::bindDeferredImages(const Context& context, const Resol
                 }
             }
         }
-        auto record = ownedStorage(context, deferred.request, slot, stage.program.codeAddress, &storageImage, &storageKept, hasHoist ? &hoist : nullptr);
+        auto record = ownedStorage(context, deferred.request, slot, stage.program.codeAddress, &storageImage, &storageKept, hasHoist ? &hoist : nullptr, false, nullptr, nullptr, overwriteDispatch);
         if (record == nullptr && Downgrades::Active() && Resolve::StorageRecordShape(deferred.request)) Downgrades::Note(stage.program.codeAddress, Downgrades::Kind::StorageRecordMissing, deferred.index, "bound from the existing cache");
         const bool storageWritten = (deferred.request.flags & Heap::RequestFlag::Written) != 0u;
         if (record != nullptr) {

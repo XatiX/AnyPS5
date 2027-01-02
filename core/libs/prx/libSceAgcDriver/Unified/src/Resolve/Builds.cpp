@@ -52,6 +52,16 @@ inline std::shared_ptr<const ResolvedDraw> Resolver::finishBuiltDispatch(BuiltDr
         counts.indirect++;
         if (facts.indirectAddress != 0u) dispatch.uses.push_back({facts.indirectAddress, 3u * sizeof(std::uint32_t), false});
         else dispatch.complete = false;
+    } else if (job.Programs().compute.has_value()) {
+        auto applied = *job.Programs().compute;
+        ApplyPartialThreads(applied, facts, job.Shader());
+        dispatch.hasOverwriteDispatch = true;
+        dispatch.overwriteDispatch.groups = {facts.groupsX, facts.groupsY, facts.groupsZ};
+        dispatch.overwriteDispatch.partialThreads = applied.partialThreads;
+        dispatch.overwriteDispatch.userCount = 16u;
+        const auto present = job.Shader().PresentIn(0x240u, 16u);
+        const auto* const words = present != 0u ? job.Shader().ValuesAt(0x240u) : nullptr;
+        for (std::uint32_t i = 0; i < 16u; ++i) dispatch.overwriteDispatch.userData[i] = ((present >> i) & 1u) != 0u ? words[i] : 0u;
     }
     dispatch.decodeReads = job.Programs().decodeReads;
     for (const auto& [address, size] : dispatch.decodeReads) {

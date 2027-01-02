@@ -457,7 +457,7 @@ private:
     };
     bool recordDispatch(const Context& context, const Resolve::ResolvedDraw& dispatch, const std::array<std::uint32_t, 3>& groups, std::string& reason);
     static void copyTemplateWordsReuse(ShaderRecompiler::TemplateWords& dst, const ShaderRecompiler::TemplateWords& src);
-    bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0);
+    bool bindDeferredImages(const Context& context, const Resolve::ResolvedStage& stage, StageOverride& out, std::vector<std::shared_ptr<Graphics::StorageTexture>>& written, std::string& reason, std::uint64_t feedbackDepthAddress = 0, std::uint64_t feedbackStencilAddress = 0, const Resolve::ResolvedDraw* overwriteDispatch = nullptr);
 
     static bool tableImagesDeferred(const Resolve::ResolvedStage& stage) {
         return stage.tableMap != nullptr && !stage.tableMap->deferred.empty();
@@ -1276,7 +1276,7 @@ private:
     }
 
     bool keepsBlockTexels(const std::vector<std::shared_ptr<Images::Surface>>& overlapping, const Images::SurfaceKey& key);
-    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr, std::optional<Images::StorageShape> blockStorageShape = std::nullopt);
+    std::shared_ptr<Images::Surface> ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer = nullptr, Absorbed* absorbed = nullptr, bool* replaced = nullptr, bool deferDrain = false, bool* skippedGpuNewer = nullptr, bool keepOverlapping = false, std::uint64_t* skippedStamp = nullptr, std::optional<Images::StorageShape> blockStorageShape = std::nullopt, bool provenOverwrite = false);
     std::string writeBacksByAskText() const;
     bool overlapsDrawTargets(const Images::Surface& record) const;
     void noteDrawTargets(const Resolve::ResolvedDraw& work);
@@ -1289,7 +1289,8 @@ private:
     static std::string& lastRefusedImage();
     static void noteRefusedImage(std::string_view why);
     void reclaimStorageSlots(const Context& context, const TableImages* activeTable = nullptr, bool allowSync = false);
-    std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut = nullptr, bool* keptOut = nullptr, const SampledHoist* hoist = nullptr, bool speculativeTable = false, const TableImages* activeTable = nullptr, bool* reclaimedForTable = nullptr);
+    bool isProvenOverwrite(const Resolve::ResolvedDraw& dispatch, const Heap::SlotRequest& request, const Images::SurfaceKey& surface);
+    std::shared_ptr<Images::Surface> ownedStorage(const Context& context, const Heap::SlotRequest& request, std::uint32_t& slot, std::uint64_t program, VkImage* imageOut = nullptr, bool* keptOut = nullptr, const SampledHoist* hoist = nullptr, bool speculativeTable = false, const TableImages* activeTable = nullptr, bool* reclaimedForTable = nullptr, const Resolve::ResolvedDraw* overwriteDispatch = nullptr);
     void noteStaleRecordRead(const Resolve::ResolvedStage& stage, const Heap::DeferredImage& deferred);
     static const Resolve::StageProgram* gpuImagesProgram(const Resolve::ResolvedDraw& work);
     static bool readsClearedDepth(const std::array<std::uint32_t, 8>& words);

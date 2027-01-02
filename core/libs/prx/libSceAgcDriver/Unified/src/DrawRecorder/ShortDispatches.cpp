@@ -348,7 +348,7 @@ inline bool DrawRecorder::readyDispatch(const Context& context, const std::share
         auto& written = writtenTexturesScratch;
         written.clear();
         std::string reason;
-        const bool bound = bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason);
+        const bool bound = bindDeferredImages(context, stage, stageOverridesScratch[0], written, reason, 0, 0, &dispatch);
         written.clear();
         writtenRecords.clear();
         stageStorageImages.clear();

@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Unified/shaders/TextureDetile_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/CmaskClear_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/TextureDetileImage_spv.h"
+#include "prx/libSceAgcDriver/Unified/shaders/TextureDetileImageArray_spv.h"
 #else
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetile_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/CmaskClear_spv.h"
@@ -17,6 +18,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/DepthConvert_spv.h"
 #if ANYPS5_UNIFIED
 #include "prx/libSceAgcDriver/Unified/shaders/TextureDetileImageWords_spv.h"
+#include "prx/libSceAgcDriver/Unified/shaders/TextureDetileImageArrayWords_spv.h"
 #include "prx/libSceAgcDriver/Unified/shaders/TextureDetileWords_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/Bc1Decode_spv.h"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -94,8 +96,8 @@ std::uint32_t BlockBytesFor(TextureTileMode tileMode) {
     throw std::runtime_error("AGC graphics: TextureDetiler encountered an unknown tile mode");
 }
 
-std::uint32_t PipelineKey(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image) {
-    return (image ? 1u << 18 : 0u) | (thick ? 1u << 17 : 0u) | (retile ? 1u << 16 : 0u) | (static_cast<std::uint32_t>(tileMode) << 8) | elementBytes;
+std::uint32_t PipelineKey(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image, bool imageArray = false) {
+    return (imageArray ? 1u << 19 : 0u) | (image ? 1u << 18 : 0u) | (thick ? 1u << 17 : 0u) | (retile ? 1u << 16 : 0u) | (static_cast<std::uint32_t>(tileMode) << 8) | elementBytes;
 }
 
 std::vector<DetileWindow> OversizedBands(const Context& context, TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, bool thick, bool linearBuffer, const DetileWindow& window) {
@@ -237,6 +239,10 @@ void TextureDetiler::adopt(TextureDetiler& other) noexcept {
     repackPipeline = std::exchange(other.repackPipeline, VK_NULL_HANDLE);
     imageWordModule = std::exchange(other.imageWordModule, VK_NULL_HANDLE);
     wordModule = std::exchange(other.wordModule, VK_NULL_HANDLE);
+#if ANYPS5_UNIFIED
+    imageArrayModule = std::exchange(other.imageArrayModule, VK_NULL_HANDLE);
+    imageArrayWordModule = std::exchange(other.imageArrayWordModule, VK_NULL_HANDLE);
+#endif
     imageDescriptorSets = std::exchange(other.imageDescriptorSets, {});
     readbackDescriptorLayout = std::exchange(other.readbackDescriptorLayout, VK_NULL_HANDLE);
     readbackPipelineLayout = std::exchange(other.readbackPipelineLayout, VK_NULL_HANDLE);
@@ -278,6 +284,10 @@ void TextureDetiler::release() noexcept {
     if (repackModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, repackModule, nullptr);
     if (imageWordModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, imageWordModule, nullptr);
     if (wordModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, wordModule, nullptr);
+#if ANYPS5_UNIFIED
+    if (imageArrayModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, imageArrayModule, nullptr);
+    if (imageArrayWordModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, imageArrayWordModule, nullptr);
+#endif
     if (imagePipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, imagePipelineLayout, nullptr);
     if (imageDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, imageDescriptorLayout, nullptr);
     for (const auto& entry : pipelines) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, entry.second, nullptr);
@@ -302,9 +312,9 @@ bool TextureDetiler::MovesWholeWords(std::uint32_t elementBytes, bool equation, 
     return image ? retile && !equation : !retile || !equation;
 }
 
-VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image) {
+VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image, bool imageArray) {
     Require(std::has_single_bit(elementBytes) && elementBytes <= 16u, "unsupported element size for texture detiling");
-    const auto key = PipelineKey(tileMode, elementBytes, retile, thick, image);
+    const auto key = PipelineKey(tileMode, elementBytes, retile, thick, image, imageArray);
     for (const auto& entry : pipelines) {
         if (entry.first == key) return entry.second;
     }
@@ -338,12 +348,23 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
         std::copy(equation->bits.begin(), equation->bits.end(), values.begin() + 4);
     }
     const bool words = MovesWholeWords(elementBytes, values[2] == 2u, retile, image);
+#if ANYPS5_UNIFIED
+    auto& shader = imageArray ? (words ? imageArrayWordModule : imageArrayModule) : image ? (words ? imageWordModule : imageModule) : (words ? wordModule : module);
+    if (shader == VK_NULL_HANDLE) {
+        if (!image) shader = CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
+        else if (imageArray && words) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_ARRAY_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_ARRAY_WORDS_SPV), "vkCreateShaderModule detile image array words");
+        else if (imageArray) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_ARRAY_SPV, sizeof(TEXTURE_DETILE_IMAGE_ARRAY_SPV), "vkCreateShaderModule detile image array");
+        else if (words) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SPV), "vkCreateShaderModule detile image words");
+        else shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_SPV, sizeof(TEXTURE_DETILE_IMAGE_SPV), "vkCreateShaderModule");
+    }
+#else
     auto& shader = image ? (words ? imageWordModule : imageModule) : (words ? wordModule : module);
     if (shader == VK_NULL_HANDLE) {
         if (!image) shader = CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
         else if (words) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SPV), "vkCreateShaderModule detile image words");
         else shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_SPV, sizeof(TEXTURE_DETILE_IMAGE_SPV), "vkCreateShaderModule");
     }
+#endif
     std::array<VkSpecializationMapEntry, 26> entries{};
     for (std::uint32_t index = 0; index < entries.size(); ++index) entries[index] = {index, index * 4u, 4};
     VkSpecializationInfo specialization{};
@@ -820,7 +841,7 @@ void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask
 #endif
 }
 
-void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile, std::uint32_t slice, const DetileWindow& window) {
+void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile, std::uint32_t slice, const DetileWindow& window, bool thick) {
     Require(commands != VK_NULL_HANDLE, "texture detiling requires an active command buffer");
     Require(window.rangeBegin < window.rangeEnd && window.tiledBase <= window.rangeBegin, "texture detiling window is empty");
     Require(tiled != VK_NULL_HANDLE && view != VK_NULL_HANDLE, "texture detiling requires a tiled buffer and an image view");
@@ -828,7 +849,8 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     std::uint32_t columnEnd = 0, rowEnd = 0;
     checkWindow(layout, window, columnEnd, rowEnd);
     const auto mipMode = MipTileMode(tileMode, layout);
-    const auto target = pipeline(mipMode, elementBytes, retile, false, true);
+    const bool mipThick = thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled);
+    const auto target = pipeline(mipMode, elementBytes, retile, mipThick, true);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto descriptorOffset = tiledOffset - tiledOffset % alignment;
     const auto base = tiledOffset - descriptorOffset;
@@ -836,8 +858,8 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     const std::uint64_t tiledBytes = window.rangeEnd == 0xffffffffu ? layout.tiledSize : std::min<std::uint64_t>(layout.tiledSize, window.rangeEnd) - window.tiledBase;
     const auto range = (base + tiledBytes + 3) / 4 * 4;
     if (range > context.limits.maxStorageBufferRange) {
-        const auto bands = OversizedBands(context, tileMode, elementBytes, layout, false, false, window);
-        for (const auto& band : bands) DispatchImage(commands, tileMode, elementBytes, tiled, tiledOffset + band.tiledBase, view, layout, retile, slice, band);
+        const auto bands = OversizedBands(context, tileMode, elementBytes, layout, thick, false, window);
+        for (const auto& band : bands) DispatchImage(commands, tileMode, elementBytes, tiled, tiledOffset + band.tiledBase, view, layout, retile, slice, band, thick);
         if (!bands.empty()) return;
     }
     Require(range <= context.limits.maxStorageBufferRange, "texture detiling buffer range exceeds device limits");
@@ -864,7 +886,7 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, imagePipelineLayout, 0, 1, &set, 0, nullptr);
 #endif
-    const bool words = MovesWholeWords(elementBytes, UsesEquation(mipMode, false), retile, true);
+    const bool words = MovesWholeWords(elementBytes, UsesEquation(mipMode, mipThick), retile, true);
     Push push{};
     push.srcBase = static_cast<std::uint32_t>(retile ? 0 : base);
     push.dstBase = static_cast<std::uint32_t>(retile ? base : 0);
@@ -891,6 +913,72 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
+
+#if ANYPS5_UNIFIED
+bool TextureDetiler::DispatchImageSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, std::uint64_t sliceStride, std::uint32_t blockDepth, VkImageView arrayView, const TileMipLayout& layout, std::uint32_t firstSlice, std::uint32_t sliceCount, bool retile, const DetileWindow& window, bool thick) {
+    if (sliceCount == 0u || sliceCount > context.limits.maxComputeWorkGroupCount[2] || tiled == VK_NULL_HANDLE || arrayView == VK_NULL_HANDLE || ImageElementFormat(elementBytes) == VK_FORMAT_UNDEFINED) return false;
+    if (!layout.gcnMicroTiled && IsGcnMacroTiled(tileMode)) return false;
+    if (sliceStride > UINT32_MAX) return false;
+    std::uint32_t columnEnd = 0, rowEnd = 0;
+    checkWindow(layout, window, columnEnd, rowEnd);
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const auto descriptorOffset = tiledOffset - tiledOffset % alignment;
+    const auto base = tiledOffset - descriptorOffset;
+    const std::uint32_t slabDepth = std::max(blockDepth, 1u);
+    const std::uint64_t lastSlab = slabDepth > 1u ? static_cast<std::uint64_t>((firstSlice + sliceCount - 1u) / slabDepth - firstSlice / slabDepth) : static_cast<std::uint64_t>(sliceCount - 1u);
+    const std::uint64_t tiledBytes = window.rangeEnd == 0xffffffffu ? layout.tiledSize : std::min<std::uint64_t>(layout.tiledSize, window.rangeEnd) - window.tiledBase;
+    const std::uint64_t lastOffset = base + lastSlab * sliceStride;
+    const std::uint64_t range = (lastOffset + tiledBytes + 3u) / 4u * 4u;
+    if (base > UINT32_MAX || lastOffset > UINT32_MAX || range > context.limits.maxStorageBufferRange || range > UINT32_MAX) return false;
+    const auto mipMode = MipTileMode(tileMode, layout);
+    const bool mipThick = thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled);
+    const auto target = pipeline(mipMode, elementBytes, retile, mipThick, true, true);
+    const VkDescriptorBufferInfo bufferInfo{tiled, descriptorOffset, range};
+    const VkDescriptorImageInfo imageInfo{VK_NULL_HANDLE, arrayView, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = &bufferInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &imageInfo;
+    context.BindComputePipeline(commands, target);
+    bindDescriptors(commands, imagePipelineLayout, true, writes);
+    const bool words = MovesWholeWords(elementBytes, UsesEquation(mipMode, mipThick), retile, true);
+    Push push{};
+    push.srcBase = static_cast<std::uint32_t>(retile ? 0u : base);
+    push.dstBase = static_cast<std::uint32_t>(retile ? base : 0u);
+    push.width = !words ? layout.width : std::min(layout.width, window.columnBegin + (columnEnd - window.columnBegin + 7u) / 8u * 8u);
+    push.height = layout.height;
+    push.pitchBytes = layout.pitchBytes;
+    push.blocksPerRow = layout.blocksPerRow;
+    push.tail = layout.tail ? 1u : 0u;
+    push.tailX = layout.tailX;
+    push.tailY = layout.tailY;
+    push.elementBytes = elementBytes;
+    push.slice = firstSlice;
+    push.rangeBegin = window.rangeBegin;
+    push.rangeEnd = window.rangeEnd;
+    push.tiledBase = window.tiledBase;
+    push.linearBase = 0u;
+    push.columnBegin = window.columnBegin;
+    push.rowBegin = window.rowBegin;
+    push.pipeBankXor = surfaceXor(tileMode, elementBytes, layout, firstSlice, window.pipeBankXor);
+    push.splitStride = layout.gcnSplitStride;
+    push.srcSliceStride = static_cast<std::uint32_t>(sliceStride);
+    push.dstSliceStride = slabDepth;
+    context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, imagePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+    const auto groupColumns = words ? 8u * (4u / elementBytes) : 8u;
+    const auto groupsX = (columnEnd - window.columnBegin + groupColumns - 1u) / groupColumns;
+    const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
+    context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, sliceCount);
+    return true;
+}
+#endif
 
 void TextureDetiler::DispatchBc1Decode(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, const TileMipLayout& layout) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "BC1 decode needs a command buffer and both buffers");

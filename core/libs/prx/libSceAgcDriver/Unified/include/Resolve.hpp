@@ -153,6 +153,8 @@ struct ResolvedDraw {
     std::atomic<bool>* sleepersAsked = nullptr;
     ReadPages readPages;
     Touches::List touches;
+    ShaderRecompiler::ImageOverwriteDispatch overwriteDispatch{};
+    bool hasOverwriteDispatch = false;
 
     void Renew(const Operation& next, std::size_t stageCount);
     void LetGo();

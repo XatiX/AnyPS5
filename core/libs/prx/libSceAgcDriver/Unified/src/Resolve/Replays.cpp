@@ -55,6 +55,15 @@ inline Resolver::PlanAttempt Resolver::attemptReplay(const Operation& operation,
                     auto failed = Plans::Check::Count;
                     const auto result = Plans::Replay(*plan, live, out, failed);
                     if (result == Plans::Miss::None) {
+                        if (dispatch && !operation.dispatch.indirect && live.shader != nullptr) {
+                            out.hasOverwriteDispatch = true;
+                            out.overwriteDispatch.groups = {operation.dispatch.groupsX, operation.dispatch.groupsY, operation.dispatch.groupsZ};
+                            out.overwriteDispatch.partialThreads = plan->partialThreads;
+                            out.overwriteDispatch.userCount = 16u;
+                            const auto present = live.shader->PresentIn(0x240u, 16u);
+                            const auto* const words = present != 0u ? live.shader->ValuesAt(0x240u) : nullptr;
+                            for (std::uint32_t i = 0; i < 16u; ++i) out.overwriteDispatch.userData[i] = ((present >> i) & 1u) != 0u ? words[i] : 0u;
+                        }
                         if (RecordPlans::Enabled()) {
                             out.lanePlan = plan;
                             out.sleepersAsked = &plan->sleepersAsked;

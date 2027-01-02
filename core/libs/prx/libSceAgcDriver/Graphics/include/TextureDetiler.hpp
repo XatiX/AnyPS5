@@ -70,8 +70,9 @@ namespace AgcDriver::Graphics {
         void Dispatch(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, bool thick = false, const DetileWindow& window = {});
 #if ANYPS5_UNIFIED
         std::uint32_t DispatchSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, VkBuffer destination, std::span<const SliceDispatch> slices, bool retile = false, bool thick = false, const DetileWindow& window = {});
+        bool DispatchImageSlices(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, std::uint64_t sliceStride, std::uint32_t blockDepth, VkImageView arrayView, const TileMipLayout& layout, std::uint32_t firstSlice, std::uint32_t sliceCount, bool retile = false, const DetileWindow& window = {}, bool thick = false);
 #endif
-        void DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, const DetileWindow& window = {});
+        void DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, const DetileWindow& window = {}, bool thick = false);
         void DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack = TextureRepack::Float10_11_11);
         static VkFormat ImageElementFormat(std::uint32_t elementBytes);
         static bool MovesWholeWords(std::uint32_t elementBytes, bool equation, bool retile, bool image);
@@ -95,7 +96,7 @@ namespace AgcDriver::Graphics {
         bool retireToRecorders() noexcept;
         VkPipeline multisampleReadbackPipeline(std::uint32_t elementBytes, bool depth);
         VkPipeline multisampleUploadPipeline(std::uint32_t elementBytes);
-        VkPipeline pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image = false);
+        VkPipeline pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image = false, bool imageArray = false);
         void release() noexcept;
         struct DescriptorRing {
             std::vector<VkDescriptorPool> pools;
@@ -134,6 +135,10 @@ namespace AgcDriver::Graphics {
         VkPipeline repackPipeline = VK_NULL_HANDLE;
         VkShaderModule imageWordModule = VK_NULL_HANDLE;
         VkShaderModule wordModule = VK_NULL_HANDLE;
+#if ANYPS5_UNIFIED
+        VkShaderModule imageArrayModule = VK_NULL_HANDLE;
+        VkShaderModule imageArrayWordModule = VK_NULL_HANDLE;
+#endif
         DescriptorRing imageDescriptorSets;
         VkDescriptorSetLayout readbackDescriptorLayout = VK_NULL_HANDLE;
         VkPipelineLayout readbackPipelineLayout = VK_NULL_HANDLE;

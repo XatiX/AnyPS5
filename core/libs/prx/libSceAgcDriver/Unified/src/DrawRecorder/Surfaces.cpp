@@ -490,7 +490,7 @@ inline bool DrawRecorder::keepsBlockTexels(const std::vector<std::shared_ptr<Ima
     return holdsBlockTexels(key);
 }
 
-inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer, Absorbed* absorbed, bool* replaced, bool deferDrain, bool* skippedGpuNewer, bool keepOverlapping, std::uint64_t* skippedStamp, std::optional<Images::StorageShape> blockStorageShape) {
+inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context& context, Images::SurfaceTable& table, const Images::SurfaceKey& key, std::uint32_t* layer, Absorbed* absorbed, bool* replaced, bool deferDrain, bool* skippedGpuNewer, bool keepOverlapping, std::uint64_t* skippedStamp, std::optional<Images::StorageShape> blockStorageShape, bool provenOverwrite) {
     auto ownedMark = TickClock::now();
     auto& overlapping = ownedOverlapScratch;
     struct OverlapGuard {
@@ -558,7 +558,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
         noteOwned(3);
         return nullptr;
     }
-    const bool willStartCleared = replaceMode == 2u || (replaced != nullptr && !blockTexels && writtenByCard(key));
+    const bool willStartCleared = provenOverwrite || replaceMode == 2u || (replaced != nullptr && !blockTexels && writtenByCard(key));
     if (willStartCleared && !pendingGhosts.empty()) {
         const std::pair<std::uint64_t, std::uint64_t> clobber{key.address, key.bytes};
         clobberPendingGhosts(std::span<const std::pair<std::uint64_t, std::uint64_t>>(&clobber, 1u));
@@ -577,7 +577,7 @@ inline std::shared_ptr<Images::Surface> DrawRecorder::ownedRecord(const Context&
             if (skippedStamp != nullptr && record->stamp > *skippedStamp) *skippedStamp = record->stamp;
             continue;
         }
-        if (willStartCleared && record->gpuNewer && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
+        if (willStartCleared && (record->gpuNewer || provenOverwrite) && record->key.address >= key.address && record->key.address + record->key.bytes <= key.address + key.bytes) {
             markHandedToWrite(*record);
             keepRetiredSurfaceBytes(context.recorder, record);
             table.Retire(record, "replaced by cleared shape");
