@@ -329,20 +329,26 @@ void MemoryCore::LandOpened() {
 }
 
 std::vector<DirtyRange> MemoryCore::WithoutGpuWritten(std::span<const DirtyRange> ranges) const {
+    if (ranges.empty()) return {};
+    std::shared_lock storedLock(storedMutex);
+    const bool noStored = storedBefore.empty();
+    const bool noWritten = written.Empty();
+    if (noStored && noWritten) return {ranges.begin(), ranges.end()};
     std::vector<DirtyRange> kept;
     kept.reserve(ranges.size());
     std::size_t single = 0;
+    const auto anyStoredIn = [&](std::uint64_t first, std::uint64_t last) {
+        if (noStored) return false;
+        const auto it = storedBefore.lower_bound(first >= 64u ? first - 64u : 0u);
+        return it != storedBefore.end() && it->first < last;
+    };
+    std::vector<std::byte> current;
     for (std::size_t index = 0; index < ranges.size(); ++index) {
         if (index >= single) {
             const auto runs = ranges.subspan(index, SamePageRuns(ranges.subspan(index)));
             const auto first = runs.front().address;
             const auto last = runs.back().address + runs.back().size;
-            const auto anyStored = [&] {
-                std::shared_lock lock(storedMutex);
-                const auto it = storedBefore.lower_bound(first >= 64u ? first - 64u : 0u);
-                return it != storedBefore.end() && it->first < last;
-            };
-            if (runs.size() > 1u && written.In(first, last - first).empty() && !anyStored()) {
+            if (runs.size() > 1u && (noWritten || !written.Any(first, last - first)) && !anyStoredIn(first, last)) {
                 kept.insert(kept.end(), runs.begin(), runs.end());
                 index += runs.size() - 1u;
                 continue;
@@ -352,15 +358,15 @@ std::vector<DirtyRange> MemoryCore::WithoutGpuWritten(std::span<const DirtyRange
         const auto& range = ranges[index];
         auto cursor = range.address;
         const auto end = range.address + range.size;
-        for (const auto& piece : written.In(range.address, range.size)) {
-            if (piece.begin > cursor) kept.push_back({cursor, piece.begin - cursor});
-            cursor = std::max(cursor, piece.end);
+        if (!noWritten && written.Any(range.address, range.size)) {
+            for (const auto& piece : written.In(range.address, range.size)) {
+                if (piece.begin > cursor) kept.push_back({cursor, piece.begin - cursor});
+                cursor = std::max(cursor, piece.end);
+            }
         }
         if (cursor < end) kept.push_back({cursor, end - cursor});
-        std::shared_lock lock(storedMutex);
-        if (storedBefore.empty()) continue;
+        if (noStored) continue;
         auto it = storedBefore.lower_bound(range.address >= 64u ? range.address - 64u : 0u);
-        std::vector<std::byte> current;
         for (; it != storedBefore.end() && it->first < end; ++it) {
             const auto from = it->first;
             const auto to = from + it->second.bytes.size();

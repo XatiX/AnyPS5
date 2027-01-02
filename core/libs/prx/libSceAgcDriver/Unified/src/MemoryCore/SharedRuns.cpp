@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/CpuCacheProfile.hpp"
+#include "prx/libSceAgcDriver/Unified/include/HelperCrew.hpp"
 #include "prx/libSceAgcDriver/Unified/src/MemoryCore/Shared.hpp"
 
 namespace AgcDriver::Unified {
@@ -117,6 +118,82 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
         if (!narrowed.empty() && narrowed.back().address + narrowed.back().size == addr) narrowed.back().size += len;
         else narrowed.push_back({addr, len});
     };
+    const bool hasLandedMap = !landedInShared.empty();
+    const bool hasWritten = !written.Empty();
+    const auto unit = sharedRunUnit();
+    struct ParallelSharedTask {
+        std::uint64_t page = 0;
+        const std::byte* src = nullptr;
+        std::byte* before = nullptr;
+        std::array<std::uint64_t, PageBytes / sizeof(std::uint32_t) / 64u> changedWords{};
+        std::uint8_t readable = 0;
+        std::uint8_t differs = 0;
+        std::uint8_t canUpdateBefore = 0;
+        std::uint8_t stillDirty = 0;
+    };
+    static FastTls<std::vector<ParallelSharedTask>> parallelTasksTls;
+    auto& tasks = parallelTasksTls.Get();
+    tasks.clear();
+    bool useParallel = false;
+    if (CpuCacheProfile::Current().checkHelpers >= 1u && !images.empty()) {
+        std::uint64_t totalPages = 0;
+        for (const auto& range : ranges) {
+            totalPages += ((range.address + range.size + PageBytes - 1u) & ~(PageBytes - 1u)) / PageBytes - (range.address / PageBytes);
+            if (totalPages >= 64u) break;
+        }
+        if (totalPages >= 64u) {
+            std::uint64_t lastPage = 0;
+            bool haveLast = false;
+            bool sortedUnique = true;
+            for (const auto& range : ranges) {
+                const auto end = range.address + range.size;
+                for (auto at = range.address; at < end;) {
+                    const std::uint64_t page = at & ~(PageBytes - 1u);
+                    const auto stop = std::min(end, page + PageBytes);
+                    if (isSharedPage(page)) {
+                        if (haveLast && page <= lastPage) sortedUnique = false;
+                        lastPage = page;
+                        haveLast = true;
+                        if (sortedUnique && at == page && stop == page + PageBytes && (!hasLandedMap || landedInShared.find(page) == landedInShared.end()) && !pages.MirrorAhead(page)) {
+                            const auto found = images.find(page);
+                            const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
+                            if (found != images.end() && src != nullptr && (useView || copiesWithoutProbe(page))) {
+                                const bool stillDirty = pages.StateOf(page) == PageState::CpuDirty;
+                                const bool noGpu = !hasWritten || !written.Any(page, PageBytes);
+                                tasks.push_back({page, src, found->second.data(), {}, 0u, 0u, static_cast<std::uint8_t>(stillDirty && noGpu), static_cast<std::uint8_t>(stillDirty)});
+                            }
+                        }
+                    }
+                    at = stop;
+                }
+            }
+            if (sortedUnique && tasks.size() >= 64u) {
+                useParallel = true;
+                constexpr std::size_t Part = 32u;
+                const auto parts = (tasks.size() + Part - 1u) / Part;
+                MemoryCoreCheckCrew().Run(parts, [&](std::size_t part) {
+                    const auto first = part * Part;
+                    const auto count = std::min(Part, tasks.size() - first);
+                    alignas(64) std::array<std::byte, PageBytes> localCopy{};
+                    const ProbeReadGuard probeGuard;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        auto& task = tasks[first + i];
+                        if (!tryCopyGuest(reinterpret_cast<std::uintptr_t>(task.src), localCopy.data(), PageBytes)) continue;
+                        task.readable = 1u;
+                        const bool differs = CpuCacheProfile::ChangedWords(localCopy.data(), task.before, task.changedWords);
+                        task.differs = static_cast<std::uint8_t>(differs);
+                        if (differs && task.canUpdateBefore != 0u) {
+                            for (std::size_t w = 0; w < task.changedWords.size(); ++w) {
+                                if (task.changedWords[w] != 0u) std::memcpy(task.before + w * 256u, localCopy.data() + w * 256u, 256u);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    std::size_t parallelCursor = 0;
+    const ProbeReadGuard probeGuard;
     for (const auto& range : ranges) {
         const auto end = range.address + range.size;
         for (auto at = range.address; at < end;) {
@@ -127,12 +204,121 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 at = stop;
                 continue;
             }
+            if (useParallel && parallelCursor < tasks.size() && tasks[parallelCursor].page == page) {
+                const auto& task = tasks[parallelCursor++];
+                const bool proven = pages.TakeWriteProof(page);
+                if (task.readable == 0u) {
+                    emit(at, stop - at);
+                    at = stop;
+                    continue;
+                }
+                const bool differs = task.differs != 0u;
+                const bool changed = proven || differs;
+                if (!changed) {
+                    quietOpen.push_back({page, PageBytes});
+                    if (task.stillDirty == 0u) images.erase(page);
+                    at = stop;
+                    continue;
+                }
+                changedOpen.push_back(page);
+                const bool forced = pages.TakeMirrorAhead(page);
+                if (forced) mirrorAheadUploads.fetch_add(1, std::memory_order_relaxed);
+                if (!differs && !forced) {
+                    if (task.stillDirty == 0u) images.erase(page);
+                    at = stop;
+                    continue;
+                }
+                if (task.canUpdateBefore != 0u) {
+                    if (forced) {
+                        emit(page, PageBytes);
+                    } else {
+                        for (std::size_t word = 0; word < PageBytes / unit;) {
+                            const auto rest = task.changedWords[word / 64u] >> (word % 64u);
+                            if (rest == 0u) {
+                                word = (word / 64u + 1u) * 64u;
+                                continue;
+                            }
+                            word += static_cast<std::size_t>(std::countr_zero(rest));
+                            const auto run = std::min<std::size_t>(static_cast<std::size_t>(std::countr_one(task.changedWords[word / 64u] >> (word % 64u))), 64u - word % 64u);
+                            emit(page + word * unit, run * unit);
+                            word += run;
+                        }
+                    }
+                    if (compared.HasRoom()) {
+                        std::memcpy(compared.Slot().data(), task.before, PageBytes);
+                        compared.Keep(page);
+                    }
+                    at = stop;
+                    continue;
+                }
+                const auto found = images.find(page);
+                auto& pageCopy = compared.Slot();
+                const bool readable = tryCopyGuest(reinterpret_cast<std::uintptr_t>(task.src), pageCopy.data(), PageBytes);
+                if (found == images.end() || !readable) {
+                    emit(at, stop - at);
+                    at = stop;
+                    continue;
+                }
+                const auto* now = pageCopy.data();
+                if (forced) {
+                    for (std::size_t offset = 0; offset < PageBytes; ++offset) found->second[offset] = ~now[offset];
+                }
+                const auto& before = found->second;
+                const auto gpuPieces = hasWritten && written.Any(page, PageBytes) ? written.In(page, PageBytes) : std::vector<WrittenRange>{};
+                const auto holdsGpu = [&](std::size_t first, std::size_t last) {
+                    return std::ranges::any_of(gpuPieces, [&](const WrittenRange& piece) { return piece.begin < page + last && page + first < piece.end; });
+                };
+                if (gpuPieces.empty()) {
+                    if (forced) {
+                        emit(page, PageBytes);
+                    } else {
+                        for (std::size_t word = 0; word < PageBytes / unit;) {
+                            const auto rest = task.changedWords[word / 64u] >> (word % 64u);
+                            if (rest == 0u) {
+                                word = (word / 64u + 1u) * 64u;
+                                continue;
+                            }
+                            word += static_cast<std::size_t>(std::countr_zero(rest));
+                            const auto run = std::min<std::size_t>(static_cast<std::size_t>(std::countr_one(task.changedWords[word / 64u] >> (word % 64u))), 64u - word % 64u);
+                            emit(page + word * unit, run * unit);
+                            word += run;
+                        }
+                    }
+                } else {
+                    std::size_t offset = 0;
+                    while (offset < PageBytes) {
+                        while (offset + 8u <= PageBytes && std::memcmp(now + offset, before.data() + offset, 8u) == 0) offset += 8u;
+                        while (offset < PageBytes && now[offset] == before[offset]) ++offset;
+                        if (offset >= PageBytes) break;
+                        const auto word = offset & ~(unit - 1u);
+                        auto first = word;
+                        auto last = std::min<std::size_t>(PageBytes, word + unit);
+                        if (holdsGpu(first, last)) {
+                            first = offset;
+                            const auto wordEnd = last;
+                            for (last = offset + 1u; last < wordEnd && now[last] != before[last];) ++last;
+                        } else {
+                            for (auto next = last; last < PageBytes; last = next) {
+                                next = std::min<std::size_t>(PageBytes, last + unit);
+                                if (std::memcmp(now + last, before.data() + last, next - last) == 0 || holdsGpu(last, next)) break;
+                            }
+                        }
+                        emit(page + first, last - first);
+                        offset = last;
+                    }
+                }
+                if (task.stillDirty != 0u) std::memcpy(found->second.data(), now, PageBytes);
+                else images.erase(found);
+                compared.Keep(page);
+                at = stop;
+                continue;
+            }
             const bool proven = pages.TakeWriteProof(page);
             const auto found = images.find(page);
             auto& pageCopy = compared.Slot();
             const auto* src = useView ? (currentHost != nullptr ? currentHost->View(page, PageBytes) : nullptr) : reinterpret_cast<const std::byte*>(page);
             const bool readable = src != nullptr && (useView || copiesWithoutProbe(page)) && tryCopyGuest(reinterpret_cast<std::uintptr_t>(src), pageCopy.data(), PageBytes);
-            const auto landed = landedInShared.find(page);
+            const auto landed = hasLandedMap ? landedInShared.find(page) : landedInShared.end();
             if (found == images.end() || !readable) {
                 emit(at, stop - at);
                 if (landed != landedInShared.end()) landedInShared.erase(landed);
@@ -180,8 +366,7 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 at = stop;
                 continue;
             }
-            const auto unit = sharedRunUnit();
-            const auto gpuPieces = written.Any(page, PageBytes) ? written.In(page, PageBytes) : std::vector<WrittenRange>{};
+            const auto gpuPieces = hasWritten && written.Any(page, PageBytes) ? written.In(page, PageBytes) : std::vector<WrittenRange>{};
             const auto holdsGpu = [&](std::size_t first, std::size_t last) {
                 return std::ranges::any_of(gpuPieces, [&](const WrittenRange& piece) { return piece.begin < page + last && page + first < piece.end; });
             };
@@ -219,7 +404,13 @@ std::vector<DirtyRange> MemoryCore::narrowShared(std::vector<DirtyRange> ranges,
                 offset = last;
             }
             if (stillDirty) {
-                std::memcpy(found->second.data() + beginOff, now + beginOff, endOff - beginOff);
+                if (whole) {
+                    for (std::size_t w = 0; w < changedWords.size(); ++w) {
+                        if (changedWords[w] != 0u) std::memcpy(found->second.data() + w * 256u, now + w * 256u, 256u);
+                    }
+                } else {
+                    std::memcpy(found->second.data() + beginOff, now + beginOff, endOff - beginOff);
+                }
             } else {
                 images.erase(found);
             }

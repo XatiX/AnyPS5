@@ -51,6 +51,9 @@
 
 namespace AgcDriver::Unified {
 
+class HelperCrew;
+HelperCrew& MemoryCoreCheckCrew();
+
 class RaisesHeld {
 public:
 #ifdef _WIN32

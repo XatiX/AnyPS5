@@ -45,7 +45,9 @@ std::string dirtyRegionReport() {
     return line;
 }
 
-HelperCrew& checkCrew() {
+}
+
+HelperCrew& MemoryCoreCheckCrew() {
     static auto& crew = *new HelperCrew(CpuCacheProfile::Current().checkHelpers, [](std::size_t helper) {
         char name[16];
         std::snprintf(name, sizeof(name), "rc check %zu", helper);
@@ -54,8 +56,6 @@ HelperCrew& checkCrew() {
         HostStall::MarkGuestBlockingThread();
     });
     return crew;
-}
-
 }
 
 std::string MemoryCore::ConsumeReport() {
@@ -108,7 +108,7 @@ void MemoryCore::checkBusyEarly(EarlyChecks& early, bool onlyRead) {
         for (std::size_t part = 0; part < parts; ++part) check(part);
         return;
     }
-    checkCrew().Run(parts, check);
+    MemoryCoreCheckCrew().Run(parts, check);
 }
 
 std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, const ConsumeHooks& hooks, ConsumeWalk* walk) {
@@ -200,7 +200,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
             const auto parts = (rearmedAddrs.size() + Part - 1u) / Part;
             if (parts >= 2u && CpuCacheProfile::Current().checkHelpers >= 1u) {
                 rearmedFlags.assign(rearmedAddrs.size(), 0u);
-                checkCrew().Run(parts, [&](std::size_t part) {
+                MemoryCoreCheckCrew().Run(parts, [&](std::size_t part) {
                     const auto first = part * Part;
                     const auto count = std::min(Part, rearmedAddrs.size() - first);
                     const ProbeReadGuard probeGuard;
@@ -264,7 +264,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
                 sc.hashes.assign(sc.cleanPages.size(), 0u);
                 sc.ok.assign(sc.cleanPages.size(), 0u);
                 const auto parts = (sc.cleanPages.size() + Part - 1u) / Part;
-                checkCrew().Run(parts, [&](std::size_t part) {
+                MemoryCoreCheckCrew().Run(parts, [&](std::size_t part) {
                     const auto first = part * Part;
                     const auto count = std::min(Part, sc.cleanPages.size() - first);
                     const ProbeReadGuard probeGuard;
@@ -360,7 +360,7 @@ void MemoryCore::storeHashes(std::span<const ProtectionChange> changes) {
             batchHashes.assign(todo, 0u);
             batchOk.assign(todo, 0u);
             const auto parts = (todo + Part - 1u) / Part;
-            checkCrew().Run(parts, [&](std::size_t part) {
+            MemoryCoreCheckCrew().Run(parts, [&](std::size_t part) {
                 const auto first = part * Part;
                 const auto count = std::min(Part, todo - first);
                 const ProbeReadGuard probeGuard;
@@ -643,7 +643,7 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
                 sc.hashes.assign(sc.cleanPages.size(), 0u);
                 sc.ok.assign(sc.cleanPages.size(), 0u);
                 const auto parts = (sc.cleanPages.size() + Part - 1u) / Part;
-                checkCrew().Run(parts, [&](std::size_t part) {
+                MemoryCoreCheckCrew().Run(parts, [&](std::size_t part) {
                     const auto first = part * Part;
                     const auto count = std::min(Part, sc.cleanPages.size() - first);
                     const ProbeReadGuard probeGuard;
