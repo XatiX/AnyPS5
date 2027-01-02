@@ -123,6 +123,27 @@ inline bool DrawRecorder::writeBackForReaders(const Context& context, const Reso
             if (access.reads || access.stores) {
                 anyUnattributedAccess = true;
                 unattributedProgram = Downgrades::ProgramHash(stage.program.codeAddress);
+                if (Downgrades::Active()) {
+                    char key[64];
+                    std::snprintf(key, sizeof(key), "unattr:%016llx", static_cast<unsigned long long>(unattributedProgram));
+                    if (seen.insert(key).second) {
+                        const auto* variant = stage.program.variant.get();
+                        const auto* plan = stage.program.capture != nullptr ? stage.program.capture->plan.get() : nullptr;
+                        const std::uint32_t kbDword = variant != nullptr ? variant->info.bindings.KnownBufferDword() : 0u;
+                        const std::uint32_t kbCount = variant != nullptr ? variant->info.bindings.knownBufferCount : 0u;
+                        const auto guestBases = variant != nullptr ? Unified::CollectKnownBufferGuestBases(variant->info, plan) : std::vector<Unified::KnownBufferGuestBase>{};
+                        const auto analysis = stage.program.result != nullptr ? Unified::ShaderAnalyzeKnownBuffers(stage.program.result->spirv, kbDword, kbCount, guestBases) : Unified::SpirvKnownBufferAnalysis{};
+                        std::size_t missingCount = 0u;
+                        std::size_t firstMissing = 0u;
+                        for (std::size_t i = 0; i < stage.knownBuffers.size(); ++i) {
+                            if (!stage.knownBuffers[i].empty && (stage.knownBuffers[i].address == 0u || stage.knownBuffers[i].bytes == 0u)) {
+                                if (missingCount == 0u) firstMissing = i;
+                                ++missingCount;
+                            }
+                        }
+                        std::fprintf(stderr, "[recode-unattr-bda] %016llx spv(r=%d s=%d b=%d rMask=0x%llx sMask=0x%llx) kb=%u stageKb=%zu missing=%zu(first=%zu) acc(r=%d s=%d b=%d)\n", static_cast<unsigned long long>(unattributedProgram), analysis.unattributedRead ? 1 : 0, analysis.unattributedStore ? 1 : 0, analysis.bindlessDescriptorRead ? 1 : 0, static_cast<unsigned long long>(analysis.readMask), static_cast<unsigned long long>(analysis.storedMask), kbCount, stage.knownBuffers.size(), missingCount, firstMissing, access.reads ? 1 : 0, access.stores ? 1 : 0, access.bindlessRead ? 1 : 0);
+                    }
+                }
                 break;
             }
             if (access.bindlessRead) {
