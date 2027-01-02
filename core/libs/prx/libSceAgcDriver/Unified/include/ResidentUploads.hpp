@@ -142,6 +142,10 @@ private:
     [[nodiscard]] std::span<const ResidentPiece> piecesOf(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] std::span<const ResidentPiece> inRoomSizes(std::span<const ResidentPiece> pieces);
     [[nodiscard]] bool maskRuns(std::span<const DirtyRange> runs);
+    [[nodiscard]] std::size_t findMaskLocked(std::uint64_t page) const;
+    void insertMaskLocked(std::uint64_t page, std::size_t index);
+    void clearMaskIndexLocked();
+    void rebuildMaskIndexLocked();
     void announce(std::span<const DirtyRange> ranges);
     void clearFilterLocked();
     void retryDue();
@@ -168,8 +172,14 @@ private:
     UploadByteSlab pendingBytes;
     UploadRooms pendingRooms;
     std::uint64_t queued = 0;
+    struct MaskSlot {
+        std::uint64_t page = 0;
+        std::uint32_t index = 0;
+        std::uint32_t generation = 0;
+    };
     std::vector<MaskedUpload> masks;
-    std::vector<std::uint64_t> maskPages;
+    std::vector<MaskSlot> maskSlots;
+    std::uint32_t maskGeneration = 1;
     UploadByteSlab maskBytes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> maskHulls;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingIntervals;

@@ -443,12 +443,60 @@ void ResidentUploads::snapshot(std::uint64_t address, std::uint64_t size, bool f
     else pendingBytes.ReturnTo(held);
 }
 
+std::size_t ResidentUploads::findMaskLocked(std::uint64_t page) const {
+    if (maskSlots.empty()) return masks.size();
+    const auto mask = maskSlots.size() - 1u;
+    for (auto at = static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 32u) & mask;; at = (at + 1u) & mask) {
+        const auto& slot = maskSlots[at];
+        if (slot.generation != maskGeneration) return masks.size();
+        if (slot.page == page) return slot.index;
+    }
+}
+
+void ResidentUploads::insertMaskLocked(std::uint64_t page, std::size_t index) {
+    if (maskSlots.empty() || (masks.size() + 1u) * 2u > maskSlots.size()) {
+        std::size_t nextSize = std::max<std::size_t>(64u, maskSlots.size() * 2u);
+        while (nextSize < (masks.size() + 1u) * 2u) nextSize *= 2u;
+        maskSlots.assign(nextSize, {});
+        maskGeneration = 1u;
+        const auto mask = nextSize - 1u;
+        for (std::size_t i = 0; i < masks.size(); ++i) {
+            const auto existing = masks[i].guest;
+            for (auto at = static_cast<std::size_t>(((existing >> 12u) * 0x9e3779b97f4a7c15ull) >> 32u) & mask;; at = (at + 1u) & mask) {
+                if (maskSlots[at].generation != maskGeneration) {
+                    maskSlots[at] = {existing, static_cast<std::uint32_t>(i), maskGeneration};
+                    break;
+                }
+            }
+        }
+    }
+    const auto mask = maskSlots.size() - 1u;
+    for (auto at = static_cast<std::size_t>(((page >> 12u) * 0x9e3779b97f4a7c15ull) >> 32u) & mask;; at = (at + 1u) & mask) {
+        if (maskSlots[at].generation != maskGeneration || maskSlots[at].page == page) {
+            maskSlots[at] = {page, static_cast<std::uint32_t>(index), maskGeneration};
+            return;
+        }
+    }
+}
+
+void ResidentUploads::clearMaskIndexLocked() {
+    if (++maskGeneration == 0u) {
+        maskSlots.clear();
+        maskGeneration = 1u;
+    }
+}
+
+void ResidentUploads::rebuildMaskIndexLocked() {
+    clearMaskIndexLocked();
+    for (std::size_t i = 0; i < masks.size(); ++i) insertMaskLocked(masks[i].guest, i);
+}
+
 bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
     constexpr auto Word = sizeof(std::uint32_t);
     const auto begin = runs.front().address;
     const auto end = runs.back().address + runs.back().size;
     const auto page = begin & ~(PageBytes - 1u);
-    const auto place = static_cast<std::size_t>(std::ranges::find(maskPages, page) - maskPages.begin());
+    const auto place = findMaskLocked(page);
     const bool known = place != masks.size();
     if ((!known && runs.size() < FewestMasked) || std::ranges::any_of(runs, [](const DirtyRange& run) { return (run.address | run.size) % Word != 0u; })) return false;
     const auto resident = piecesOf(page, PageBytes);
@@ -457,25 +505,32 @@ bool ResidentUploads::maskRuns(std::span<const DirtyRange> runs) {
     const auto to = known ? std::max(masks[place].end, end) : end;
     const auto bytes = static_cast<std::size_t>(to - from);
     if (committed && !(accessible && accessible(reinterpret_cast<const void*>(from), bytes, false))) return false;
-    alignas(64) std::array<std::byte, PageBytes> held;
-    if (!copy(held.data(), from, bytes)) return false;
     if (!known) {
+        const auto saved = maskBytes.Here();
+        auto* const target = maskBytes.Allocate(PageBytes);
+        if (!copy(target + (from - page), from, bytes)) {
+            maskBytes.ReturnTo(saved);
+            return false;
+        }
         const auto& device = resident[0].device;
-        masks.push_back({device.handle, device.offset, page, maskBytes.Allocate(PageBytes), device.address, 0u, 0u, 0u, {}});
-        maskPages.push_back(page);
+        masks.push_back({device.handle, device.offset, page, target, device.address, 0u, from, to, {}});
+        insertMaskLocked(page, place);
+    } else {
+        alignas(64) std::array<std::byte, PageBytes> held;
+        if (!copy(held.data(), from, bytes)) return false;
+        std::memcpy(masks[place].data + (from - page), held.data(), bytes);
     }
     auto& entry = masks[place];
     entry.order = ++queued;
     entry.begin = from;
     entry.end = to;
-    std::memcpy(entry.data + (from - page), held.data(), bytes);
     for (const auto& run : runs) {
         entry.Mark(run.address, run.size);
         counts.dirtyBytes += run.size;
     }
     counts.dirtyUploads += runs.size();
     maskHulls.emplace_back(begin, end);
-    if (busy) busy->StageBusy(begin, {held.data() + (begin - from), static_cast<std::size_t>(runs.front().size)});
+    if (busy) busy->StageBusy(begin, {entry.data + (begin - page), static_cast<std::size_t>(runs.front().size)});
     return true;
 }
 
@@ -718,7 +773,7 @@ std::vector<PendingUpload> ResidentUploads::Take() {
     std::lock_guard lock(mutex);
     retryDue();
     Flatten(pending, masks);
-    maskPages.clear();
+    clearMaskIndexLocked();
     std::vector<PendingUpload> taken;
     taken.reserve(pending.size());
     for (const auto& item : pending) {
@@ -767,7 +822,7 @@ void ResidentUploads::TakeFlat(std::vector<FlatUpload>& outUploads, UploadByteSl
     if (outRooms != nullptr) pendingRooms.Take(*outRooms);
     std::erase_if(masks, [](const MaskedUpload& entry) { return !entry.Any(); });
     outMasks.swap(masks);
-    maskPages.clear();
+    clearMaskIndexLocked();
     std::swap(outMaskBytes, maskBytes);
     maskHulls.clear();
     invalidateIntervalsLocked();
@@ -883,8 +938,7 @@ void ResidentUploads::trim(const std::vector<GuestSpan>& released) {
         entry.device = pieces[0].device.address;
         return false;
     });
-    maskPages.clear();
-    for (const auto& entry : masks) maskPages.push_back(entry.guest);
+    rebuildMaskIndexLocked();
     if (pending.empty()) return;
     std::vector<FlatUpload> kept;
     kept.reserve(pending.size());
@@ -939,8 +993,7 @@ void ResidentUploads::Discard(std::uint64_t address, std::uint64_t size) {
         }
         if (maskChanged) {
             std::erase_if(masks, [](const MaskedUpload& entry) { return !entry.Any(); });
-            maskPages.clear();
-            for (const auto& entry : masks) maskPages.push_back(entry.guest);
+            rebuildMaskIndexLocked();
             std::erase_if(maskHulls, [&](const auto& hull) { return hull.first < end && hull.second > address; });
             changed = true;
         }
