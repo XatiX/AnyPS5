@@ -198,6 +198,16 @@ std::uint32_t ResidencyService::recordMasks(VkCommandBuffer commands, std::span<
     return recorded;
 }
 
+VkResult ResidencyService::FlushBinds(Graphics::Recorder* recorder, bool required) {
+    if (!Attached() || !bindsQueued.load(std::memory_order_acquire)) return VK_SUCCESS;
+    BindLock lock(*this, BindLock::Work::Submit);
+    if (!Attached() || device == nullptr) return VK_SUCCESS;
+    if (BindFailure() != VK_SUCCESS) return BindFailure();
+    const auto result = device->Flush(recorder, required);
+    refreshPendingLocked();
+    return result;
+}
+
 std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required) {
     if (!Attached()) return 0;
     BindLock lock(*this, BindLock::Work::Submit);
@@ -247,7 +257,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     }
     auto* const recorder = context->recorder != nullptr && context->recorder->RecordingInto(commands) ? context->recorder : nullptr;
     const auto timing = recorder != nullptr ? recorder->BeginGpuTiming(UploadTimingKey) : Graphics::Recorder::NoTiming;
-    Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+    Graphics::RecordMemoryBarrier(*context, commands, ResidentStages, VK_PIPELINE_STAGE_TRANSFER_BIT | (scatters ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u), ResidentAccess, VK_ACCESS_TRANSFER_WRITE_BIT | (scatters ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : 0u));
     if (cmdCopyBufferFn == nullptr) cmdCopyBufferFn = context->Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
     bool scattered = false;
     const bool direct = scatters && !takenRoomsScratch.empty();
@@ -356,7 +366,7 @@ std::optional<std::size_t> ResidencyService::Record(VkCommandBuffer commands, st
     Graphics::RecordMemoryBarrier(*context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | (scattered ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u), ResidentStages, VK_ACCESS_TRANSFER_WRITE_BIT | (scattered ? VK_ACCESS_SHADER_WRITE_BIT : 0u), ResidentAccess);
     if (recorder != nullptr) {
         recorder->EndGpuTiming(timing, uploadBytes);
-        recorder->MarkCovered(ResidentAccess);
+        recorder->MarkCovered(ResidentAccess, ResidentStages);
     }
     takenRoomsScratch.clear();
     recordedUploads += taken.size() + masks.size();

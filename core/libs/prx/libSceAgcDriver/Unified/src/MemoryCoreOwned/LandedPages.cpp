@@ -40,15 +40,17 @@ void MemoryCore::LandDiff(std::uint64_t address, std::span<const std::byte> befo
     auto* current = host.load(std::memory_order_acquire);
     if (current == nullptr) return;
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto mappingBefore = current->CurrentMapping();
     if (auto* view = current->PatientView(address, bytes); view != nullptr) {
-        landDiffThrough(view, generation, address, before.first(bytes), after.first(bytes), serial, *current, pipelined);
+        landDiffThrough(view, generation, mappingBefore, address, before.first(bytes), after.first(bytes), serial, *current, pipelined);
         return;
     }
     for (const auto& piece : current->ViewedPieces(address, bytes)) {
+        const auto pieceMapping = current->CurrentMapping();
         auto* view = current->PatientView(piece.address, static_cast<std::size_t>(piece.size));
         if (view == nullptr) continue;
         const auto offset = static_cast<std::size_t>(piece.address - address);
-        landDiffThrough(view, generation, piece.address, before.subspan(offset, static_cast<std::size_t>(piece.size)), after.subspan(offset, static_cast<std::size_t>(piece.size)), serial, *current, pipelined);
+        landDiffThrough(view, generation, pieceMapping, piece.address, before.subspan(offset, static_cast<std::size_t>(piece.size)), after.subspan(offset, static_cast<std::size_t>(piece.size)), serial, *current, pipelined);
     }
 }
 
@@ -166,7 +168,7 @@ void MemoryCore::landWholePageThrough(std::uint64_t page, std::byte* view, const
         landGpuWriteThrough(page, view, {data, PageBytes}, serial, generation);
         return;
     }
-    std::memcpy(view, data, PageBytes);
+    if (!tryStoreGuest(reinterpret_cast<std::uintptr_t>(view), data, PageBytes)) return;
     recordLandedPage(page, view, data, serial, generation);
 }
 
@@ -280,10 +282,19 @@ void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std
         const auto sharedIt = images.find(pg);
         auto* sharedBytes = sharedIt != images.end() ? sharedIt->second.data() : nullptr;
         if (prev == nullptr || !prev->hasSerialAbove(pgOff, pgEnd, serial)) {
-            std::memcpy(view + offset, bytes.data() + offset, chunk);
+            if (!tryStoreGuest(reinterpret_cast<std::uintptr_t>(view + offset), bytes.data() + offset, chunk)) {
+                offset += chunk;
+                continue;
+            }
             if (preBytes != nullptr) std::memcpy(preBytes + pgOff, bytes.data() + offset, chunk);
             if (sharedBytes != nullptr) std::memcpy(sharedBytes + pgOff, bytes.data() + offset, chunk);
         } else {
+            std::array<std::byte, PageBytes> pageBuf{};
+            if (!tryCopyGuest(reinterpret_cast<std::uintptr_t>(view + offset), pageBuf.data(), chunk)) {
+                offset += chunk;
+                continue;
+            }
+            bool anyWritten = false;
             std::size_t changeIdx = 0;
             if (pageChanges != nullptr) {
                 while (changeIdx < pageChanges->size() && (*pageChanges)[changeIdx].second <= cur) ++changeIdx;
@@ -303,10 +314,12 @@ void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std
                     if (serialIdx < prev->serials.size() && prev->serials[serialIdx].begin <= off && prev->serials[serialIdx].serial > serial) continue;
                 }
                 const auto b = bytes[offset + i];
-                view[offset + i] = b;
+                pageBuf[i] = b;
+                anyWritten = true;
                 if (preBytes != nullptr) preBytes[off] = b;
                 if (sharedBytes != nullptr) sharedBytes[off] = b;
             }
+            if (anyWritten) static_cast<void>(tryStoreGuest(reinterpret_cast<std::uintptr_t>(view + offset), pageBuf.data(), chunk));
         }
         offset += chunk;
     }
@@ -314,11 +327,12 @@ void MemoryCore::landGpuWriteThrough(std::uint64_t address, std::byte* view, std
     recordLandedRange(address, view, bytes, serial, generation);
 }
 
-void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current, bool pipelined) {
+void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, MemoryHost::Mapping mappingBefore, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current, bool pipelined) {
     const auto bytes = before.size();
     const bool allEqual = std::memcmp(before.data(), after.data(), bytes) == 0;
     MemoryCoreTimedMutex timedMutex(mutex);
     std::unique_lock lock(timedMutex);
+    if (current.CurrentMapping() != mappingBefore) return;
     const ViewWriteGuard viewGuard(viewWriteSeq, viewWriteActive);
     Downgrades::WatchTouch("a diff landing", address, bytes);
     Downgrades::WatchWords("a diff landing, before", address, before);
@@ -387,9 +401,14 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
             if (!cachedChangesOk) prev = nullptr;
             else if (!cachedChanges.empty()) pageChanges = &cachedChanges;
         }
+        std::array<std::byte, PageBytes> viewBuf{};
+        if (!tryCopyGuest(reinterpret_cast<std::uintptr_t>(view + atBase), viewBuf.data(), chunk)) {
+            atBase += chunk;
+            continue;
+        }
         const bool hasNewerSerial = prev != nullptr && prev->hasSerialAbove(pgOff, static_cast<std::uint16_t>(pgOff + chunk), serial);
         const bool sliceUnchanged = !hasNewerSerial && (allEqual || std::memcmp(before.data() + atBase, after.data() + atBase, chunk) == 0);
-        if (sliceUnchanged && std::memcmp(view + atBase, after.data() + atBase, chunk) == 0) {
+        if (sliceUnchanged && std::memcmp(viewBuf.data(), after.data() + atBase, chunk) == 0) {
             atBase += chunk;
             continue;
         }
@@ -413,6 +432,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
                 changedRunStart = std::numeric_limits<std::size_t>::max();
             }
         };
+        bool chunkModified = false;
         for (std::size_t i = 0; i < chunk; ++i) {
             const auto off = static_cast<std::uint16_t>(pgOff + i);
             const auto at = atBase + i;
@@ -432,26 +452,28 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
             if (before[at] != after[at]) {
                 if (pipelined && prevValidAt && testValid(prev->valid, off) && after[at] == prev->bytes[off] && before[at] != prev->bytes[off]) {
                     flushChangedRun(at);
-                    if (view[at] != after[at]) {
+                    if (viewBuf[i] != after[at]) {
                         ++foreign;
                         appendForeign(guestAddr);
                     }
                     continue;
                 }
-                view[at] = after[at];
+                viewBuf[i] = after[at];
+                chunkModified = true;
                 if (preBytes != nullptr) preBytes[off] = after[at];
                 if (sharedBytes != nullptr) sharedBytes[off] = after[at];
                 ++changed;
                 if (changedRunStart == std::numeric_limits<std::size_t>::max()) changedRunStart = at;
                 continue;
             }
-            if (view[at] == after[at]) {
+            if (viewBuf[i] == after[at]) {
                 flushChangedRun(at);
                 continue;
             }
-            if (prevValidAt && testValid(prev->valid, off) && view[at] == prev->bytes[off] && before[at] != prev->bytes[off]) {
+            if (prevValidAt && testValid(prev->valid, off) && viewBuf[i] == prev->bytes[off] && before[at] != prev->bytes[off]) {
                 ++chained;
-                view[at] = after[at];
+                viewBuf[i] = after[at];
+                chunkModified = true;
                 if (preBytes != nullptr) preBytes[off] = after[at];
                 if (sharedBytes != nullptr) sharedBytes[off] = after[at];
                 if (changedRunStart == std::numeric_limits<std::size_t>::max()) changedRunStart = at;
@@ -461,6 +483,7 @@ void MemoryCore::landDiffThrough(std::byte* view, std::uint64_t generation, std:
             ++foreign;
             appendForeign(guestAddr);
         }
+        if (chunkModified) static_cast<void>(tryStoreGuest(reinterpret_cast<std::uintptr_t>(view + atBase), viewBuf.data(), chunk));
         flushChangedRun(atBase + chunk);
         atBase += chunk;
     }

@@ -873,15 +873,22 @@ struct PageStates {
     }
 
     void forget(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(writeMutex);
         arena.forget(address, bytes);
         overflow.forget(address, bytes);
         image.forget(address, bytes);
         window.forget(address, bytes);
     }
 
+    std::mutex writeMutex;
     std::atomic<std::uint64_t> accessSerial{0};
 
     void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access, std::uint64_t publication) {
+        std::lock_guard lock(writeMutex);
+        if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access ||
+            GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix() != publication) {
+            return;
+        }
         for (PageSpan* span : {&arena, &overflow, &image, &window}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
@@ -899,6 +906,7 @@ struct PageStates {
     }
 
     void forgetInaccessible(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(writeMutex);
         for (PageSpan* span : {&arena, &overflow, &image, &window}) {
             if (span->size == 0 || bytes == 0 || address >= span->base + span->size || address + bytes <= span->base) continue;
             const auto last = std::min(address + bytes, span->base + span->size);

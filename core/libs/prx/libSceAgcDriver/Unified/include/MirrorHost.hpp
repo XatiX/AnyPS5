@@ -21,6 +21,7 @@ struct ViewWaitCounts {
 
 [[nodiscard]] bool WritesEnabled();
 void Attach(const std::shared_ptr<VulkanDevice>& device);
+void ResetForDevice();
 [[nodiscard]] std::uint64_t SkippedUploadBytes();
 [[nodiscard]] std::byte* PatientView(std::uint64_t address, std::size_t bytes);
 [[nodiscard]] std::vector<DirtyRange> ViewedPieces(std::uint64_t address, std::uint64_t size);

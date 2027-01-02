@@ -149,6 +149,7 @@ public:
     std::vector<GuestSpan> ReleaseChunks(const std::vector<GuestSpan>& spans, const std::vector<GuestSpan>& excluded);
     [[nodiscard]] std::uint64_t Removals() const;
     [[nodiscard]] static std::uint64_t Unbinds();
+    [[nodiscard]] static std::uint64_t UnbindEpoch();
     class ImageBinds {
     public:
         ImageBinds(std::uint64_t address, std::uint64_t bytes);

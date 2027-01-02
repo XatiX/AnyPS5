@@ -108,6 +108,7 @@ private:
 };
 
 [[nodiscard]] std::shared_ptr<ImagePool> PoolFor(const Graphics::Context& context);
+void DrainDeferredFrees(VkDevice device);
 [[nodiscard]] PoolCounts TotalPoolCounts();
 [[nodiscard]] VkDeviceSize ReliefNeeded(VkDeviceSize budget, VkDeviceSize usage, VkDeviceSize limit);
 [[nodiscard]] VkDeviceSize VideoLimitBytes();

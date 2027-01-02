@@ -358,6 +358,7 @@ std::vector<EarlyResolve::Range> readsOf(const ResolvedDraw& resolved) {
 }
 
 struct BuildTargets {
+    std::shared_ptr<const Graphics::Context> contextOwner;
     const Graphics::Context* context = nullptr;
     ShaderRecompiler::SpirvTarget graphics;
     ShaderRecompiler::SpirvTarget wave32;

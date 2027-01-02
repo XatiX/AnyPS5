@@ -73,6 +73,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SwapchainImages.hpp"
 #if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/ImagePool.hpp"
 #include "prx/libSceAgcDriver/Unified/include/OverlayFrameLog.hpp"
 #endif
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -1710,7 +1711,6 @@ struct VulkanDevice::State {
             device = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
-            Graphics::QueueSubmitter::RetireDevice(device);
             GuestMemory::RetireFlushHook();
             const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -1820,6 +1820,9 @@ struct VulkanDevice::State {
             if (presentPool != VK_NULL_HANDLE) destroyPool(device, presentPool, nullptr);
             Graphics::DestroyRecordingPools(context);
             Graphics::DestroyDeferredObjects(device);
+#if ANYPS5_UNIFIED
+            Unified::Images::DrainDeferredFrees(device);
+#endif
             Graphics::MemoryAccounting::ForgetDevice(device);
             destroyDevice(device, nullptr);
         }

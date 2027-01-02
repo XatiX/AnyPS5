@@ -98,28 +98,42 @@ PFN_vkGetDeviceProcAddr DeferDestructionToIdle(VkDevice device, PFN_vkGetDeviceP
 
 void DestroyDeferredAtIdle(const Context& context, std::chrono::steady_clock::time_point now) {
     auto& state = registry();
+    Deferred taken;
     {
         std::lock_guard lock(state.mutex);
         const auto found = state.devices.find(context.device);
         if (found == state.devices.end()) return;
         const auto objects = found->second.buffers.size() + found->second.memory.size();
         if (objects == 0 || (objects < DrainObjects && now - found->second.oldest < DrainAge)) return;
+        taken.destroyBuffer = found->second.destroyBuffer;
+        taken.freeMemory = found->second.freeMemory;
+        taken.oldest = found->second.oldest;
+        taken.buffers.swap(found->second.buffers);
+        taken.memory.swap(found->second.memory);
     }
-    VkResult idle;
-    {
-        const QueueAccess access(context.queue);
-        idle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
-    }
-    if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) throw std::runtime_error("AGC graphics: vkQueueWaitIdle before destroying deferred objects: Vulkan result " + std::to_string(idle));
-    Deferred taken;
-    {
+    auto restore = [&] {
         std::lock_guard lock(state.mutex);
         const auto found = state.devices.find(context.device);
         if (found == state.devices.end()) return;
-        taken.destroyBuffer = found->second.destroyBuffer;
-        taken.freeMemory = found->second.freeMemory;
-        taken.buffers.swap(found->second.buffers);
-        taken.memory.swap(found->second.memory);
+        if (found->second.buffers.empty() && found->second.memory.empty()) found->second.oldest = taken.oldest;
+        found->second.buffers.insert(found->second.buffers.begin(), taken.buffers.begin(), taken.buffers.end());
+        found->second.memory.insert(found->second.memory.begin(), taken.memory.begin(), taken.memory.end());
+    };
+    const auto waitIdle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
+    VkResult idle = VK_SUCCESS;
+    {
+        const QueueAccess access(context.queue);
+        idle = waitIdle(context.queue);
+    }
+    if ((idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST) && context.settleQueue != VK_NULL_HANDLE) {
+        std::unique_lock<std::mutex> settleLock;
+        if (context.settleQueueMutex != nullptr) settleLock = std::unique_lock(*context.settleQueueMutex);
+        const auto settleIdle = waitIdle(context.settleQueue);
+        if (settleIdle != VK_SUCCESS && settleIdle != VK_ERROR_DEVICE_LOST) idle = settleIdle;
+    }
+    if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
+        restore();
+        throw std::runtime_error("AGC graphics: vkQueueWaitIdle before destroying deferred objects: Vulkan result " + std::to_string(idle));
     }
     destroyAll(context.device, taken);
 }

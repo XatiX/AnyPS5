@@ -1293,8 +1293,8 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
     QuarantinedRange range{allocation.memory, static_cast<std::uint32_t>(allocation.offset / imageUnitBytes), static_cast<std::uint32_t>((allocation.bytes + imageUnitBytes - 1u) / imageUnitBytes), 0};
     ImageBlock* freed = nullptr;
     {
-        std::lock_guard budgetLock(mutex);
-        std::lock_guard lock(imageMutex);
+        std::unique_lock budgetLock(mutex);
+        std::unique_lock lock(imageMutex);
         bool quarantined = false;
         if (attachedRecorder.load(std::memory_order_acquire) != 0) {
             collectImageQuarantine(finishedSerial.load(std::memory_order_acquire), freed);
@@ -1311,15 +1311,35 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
                 ++found->second->held;
                 noteDrained(*found->second);
             }
-            while (quarantinedImageBytes > ImageQuarantineBytes) {
-                const auto oldest = imageQuarantine.front();
-                imageQuarantine.pop_front();
-                quarantinedImageBytes -= static_cast<VkDeviceSize>(oldest.units) * imageUnitBytes;
-                if (auto* block = releaseImageRange(oldest, true)) {
-                    block->next = freed;
-                    freed = block;
+            if (quarantinedImageBytes > ImageQuarantineBytes) {
+                std::shared_ptr<const std::function<void(std::uint64_t)>> waiter = recorderWaiter;
+                if (waiter != nullptr) {
+                    const auto recId = attachedRecorder.load(std::memory_order_acquire);
+                    const auto target = std::min(imageQuarantine.front().serial, submittedSerial.load(std::memory_order_acquire));
+                    if (target > finishedSerial.load(std::memory_order_acquire)) {
+                        lock.unlock();
+                        budgetLock.unlock();
+                        try {
+                            (*waiter)(target);
+                            NoteFinished(recId, target);
+                        } catch (...) {
+                        }
+                        budgetLock.lock();
+                        lock.lock();
+                        collectImageQuarantine(finishedSerial.load(std::memory_order_acquire), freed);
+                    }
+                } else {
+                    while (quarantinedImageBytes > ImageQuarantineBytes) {
+                        const auto oldest = imageQuarantine.front();
+                        imageQuarantine.pop_front();
+                        quarantinedImageBytes -= static_cast<VkDeviceSize>(oldest.units) * imageUnitBytes;
+                        if (auto* block = releaseImageRange(oldest, true)) {
+                            block->next = freed;
+                            freed = block;
+                        }
+                        if (imageQuarantineOverflows.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] released image slab ranges are held until the GPU work submitted before their release completed; %llu MiB are held, so the oldest are reused before that\n", static_cast<unsigned long long>(ImageQuarantineBytes >> 20u));
+                    }
                 }
-                if (imageQuarantineOverflows.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] released image slab ranges are held until the GPU work submitted before their release completed; %llu MiB are held, so the oldest are reused before that\n", static_cast<unsigned long long>(ImageQuarantineBytes >> 20u));
             }
         } else if (auto* block = releaseImageRange(range, false)) {
             block->next = freed;
@@ -1390,10 +1410,32 @@ bool BufferPool::releaseHeldImageRanges() noexcept {
     ImageBlock* freed = nullptr;
     bool released = false;
     {
-        std::lock_guard budgetLock(mutex);
-        std::lock_guard lock(imageMutex);
-        released = !imageQuarantine.empty();
-        collectImageQuarantine(std::numeric_limits<std::uint64_t>::max(), freed);
+        std::unique_lock budgetLock(mutex);
+        std::unique_lock lock(imageMutex);
+        if (!imageQuarantine.empty()) {
+            std::shared_ptr<const std::function<void(std::uint64_t)>> waiter = recorderWaiter;
+            if (waiter != nullptr) {
+                const auto recId = attachedRecorder.load(std::memory_order_acquire);
+                const auto target = std::min(imageQuarantine.back().serial, submittedSerial.load(std::memory_order_acquire));
+                if (target > finishedSerial.load(std::memory_order_acquire)) {
+                    lock.unlock();
+                    budgetLock.unlock();
+                    try {
+                        (*waiter)(target);
+                        NoteFinished(recId, target);
+                    } catch (...) {
+                    }
+                    budgetLock.lock();
+                    lock.lock();
+                }
+                const auto before = imageQuarantine.size();
+                collectImageQuarantine(finishedSerial.load(std::memory_order_acquire), freed);
+                released = imageQuarantine.size() < before;
+            } else {
+                released = true;
+                collectImageQuarantine(std::numeric_limits<std::uint64_t>::max(), freed);
+            }
+        }
     }
     if (released && imageQuarantineReleases.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] device memory is exhausted, so released image slab ranges held until the GPU work submitted before their release completed are reused before that\n");
     freeImageBlocks(freed);
@@ -1411,12 +1453,21 @@ VkDeviceSize BufferPool::freeImageBlocks(ImageBlock* freed) noexcept {
     return bytes;
 }
 
-void BufferPool::AttachRecorder(std::uint64_t recorder) noexcept {
+void BufferPool::AttachRecorder(std::uint64_t recorder, std::function<void(std::uint64_t)> waitSerial) noexcept {
     std::lock_guard budgetLock(mutex);
     std::lock_guard lock(imageMutex);
     if (attachedRecorder.load(std::memory_order_relaxed) != 0) return;
     submittedSerial.store(0, std::memory_order_relaxed);
     finishedSerial.store(0, std::memory_order_relaxed);
+    if (waitSerial) {
+        try {
+            recorderWaiter = std::make_shared<std::function<void(std::uint64_t)>>(std::move(waitSerial));
+        } catch (...) {
+            recorderWaiter.reset();
+        }
+    } else {
+        recorderWaiter.reset();
+    }
     attachedRecorder.store(recorder, std::memory_order_release);
 }
 
@@ -1427,6 +1478,7 @@ void BufferPool::DetachRecorder(std::uint64_t recorder) noexcept {
         std::lock_guard lock(imageMutex);
         if (attachedRecorder.load(std::memory_order_relaxed) != recorder) return;
         attachedRecorder.store(0, std::memory_order_release);
+        recorderWaiter.reset();
         collectImageQuarantine(std::numeric_limits<std::uint64_t>::max(), freed);
     }
     freeImageBlocks(freed);

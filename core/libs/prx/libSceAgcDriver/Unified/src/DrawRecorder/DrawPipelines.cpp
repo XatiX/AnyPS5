@@ -44,24 +44,27 @@ void runDrawPipelineBuilds() {
         VulkanDevice* saveOwner = nullptr;
         {
             std::unique_lock lock(builds.mutex);
-            builds.activeWorkers--;
             builds.pending.erase(job->hash);
             builds.built.insert(job->hash);
             if (built >= ColdDrawBuildFloorNanoseconds) builds.unsavedNanoseconds += built;
             const bool thresholdMet = builds.unsavedNanoseconds >= DrawSaveThresholdNanoseconds;
-            const bool burstDone = builds.queue.empty() && builds.activeWorkers == 0u && builds.unsavedNanoseconds != 0u;
+            const bool burstDone = builds.queue.empty() && builds.activeWorkers == 1u && builds.unsavedNanoseconds != 0u;
             if ((thresholdMet || burstDone) && job->owner != nullptr) {
                 builds.unsavedNanoseconds = 0;
                 saveOwner = job->owner;
             }
+        }
+        if (saveOwner != nullptr) saveOwner->RequestPipelineCacheSave();
+        {
+            std::unique_lock lock(builds.mutex);
+            builds.activeWorkers--;
             if (builds.activeWorkers == 0u) builds.drain.notify_all();
         }
         if (Waits::Enabled()) Loop::Wake();
-        if (saveOwner != nullptr) saveOwner->RequestPipelineCacheSave();
     }
 }
 
-bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owner, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders, bool prioritize = false) {
+bool queueDrawPipelineBuild(const Graphics::Context& context, const std::atomic<VkDevice>& attachedDevice, const std::atomic<bool>& detaching, VulkanDevice* owner, const Resolve::ResolvedDraw& draw, const Graphics::VertexInputLayout& vertexInput, const Graphics::PipelineSetLayouts& sets, std::span<const Graphics::CompiledShader> shaders, bool prioritize = false) {
     static FastTls<std::vector<std::byte>> keyTls;
     auto& key = keyTls.Get();
     Graphics::BuildPipelineStoreKey(key, context, *draw.state, vertexInput, sets, shaders, VK_IMAGE_LAYOUT_GENERAL);
@@ -80,6 +83,8 @@ bool queueDrawPipelineBuild(const Graphics::Context& context, VulkanDevice* owne
     }
     auto& builds = drawPipelineBuilds();
     std::lock_guard lock(builds.mutex);
+    const auto attached = attachedDevice.load(std::memory_order_acquire);
+    if (detaching.load(std::memory_order_acquire) || (attached != VK_NULL_HANDLE && attached != context.device)) return false;
     if (builds.built.contains(hash)) return false;
     if (builds.pending.contains(hash)) {
         if (prioritize) {
@@ -259,7 +264,7 @@ inline bool DrawRecorder::drawPipeline(const Context& context, const Resolve::Re
     sets.fragmentKey = fragmentKey;
     sets.heap = heap->Layout();
     if (deferred) {
-        const bool pending = queueDrawPipelineBuild(context, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders, prioritize);
+        const bool pending = queueDrawPipelineBuild(context, attachedDevice, detaching, attachedOwner.load(std::memory_order_acquire), draw, vertexInput, sets, shaders, prioritize);
         if (pending && prioritize) drawPipelinesParked.fetch_add(1, std::memory_order_relaxed);
         return pending;
     }

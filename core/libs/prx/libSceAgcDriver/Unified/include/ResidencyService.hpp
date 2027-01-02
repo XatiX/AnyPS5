@@ -10,6 +10,7 @@
 #include "BdaAbi.hpp"
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <span>
@@ -79,6 +80,8 @@ public:
     [[nodiscard]] bool PendingOverlaps(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     [[nodiscard]] bool PendingOverlapsRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const std::function<bool(std::uint64_t, std::uint64_t)>& extra = {}, std::uint64_t* probes = nullptr) const;
     [[nodiscard]] std::optional<std::size_t> Record(VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept, bool required = false);
+    [[nodiscard]] bool BindsQueued() const noexcept { return bindsQueued.load(std::memory_order_acquire); }
+    [[nodiscard]] VkResult FlushBinds(Graphics::Recorder* recorder, bool required = true);
     [[nodiscard]] VkResult BindFailure() const { return bindFailure.load(std::memory_order_acquire); }
     void AdvanceFrame();
     void SetKeep(Residency::Keep next);
@@ -153,6 +156,24 @@ private:
     std::uint64_t ownerRanges = 0;
     std::atomic<std::uint64_t> frame{1};
     std::atomic<bool> attached{false};
+    std::atomic<bool> detaching{false};
+    std::atomic<std::uint32_t> activeReadBacks{0};
+    std::mutex readBackDrainMutex;
+    std::condition_variable readBackDrainCv;
+    struct ReadBackGuard {
+        ResidencyService* service = nullptr;
+        explicit ReadBackGuard(ResidencyService& s) : service(&s) {
+            service->activeReadBacks.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~ReadBackGuard() {
+            if (service != nullptr && service->activeReadBacks.fetch_sub(1u, std::memory_order_acq_rel) == 1u && service->detaching.load(std::memory_order_acquire)) {
+                std::lock_guard g(service->readBackDrainMutex);
+                service->readBackDrainCv.notify_all();
+            }
+        }
+        ReadBackGuard(const ReadBackGuard&) = delete;
+        ReadBackGuard& operator=(const ReadBackGuard&) = delete;
+    };
     std::atomic<bool> preparesOffRecordMutex{false};
     std::atomic<bool> bindBlocked{false};
     std::atomic<VkResult> bindFailure{VK_SUCCESS};

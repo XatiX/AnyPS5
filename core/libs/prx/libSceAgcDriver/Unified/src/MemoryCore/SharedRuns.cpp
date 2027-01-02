@@ -499,7 +499,7 @@ std::size_t MemoryCore::StoreParts(std::span<const StorePart> parts) {
             const auto& part = parts[done];
             const auto from = static_cast<std::size_t>(part.address - page);
             if (ranges != nullptr) noteStoredIn(*ranges, from, from + part.bytes.size());
-            std::memcpy(part.view, part.bytes.data(), part.bytes.size());
+            static_cast<void>(tryStoreGuest(reinterpret_cast<std::uintptr_t>(part.view), part.bytes.data(), part.bytes.size()));
         }
         changes.Note(first, last - first, 0u, "guest store");
     }

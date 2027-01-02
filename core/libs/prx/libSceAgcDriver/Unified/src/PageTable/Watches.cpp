@@ -12,22 +12,32 @@ void PageTable::MarkWatched(std::uint64_t address, std::uint64_t size, std::uint
         if (region == nullptr) continue;
         const auto slot = slotOf(page);
         const auto bit = std::uint64_t{1} << (slot % 64);
+        if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) != 0u) continue;
         region->watchedLastWrite[slot] = frame;
-        if ((region->watched[slot / 64].load(std::memory_order_relaxed) & bit) == 0u) {
+        if ((region->watched[slot / 64].fetch_or(bit, std::memory_order_acq_rel) & bit) == 0u) {
             if (region->watchedPages.fetch_add(1, std::memory_order_acq_rel) == 0u) watchedRegions.push_back(page / RegionPages);
             markRegionDirty(region->regionIndex);
             totalWatchedPages.fetch_add(1, std::memory_order_acq_rel);
-            region->watched[slot / 64].fetch_or(bit, std::memory_order_acq_rel);
             anyMarked = true;
         }
-        if (region->states[slot].load(std::memory_order_acquire) != PageState::CpuClean) setState(page, PageState::CpuClean);
+        if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) != 0u) {
+            if ((region->watched[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+                const auto prevWatched = region->watchedPages.fetch_sub(1, std::memory_order_acq_rel);
+                totalWatchedPages.fetch_sub(1, std::memory_order_acq_rel);
+                if (prevWatched == 1u) maybeClearRegionDirtyLocked(*region);
+            }
+            continue;
+        }
         unlist(page);
         setBusy(*region, slot, 0u);
         forget(*region, slot);
-        if ((region->faulted[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
-            const auto prevFaulted = region->faultedPages.fetch_sub(1, std::memory_order_acq_rel);
-            pendingFaults.fetch_sub(1, std::memory_order_acq_rel);
-            if (prevFaulted == 1u) maybeClearRegionDirtyLocked(*region);
+        if (region->states[slot].load(std::memory_order_acquire) != PageState::CpuClean) setState(page, PageState::CpuClean);
+        if ((region->opening[slot / 64].load(std::memory_order_acquire) & bit) == 0u && region->states[slot].load(std::memory_order_acquire) == PageState::CpuClean) {
+            if ((region->faulted[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+                const auto prevFaulted = region->faultedPages.fetch_sub(1, std::memory_order_acq_rel);
+                pendingFaults.fetch_sub(1, std::memory_order_acq_rel);
+                if (prevFaulted == 1u) maybeClearRegionDirtyLocked(*region);
+            }
         }
         region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
     }
@@ -195,11 +205,14 @@ std::vector<ProtectionChange> PageTable::DemoteIdleWatched(std::uint64_t frame, 
                 const auto slot = w * 64u + bitIndex;
                 if (frame <= region->watchedLastWrite[slot] + idleFrames) continue;
                 const auto bit = std::uint64_t{1} << bitIndex;
-                region->watched[w].fetch_and(~bit, std::memory_order_acq_rel);
-                const auto prevWatched = region->watchedPages.fetch_sub(1, std::memory_order_acq_rel);
-                totalWatchedPages.fetch_sub(1, std::memory_order_acq_rel);
-                if (prevWatched == 1u) maybeClearRegionDirtyLocked(*region);
-                appendChange(changes, basePage + slot, Protection::ReadOnly);
+                if ((region->watched[w].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+                    const auto prevWatched = region->watchedPages.fetch_sub(1, std::memory_order_acq_rel);
+                    totalWatchedPages.fetch_sub(1, std::memory_order_acq_rel);
+                    if (prevWatched == 1u) maybeClearRegionDirtyLocked(*region);
+                    if (region->states[slot].load(std::memory_order_acquire) == PageState::CpuClean) {
+                        appendChange(changes, basePage + slot, Protection::ReadOnly);
+                    }
+                }
             }
         }
     }

@@ -66,6 +66,13 @@ std::uint64_t RingSpace::Used() const {
     return used;
 }
 
+void RingSpace::ExtendSerial(std::uint64_t from, std::uint64_t to) {
+    if (to <= from) return;
+    for (auto it = regions.rbegin(); it != regions.rend() && it->serial >= from; ++it) {
+        if (it->serial < to) it->serial = to;
+    }
+}
+
 RingCounts RingSpace::TakeCounts() {
     const auto taken = counts;
     counts = {};

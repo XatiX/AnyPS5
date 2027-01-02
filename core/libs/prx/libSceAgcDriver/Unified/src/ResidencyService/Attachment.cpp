@@ -85,8 +85,17 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
 }
 
 void ResidencyService::Detach() {
+    {
+        BindLock lock(*this, BindLock::Work::Submit);
+        if (!attached.load(std::memory_order_acquire)) return;
+        detaching.store(true, std::memory_order_release);
+        attached.store(false, std::memory_order_release);
+    }
+    {
+        std::unique_lock drainLock(readBackDrainMutex);
+        readBackDrainCv.wait(drainLock, [&] { return activeReadBacks.load(std::memory_order_acquire) == 0u; });
+    }
     BindLock lock(*this, BindLock::Work::Submit);
-    if (!attached.load(std::memory_order_acquire)) return;
     if (ledger != nullptr) {
         for (const auto& span : ledger->Covering(MirrorGuestBase(), MirrorWindow())) queued.emplace_back(span.address, span.size);
     }
@@ -185,7 +194,7 @@ void ResidencyService::Detach() {
     for (auto& offset : segmentOffsets) offset.store(0, std::memory_order_relaxed);
     detaches.fetch_add(1, std::memory_order_relaxed);
     preparesOffRecordMutex.store(false, std::memory_order_release);
-    attached.store(false, std::memory_order_release);
+    detaching.store(false, std::memory_order_release);
     std::fprintf(stderr, "[recode-residency] detached from the replaced device; %zu ranges queued for the next device\n", queued.size());
 }
 

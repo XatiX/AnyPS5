@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Unified/include/VulkanResidency.hpp"
+#include "prx/libSceAgcDriver/Unified/include/CommandEncoder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Unified/include/RecordLoop.hpp"
@@ -112,7 +113,8 @@ bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> bind
         const auto memory = bind.bound ? poolMemory[bind.chunk.pool] : VK_NULL_HANDLE;
         sparse.push_back({bind.offset, ChunkBytes, memory, bind.bound ? bind.chunk.index * ChunkBytes : 0, 0});
     }
-    if (batched && std::ranges::all_of(binds, &ChunkBind::bound)) {
+    const bool allBound = std::ranges::all_of(binds, &ChunkBind::bound);
+    if (batched && allBound) {
         auto& list = queued[handle];
         list.insert(list.end(), sparse.begin(), sparse.end());
         counts.queued += sparse.size();
@@ -120,6 +122,28 @@ bool VulkanResidency::Bind(std::uint64_t handle, std::span<const ChunkBind> bind
     }
     blocked = flush(nullptr) != VK_SUCCESS;
     if (blocked) return false;
+    if (!allBound) {
+        CommandEncoder::Drain();
+        if (const auto waitIdle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle"); waitIdle != nullptr) {
+            if (context.queue != VK_NULL_HANDLE) {
+                const Graphics::QueueAccess queueAccess(context.queue);
+                const auto idle = waitIdle(context.queue);
+                if (idle == VK_ERROR_DEVICE_LOST) {
+                    stop(idle);
+                    return false;
+                }
+            }
+            if (context.settleQueue != VK_NULL_HANDLE) {
+                std::unique_lock<std::mutex> settleLock;
+                if (context.settleQueueMutex != nullptr) settleLock = std::unique_lock(*context.settleQueueMutex);
+                const auto idle = waitIdle(context.settleQueue);
+                if (idle == VK_ERROR_DEVICE_LOST) {
+                    stop(idle);
+                    return false;
+                }
+            }
+        }
+    }
     const VkSparseBufferMemoryBindInfo bufferBinds{bufferOf(handle), static_cast<std::uint32_t>(sparse.size()), sparse.data()};
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
     bind.bufferBindCount = 1;

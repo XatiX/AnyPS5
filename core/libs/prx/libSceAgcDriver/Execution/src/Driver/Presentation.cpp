@@ -13,6 +13,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include <cstdio>
 #if ANYPS5_UNIFIED
+#include "prx/libSceAgcDriver/Unified/include/DrawRecorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/Intake.hpp"
 #include "prx/libSceAgcDriver/Unified/include/Releases.hpp"
 #endif
 #include <cstdlib>
@@ -108,6 +110,9 @@ void Driver::AttachWindow(const PresentationWindow& window) {
         timing.Mark("device_replacement");
     }
     device = std::make_shared<VulkanDevice>(&window);
+#if ANYPS5_UNIFIED
+    if (Unified::Record::RecordActive()) Unified::Intake::AttachDevice(device);
+#endif
     timing.Mark("vulkan_device_create");
 }
 
@@ -177,7 +182,6 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
 #else
         }
 #endif
-        use.unlock();
 
         if (presentable && !syncFlip) {
             if (inFlight != 0) {
@@ -320,6 +324,7 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 
 void Driver::ReleaseWindow(void* window) {
     if (const auto current = device.Load(); current != nullptr && current->Window() == window) current->EndHeadsetSession();
+    std::unique_lock replacing(deviceReplacement);
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (!device || device->Window() != window) return;
     device->CloseHandoverRequests();

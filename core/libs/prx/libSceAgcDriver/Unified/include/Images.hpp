@@ -158,6 +158,22 @@ struct Surface {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> published{};
     std::vector<std::byte> guestAtFlush{};
 
+    [[nodiscard]] std::shared_ptr<DeviceSurface> LoadDevice() const {
+        while (deviceLock.test_and_set(std::memory_order_acquire)) {
+        }
+        auto held = device;
+        deviceLock.clear(std::memory_order_release);
+        return held;
+    }
+
+    void StoreDevice(std::shared_ptr<DeviceSurface> next) {
+        std::shared_ptr<DeviceSurface> previous;
+        while (deviceLock.test_and_set(std::memory_order_acquire)) {
+        }
+        previous = std::exchange(device, std::move(next));
+        deviceLock.clear(std::memory_order_release);
+    }
+
     [[nodiscard]] std::shared_ptr<void> SlotOwner() const {
         while (slotLeaseLock.test_and_set(std::memory_order_acquire)) {
         }
@@ -236,6 +252,7 @@ struct Surface {
     }
 
 private:
+    mutable std::atomic_flag deviceLock{};
     mutable std::atomic_flag slotLeaseLock{};
     std::shared_ptr<void> slotLease = std::make_shared<std::uint8_t>(0u);
     mutable std::shared_ptr<void> storageSlotLease{};

@@ -45,12 +45,12 @@ inline void Resolver::Attach(const std::shared_ptr<VulkanDevice>& device) {
         context.reset();
         return;
     }
-    context = std::make_unique<Graphics::Context>(device->graphicsContext());
+    context = std::make_shared<Graphics::Context>(device->graphicsContext());
     target = HeapTarget(device->Target());
     computeWave32 = HeapTarget(device->ComputeTarget(32u));
     computeWave64 = HeapTarget(device->ComputeTarget(64u));
     fixedSlots = device->GraphicsPipelineLibraries();
-    allTargets.push_back(std::make_unique<const BuildTargets>(BuildTargets{context.get(), target, computeWave32, computeWave64, &templates, fixedSlots}));
+    allTargets.push_back(std::make_unique<const BuildTargets>(BuildTargets{context, context.get(), target, computeWave32, computeWave64, &templates, fixedSlots}));
     buildTargets.store(allTargets.back().get(), std::memory_order_release);
     try {
         if (!Heap::VulkanHeapDevice::Supported(*context)) {

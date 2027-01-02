@@ -43,7 +43,7 @@ struct DisplaySource {
     std::shared_ptr<void> owner;
 };
 [[nodiscard]] std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t bytes);
-void PrepareDisplayRecord(const Graphics::Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
+void PrepareDisplayRecord(const Graphics::Context& context, std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
 [[nodiscard]] bool PresentsExistingResidents();
 struct SampleSlots {
     static constexpr std::uint64_t SlotBytes = 256;
@@ -51,6 +51,7 @@ struct SampleSlots {
     SampleSlots(const Graphics::Context& context, std::uint64_t count);
 
     std::shared_ptr<Graphics::Buffer> buffer;
+    VkDevice device = VK_NULL_HANDLE;
     std::uint64_t count;
     std::uint64_t taken = 0;
     std::uint64_t kept = 0;

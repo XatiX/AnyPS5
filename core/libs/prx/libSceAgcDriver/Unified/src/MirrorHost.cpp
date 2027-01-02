@@ -400,15 +400,26 @@ void flushLinearTarget(std::uint64_t address, std::size_t bytes) {
     if (begin <= key.address && end >= key.address + key.bytes) record.guestAtFlush = {};
 }
 
-std::shared_ptr<Graphics::Buffer>& writeBackStaging() {
-    static auto& staging = *new std::shared_ptr<Graphics::Buffer>();
+struct WriteBackStagingState {
+    VkDevice device = VK_NULL_HANDLE;
+    std::shared_ptr<Graphics::Buffer> buffer;
+};
+
+WriteBackStagingState& writeBackStaging() {
+    static auto& staging = *new WriteBackStagingState();
     return staging;
 }
 
 void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& context, VkCommandBuffer commands, std::uint64_t serial) {
     if (&recorder != Graphics::Recorder::Active()) return;
     auto& core = MemoryCore::Get();
-    auto& staging = writeBackStaging();
+    auto& state = writeBackStaging();
+    if (state.buffer != nullptr && state.device != context.device) {
+        state.buffer.reset();
+        state.device = VK_NULL_HANDLE;
+        core.SetWriteBackStaging(nullptr, {});
+    }
+    auto& staging = state.buffer;
     if (staging == nullptr) {
         const auto bytes = static_cast<std::size_t>(MemoryCore::WriteBackSlots) * PageBytes;
         try {
@@ -418,6 +429,7 @@ void writeBackBatch(Graphics::Recorder& recorder, const Graphics::Context& conte
             staging = std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             core.SetWriteBackStaging(staging->Bytes().data(), [held = staging] { held->Invalidate(); });
         }
+        state.device = context.device;
     }
     auto copies = core.TakeWriteBacks(serial);
     if (copies.empty()) return;
@@ -611,6 +623,13 @@ ViewWaitCounts ViewWaits() {
 bool WritesEnabled() {
     static const bool enabled = ResidencyService::MirrorAddressing();
     return enabled;
+}
+
+void ResetForDevice() {
+    auto& state = writeBackStaging();
+    state.buffer.reset();
+    state.device = VK_NULL_HANDLE;
+    MemoryCore::Get().SetWriteBackStaging(nullptr, {});
 }
 
 void Attach(const std::shared_ptr<VulkanDevice>& device) {

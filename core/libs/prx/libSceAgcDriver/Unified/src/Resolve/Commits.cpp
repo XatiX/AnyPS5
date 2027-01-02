@@ -210,6 +210,7 @@ inline void Resolver::drainAllQueues() {
         }
     }
     for (const auto queue : queues) drainQueue(queue);
+    while (activeRenewals.load(std::memory_order_acquire) != 0u) std::this_thread::yield();
 }
 
 inline void Resolver::pushPendingLocked(std::uint32_t queue, std::shared_ptr<BuiltDrawJob> job) {

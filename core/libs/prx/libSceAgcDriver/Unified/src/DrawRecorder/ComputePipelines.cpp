@@ -197,10 +197,11 @@ inline std::shared_ptr<ComputePipeline> DrawRecorder::buildComputePipeline(const
 
 inline void DrawRecorder::Prebuild(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch) {
     std::string reason;
-    if (attachedDevice.load(std::memory_order_acquire) != context.device || dispatch.stages.size() != 1u || dispatch.stages.front().program.result == nullptr || !dispatchPrecheck(dispatch, reason)) return;
+    if (detaching.load(std::memory_order_acquire) || attachedDevice.load(std::memory_order_acquire) != context.device || dispatch.stages.size() != 1u || dispatch.stages.front().program.result == nullptr || !dispatchPrecheck(dispatch, reason)) return;
     attachedOwner.store(&owner, std::memory_order_release);
     const auto key = pipelineKey(context, dispatch);
     std::lock_guard pipelineLock(pipelineMutex);
+    if (detaching.load(std::memory_order_acquire) || attachedDevice.load(std::memory_order_acquire) != context.device) return;
     if (computePipelines.contains(key) || buildingPipelines.contains(key) || failedPipelines.contains(key)) return;
     if (queuePipeline(context, owner, dispatch, key, reason)) pipelinesPrebuilt.fetch_add(1, std::memory_order_relaxed);
 }
@@ -250,6 +251,11 @@ inline std::shared_ptr<ComputePipeline> DrawRecorder::builtPipeline(const std::v
 }
 
 inline bool DrawRecorder::queuePipeline(const Context& context, VulkanDevice& owner, const Resolve::ResolvedDraw& dispatch, std::vector<std::uint64_t> key, std::string& reason) {
+    const auto attached = attachedDevice.load(std::memory_order_acquire);
+    if (detaching.load(std::memory_order_acquire) || (attached != VK_NULL_HANDLE && attached != context.device)) {
+        reason = "device detached";
+        return false;
+    }
     if (const auto failed = failedPipelines.find(key); failed != failedPipelines.end()) {
         reason = "compute pipeline failed: " + failed->second;
         return false;

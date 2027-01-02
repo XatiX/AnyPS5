@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_UNIFIED_INCLUDE_HTILECLEARS_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -67,6 +68,7 @@ private:
     std::shared_ptr<Graphics::Buffer> resultRing;
     std::uint64_t resultStride = 0;
     std::uint32_t nextResultSlot = 0;
+    std::array<std::uint64_t, 512> resultSlotSerials{};
     struct Tally {
         std::atomic<std::uint64_t> cleared{0};
         std::atomic<std::uint64_t> untouched{0};

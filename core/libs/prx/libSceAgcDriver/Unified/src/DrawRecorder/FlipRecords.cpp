@@ -7,11 +7,12 @@ namespace {
 std::atomic<std::uint32_t> flipNotes{0};
 std::atomic<std::uint32_t> flipMemoryNotes{0};
 
-inline void DrawRecorder::PrepareDisplayRecord(const Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut) {
+inline void DrawRecorder::PrepareDisplayRecord(const Context& context, std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut) {
     std::lock_guard lock(mutex);
     auto record = std::static_pointer_cast<Images::Surface>(owner);
-    if (record == nullptr || record->device == nullptr) return;
-    auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+    if (record == nullptr) return;
+    auto dev = record->LoadDevice();
+    auto* vulkan = dynamic_cast<Images::VulkanSurface*>(dev.get());
     if (vulkan == nullptr) return;
     if (vulkan->PendingClear() && context.recorder != nullptr) vulkan->FlushPendingClear(context.recorder->Commands());
     if (vulkan->CurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED && context.recorder != nullptr) vulkan->EnsureLayout(context.recorder->Commands(), vulkan->DefaultLayout());
@@ -21,11 +22,13 @@ inline void DrawRecorder::PrepareDisplayRecord(const Context& context, const std
     }
     if (needsR32UintView && !vulkan->AllowsFormat(VK_FORMAT_R32_UINT)) {
         promoteSurfaceToStorage(context, record, 5u);
-        vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+        dev = record->LoadDevice();
+        vulkan = dynamic_cast<Images::VulkanSurface*>(dev.get());
         if (vulkan == nullptr) return;
     }
     imageOut = vulkan->Image();
     layoutOut = vulkan->CurrentLayout();
+    owner = std::move(dev);
 }
 
 }
@@ -35,7 +38,8 @@ std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t 
     if (table == nullptr || !RecordActive()) return std::nullopt;
     for (const auto& record : table->Overlapping(address, bytes)) {
         if (!record->gpuNewer || record->retired || record->key.address != address) continue;
-        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(record->device.get());
+        auto dev = record->LoadDevice();
+        auto* vulkan = dynamic_cast<Images::VulkanSurface*>(dev.get());
         if (vulkan == nullptr || vulkan->Compressed() || vulkan->Geometry().mips.size() > 1u || vulkan->Geometry().imageLayers > 1u) continue;
         if (flipsPresentedFromRecords.fetch_add(1, std::memory_order_relaxed) < 6u && Downgrades::Active()) std::fprintf(stderr, "[recode-flip] presented from record 0x%llx+0x%llx %ux%u format %u at %.2f s\n", static_cast<unsigned long long>(record->key.address), static_cast<unsigned long long>(record->key.bytes), record->key.width, record->key.height, record->key.format, static_cast<double>(elapsed(processStart())) / 1e9);
         return DisplaySource{vulkan->Image(), vulkan->Format(), vulkan->Resource(), record};
@@ -43,7 +47,7 @@ std::optional<DisplaySource> DisplayRecord(std::uint64_t address, std::uint64_t 
     return std::nullopt;
 }
 
-void PrepareDisplayRecord(const Graphics::Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut) {
+void PrepareDisplayRecord(const Graphics::Context& context, std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut) {
     if (owner == nullptr) return;
     shared().PrepareDisplayRecord(context, owner, needsR32UintView, imageOut, layoutOut);
 }

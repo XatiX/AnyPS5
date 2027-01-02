@@ -1766,7 +1766,7 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.push_back(id);
     }
-    if (context.bufferPool) context.bufferPool->AttachRecorder(id);
+    if (context.bufferPool) context.bufferPool->AttachRecorder(id, [this](std::uint64_t serial) { WaitSerial(serial); });
     // Idempotent: the same hook for every recorder (the deferred lists are per thread, not per recorder).
     GuestMemory::SetGpuUnlockHook(&ReleaseDeferredKeeps);
     if (ProcTable() && context.deviceProc != nullptr) {
@@ -7229,6 +7229,9 @@ void Recorder::Submit() {
     }
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
 #if ANYPS5_UNIFIED
+    if (Unified::ResidencyService::Get().BindsQueued()) {
+        Check(Unified::ResidencyService::Get().FlushBinds(this, true), "sparse residency flush before submit");
+    }
     const VkSemaphore hold = submitHold;
 #else
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);

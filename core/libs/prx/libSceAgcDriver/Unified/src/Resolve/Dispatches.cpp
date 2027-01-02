@@ -246,7 +246,12 @@ inline bool Resolver::EarlyHolds(const Loop::Item& item) {
     auto job = std::move(early.again);
     early.again.reset();
     job->finish = nullptr;
+    activeRenewals.fetch_add(1u, std::memory_order_acq_rel);
     job->renew = [this, held = std::weak_ptr<EarlyDispatch>(item.early)](BuiltDrawJob& built) {
+        struct ReleaseRenewal {
+            std::atomic<std::uint32_t>& active;
+            ~ReleaseRenewal() { active.fetch_sub(1u, std::memory_order_acq_rel); }
+        } guard{activeRenewals};
         if (const auto target = held.lock()) renewDispatch(built, *target);
     };
     builderPool.Submit(std::move(job), [this](std::uint32_t queue) { askCommit(queue); }, [this](ProgramSet& programs) { prepareTables(programs); });

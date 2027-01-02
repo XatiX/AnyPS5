@@ -63,7 +63,7 @@ void MemoryCore::noteWriteBack(std::uint64_t page) {
             const auto prevSlot = writeBackLru[cursor].prev;
             const auto victimPage = writeBackLru[cursor].page;
             const auto victim = writeBacks.find(victimPage);
-            if (victim != writeBacks.end() && (victim->second.serial == 0u || victim->second.serial <= completedSerial)) {
+            if (victim != writeBacks.end() && (victim->second.inFlightSerial == 0u || victim->second.inFlightSerial <= completedSerial)) {
                 slot = cursor;
                 unlinkWriteBackLru(cursor);
                 writeBacks.erase(victim);
@@ -88,7 +88,7 @@ std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t 
     for (auto entry = writeBacks.begin(); entry != writeBacks.end();) {
         auto& back = entry->second;
         if (back.life == 0) {
-            if (back.serial != 0u && back.serial > completedSerial) {
+            if (back.inFlightSerial != 0u && back.inFlightSerial > completedSerial) {
                 ++entry;
                 continue;
             }
@@ -116,6 +116,7 @@ std::vector<MemoryCore::WriteBackCopy> MemoryCore::TakeWriteBacks(std::uint64_t 
                 continue;
             }
             back.serial = serial;
+            back.inFlightSerial = std::max(back.inFlightSerial, serial);
             back.snapshot = written.Capture(serial);
             copies.push_back({entry->first, back.slot});
         }
@@ -215,12 +216,17 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
     Downgrades::WatchTouch("a GPU-owned page landing from its write-back", page, PageBytes);
     auto retirement = written.TakeForRead(page, PageBytes, back.snapshot);
     if (!retirement) return false;
-    const bool unchanged = std::memcmp(view, staged, PageBytes) == 0;
+    std::array<std::byte, PageBytes> viewCopy{};
+    if (!tryCopyGuest(reinterpret_cast<std::uintptr_t>(view), viewCopy.data(), PageBytes)) {
+        back.serial = 0;
+        return false;
+    }
+    const bool unchanged = std::memcmp(viewCopy.data(), staged, PageBytes) == 0;
     if (!unchanged) {
         DwordMask faultMask{};
-        const bool dwordsUnchanged = fromFault && !write && collectUnchangedFaultDwords(view, staged, faultOffsets, faultMask);
+        const bool dwordsUnchanged = fromFault && !write && collectUnchangedFaultDwords(viewCopy.data(), staged, faultOffsets, faultMask);
         if (!fromFault) {
-            if (const auto watched = watchedUnchangedDwords.find(page); watched != watchedUnchangedDwords.end() && watchedDwordsChanged(view, staged, watched->second)) {
+            if (const auto watched = watchedUnchangedDwords.find(page); watched != watchedUnchangedDwords.end() && watchedDwordsChanged(viewCopy.data(), staged, watched->second)) {
                 if (pages.ClearUnchangedOpen(page, PageBytes)) unchangedOpenRevocations.fetch_add(1, std::memory_order_relaxed);
                 watchedUnchangedDwords.erase(watched);
             }
@@ -250,7 +256,7 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
                 if (streak >= 2u) {
                     pages.MarkUnchangedOpen(page);
                     DwordMask faultMask{};
-                    if (collectUnchangedFaultDwords(view, staged, faultOffsets, faultMask)) orDwordMask(watchedUnchangedDwords[page], faultMask);
+                    if (collectUnchangedFaultDwords(viewCopy.data(), staged, faultOffsets, faultMask)) orDwordMask(watchedUnchangedDwords[page], faultMask);
                     unchangedFaultStreak.erase(page);
                     unchangedOpenPromotions.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -258,7 +264,10 @@ bool MemoryCore::landStaged(std::uint64_t page, std::uint64_t completed, MemoryH
         }
     }
     if (write) {
-        if (isSharedPage(page)) sharedImages()[page].assign(view, view + PageBytes);
+        if (isSharedPage(page)) {
+            if (!unchanged) sharedImages()[page].assign(staged, staged + PageBytes);
+            else sharedImages()[page].assign(viewCopy.begin(), viewCopy.end());
+        }
     } else {
         sharedImages().erase(page);
     }

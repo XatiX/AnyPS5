@@ -156,15 +156,19 @@ inline std::optional<Heap::ResolvedImage> Resolver::surfaceImage(const Heap::Slo
         fallback = true;
         return std::nullopt;
     }
-    if (found.has_value()) view = found->surface->device->View(key->view, request.kind, why);
-    if (view == 0u) {
+    std::shared_ptr<Images::DeviceSurface> dev;
+    if (found.has_value()) {
+        dev = found->surface->LoadDevice();
+        if (dev != nullptr) view = dev->View(key->view, request.kind, why);
+    }
+    if (view == 0u || dev == nullptr) {
         surfaceRefusals.fetch_add(1u, std::memory_order_relaxed);
         noteSurfaceReason(why);
         fallback = true;
         return std::nullopt;
     }
     Heap::ResolvedImage resolved;
-    resolved.image = {view, found->surface->device->Layout(), found->surface, found->surface->device};
+    resolved.image = {view, dev->Layout(), found->surface, std::move(dev)};
     resolved.memory = {key->surface.address, key->surface.bytes};
     return resolved;
 }

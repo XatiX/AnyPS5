@@ -62,14 +62,19 @@ void Driver::completeRouted(std::uint64_t serial) {
 
 void Driver::attachRouted(const Submission& submission) {
     if (!Unified::Record::RecordActive() || submission.commands.empty()) return;
+    std::shared_lock use(deviceReplacement);
     auto local = device.Load();
     if (local == nullptr) {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
-        std::lock_guard gpuLock(GuestMemory::GpuMutex());
-        if (device == nullptr) device = std::make_shared<VulkanDevice>();
-        local = device;
+        use.unlock();
+        {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            if (device == nullptr) device = std::make_shared<VulkanDevice>();
+        }
+        use.lock();
+        local = device.Load();
     }
-    Unified::Intake::AttachDevice(local);
+    if (local != nullptr) Unified::Intake::AttachDevice(local);
 }
 
 void Driver::submitRouted(const Submission& submission) {

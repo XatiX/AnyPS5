@@ -123,13 +123,14 @@ std::vector<DirtyRange> PageTable::ConsumeDirty(std::vector<ProtectionChange>& c
         if ((region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0) {
             region->unproven[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
             std::uint64_t now = 0;
-            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) {
+            const auto storedHash = region->openHash[slot].load(std::memory_order_acquire);
+            if (hasher != nullptr && hasher(page, now) && now == storedHash) {
                 unlist(page);
                 ++counts.unprovenUnchanged;
                 region->streak[slot] = std::uint8_t{0};
                 setState(page, PageState::CpuClean);
                 appendChange(changes, page, Protection::ReadOnly);
-                rearmedUnproven.push_back({page, region->openHash[slot]});
+                rearmedUnproven.push_back({page, storedHash});
                 continue;
             }
             ++counts.unprovenChanged;
@@ -310,7 +311,7 @@ std::vector<DirtyRange> PageTable::ConsumeDirtyIn(std::span<const std::pair<std:
         const bool wasUnproven = (region->unproven[slot / 64].load(std::memory_order_acquire) & bit) != 0u;
         if (wasUnproven) {
             std::uint64_t now = 0;
-            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot]) {
+            if (hasher != nullptr && hasher(page, now) && now == region->openHash[slot].load(std::memory_order_acquire)) {
                 if (skipEpoch != 0u) markBusyChecked(*region, slot, skipEpoch, busyFloor);
                 continue;
             }

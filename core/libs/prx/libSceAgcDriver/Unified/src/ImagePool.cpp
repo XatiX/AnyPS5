@@ -318,8 +318,11 @@ namespace {
 struct DeferredFrees {
     std::mutex mutex;
     std::condition_variable queued;
+    std::condition_variable drained;
     std::deque<std::tuple<VkDevice, VkDeviceMemory, PFN_vkFreeMemory>> pending;
     std::atomic<std::uint64_t> freed{0};
+    std::uint32_t active = 0;
+    VkDevice activeDevice = VK_NULL_HANDLE;
     bool started = false;
 };
 
@@ -338,6 +341,8 @@ void runDeferredFrees() {
             shared.queued.wait(lock, [&] { return !shared.pending.empty(); });
             next = shared.pending.front();
             shared.pending.pop_front();
+            shared.active++;
+            shared.activeDevice = std::get<0>(next);
         }
         const auto& [device, memory, free] = next;
         {
@@ -345,6 +350,12 @@ void runDeferredFrees() {
             free(device, memory, nullptr);
         }
         shared.freed.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(shared.mutex);
+            shared.active--;
+            if (shared.active == 0u) shared.activeDevice = VK_NULL_HANDLE;
+            shared.drained.notify_all();
+        }
     }
 }
 
@@ -369,6 +380,18 @@ void releaseMemory(VkDevice device, VkDeviceMemory memory, PFN_vkFreeMemory free
     shared.queued.notify_one();
 }
 
+}
+
+void DrainDeferredFrees(VkDevice device) {
+    if (device == VK_NULL_HANDLE) return;
+    auto& shared = deferredFrees();
+    std::unique_lock lock(shared.mutex);
+    if (!shared.started) return;
+    const auto hasForDevice = [&] {
+        if (shared.active != 0u && shared.activeDevice == device) return true;
+        return std::ranges::any_of(shared.pending, [device](const auto& entry) { return std::get<0>(entry) == device; });
+    };
+    shared.drained.wait(lock, [&] { return !hasForDevice(); });
 }
 
 VkDeviceSize ImagePool::releaseSpares(bool synchronous) {

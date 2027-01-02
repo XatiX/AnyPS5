@@ -195,10 +195,13 @@ void PageTable::StoreHash(std::uint64_t page, std::uint64_t hash) {
     if (region == nullptr) return;
     const auto slot = slotOf(page);
     const auto bit = std::uint64_t{1} << (slot % 64);
+    const auto epochBefore = dirtyMutationEpoch.load(std::memory_order_acquire);
     if (region->states[slot].load(std::memory_order_acquire) != PageState::CpuClean) return;
-    region->openHash[slot] = hash;
+    region->openHash[slot].store(hash, std::memory_order_release);
     region->hashed[slot / 64].fetch_or(bit, std::memory_order_acq_rel);
-    if (region->states[slot].load(std::memory_order_acquire) != PageState::CpuClean) region->hashed[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+    if (region->states[slot].load(std::memory_order_acquire) != PageState::CpuClean || dirtyMutationEpoch.load(std::memory_order_acquire) != epochBefore) {
+        region->hashed[slot / 64].fetch_and(~bit, std::memory_order_acq_rel);
+    }
 }
 
 void PageTable::EndGrow(std::span<const DirtyRange> runs) {

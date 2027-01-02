@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Unified/src/DrawRecorder/Recorder.hpp"
+#include "prx/libSceAgcDriver/Unified/include/GdsMemory.hpp"
+#include "prx/libSceAgcDriver/Unified/include/MirrorHost.hpp"
 
 namespace AgcDriver::Unified::Record {
 
@@ -11,6 +13,15 @@ inline void DrawRecorder::Detach(const Context& context) {
     const VkDevice replaced = context.device;
     std::array<std::unique_lock<SrwMutex>, AheadMutexShards> aheadLocks;
     for (std::size_t shard = 0; shard < AheadMutexShards; ++shard) aheadLocks[shard] = std::unique_lock(aheadMutexes[shard].mutex);
+    detaching.store(true, std::memory_order_release);
+    struct ClearDetaching {
+        std::atomic<bool>& flag;
+        ~ClearDetaching() { flag.store(false, std::memory_order_release); }
+    } clearDetaching{detaching};
+    if (attachedDevice.load(std::memory_order_acquire) == replaced) {
+        attachedDevice.store(VK_NULL_HANDLE, std::memory_order_release);
+        attachedOwner.store(nullptr, std::memory_order_release);
+    }
     RecordAhead::Detachments().fetch_add(1u, std::memory_order_acq_rel);
     {
         auto& builds = drawPipelineBuilds();
@@ -267,6 +278,8 @@ void DeviceReplaced(const Context& context, Graphics::Recorder& recorder) {
     if (!RecordActive()) {
         shared().Detach(context);
         Images::Depths().Clear();
+        Gds::Reset();
+        Mirror::ResetForDevice();
         ResidencyService::Get().Detach();
         return;
     }
@@ -282,6 +295,8 @@ void DeviceReplaced(const Context& context, Graphics::Recorder& recorder) {
     }
     shared().Detach(context);
     Images::Depths().Clear();
+    Gds::Reset();
+    Mirror::ResetForDevice();
     ResidencyService::Get().Detach();
     std::fprintf(stderr, "[recode-device] replaced: %llu records written back, %llu GPU-written bytes landed\n", static_cast<unsigned long long>(written), static_cast<unsigned long long>(landed));
 }

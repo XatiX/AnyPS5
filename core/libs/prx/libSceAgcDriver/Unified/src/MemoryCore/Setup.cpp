@@ -102,6 +102,7 @@ void MemoryCore::AdvanceFrame() {
         const auto demoted = pages.DemoteIdleWatched(frame, 3600u);
         if (!demoted.empty()) {
             protector.Apply(demoted);
+            reopenRacedDirty(demoted);
             std::vector<DirtyRange> runs;
             runs.reserve(demoted.size());
             for (const auto& change : demoted) runs.push_back({change.address, change.size});

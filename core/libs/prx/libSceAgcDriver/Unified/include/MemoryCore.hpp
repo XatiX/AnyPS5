@@ -491,6 +491,7 @@ private:
 #endif
     static bool tryPageHash(std::uint64_t page, std::uint64_t& hash, Protector::ProbeWalk* walk = nullptr, bool guarded = false);
     static bool tryCopyGuest(std::uint64_t address, void* destination, std::size_t bytes);
+    static bool tryStoreGuest(std::uint64_t destination, const void* source, std::size_t bytes);
     static bool readableHash(std::uint64_t page, std::uint64_t& hash);
     bool pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd);
     void storeHashes(std::span<const ProtectionChange> changes);
@@ -513,7 +514,7 @@ private:
     void compareOpenTake(std::uint64_t address, std::uint64_t size, const GpuTake& take, bool wasRegistered);
     void dropEarlierWrites(GpuWriteMark& mark, const std::vector<WrittenRange>& earlier);
     void leaveUnviewed(GpuWriteMark& mark, std::uint64_t address, std::uint64_t size, MemoryHost* current);
-    void landDiffThrough(std::byte* view, std::uint64_t generation, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current, bool pipelined = false);
+    void landDiffThrough(std::byte* view, std::uint64_t generation, MemoryHost::Mapping mappingBefore, std::uint64_t address, std::span<const std::byte> before, std::span<const std::byte> after, std::uint64_t serial, MemoryHost& current, bool pipelined = false);
     void landGpuWriteThrough(std::uint64_t address, std::byte* view, std::span<const std::byte> bytes, std::uint64_t serial, std::uint64_t generation);
     void landWholePageThrough(std::uint64_t page, std::byte* view, const std::byte* data, std::uint64_t serial, std::uint64_t generation);
     void recordLandedRange(std::uint64_t address, const std::byte* view, std::span<const std::byte> data, std::uint64_t serial, std::uint64_t generation);
@@ -665,6 +666,7 @@ private:
         std::uint32_t slot = 0;
         std::uint32_t life = 0;
         std::uint64_t serial = 0;
+        std::uint64_t inFlightSerial = 0;
         GpuWritten::Snapshot snapshot{};
         MemoryHost::Mapping mapping{};
         MemoryHost* source = nullptr;

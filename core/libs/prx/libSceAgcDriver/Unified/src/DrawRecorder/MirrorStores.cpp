@@ -78,14 +78,17 @@ void LandAfterBatch(Graphics::Recorder& recorder, std::function<void()> landing)
     recorder.OnComplete([landing = std::move(landing)] { runLanding(landing); });
 }
 
-SampleSlots::SampleSlots(const Context& context, std::uint64_t count) : buffer(std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(SlotBytes * count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)), count(count) {}
+SampleSlots::SampleSlots(const Context& context, std::uint64_t count) : buffer(std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(SlotBytes * count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)), device(context.device), count(count) {}
 
 static const std::shared_ptr<SampleSlots>& freeSampleSlots(const Context& context) {
     constexpr std::uint64_t FirstSlots = 16384;
     constexpr std::uint64_t MostSlots = 262144;
     static std::shared_ptr<SampleSlots> slots;
-    if (slots == nullptr) slots = std::make_shared<SampleSlots>(context, FirstSlots);
-    else if (slots->count < MostSlots && slots->taken - slots->landed.load(std::memory_order_acquire) >= slots->count) slots = std::make_shared<SampleSlots>(context, 2u * slots->count);
+    if (slots == nullptr || slots->device != context.device) {
+        slots = std::make_shared<SampleSlots>(context, FirstSlots);
+    } else if (slots->taken - slots->landed.load(std::memory_order_acquire) >= slots->count) {
+        slots = std::make_shared<SampleSlots>(context, std::min(2u * slots->count, MostSlots));
+    }
     return slots;
 }
 

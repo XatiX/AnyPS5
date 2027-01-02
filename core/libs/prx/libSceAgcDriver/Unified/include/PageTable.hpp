@@ -346,7 +346,7 @@ private:
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> unproven{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> whole{};
         std::array<std::atomic<std::uint64_t>, RegionPages / 64> hashed{};
-        std::array<std::uint64_t, RegionPages> openHash{};
+        std::array<std::atomic<std::uint64_t>, RegionPages> openHash{};
         std::array<std::uint8_t, RegionPages> streak{};
         std::array<std::uint8_t, RegionPages> history{};
         std::array<std::uint8_t, RegionPages> sameFrameCount{};

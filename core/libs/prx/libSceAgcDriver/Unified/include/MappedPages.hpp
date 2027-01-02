@@ -30,12 +30,13 @@ public:
     [[nodiscard]] std::uint64_t LearnedAt() const { return learnedAt.load(std::memory_order_acquire); }
 
     void Renew() {
-        const auto unbinds = Residency::Unbinds();
-        if (learnedAt.load(std::memory_order_acquire) == unbinds) return;
+        const auto epoch = Residency::UnbindEpoch();
+        if ((epoch & 1u) != 0u) return;
+        if (learnedAt.load(std::memory_order_acquire) == epoch) return;
         std::lock_guard lock(leafMutex);
-        if (learnedAt.load(std::memory_order_relaxed) == unbinds) return;
+        if (learnedAt.load(std::memory_order_relaxed) == epoch) return;
         clearLocked();
-        learnedAt.store(unbinds, std::memory_order_release);
+        learnedAt.store(epoch, std::memory_order_release);
     }
 
     [[nodiscard]] bool Holds(std::uint64_t address, std::uint64_t size) const {

@@ -191,6 +191,8 @@ thread_local bool fusedCommandPrivate = true;
 thread_local VkCommandBuffer ownerIndependentBuffer = VK_NULL_HANDLE;
 
 PFN_vkGetDeviceProcAddr innerProc = nullptr;
+std::unordered_map<VkDevice, PFN_vkGetDeviceProcAddr>* deviceInnerProcs = nullptr;
+std::unordered_map<VkDevice, VkCommandPool>* devicePrivatePools = nullptr;
 std::atomic<std::uint32_t> installs{0};
 VkDevice encoderDevice = VK_NULL_HANDLE;
 VkCommandPool privatePool = VK_NULL_HANDLE;
@@ -1753,16 +1755,30 @@ VKAPI_ATTR void VKAPI_CALL freeCommandBuffers(VkDevice device, VkCommandPool poo
 
 VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
     Drain();
-    const auto destroy = real<PFN_vkDestroyDevice>(K_vkDestroyDevice);
+    PFN_vkDestroyDevice destroy = nullptr;
     {
         std::lock_guard lock(poolMutex());
-        if (device != VK_NULL_HANDLE && device == encoderDevice) {
-            if (privatePool != VK_NULL_HANDLE) {
-                auto destroyPool = innerProc != nullptr ? reinterpret_cast<PFN_vkDestroyCommandPool>(innerProc(device, "vkDestroyCommandPool")) : nullptr;
-                if (destroyPool == nullptr) destroyPool = real<PFN_vkDestroyCommandPool>(K_vkDestroyCommandPool);
-                if (destroyPool != nullptr) destroyPool(device, privatePool, nullptr);
-                privatePool = VK_NULL_HANDLE;
+        PFN_vkGetDeviceProcAddr devInner = nullptr;
+        if (deviceInnerProcs != nullptr) {
+            if (const auto found = deviceInnerProcs->find(device); found != deviceInnerProcs->end()) {
+                devInner = found->second;
+                deviceInnerProcs->erase(found);
             }
+        }
+        if (devInner == nullptr && device == encoderDevice) devInner = innerProc;
+        if (devInner != nullptr) destroy = reinterpret_cast<PFN_vkDestroyDevice>(devInner(device, "vkDestroyDevice"));
+        if (destroy == nullptr) destroy = real<PFN_vkDestroyDevice>(K_vkDestroyDevice);
+
+        VkCommandPool devPool = VK_NULL_HANDLE;
+        if (devicePrivatePools != nullptr) {
+            if (const auto found = devicePrivatePools->find(device); found != devicePrivatePools->end()) {
+                devPool = found->second;
+                devicePrivatePools->erase(found);
+            }
+        }
+        if (device != VK_NULL_HANDLE && device == encoderDevice) {
+            if (devPool == VK_NULL_HANDLE) devPool = privatePool;
+            privatePool = VK_NULL_HANDLE;
             privatePoolReady.store(false, std::memory_order_release);
             independentReady.store(false, std::memory_order_release);
             {
@@ -1774,6 +1790,11 @@ VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCall
             }
             encoderDevice = VK_NULL_HANDLE;
             innerProc = nullptr;
+        }
+        if (devPool != VK_NULL_HANDLE) {
+            auto destroyPool = devInner != nullptr ? reinterpret_cast<PFN_vkDestroyCommandPool>(devInner(device, "vkDestroyCommandPool")) : nullptr;
+            if (destroyPool == nullptr) destroyPool = real<PFN_vkDestroyCommandPool>(K_vkDestroyCommandPool);
+            if (destroyPool != nullptr) destroyPool(device, devPool, nullptr);
         }
     }
     if (destroy != nullptr) destroy(device, allocator);
@@ -1936,8 +1957,21 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL encoderDeviceProc(VkDevice device, cons
 }
 
 PFN_vkVoidFunction lookUp(VkDevice device, const char* name) {
-    const auto realFunction = innerProc(device, name);
+    PFN_vkGetDeviceProcAddr resolver = nullptr;
+    {
+        std::lock_guard lock(poolMutex());
+        if (deviceInnerProcs != nullptr) {
+            if (const auto found = deviceInnerProcs->find(device); found != deviceInnerProcs->end()) resolver = found->second;
+        }
+        if (resolver == nullptr) resolver = innerProc;
+    }
+    if (resolver == nullptr) return nullptr;
+    const auto realFunction = resolver(device, name);
     if (realFunction == nullptr) return nullptr;
+    if (device != encoderDevice) {
+        if (std::strcmp(name, "vkDestroyDevice") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&destroyDevice);
+        return realFunction;
+    }
     for (const auto& entry : entries()) {
         if (std::strcmp(entry.name, name) != 0) continue;
         reals[entry.kind] = realFunction;
@@ -1959,6 +1993,9 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
     if (!enabledMode() || device == VK_NULL_HANDLE || inner == nullptr) return inner;
     Drain();
     std::lock_guard lock(poolMutex());
+    if (deviceInnerProcs == nullptr) deviceInnerProcs = new std::unordered_map<VkDevice, PFN_vkGetDeviceProcAddr>();
+    if (devicePrivatePools == nullptr) devicePrivatePools = new std::unordered_map<VkDevice, VkCommandPool>();
+    (*deviceInnerProcs)[device] = inner;
     innerProc = inner;
     installs.fetch_add(1u, std::memory_order_acq_rel);
     graphicsQueue.store(VK_NULL_HANDLE, std::memory_order_release);
@@ -1969,6 +2006,7 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
     activeFused.store(ownerThread.load(std::memory_order_relaxed) != 0u && policy().Fused(), std::memory_order_release);
     if (device != encoderDevice) privatePool = VK_NULL_HANDLE;
     encoderDevice = device;
+    if (const auto existing = devicePrivatePools->find(device); existing != devicePrivatePools->end()) privatePool = existing->second;
     independentReady.store(false, std::memory_order_release);
     {
         std::lock_guard setLock(privateSetMutex());
@@ -1995,6 +2033,7 @@ PFN_vkGetDeviceProcAddr Install(VkDevice device, PFN_vkGetDeviceProcAddr inner, 
         info.queueFamilyIndex = queueFamily;
         if (create == nullptr || create(device, &info, nullptr, &privatePool) != VK_SUCCESS) privatePool = VK_NULL_HANDLE;
     }
+    if (privatePool != VK_NULL_HANDLE) (*devicePrivatePools)[device] = privatePool;
     privatePoolReady.store(privatePool != VK_NULL_HANDLE, std::memory_order_release);
     std::fprintf(stderr, "[recode-encoder] installed, private pool %s\n", privatePool != VK_NULL_HANDLE ? "made" : "none");
     return &encoderDeviceProc;

@@ -115,10 +115,12 @@ bool MemoryCore::resolvePage(std::uint64_t page, bool write, std::span<const std
             auto retirement = written.TakeForRead(at, PageBytes, snapshot);
             if (!retirement) continue;
             const auto* mirrorPage = mirror.data() + index * PageBytes;
-            const bool unchanged = std::memcmp(view, mirrorPage, PageBytes) == 0;
+            std::array<std::byte, PageBytes> viewCopy{};
+            if (!tryCopyGuest(reinterpret_cast<std::uintptr_t>(view), viewCopy.data(), PageBytes)) continue;
+            const bool unchanged = std::memcmp(viewCopy.data(), mirrorPage, PageBytes) == 0;
             if (!unchanged) {
                 DwordMask faultMask{};
-                const bool dwordsUnchanged = at == page && !write && collectUnchangedFaultDwords(view, mirrorPage, faultOffsets, faultMask);
+                const bool dwordsUnchanged = at == page && !write && collectUnchangedFaultDwords(viewCopy.data(), mirrorPage, faultOffsets, faultMask);
                 landWholePageThrough(at, view, mirrorPage, snapshot.completed, generation);
                 if (dwordsUnchanged) {
                     unchangedFaults.fetch_add(1, std::memory_order_relaxed);
@@ -373,9 +375,10 @@ bool MemoryCore::SettleGpuWrites(std::uint64_t address, std::uint64_t size) {
                     std::vector<std::byte> mirror(static_cast<std::size_t>(size));
                     if (timedReadMirror(*current, address, mirror)) {
                         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                        const auto mappingBefore = current->CurrentMapping();
                         auto* view = current->PatientView(address, static_cast<std::size_t>(size));
                         MemoryCoreHold lock(mutex);
-                        if (view != nullptr) {
+                        if (view != nullptr && current->CurrentMapping() == mappingBefore) {
                             if (auto retirement = written.TakeForRead(address, size, snapshot)) {
                                 landGpuWriteThrough(address, view, mirror, snapshot.completed, generation);
                             }

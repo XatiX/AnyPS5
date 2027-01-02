@@ -223,7 +223,7 @@ private:
     std::shared_ptr<VulkanDevice> attached;
     std::atomic<const VulkanDevice*> attachedDevice{nullptr};
     std::atomic<std::shared_ptr<VulkanDevice>> attachedShared;
-    std::unique_ptr<Graphics::Context> context;
+    std::shared_ptr<Graphics::Context> context;
     ShaderRecompiler::SpirvTarget target;
     ShaderRecompiler::SpirvTarget computeWave32;
     ShaderRecompiler::SpirvTarget computeWave64;
@@ -245,6 +245,7 @@ private:
     static constexpr std::size_t FastQueueCounts = QueueNumbers;
     std::array<std::atomic<std::size_t>, FastQueueCounts> pendingQueueCounts{};
     std::array<std::atomic<std::size_t>, FastQueueCounts> inFlightQueueCounts{};
+    std::atomic<std::uint32_t> activeRenewals{0};
     void pushPendingLocked(std::uint32_t queue, std::shared_ptr<BuiltDrawJob> job);
     void pushPendingBatchLocked(std::uint32_t queue, std::vector<std::shared_ptr<BuiltDrawJob>>& jobs);
     SrwMutex pendingMutex;

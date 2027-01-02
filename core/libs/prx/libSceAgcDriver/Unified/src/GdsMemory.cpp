@@ -13,6 +13,7 @@ namespace AgcDriver::Unified::Gds {
 namespace {
 
 struct Home {
+    VkDevice deviceHandle = VK_NULL_HANDLE;
     std::shared_ptr<Graphics::Buffer> buffer;
     bool device = false;
 };
@@ -56,6 +57,11 @@ bool Touches(std::span<const std::uint32_t> packet) {
 
 std::optional<Target> ForGpu(const Graphics::Context& context, Graphics::Recorder* recorder) {
     auto& state = home();
+    if (state.deviceHandle != context.device) {
+        state.buffer.reset();
+        state.device = false;
+        state.deviceHandle = context.device;
+    }
     if (!state.device) {
         const auto host = hostTarget(context);
         if (!host || recorder == nullptr) return std::nullopt;
@@ -69,13 +75,20 @@ std::optional<Target> ForGpu(const Graphics::Context& context, Graphics::Recorde
 
 void ForHost(const Graphics::Context& context, Graphics::Recorder& recorder) {
     auto& state = home();
-    if (!state.device) return;
+    if (!state.device || state.deviceHandle != context.device) return;
     const auto host = hostTarget(context);
     if (!host) return;
     copyWhole(context, recorder, {state.buffer->Handle(), 0}, *host);
     recorder.NotePendingWrite(Pm4::GdsAddress(), Pm4::GdsBytes);
     state.device = false;
     copiesOut.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Reset() {
+    auto& state = home();
+    state.buffer.reset();
+    state.device = false;
+    state.deviceHandle = VK_NULL_HANDLE;
 }
 
 std::string Line() {

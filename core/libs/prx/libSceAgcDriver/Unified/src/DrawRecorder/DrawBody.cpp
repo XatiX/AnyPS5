@@ -968,14 +968,16 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         phase = TickClock::now();
         std::vector<std::shared_ptr<void>> kept;
         VkAccessFlags priorCovered = 0u;
-        const auto uploadCommands = recorder->Commands(&priorCovered);
+        VkPipelineStageFlags priorCoveredStages = 0u;
+        const auto uploadCommands = recorder->Commands(&priorCovered, &priorCoveredStages);
         if (RouteMemory::RecordPendingUploads(uploadCommands, kept) != 0u) {
             totals.residencyLands++;
             constexpr VkAccessFlags colorDepth = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             constexpr VkAccessFlags residentAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            recorder->MarkCovered(residentAccess | (priorCovered & colorDepth));
+            constexpr VkPipelineStageFlags residentStages = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            recorder->MarkCovered(residentAccess | (priorCovered & colorDepth), priorCovered != 0u ? (residentStages | priorCoveredStages) : residentStages);
         } else if (priorCovered != 0u) {
-            recorder->MarkCovered(priorCovered);
+            recorder->MarkCovered(priorCovered, priorCoveredStages != 0u ? priorCoveredStages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         }
         for (auto& object : kept) recorder->Keep(std::move(object));
         const auto uploadSpent = elapsed(phase);
@@ -1135,8 +1137,23 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
     const auto stepBefore = recorder->PassStep();
     const auto start = recorder->StartDrawPass(passDrawKey, forced || hasPendingTargetClear || depthLayoutMismatch || colorLayoutMismatch || hasPendingDepthSamplingTransition || hasPendingColorSamplingTransition || ordersDepth, fenced, access);
     split(7);
-    if (recorder->OpenBatchSerial() != serial) {
+    const auto drawSerial = recorder->OpenBatchSerial();
+    if (drawSerial != serial) {
         ++totals.batchMoves;
+        if (space.has_value()) space->ExtendSerial(serial, drawSerial);
+        for (auto& [pool, poolSerial] : pools) {
+            if (poolSerial == serial) poolSerial = drawSerial;
+        }
+        if (cachedSetSerial == serial) cachedSetSerial = drawSerial;
+        for (auto& fault : faults) {
+            if (fault.serial == serial) fault.serial = drawSerial;
+        }
+        for (auto& [id, entry] : maps) {
+            if (entry.serial == serial) entry.serial = drawSerial;
+        }
+        for (auto& entry : retiredMaps) {
+            if (entry.serial == serial) entry.serial = drawSerial;
+        }
     }
     const auto commands = start.commands;
     auto& recording = recorder->GraphicsState();
@@ -1290,7 +1307,7 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
     const auto issueDraw = [&](const RecordPlans::Issued& command) -> bool {
         const auto values = command.values;
         switch (command.op) {
-            case RecordPlans::Op::Sets: return bindSets(bind, commands, serial, true, values);
+            case RecordPlans::Op::Sets: return bindSets(bind, commands, drawSerial, true, values);
             case RecordPlans::Op::Push:
                 if (values.size() != 1u || command.bytes.size() < Graphics::PipelinePushConstantBytes) return false;
                 if (meshWindow) Graphics::BindMeshWindow(context, commands, pipeline->Layout());
@@ -1510,7 +1527,16 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         if (dumpsRecords()) maybeDumpUpstream(context, *recorder, resident, stages.empty() ? std::uint64_t{0} : Downgrades::ProgramHash(stages.back().program.codeAddress), state.colors[index].mip);
     }
     for (std::size_t index = 0; index < residents.size(); ++index) {
-        if (storeNow[index]) Graphics::StorageTexture::FlushPending(residents[index]->Descriptor().baseAddress, static_cast<std::size_t>(residents[index]->GuestBytes()), nullptr, "linear target");
+        if (!storeNow[index]) continue;
+        const auto addr = residents[index]->Descriptor().baseAddress;
+        const auto bytes = static_cast<std::size_t>(residents[index]->GuestBytes());
+        if (GuestMemory::GpuMutex().HeldByThisThread()) {
+            Graphics::StorageTexture::FlushPending(addr, bytes, nullptr, "linear target");
+        } else if (std::unique_lock<GuestMemory::GpuMutexType> gpuTry(GuestMemory::GpuMutex(), std::try_to_lock); gpuTry.owns_lock()) {
+            Graphics::StorageTexture::FlushPending(addr, bytes, nullptr, "linear target");
+        } else {
+            Releases::Queue([addr, bytes] { Graphics::StorageTexture::FlushPending(addr, bytes, nullptr, "linear target"); });
+        }
     }
     totals.linearStores += static_cast<std::uint64_t>(std::ranges::count(storeNow, true));
     auto* surfaceTable = Resolve::Surfaces();

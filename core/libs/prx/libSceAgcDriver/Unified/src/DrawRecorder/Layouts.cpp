@@ -199,7 +199,7 @@ inline void DrawRecorder::promoteSurfaceToStorage(const Context& context, const 
         if (oldStorageSlotOwner != nullptr) context.recorder->Keep(std::move(oldStorageSlotOwner));
         context.recorder->KeepBytes(record->device.get(), static_cast<std::size_t>(record->key.bytes));
     }
-    record->device = std::move(replacement);
+    record->StoreDevice(std::move(replacement));
     Images::RaiseGeneration(*record);
     std::erase_if(colorsInAttachmentLayout, [&](const std::shared_ptr<Images::Surface>& held) { return held.get() == record.get(); });
     recordTargetMemo = {};

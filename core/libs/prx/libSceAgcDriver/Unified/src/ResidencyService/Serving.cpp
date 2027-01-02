@@ -202,16 +202,16 @@ bool ResidencyService::learnMappedLocked(std::uint64_t chunk) const {
 std::vector<std::uint64_t> ResidencyService::UnmappedPagesIn(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     std::vector<std::uint64_t> missing;
     if (!Attached() || ranges.empty()) return missing;
-    const auto unbinds = Residency::Unbinds();
+    const auto unbinds = Residency::UnbindEpoch();
     const auto detachGen = detaches.load(std::memory_order_acquire);
-    if (unbinds == mappedPages.LearnedAt() && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
+    if ((unbinds & 1u) == 0u && unbinds == mappedPages.LearnedAt() && detachGen == mappedCacheDetaches.load(std::memory_order_acquire)) {
         const bool allHit = std::ranges::all_of(ranges, [&](const auto& range) {
             const auto [address, size] = range;
             if (address == 0 || size == 0) return true;
             const auto first = address & ~(ChunkBytes - 1);
             return mappedPages.Holds(first, ((address + size + ChunkBytes - 1) & ~(ChunkBytes - 1)) - first);
         });
-        if (allHit && !bindBlocked.load(std::memory_order_acquire)) return missing;
+        if (allHit && Residency::UnbindEpoch() == unbinds && detaches.load(std::memory_order_acquire) == detachGen && !bindBlocked.load(std::memory_order_acquire)) return missing;
     }
     {
         std::shared_lock lock(mutex);

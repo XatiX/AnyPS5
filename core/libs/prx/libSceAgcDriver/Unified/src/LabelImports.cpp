@@ -1,10 +1,12 @@
 #include "prx/libSceAgcDriver/Unified/include/LabelImports.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace AgcDriver::Unified::LabelImports {
 
@@ -15,16 +17,39 @@ constexpr std::uint64_t RegionBytes = 64u * 1024u;
 struct Region {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* host = nullptr;
     bool failed = false;
 };
 
 struct Table {
     std::mutex mutex;
     VkDevice device = VK_NULL_HANDLE;
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    std::uint64_t mapGeneration = 0;
     std::map<std::uint64_t, Region> regions;
+    std::vector<Region> retired;
     std::atomic<std::uint64_t> created{0};
     std::atomic<std::uint64_t> refused{0};
     std::atomic<std::uint64_t> served{0};
+
+    void destroyRegion(const Region& region) const {
+        if (region.failed) return;
+        if (device != VK_NULL_HANDLE) {
+            if (region.buffer != VK_NULL_HANDLE && destroyBuffer != nullptr) destroyBuffer(device, region.buffer, nullptr);
+            if (region.memory != VK_NULL_HANDLE && freeMemory != nullptr) freeMemory(device, region.memory, nullptr);
+        }
+#ifdef _WIN32
+        if (region.host != nullptr) GuestArena::GuestArenaUnmapAlias_nid_postfix(region.host);
+#endif
+    }
+
+    void destroyAll() {
+        for (const auto& [base, region] : regions) destroyRegion(region);
+        regions.clear();
+        for (const auto& region : retired) destroyRegion(region);
+        retired.clear();
+    }
 };
 
 Table& table() {
@@ -99,6 +124,7 @@ Region import(const Graphics::Context& context, std::uint64_t base) {
     }
     region.buffer = buffer;
     region.memory = memory;
+    region.host = host;
     region.failed = false;
     return region;
 }
@@ -119,9 +145,19 @@ std::optional<Target> For(const Graphics::Context& context, std::uint64_t addres
     if (address + bytes > base + RegionBytes) return std::nullopt;
     auto& shared = table();
     std::lock_guard lock(shared.mutex);
+    const auto curMapGen = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
     if (shared.device != context.device) {
-        shared.regions.clear();
+        shared.destroyAll();
         shared.device = context.device;
+        shared.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        shared.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
+        shared.mapGeneration = curMapGen;
+    } else if (shared.mapGeneration != curMapGen) {
+        for (auto& [base, region] : shared.regions) {
+            if (!region.failed) shared.retired.push_back(region);
+        }
+        shared.regions.clear();
+        shared.mapGeneration = curMapGen;
     }
     auto found = shared.regions.find(base);
     if (found == shared.regions.end()) {

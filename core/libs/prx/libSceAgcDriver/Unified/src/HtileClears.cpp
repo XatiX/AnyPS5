@@ -311,11 +311,17 @@ bool HtileClears::Apply(Graphics::Recorder& recorder, const std::shared_ptr<Dept
             return false;
         }
         const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
-        if (resultRing == nullptr) {
+        const auto completed = recorder.CompletedThrough();
+        const auto batchSerial = recorder.OpenBatchSerial();
+        if (resultRing == nullptr || resultSlotSerials[nextResultSlot % ResultSlots] > completed) {
             resultStride = (16u + alignment - 1u) & ~(alignment - 1u);
             resultRing = std::make_shared<Graphics::Buffer>(context, resultStride * ResultSlots, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            resultSlotSerials.fill(0u);
+            nextResultSlot = 0;
         }
-        const auto resultOffset = static_cast<VkDeviceSize>(nextResultSlot % ResultSlots) * resultStride;
+        const auto slotIdx = nextResultSlot % ResultSlots;
+        resultSlotSerials[slotIdx] = batchSerial;
+        const auto resultOffset = static_cast<VkDeviceSize>(slotIdx) * resultStride;
         nextResultSlot++;
         const auto descriptorOffset = clear.offset - clear.offset % alignment;
         const auto base = clear.offset - descriptorOffset;

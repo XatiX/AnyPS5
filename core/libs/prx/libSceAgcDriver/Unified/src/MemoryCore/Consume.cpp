@@ -274,13 +274,16 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirty(DeferredConsumeWork* deferred, 
                         if (tryPageHash(sc.cleanPages[idx], sc.hashes[idx], nullptr, true)) sc.ok[idx] = 1u;
                     }
                 });
-                for (std::size_t idx = 0; idx < sc.cleanPages.size(); ++idx) {
-                    if (sc.ok[idx] == 0u) continue;
-                    const auto page = sc.cleanPages[idx];
-                    if (compareStored(page, sc.hashes[idx]) == EarlyCheck::Same) continue;
-                    if (!rehashKnown(page, false, sc.hashes[idx])) continue;
-                    ranges.push_back({page * PageBytes, PageBytes});
-                    rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::shared_lock busyLock(busyMutex);
+                    for (std::size_t idx = 0; idx < sc.cleanPages.size(); ++idx) {
+                        if (sc.ok[idx] == 0u) continue;
+                        const auto page = sc.cleanPages[idx];
+                        if (compareStored(page, sc.hashes[idx]) == EarlyCheck::Same) continue;
+                        if (!rehashKnown(page, false, sc.hashes[idx], &busyLock)) continue;
+                        ranges.push_back({page * PageBytes, PageBytes});
+                        rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         } else {
@@ -653,13 +656,16 @@ std::vector<DirtyRange> MemoryCore::ConsumeDirtyIn(std::span<const std::pair<std
                         if (tryPageHash(sc.cleanPages[idx], sc.hashes[idx], nullptr, true)) sc.ok[idx] = 1u;
                     }
                 });
-                for (std::size_t idx = 0; idx < sc.cleanPages.size(); ++idx) {
-                    if (sc.ok[idx] == 0u) continue;
-                    const auto page = sc.cleanPages[idx];
-                    if (compareStored(page, sc.hashes[idx]) == EarlyCheck::Same) continue;
-                    if (!rehashKnown(page, false, sc.hashes[idx])) continue;
-                    ranges.push_back({page * PageBytes, PageBytes});
-                    rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::shared_lock busyLock(busyMutex);
+                    for (std::size_t idx = 0; idx < sc.cleanPages.size(); ++idx) {
+                        if (sc.ok[idx] == 0u) continue;
+                        const auto page = sc.cleanPages[idx];
+                        if (compareStored(page, sc.hashes[idx]) == EarlyCheck::Same) continue;
+                        if (!rehashKnown(page, false, sc.hashes[idx], &busyLock)) continue;
+                        ranges.push_back({page * PageBytes, PageBytes});
+                        rearmedChanged.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         } else {

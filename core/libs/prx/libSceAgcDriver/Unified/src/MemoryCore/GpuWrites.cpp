@@ -28,12 +28,14 @@ bool MemoryCore::OpenCleanForImport(std::uint64_t address, std::uint64_t size) {
 void MemoryCore::LandGpuWrite(std::uint64_t address, std::span<const std::byte> bytes, void* view, std::uint64_t serial) {
     if (bytes.empty()) return;
     Downgrades::WatchTouch("a GPU write landed from residency", address, bytes.size());
-    if (view == nullptr) {
-        if (auto* current = host.load(std::memory_order_acquire); current != nullptr) view = current->PatientView(address, bytes.size());
-    }
+    auto* current = host.load(std::memory_order_acquire);
+    const auto mappingBefore = current != nullptr ? current->CurrentMapping() : MemoryHost::Mapping{};
+    const bool resolvedHere = view == nullptr;
+    if (view == nullptr && current != nullptr) view = current->PatientView(address, bytes.size());
     if (view != nullptr && view != reinterpret_cast<void*>(address)) {
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         MemoryCoreHold lock(mutex);
+        if (resolvedHere && current != nullptr && current->CurrentMapping() != mappingBefore) return;
         landGpuWriteThrough(address, static_cast<std::byte*>(view), bytes, serial, generation);
         landedBytes.fetch_add(bytes.size(), std::memory_order_relaxed);
         return;
@@ -54,7 +56,7 @@ void MemoryCore::LandGpuWrite(std::uint64_t address, std::span<const std::byte> 
     landingCount.fetch_add(1u, std::memory_order_relaxed);
     landing = true;
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    std::memcpy(reinterpret_cast<void*>(address), bytes.data(), bytes.size());
+    static_cast<void>(tryStoreGuest(address, bytes.data(), bytes.size()));
     std::atomic_signal_fence(std::memory_order_seq_cst);
     landing = false;
     landingCount.fetch_sub(1u, std::memory_order_relaxed);

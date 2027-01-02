@@ -27,6 +27,12 @@ std::uint64_t segmentBase(std::uint64_t address) {
 }
 
 std::atomic<std::uint64_t> unbinds{0};
+std::atomic<std::uint64_t> unbindEpoch{0};
+
+struct UnbindEpochGuard {
+    UnbindEpochGuard() { unbindEpoch.fetch_add(1, std::memory_order_acq_rel); }
+    ~UnbindEpochGuard() { unbindEpoch.fetch_add(1, std::memory_order_acq_rel); }
+};
 
 constexpr std::uint64_t chunkBase(std::uint64_t address) {
     return address & ~(ChunkBytes - 1);
@@ -169,6 +175,7 @@ void Residency::Remove(std::uint64_t address) {
     std::lock_guard lock(mutex);
     const auto it = rangeOf(address);
     if (it == ranges.end()) return;
+    const UnbindEpochGuard epoch;
     if (!release(it->second)) return;
     ++removals;
     unbinds.fetch_add(1, std::memory_order_acq_rel);
@@ -182,6 +189,10 @@ std::uint64_t Residency::Removals() const {
 
 std::uint64_t Residency::Unbinds() {
     return unbinds.load(std::memory_order_acquire);
+}
+
+std::uint64_t Residency::UnbindEpoch() {
+    return unbindEpoch.load(std::memory_order_acquire);
 }
 
 bool Residency::Owns(std::uint64_t address, std::uint64_t size) const {
@@ -497,6 +508,7 @@ std::vector<GuestSpan> Residency::Evict(std::uint64_t frame) {
             if (oldest == ranges.end() || it->second.lastUse < oldest->second.lastUse) oldest = it;
         }
         if (oldest == ranges.end()) break;
+        const UnbindEpochGuard epoch;
         if (!release(oldest->second)) break;
         ++evictedCount;
         unbinds.fetch_add(1, std::memory_order_acq_rel);
@@ -592,6 +604,7 @@ std::vector<GuestSpan> Residency::ReleaseChunks(const std::vector<GuestSpan>& sp
         }
     }
     if (batches.empty()) return released;
+    const UnbindEpochGuard epoch;
     std::vector<std::uint64_t> releasedChunks;
     for (const auto& [segBase, batch] : batches) {
         if (batch.binds.empty()) continue;

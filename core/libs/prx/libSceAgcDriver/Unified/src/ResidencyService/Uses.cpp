@@ -63,9 +63,9 @@ std::optional<DeviceSpan> ResidencyService::Translate(std::uint64_t address, std
 ResidencyService::KnownSpan ResidencyService::knownSpan(std::uint64_t address, std::uint64_t size) const {
     const auto windowStart = MirrorGuestBase();
     if (size == 0u || address > std::numeric_limits<std::uint64_t>::max() - size || address < windowStart || address + size > MirrorCoverageEnd() || bindBlocked.load(std::memory_order_acquire)) return {};
-    const auto unbinds = Residency::Unbinds();
+    const auto unbinds = Residency::UnbindEpoch();
     const auto detachGen = detaches.load(std::memory_order_acquire);
-    if (unbinds != mappedPages.LearnedAt() || detachGen != mappedCacheDetaches.load(std::memory_order_acquire)) return {};
+    if ((unbinds & 1u) != 0u || unbinds != mappedPages.LearnedAt() || detachGen != mappedCacheDetaches.load(std::memory_order_acquire)) return {};
     std::uint64_t handle = 0u;
     std::uint64_t offset = 0u;
     std::uint64_t device = 0u;
@@ -86,7 +86,7 @@ ResidencyService::KnownSpan ResidencyService::knownSpan(std::uint64_t address, s
         device = base + inSlot;
     }
     if (!mappedPages.Holds(address, size)) return {};
-    if (Residency::Unbinds() != unbinds || bindBlocked.load(std::memory_order_acquire)) return {};
+    if (Residency::UnbindEpoch() != unbinds || detaches.load(std::memory_order_acquire) != detachGen || bindBlocked.load(std::memory_order_acquire)) return {};
     NoteUse(address, size);
     return {handle, offset, device};
 }
@@ -115,7 +115,8 @@ std::pair<std::uint64_t, std::uint64_t> ResidencyService::MappedPrefix(std::uint
     if (!Attached() || size == 0 || address > std::numeric_limits<std::uint64_t>::max() - size) return {0u, 0u};
     const auto windowStart = MirrorGuestBase();
     if (address < windowStart) return {0u, 0u};
-    if (const auto device = knownAddress(address, size); device != 0u) return {device, size};
+    const auto detachGen = detaches.load(std::memory_order_acquire);
+    if (const auto device = knownAddress(address, size); device != 0u && detaches.load(std::memory_order_acquire) == detachGen) return {device, size};
     std::uint64_t held = 0u;
     std::uint64_t mirror = 0u;
     {

@@ -213,6 +213,7 @@ private:
     std::shared_ptr<Graphics::Buffer> resultRing;
     std::uint64_t resultStride = 0;
     std::uint32_t nextResultSlot = 0;
+    std::array<std::uint64_t, 512> resultSlotSerials{};
     MetadataCounts counts;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
     std::shared_ptr<std::atomic<std::uint64_t>> mixedKeys = std::make_shared<std::atomic<std::uint64_t>>(0);

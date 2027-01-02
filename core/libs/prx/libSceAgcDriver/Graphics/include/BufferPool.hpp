@@ -88,7 +88,7 @@ public:
     VkDeviceSize PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept;
     std::size_t SlabBlocks();
     static constexpr VkDeviceSize ImageQuarantineBytes = VkDeviceSize{256} << 20u;
-    void AttachRecorder(std::uint64_t recorder) noexcept;
+    void AttachRecorder(std::uint64_t recorder, std::function<void(std::uint64_t)> waitSerial = {}) noexcept;
     void DetachRecorder(std::uint64_t recorder) noexcept;
     void NoteSubmitted(std::uint64_t recorder, std::uint64_t serial) noexcept;
     void NoteFinished(std::uint64_t recorder, std::uint64_t serial) noexcept;
@@ -257,6 +257,7 @@ private:
     VkDeviceSize quarantinedImageBytes = 0;
     std::atomic<std::size_t> quarantinedImageRanges{0};
     std::atomic<std::uint64_t> attachedRecorder{0};
+    std::shared_ptr<const std::function<void(std::uint64_t)>> recorderWaiter;
     std::atomic<std::uint64_t> submittedSerial{0};
     std::atomic<std::uint64_t> finishedSerial{0};
     static constexpr VkDeviceSize budget = 512ull * 1024 * 1024;

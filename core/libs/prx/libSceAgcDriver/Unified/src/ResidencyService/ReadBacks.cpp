@@ -50,7 +50,12 @@ void ResidencyService::ensureSettleFunctions(const Graphics::Context& c) {
 std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (!Attached() || ranges.empty() || !ReadsOffGpuMutex()) return std::nullopt;
     std::unique_lock lock(mutex);
-    if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
+    if (!attached.load(std::memory_order_acquire) || detaching.load(std::memory_order_acquire) || !ReadsOffGpuMutex() || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
+    if (device != nullptr && device->Queued()) {
+        const auto flushed = device->Flush(nullptr, true);
+        refreshPendingLocked();
+        if (flushed != VK_SUCCESS) return std::nullopt;
+    }
     std::vector<PendingUpload> pieces;
     std::size_t total = 0;
     for (const auto& [address, bytes] : ranges) {
@@ -71,6 +76,7 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
         }
     }
     if (pieces.empty()) return AsyncReadBack{~std::uint32_t{0}, {}, 0};
+    const ReadBackGuard readBackGuard(*this);
     lock.unlock();
     auto staging = acquireReadBackStaging(total);
     const auto& c = *context;
@@ -151,6 +157,16 @@ std::optional<ResidencyService::AsyncReadBack> ResidencyService::SubmitReadBack(
 
 bool ResidencyService::PollReadBack(AsyncReadBack& ticket, bool wait) {
     if (ticket.slot >= MaxAsyncReadBacks || !Attached()) return true;
+    std::optional<ReadBackGuard> readBackGuard;
+    {
+        std::shared_lock lock(mutex);
+        if (!attached.load(std::memory_order_acquire) || detaching.load(std::memory_order_acquire) || !context.has_value() || context->settleQueueMutex == nullptr) {
+            ticket.pieces.clear();
+            ticket.slot = ~std::uint32_t{0};
+            return true;
+        }
+        readBackGuard.emplace(*this);
+    }
     const auto& c = *context;
     std::unique_ptr<Graphics::Buffer> staging;
     {
@@ -181,6 +197,7 @@ bool ResidencyService::PollReadBack(AsyncReadBack& ticket, bool wait) {
                 settleDestroyFenceFn(c.device, slot.fence, nullptr);
                 slot.fence = VK_NULL_HANDLE;
             }
+            queueLock.unlock();
             releaseReadBackStaging(std::move(staging));
             ticket.pieces.clear();
             ticket.slot = ~std::uint32_t{0};
@@ -211,7 +228,12 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
     std::vector<PendingUpload> pieces;
     if (!Attached() || ranges.empty()) return pieces;
     std::unique_lock lock(mutex);
-    if (bindBlocked.load(std::memory_order_acquire)) return pieces;
+    if (!attached.load(std::memory_order_acquire) || detaching.load(std::memory_order_acquire) || !context.has_value() || bindBlocked.load(std::memory_order_acquire)) return pieces;
+    if (device != nullptr && device->Queued()) {
+        const auto flushed = device->Flush(nullptr, true);
+        refreshPendingLocked();
+        if (flushed != VK_SUCCESS) return pieces;
+    }
     std::size_t total = 0;
     for (const auto& [address, bytes] : ranges) {
         const auto end = address + bytes;
@@ -231,7 +253,9 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
         }
     }
     if (pieces.empty()) return pieces;
-    if (ReadsOffGpuMutex()) {
+    const ReadBackGuard readBackGuard(*this);
+    const bool offGpu = context->settleQueue != VK_NULL_HANDLE && context->settleQueueMutex != nullptr && context->settlePool != VK_NULL_HANDLE;
+    if (offGpu) {
         lock.unlock();
         auto staging = acquireReadBackStaging(total);
         bool read = readOnSettleQueue(pieces, staging->Handle());
@@ -256,16 +280,7 @@ std::vector<PendingUpload> ResidencyService::ReadBack(std::span<const std::pair<
         return pieces;
     }
     Graphics::Buffer staging(*context, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (ReadsOffGpuMutex()) {
-        lock.unlock();
-        const bool read = readOnSettleQueue(pieces, staging.Handle());
-        lock.lock();
-        if (!read) {
-            ++readBackFailures;
-            return {};
-        }
-        ++settleReadBacks;
-    } else {
+    {
         lock.unlock();
         Graphics::CommandBatch batch(*context);
         Graphics::RecordMemoryBarrier(*context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ResidentAccess, VK_ACCESS_TRANSFER_READ_BIT);
@@ -316,9 +331,16 @@ std::optional<ResidencyService::InlineReadBack> ResidencyService::RecordInlineRe
     if (!Attached() || ranges.empty()) return std::nullopt;
     std::vector<InlinePiece> pieces;
     std::size_t total = 0;
+    std::optional<ReadBackGuard> readBackGuard;
     {
         std::lock_guard lock(mutex);
-        if (bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
+        if (!attached.load(std::memory_order_acquire) || detaching.load(std::memory_order_acquire) || !context.has_value() || bindBlocked.load(std::memory_order_acquire)) return std::nullopt;
+        if (device != nullptr && device->Queued()) {
+            auto* const rec = context->recorder != nullptr && context->recorder->RecordingInto(commands) ? context->recorder : nullptr;
+            const auto flushed = device->Flush(rec, true);
+            refreshPendingLocked();
+            if (flushed != VK_SUCCESS) return std::nullopt;
+        }
         for (const auto& [address, bytes] : ranges) {
             const auto end = address + bytes;
             for (auto at = address; at < end;) {
@@ -336,8 +358,9 @@ std::optional<ResidencyService::InlineReadBack> ResidencyService::RecordInlineRe
                 at = next;
             }
         }
+        if (pieces.empty()) return InlineReadBack{};
+        readBackGuard.emplace(*this);
     }
-    if (pieces.empty()) return InlineReadBack{};
     auto staging = acquireReadBackStaging(total);
     if (staging == nullptr) return std::nullopt;
     const auto copyFn = ctx.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");

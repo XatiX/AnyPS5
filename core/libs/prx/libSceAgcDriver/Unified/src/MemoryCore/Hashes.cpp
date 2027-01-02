@@ -114,6 +114,21 @@ bool MemoryCore::tryCopyGuest(std::uint64_t address, void* destination, std::siz
 #endif
 }
 
+bool MemoryCore::tryStoreGuest(std::uint64_t destination, const void* source, std::size_t bytes) {
+    if (bytes == 0u) return true;
+    if (destination == 0u || source == nullptr) return false;
+#ifdef _WIN32
+    const ProbeReadGuard guard;
+    return GuestArena::GuestArenaStoreGuarded_nid_no_patch(static_cast<std::uintptr_t>(destination), source, bytes);
+#elif defined(__linux__)
+    const ProbeReadGuard guard;
+    return GuestCopyOutUnsynced_nid_no_patch(reinterpret_cast<void*>(static_cast<std::uintptr_t>(destination)), source, bytes);
+#else
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(destination)), source, bytes);
+    return true;
+#endif
+}
+
 bool MemoryCore::pageReadableCached(std::uint64_t address, std::uint64_t& okBegin, std::uint64_t& okEnd) {
     okBegin = 0;
     okEnd = 0;

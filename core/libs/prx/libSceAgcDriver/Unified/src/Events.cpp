@@ -140,8 +140,7 @@ ChangeLog::Walk ChangeLog::walkNotes(std::uint64_t next, std::uint64_t stamp, Vi
     RecentEntry entry;
     for (std::uint64_t step = 1; step <= count; ++step) {
         const auto read = readRecent(next - step, entry);
-        if (read == RecentRead::Busy) continue;
-        if (read == RecentRead::Overwritten) return Walk::Lost;
+        if (read == RecentRead::Busy || read == RecentRead::Overwritten) return Walk::Lost;
         if (entry.epoch <= stamp) {
             if (++older == 16u) return Walk::Ended;
             continue;

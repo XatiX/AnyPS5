@@ -271,11 +271,17 @@ bool MetadataClears::applyDccOptimal(Graphics::Recorder& recorder, const Target&
     if (set == VK_NULL_HANDLE) return false;
     constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u + 2u) * 4u;
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
-    if (resultRing == nullptr) {
+    const auto completed = recorder.CompletedThrough();
+    const auto batchSerial = recorder.OpenBatchSerial();
+    if (resultRing == nullptr || resultSlotSerials[nextResultSlot % ResultSlots] > completed) {
         resultStride = (ResultBytes + alignment - 1u) & ~(alignment - 1u);
         resultRing = std::make_shared<Graphics::Buffer>(context, resultStride * ResultSlots, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        resultSlotSerials.fill(0u);
+        nextResultSlot = 0;
     }
-    const auto resultOffset = static_cast<VkDeviceSize>(nextResultSlot % ResultSlots) * resultStride;
+    const auto slotIdx = nextResultSlot % ResultSlots;
+    resultSlotSerials[slotIdx] = batchSerial;
+    const auto resultOffset = static_cast<VkDeviceSize>(slotIdx) * resultStride;
     nextResultSlot++;
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto offset = target.dcc - span.origin;
@@ -436,11 +442,17 @@ bool MetadataClears::applyDcc(Graphics::Recorder& recorder, const Target& target
     }
     constexpr VkDeviceSize ResultBytes = (4u + 8u + 256u + 2u) * 4u;
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
-    if (resultRing == nullptr) {
+    const auto completed = recorder.CompletedThrough();
+    const auto batchSerial = recorder.OpenBatchSerial();
+    if (resultRing == nullptr || resultSlotSerials[nextResultSlot % ResultSlots] > completed) {
         resultStride = (ResultBytes + alignment - 1u) & ~(alignment - 1u);
         resultRing = std::make_shared<Graphics::Buffer>(context, resultStride * ResultSlots, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        resultSlotSerials.fill(0u);
+        nextResultSlot = 0;
     }
-    const auto resultOffset = static_cast<VkDeviceSize>(nextResultSlot % ResultSlots) * resultStride;
+    const auto slotIdx = nextResultSlot % ResultSlots;
+    resultSlotSerials[slotIdx] = batchSerial;
+    const auto resultOffset = static_cast<VkDeviceSize>(slotIdx) * resultStride;
     nextResultSlot++;
     const auto buffer = reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(span.handle));
     const auto offset = target.dcc - span.origin;

@@ -1532,7 +1532,7 @@ private:
     void promoteSurfaceToStorage(const Context& context, const std::shared_ptr<Images::Surface>& record, std::uint32_t cause = 0u);
 
 public:
-    void PrepareDisplayRecord(const Context& context, const std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
+    void PrepareDisplayRecord(const Context& context, std::shared_ptr<void>& owner, bool needsR32UintView, VkImage& imageOut, VkImageLayout& layoutOut);
 
 private:
 
@@ -2096,6 +2096,7 @@ private:
         return aheadMutexes[static_cast<std::size_t>(held - 1u)].mutex;
     }
     std::atomic<VkDevice> attachedDevice{VK_NULL_HANDLE};
+    std::atomic<bool> detaching{false};
     std::atomic<VulkanDevice*> attachedOwner{nullptr};
     std::atomic<std::uint64_t> pipelinesQueued{0};
     std::atomic<std::uint64_t> pipelinesPrebuilt{0};
