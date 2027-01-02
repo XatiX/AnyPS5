@@ -243,7 +243,7 @@ inline bool DrawRecorder::recordChainedLocked(const Context& context, const std:
     try {
         miss = recordChained(main, context, offer, parameters, source, emitted, run);
         bool started = false;
-        for (std::uint32_t round = 0; round < 2u && !emitted && (round == 0u ? passSolves(miss) : miss == DrawChain::Miss::Uploads) && startPass(context, offer, parameters, miss); ++round) {
+        for (std::uint32_t round = 0; round < 2u && !emitted && (round == 0u ? passSolves(miss) : (miss == DrawChain::Miss::Uploads || miss == DrawChain::Miss::Pass)) && startPass(context, offer, parameters, miss); ++round) {
             started = true;
             miss = recordChained(main, context, offer, parameters, source, emitted, run);
         }

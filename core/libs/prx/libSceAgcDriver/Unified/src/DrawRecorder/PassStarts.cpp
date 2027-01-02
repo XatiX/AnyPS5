@@ -173,7 +173,9 @@ inline bool DrawRecorder::startPass(const Context& context, const std::shared_pt
     if (wish == PassWish::Foreign) return refusesStart(PassStartMiss::Unwanted);
     const auto& state = *draw.state;
     if (wish == PassWish::None && !suitsOpenPass(context, *recorder, state)) wish = PassWish::Targets;
-    if (wish == PassWish::None && miss == DrawChain::Miss::Pass && recorder->RenderPassOpen() && main.chain->open && main.chain->recorder == recorder->Id() && main.chain->generation == recorder->RenderPassGeneration() && main.chain->serial == recorder->OpenBatchSerial()) wish = PassWish::Ordered;
+    const bool passMatchesOpen = (main.chain->open && main.chain->recorder == recorder->Id() && main.chain->generation == recorder->RenderPassGeneration() && main.chain->serial == recorder->OpenBatchSerial())
+        || (passBase.open && passBase.recorder == recorder->Id() && passBase.generation == recorder->RenderPassGeneration() && passBase.serial == recorder->OpenBatchSerial());
+    if (wish == PassWish::None && miss == DrawChain::Miss::Pass && recorder->RenderPassOpen() && passMatchesOpen) wish = PassWish::Ordered;
     const bool hasUnregisteredWrites = !startWritesScratch.empty() && (!recorder->RenderPassOpen() || std::ranges::any_of(startWritesScratch, [&](const auto& range) { return !isRegisteredWrite(range, recorder->OpenBatchSerial()); }));
     if (wish == PassWish::None && !readySolves(miss) && !hasUnregisteredWrites) return opensBase(*recorder, offer);
     const auto generation = recorder->RenderPassOpen() ? recorder->RenderPassGeneration() : 0u;
