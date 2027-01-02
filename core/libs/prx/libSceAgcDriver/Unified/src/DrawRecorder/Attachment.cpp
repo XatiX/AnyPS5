@@ -193,11 +193,16 @@ inline void DrawRecorder::Detach(const Context& context) {
     computeSetupNext = {};
     for (auto& set : chainPrepCache) set = {};
     chainPrepNext = {};
+    batchPipelines = {};
+    keptOwners = {};
+    keptMirrorTableSerial = 0;
+    keptMirrorTableHandle = VK_NULL_HANDLE;
     compute.chain = nullptr;
     compute.chainScope = {};
     clearChainRanges(compute);
     main.chains.assign(DrawChain::MaxHeld, Chain{});
     main.chainShapes = {};
+    main.chainOpenMask = {};
     main.chainsUsed = 0;
     clearChainShapeIndex(main);
     main.chain = main.chains.data();

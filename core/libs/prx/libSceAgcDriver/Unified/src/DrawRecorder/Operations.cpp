@@ -373,7 +373,6 @@ inline bool DrawRecorder::storePasses(std::uint64_t address, std::uint64_t bytes
     if (seenMemory) {
         clearChainRanges(main);
         main.chainCopies.Clear();
-        main.chainScope = {};
         ++chainCounts.cleared;
     }
     chainCounts.storesPassed += count;

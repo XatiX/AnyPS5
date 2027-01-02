@@ -778,6 +778,7 @@ private:
 
         std::vector<Chain> chains;
         std::array<std::uint64_t, DrawChain::MaxHeld> chainShapes{};
+        std::array<std::uint64_t, DrawChain::MaxHeld / 64u> chainOpenMask{};
         std::array<ChainShapeSlot, ChainShapeSlots> chainShapeIndex{};
         std::uint32_t chainShapeStamp = 1;
         std::uint32_t chainShapeInserted = 0;
@@ -888,6 +889,32 @@ private:
     std::array<std::array<ComputePlace, ComputeSetupWays>, ComputeSetupSets> computeSetups;
     std::array<std::uint8_t, ComputeSetupSets> computeSetupNext{};
 
+    struct BatchPipelineEntry {
+        std::uint64_t hash = 0;
+        std::uint64_t serial = 0;
+        std::uint64_t keptSerial = 0;
+        std::shared_ptr<Graphics::Pipeline> pipeline;
+    };
+    static constexpr std::size_t BatchPipelineSlots = 64;
+    std::array<BatchPipelineEntry, BatchPipelineSlots> batchPipelines{};
+
+    struct KeptOwnerEntry {
+        const void* ptr = nullptr;
+        std::uint64_t serial = 0;
+    };
+    static constexpr std::size_t KeptOwnerSlots = 64;
+    std::array<KeptOwnerEntry, KeptOwnerSlots> keptOwners{};
+    std::uint64_t keptMirrorTableSerial = 0;
+    VkBuffer keptMirrorTableHandle = VK_NULL_HANDLE;
+
+    struct StaticSetMemo {
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        VkBuffer ringHandle = VK_NULL_HANDLE;
+        VkBuffer pageTable = VK_NULL_HANDLE;
+        VkBuffer fault = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+
     struct ChainPrepEntry {
         std::uint64_t pipelineHash = 0;
         std::uint64_t drawShape = 0;
@@ -901,6 +928,11 @@ private:
         bool meshWindow = false;
         bool wordsOk = false;
         bool packsOk = false;
+        bool precheckStagesOk = false;
+        std::array<bool, 2> hasPageTable{};
+        std::array<bool, 2> hasFault{};
+        std::array<bool, 2> hasTableMap{};
+        std::array<StaticSetMemo, 2> setMemos{};
         VkShaderStageFlags pushStages = 0;
         std::uint64_t timedProgram = 0;
         std::uint32_t fragOutputs = 0;
@@ -980,6 +1012,8 @@ private:
     }
 
     [[nodiscard]] DrawChain::Miss sameChain(const Resolve::ResolvedDraw& opener, const Resolve::ResolvedDraw& draw);
+    static void setChainOpen(Hand& hand, std::size_t slot, bool open);
+    static void setChainOpen(Hand& hand, Chain* chain, bool open);
     static void clearChainShapeIndex(Hand& hand);
     static void insertChainShape(Hand& hand, std::uint64_t shape, std::size_t slot);
     static void rebuildChainShapeIndex(Hand& hand);
@@ -1083,6 +1117,7 @@ private:
     std::optional<std::uint64_t> snapshotArguments(const Pm4::DrawParameters::IndirectDraw& args, std::size_t bytes, std::uint64_t serial, std::uint64_t completed);
     void noteUnnamedReads(Chain& held, std::span<const Resolve::ResolvedStage> stages);
     DrawChain::Miss verifyUnnamed(Hand& hand, Graphics::Recorder& recorder);
+    void keepOwnerOnce(Graphics::Recorder& recorder, std::uint64_t serial, const std::shared_ptr<const void>& owner);
     void keepDirect(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw);
 
     void wakeChained(const Hand& hand, const Resolve::ResolvedDraw& draw) {
@@ -1183,7 +1218,7 @@ private:
     void comparePacked(Hand& hand, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters, const PackedDraw& source, std::string difference);
     void bindChainSet(Hand& hand, PFN_vkCmdBindDescriptorSets bind, VkCommandBuffer commands, std::uint32_t first, VkDescriptorSet set, std::span<const std::uint32_t> offsets);
     void emitChain(Hand& hand, const Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Resolve::ResolvedDraw& draw, const Pm4::DrawParameters& parameters);
-    void keepOwners(const Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) const;
+    void keepOwners(const Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw);
     void settleTargetMemo();
     static void followPlan(const Resolve::ResolvedDraw& draw);
     [[nodiscard]] static bool encodesDraws();

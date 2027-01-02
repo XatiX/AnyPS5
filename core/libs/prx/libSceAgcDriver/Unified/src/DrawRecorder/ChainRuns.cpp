@@ -4,13 +4,14 @@ namespace AgcDriver::Unified::Record {
 
 namespace {
 
-inline void DrawRecorder::keepOwners(const Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) const {
+inline void DrawRecorder::keepOwners(const Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw) {
     const auto& opener = *hand.chain->opener;
+    const auto serial = hand.chain->serial;
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
         const auto& owners = draw.stages[index].owners;
         const auto& held = opener.stages[index].owners;
         for (std::size_t owner = 0; owner < owners.size(); ++owner) {
-            if (owner >= held.size() || held[owner] != owners[owner]) recorder.Keep(std::const_pointer_cast<void>(owners[owner]));
+            if (owner >= held.size() || held[owner] != owners[owner]) keepOwnerOnce(recorder, serial, owners[owner]);
         }
     }
 }
@@ -320,7 +321,7 @@ inline DrawChain::Miss DrawRecorder::recordOnChain(Hand& hand, const Context& co
     if (!direct && !shareDepth(passStepOf(draw), hand.chain->samplesDepth, depthWritesOf(*draw.state) != 0u)) return Miss::Feedback;
     if (!hand.chain->prepared && !prepareChain(hand, context)) {
         ++chainCounts.refusals[static_cast<std::size_t>(DrawChain::Refusal::Bindings)];
-        hand.chain->open = false;
+        setChainOpen(hand, hand.chain, false);
         return Miss::NotOpen;
     }
     if (parameters.indirect.has_value() && parameters.indirect->count > 1u && !context.multiDrawIndirect) return Miss::Indirect;
