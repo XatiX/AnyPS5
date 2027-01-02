@@ -823,6 +823,16 @@ inline bool DrawRecorder::directStorage(Graphics::Recorder& recorder, Images::Su
 
 inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, bool sought) {
     using DrawChain::Miss;
+    if (hand.directSlots.size() < draw.stages.size()) hand.directSlots.resize(draw.stages.size());
+    bool anyDeferred = false;
+    for (std::size_t index = 0; index < draw.stages.size(); ++index) {
+        if (!draw.stages[index].deferredImages.empty()) {
+            anyDeferred = true;
+            break;
+        }
+        hand.directSlots[index].clear();
+    }
+    if (!anyDeferred) return Miss::None;
     if (!sought) seekImages(draw);
     seekMemos(draw);
     auto* table = Resolve::Surfaces();
@@ -836,7 +846,6 @@ inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder
         metadataClears != nullptr && metadataClears->AnyPending()
     };
     std::size_t at = 0;
-    if (hand.directSlots.size() < draw.stages.size()) hand.directSlots.resize(draw.stages.size());
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
         const auto& stage = draw.stages[index];
         auto& slots = hand.directSlots[index];
@@ -928,18 +937,30 @@ inline DrawChain::Miss DrawRecorder::directUses(Hand& hand, const Context& conte
 
 inline DrawChain::Miss DrawRecorder::directPlace(const Hand& hand, const Resolve::ResolvedDraw& draw, const Chain*& base) const {
     using DrawChain::Miss;
-    if (hand.chain->open && hand.chain->opener->operation.queue == draw.operation.queue && hand.chain->opener->operation.submission == draw.operation.submission && hand.chain->opener->state == draw.state) {
-        base = hand.chain;
-        return Miss::None;
-    }
     auto miss = Miss::NotOpen;
-    for (std::size_t index = 0; index <= hand.chainsUsed; ++index) {
-        const auto& held = index == 0u ? *hand.chain : hand.chains[index - 1u];
-        if (!held.open || held.generation != hand.chain->generation || held.serial != hand.chain->serial || (index != 0u && &held == hand.chain)) continue;
-        if (held.opener->operation.queue != draw.operation.queue || held.opener->operation.submission != draw.operation.submission) return Miss::Submission;
-        miss = DrawChain::SamePass(*held.opener->state, *draw.state);
-        if (miss == Miss::None) base = &held;
+    if (hand.chain->open) {
+        if (hand.chain->opener->operation.queue != draw.operation.queue || hand.chain->opener->operation.submission != draw.operation.submission) return Miss::Submission;
+        if (hand.chain->opener->state == draw.state) {
+            base = hand.chain;
+            return Miss::None;
+        }
+        miss = DrawChain::SamePass(*hand.chain->opener->state, *draw.state);
+        if (miss == Miss::None) base = hand.chain;
         if (miss != Miss::State) return miss;
+    }
+    const auto gen = hand.chain->generation;
+    const auto ser = hand.chain->serial;
+    for (std::size_t word = 0; word < hand.chainOpenMask.size(); ++word) {
+        for (auto bits = hand.chainOpenMask[word]; bits != 0u; bits &= bits - 1u) {
+            const auto index = (word << 6u) + static_cast<std::size_t>(std::countr_zero(bits));
+            if (index >= hand.chainsUsed) break;
+            const auto& held = hand.chains[index];
+            if (&held == hand.chain || !held.open || held.generation != gen || held.serial != ser) continue;
+            if (held.opener->operation.queue != draw.operation.queue || held.opener->operation.submission != draw.operation.submission) return Miss::Submission;
+            miss = DrawChain::SamePass(*held.opener->state, *draw.state);
+            if (miss == Miss::None) base = &held;
+            if (miss != Miss::State) return miss;
+        }
     }
     return miss;
 }
@@ -1013,13 +1034,13 @@ inline bool DrawRecorder::directSet(Hand& hand, const Context& context, const Re
     StaticSetEntry* place = nullptr;
     StaticSetEntry key;
     if (tryReuseStaticSet(context, draw, draw.stages, set, layout, hand.chain->serial, completed, pageTable, fault, target, place, key)) return true;
-    if (!key.hasTableMap || place == nullptr) return false;
+    if (place == nullptr || (!key.hasTableMap && staticSetsAllocated >= MaxStaticSets)) return false;
     bool cached = false;
     std::string reason;
-    target = allocateStaticSet(context, layout, true, hand.chain->serial, completed, cached);
+    target = allocateStaticSet(context, layout, key.hasTableMap, hand.chain->serial, completed, cached);
     if (!writeSet(context, draw, draw.stages, set, target, hand.chain->serial, completed, pageTable, reason, true, true, &fault)) return false;
     if (!cached) return true;
-    key.mapRetireEpoch = tableMapStaticEpoch;
+    key.mapRetireEpoch = key.hasTableMap ? tableMapStaticEpoch : 0u;
     key.set = target;
     *place = key;
     return true;
@@ -1043,7 +1064,16 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
         handoff.clearGeneration == (metadataClears != nullptr ? metadataClears->PendingGeneration() : 0u) &&
         handoff.sharedSerial == Events::Shared().Serial();
     const Chain* base = nullptr;
-    if (!(fromPassStart && handoff.directImagesReady)) seekImages(draw);
+    bool anyDeferredImages = false;
+    if (!(fromPassStart && handoff.directImagesReady)) {
+        for (const auto& stage : draw.stages) {
+            if (!stage.deferredImages.empty()) {
+                anyDeferredImages = true;
+                break;
+            }
+        }
+        if (anyDeferredImages) seekImages(draw);
+    }
     if (const auto miss = directPlace(hand, draw, base); miss != Miss::None) return miss;
     if (made->device != handleBits(context.device) || made->heap != handleBits(hand.chain->heap->Layout())) return Miss::Pipeline;
     if (Downgrades::Watching() || nanCensus().draws != 0u || frameCapture().ops != 0u) return shape;
@@ -1115,7 +1145,12 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
         }
     }
     if (!(fromPassStart && handoff.directImagesReady)) {
-        if (const auto miss = directImages(hand, recorder, draw, true); miss != Miss::None) return miss;
+        if (anyDeferredImages) {
+            if (const auto miss = directImages(hand, recorder, draw, true); miss != Miss::None) return miss;
+        } else {
+            if (hand.directSlots.size() < draw.stages.size()) hand.directSlots.resize(draw.stages.size());
+            for (std::size_t index = 0; index < draw.stages.size(); ++index) hand.directSlots[index].clear();
+        }
     }
     const auto next = pickChainSlot(hand, limit, base);
     hand.chainNext = next;
@@ -1174,13 +1209,16 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
         held.pushStages = Graphics::PushConstantStages(shaders) | (draw.state->stages.mesh.has_value() ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : VkShaderStageFlags{0});
     }
     held.slots.resize(draw.stages.size());
-    held.tables.assign(draw.stages.size(), nullptr);
+    const bool compareMode = DrawChain::Chosen() == DrawChain::Mode::Compare;
+    if (compareMode) held.tables.assign(draw.stages.size(), nullptr);
+    else held.tables.clear();
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
-        held.slots[index] = hand.directSlots[index];
+        if (hand.directSlots[index].empty()) held.slots[index].clear();
+        else held.slots[index].assign(hand.directSlots[index].begin(), hand.directSlots[index].end());
         const auto& map = stageTableMap(index, draw.stages[index]);
         if (map == nullptr) continue;
-        recorder.Keep(std::const_pointer_cast<Tables::Mirror>(map));
-        if (DrawChain::Chosen() == DrawChain::Mode::Compare) held.tables[index] = map;
+        keepOwnerOnce(recorder, openSerial, map);
+        if (compareMode) held.tables[index] = map;
     }
     setChainOpen(hand, next, true);
     hand.chainShapes[next] = made->shape;

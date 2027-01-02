@@ -157,7 +157,7 @@ inline bool DrawRecorder::followOnSetup(Hand& hand, const Context& context, Grap
         sendBlock(hand, context, recorder, follow.commands, rest.first(follow.taken), *block);
         if (crossedMarker) recorder.SealPassWriteOnly();
     } else emitChain(hand, context, recorder, follow.commands, draw, parameters);
-    keepOwners(hand, recorder, draw);
+    if (!opens) keepOwners(hand, recorder, draw);
     followPlan(draw);
     for (std::uint32_t at = 1; at < follow.taken; ++at) {
         const auto& call = item.pack->calls[item.packDraw + at];
