@@ -1777,15 +1777,22 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
     const auto best = optimized != nullptr ? optimized->handle.load(std::memory_order_acquire) : VK_NULL_HANDLE;
     if (best == VK_NULL_HANDLE && optimized != nullptr) optimized->Schedule();
     const auto handle = best != VK_NULL_HANDLE ? best : pipeline;
-    const bool cacheable = masked == nullptr && stateOwner != nullptr && state.extraViewports.empty();
-    if (cacheable && recording.MatchesContinued(this, handle, &state)) return;
+    std::uint64_t maskKey = 0u;
+    if (masked != nullptr && masked->blends.size() <= 8u) {
+        maskKey = (std::uint64_t{1} << 63u) | (static_cast<std::uint64_t>(masked->blends.size()) << 32u);
+        for (std::size_t index = 0; index < masked->blends.size(); ++index) {
+            maskKey |= static_cast<std::uint64_t>(masked->blends[index].colorWriteMask & 0xfu) << (index * 4u);
+        }
+    }
+    const bool cacheable = stateOwner != nullptr && state.extraViewports.empty() && (masked == nullptr || masked->blends.size() <= 8u);
+    if (cacheable && recording.MatchesContinued(this, handle, &state, maskKey)) return;
     recording.BindPipeline(context, handle, dynamicSlots);
     setViewports(recording, state);
     setColorWriteMasks(recording, state, masked, false);
     if (state.stencilReplayReference && !staticDiscard) recording.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, *state.stencilReplayReference);
     if (libraries) {
         setLibraryState(recording, state);
-        if (cacheable) recording.NoteContinued(this, handle, &state, stateOwner);
+        if (cacheable) recording.NoteContinued(this, handle, &state, stateOwner, maskKey);
         return;
     }
     if (depthBias) {
@@ -1796,7 +1803,7 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
         recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
     }
-    if (cacheable) recording.NoteContinued(this, handle, &state, stateOwner);
+    if (cacheable) recording.NoteContinued(this, handle, &state, stateOwner, maskKey);
 }
 
 void Pipeline::setLibraryState(CommandState& recording, const State& state) const {

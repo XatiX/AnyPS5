@@ -475,6 +475,14 @@ inline bool DrawRecorder::RecordShortDispatch(const Context& context, const std:
     dispatchesAhead = ahead ? &ahead : nullptr;
     try {
         miss = recordShortDispatch(context, offer, groups, source, emitted);
+        if (!emitted && (miss == Miss::Uploads || miss == Miss::Work)) {
+            if (miss == Miss::Work && Resolve::Surfaces() != nullptr && (Resolve::Surfaces()->HasWork() || Resolve::Surfaces()->HasEvicted())) {
+                drainSurfaces(context, *context.recorder);
+            }
+            if (RouteMemory::UploadsPendingNow()) recordUploads(*context.recorder);
+            compute.chainScope = {};
+            miss = recordShortDispatch(context, offer, groups, source, emitted);
+        }
         auto* const setup = !emitted && readySolves(miss) ? computeSetup(context, offer, source.pack->draws[source.index].computeShape) : nullptr;
         if (setup != nullptr && readyDispatch(context, offer, setup)) {
             miss = recordShortDispatch(context, offer, groups, source, emitted);

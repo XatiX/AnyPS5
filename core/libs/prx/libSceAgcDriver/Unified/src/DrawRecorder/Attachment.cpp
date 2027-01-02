@@ -191,13 +191,15 @@ inline void DrawRecorder::Detach(const Context& context) {
         for (auto& place : set) place = {};
     }
     computeSetupNext = {};
-    for (auto& entry : chainPrepCache) entry = {};
+    for (auto& set : chainPrepCache) set = {};
+    chainPrepNext = {};
     compute.chain = nullptr;
     compute.chainScope = {};
     clearChainRanges(compute);
     main.chains.assign(DrawChain::MaxHeld, Chain{});
     main.chainShapes = {};
     main.chainsUsed = 0;
+    clearChainShapeIndex(main);
     main.chain = main.chains.data();
     ghostAttention.Clear();
     main.chainNext = 0;

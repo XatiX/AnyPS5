@@ -82,14 +82,15 @@ public:
     VkCommandBuffer Commands() const { return commands; }
     bool Known(Slot slot) const { return (valid & Mask(slot)) != 0; }
     VkPipeline BoundPipeline() const { return pipelineKnown ? pipeline : VK_NULL_HANDLE; }
-    [[nodiscard]] bool MatchesContinued(const void* pipelineObj, VkPipeline handle, const void* statePtr) const noexcept {
-        return trackable != 0u && continuedPipelineObj == pipelineObj && continuedHandle == handle && continuedState == statePtr && continuedMutation == mutation;
+    [[nodiscard]] bool MatchesContinued(const void* pipelineObj, VkPipeline handle, const void* statePtr, std::uint64_t maskKey = 0u) const noexcept {
+        return trackable != 0u && continuedPipelineObj == pipelineObj && continuedHandle == handle && continuedState == statePtr && continuedMaskKey == maskKey && continuedMutation == mutation;
     }
-    void NoteContinued(const void* pipelineObj, VkPipeline handle, const void* statePtr, const std::shared_ptr<const void>& owner) noexcept {
+    void NoteContinued(const void* pipelineObj, VkPipeline handle, const void* statePtr, const std::shared_ptr<const void>& owner, std::uint64_t maskKey = 0u) noexcept {
         continuedPipelineObj = pipelineObj;
         continuedHandle = handle;
         continuedState = statePtr;
         continuedStateOwner = owner;
+        continuedMaskKey = maskKey;
         continuedMutation = mutation;
     }
     void BindPipeline(const Context& context, VkPipeline pipeline, std::uint32_t dynamicSlots);
@@ -164,6 +165,7 @@ private:
     VkPipeline continuedHandle = VK_NULL_HANDLE;
     const void* continuedState = nullptr;
     std::shared_ptr<const void> continuedStateOwner;
+    std::uint64_t continuedMaskKey = 0;
     std::uint64_t continuedMutation = ~std::uint64_t{0};
 };
 

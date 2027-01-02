@@ -99,6 +99,7 @@ inline bool DrawRecorder::registerBufferWrites(const Context& context, const Res
 }
 
 inline void DrawRecorder::clearChainShapeIndex(Hand& hand) {
+    hand.chainShapeInserted = 0u;
     if (++hand.chainShapeStamp == 0u) {
         hand.chainShapeIndex.fill({});
         hand.chainShapeStamp = 1u;
@@ -107,10 +108,20 @@ inline void DrawRecorder::clearChainShapeIndex(Hand& hand) {
 
 inline void DrawRecorder::insertChainShape(Hand& hand, std::uint64_t shape, std::size_t slot) {
     if (shape == 0u) return;
+    if (hand.chainShapeInserted >= (Hand::ChainShapeSlots * 3u) / 4u) {
+        rebuildChainShapeIndex(hand);
+        return;
+    }
     const auto bucket = static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 55u) & (Hand::ChainShapeSlots - 1u);
     for (std::size_t probe = 0; probe < Hand::ChainShapeSlots; ++probe) {
         auto& entry = hand.chainShapeIndex[(bucket + probe) & (Hand::ChainShapeSlots - 1u)];
         if (entry.stamp != hand.chainShapeStamp) {
+            entry = {shape, hand.chainShapeStamp, static_cast<std::uint16_t>(slot)};
+            ++hand.chainShapeInserted;
+            return;
+        }
+        const auto existing = static_cast<std::size_t>(entry.slot);
+        if (!hand.chains[existing].open || hand.chainShapes[existing] != entry.shape) {
             entry = {shape, hand.chainShapeStamp, static_cast<std::uint16_t>(slot)};
             return;
         }
@@ -120,7 +131,17 @@ inline void DrawRecorder::insertChainShape(Hand& hand, std::uint64_t shape, std:
 inline void DrawRecorder::rebuildChainShapeIndex(Hand& hand) {
     clearChainShapeIndex(hand);
     for (std::size_t index = 0; index < hand.chainsUsed; ++index) {
-        if (hand.chains[index].open && hand.chainShapes[index] != 0u) insertChainShape(hand, hand.chainShapes[index], index);
+        if (!hand.chains[index].open || hand.chainShapes[index] == 0u) continue;
+        const auto shape = hand.chainShapes[index];
+        const auto bucket = static_cast<std::size_t>((shape * 0x9e3779b97f4a7c15ull) >> 55u) & (Hand::ChainShapeSlots - 1u);
+        for (std::size_t probe = 0; probe < Hand::ChainShapeSlots; ++probe) {
+            auto& entry = hand.chainShapeIndex[(bucket + probe) & (Hand::ChainShapeSlots - 1u)];
+            if (entry.stamp != hand.chainShapeStamp) {
+                entry = {shape, hand.chainShapeStamp, static_cast<std::uint16_t>(index)};
+                ++hand.chainShapeInserted;
+                break;
+            }
+        }
     }
 }
 
@@ -298,7 +319,7 @@ inline DrawChain::Miss DrawRecorder::findChain(Hand& hand, const Resolve::Resolv
         if (entry.shape != found->shape) continue;
         const auto index = static_cast<std::size_t>(entry.slot);
         auto& held = hand.chains[index];
-        if (&held == hand.chain || !held.open) continue;
+        if (hand.chainShapes[index] != found->shape || &held == hand.chain || !held.open) continue;
         if (const auto differs = sameChain(*held.opener, draw); differs != DrawChain::Miss::None) {
             miss = std::max(miss, differs);
             continue;
@@ -387,7 +408,6 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
     main.chain->split = start.split;
     main.chain->opener = *chainOffer;
     const auto slot = static_cast<std::size_t>(main.chain - main.chains.data());
-    const bool wasIndexed = main.chainShapes[slot] != 0u;
     main.chainShapes[slot] = draw.aheadPipeline.Get()->shape;
     main.chainLastUsed[slot] = ++main.chainUseClock;
     main.chainsUsed = std::max(main.chainsUsed, slot + 1u);
@@ -422,36 +442,21 @@ inline void DrawRecorder::openChain(const Resolve::ResolvedDraw& draw, std::span
         if (hasStageOverrides && index < stageOverridesScratch.size() && stageOverridesScratch[index].hasWords) main.chain->slots[index] = stageOverridesScratch[index].slots;
     }
     main.chain->open = true;
-    if (wasIndexed) rebuildChainShapeIndex(main);
-    else insertChainShape(main, main.chainShapes[slot], slot);
+    insertChainShape(main, main.chainShapes[slot], slot);
     drawChainOpen().store(true, std::memory_order_release);
     ++chainCounts.opened;
 }
 
 inline DrawRecorder::ChainPrepEntry* DrawRecorder::findChainPrep(const Resolve::ResolvedDraw& draw) {
     const auto* made = draw.aheadPipeline.Get();
-    if (made == nullptr || made->hash == 0u || draw.stages.empty() || draw.stages.size() > 4u || draw.state == nullptr) return nullptr;
-    std::uint64_t wordsShape = 0xcbf29ce484222325ull ^ draw.stages.size();
-    const auto mix = [&](std::uint64_t v) {
-        wordsShape = (wordsShape ^ v) * 0x100000001b3ull;
-    };
-    for (const auto& stage : draw.stages) {
-        const auto& p = stage.program;
-        mix(reinterpret_cast<std::uintptr_t>(p.variant.get()));
-        mix((static_cast<std::uint64_t>(p.stage) << 32u) | p.pushOffset);
-        mix((static_cast<std::uint64_t>(p.words.pushConstants.size()) << 32u) | stage.slots.size());
-        mix(p.words.bindings.size());
-        for (const auto& [b, w] : p.words.bindings) mix((static_cast<std::uint64_t>(b) << 32u) | w.size());
-    }
-    for (const auto& b : draw.layout.bindings) {
-        mix((static_cast<std::uint64_t>(b.set) << 48u) | (static_cast<std::uint64_t>(b.binding) << 32u) | (static_cast<std::uint64_t>(b.stage) << 16u) | (static_cast<std::uint64_t>(b.index) << 4u) | static_cast<std::uint64_t>(b.source));
-    }
-    const auto slot = static_cast<std::size_t>(((made->hash ^ wordsShape) * 0x9e3779b97f4a7c15ull) >> 55u) & (chainPrepCache.size() - 1u);
-    auto& entry = chainPrepCache[slot];
+    if (made == nullptr || made->hash == 0u || made->shape == 0u || draw.stages.empty() || draw.stages.size() > 4u || draw.state == nullptr) return nullptr;
+    const auto setIndex = static_cast<std::size_t>(((made->hash ^ made->shape) * 0x9e3779b97f4a7c15ull) >> 55u) & (ChainPrepSets - 1u);
+    auto& set = chainPrepCache[setIndex];
     const bool meshStage = draw.state->stages.mesh.has_value();
-    if (entry.valid && entry.pipelineHash == made->hash && entry.wordsShape == wordsShape && entry.alignment == alignment
-        && entry.stageCount == draw.stages.size() && entry.bindingCount == draw.layout.bindings.size()
-        && entry.split == draw.layout.split && entry.meshStage == meshStage) {
+    for (auto& entry : set) {
+        if (!entry.valid || entry.pipelineHash != made->hash || entry.drawShape != made->shape || entry.alignment != alignment
+            || entry.stageCount != draw.stages.size() || entry.bindingCount != draw.layout.bindings.size()
+            || entry.split != draw.layout.split || entry.meshStage != meshStage) continue;
         bool sameResults = true;
         for (std::size_t i = 0; i < draw.stages.size(); ++i) {
             if (entry.stageResults[i] != draw.stages[i].program.result.get()) {
@@ -461,9 +466,18 @@ inline DrawRecorder::ChainPrepEntry* DrawRecorder::findChainPrep(const Resolve::
         }
         if (sameResults) return &entry;
     }
+    std::size_t victim = ChainPrepWays;
+    for (std::size_t i = 0; i < ChainPrepWays; ++i) {
+        if (!set[i].valid) {
+            victim = i;
+            break;
+        }
+    }
+    if (victim == ChainPrepWays) victim = chainPrepNext[setIndex]++ & (ChainPrepWays - 1u);
+    auto& entry = set[victim];
     entry = {};
     entry.pipelineHash = made->hash;
-    entry.wordsShape = wordsShape;
+    entry.drawShape = made->shape;
     entry.alignment = alignment;
     entry.stageCount = static_cast<std::uint32_t>(draw.stages.size());
     entry.bindingCount = static_cast<std::uint32_t>(draw.layout.bindings.size());
@@ -652,29 +666,28 @@ inline void DrawRecorder::rememberArray(const SampledMemoKey& key, std::size_t f
     sampledFast[fast] = {key, &stored};
 }
 
-inline bool DrawRecorder::directArray(Graphics::Recorder& recorder, SampledMemo& memo) {
+inline bool DrawRecorder::directArray(Graphics::Recorder& recorder, SampledMemo& memo, std::uint64_t depths) {
     const auto array = memo.array.lock();
-    if (array == nullptr || memo.depths != Images::Depths().Generation()) return false;
+    if (array == nullptr || memo.depths != depths) return false;
     keepArray(recorder, memo, array);
     return true;
 }
 
-inline bool DrawRecorder::directDepth(Graphics::Recorder& recorder, SampledMemo& memo) {
+inline bool DrawRecorder::directDepth(Graphics::Recorder& recorder, SampledMemo& memo, const DirectImageFrame& frame) {
     const auto depth = memo.depth.lock();
-    const auto generation = Images::Depths().Generation();
-    if (depth == nullptr || memo.depths != generation || depth->PendingClear()) return false;
+    if (depth == nullptr || memo.depths != frame.depths || depth->PendingClear()) return false;
     if (depth->CurrentLayout() != depth->Settled(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)) return false;
-    if (const auto serial = recorder.OpenBatchSerial(); memo.keptSerial != serial) {
+    if (memo.keptSerial != frame.serial) {
         recorder.Keep(depth);
-        memo.keptSerial = serial;
+        memo.keptSerial = frame.serial;
     }
     totals.depthRecordsSampled++;
     return true;
 }
 
-inline bool DrawRecorder::recordReady(const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, std::span<const std::uint32_t, 8> words) const {
+inline bool DrawRecorder::recordReady(const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, std::span<const std::uint32_t, 8> words, bool anyMetaPending) const {
     if (record == nullptr || !record->seeded || record->retired || record->device == nullptr || memo.surfaceGeneration != record->generation) return false;
-    if (metadataPlaceOpen(*record, words) || (metadataClears != nullptr && metadataClears->AnyPending() && metadataClears->Pending(record->key.address, record->key.bytes))) return false;
+    if (metadataPlaceOpen(*record, words) || (anyMetaPending && metadataClears->Pending(record->key.address, record->key.bytes))) return false;
     if (memo.cachedDevice != record->device.get()) {
         memo.place = record.get();
         memo.cachedDevice = record->device.get();
@@ -683,40 +696,37 @@ inline bool DrawRecorder::recordReady(const std::shared_ptr<Images::Surface>& re
     return memo.vulkan != nullptr && !memo.vulkan->PendingClear();
 }
 
-inline bool DrawRecorder::recordCurrent(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, SampledMemo& memo) {
-    const auto latest = Events::Shared().Serial();
-    const auto shared = Events::Shared().SettledSerial();
+inline bool DrawRecorder::recordCurrent(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, const DirectImageFrame& frame) {
     if (record->gpuNewer || record->mirrorStale) {
-        memo.cleanStamp = 0u;
-    } else if (memo.sharedStamp != latest) {
+        if (memo.cleanStamp != 0u) memo.cleanStamp = 0u;
+    } else if (memo.sharedStamp != frame.latest) {
         if ((memo.cleanStamp == 0u || Events::Shared().RecordChangedSince(record->key.address, record->key.bytes, memo.cleanStamp, Images::OwnerOf(*record))) && table.RefreshIfChanged(record)) {
             totals.recordsRefreshed++;
             return false;
         }
-        memo.cleanStamp = shared;
+        memo.cleanStamp = frame.shared;
     }
-    memo.sharedStamp = shared;
-    if (const auto frame = ResidencyService::Get().Frame(); memo.touchedFrame != frame) {
+    if (memo.sharedStamp != frame.shared) memo.sharedStamp = frame.shared;
+    if (memo.touchedFrame != frame.frame) {
         table.Touch(*record);
-        memo.touchedFrame = frame;
+        memo.touchedFrame = frame.frame;
     }
     return true;
 }
 
-inline bool DrawRecorder::directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words) {
+inline bool DrawRecorder::directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words, const DirectImageFrame& frame) {
     const auto record = memo.record.lock();
-    if (!recordReady(record, memo, words)) return false;
-    const auto depths = Images::Depths().Generation();
-    if (memo.depths != depths) {
+    if (!recordReady(record, memo, words, frame.anyMetaPending)) return false;
+    if (memo.depths != frame.depths) {
         if (Images::Depths().Overlaps(record->key.address, record->key.bytes)) return false;
-        memo.depths = depths;
+        memo.depths = frame.depths;
     }
     if (memo.vulkan->OptimalLayout() && memo.vulkan->CurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
-    if (!recordCurrent(table, record, memo)) return false;
-    if (const auto serial = recorder.OpenBatchSerial(); memo.keptSerial != serial) {
+    if (!recordCurrent(table, record, memo, frame)) return false;
+    if (memo.keptSerial != frame.serial) {
         recorder.Keep(record->device);
         if (auto owner = record->SlotOwner(); owner != nullptr) recorder.Keep(std::move(owner));
-        memo.keptSerial = serial;
+        memo.keptSerial = frame.serial;
     }
     totals.recordSampled++;
     return true;
@@ -733,16 +743,16 @@ inline SampledMemo* DrawRecorder::storageMemoFor(const Heap::DeferredImage& defe
     return &found->second;
 }
 
-inline bool DrawRecorder::directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot) {
+inline bool DrawRecorder::directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot, const DirectImageFrame& frame) {
     if ((deferred.request.flags & Heap::RequestFlag::Atomic64) != 0u) return false;
     auto* const memo = storageMemoFor(deferred);
     if (memo == nullptr || memo->slot == Heap::NoSlot || memo->heap != Resolve::HeapDevice()) return false;
     auto record = memo->record.lock();
-    if (!recordReady(record, *memo, deferred.request.words) || !record->device->SupportsStorage() || !recordCurrent(table, record, *memo)) return false;
-    if (const auto serial = recorder.OpenBatchSerial(); serial == 0u || memo->keptSerial != serial) {
+    if (!recordReady(record, *memo, deferred.request.words, frame.anyMetaPending) || !record->device->SupportsStorage() || !recordCurrent(table, record, *memo, frame)) return false;
+    if (frame.serial == 0u || memo->keptSerial != frame.serial) {
         recorder.Keep(record->device);
         if (auto owner = record->StorageSlotOwner(); owner != nullptr) recorder.Keep(std::move(owner));
-        memo->keptSerial = serial;
+        memo->keptSerial = frame.serial;
     }
     slot = memo->slot;
     totals.storageMemoHits++;
@@ -758,6 +768,14 @@ inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder
     seekMemos(draw);
     auto* table = Resolve::Surfaces();
     const auto* heap = Resolve::HeapDevice();
+    const DirectImageFrame frame{
+        Events::Shared().Serial(),
+        Events::Shared().SettledSerial(),
+        Images::Depths().Generation(),
+        ResidencyService::Get().Frame(),
+        recorder.OpenBatchSerial(),
+        metadataClears != nullptr && metadataClears->AnyPending()
+    };
     std::size_t at = 0;
     if (hand.directSlots.size() < draw.stages.size()) hand.directSlots.resize(draw.stages.size());
     for (std::size_t index = 0; index < draw.stages.size(); ++index) {
@@ -770,12 +788,12 @@ inline DrawChain::Miss DrawRecorder::directImages(Hand& hand, Graphics::Recorder
         for (const auto& deferred : stage.deferredImages) {
             if ((deferred.request.flags & Heap::RequestFlag::Storage) != 0u) {
                 if (!hand.computes || !DrawChain::ShortStores()) return Miss::Written;
-                if (deferred.index >= slots.size() || !directStorage(recorder, *table, deferred, slots[deferred.index])) return Miss::ImageNotReady;
+                if (deferred.index >= slots.size() || !directStorage(recorder, *table, deferred, slots[deferred.index], frame)) return Miss::ImageNotReady;
                 continue;
             }
             auto* const memo = directSeen[at++].memo;
             if (memo == nullptr || deferred.index >= slots.size() || memo->slot == Heap::NoSlot || memo->heap != heap) return Miss::ImageNotReady;
-            if (!(memo->gathered ? directArray(recorder, *memo) : memo->depthAddress != 0u ? directDepth(recorder, *memo) : directColor(recorder, *table, *memo, deferred.request.words))) return Miss::ImageNotReady;
+            if (!(memo->gathered ? directArray(recorder, *memo, frame.depths) : memo->depthAddress != 0u ? directDepth(recorder, *memo, frame) : directColor(recorder, *table, *memo, deferred.request.words, frame))) return Miss::ImageNotReady;
             slots[deferred.index] = memo->slot;
             totals.sampledMemoHits++;
         }
@@ -1055,12 +1073,10 @@ inline DrawChain::Miss DrawRecorder::openDirect(Hand& hand, const Context& conte
         if (DrawChain::Chosen() == DrawChain::Mode::Compare) held.tables[index] = map;
     }
     held.open = true;
-    const bool wasIndexed = hand.chainShapes[next] != 0u;
     hand.chainShapes[next] = made->shape;
     hand.chainLastUsed[next] = ++hand.chainUseClock;
     hand.chainsUsed = std::max(hand.chainsUsed, next + 1u);
-    if (wasIndexed) rebuildChainShapeIndex(hand);
-    else insertChainShape(hand, made->shape, next);
+    insertChainShape(hand, made->shape, next);
     hand.chain = &held;
     return Miss::None;
 }
@@ -1074,7 +1090,6 @@ inline void DrawRecorder::closeDirect(Hand& hand, Chain* base) {
     hand.chain->opener.reset();
     hand.chain->pipeline.reset();
     if (slot + 1u == hand.chainsUsed) --hand.chainsUsed;
-    rebuildChainShapeIndex(hand);
     if (base == hand.chain) return;
     hand.chain = base;
     hand.chain->bound = false;

@@ -780,6 +780,7 @@ private:
         std::array<std::uint64_t, DrawChain::MaxHeld> chainShapes{};
         std::array<ChainShapeSlot, ChainShapeSlots> chainShapeIndex{};
         std::uint32_t chainShapeStamp = 1;
+        std::uint32_t chainShapeInserted = 0;
         std::array<std::uint32_t, DrawChain::MaxHeld> chainLastUsed{};
         std::uint32_t chainUseClock = 0;
         const ChainPrepEntry* directPrep = nullptr;
@@ -889,7 +890,7 @@ private:
 
     struct ChainPrepEntry {
         std::uint64_t pipelineHash = 0;
-        std::uint64_t wordsShape = 0;
+        std::uint64_t drawShape = 0;
         std::uint64_t alignment = 0;
         std::uint32_t stageCount = 0;
         std::uint32_t bindingCount = 0;
@@ -907,7 +908,10 @@ private:
         std::array<std::array<std::uint16_t, 8>, 2> wordIdx{};
         DrawPacks::Layout packed;
     };
-    std::array<ChainPrepEntry, 512> chainPrepCache;
+    static constexpr std::size_t ChainPrepSets = 512;
+    static constexpr std::size_t ChainPrepWays = 2;
+    std::array<std::array<ChainPrepEntry, ChainPrepWays>, ChainPrepSets> chainPrepCache;
+    std::array<std::uint8_t, ChainPrepSets> chainPrepNext{};
     ComputeCounts computeCounts;
     ComputeCounts computeCountsBefore;
     ComputeExpected computeExpected;
@@ -1036,13 +1040,21 @@ private:
     [[nodiscard]] bool metadataPlaceOpen(const Images::Surface& record, std::span<const std::uint32_t, 8> words) const;
     void keepArray(Graphics::Recorder& recorder, SampledMemo& memo, const std::shared_ptr<Images::DepthArray>& array);
     void rememberArray(const SampledMemoKey& key, std::size_t fast, const std::shared_ptr<Images::DepthArray>& array, std::uint32_t slot, std::uint64_t depths);
-    [[nodiscard]] bool directArray(Graphics::Recorder& recorder, SampledMemo& memo);
-    [[nodiscard]] bool directDepth(Graphics::Recorder& recorder, SampledMemo& memo);
-    [[nodiscard]] bool recordReady(const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, std::span<const std::uint32_t, 8> words) const;
-    [[nodiscard]] bool recordCurrent(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, SampledMemo& memo);
-    [[nodiscard]] bool directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words);
+    struct DirectImageFrame {
+        std::uint64_t latest = 0;
+        std::uint64_t shared = 0;
+        std::uint64_t depths = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t serial = 0;
+        bool anyMetaPending = false;
+    };
+    [[nodiscard]] bool directArray(Graphics::Recorder& recorder, SampledMemo& memo, std::uint64_t depths);
+    [[nodiscard]] bool directDepth(Graphics::Recorder& recorder, SampledMemo& memo, const DirectImageFrame& frame);
+    [[nodiscard]] bool recordReady(const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, std::span<const std::uint32_t, 8> words, bool anyMetaPending) const;
+    [[nodiscard]] bool recordCurrent(Images::SurfaceTable& table, const std::shared_ptr<Images::Surface>& record, SampledMemo& memo, const DirectImageFrame& frame);
+    [[nodiscard]] bool directColor(Graphics::Recorder& recorder, Images::SurfaceTable& table, SampledMemo& memo, std::span<const std::uint32_t, 8> words, const DirectImageFrame& frame);
     [[nodiscard]] SampledMemo* storageMemoFor(const Heap::DeferredImage& deferred);
-    [[nodiscard]] bool directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot);
+    [[nodiscard]] bool directStorage(Graphics::Recorder& recorder, Images::SurfaceTable& table, const Heap::DeferredImage& deferred, std::uint32_t& slot, const DirectImageFrame& frame);
     [[nodiscard]] DrawChain::Miss directImages(Hand& hand, Graphics::Recorder& recorder, const Resolve::ResolvedDraw& draw, bool sought = false);
 
     [[nodiscard]] static bool readsDepth(const Images::DepthRecord& record, const std::pair<std::uint64_t, std::uint64_t>& read) {
