@@ -83,7 +83,7 @@ void LabelWaitsForALanding(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     Require(AgcDriver::Unified::Record::LandingsPending(), "a scheduled landing is not pending");
     const std::uint32_t value = 0x5a5a5a5au;
     const auto bytes = std::as_bytes(std::span(&value, 1));
-    Require(device.WriteLabelOnGpu(label, bytes, 10, 0, false) == 5, "a label written while a landing is pending was not put behind the batch's completions");
+    Require(device.WriteLabelOnGpu(label, bytes, 4, 10, 0, false) == 5, "a label written while a landing is pending was not put behind the batch's completions");
     Require(recorder->CompletionLabelIn(label, 4), "the label is not a pending completion store");
     Require(!landed && block.Words()[LabelOffset / 4] == 0u, "the label is visible before the landing ran");
     device.WaitIdle();
@@ -97,7 +97,7 @@ void LabelWithoutALandingStaysOnTheGpu(AgcDriver::VulkanDevice& device, const Gu
     Prepare(device, block);
     const auto label = block.Address() + LabelOffset + 64;
     const std::uint32_t value = 0x3c3c3c3cu;
-    Require(device.WriteLabelOnGpu(label, std::as_bytes(std::span(&value, 1)), 11, 0, false) == 0, "a label with no landing pending was not stored on the GPU");
+    Require(device.WriteLabelOnGpu(label, std::as_bytes(std::span(&value, 1)), 4, 11, 0, false) == 0, "a label with no landing pending was not stored on the GPU");
     device.WaitIdle();
     Require(block.Words()[(LabelOffset + 64) / 4] == value, "the GPU label did not reach memory");
 }
@@ -127,7 +127,12 @@ void NestedRecordMutexAndSyncRecordedWritesDoNotDeadlock(AgcDriver::VulkanDevice
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             Prepare(device, block);
         }
-        device.SyncRecordedWrites(block.Address() + BlockBytes - 16, 16);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(block.Address() + BlockBytes - 16, 16)) {
+                recorder->SyncThrough(block.Address() + BlockBytes - 16, 16, true);
+            }
+        }
         {
             std::lock_guard recordOnly(AgcDriver::Unified::Loop::RecordMutex());
             const std::uint32_t word = 0x77777777u;

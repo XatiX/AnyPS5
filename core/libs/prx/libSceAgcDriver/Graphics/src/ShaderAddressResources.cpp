@@ -3,6 +3,7 @@
 #include "BindlessImageAbi.hpp"
 #include "PipelineSpecialization.hpp"
 #include "RuntimeAbi.hpp"
+#include "ShaderDiskCache.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <optional>
@@ -272,6 +273,7 @@ AddressStores addressStoresCached(const ShaderRecompiler::SharedSpirv& spirv) {
 #endif
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
+    const ShaderRecompiler::ShaderDiskCache::ReadScope read(spirv);
     const auto stores = SpirvAddressStores(spirv.Words());
     std::lock_guard lock(mutex);
     known.emplace(key, stores);
@@ -295,6 +297,7 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
 #endif
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
+    const ShaderRecompiler::ShaderDiskCache::ReadScope read(spirv);
     const bool reportOnly = SpirvFaultReportOnly(spirv.Words(), set, binding);
     std::lock_guard lock(mutex);
     known.emplace(key, reportOnly);

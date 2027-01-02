@@ -9,10 +9,21 @@ layout(push_constant) uniform Parameters {
     uint indexCount;
     uint indexSize;
     uint firstHalfword;
-    uint pad;
+    uint primitiveSize;
 } parameters;
 
 shared uint scan[256];
+
+bool isRestart(uint pos) {
+    if (pos >= parameters.indexCount) return true;
+    if (parameters.indexSize == 2u) {
+        uint halfPos = parameters.firstHalfword + pos;
+        uint word = parameters.indices.words[halfPos >> 1u];
+        uint value = (halfPos & 1u) != 0u ? (word >> 16u) : (word & 0xffffu);
+        return value == 0xffffu;
+    }
+    return parameters.indices.words[pos] == 0xffffffffu;
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -22,17 +33,7 @@ void main() {
     uint carry = 0u;
     for (uint base = 0u; base < parameters.indexCount; base += 256u) {
         uint pos = base + tid;
-        uint own = 0u;
-        if (pos < parameters.indexCount) {
-            if (parameters.indexSize == 2u) {
-                uint halfPos = parameters.firstHalfword + pos;
-                uint word = parameters.indices.words[halfPos >> 1u];
-                uint value = (halfPos & 1u) != 0u ? (word >> 16u) : (word & 0xffffu);
-                if (value == 0xffffu) own = pos + 1u;
-            } else {
-                if (parameters.indices.words[pos] == 0xffffffffu) own = pos + 1u;
-            }
-        }
+        uint own = pos < parameters.indexCount && isRestart(pos) ? pos + 1u : 0u;
         scan[tid] = own;
         barrier();
         for (uint stride = 1u; stride < 256u; stride <<= 1u) {
@@ -46,6 +47,31 @@ void main() {
             parameters.arguments.words[6u + pos] = start;
         }
         carry = max(carry, scan[255]);
+        barrier();
+    }
+    uint primCarry = 0u;
+    for (uint base = 0u; base < parameters.indexCount; base += 256u) {
+        uint pos = base + tid;
+        uint delta = 0u;
+        if (pos + parameters.primitiveSize <= parameters.indexCount) {
+            bool ok = !isRestart(pos);
+            if (parameters.primitiveSize > 1u) ok = ok && !isRestart(pos + 1u);
+            if (parameters.primitiveSize > 2u) ok = ok && !isRestart(pos + 2u);
+            if (ok) delta = 1u;
+        }
+        scan[tid] = delta;
+        barrier();
+        for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+            uint merged = tid >= stride ? scan[tid] + scan[tid - stride] : scan[tid];
+            barrier();
+            scan[tid] = merged;
+            barrier();
+        }
+        uint primOffset = primCarry + scan[tid] - delta;
+        if (pos < parameters.indexCount) {
+            parameters.arguments.words[6u + parameters.indexCount + pos] = primOffset;
+        }
+        primCarry += scan[255];
         barrier();
     }
 }

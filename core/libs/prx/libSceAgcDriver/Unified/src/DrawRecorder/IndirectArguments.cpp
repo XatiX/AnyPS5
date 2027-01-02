@@ -33,19 +33,19 @@ inline bool DrawRecorder::indicesReadable(const Graphics::Recorder& recorder, st
         GuestMemory::Accessible(reinterpret_cast<const std::byte*>(address), bytes, false);
 }
 
-inline std::uint64_t DrawRecorder::restartKeyOf(std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize) {
-    return (address * 0x9e3779b97f4a7c15ull) ^ (((std::uint64_t{indexCount} << 3u) | indexSize) * 0xbf58476d1ce4e5b9ull);
+inline std::uint64_t DrawRecorder::restartKeyOf(std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize, std::uint32_t primitiveSize) {
+    return (address * 0x9e3779b97f4a7c15ull) ^ (((std::uint64_t{indexCount} << 6u) | (std::uint64_t{primitiveSize} << 3u) | indexSize) * 0xbf58476d1ce4e5b9ull);
 }
 
 inline void DrawRecorder::keepRestarts(Graphics::Recorder& recorder, RestartTable& table) {
     if (const auto serial = recorder.OpenBatchSerial(); serial == 0u || std::exchange(table.keptSerial, serial) != serial) recorder.Keep(table.buffer);
 }
 
-inline DrawRecorder::RestartTable* DrawRecorder::currentRestarts(Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize) {
-    const auto found = restartTables.find(restartKeyOf(address, indexCount, indexSize));
+inline DrawRecorder::RestartTable* DrawRecorder::currentRestarts(Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize, std::uint32_t primitiveSize) {
+    const auto found = restartTables.find(restartKeyOf(address, indexCount, indexSize, primitiveSize));
     if (found == restartTables.end()) return nullptr;
     auto& held = found->second;
-    if (!held.settled || held.address != address || held.indexCount != indexCount || held.indexSize != indexSize) return nullptr;
+    if (!held.settled || held.address != address || held.indexCount != indexCount || held.indexSize != indexSize || held.primitiveSize != primitiveSize) return nullptr;
     const auto bytes = std::uint64_t{indexCount} * indexSize;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, bytes}}};
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
@@ -57,18 +57,18 @@ inline DrawRecorder::RestartTable* DrawRecorder::currentRestarts(Graphics::Recor
     return &held;
 }
 
-inline DrawRecorder::RestartTable* DrawRecorder::restartsToConvert(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize) {
-    const auto bytes = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (static_cast<std::size_t>(indexCount) + 1u);
+inline DrawRecorder::RestartTable* DrawRecorder::restartsToConvert(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize, std::uint32_t primitiveSize) {
+    const auto bytes = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (1u + 2u * static_cast<std::size_t>(indexCount));
     if (bytes > RestartTableBytesKept / 4u) return nullptr;
-    const auto key = restartKeyOf(address, indexCount, indexSize);
+    const auto key = restartKeyOf(address, indexCount, indexSize, primitiveSize);
     if (restartTables.contains(key) ? false : restartTableBytes + bytes > RestartTableBytesKept) {
         restartTables.clear();
         restartTableBytes = 0;
     }
     auto& held = restartTables[key];
-    if (held.buffer == nullptr || held.address != address || held.indexCount != indexCount || held.indexSize != indexSize) {
+    if (held.buffer == nullptr || held.address != address || held.indexCount != indexCount || held.indexSize != indexSize || held.primitiveSize != primitiveSize) {
         if (held.buffer != nullptr) restartTableBytes -= held.buffer->Size();
-        held = {std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, ResidencyService::ShaderReadMemory(context, bytes)), address, indexCount, indexSize};
+        held = {std::make_shared<Graphics::Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, ResidencyService::ShaderReadMemory(context, bytes)), address, indexCount, indexSize, primitiveSize};
         restartTableBytes += bytes;
         const Graphics::MeshArguments resolved{0u, 0u, 0u, indexCount, 0u};
         std::memcpy(held.buffer->Bytes().data(), &resolved, sizeof(resolved));
@@ -78,25 +78,23 @@ inline DrawRecorder::RestartTable* DrawRecorder::restartsToConvert(const Context
     return &held;
 }
 
-inline std::optional<VkDeviceAddress> DrawRecorder::placeRestarts(Graphics::Recorder& recorder, const Pm4::DrawParameters& parameters, std::uint64_t serial) {
+inline std::optional<VkDeviceAddress> DrawRecorder::placeRestarts(Graphics::Recorder& recorder, const Pm4::DrawParameters& parameters, std::uint32_t primitiveSize, std::uint64_t serial) {
     const auto bytes = static_cast<std::size_t>(parameters.indexCount) * parameters.indexSize;
     if (bytes == 0u || ringAddress == 0u) return std::nullopt;
     if (!indicesReadable(recorder, parameters.indexAddress, bytes)) {
-        const auto* const kept = currentRestarts(recorder, parameters.indexAddress, parameters.indexCount, parameters.indexSize);
+        const auto* const kept = currentRestarts(recorder, parameters.indexAddress, parameters.indexCount, parameters.indexSize, primitiveSize);
         return kept != nullptr ? std::optional<VkDeviceAddress>(kept->buffer->DeviceAddress()) : std::nullopt;
     }
-    const auto starts = Graphics::MeshRestartTable(std::span<const std::byte>(reinterpret_cast<const std::byte*>(parameters.indexAddress), bytes), parameters.indexSize);
-    if (starts.empty()) return VkDeviceAddress{0};
-    const auto total = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (starts.size() + 1u);
+    const auto table = Graphics::MeshStripRestartTable(std::span<const std::byte>(reinterpret_cast<const std::byte*>(parameters.indexAddress), bytes), parameters.indexSize, primitiveSize);
+    if (table.empty()) return VkDeviceAddress{0};
+    const auto total = ShaderRecompiler::MeshArgumentBytes + table.size() * sizeof(std::uint32_t);
     if (total > (RingBytes >> 3u)) return std::nullopt;
     const auto placed = space->Allocate(total, serial, recorder.CompletedThrough());
     if (!placed.has_value()) return std::nullopt;
     auto* const out = ring->Bytes().data() + *placed;
     const Graphics::MeshArguments resolved{0u, 0u, 0u, parameters.indexCount, 0u};
-    const auto length = static_cast<std::uint32_t>(starts.size());
     std::memcpy(out, &resolved, sizeof(resolved));
-    std::memcpy(out + ShaderRecompiler::MeshArgumentBytes, &length, sizeof(length));
-    std::memcpy(out + ShaderRecompiler::MeshArgumentBytes + sizeof(length), starts.data(), starts.size() * sizeof(std::uint32_t));
+    std::memcpy(out + ShaderRecompiler::MeshArgumentBytes, table.data(), table.size() * sizeof(std::uint32_t));
     ++totals.meshRestartsRead;
     return ringAddress + *placed;
 }
@@ -108,7 +106,7 @@ inline bool DrawRecorder::sameMeshWords(std::span<const std::byte> mine, std::sp
     std::memcpy(a.data(), mine.data(), sizeof(a));
     std::memcpy(b.data(), theirs.data(), sizeof(b));
     if (!std::equal(a.begin(), a.begin() + 4, b.begin()) || (a[3] & ShaderRecompiler::MeshIndexRestartTable) == 0u) return false;
-    const auto bytes = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (static_cast<std::size_t>(a[0]) + 1u);
+    const auto bytes = ShaderRecompiler::MeshArgumentBytes + sizeof(std::uint32_t) * (1u + 2u * static_cast<std::size_t>(a[0]));
     const auto placeOf = [&](const auto& words) { return (std::uint64_t{words[5]} << 32u | words[4]) - ringAddress; };
     const auto held = ring->Bytes();
     if (placeOf(a) > held.size() || placeOf(b) > held.size() || held.size() - placeOf(a) < bytes || held.size() - placeOf(b) < bytes) return false;

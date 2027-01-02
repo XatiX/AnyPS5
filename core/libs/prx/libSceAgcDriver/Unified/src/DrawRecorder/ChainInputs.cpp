@@ -528,7 +528,7 @@ inline bool DrawRecorder::placeChainMesh(Hand& hand, const Context& context, con
     next.mesh = meshGridOf(context, *mesh, parameters);
     if (!next.mesh.has_value() || !meshWordsFit(draw.stages)) return false;
     std::optional<VkDeviceAddress> restarts = VkDeviceAddress{0};
-    if (DrawChain::MeshRestarts(*draw.state, parameters)) restarts = placeRestarts(*context.recorder, parameters, hand.chain->serial);
+    if (DrawChain::MeshRestarts(*draw.state, parameters)) restarts = placeRestarts(*context.recorder, parameters, draw.state->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ? 2u : 3u, hand.chain->serial);
     if (!restarts.has_value()) return false;
     placeMeshWords(parameters, next.mesh->layerStride, *restarts != 0u, *restarts, next.block);
     totals.meshDraws++;

@@ -39,6 +39,13 @@ void ClearPooledTail(void* mapping, std::size_t size, VkDeviceSize mappedBytes, 
 }
 
 #endif
+VkResult NoteLoss(const Context& context, VkResult result) {
+    if (result != VK_ERROR_DEVICE_LOST) return result;
+    const auto* recorder = context.recorder != nullptr ? context.recorder : Recorder::Active();
+    if (recorder != nullptr && recorder->Device() == context.device) recorder->NoteDeviceLost();
+    return result;
+}
+
 bool TransferOnlyUsage(VkBufferUsageFlags usage) {
     return usage != 0 && (usage & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) == 0;
 }
@@ -48,9 +55,14 @@ VkDeviceSize ClassAllocationBytes(const VkMemoryRequirements& requirements, std:
     return std::max<VkDeviceSize>(requirements.size, (static_cast<VkDeviceSize>(capacity) + alignment - 1) / alignment * alignment);
 }
 
+VkDeviceSize CreatedBytes(std::size_t size, VkBufferUsageFlags usage) {
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0) return size;
+    return (static_cast<VkDeviceSize>(size) + 3) & ~VkDeviceSize{3};
+}
+
 VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize availableBytes) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = size;
+    info.size = CreatedBytes(size, usage);
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -153,7 +165,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
     }
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = size;
+        info.size = CreatedBytes(size, this->usage);
         info.usage = this->usage;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         Check(context.Resolved(&DeviceFunctions::createBuffer, "vkCreateBuffer")(context.device, &info, nullptr, &buffer), "vkCreateBuffer");
@@ -547,7 +559,7 @@ void CommandBatch::release() noexcept {
             const QueueAccess access(context.queue);
             result = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
         }
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
+        if (NoteLoss(context, result) != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
     }
     if (commands) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
     if (fence) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
@@ -586,7 +598,7 @@ void CommandBatch::Submit() {
     submission.commandBufferCount = 1;
     submission.pCommandBuffers = &commands;
     timing.Mark("command_end");
-    DestroyDeferredAtIdle(context);
+    Check(NoteLoss(context, DestroyDeferredAtIdle(context)), "vkQueueWaitIdle before graphics submit");
 #if ANYPS5_UNIFIED
     Check(Unified::ResidencyService::Get().BindFailure(), "sparse residency before submit");
 #endif
@@ -595,7 +607,7 @@ void CommandBatch::Submit() {
 #if ANYPS5_UNIFIED
         std::shared_lock gate(GuestMemory::SubmitGate());
 #endif
-        Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence), "vkQueueSubmit graphics");
+        Check(NoteLoss(context, context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence)), "vkQueueSubmit graphics");
     }
     pending = true;
     submitted = true;
@@ -620,7 +632,7 @@ void CommandBatch::Wait() {
     }
     timing.Mark("fence_wait");
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) pending = false;
-    Check(result, "vkWaitForFences graphics");
+    Check(NoteLoss(context, result), "vkWaitForFences graphics");
     ReleaseStandalone();
     if (!validationChecked) {
         validationChecked = true;

@@ -127,11 +127,17 @@ void CheckImportLease(AgcDriver::VulkanDevice& device) {
 }
 
 #endif
+void Finish(AgcDriver::VulkanDevice& device) {
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    device.WaitIdle();
+}
+
 void CheckMappings(AgcDriver::VulkanDevice& device) {
     auto* mapping = Map();
     Fill(device, mapping);
     Require(mprotect_nid_postfix(mapping, BlockBytes, 3) == 0, "guest writable protection refresh failed");
-    Require(!Imported(device, mapping), "host import survived guest writable protection refresh");
+    Require(Imported(device, mapping), "guest writable protection refresh dropped the host import");
+    Finish(device);
     CheckPattern(mapping);
     Fill(device, mapping);
     Require(mprotect_nid_postfix(mapping, BlockBytes, 1) == 0, "guest read-only protection failed");
@@ -211,7 +217,8 @@ void CheckLockedMutation(AgcDriver::VulkanDevice& device) {
         std::lock_guard outer(AgcDriver::GuestMemory::GpuMutex());
         Fill(device, mapping);
         Require(mprotect_nid_postfix(mapping, BlockBytes, 3) == 0, "writable protection refresh under the GPU lock did not finish");
-        Require(!Imported(device, mapping), "locked protection refresh retained the import");
+        Require(Imported(device, mapping), "locked protection refresh dropped the import");
+        Finish(device);
         CheckPattern(mapping);
         Fill(device, mapping);
         Require(mprotect_nid_postfix(mapping, BlockBytes, 1) == 0, "protection change under the GPU lock did not finish");
@@ -243,10 +250,11 @@ void CheckCopy(AgcDriver::VulkanDevice& device) {
         Require(copied.path == 1, "guest source was not read by a Vulkan host-import transfer");
         Require(Imported(device, source) && Imported(device, destination), "GPU copy did not import both guest ranges");
     }
-    Require(mprotect_nid_postfix(source, BlockBytes, 3) == 0, "copied source protection refresh failed");
-    Require(!Imported(device, source), "GPU copy source remained imported after guest protection refresh");
+    Require(mprotect_nid_postfix(source, BlockBytes, 1) == 0, "copied source protection change failed");
+    Require(!Imported(device, source), "GPU copy source remained imported after guest protection change");
     CheckPattern(destination);
     Require(Imported(device, destination), "source retirement unnecessarily retired the copy destination");
+    Require(mprotect_nid_postfix(source, BlockBytes, 3) == 0, "copied source protection restore failed");
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Fill(device, source);

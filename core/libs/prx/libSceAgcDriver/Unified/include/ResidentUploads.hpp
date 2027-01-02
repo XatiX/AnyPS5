@@ -109,6 +109,7 @@ public:
 
     using View = const std::byte* (*)(std::uint64_t address, std::size_t bytes);
     using Accessible = bool (*)(const void* pointer, std::size_t bytes, bool writable);
+    static bool GuestAccessible(const void* pointer, std::size_t bytes, bool writable);
 
     explicit ResidentUploads(Residency& residency, Committed committed = nullptr, const GpuWritten* written = nullptr);
 

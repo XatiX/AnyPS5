@@ -46,7 +46,7 @@ bool ResidencyService::Attach(const Graphics::Context& graphics) {
     ledger->SetKeep(keep);
     ledger->SetOnSegment([this](std::uint64_t base, std::uint64_t bytes, const DeviceBuffer& buffer) { publishSegment(base, bytes, buffer); });
     uploads = std::make_unique<ResidentUploads>(*ledger, GuestMemory::CommittedRanges, &MemoryCore::Get().Written());
-    uploads->SetAccessible(GuestMemory::Accessible);
+    uploads->SetAccessible(ResidentUploads::GuestAccessible);
     uploads->SetRooms([this] { return openRoom(); });
     uploads->SetView([](std::uint64_t address, std::size_t bytes) { return static_cast<const std::byte*>(GuestMemory::OwnStoreTarget(address, bytes)); });
     if (MirrorAddressing()) {

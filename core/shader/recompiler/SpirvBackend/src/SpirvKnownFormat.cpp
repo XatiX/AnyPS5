@@ -30,6 +30,8 @@ constexpr BitRange PlacedBit{18u, 1u};
 constexpr BitRange DescribedBit{19u, 1u};
 constexpr BitRange NarrowBit{20u, 1u};
 constexpr BitRange EmptyBit{21u, 1u};
+constexpr BitRange ElementBytesBits{22u, 5u};
+constexpr BitRange ElementAlignMaskBits{27u, 2u};
 constexpr BitRange CodeBits{0u, 4u};
 constexpr BitRange ShiftBits{4u, 7u};
 constexpr BitRange WidthBits{11u, 6u};
@@ -191,17 +193,19 @@ std::uint32_t loadDwords(SpirvEmitterState& state, std::uint32_t address, std::u
 
 class Shape {
 public:
-    Shape(SpirvEmitterState& state, const MemoryInfo& memory, std::uint32_t components) : state(state), components(components), first(PipelineSpecialization::KnownFormatBase + memory.knownBuffer * Words) {
+    Shape(SpirvEmitterState& state, const MemoryInfo& memory, std::uint32_t components) : state(state), components(components), first(PipelineSpecialization::KnownFormatBase + memory.knownBuffer * Words), formatted(memory.formatted) {
         if (takesDescriptorFormat(memory)) return;
         format = instructionFormat(memory, components);
         const auto info = GetFormatInfo(format);
         alignment = std::min(info.byteSize, 4u);
+        elementBytes = info.byteSize;
         for (std::uint32_t output = 0; output < components && output < info.componentCount; ++output) fixed[output] = componentOf(info, output);
     }
 
     [[nodiscard]] std::uint32_t Placement() { return state.module.SpecializationConstant(TypeU32(state), first, 0u); }
     [[nodiscard]] std::uint32_t Format() const { return static_cast<std::uint32_t>(format); }
     [[nodiscard]] bool Described() const { return format == IrBufferFormat::Invalid; }
+    [[nodiscard]] bool Formatted() const { return formatted; }
 
     [[nodiscard]] std::uint32_t Usable() {
         const auto placed = flag(state, Placement(), PlacedBit);
@@ -210,6 +214,8 @@ public:
     }
 
     [[nodiscard]] std::uint32_t Alignment() const { return alignment; }
+    [[nodiscard]] std::uint32_t ElementBytes() { return Described() ? bits(state, Placement(), ElementBytesBits) : ConstantU32(state, elementBytes); }
+    [[nodiscard]] std::uint32_t ElementAlignMask() { return Described() ? bits(state, Placement(), ElementAlignMaskBits) : ConstantU32(state, alignment - 1u); }
     [[nodiscard]] std::uint32_t Even() {
         if (Described() || alignment == 1u) return ConstantBool(state, true);
         return Binary(state, spv::OpIEqual, TypeBool(state), EmitAndConstant(state, bits(state, Placement(), StrideBits), alignment - 1u), ConstantU32(state, 0u));
@@ -268,8 +274,10 @@ private:
     SpirvEmitterState& state;
     std::uint32_t components;
     std::uint32_t first;
+    bool formatted = false;
     IrBufferFormat format = IrBufferFormat::Invalid;
     std::uint32_t alignment = 4;
+    std::uint32_t elementBytes = 0;
     std::array<Output, 4> fixed{};
 };
 
@@ -366,14 +374,14 @@ std::uint32_t emitRest(SpirvEmitterState& state, const Parameters& parameters, S
     } else {
         const auto bytesOf = [&](std::uint32_t output) { return Binary(state, spv::OpISub, TypeU32(state), shape.EndOf(output), shape.BeginOf(output)); };
         const auto offsetOf = [&](std::uint32_t output) { return EmitAddU32(state, parameters.offset, shape.BeginOf(output)); };
-        auto held = ConstantBool(state, true);
-        for (std::uint32_t output = 0; output < components; ++output) {
-            const auto constantOutput = Binary(state, spv::OpIEqual, TypeBool(state), shape.EndOf(output), constant(0u));
-            held = both(state, held, either(state, constantOutput, bounds.Holds(offsetOf(output), bytesOf(output))));
-        }
+        const auto baseByte = bounds.Byte(parameters.offset);
+        const auto baseMisalign = bits(state, shape.Placement(), MisalignmentBits);
+        const auto elemAligned = Binary(state, spv::OpIEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitAddU32(state, baseByte, baseMisalign), shape.ElementAlignMask()), constant(0u));
+        const auto held = both(state, bounds.Holds(parameters.offset, shape.ElementBytes()), elemAligned);
         for (std::uint32_t output = 0; output < components; ++output) {
             const auto byte = bounds.Byte(offsetOf(output));
-            const auto dword = looseDword(state, parameters, byte, bytesOf(output), both(state, held, bounds.Mapped(byte, bytesOf(output))));
+            const auto readsMemory = Binary(state, spv::OpINotEqual, TypeBool(state), shape.EndOf(output), constant(0u));
+            const auto dword = looseDword(state, parameters, byte, bytesOf(output), both(state, both(state, held, readsMemory), bounds.Mapped(byte, bytesOf(output))));
             values[output] = shape.Converted(output, dword, shape.ShiftWithin(output));
         }
     }
@@ -448,7 +456,8 @@ std::uint32_t emitWhole(SpirvEmitterState& state, const Parameters& parameters, 
     const auto boolean = TypeBool(state);
     const auto placement = shape.Placement();
     const auto end = shape.End();
-    const auto reach = reachOf(state, parameters, placement, shape.Begin(), end);
+    const auto boundsEnd = shape.Formatted() ? shape.ElementBytes() : end;
+    const auto reach = reachOf(state, parameters, placement, shape.Begin(), boundsEnd);
     const auto stride = bits(state, placement, StrideBits);
     const auto element = Binary(state, spv::OpIMul, u32, parameters.index, stride);
     const auto uneven = Select(state, u32, shape.Even(), ConstantU32(state, 0u), EmitAndConstant(state, element, shape.Alignment() - 1u));
@@ -498,7 +507,8 @@ std::uint32_t neverPartial(SpirvEmitterState& state, const IrValue& instruction,
     if (!offset || !scalar || *scalar != 0u) return ConstantBool(state, false);
     const auto total = static_cast<std::uint64_t>(*offset) + memory.offset;
     if (total >= StrideBits.Mask() || (total & 3u) != 0u) return ConstantBool(state, false);
-    return both(state, shape.Even(), Binary(state, spv::OpULessThanEqual, TypeBool(state), EmitAddU32(state, ConstantU32(state, static_cast<std::uint32_t>(total)), shape.End()), bits(state, shape.Placement(), StrideBits)));
+    const auto boundsEnd = shape.Formatted() ? shape.ElementBytes() : shape.End();
+    return both(state, shape.Even(), Binary(state, spv::OpULessThanEqual, TypeBool(state), EmitAddU32(state, ConstantU32(state, static_cast<std::uint32_t>(total)), boundsEnd), bits(state, shape.Placement(), StrideBits)));
 }
 
 }
@@ -549,7 +559,7 @@ Constants WordsOf(const KnownBuffer& known, const DescriptorValue& descriptor) {
         else if (selector >= 4u) output = componentOf(info, (selector - 4u) % info.componentCount);
         words[1u + index] = output.Pack();
     }
-    words[0] |= DescribedBit.Put(1u) | NarrowBit.Put(alignment < 4u ? 1u : 0u);
+    words[0] |= DescribedBit.Put(1u) | NarrowBit.Put(alignment < 4u ? 1u : 0u) | ElementBytesBits.Put(info.byteSize) | ElementAlignMaskBits.Put(alignment - 1u);
     return words;
 }
 

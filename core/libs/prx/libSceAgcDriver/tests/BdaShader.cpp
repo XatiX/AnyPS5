@@ -3,11 +3,19 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
+#include <array>
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
 
 namespace {
+
+constexpr std::array<std::uint32_t, 1> BytePointerCapabilities{spv::CapabilityStorageBuffer8BitAccess};
+bool bytePointers = true;
+
+void UseTestTarget(ShaderRecompiler::SpirvEmitterState& state) {
+    if (bytePointers) state.supportedCapabilities = BytePointerCapabilities;
+}
 
 template<typename TEmit>
 #if ANYPS5_UNIFIED
@@ -29,6 +37,7 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
 #if ANYPS5_UNIFIED
     state.bdaAbiVersion = version;
 #endif
+    UseTestTarget(state);
     EmitBaseHeader(state.module, program);
     const auto define = [&](std::uint32_t binding) {
         const auto variable = state.module.DefineGlobalVariable(TypeStorageBufferPointer(state), spv::StorageClassStorageBuffer);
@@ -76,6 +85,10 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
     return state.module.Finalize();
 }
 
+}
+
+void SetBdaTestBytePointers(bool enabled) {
+    bytePointers = enabled;
 }
 
 #if ANYPS5_UNIFIED
@@ -180,6 +193,7 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
         program.Resources().memoryInfo = {memory};
     }
     SpirvEmitterState state(program, {});
+    UseTestTarget(state);
     EmitBaseHeader(state.module, program);
     if (reads.elect) {
         state.module.EmitCapability(spv::CapabilityGroupNonUniform);

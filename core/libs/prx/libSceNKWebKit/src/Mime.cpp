@@ -288,7 +288,7 @@ bool IsBuiltinScheme(const NKWebKit::WtfAbi::StringImpl* impl) {
     return false;
 }
 
-static const char* const kJavaScriptTypes[] = {
+constexpr std::initializer_list<const char*> kJavaScriptTypes = {
     "application/ecmascript",
     "application/javascript",
     "application/x-ecmascript",
@@ -307,7 +307,11 @@ static const char* const kJavaScriptTypes[] = {
     "text/x-javascript"
 };
 
-bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+bool EqualsListedType(const NKWebKit::WtfAbi::StringImpl* impl, std::string_view type) {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? EqualIgnoringASCIICase(impl, type) : EqualLettersIgnoringASCIICase(impl, type);
+}
+
+bool HasJavaScriptTypeLetters(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kJavaScriptTypes) {
         if (EqualLettersIgnoringASCIICase(impl, t)) return true;
@@ -315,7 +319,15 @@ bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     return false;
 }
 
-static const char* const kNonImageTypes[] = {
+bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+    if (!impl) return false;
+    for (const char* t : kJavaScriptTypes) {
+        if (EqualsListedType(impl, t)) return true;
+    }
+    return false;
+}
+
+constexpr std::initializer_list<const char*> kNonImageTypes = {
     "text/html",
     "text/xml",
     "text/xsl",
@@ -331,15 +343,32 @@ static const char* const kNonImageTypes[] = {
     "multipart/x-mixed-replace"
 };
 
+NKWebKit::WtfAbi::CaseInsensitiveStringSet& NonImageMimeTypes() {
+    const auto version = NKWebKit::ProgramWebKitVersion();
+    if (version == NKWebKit::WebKitVersion::V610) {
+        static constexpr std::initializer_list<const char*> scripts = {
+            "text/javascript", "text/ecmascript", "application/javascript", "application/ecmascript",
+            "application/x-javascript", "application/x-ecmascript", "text/javascript1.0", "text/javascript1.1",
+            "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
+            "text/jscript", "text/livescript", "text/x-javascript", "text/x-ecmascript"
+        };
+        if (NKWebKit::ProgramBuiltBefore(0x03000000)) {
+            static auto legacy = NKWebKit::WebCoreAbi::MakeMimeTypeSet608(kNonImageTypes, scripts);
+            return legacy.keys;
+        }
+        static auto types = NKWebKit::WebCoreAbi::MakeMimeTypeSet(kNonImageTypes, scripts);
+        return types;
+    }
+    if (version == NKWebKit::WebKitVersion::V616) {
+        static auto types = NKWebKit::WebCoreAbi::MakeMimeTypeSet(kNonImageTypes, kJavaScriptTypes);
+        return types;
+    }
+    static auto types = NKWebKit::WebCoreAbi::MakeMimeTypeSet(kNonImageTypes, kJavaScriptTypes);
+    return types;
+}
+
 bool IsSupportedNonImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
-    if (!impl || impl->length == 0) return false;
-    for (const char* t : kNonImageTypes) {
-        if (EqualIgnoringASCIICase(impl, t)) return true;
-    }
-    for (const char* t : kJavaScriptTypes) {
-        if (EqualIgnoringASCIICase(impl, t)) return true;
-    }
-    return false;
+    return impl && impl->length != 0 && NKWebKit::WebCoreAbi::ContainsMimeType(NonImageMimeTypes(), *impl);
 }
 
 bool ProgramHasWebP() {
@@ -348,7 +377,6 @@ bool ProgramHasWebP() {
 }
 
 static const char* const kImageTypes[] = {
-    "image/apng",
     "image/bmp",
     "image/gif",
     "image/jpeg",
@@ -388,6 +416,7 @@ bool IsSupportedImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (const char* t : kImageTypes) {
         if (EqualIgnoringASCIICase(impl, t)) return true;
     }
+    if (EqualIgnoringASCIICase(impl, "image/apng")) return !NKWebKit::ProgramBuiltBefore(0x03000000);
     return ProgramHasWebP() && EqualIgnoringASCIICase(impl, "image/webp");
 }
 
@@ -410,7 +439,7 @@ static const char* const kUnsupportedTextTypes[] = {
 bool IsUnsupportedTextMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kUnsupportedTextTypes) {
-        if (EqualLettersIgnoringASCIICase(impl, t)) return true;
+        if (EqualsListedType(impl, t)) return true;
     }
     return false;
 }
@@ -604,7 +633,7 @@ constexpr std::string_view kSystemPreviewMIMETypes[] = {
 
 bool IsSystemPreviewMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (std::string_view literal : kSystemPreviewMIMETypes) {
-        if (EqualLettersIgnoringASCIICase(impl, literal)) return true;
+        if (EqualsListedType(impl, literal)) return true;
     }
     return false;
 }
@@ -849,13 +878,18 @@ const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv(
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl) return false;
-    return EqualLettersIgnoringASCIICase(mimeType.impl, "application/pdf")
-        || EqualLettersIgnoringASCIICase(mimeType.impl, "text/pdf")
+    return EqualsListedType(mimeType.impl, "application/pdf")
+        || EqualsListedType(mimeType.impl, "text/pdf")
         || IsPostScriptMIMEType(mimeType.impl);
 }
 
+NKWebKit::WtfAbi::CaseInsensitiveStringSet* APS5_VABI _ZN7WebCore16MIMETypeRegistry26supportedNonImageMIMETypesEv() {
+    return &NonImageMimeTypes();
+}
+
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
-    return IsSupportedNonImageMIMEType(mimeType.impl);
+    NKWebKit::WebCoreAbi::MimeTypeInput input;
+    return IsSupportedNonImageMIMEType(input.Read(mimeType));
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry28isSupportedTextTrackMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
@@ -964,13 +998,15 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry25mediaMIMETypeF
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
-    if (IsSupportedImageMIMEType(mimeType.impl)) return true;
-    if (IsSupportedNonImageMIMEType(mimeType.impl)) return true;
-    if (!mimeType.impl || mimeType.impl->length == 0) return false;
-    if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
-    if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
-    if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) return !IsUnsupportedTextMIMEType(mimeType.impl);
-    if (NormalizeImageMIMEType(mimeType.impl)[0] != '\0' || EqualIgnoringASCIICase(mimeType.impl, "image/webp")) return false;
+    NKWebKit::WebCoreAbi::MimeTypeInput input;
+    const auto* impl = input.Read(mimeType);
+    if (!impl) return false;
+    if (IsSupportedImageMIMEType(impl)) return true;
+    if (IsSupportedNonImageMIMEType(impl)) return true;
+    if (HasJavaScriptTypeLetters(impl)) return IsSupportedJavaScriptMIMEType(impl) || StartsWithLettersIgnoringASCIICase(impl, "text/");
+    if (IsSupportedJSONMIMEType(impl)) return true;
+    if (StartsWithLettersIgnoringASCIICase(impl, "text/")) return !IsUnsupportedTextMIMEType(impl);
+    if (NormalizeImageMIMEType(impl)[0] != '\0' || EqualIgnoringASCIICase(impl, "image/webp") || EqualIgnoringASCIICase(impl, "image/apng")) return false;
     NotImplemented_nid_no_patch(__func__);
 }
 

@@ -326,10 +326,14 @@ std::span<const ResidentPiece> ResidentUploads::inRoomSizes(std::span<const Resi
     return partsScratch;
 }
 
+bool ResidentUploads::GuestAccessible(const void* pointer, std::size_t bytes, bool writable) {
+    return GuestMemory::Accessible(pointer, bytes, writable);
+}
+
 bool ResidentUploads::isAccessibleLocked(std::uint64_t address, std::size_t bytes) {
     if (!accessible) return false;
     if (bytes == 0u) return true;
-    if (accessible != &GuestMemory::Accessible) return accessible(reinterpret_cast<const void*>(address), bytes, false);
+    if (accessible != &GuestAccessible) return accessible(reinterpret_cast<const void*>(address), bytes, false);
     const auto first = address & ~(PageBytes - 1u);
     const auto last = (address + bytes + PageBytes - 1u) & ~(PageBytes - 1u);
     if (last - first > 4u * PageBytes) return accessible(reinterpret_cast<const void*>(address), bytes, false);

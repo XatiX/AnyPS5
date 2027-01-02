@@ -58,6 +58,7 @@ public:
         std::uint64_t address = 0;
         std::uint32_t indexCount = 0;
         std::uint32_t indexSize = 0;
+        std::uint32_t primitiveSize = 3;
         std::uint64_t stamp = 0;
         std::uint64_t keptSerial = 0;
         bool settled = false;
@@ -65,11 +66,11 @@ public:
     static constexpr std::size_t RestartTableBytesKept = std::size_t{64} << 20u;
     std::unordered_map<std::uint64_t, RestartTable> restartTables;
     std::size_t restartTableBytes = 0;
-    [[nodiscard]] static std::uint64_t restartKeyOf(std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize);
-    [[nodiscard]] RestartTable* currentRestarts(Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize);
-    [[nodiscard]] RestartTable* restartsToConvert(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize);
+    [[nodiscard]] static std::uint64_t restartKeyOf(std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize, std::uint32_t primitiveSize);
+    [[nodiscard]] RestartTable* currentRestarts(Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize, std::uint32_t primitiveSize);
+    [[nodiscard]] RestartTable* restartsToConvert(const Context& context, Graphics::Recorder& recorder, std::uint64_t address, std::uint32_t indexCount, std::uint32_t indexSize, std::uint32_t primitiveSize);
     void keepRestarts(Graphics::Recorder& recorder, RestartTable& table);
-    [[nodiscard]] std::optional<VkDeviceAddress> placeRestarts(Graphics::Recorder& recorder, const Pm4::DrawParameters& parameters, std::uint64_t serial);
+    [[nodiscard]] std::optional<VkDeviceAddress> placeRestarts(Graphics::Recorder& recorder, const Pm4::DrawParameters& parameters, std::uint32_t primitiveSize, std::uint64_t serial);
     [[nodiscard]] bool sameMeshWords(std::span<const std::byte> mine, std::span<const std::byte> theirs) const;
     [[nodiscard]] static bool meshArgumentsReadable(const Graphics::Recorder& recorder, const Pm4::DrawParameters::IndirectDraw& args, std::size_t bytes);
 

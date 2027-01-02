@@ -563,7 +563,9 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         VkDeviceAddress destination = 0;
         std::uint32_t indexCount = 0;
         std::uint32_t indexSize = 0;
+        std::uint32_t primitiveSize = 3;
     };
+    const std::uint32_t restartPrimitiveSize = state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ? 2u : 3u;
     std::optional<MeshRestartDispatch> meshRestartPatch;
     std::vector<std::uint32_t> cpuRestartTable;
     VkDeviceAddress gpuRestartSource = 0;
@@ -588,9 +590,9 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
         }
         const auto* indexPtr = reinterpret_cast<const std::byte*>(parameters.indexAddress);
         if (indicesReadable(*recorder, parameters.indexAddress, indexBytes)) {
-            cpuRestartTable = Graphics::MeshRestartTable(std::span<const std::byte>(indexPtr, indexBytes), parameters.indexSize);
+            cpuRestartTable = Graphics::MeshStripRestartTable(std::span<const std::byte>(indexPtr, indexBytes), parameters.indexSize, restartPrimitiveSize);
             if (!cpuRestartTable.empty()) ++totals.meshRestartsRead;
-        } else if (!parameters.indirect && (restartTable = currentRestarts(*recorder, parameters.indexAddress, restartIndexCount, parameters.indexSize)) != nullptr) {
+        } else if (!parameters.indirect && (restartTable = currentRestarts(*recorder, parameters.indexAddress, restartIndexCount, parameters.indexSize, restartPrimitiveSize)) != nullptr) {
         } else {
             const auto mirrored = ResidencyService::Get().MirrorSpan(parameters.indexAddress, indexBytes);
             if (!mirrored.has_value() || mirrored->address == 0u) {
@@ -599,7 +601,7 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
             }
             gpuRestartSource = mirrored->address;
             ++totals.meshRestartsConverted;
-            if (!parameters.indirect) restartTable = restartsToConvert(context, *recorder, parameters.indexAddress, restartIndexCount, parameters.indexSize);
+            if (!parameters.indirect) restartTable = restartsToConvert(context, *recorder, parameters.indexAddress, restartIndexCount, parameters.indexSize, restartPrimitiveSize);
             convertsRestarts = restartTable != nullptr;
             recorder->NotePendingRead(parameters.indexAddress, indexBytes, Graphics::Recorder::ReadKind::DrawInput);
         }
@@ -661,7 +663,7 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
                 reason = "mesh indirect requires buffer device address";
                 return false;
             }
-            const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? sizeof(std::uint32_t) * (cpuRestartTable.size() + 1u) : gpuRestartSource != 0u ? sizeof(std::uint32_t) * (static_cast<std::size_t>(restartIndexCount) + 1u) : 0u;
+            const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? cpuRestartTable.size() * sizeof(std::uint32_t) : gpuRestartSource != 0u ? sizeof(std::uint32_t) * (1u + 2u * static_cast<std::size_t>(restartIndexCount)) : 0u;
             const auto rules = Graphics::MeshArgumentRulesFor(context, *state.stages.mesh, parameters);
             std::byte* hostBytes = nullptr;
             if (meshArgumentsReadable(*recorder, args, bytes)) {
@@ -682,12 +684,10 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
                 totals.mirrorArguments++;
             }
             if (!cpuRestartTable.empty()) {
-                const auto length = static_cast<std::uint32_t>(cpuRestartTable.size());
-                std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes, &length, sizeof(length));
-                std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes + sizeof(length), cpuRestartTable.data(), cpuRestartTable.size() * sizeof(std::uint32_t));
+                std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes, cpuRestartTable.data(), cpuRestartTable.size() * sizeof(std::uint32_t));
                 meshRestartActive = true;
             } else if (gpuRestartSource != 0u) {
-                meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize};
+                meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize, restartPrimitiveSize};
                 meshRestartActive = true;
             }
         } else if (argumentsReadable(*recorder, args, bytes)) {
@@ -770,20 +770,18 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
     if (restartTable != nullptr) {
         meshArgDeviceAddress = restartTable->buffer->DeviceAddress();
         meshRestartActive = true;
-        if (convertsRestarts) meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize};
+        if (convertsRestarts) meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize, restartPrimitiveSize};
     } else if (isMesh && !meshIndirect && (!cpuRestartTable.empty() || gpuRestartSource != 0u)) {
-        const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? sizeof(std::uint32_t) * (cpuRestartTable.size() + 1u) : sizeof(std::uint32_t) * (static_cast<std::size_t>(restartIndexCount) + 1u);
+        const std::size_t extraRestartBytes = !cpuRestartTable.empty() ? cpuRestartTable.size() * sizeof(std::uint32_t) : sizeof(std::uint32_t) * (1u + 2u * static_cast<std::size_t>(restartIndexCount));
         std::byte* hostBytes = nullptr;
         if (!allocateMeshArgumentBytes(ShaderRecompiler::MeshArgumentBytes + extraRestartBytes, hostBytes)) return false;
         const Graphics::MeshArguments resolved{0u, 0u, 0u, parameters.indexCount, 0u};
         std::memcpy(hostBytes, &resolved, sizeof(resolved));
         if (!cpuRestartTable.empty()) {
-            const auto length = static_cast<std::uint32_t>(cpuRestartTable.size());
-            std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes, &length, sizeof(length));
-            std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes + sizeof(length), cpuRestartTable.data(), cpuRestartTable.size() * sizeof(std::uint32_t));
+            std::memcpy(hostBytes + ShaderRecompiler::MeshArgumentBytes, cpuRestartTable.data(), cpuRestartTable.size() * sizeof(std::uint32_t));
             meshRestartActive = true;
         } else {
-            meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize};
+            meshRestartPatch = MeshRestartDispatch{gpuRestartSource, meshArgDeviceAddress, restartIndexCount, parameters.indexSize, restartPrimitiveSize};
             meshRestartActive = true;
         }
     }
@@ -1255,7 +1253,7 @@ inline bool DrawRecorder::recordWithSlots(const Context& context, const Resolve:
             }
         }
         if (meshRestartPatch) {
-            if (!recorder->RecordMeshRestartTable(commands, meshRestartPatch->source, meshRestartPatch->destination, meshRestartPatch->indexCount, meshRestartPatch->indexSize)) {
+            if (!recorder->RecordMeshRestartTable(commands, meshRestartPatch->source, meshRestartPatch->destination, meshRestartPatch->indexCount, meshRestartPatch->indexSize, meshRestartPatch->primitiveSize)) {
                 reason = "mesh restart table dispatch failed";
                 return false;
             }

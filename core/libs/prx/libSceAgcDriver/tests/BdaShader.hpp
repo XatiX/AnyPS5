@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <vector>
 
+void SetBdaTestBytePointers(bool enabled);
 #if ANYPS5_UNIFIED
 std::vector<std::uint32_t> MakeBdaTestShader(std::uint64_t address, std::uint32_t bits, std::int64_t offset = 0, std::uint32_t version = ShaderRecompiler::BdaAbi::Version);
 #else

@@ -104,12 +104,10 @@ struct Load {
 constexpr std::array<Load, 6> Loads{{{0u, 4u}, {0u, 3u}, {0u, 2u}, {0u, 1u}, {4u, 1u}, {8u, 4u}}};
 
 std::uint32_t loadsPastTheStride(const Descriptor& descriptor) {
-    const auto words = wordsOf(descriptor);
     const auto stride = descriptor[1] >> 16u;
+    const auto elementBytes = ShaderRecompiler::GetFormatInfo(static_cast<ShaderRecompiler::IrBufferFormat>((descriptor[3] >> 12u) & 0x7fu)).byteSize;
     return static_cast<std::uint32_t>(std::ranges::count_if(Loads, [&](const Load& load) {
-        std::uint32_t end = 0;
-        for (std::uint32_t output = 0; output < load.components; ++output) end = std::max(end, KnownFormat::OutputOf(words[1u + output]).end);
-        return load.offset + end > stride;
+        return load.offset + elementBytes > stride;
     }));
 }
 
